@@ -9,13 +9,13 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use axiom_action::{
-    simulation::{forward, walkable, Simulation},
+    simulation::{forward, walkable_with, Simulation},
     *,
 };
 use axiom_animation::authoring::PlayArgs;
 use axiom_core::{gameplay::RuntimeCommand, local::escape, *};
 use glam::{Mat4, Quat, Vec2, Vec3};
-use navigation::{active_scenes, Navigation};
+use navigation::Navigation;
 use serde_json::{json, Value};
 use std::{
     any::Any,
@@ -242,7 +242,7 @@ impl ActionSystem {
         if let Some(nav) = &self.navigation {
             view.eye.y += nav.hero_y;
             view.pivot.y += nav.hero_y;
-            view.eye = nav.clamp_camera(view.pivot, view.eye, &active_scenes(state));
+            view.eye = nav.clamp_camera(view.pivot, view.eye);
         }
         self.hide_hero = view.hide_hero;
         let slot = state.compiled.indices[&self.sim.session.camera];
@@ -436,15 +436,14 @@ impl RuntimeSystem for ActionSystem {
         .rem_euclid(std::f32::consts::TAU);
         self.zoom(input.axis("zoom"));
         if let Some(nav) = &mut self.navigation {
-            nav.prepare(&mut self.sim, &active_scenes(state));
+            nav.update_scenes(&mut self.sim, state);
         }
         self.input(input);
         let direction = self.direction(input);
         if let Some(nav) = &mut self.navigation {
-            let active = active_scenes(state);
             self.sim
                 .step_with_hero_movement(direction, |session, proposed, radius| {
-                    nav.move_hero(session, proposed, radius, &active)
+                    nav.move_hero(session, proposed, radius)
                 });
         } else {
             self.sim.step(direction);
@@ -499,7 +498,7 @@ impl RuntimeSystem for ActionSystem {
         }
         self.sim.combat = state.combat.as_ref().map(|c| c.scene.clone());
         if let Some(nav) = &mut self.navigation {
-            nav.prepare(&mut self.sim, &active_scenes(state));
+            nav.update_scenes(&mut self.sim, state);
         }
         Some((|| {
             let result = match action {
@@ -530,11 +529,6 @@ impl RuntimeSystem for ActionSystem {
             self.sim = old.sim.clone();
             if let (Some(nav), Some(old)) = (&mut self.navigation, &old.navigation) {
                 nav.hero_y = old.hero_y;
-                self.sim.session.obstacles.reserve(
-                    nav.obstacles
-                        .len()
-                        .saturating_sub(self.sim.session.obstacles.len()),
-                );
             }
             self.held = old.held.clone();
             self.clips = old.clips.clone();
@@ -559,8 +553,8 @@ impl RuntimeSystem for ActionSystem {
         }
         if let Some(nav) = &mut self.navigation {
             ensure!(
-                nav.prepare(&mut self.sim, &active_scenes(next)),
-                "no safe action hero placement after reload"
+                nav.prepare(&mut self.sim, next),
+                "no safe action actor placement after reload"
             );
         }
         self.sync(next);
@@ -568,8 +562,11 @@ impl RuntimeSystem for ActionSystem {
     }
     fn metrics(&self) -> BTreeMap<String, Value> {
         let mut observation = self.sim.observation();
-        if self.navigation.is_some() {
-            observation["hero_y"] = json!(self.hero_y());
+        if let Some(nav) = &self.navigation {
+            observation["hero_y"] = json!(nav.hero_y);
+            if nav.scene_placement_blocked() {
+                observation["scene_placement_blocked"] = json!(true);
+            }
         }
         // Only for worlds that use the zoom: others keep their observation (and the
         // recordings' state_hash) unchanged.
@@ -604,18 +601,12 @@ impl RuntimeSystem for ActionSystem {
                         && a.health.is_finite()
                         && a.stamina.is_finite()
                         && (0.0..=a.def.stamina).contains(&a.stamina)
-                        && if let Some(nav) =
-                            self.navigation.as_ref().filter(|_| i != self.sim.hero)
-                        {
-                            axiom_action::simulation::walkable_with(
-                                &self.sim.session.bounds,
-                                nav.obstacles.iter().filter(|o| o.is_planar()),
-                                a.position,
-                                a.def.radius,
-                            )
-                        } else {
-                            walkable(&self.sim.session, a.position, a.def.radius)
-                        }),
+                        && walkable_with(
+                            &self.sim.session.bounds,
+                            self.sim.obstacles_for(i).iter(),
+                            a.position,
+                            a.def.radius,
+                        )),
             "invalid action state"
         );
         state.validate()

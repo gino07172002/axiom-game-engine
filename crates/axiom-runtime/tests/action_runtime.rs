@@ -199,11 +199,7 @@ fn exploration(position: [f32; 3]) -> World {
     for scene in &mut w.scenes {
         scene.entities.retain(|id| !id.starts_with("enemy/"));
     }
-    w.entity_mut("hero")
-        .unwrap()
-        .components
-        .get_mut("core.transform")
-        .unwrap()["position"] = json!(position);
+    set_position(&mut w, "hero", position);
     w.resources.get_mut("action.session").unwrap()["obstacles"] = json!([]);
     w
 }
@@ -229,6 +225,14 @@ fn position(r: &WorldRuntime, id: &str) -> [f32; 3] {
         .as_ref()
         .unwrap()
         .position
+}
+
+fn set_position(w: &mut World, id: &str, position: [f32; 3]) {
+    w.entity_mut(id)
+        .unwrap()
+        .components
+        .get_mut("core.transform")
+        .unwrap()["position"] = json!(position);
 }
 
 fn walk_x(r: &mut WorldRuntime, ticks: u32) {
@@ -367,6 +371,117 @@ fn elevated_camera_clamps_before_a_near_thin_wall_only_when_it_is_active() {
     assert!(eye[2] > 0.0 && eye[2] < 0.31, "{eye:?}");
     assert!(eye[1] > 5.0 && eye[1] < 5.124, "{eye:?}");
     r.assert_valid().unwrap();
+}
+
+fn elevated_duel(hero_x: f32, enemy_x: f32, wall_active: bool) -> World {
+    let mut w = source();
+    w.entities
+        .retain(|e| e.id != "enemy/left" && e.id != "enemy/right");
+    w.scenes[0]
+        .entities
+        .retain(|id| id != "enemy/left" && id != "enemy/right");
+    set_position(&mut w, "hero", [hero_x, 4.0, 0.0]);
+    set_position(&mut w, "enemy/guard", [enemy_x, 0.0, 0.0]);
+    add_decks(&mut w, false);
+    w.scenes.push(
+        serde_json::from_value(json!({"id":"wall","entities":[],"active":wall_active})).unwrap(),
+    );
+    w.resources.get_mut("action.session").unwrap()["obstacles"] = json!([
+        {"min":[0,-7],"max":[0.1,7],"min_y":0,"max_y":2,"scene":"wall"}
+    ]);
+    w
+}
+
+#[test]
+fn m3a_ground_enemy_cannot_walk_through_a_wall_below_the_hero() {
+    let w = elevated_duel(3.0, -2.5, true);
+    let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
+    steps(&mut r, 500);
+    let [x, y, _] = position(&r, "enemy/guard");
+    assert!(
+        (-0.31..=-0.29).contains(&x),
+        "ground enemy crossed the wall: {x}"
+    );
+    assert_eq!(y, 0.0);
+    assert_eq!(r.observation().metrics["action"]["stats"]["hits"], 0);
+    r.assert_valid().unwrap();
+}
+
+#[test]
+fn m3a_ground_wall_blocks_an_enemy_hit_after_windup_begins() {
+    // Let an attack wind up with a clear segment, then close it before the active window.
+    let w = elevated_duel(0.55, -0.45, false);
+    let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
+    steps(&mut r, 1);
+    assert_eq!(r.observation().metrics["action"]["stats"]["attacks"], 1);
+    r.set_active_scenes(Some(&["court".into(), "wall".into()]));
+    steps(&mut r, 150);
+    assert_eq!(r.observation().metrics["action"]["stats"]["attacks"], 1);
+    assert_eq!(r.observation().metrics["action"]["stats"]["hits"], 0);
+    r.assert_valid().unwrap();
+}
+
+#[test]
+fn m3a_unplaceable_scene_activation_keeps_the_hero_valid_and_mobile() {
+    let mut w = exploration([0.0, 0.0, 0.0]);
+    for i in 0..127 {
+        w.scenes.push(
+            serde_json::from_value(json!({
+                "id":format!("walls/{i}"),"entities":[],"active":false
+            }))
+            .unwrap(),
+        );
+    }
+    let mut obstacles = vec![json!({"min":[-1,-1],"max":[1,1],"scene":"walls/126"}); 127];
+    obstacles.push(json!({"min":[-7,-7],"max":[7,7],"scene":"walls/126"}));
+    w.resources.get_mut("action.session").unwrap()["obstacles"] = json!(obstacles);
+    let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
+
+    r.set_active_scenes(Some(&["court".into(), "walls/126".into()]));
+    steps(&mut r, 1);
+    r.assert_valid().unwrap();
+    assert_eq!(position(&r, "hero"), [0.0, 0.0, 0.0]);
+    assert_eq!(
+        r.observation().metrics["action"]["scene_placement_blocked"],
+        true
+    );
+    walk_x(&mut r, 50);
+    assert!(position(&r, "hero")[0] > 1.4);
+    r.assert_valid().unwrap();
+
+    r.set_active_scenes(Some(&["court".into()]));
+    steps(&mut r, 1);
+    assert!(r.observation().metrics["action"]["scene_placement_blocked"].is_null());
+}
+
+#[test]
+fn m3a_scene_override_keeps_its_floor_when_scenes_are_reordered_on_reload() {
+    let mut w = exploration([0.0, 0.0, 0.0]);
+    add_decks(&mut w, false);
+    for (i, id) in ["lower", "upper"].into_iter().enumerate() {
+        w.scenes
+            .push(serde_json::from_value(json!({"id":id,"entities":[],"active":true})).unwrap());
+        w.resources.get_mut("nav.walkable_surfaces").unwrap()["floors"][i]["scene"] = json!(id);
+    }
+    let mut r = WorldRuntime::new(w.clone(), 1, installed_registry()).unwrap();
+    r.set_active_scenes(Some(&["court".into(), "lower".into()]));
+    steps(&mut r, 1);
+    assert_eq!(position(&r, "hero"), [0.0, 0.0, 0.0]);
+
+    w.scenes.swap(1, 2);
+    r.reconcile(w, 2).unwrap();
+    assert_eq!(position(&r, "hero"), [0.0, 0.0, 0.0]);
+    steps(&mut r, 1);
+    assert_eq!(r.state.active_scene_flags(), vec![true, false, true]);
+    assert_eq!(position(&r, "hero"), [0.0, 0.0, 0.0]);
+    r.assert_valid().unwrap();
+}
+
+#[test]
+fn m3a_planar_validation_keeps_the_legacy_actor_diagnostic() {
+    let w = exploration([0.0, 0.01, 0.0]);
+    let err = axiom_action::validate_world(&w).unwrap_err();
+    assert!(format!("{err:#}").contains("actors start alive on the xz plane"));
 }
 
 #[test]

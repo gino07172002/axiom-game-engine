@@ -2143,7 +2143,25 @@ impl WorldRuntime {
                 .clone()
                 .filter(|b| env_allowed(&b.from) && env_allowed(&b.to));
             next.probe_bake_epoch = self.probe_bake_epoch;
-            next.state.scene_active_override = self.state.scene_active_override.clone();
+            next.state.scene_active_override =
+                self.state.scene_active_override.as_ref().map(|flags| {
+                    let active_ids: BTreeSet<_> = self
+                        .state
+                        .compiled
+                        .source
+                        .scenes
+                        .iter()
+                        .zip(flags)
+                        .filter_map(|(scene, &active)| active.then_some(scene.id.as_str()))
+                        .collect();
+                    next.state
+                        .compiled
+                        .source
+                        .scenes
+                        .iter()
+                        .map(|scene| active_ids.contains(scene.id.as_str()))
+                        .collect()
+                });
             // The player's settings stay across content reloads of the same world.
             if next.state.compiled.source.id == self.state.compiled.source.id {
                 next.world_instance_id = self.world_instance_id;

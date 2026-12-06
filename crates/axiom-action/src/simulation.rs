@@ -51,6 +51,8 @@ pub struct Stats {
 #[derive(Clone, Debug)]
 pub struct Simulation {
     pub session: Session,
+    /// Spatial sessions project obstacles separately for actors whose feet stay at Y = 0.
+    pub ground_obstacles: Option<Vec<Obstacle>>,
     pub library: Library,
     pub actors: Vec<Actor>,
     pub hero: usize,
@@ -82,8 +84,8 @@ pub fn walkable_with<'a>(
             p.distance_squared(q) >= radius * radius
         })
 }
-fn clear_segment(s: &Session, a: Vec2, b: Vec2) -> bool {
-    s.obstacles.iter().all(|o| {
+fn clear_segment(obstacles: &[Obstacle], a: Vec2, b: Vec2) -> bool {
+    obstacles.iter().all(|o| {
         !axiom_combat::Rect {
             min: o.min,
             max: o.max,
@@ -152,6 +154,7 @@ impl Simulation {
         }
         Ok(Self {
             session,
+            ground_obstacles: None,
             library,
             actors,
             hero,
@@ -165,6 +168,15 @@ impl Simulation {
             hits: vec![],
             external_target: None,
         })
+    }
+    pub fn obstacles_for(&self, actor: usize) -> &[Obstacle] {
+        if actor == self.hero {
+            &self.session.obstacles
+        } else {
+            self.ground_obstacles
+                .as_deref()
+                .unwrap_or(&self.session.obstacles)
+        }
     }
     pub fn victory(&self) -> bool {
         // A scene without opponents is never "won", with or without shared combat.
@@ -218,7 +230,7 @@ impl Simulation {
                         && b.faction != hero.def.faction
                         && b.position.distance(hero.position) <= self.session.lock_range
                         && scene.line_clear(hero.position, b.position)
-                        && clear_segment(&self.session, hero.position, b.position)
+                        && clear_segment(self.obstacles_for(self.hero), hero.position, b.position)
                 })
                 .min_by(|a, b| {
                     a.position
@@ -236,7 +248,7 @@ impl Simulation {
                 a.health > 0.0
                     && a.def.faction != hero.def.faction
                     && a.position.distance(hero.position) <= self.session.lock_range
-                    && clear_segment(&self.session, hero.position, a.position)
+                    && clear_segment(self.obstacles_for(self.hero), hero.position, a.position)
             })
             .min_by(|(_, a), (_, b)| {
                 a.position
@@ -378,7 +390,12 @@ impl Simulation {
                     && if i == self.hero {
                         place_hero(&mut self.session, proposed, radius)
                     } else {
-                        walkable(&self.session, proposed, radius)
+                        walkable_with(
+                            &self.session.bounds,
+                            self.obstacles_for(i).iter(),
+                            proposed,
+                            radius,
+                        )
                     }
                 {
                     self.actors[i].position = proposed;
@@ -485,7 +502,7 @@ impl Simulation {
                         )
                     })
                     && clear_segment(
-                        &self.session,
+                        self.obstacles_for(i),
                         self.actors[i].position,
                         target_position.unwrap_or(self.actors[self.hero].position),
                     )
@@ -554,7 +571,7 @@ impl Simulation {
                             )
                             .filter(|h| {
                                 scene.in_range(h)
-                                    && clear_segment(&self.session, a.position, b.position)
+                                    && clear_segment(self.obstacles_for(i), a.position, b.position)
                             })
                     })
                     .collect::<Vec<_>>();
@@ -593,7 +610,7 @@ impl Simulation {
                     && (d.length_squared() < 1e-6
                         || forward(a.yaw).dot(d.normalize()) + 1e-6
                             >= (ability.arc_degrees.to_radians() * 0.5).cos())
-                    && clear_segment(&self.session, a.position, b.position)
+                    && clear_segment(self.obstacles_for(i), a.position, b.position)
                 {
                     let invulnerable = b.active.as_ref().is_some_and(|active| {
                         self.library.abilities[&active.ability]

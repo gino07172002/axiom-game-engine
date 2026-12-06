@@ -451,6 +451,11 @@ pub fn validate_world(w: &World) -> Result<()> {
         .transpose()?
         .unwrap_or_default();
     let spatial = !surfaces.is_empty() || s.obstacles.iter().any(|o| !o.is_planar());
+    let actor_start_error = if spatial {
+        "actors must start alive; only a spatial hero may start above or below the XZ plane"
+    } else {
+        "actors start alive on the xz plane"
+    };
     for scene in s.obstacles.iter().filter_map(|o| o.scene.as_deref()) {
         ensure!(
             w.scenes.iter().any(|s| s.id == scene),
@@ -489,7 +494,7 @@ pub fn validate_world(w: &World) -> Result<()> {
                     let spatial_hero = spatial && e.id == s.hero;
                     ensure!(
                         h.value > 0.0 && (spatial_hero || t.position[1].abs() < 0.001),
-                        "actors must start alive; only a spatial hero may start above or below the XZ plane"
+                        "{actor_start_error}"
                     );
                     ensure!(
                         !c.contains_key("fps.actor")
