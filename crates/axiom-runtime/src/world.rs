@@ -550,6 +550,9 @@ impl RuntimeSystem for MotionSystem {
 pub struct RuntimeRegistry {
     pub authoring: Registry,
     pub factories: BTreeMap<String, SystemFactory>,
+    /// Ids of the plugins added with `try_with`, in order. A packaged game records the ids
+    /// its content needs; a player built without one of them refuses to start.
+    pub plugins: Vec<String>,
 }
 /// A native extension: registers capabilities, schemas, actions, systems and factories.
 /// Game crates compose plugins without editing `axiom-runtime`:
@@ -562,6 +565,15 @@ impl RuntimeRegistry {
     /// Adds a plugin. Fails if it would silently replace an installed system or action,
     /// so extensions cannot shadow built-in behavior by accident.
     pub fn try_with(mut self, plugin: impl Plugin) -> Result<Self> {
+        let id = plugin.id();
+        ensure!(
+            valid_plugin_id(id),
+            "plugin id {id:?} must be 1-64 ASCII letters, digits, '-', '_' or '.'"
+        );
+        ensure!(
+            !self.plugins.iter().any(|p| p == id),
+            "plugin {id} is already installed"
+        );
         let systems: Vec<String> = self.factories.keys().cloned().collect();
         let actions: Vec<String> = self.authoring.actions.keys().cloned().collect();
         let mut added = self.clone();
@@ -580,6 +592,7 @@ impl RuntimeRegistry {
                 plugin.id()
             );
         }
+        added.plugins.push(id.to_owned());
         self = added;
         Ok(self)
     }
@@ -773,8 +786,17 @@ impl RuntimeRegistry {
                         as SystemFactory,
                 ),
             ]),
+            plugins: Vec::new(),
         }
     }
+}
+/// Plugin ids follow the same rule as packaged game ids (they appear in `game.json`).
+pub fn valid_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Observation {

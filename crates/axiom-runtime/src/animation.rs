@@ -36,6 +36,67 @@ pub(crate) struct AnimationCues {
     /// (FSM `clip_finished`). Changed only when an entity enters or leaves the set.
     pub finished: std::collections::BTreeSet<String>,
 }
+/// Playback options for [`RuntimeState::play_animation`]; the same rules and defaults as the
+/// `animation.play` action.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayOptions {
+    pub looping: bool,
+    /// Cross-fade from the current pose, 0..=10 seconds.
+    pub fade_seconds: f32,
+    /// Playback rate, -8..=8.
+    pub speed: f32,
+}
+impl Default for PlayOptions {
+    fn default() -> Self {
+        Self {
+            looping: true,
+            fade_seconds: 0.0,
+            speed: 1.0,
+        }
+    }
+}
+/// Animation services for native systems, including plugin systems outside this crate.
+impl RuntimeState {
+    /// Queues `clip` on an `animation.player` entity. The animation system applies it in its
+    /// next `step` or `finish_step`: within the current fixed step when queued from another
+    /// system's `step`, otherwise (commands, a `finish_step` that runs after the animation
+    /// system's) at the start of the next one. A later request for the same entity replaces
+    /// an earlier one that has not been applied yet. Entities driven by `animation.animator` ignore
+    /// direct plays (counted in the animation metrics), as they ignore `animation.play`.
+    pub fn play_animation(&mut self, entity: &str, clip: &str, options: PlayOptions) -> Result<()> {
+        ensure!(
+            options.fade_seconds.is_finite()
+                && (0.0..=10.0).contains(&options.fade_seconds)
+                && options.speed.is_finite()
+                && options.speed.abs() <= 8.0,
+            "invalid playback parameters (fade_seconds 0..10, speed -8..8)"
+        );
+        let clips = self
+            .animation_cues
+            .catalog
+            .get(entity)
+            .with_context(|| format!("{entity} is not an active animation.player"))?;
+        ensure!(clips.contains_key(clip), "{entity} has no clip {clip}");
+        self.animation_cues.pending.retain(|p| p.entity != entity);
+        self.animation_cues.pending.push(PlayArgs {
+            entity: entity.into(),
+            clip: clip.into(),
+            fade_seconds: options.fade_seconds,
+            looping: options.looping,
+            speed: options.speed,
+        });
+        Ok(())
+    }
+    /// Clip durations (seconds at speed 1) of an active `animation.player` entity.
+    pub fn animation_clips(&self, entity: &str) -> Option<&BTreeMap<String, f32>> {
+        self.animation_cues.catalog.get(entity)
+    }
+    /// Whether the entity's last one-shot clip has reached its end (the FSM `clip_finished`
+    /// condition). Cleared when a new clip starts.
+    pub fn animation_finished(&self, entity: &str) -> bool {
+        self.animation_cues.finished.contains(entity)
+    }
+}
 #[derive(Clone)]
 struct Fade {
     from: Pose,

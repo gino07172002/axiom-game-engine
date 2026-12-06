@@ -63,6 +63,8 @@ pub(crate) struct BuildGame {
     built: Option<PathBuf>,
     /// Tests: copy this file instead of the running executable.
     pub(crate) player: Option<PathBuf>,
+    /// Plugin ids of the running build (recorded in `game.json`; selects the player).
+    pub(crate) plugins: Vec<String>,
     #[cfg(test)]
     pub(crate) cancel_before_start: bool,
 }
@@ -98,6 +100,12 @@ fn open_folder(path: &Path) -> Result<()> {
 impl Editor {
     pub fn set_build_pack(&mut self, pack: Option<PathBuf>) {
         self.build.pack = pack;
+    }
+
+    /// Plugin ids of the running build: a game build records them and ships the matching
+    /// player (`packaging::player_exe_for`).
+    pub fn set_build_plugins(&mut self, plugins: Vec<String>) {
+        self.build.plugins = plugins;
     }
 
     pub(super) fn build_blocked(&self) -> Option<&'static str> {
@@ -167,6 +175,7 @@ impl Editor {
         let out = PathBuf::from(out);
         let registry = self.registry.clone();
         let player = self.build.player.clone();
+        let plugins = self.build.plugins.clone();
         let progress = Arc::new(Progress::default());
         #[cfg(test)]
         if self.build.cancel_before_start {
@@ -182,6 +191,7 @@ impl Editor {
             force,
             player_exe: PathBuf::new(),
             expected_pack_digest,
+            plugins: plugins.clone(),
         };
         let job = Job::spawn(
             "build_game",
@@ -190,7 +200,7 @@ impl Editor {
             move |_| {
                 options.player_exe = match player {
                     Some(p) => p,
-                    None => packaging::default_player_exe()?,
+                    None => packaging::player_exe_for(&plugins)?,
                 };
                 packaging::package(&registry, &options, &shared)
             },
@@ -657,6 +667,7 @@ mod tests {
                 force: false,
                 player_exe: f.player.clone(),
                 expected_pack_digest: None,
+                plugins: vec![],
             },
             &Progress::default(),
         )

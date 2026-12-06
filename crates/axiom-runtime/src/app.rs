@@ -866,6 +866,7 @@ impl App {
                 editor.set_prefs_path(options.db.with_extension("editor-prefs.json"));
                 editor.bridge = (options.port > 0).then_some(options.port);
                 editor.set_build_pack(pack.clone());
+                editor.set_build_plugins(registry.plugins.clone());
                 Some(editor)
             }
         };

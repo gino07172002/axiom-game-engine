@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-07 — Claude (Opus 5.5) — plugin SDK (plan kept in the private game repo): M1 walking skeleton on branch `plugin-m1-skeleton`
+
+**Done:** registry records plugin ids; `RuntimeState::play_animation` / `animation_clips` / `animation_finished` service; `axiom-player` is a lib with `main_with`; `game.json` `plugins` + player refuses a game whose plugins it lacks; `package --player` and the default `<exe>-player.exe` lookup, also used by the editor Build Game. Private `game-plugin` crate (outside this repo) builds against the engine by path, runs its `patrol.step` system in `play` and in the packaged exe. M0 triage and M3a items are run by Codex in separate worktrees/branches (`plugin-m3a-*`).
+
+**Verification (debug):** fmt + clippy `-D warnings` clean; `cargo test --workspace` 1240 / 0 / 7. External crate first build 22 min at `-j4`, 2.23 GB target. Plugin metrics `patrol: plays 1, play_errors []` in `play` and in the packaged exe, screenshot shows the entity moving; generic player refuses the plugin game with the `--player` hint.
+
+**Not verified / open:** git-tag dependency (M5); the skeleton does not drive `axiom_action::Simulation` (needs M2/M4 services); not reviewed by Codex yet (Codex usage limit hit 2026-12-07 01:23, resets 04:36). M3a item 1/2 have P1 fix prompts queued in the session scratchpad; item 3 is half done and uncommitted in `D:\rust_learn_m3a3`.
+
+**Gotchas:** Codex cannot take the worktree index lock: it writes commits with `git commit-tree`; move the branch with `git update-ref` then `git reset -q`. Keep at most two cargo builds (each worktree has its own target, ~7 GB).
+
 ## 2026-12-06 — Claude (Opus 5.5) — engine gaps E3 M5: Blender Cycles bake script, dorm A/B, release timing
 
 **Done (uncommitted; engine code unchanged except the `discover lightmaps` step-1 text in `axiom-core/src/lightmap.rs`):** external `D:\ref\scripts\bake_lightmap.py` (Blender 5.2.2 headless, JSON config): world matrices and custom normals baked into vertices (inverse-transpose), box cut keeps outside faces as occluders (normals carried through the cut as a corner attribute), UV map 2 via Smart UV + Pack, Cycles lights calibrated to Axiom units (point at `d_ref`, sun `π·I`, sun rotation `AXES @ q`), two Diffuse passes summed (INDIRECT all lamps + DIRECT lamps off), own RGBE `.hdr` writer + read-back (Blender `Image.save()` sRGB-encodes HDR), GLB TEXCOORD check, staged outputs + journaled publish with automatic recovery, one bake per user (OS lock in `%LOCALAPPDATA%\axiom\bake_lightmap`). `D:\ref\lightmap_ab\dorm_f4`: `make_pack.js`, `ab.sh screens|perf|pairs` (isolated DBs, size + binding checks), `tools/`, `results/`. Docs: `docs/lightmaps.zh-TW.md` Blender section rewritten as measured; plan M5 record; backlog rows (falloff mismatch, UV island seams, CPU cache retention, `AXIOM_WINDOW_SIZE=1280x720` ignored).

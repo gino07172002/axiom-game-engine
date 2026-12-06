@@ -29,6 +29,8 @@ pub const CONTENT_DIR: &str = "content";
 pub const FORMAT: u32 = 1;
 /// Largest `game.json` the packager writes and the player reads.
 pub const MAX_GAME_FILE: usize = 64 * 1024;
+/// Plugin ids a `game.json` may list.
+pub const MAX_PLUGINS: usize = 32;
 /// Build sources that a pack keeps beside its world but never reads at run time.
 pub const DEFAULT_EXCLUDES: &[&str] = &[
     "build/", ".git/", "*.acl", "*.blend", "*.blend1", "*.py", "*.ps1",
@@ -57,6 +59,9 @@ pub struct PackageOptions {
     pub player_exe: PathBuf,
     /// Refuse to publish unless the shipped pack files hash to this `pack_digest`.
     pub expected_pack_digest: Option<String>,
+    /// Plugin ids the player must provide (`RuntimeRegistry::plugins` of the packaging
+    /// build), recorded in `game.json`.
+    pub plugins: Vec<String>,
 }
 
 /// Shared with a background job: countable progress and cooperative cancellation.
@@ -87,6 +92,9 @@ pub struct GameManifest {
     pub exe: String,
     #[serde(default)]
     pub engine: String,
+    /// Plugins the content needs; a player built without one of them refuses to start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<String>,
 }
 
 impl GameManifest {
@@ -127,6 +135,20 @@ impl GameManifest {
                         .all(|c| matches!(c, std::path::Component::Normal(_)))),
             "{GAME_FILE}: exe must be a file name"
         );
+        ensure!(
+            self.plugins.len() <= MAX_PLUGINS,
+            "{GAME_FILE}: at most {MAX_PLUGINS} plugins"
+        );
+        for (i, id) in self.plugins.iter().enumerate() {
+            ensure!(
+                crate::world::valid_plugin_id(id),
+                "{GAME_FILE}: plugin id {id:?} must be 1-64 ASCII letters, digits, '-', '_' or '.'"
+            );
+            ensure!(
+                !self.plugins[..i].contains(id),
+                "{GAME_FILE}: plugin {id} is listed twice"
+            );
+        }
         Ok(())
     }
 
@@ -183,6 +205,32 @@ pub fn default_player_exe() -> Result<PathBuf> {
     Ok(player)
 }
 
+/// The player to ship when none is given. Without plugins: the built-in `axiom-player`
+/// beside the running executable. With plugins (a game's own build, e.g. `game.exe`):
+/// `<exe stem>-player` beside it, the player built with the same plugins.
+pub fn player_exe_for(plugins: &[String]) -> Result<PathBuf> {
+    if plugins.is_empty() {
+        return default_player_exe();
+    }
+    let exe = std::env::current_exe()?;
+    let stem = exe
+        .file_stem()
+        .context("running executable has no file name")?
+        .to_string_lossy()
+        .into_owned();
+    let player = exe
+        .with_file_name(format!("{stem}-player"))
+        .with_extension(std::env::consts::EXE_EXTENSION);
+    ensure!(
+        player.is_file(),
+        "this build has plugins ({}); its player {} was not found (build it beside {}, or pass --player)",
+        plugins.join(", "),
+        player.display(),
+        exe.display()
+    );
+    Ok(player)
+}
+
 /// Builds the game folder and returns the compact report (file list with SHA-256).
 pub fn package(
     registry: &axiom_core::Registry,
@@ -218,6 +266,7 @@ pub fn package(
         pack: CONTENT_DIR.into(),
         exe: format!("{exe_name}.exe"),
         engine: env!("CARGO_PKG_VERSION").into(),
+        plugins: options.plugins.clone(),
     };
     let game_bytes = game.to_bytes()?;
     if let Some(expected) = &options.expected_pack_digest {
@@ -1476,6 +1525,7 @@ mod tests {
             force: false,
             player_exe: player,
             expected_pack_digest: None,
+            plugins: vec![],
         };
         let first = package(&registry, &options, &Progress::default()).unwrap();
         assert_eq!(first["exe"], "Two Cameras.exe");
@@ -1545,7 +1595,37 @@ mod tests {
             force: false,
             player_exe: player.into(),
             expected_pack_digest: None,
+            plugins: vec![],
         }
+    }
+
+    #[test]
+    fn game_file_records_the_plugins_the_player_needs() {
+        let registry = crate::installed_registry().authoring;
+        let (base, player) = scratch("plugins");
+        let pack = base.join("pack");
+        copy_dir(&content("two-cameras"), &pack);
+        let out = base.join("out/Game");
+        let mut opts = options(&pack, &out, &player);
+        package(&registry, &opts, &Progress::default()).unwrap();
+        let plain = GameManifest::read(&out).unwrap();
+        assert!(plain.plugins.is_empty());
+        assert!(
+            !String::from_utf8(std::fs::read(out.join(GAME_FILE)).unwrap())
+                .unwrap()
+                .contains("plugins")
+        );
+        opts.force = true;
+        opts.plugins = vec!["example.spin".into(), "game.a".into()];
+        package(&registry, &opts, &Progress::default()).unwrap();
+        assert_eq!(GameManifest::read(&out).unwrap().plugins, opts.plugins);
+        for bad in [vec!["a b".to_string()], vec!["x".into(), "x".into()]] {
+            opts.plugins = bad;
+            assert!(package(&registry, &opts, &Progress::default()).is_err());
+        }
+        opts.plugins = (0..=MAX_PLUGINS).map(|i| format!("p{i}")).collect();
+        assert!(package(&registry, &opts, &Progress::default()).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     fn scratch(tag: &str) -> (PathBuf, PathBuf) {
@@ -1789,6 +1869,7 @@ mod tests {
             pack: CONTENT_DIR.into(),
             exe: "Game.exe".into(),
             engine: String::new(),
+            plugins: vec![],
         }
         .to_bytes()
         .unwrap();

@@ -85,3 +85,30 @@ fn plugins_cannot_silently_replace_installed_systems_or_actions() {
         "{error:#}"
     );
 }
+
+struct Named(&'static str);
+impl Plugin for Named {
+    fn id(&self) -> &str {
+        self.0
+    }
+    fn register(&self, _: &mut RuntimeRegistry) {}
+}
+
+#[test]
+fn the_registry_records_plugin_ids_and_refuses_duplicates_and_bad_ids() {
+    let registry = axiom_runtime::installed_registry().with(plugin::SpinPlugin);
+    assert_eq!(registry.plugins, ["example.spin"]);
+    assert!(axiom_runtime::installed_registry().plugins.is_empty());
+    let error = registry.clone().try_with(plugin::SpinPlugin).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("already installed"),
+        "{error:#}"
+    );
+    for bad in ["", "has space", "slash/id", &"x".repeat(65)] {
+        let bad: &'static str = Box::leak(bad.to_string().into_boxed_str());
+        let error = registry.clone().try_with(Named(bad)).err().unwrap();
+        assert!(format!("{error:#}").contains("plugin id"), "{error:#}");
+    }
+    let two = registry.with(Named("game.extra"));
+    assert_eq!(two.plugins, ["example.spin", "game.extra"]);
+}

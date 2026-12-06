@@ -150,6 +150,10 @@ enum Command {
         /// Refuse to publish unless the shipped pack files hash to this report `pack_digest`.
         #[arg(long)]
         expected_pack_digest: Option<String>,
+        /// Player executable to ship (default: `axiom-player` beside this executable). A
+        /// build with plugins must pass the player built with the same plugins.
+        #[arg(long)]
+        player: Option<PathBuf>,
     },
     /// Drive a running editor (--connect): select/frame objects, switch dock, capture a PNG.
     View {
@@ -738,10 +742,18 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
         exclude,
         force,
         expected_pack_digest,
+        player,
     } = command
     {
         ensure!(cli.connect.is_none(), "package cannot use --connect");
         let pack = cli.pack.context("package requires --pack DIR")?;
+        let player_exe = match player {
+            Some(path) => {
+                ensure!(path.is_file(), "player {} is not a file", path.display());
+                path
+            }
+            None => axiom_runtime::packaging::player_exe_for(&registry.plugins)?,
+        };
         if axiom_runtime::packaging::inside_repo(&out) {
             eprintln!("warning: output is inside a git work tree; do not commit packaged games");
         }
@@ -754,8 +766,9 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
                 exe_name,
                 excludes: exclude,
                 force,
-                player_exe: axiom_runtime::packaging::default_player_exe()?,
+                player_exe,
                 expected_pack_digest,
+                plugins: registry.plugins.clone(),
             },
             &Default::default(),
         )?;

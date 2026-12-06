@@ -47,9 +47,27 @@ cargo build -p axiom -p axiom-player
 .\target\debug\axiom.exe package --pack content\adv --out D:\dist\adv
 ```
 
-資料夾內容:`<作品名>.exe`、`game.json`(format 1:`id`、`title`、`pack`、`exe`)、`.axiom-build`(打包器的建置標記,記錄 `game.json` 的 SHA-256 與這次寫出的所有檔案的雜湊摘要)、`content\`。玩家雙擊執行檔即可:沒有主控台視窗、沒有開發工具列與控制台(Tab 無效)、不開 loopback 連接埠,視窗標題是作品名,執行檔內嵌 Axiom 圖示。每次啟動都重新匯入 `content\`,資料庫、`saves\` 與 `crash.log` 位於 `%APPDATA%\Axiom\<id>\`,遊戲資料夾本身不會被寫入。Esc 暫停(畫面上方顯示 `PAUSED · ESC`),內容 UI(`ui.document`、存讀檔按鈕)照常顯示。
+資料夾內容:`<作品名>.exe`、`game.json`(format 1:`id`、`title`、`pack`、`exe`,有外掛時另有 `plugins`)、`.axiom-build`(打包器的建置標記,記錄 `game.json` 的 SHA-256 與這次寫出的所有檔案的雜湊摘要)、`content\`。玩家雙擊執行檔即可:沒有主控台視窗、沒有開發工具列與控制台(Tab 無效)、不開 loopback 連接埠,視窗標題是作品名,執行檔內嵌 Axiom 圖示。每次啟動都重新匯入 `content\`,資料庫、`saves\` 與 `crash.log` 位於 `%APPDATA%\Axiom\<id>\`,遊戲資料夾本身不會被寫入。Esc 暫停(畫面上方顯示 `PAUSED · ESC`),內容 UI(`ui.document`、存讀檔按鈕)照常顯示。
 
 啟動失敗時沒有主控台可看:錯誤寫入 `%APPDATA%\Axiom\<id>\crash.log`(給了 `--db` 時寫在資料庫旁,此時不需要 `APPDATA`;資料庫本身叫 `crash.log` 時改名為 `player-crash.log`,而且日誌只覆寫先前的 crash log,遇到其他既有檔案就改寫同名加 `-<n>` 的新檔(例如 `crash-1.log`);備用檔名也絕不使用 `--db` 指定的檔名,即使該資料庫還沒建立;還不知道 id 時寫 `%TEMP%\axiom-player-crash.log`)並跳出訊息框,程序以非零碼結束。自動化測試用的參數:`--smoke-frames N --screenshot PATH --db PATH --port P`;設環境變數 `AXIOM_PLAYER_NO_DIALOG=1` 可略過訊息框。
+
+### 帶原生外掛的遊戲
+
+遊戲的 Rust 程式碼放在遊戲自己的 crate,不改引擎:用 `Plugin` 註冊能力、元件與系統,並建置兩個執行檔:
+
+```rust
+// src/bin/game.rs:完整 CLI(play、editor、scenario、package…)
+fn main() { axiom::main_with(axiom_runtime::installed_registry().with(my_game::GamePlugin)); }
+// src/bin/game-player.rs:出貨用玩家程式
+#![windows_subsystem = "windows"]
+fn main() { axiom_player::main_with(axiom_runtime::installed_registry().with(my_game::GamePlugin)); }
+```
+
+- 外部 crate 以 cargo 依賴引用 `axiom`(crate 目錄 `crates/axiom-cli`)、`axiom-player`、`axiom-runtime`、`axiom-core`;profile 不會從依賴繼承,請複製本 workspace 的 `[profile.*]` 設定。範例:`crates/axiom-cli/examples/custom_plugin`。
+- 外掛 id(`Plugin::id`)是 1–64 個 ASCII 字母、數字、`-`、`_`、`.`;同一個 id 不能裝兩次。`RuntimeRegistry::plugins` 依安裝順序記錄。
+- 外掛系統可用的引擎服務(公開方法):`RuntimeState::play_animation(entity, clip, PlayOptions)`(規則與預設同 `animation.play`;同一步內對同一實體的後一個請求取代前一個;由 `animation.animator` 驅動的實體會忽略)、`animation_clips(entity)`、`animation_finished(entity)`。
+- 打包:`game.exe package --pack … --out …` 會把 `plugins` 寫進 `game.json`。沒給 `--player` 時,沒有外掛的建置用旁邊的 `axiom-player.exe`;有外掛的建置用旁邊的 `<執行檔名>-player.exe`(例如 `game.exe` → `game-player.exe`),找不到就失敗。也可以用 `--player PATH` 指定。編輯器 `File > Build Game…` 用同樣的規則。
+- 玩家程式啟動時確認 `game.json` 的每個外掛都編進自己裡面;缺少時寫 crash log 並結束(例如用內建 `axiom-player` 執行外掛遊戲)。
 
 ### 打包報告、外部素材與編輯器
 
