@@ -156,10 +156,9 @@ fn roll_invulnerability_ends_at_the_exact_authored_tick() {
 fn fast_roll_respects_walls_and_attacks_cannot_cross_an_obstacle() {
     let mut s = sim();
     s.actors[0].position = Vec2::new(0.0, 2.0);
-    s.session.obstacles.push(Obstacle {
-        min: [-1.0, 0.8],
-        max: [1.0, 1.0],
-    });
+    s.session
+        .obstacles
+        .push(Obstacle::planar([-1.0, 0.8], [1.0, 1.0]));
     s.library.abilities.get_mut("roll").unwrap().travel_speed = 18.0;
     s.request(Kind::Dodge, Vec2::ZERO).unwrap();
     advance(&mut s, 48);
@@ -167,6 +166,29 @@ fn fast_roll_respects_walls_and_attacks_cannot_cross_an_obstacle() {
     s.request(Kind::Attack, Vec2::ZERO).unwrap();
     advance(&mut s, 45);
     assert_eq!(s.actors[1].health, 100.0);
+}
+
+#[test]
+fn obstacle_heights_accept_open_faces_and_reject_nonfinite_or_inverted_bounds() {
+    let mut s = sim().session;
+    for (min_y, max_y) in [
+        (Some(2.0), Some(1.0)),
+        (Some(1.0), Some(1.0)),
+        (Some(f32::INFINITY), None),
+        (None, Some(f32::NAN)),
+    ] {
+        s.obstacles = vec![Obstacle {
+            min_y,
+            max_y,
+            ..Obstacle::planar([-1.0, -1.0], [1.0, 1.0])
+        }];
+        assert!(s.validate().unwrap_err().to_string().contains("height"));
+    }
+    s.obstacles[0].min_y = Some(2.0);
+    s.obstacles[0].max_y = None;
+    s.validate().unwrap();
+    assert!(!s.obstacles[0].overlaps_y(0.25, 1.75));
+    assert!(s.obstacles[0].overlaps_y(0.26, 1.75));
 }
 #[test]
 fn three_authored_attacks_can_chain_and_kill() {

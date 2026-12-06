@@ -1,3 +1,4 @@
+use axiom_action::{simulation::Simulation, Session};
 use axiom_core::{
     gameplay::RuntimeCommand, local::Target, ContentPackage, CoreEdit, Edit, Request, Store, World,
 };
@@ -190,4 +191,208 @@ fn replacing_asset_and_fixed_frame_batches_preserve_simulation_results() {
         a.observation().metrics["animation"]["players"]["hero"]["clip"],
         "dodge"
     );
+}
+
+fn exploration(position: [f32; 3]) -> World {
+    let mut w = source();
+    w.entities.retain(|e| !e.id.starts_with("enemy/"));
+    for scene in &mut w.scenes {
+        scene.entities.retain(|id| !id.starts_with("enemy/"));
+    }
+    w.entity_mut("hero")
+        .unwrap()
+        .components
+        .get_mut("core.transform")
+        .unwrap()["position"] = json!(position);
+    w.resources.get_mut("action.session").unwrap()["obstacles"] = json!([]);
+    w
+}
+
+fn add_decks(w: &mut World, ramp: bool) {
+    w.resources.insert(
+        "nav.walkable_surfaces".into(),
+        json!({
+            "floors": [
+                {"id":"lower","y":0,"min":[-7,-7],"max":[7,7]},
+                {"id":"upper","y":4,"min":[-7,-7],"max":[7,7]}
+            ],
+            "ramps": if ramp { json!([{
+                "id":"ramp","min":[0,-1],"max":[4,1],
+                "start":[0,0,0],"end":[4,4,0],"max_step_delta":0.2
+            }]) } else { json!([]) }
+        }),
+    );
+}
+
+fn position(r: &WorldRuntime, id: &str) -> [f32; 3] {
+    r.state.transforms[r.state.compiled.indices[id]]
+        .as_ref()
+        .unwrap()
+        .position
+}
+
+fn walk_x(r: &mut WorldRuntime, ticks: u32) {
+    let input = ActionMap([("move_x".into(), 1.0)].into());
+    for _ in 0..ticks {
+        r.step(&input);
+    }
+}
+
+#[test]
+fn headless_ramp_traverses_overlapping_decks_in_both_directions() {
+    let mut world = exploration([-1.0, 0.0, 0.0]);
+    add_decks(&mut world, true);
+    let scenario = serde_json::from_value(json!({
+        "ticks":370,
+        "inputs":[
+            {"tick":0,"actions":{"move_x":1}},
+            {"tick":185,"actions":{"move_x":-1}}
+        ],
+        "commands":[
+            {"tick":95,"operation":{"op":"assert","assertion":
+                {"kind":"position","entity":"hero","axis":1,"min":2,"max":2.02}}},
+            {"tick":185,"operation":{"op":"assert","assertion":
+                {"kind":"position","entity":"hero","axis":1,"min":4,"max":4}}},
+            {"tick":185,"operation":{"op":"assert","assertion":
+                {"kind":"position","entity":"camera","axis":1,"min":7.19,"max":7.21}}},
+            {"tick":275,"operation":{"op":"assert","assertion":
+                {"kind":"position","entity":"hero","axis":1,"min":2,"max":2.02}}}
+        ],
+        "assertions":[
+            {"kind":"finite"},
+            {"kind":"position","entity":"hero","axis":0,"min":-1.01,"max":-0.99},
+            {"kind":"equals","pointer":"/action/hero_y","value":0.0}
+        ]
+    }))
+    .unwrap();
+    let result = scenario::run(world, 1, installed_registry(), scenario).unwrap();
+    assert_eq!(result["ok"], true);
+    assert_eq!(
+        result["intermediate_assertions"].as_array().unwrap().len(),
+        4
+    );
+}
+
+#[test]
+fn blocker_activation_and_clearance_use_the_proposed_height_in_the_same_tick() {
+    for (height_field, height, advances) in [("min_y", 3.25, false), ("max_y", 1.5, true)] {
+        let mut world = exploration([1.49, 1.49, 0.0]);
+        add_decks(&mut world, true);
+        let mut wall = json!({"min":[1.77,-1],"max":[2,1]});
+        wall[height_field] = json!(height);
+        world.resources.get_mut("action.session").unwrap()["obstacles"] = json!([wall]);
+        let mut r = WorldRuntime::new(world, 1, installed_registry()).unwrap();
+        assert_eq!(
+            r.system::<ActionSystem>()
+                .unwrap()
+                .sim
+                .session
+                .obstacles
+                .len(),
+            usize::from(advances)
+        );
+        walk_x(&mut r, 1);
+        let [x, y, _] = position(&r, "hero");
+        assert_eq!(x > 1.5, advances);
+        assert_eq!(y, x);
+        r.assert_valid().unwrap();
+    }
+}
+
+#[test]
+fn identical_xz_blockers_are_filtered_by_floor_and_active_scene() {
+    for (y, other_scene, own_scene) in [(0.0, "upper", "lower"), (4.0, "lower", "upper")] {
+        let mut w = exploration([-1.0, y, 0.0]);
+        add_decks(&mut w, false);
+        for id in ["lower", "upper"] {
+            w.scenes.push(
+                serde_json::from_value(json!({
+                    "id":id,"entities":[],"active":true
+                }))
+                .unwrap(),
+            );
+        }
+        w.resources.get_mut("action.session").unwrap()["obstacles"] = json!([
+            {"min":[0,-1],"max":[0.4,1],"min_y":0,"max_y":2,"scene":"lower"},
+            {"min":[0,-1],"max":[0.4,1],"min_y":4,"max_y":6,"scene":"upper"}
+        ]);
+        let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
+        r.set_active_scenes(Some(&[own_scene.into(), other_scene.into()]));
+        walk_x(&mut r, 40);
+        assert!(position(&r, "hero")[0] <= -0.27);
+        r.set_active_scenes(Some(&[other_scene.into()]));
+        walk_x(&mut r, 40);
+        assert!(position(&r, "hero")[0] > 0.67);
+        assert_eq!(position(&r, "hero")[1], y);
+        r.assert_valid().unwrap();
+    }
+}
+
+#[test]
+fn spatial_spawn_uses_the_nearest_clear_exit_and_elevation_survives_reload() {
+    let mut w = exploration([0.0, 4.0, 0.0]);
+    add_decks(&mut w, false);
+    w.resources.get_mut("action.session").unwrap()["obstacles"] =
+        json!([{"min":[-0.2,-0.5],"max":[0.8,0.5],"min_y":4,"max_y":6}]);
+    let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
+    let p = position(&r, "hero");
+    assert!((-0.471..=-0.47).contains(&p[0]), "{p:?}");
+    assert_eq!([p[1], p[2]], [4.0, 0.0]);
+    let mut w = r.state.compiled.source.clone();
+    w.title = "Updated".into();
+    r.reconcile(w, 2).unwrap();
+    assert_eq!(position(&r, "hero"), p);
+    r.assert_valid().unwrap();
+}
+
+#[test]
+fn elevated_camera_clamps_before_a_near_thin_wall_only_when_it_is_active() {
+    let mut w = exploration([0.0, 4.0, 0.0]);
+    add_decks(&mut w, false);
+    w.scenes.push(
+        serde_json::from_value(json!({
+            "id":"walls","entities":[],"active":false
+        }))
+        .unwrap(),
+    );
+    w.resources.get_mut("action.session").unwrap()["obstacles"] = json!([
+        {"min":[-0.15,0.31],"max":[0.15,0.32],"min_y":0,"max_y":3},
+        {"min":[-0.15,0.31],"max":[0.15,0.32],"min_y":5,"max_y":6,"scene":"walls"}
+    ]);
+    let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
+    assert_eq!(position(&r, "camera"), [0.0, 7.2, 5.5]);
+    r.set_active_scenes(Some(&["walls".into()]));
+    steps(&mut r, 1);
+    let eye = position(&r, "camera");
+    assert!(eye[2] > 0.0 && eye[2] < 0.31, "{eye:?}");
+    assert!(eye[1] > 5.0 && eye[1] < 5.124, "{eye:?}");
+    r.assert_valid().unwrap();
+}
+
+#[test]
+fn legacy_planar_fixture_preserves_serialization_motion_and_unclamped_camera() {
+    let packaged = source();
+    let session: Session = packaged.resource("action.session").unwrap();
+    let serialized: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&session).unwrap()).unwrap();
+    assert_eq!(
+        serialized["obstacles"],
+        packaged.resources["action.session"]["obstacles"]
+    );
+
+    let mut w = exploration([0.0, 0.0, 0.0]);
+    w.resources.get_mut("action.session").unwrap()["obstacles"] =
+        json!([{"min":[0.5,-1],"max":[0.6,1]},{"min":[-1,0.4],"max":[1,0.5]}]);
+    let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
+    let mut reference = Simulation::new(&r.state.compiled).unwrap();
+    for _ in 0..40 {
+        reference.step(glam::Vec2::X);
+        walk_x(&mut r, 1);
+    }
+    assert_eq!(r.observation().metrics["action"], reference.observation());
+    let [x, y, z] = position(&r, "hero");
+    assert!((0.19..=0.23).contains(&x), "{x}");
+    assert_eq!([y, z], [0.0, 0.0]);
+    assert_eq!(position(&r, "camera"), [x, 3.2, 5.5]);
+    r.assert_valid().unwrap();
 }
