@@ -1,0 +1,847 @@
+//! First-class static GLB / glTF mesh component (`render.static_mesh`) and asset library
+//! (`render.mesh_library`) (G-01 / G-06 / G-18).
+//!
+//! Loads unskinned glTF/GLB assets once into a content-keyed cache, pre-bakes node hierarchy
+//! transforms into rest-pose `SkinnedVertex` buffers and local AABBs, performs frustum
+//! culling per frame, and submits directly to `MeshRenderer` with zero CPU skinning and zero
+//! `animation.player` quota consumption.
+use crate::presentation::{MeshFrame, RenderFrame, RenderView};
+use crate::world::{ActionMap, RuntimeRegistry, RuntimeState, RuntimeSystem};
+use anyhow::{ensure, Context, Result};
+use axiom_animation::{
+    import::{self, ImportOptions},
+    Asset, PartMask, SkinnedVertex,
+};
+use axiom_core::{SystemDescriptor, World};
+use glam::{Mat4, Vec3, Vec4};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub const LIBRARY: &str = "render.mesh_library";
+pub const COMPONENT: &str = "render.static_mesh";
+pub const SYSTEM: &str = "static_mesh.prepare";
+
+pub const MAX_LIBRARY_MESHES: usize = 128;
+pub const MAX_STATIC_ENTITIES: usize = 2048;
+const MAX_SCENE_STATIC_VERTICES: usize = 2_000_000;
+const STATIC_CACHE_ENTRIES: usize = 64;
+const STATIC_CACHE_DIR_FILES: usize = 512;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshLibrary {
+    #[serde(default)]
+    pub meshes: BTreeMap<String, MeshSource>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshSource {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub external: bool,
+    #[serde(default)]
+    pub options: ImportOptions,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticMesh {
+    /// Key in the `render.mesh_library` resource.
+    pub mesh: String,
+    #[serde(default = "default_true")]
+    pub cast_shadow: bool,
+    /// Optional material / mesh / node group names to hide.
+    #[serde(default)]
+    pub hidden: Vec<String>,
+    /// Optional semantic tags (e.g. `wall_exterior`, `room:hall`, `furniture`).
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+impl MeshLibrary {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.meshes.len() <= MAX_LIBRARY_MESHES,
+            "render.mesh_library supports at most {MAX_LIBRARY_MESHES} meshes"
+        );
+        for (id, src) in &self.meshes {
+            axiom_core::valid_id(id)?;
+            ensure!(
+                !src.path.as_os_str().is_empty(),
+                "mesh source '{id}' path must not be empty"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl StaticMesh {
+    pub fn validate(&self) -> Result<()> {
+        axiom_core::valid_id(&self.mesh)?;
+        ensure!(
+            self.hidden.len() <= 64 && self.hidden.iter().all(|h| !h.is_empty() && h.len() <= 128),
+            "render.static_mesh hidden supports at most 64 non-empty names"
+        );
+        ensure!(
+            self.tags.len() <= 32 && self.tags.iter().all(|t| !t.is_empty() && t.len() <= 64),
+            "render.static_mesh tags supports at most 32 non-empty tags"
+        );
+        Ok(())
+    }
+}
+
+struct BakedStaticMesh {
+    asset: Arc<Asset>,
+    vertices: Arc<Vec<SkinnedVertex>>,
+    local_min: Vec3,
+    local_max: Vec3,
+}
+
+static STATIC_MESH_CACHE: Mutex<BTreeMap<u64, Arc<BakedStaticMesh>>> = Mutex::new(BTreeMap::new());
+
+fn file_signature(source: &MeshSource) -> Result<u64> {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(source.path.to_string_lossy().as_bytes());
+    mix(&[0xff]);
+    mix(&serde_json::to_vec(&source.options)?);
+    mix(&[0xfe]);
+    let data = std::fs::read(&source.path)
+        .with_context(|| format!("read static mesh {}", source.path.display()))?;
+    ensure!(
+        data.len() <= 134_217_728,
+        "static mesh {} exceeds 128 MiB",
+        source.path.display()
+    );
+    mix(&data);
+    // Mix companion files in the same folder (glTF .bin / external textures).
+    if let Some(dir) = source.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let mut files = vec![];
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            if files.len() >= STATIC_CACHE_DIR_FILES {
+                break;
+            }
+            if let Ok(entries) = std::fs::read_dir(&cur) {
+                for entry in entries.flatten() {
+                    if files.len() >= STATIC_CACHE_DIR_FILES {
+                        break;
+                    }
+                    let path = entry.path();
+                    if let Ok(meta) = entry.metadata() {
+                        if meta.is_dir() {
+                            stack.push(path);
+                        } else if meta.is_file() && path != source.path {
+                            let mtime = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map_or(0, |d| d.as_nanos());
+                            files.push((path.to_string_lossy().into_owned(), meta.len(), mtime));
+                        }
+                    }
+                }
+            }
+        }
+        files.sort();
+        for (p, len, mt) in files {
+            mix(p.as_bytes());
+            mix(&len.to_le_bytes());
+            mix(&mt.to_le_bytes());
+        }
+    }
+    Ok(hash)
+}
+
+fn bake_static_asset(asset: Asset) -> Result<BakedStaticMesh> {
+    let globals = &asset.skeleton.rest_global;
+    let mut matrices = Vec::with_capacity(globals.len());
+    let mut normals = Vec::with_capacity(globals.len());
+    for (g, b) in globals.iter().zip(&asset.skeleton.source.bones) {
+        let m = *g * b.inverse_bind;
+        let inv_t = m.inverse().transpose();
+        matrices.push(m);
+        normals.push(if inv_t.is_finite() { inv_t } else { m });
+    }
+    let mut vertices = Vec::with_capacity(asset.vertices.len());
+    let mut local_min = Vec3::splat(f32::INFINITY);
+    let mut local_max = Vec3::splat(f32::NEG_INFINITY);
+    for v in &asset.vertices {
+        let mut p = Vec3::ZERO;
+        let mut n = Vec3::ZERO;
+        let mut t = Vec3::ZERO;
+        let base_t = Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
+        for (&j, w) in v.joints.iter().zip(v.weights) {
+            if w > 0.0 {
+                p += matrices[j].transform_point3(v.position) * w;
+                n += normals[j].transform_vector3(v.normal) * w;
+                t += matrices[j].transform_vector3(base_t) * w;
+            }
+        }
+        let n_unit = n.try_normalize().unwrap_or(Vec3::Y);
+        let t_ortho = (t - n_unit * n_unit.dot(t))
+            .try_normalize()
+            .unwrap_or_else(|| {
+                let helper = if n_unit.y.abs() < 0.9 {
+                    Vec3::Y
+                } else {
+                    Vec3::X
+                };
+                n_unit.cross(helper).normalize_or(Vec3::X)
+            });
+        local_min = local_min.min(p);
+        local_max = local_max.max(p);
+        vertices.push(SkinnedVertex {
+            position: p,
+            normal: n_unit,
+            uv: v.uv,
+            tangent: [t_ortho.x, t_ortho.y, t_ortho.z, v.tangent[3]],
+            uv1: v.uv1,
+        });
+    }
+    if !local_min.is_finite() {
+        local_min = Vec3::ZERO;
+        local_max = Vec3::ZERO;
+    }
+    Ok(BakedStaticMesh {
+        asset: Arc::new(asset),
+        vertices: Arc::new(vertices),
+        local_min,
+        local_max,
+    })
+}
+
+fn load_cached(source: &MeshSource) -> Result<Arc<BakedStaticMesh>> {
+    let sig = file_signature(source)?;
+    if let Some(hit) = STATIC_MESH_CACHE
+        .lock()
+        .ok()
+        .and_then(|c| c.get(&sig).cloned())
+    {
+        return Ok(hit);
+    }
+    let asset = import::load(&source.path, &source.options)?;
+    let baked = Arc::new(bake_static_asset(asset)?);
+    if let Ok(mut cache) = STATIC_MESH_CACHE.lock() {
+        if cache.len() >= STATIC_CACHE_ENTRIES {
+            cache.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        if cache.len() < STATIC_CACHE_ENTRIES {
+            cache.insert(sig, baked.clone());
+        }
+    }
+    Ok(baked)
+}
+
+fn hidden_mask(asset: &Asset, hidden: &[String]) -> Result<PartMask> {
+    let mut mask: PartMask = [0; 4];
+    if hidden.is_empty() {
+        return Ok(mask);
+    }
+    for name in hidden {
+        let mut matched = false;
+        for (i, m) in asset.materials.iter().enumerate() {
+            if m.id == *name
+                || m.name.as_deref() == Some(name.as_str())
+                || m.groups.iter().any(|g| g == name)
+            {
+                if i < 256 {
+                    mask[i / 64] |= 1u64 << (i % 64);
+                }
+                matched = true;
+            }
+        }
+        ensure!(matched, "render.static_mesh hidden: unknown part '{name}'");
+    }
+    Ok(mask)
+}
+
+struct StaticEntry {
+    slot: usize,
+    mesh_id: String,
+    baked: Arc<BakedStaticMesh>,
+    cast_shadow: bool,
+    hidden: PartMask,
+    style: Option<Arc<crate::mesh_style::MeshStyle>>,
+    lightmap: Option<Arc<crate::lightmap::MeshLightmap>>,
+}
+
+pub struct StaticMeshSystem {
+    entries: Vec<StaticEntry>,
+}
+
+impl StaticMeshSystem {
+    pub fn assets(&self) -> impl Iterator<Item = (&str, &str, &Arc<Asset>)> {
+        self.entries
+            .iter()
+            .map(|e| (e.mesh_id.as_str(), e.mesh_id.as_str(), &e.baked.asset))
+    }
+
+    pub fn entity_assets<'a>(
+        &'a self,
+        state: &'a RuntimeState,
+    ) -> impl Iterator<Item = (&'a str, &'a str, &'a Arc<Asset>)> {
+        self.entries.iter().map(move |e| {
+            (
+                state.compiled.entities[e.slot].id.as_str(),
+                e.mesh_id.as_str(),
+                &e.baked.asset,
+            )
+        })
+    }
+}
+
+/// Extracts 6 frustum planes `(nx, ny, nz, d)` where `n.dot(p) + d >= 0` is inside.
+pub(crate) fn frustum_planes(view: &RenderView, aspect: f32) -> [Vec4; 6] {
+    let projection = match view.camera.projection {
+        axiom_core::Projection::Perspective { fov_degrees } => Mat4::perspective_rh(
+            fov_degrees.to_radians(),
+            aspect,
+            view.camera.near,
+            view.camera.far,
+        ),
+        axiom_core::Projection::Orthographic { height } => Mat4::orthographic_rh(
+            -height * aspect * 0.5,
+            height * aspect * 0.5,
+            -height * 0.5,
+            height * 0.5,
+            view.camera.near,
+            view.camera.far,
+        ),
+    };
+    let vp = projection * Mat4::look_at_rh(view.eye, view.eye + view.forward, view.up);
+    let r0 = vp.row(0);
+    let r1 = vp.row(1);
+    let r2 = vp.row(2);
+    let r3 = vp.row(3);
+    let mut planes = [
+        r3 + r0, // left
+        r3 - r0, // right
+        r3 + r1, // bottom
+        r3 - r1, // top
+        r2,      // near (wgpu z in [0, 1])
+        r3 - r2, // far
+    ];
+    for p in &mut planes {
+        let len = p.truncate().length();
+        if len > 1e-6 {
+            *p /= len;
+        }
+    }
+    planes
+}
+
+fn transform_aabb(m: Mat4, min: Vec3, max: Vec3) -> (Vec3, Vec3) {
+    let corners = [
+        Vec3::new(min.x, min.y, min.z),
+        Vec3::new(max.x, min.y, min.z),
+        Vec3::new(min.x, max.y, min.z),
+        Vec3::new(max.x, max.y, min.z),
+        Vec3::new(min.x, min.y, max.z),
+        Vec3::new(max.x, min.y, max.z),
+        Vec3::new(min.x, max.y, max.z),
+        Vec3::new(max.x, max.y, max.z),
+    ];
+    let mut wmin = Vec3::splat(f32::INFINITY);
+    let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+    for c in corners {
+        let p = m.transform_point3(c);
+        wmin = wmin.min(p);
+        wmax = wmax.max(p);
+    }
+    (wmin, wmax)
+}
+
+fn aabb_in_frustum(planes: &[Vec4; 6], min: Vec3, max: Vec3) -> bool {
+    for p in planes {
+        let px = if p.x >= 0.0 { max.x } else { min.x };
+        let py = if p.y >= 0.0 { max.y } else { min.y };
+        let pz = if p.z >= 0.0 { max.z } else { min.z };
+        if p.x * px + p.y * py + p.z * pz + p.w < 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+impl RuntimeSystem for StaticMeshSystem {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn checkpoint_supported(&self) -> bool {
+        true
+    }
+    fn step(&mut self, _state: &mut RuntimeState, _input: &ActionMap) {}
+    fn extract(&self, state: &RuntimeState, frame: &mut RenderFrame) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let matrices = state.matrices();
+        // Use a conservative super-ultrawide aspect (3.6, covers 32:9 monitors) for frustum
+        // culling since actual swapchain aspect may be wider than 16:9; never cull visible edges.
+        let view_frustums: Vec<[Vec4; 6]> =
+            frame.views.iter().map(|v| frustum_planes(v, 3.6)).collect();
+        let shadow_center = frame.shadow_center.unwrap_or(Vec3::ZERO);
+        let shadow_r = frame.settings.shadow_extent + 8.0;
+        for entry in &self.entries {
+            if !state.compiled.enabled[entry.slot] {
+                continue;
+            }
+            let model = matrices[entry.slot];
+            if !view_frustums.is_empty() {
+                let (wmin, wmax) =
+                    transform_aabb(model, entry.baked.local_min, entry.baked.local_max);
+                let in_view = view_frustums
+                    .iter()
+                    .any(|planes| aabb_in_frustum(planes, wmin, wmax));
+                let in_shadow = entry.cast_shadow
+                    && wmax.x >= shadow_center.x - shadow_r
+                    && wmin.x <= shadow_center.x + shadow_r
+                    && wmax.z >= shadow_center.z - shadow_r
+                    && wmin.z <= shadow_center.z + shadow_r;
+                let in_probe = frame.probes.iter().any(|sp| {
+                    if let axiom_core::ReflectionProbeSource::Scene { far, .. } = sp.probe.source {
+                        // sqrt(3) * far bounds the far corners of all 6 90-degree capture faces.
+                        let r = far * 1.732_050_8;
+                        wmax.x >= sp.position.x - r
+                            && wmin.x <= sp.position.x + r
+                            && wmax.y >= sp.position.y - r
+                            && wmin.y <= sp.position.y + r
+                            && wmax.z >= sp.position.z - r
+                            && wmin.z <= sp.position.z + r
+                    } else {
+                        false
+                    }
+                });
+                if !in_view && !in_shadow && !in_probe {
+                    continue;
+                }
+            }
+            let e = &state.compiled.entities[entry.slot];
+            frame.meshes.push(MeshFrame {
+                id: e.id.clone(),
+                asset: entry.baked.asset.clone(),
+                vertices: entry.baked.vertices.clone(),
+                model,
+                material: e.material.as_ref().map(|m| m.id.clone()),
+                surface: e.surface,
+                hidden: entry.hidden,
+                style: entry.style.clone(),
+                style_space: [model; 2],
+                cast_shadow: entry.cast_shadow,
+                static_geometry: true,
+                lightmap: entry.lightmap.clone(),
+            });
+        }
+    }
+}
+
+fn ownership_conflict(has: impl Fn(&str) -> bool) -> Option<&'static str> {
+    if !has("core.transform") {
+        Some("render.static_mesh requires core.transform on the same entity")
+    } else if has("render.mesh") {
+        Some("render.static_mesh cannot share an entity with render.mesh")
+    } else if has("render.geometry") {
+        Some("render.static_mesh cannot share an entity with render.geometry")
+    } else if has("animation.player") {
+        Some("render.static_mesh cannot share an entity with animation.player")
+    } else {
+        None
+    }
+}
+
+fn validate_world(w: &World) -> Result<()> {
+    let lib: Option<MeshLibrary> = w
+        .resources
+        .get(LIBRARY)
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?;
+    if let Some(l) = &lib {
+        l.validate()?;
+    }
+    let mut count = 0usize;
+    for e in &w.entities {
+        let prefab = e.prefab.as_ref().and_then(|id| w.prefabs.get(id));
+        let has = |k: &str| {
+            e.components.contains_key(k) || prefab.is_some_and(|p| p.components.contains_key(k))
+        };
+        if !has(COMPONENT) {
+            continue;
+        }
+        count += 1;
+        if let Some(problem) = ownership_conflict(has) {
+            return Err(axiom_core::Diagnostic::error(
+                "static_mesh_ownership",
+                format!(
+                    "/entities/@{}/components/{COMPONENT}",
+                    axiom_core::local::escape(&e.id)
+                ),
+                problem,
+            ));
+        }
+        let val = e
+            .components
+            .get(COMPONENT)
+            .or_else(|| prefab.and_then(|p| p.components.get(COMPONENT)))
+            .unwrap();
+        let cfg: StaticMesh = serde_json::from_value(val.clone())?;
+        cfg.validate()?;
+        let has_mesh = lib
+            .as_ref()
+            .is_some_and(|l| l.meshes.contains_key(&cfg.mesh));
+        if !has_mesh {
+            return Err(axiom_core::Diagnostic::error(
+                "missing_static_mesh",
+                format!(
+                    "/entities/@{}/components/{COMPONENT}/mesh",
+                    axiom_core::local::escape(&e.id)
+                ),
+                format!("unknown mesh '{}' in {LIBRARY}", cfg.mesh),
+            ));
+        }
+    }
+    if count > 0 {
+        ensure!(
+            count <= MAX_STATIC_ENTITIES,
+            "render.static_mesh entity budget exceeded ({count} > {MAX_STATIC_ENTITIES})"
+        );
+        ensure!(
+            w.systems.iter().any(|s| s == SYSTEM),
+            "render.static_mesh requires system '{SYSTEM}' in world.systems"
+        );
+    }
+    Ok(())
+}
+
+fn resolve_package_paths(root: &Path, w: &mut World) -> Result<()> {
+    let Some(val) = w.resources.get_mut(LIBRARY) else {
+        return Ok(());
+    };
+    let mut lib: MeshLibrary = serde_json::from_value(val.clone())?;
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    for (id, src) in &mut lib.meshes {
+        if src.external || src.path.is_absolute() {
+            continue;
+        }
+        let joined = canonical_root.join(&src.path);
+        let canon = joined
+            .canonicalize()
+            .with_context(|| format!("{LIBRARY}/meshes/{id}: missing {}", src.path.display()))?;
+        ensure!(
+            canon.starts_with(&canonical_root),
+            "{LIBRARY}/meshes/{id}: path '{}' escapes package root",
+            src.path.display()
+        );
+        src.path = canon;
+    }
+    *val = serde_json::to_value(lib)?;
+    Ok(())
+}
+
+pub fn register(r: &mut RuntimeRegistry) {
+    r.authoring.world_validators.push(validate_world);
+    r.authoring.package_resolvers.push(resolve_package_paths);
+    r.authoring.resource_mergers.insert(LIBRARY.into(), |a, b| {
+        axiom_core::package::merge_resource(a, b, &["meshes"], &[])
+    });
+    r.authoring.resource(
+        LIBRARY,
+        "render",
+        json!({
+            "meshes": "id -> {path: relative .glb/.gltf path, external?: bool, options?: ImportOptions}; up to 128 static meshes",
+            "note": "First-class unskinned GLB/glTF asset library; does not share animation.player quota and supports full mesh/material hot reload"
+        }),
+        |v| serde_json::from_value::<MeshLibrary>(v.clone())?.validate(),
+    );
+    r.authoring.component(
+        COMPONENT,
+        "render",
+        json!({
+            "mesh": "mesh ID in render.mesh_library",
+            "cast_shadow": "optional bool (default true)",
+            "hidden": "optional array of material/mesh/node group names to hide",
+            "tags": "optional array of semantic tags (up to 32)"
+        }),
+        |v| serde_json::from_value::<StaticMesh>(v.clone())?.validate(),
+    );
+    r.authoring.systems.insert(
+        SYSTEM.into(),
+        SystemDescriptor {
+            id: SYSTEM.into(),
+            capability: "render".into(),
+            phase: 6,
+            reads: vec![COMPONENT.into(), "core.transform".into()],
+            writes: vec![],
+            after: vec![],
+        },
+    );
+    r.authoring.topics.insert(
+        "static_mesh".into(),
+        json!({
+            "resource": LIBRARY,
+            "component": COMPONENT,
+            "system": SYSTEM,
+            "limits": {"library_meshes": MAX_LIBRARY_MESHES, "entities": MAX_STATIC_ENTITIES, "scene_vertices": MAX_SCENE_STATIC_VERTICES},
+            "features": ["multi-submesh PBR", "zero CPU skinning", "static AABB frustum culling", "unrestricted node/material hot reload", "render.surface / render.material / render.toon / render.outline / render.decal compatible"]
+        }),
+    );
+    r.factories.insert(SYSTEM.into(), |state| {
+        let lib: MeshLibrary = match state.compiled.source.resources.get(LIBRARY) {
+            Some(v) => serde_json::from_value(v.clone())?,
+            None => MeshLibrary::default(),
+        };
+        lib.validate()?;
+        let mut loaded: BTreeMap<String, Arc<BakedStaticMesh>> = BTreeMap::new();
+        let mut total_verts = 0usize;
+        for (id, src) in &lib.meshes {
+            let baked = load_cached(src)
+                .with_context(|| format!("load static mesh '{id}' ({})", src.path.display()))?;
+            total_verts += baked.asset.vertices.len();
+            ensure!(
+                total_verts <= MAX_SCENE_STATIC_VERTICES,
+                "static mesh vertex budget exceeded ({total_verts} > {MAX_SCENE_STATIC_VERTICES})"
+            );
+            loaded.insert(id.clone(), baked);
+        }
+        let atlases = crate::lightmap::Atlases::of(state)?;
+        let mut entries = vec![];
+        for (slot, e) in state.compiled.entities.iter().enumerate() {
+            let Some(raw) = e.components.get(COMPONENT) else {
+                continue;
+            };
+            let cfg: StaticMesh = serde_json::from_value(raw.clone())?;
+            let baked = loaded
+                .get(&cfg.mesh)
+                .with_context(|| format!("missing static mesh '{}'", cfg.mesh))?
+                .clone();
+            let hidden = hidden_mask(&baked.asset, &cfg.hidden)?;
+            let style = crate::mesh_style::prepare(state, slot, &baked.asset)?;
+            entries.push(StaticEntry {
+                slot,
+                mesh_id: cfg.mesh,
+                baked,
+                cast_shadow: cfg.cast_shadow,
+                hidden,
+                style,
+                lightmap: atlases.for_slot(state, slot)?,
+            });
+        }
+        Ok(Box::new(StaticMeshSystem { entries }))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::WorldRuntime;
+    use axiom_core::{Camera, Entity, Scene, Transform, World};
+
+    #[test]
+    fn static_mesh_extracts_culls_and_supports_camera_override_debug_and_scene_env() {
+        let glb = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../content/animation/rigify.glb");
+        let mut world = World::empty("test");
+        world.capabilities.insert("render".into(), 1);
+        world.capabilities.insert("camera".into(), 1);
+        world.capabilities.insert("debug".into(), 1);
+        world.systems.push(SYSTEM.into());
+        world.resources.insert(
+            LIBRARY.into(),
+            json!({
+                "meshes": {
+                    "prop": { "path": glb }
+                }
+            }),
+        );
+        world.resources.insert(
+            "render.environment".into(),
+            json!({
+                "fog": { "color": [0.1, 0.1, 0.1], "density": 0.01 }
+            }),
+        );
+        world.scenes.push(Scene {
+            id: "cave".into(),
+            active: false,
+            entities: vec!["prop_far".into()],
+            environment: Some(
+                serde_json::from_value(json!({
+                    "fog": { "color": [0.6, 0.1, 0.1], "density": 0.05 }
+                }))
+                .unwrap(),
+            ),
+            shadow_extent: Some(12.0),
+            exclusive_group: None,
+        });
+        let mut cam_e = Entity::new("cam");
+        cam_e.components.insert(
+            "core.transform".into(),
+            json!(Transform {
+                position: [0.0, 1.5, 6.0],
+                ..Transform::default()
+            }),
+        );
+        cam_e
+            .components
+            .insert("render.camera".into(), json!(Camera::perspective()));
+        let mut prop_near = Entity::new("prop_near");
+        prop_near.components.insert(
+            "core.transform".into(),
+            json!(Transform {
+                position: [0.0, 0.0, 0.0],
+                ..Transform::default()
+            }),
+        );
+        prop_near.components.insert(
+            COMPONENT.into(),
+            json!({ "mesh": "prop", "cast_shadow": true }),
+        );
+        let mut prop_far = Entity::new("prop_far");
+        prop_far.components.insert(
+            "core.transform".into(),
+            json!(Transform {
+                position: [0.0, 0.0, 150.0],
+                ..Transform::default()
+            }),
+        );
+        prop_far.components.insert(
+            COMPONENT.into(),
+            json!({ "mesh": "prop", "cast_shadow": false }),
+        );
+        world.entities = vec![cam_e, prop_near, prop_far];
+
+        let mut rt = WorldRuntime::new(&world, 1, crate::installed_registry()).unwrap();
+        // Near static mesh renders; cave scene is inactive so prop_far is disabled.
+        let frame0 = rt.render_frame();
+        assert_eq!(frame0.meshes.len(), 1);
+        assert_eq!(frame0.meshes[0].id, "prop_near");
+        assert!((frame0.environment.fog.unwrap().density - 0.01).abs() < 1e-4);
+
+        // Activate cave scene -> per-scene environment + shadow_extent kick in;
+        // prop_far is behind the camera (z = 150 vs cam at z = 6 looking -Z) and has cast_shadow=false so it frustum-culls!
+        rt.set_active_scenes(Some(&["cave".into()]));
+        let frame1 = rt.render_frame();
+        assert!((frame1.environment.fog.unwrap().density - 0.05).abs() < 1e-4);
+        assert!((frame1.settings.shadow_extent - 12.0).abs() < 1e-4);
+        assert_eq!(
+            frame1.meshes.len(),
+            1,
+            "behind-camera non-shadow-casting static mesh must be frustum-culled"
+        );
+
+        // Engine-level camera.override + debug.overlay + render.set_environment runtime actions.
+        rt.command(&axiom_core::gameplay::RuntimeCommand::Call {
+            capability: "camera".into(),
+            action: "override".into(),
+            args: json!({"eye": [2.0, 3.0, 5.0], "target": [0.0, 1.0, 0.0], "fov_y_degrees": 45.0}),
+        })
+        .unwrap();
+        rt.command(&axiom_core::gameplay::RuntimeCommand::Call {
+            capability: "debug".into(),
+            action: "overlay".into(),
+            args: json!({"shading": "normals", "colliders": true}),
+        })
+        .unwrap();
+        rt.command(&axiom_core::gameplay::RuntimeCommand::Call {
+            capability: "render".into(),
+            action: "set_environment".into(),
+            args: json!({"fog": {"color": [0.2, 0.4, 0.6], "density": 0.03}, "fade_seconds": 0.0}),
+        })
+        .unwrap();
+        let frame2 = rt.render_frame();
+        assert!((frame2.views[0].eye - Vec3::new(2.0, 3.0, 5.0)).length() < 1e-4);
+        assert_eq!(
+            frame2.debug_overlay.shading,
+            crate::presentation::DebugShading::Normals
+        );
+        assert!(frame2.debug_overlay.colliders);
+        assert!((frame2.environment.fog.unwrap().density - 0.03).abs() < 1e-4);
+
+        // camera.override rejects non-finite f32, identical eye/target, and bad near/far.
+        for bad in [
+            json!({"eye": [1e300, 0.0, 0.0], "target": [0.0, 0.0, 0.0]}),
+            json!({"eye": [1.0, 1.0, 1.0], "target": [1.0, 1.0, 1.0]}),
+            json!({"eye": [0.0, 1.0, 5.0], "target": [0.0, 1.0, 0.0], "near": 0.0}),
+            json!({"eye": [0.0, 1.0, 5.0], "target": [0.0, 1.0, 0.0], "near": 5.0, "far": 2.0}),
+        ] {
+            let res = rt.command(&axiom_core::gameplay::RuntimeCommand::Call {
+                capability: "camera".into(),
+                action: "override".into(),
+                args: bad.clone(),
+            });
+            assert!(res.is_err(), "expected camera.override to reject {bad}");
+        }
+    }
+
+    #[test]
+    fn runtime_scene_exclusive_group_and_lighting_budget_warnings() {
+        let mut world = World::empty("scene_groups");
+        world.capabilities.insert("render".into(), 1);
+        let mk_pt = |id: &str| {
+            let mut e = Entity::new(id);
+            e.components
+                .insert("core.transform".into(), json!(Transform::default()));
+            e.components.insert(
+                "render.light".into(),
+                json!({"kind": "point", "range": 10.0, "shadows": true}),
+            );
+            e
+        };
+        world.entities = vec![mk_pt("l1"), mk_pt("l2"), mk_pt("l3")];
+        world.scenes = vec![
+            Scene {
+                id: "s1".into(),
+                entities: vec!["l1".into()],
+                active: true,
+                environment: None,
+                shadow_extent: None,
+                exclusive_group: Some("region".into()),
+            },
+            Scene {
+                id: "s2".into(),
+                entities: vec!["l2".into()],
+                active: false,
+                environment: None,
+                shadow_extent: None,
+                exclusive_group: Some("region".into()),
+            },
+            Scene {
+                id: "s3".into(),
+                entities: vec!["l3".into()],
+                active: false,
+                environment: None,
+                shadow_extent: None,
+                exclusive_group: None,
+            },
+        ];
+        let mut rt = WorldRuntime::new(&world, 1, crate::installed_registry()).unwrap();
+        assert!(rt.active_lighting_budget_warnings().is_empty());
+
+        // Requesting both mutually-exclusive scenes s1 and s2 keeps only the latter (s2) active -> 1 point shadow, 0 warnings!
+        rt.set_active_scenes(Some(&["s1".into(), "s2".into()]));
+        assert!(!rt.state.compiled.enabled[0]);
+        assert!(rt.state.compiled.enabled[1]);
+        assert!(rt.active_lighting_budget_warnings().is_empty());
+
+        // Activating non-exclusive s3 alongside s2 produces 2 active point shadows -> surfaced as a runtime warning!
+        rt.set_active_scenes(Some(&["s2".into(), "s3".into()]));
+        let warns = rt.active_lighting_budget_warnings();
+        assert!(
+            warns.iter().any(|w| w.contains("point shadow budget")),
+            "{warns:?}"
+        );
+    }
+}

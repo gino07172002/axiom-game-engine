@@ -1,0 +1,50 @@
+{
+  "schema_version": 2,
+  "id": "lightmap-lab",
+  "title": "Lightmap Lab / Baked Indirect (UV1)",
+  "capabilities": {"core": 1, "render": 1},
+  "systems": ["geometry.prepare", "static_mesh.prepare"],
+  "resources": {
+    "render.lightmaps": {"maps": {"room": {"path": "lightmaps/room.hdr"}}},
+    "render.mesh_library": {"meshes": {"panel": {"path": "panel.glb"}}},
+    "render.environment": {"ambient": {"mode": "color", "color": [0.35, 0.35, 0.35], "intensity": 1}}
+  },
+  "entities": [
+    {"id":"floor/left","label":"Floor, left half of the atlas (render.geometry)","components":{
+      "core.transform":{"position":[-2,0,0],"scale":[2,1,4]},
+      "render.geometry":{"shape":"plane","segments":8,"rings":8},
+      "render.lightmap":{"map":"room","scale_offset":[0.5,1,0,0]}
+    }},
+    {"id":"floor/right","label":"Floor, right half of the atlas (render.geometry)","components":{
+      "core.transform":{"position":[2,0,0],"scale":[2,1,4]},
+      "render.geometry":{"shape":"plane","segments":8,"rings":8},
+      "render.lightmap":{"map":"room","scale_offset":[0.5,1,0.5,0]}
+    }},
+    {"id":"floor/control","label":"Control floor without a lightmap (ambient only)","components":{
+      "core.transform":{"position":[7,0,0],"scale":[2,1,4]},
+      "render.geometry":{"shape":"plane","segments":8,"rings":8}
+    }},
+    {"id":"panel/left","label":"Shared GLB panel, atlas left half (TEXCOORD_1)","components":{
+      "core.transform":{"position":[-2,1,-4.2],"scale":[2,1,1]},
+      "render.static_mesh":{"mesh":"panel"},
+      "render.lightmap":{"map":"room","scale_offset":[0.5,1,0,0]}
+    }},
+    {"id":"panel/right","label":"Shared GLB panel, atlas right half (TEXCOORD_1)","components":{
+      "core.transform":{"position":[2,1,-4.2],"scale":[2,1,1]},
+      "render.static_mesh":{"mesh":"panel"},
+      "render.lightmap":{"map":"room","scale_offset":[0.5,1,0.5,0]}
+    }},
+    {"id":"ball","label":"Dynamic sphere (no lightmap)","components":{
+      "core.transform":{"position":[0,0.6,0],"scale":[0.6,0.6,0.6]},
+      "render.geometry":{"shape":"sphere","segments":32,"rings":20}
+    }},
+    {"id":"sun","label":"Directional light (stays dynamic)","components":{
+      "core.transform":{"position":[0,8,0],"rotation":[-0.5,0.3,0.1,0.8062258]},
+      "render.light":{"kind":"directional","color":[1,0.96,0.9],"intensity":0.5,"shadows":true}
+    }},
+    {"id":"camera","components":{
+      "core.transform":{"position":[1.5,7,10],"rotation":[-0.3007058,0,0,0.9537170]},
+      "render.camera":{"projection":{"kind":"perspective","fov_degrees":60},"near":0.1,"far":100,"viewport":[0,0,1,1],"active":true}
+    }}
+  ]
+}

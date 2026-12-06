@@ -217,8 +217,8 @@ EDIT (any number, atomic):
                                   the command {kind:setting,key,value}; kept in the player's settings file, observe settings)
   sky gradient|procedural|none    render.environment sky preset (+ ambient mode sky when no ambient);
                                   none removes the sky and a sky ambient (World ▸ Sky)
-  post antialiasing none|fxaa | post hdr|bloom on|off | post exposure|threshold|intensity|radius V | post none
-                                  render.environment.post: FXAA, HDR + ACES tone map, bloom (World ▸ POST)
+  post antialiasing none|fxaa | post hdr|bloom|ssao on|off | post exposure|threshold|intensity|radius|ssao_intensity|ssao_radius|ssao_bias|ssao_power V | post none
+                                  render.environment.post: FXAA, HDR + ACES tone map, bloom, SSAO (World ▸ POST)
   Later statements see earlier ones (create cube; create cube -> cube, cube/2).
 SEL: enemy/7 | enemy/* | entities[tag=enemy,has=core.health,id=boss*] | prefabs | resources[id=x]
   collections: entities resources prefabs scenes nodes choices rules widgets variables
@@ -1521,7 +1521,7 @@ fn parse(tokens: &[String]) -> Result<Statement> {
         "post" => {
             ensure!(
                 tokens.len() == 3 || (tokens.len() == 2 && tokens[1] == "none"),
-                "use: post antialiasing none|fxaa | post hdr|bloom on|off | post exposure|threshold|intensity|radius V | post none"
+                "use: post antialiasing none|fxaa | post hdr|bloom|ssao on|off | post exposure|threshold|intensity|radius|ssao_intensity|ssao_radius|ssao_bias|ssao_power V | post none"
             );
             Statement::Post(arg(1)?.clone(), tokens.get(2).cloned().unwrap_or_default())
         }
@@ -2651,6 +2651,36 @@ fn edit_summary(result: &Value, preview: bool) -> String {
 
 fn lines(text: String) -> Value {
     json!({"ok":true,"format":"lines","text":text})
+}
+
+/// Returns `Some(rev)` if `text` is a single valid ACL `undo REV` script (matching [`run`]
+/// grammar), allowing interactive consoles to pre-validate cold package assets off the frame thread.
+pub fn undo_target(text: &str) -> Option<i64> {
+    if text.len() > 65536 {
+        return None;
+    }
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut found = None;
+    let mut count = 0usize;
+    for raw in text.lines() {
+        if raw.trim_start().starts_with('#') {
+            continue;
+        }
+        for line in statements_in(raw).into_iter().map(str::trim) {
+            if line.is_empty() {
+                continue;
+            }
+            count += 1;
+            if count > 1 {
+                return None;
+            }
+            let tokens = tokenize(line).ok()?;
+            if let Statement::Undo(rev) = parse(&tokens).ok()? {
+                found = Some(rev);
+            }
+        }
+    }
+    found
 }
 
 pub fn run(

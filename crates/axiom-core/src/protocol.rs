@@ -212,6 +212,8 @@ pub enum Scope {
     Components,
     Resources,
     Systems,
+    /// Tagged `render.mesh` parts with world-space AABBs and top-surface anchors.
+    Parts,
 }
 
 /// Every `CoreEdit` kind, as `schema edits` lists it (a contract test compares it with the
@@ -342,7 +344,7 @@ pub enum CoreEdit {
         relation: Relation,
     },
     PutScene {
-        scene: Scene,
+        scene: Box<Scene>,
     },
     SetSystems {
         systems: Vec<String>,
@@ -563,6 +565,7 @@ impl Edit {
                 ensure!(w.relations.len() != n, "relation not found");
             }
             Self::Core(CoreEdit::PutScene { scene }) => {
+                let scene = *scene;
                 if let Some(old) = w.scenes.iter_mut().find(|s| s.id == scene.id) {
                     *old = scene;
                 } else {

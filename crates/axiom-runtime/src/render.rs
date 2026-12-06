@@ -8,7 +8,7 @@ use winit::{dpi::PhysicalSize, window::Window};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Vertex {
+pub(crate) struct Vertex {
     position: [f32; 3],
     normal: [f32; 3],
 }
@@ -37,19 +37,19 @@ const _: () = assert!(GLOBALS_SIZE <= GLOBALS_STRIDE as u64);
 const LIGHT_VP_OFFSET: u64 = std::mem::offset_of!(Globals, light_vp) as u64;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Globals {
-    view_proj: [[f32; 4]; 4],
-    light_vp: [[f32; 4]; 4],
-    eye_time: [f32; 4],
-    accent: [f32; 4],
-    lights: [crate::lighting::GpuLocalLight; crate::lighting::GPU_LOCAL_LIGHTS],
-    view_params: [f32; 4],
-    suns: [crate::lighting::GpuSun; crate::lighting::GPU_SUNS],
-    ambient: [[f32; 4]; 3],
-    fog: [f32; 4],
-    inv_view_proj: [[f32; 4]; 4],
-    sky: [[f32; 4]; 4],
-    sky_viewport: [f32; 4],
+pub(crate) struct Globals {
+    pub(crate) view_proj: [[f32; 4]; 4],
+    pub(crate) light_vp: [[f32; 4]; 4],
+    pub(crate) eye_time: [f32; 4],
+    pub(crate) accent: [f32; 4],
+    pub(crate) lights: [crate::lighting::GpuLocalLight; crate::lighting::GPU_LOCAL_LIGHTS],
+    pub(crate) view_params: [f32; 4],
+    pub(crate) suns: [crate::lighting::GpuSun; crate::lighting::GPU_SUNS],
+    pub(crate) ambient: [[f32; 4]; 3],
+    pub(crate) fog: [f32; 4],
+    pub(crate) inv_view_proj: [[f32; 4]; 4],
+    pub(crate) sky: [[f32; 4]; 4],
+    pub(crate) sky_viewport: [f32; 4],
 }
 
 /// Draw commands the last `Renderer::render` recorded, counted on the CPU while recording (no
@@ -60,6 +60,8 @@ pub struct FrameStats {
     pub draw_calls: u32,
     pub triangles: u64,
     pub ui_draw_calls: u32,
+    pub local_lights_dropped: usize,
+    pub local_lights_culled: usize,
 }
 impl FrameStats {
     pub(crate) fn add(&mut self, calls: u32, triangles: u64) {
@@ -94,16 +96,20 @@ pub struct Renderer {
     scene_layout: wgpu::BindGroupLayout,
     shadow_sampler: wgpu::Sampler,
     local_shadows: crate::shadow_local::LocalShadowGpu,
+    ibl: crate::ibl::IblGpu,
     shadow_bind: wgpu::BindGroup,
     vertices: wgpu::Buffer,
     instances: wgpu::Buffer,
     depth: wgpu::TextureView,
+    depth_epoch: u64,
     shadow: wgpu::TextureView,
     can_capture: bool,
     vfx: crate::vfx_gpu::VfxGpu,
     post: crate::postfx_gpu::PostGpu,
     /// `render.environment.post`: HDR target, bloom, tone map and FXAA passes.
     pub(crate) finish: crate::hdr::Finish,
+    /// `render.environment.post.ssao`: depth-based screen-space ambient occlusion.
+    ssao: crate::ssao::SsaoGpu,
     /// Layout and module of the cube / sky pipelines, kept to build their HDR variants, and
     /// those variants (`scene_color_pipelines` for `hdr::HDR_FORMAT`, built on first use).
     pipeline_layout: wgpu::PipelineLayout,
@@ -135,6 +141,146 @@ pub struct Renderer {
     /// returns it once the asynchronous map completes. Cleared when the copy is recorded.
     pub grab: bool,
     grab_readback: Option<Readback>,
+    /// True if GPU supports `POLYGON_MODE_LINE` for hardware wireframe inspection (G-09).
+    polygon_mode_line: bool,
+    /// Lazily created LDR wireframe cube pipeline when `POLYGON_MODE_LINE` is supported;
+    /// `wireframe_cube_hdr` and `debug_line_hdr` are built off-thread by `PostBuild`.
+    wireframe_cube: Option<wgpu::RenderPipeline>,
+    wireframe_cube_hdr: Option<wgpu::RenderPipeline>,
+    debug_line_hdr: Option<wgpu::RenderPipeline>,
+    /// Lazily created 3D debug line overlay vertex buffer and LDR pipeline (G-09).
+    debug_lines_gpu: Option<DebugLineGpu>,
+}
+
+const MAX_DEBUG_LINE_VERTS: usize = 65_536;
+struct DebugLineGpu {
+    pipeline_ldr: Option<wgpu::RenderPipeline>,
+    buffer: wgpu::Buffer,
+}
+impl DebugLineGpu {
+    fn new(device: &wgpu::Device) -> Self {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("debug line vertices"),
+            size: (MAX_DEBUG_LINE_VERTS * std::mem::size_of::<crate::presentation::DebugVertex>())
+                as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            pipeline_ldr: None,
+            buffer,
+        }
+    }
+
+    fn ensure_ldr(
+        &mut self,
+        device: &wgpu::Device,
+        scene_layout: &wgpu::BindGroupLayout,
+        ldr_format: wgpu::TextureFormat,
+    ) -> &wgpu::RenderPipeline {
+        self.pipeline_ldr
+            .get_or_insert_with(|| debug_line_pipeline(device, scene_layout, ldr_format))
+    }
+}
+
+/// 3D debug-line overlay pipeline for `format` (`hdr_build` calls this for `HDR_FORMAT` off-thread).
+pub(crate) fn debug_line_pipeline(
+    device: &wgpu::Device,
+    scene_layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("debug lines"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("debug_line.wgsl").into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("debug line layout"),
+        bind_group_layouts: &[scene_layout],
+        push_constant_ranges: &[],
+    });
+    const ATTRS: [wgpu::VertexAttribute; 2] =
+        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("debug line pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_debug_line"),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<crate::presentation::DebugVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &ATTRS,
+            }],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_debug_line"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::LineList,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview: None,
+        cache: None,
+    })
+}
+
+pub(crate) fn cube_wireframe_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("cube wireframe"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            buffers: &cube_vertex_layouts(),
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            polygon_mode: wgpu::PolygonMode::Line,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview: None,
+        cache: None,
+    })
 }
 
 /// A grabbed frame being mapped for reading.
@@ -151,7 +297,12 @@ struct Readback {
 impl Renderer {
     pub async fn new(window: Arc<Window>) -> Result<Self> {
         let size = window.inner_size();
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        // Restrict to primary thread-safe GPU backends (Vulkan / DX12 / Metal / WebGPU); exclude
+        // single-context OpenGL/WGL whose 1s global context lock conflicts with background builds.
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..Default::default()
+        });
         let surface = instance.create_surface(window)?;
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -166,18 +317,27 @@ impl Renderer {
         let timestamp_query_supported =
             adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let timing_features = crate::gpu_timing::GpuTimer::features(adapter.features());
+        let polygon_mode_line = adapter
+            .features()
+            .contains(wgpu::Features::POLYGON_MODE_LINE);
+        let optional_features = if polygon_mode_line {
+            wgpu::Features::POLYGON_MODE_LINE
+        } else {
+            wgpu::Features::empty()
+        };
         let gpu = format!("{} / {:?}", info.name, info.backend);
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("axiom device"),
-                    required_features: timing_features,
+                    required_features: timing_features | optional_features,
                     required_limits: wgpu::Limits::default(),
                     memory_hints: wgpu::MemoryHints::Performance,
                 },
                 None,
             )
             .await?;
+        crate::hdr_build::install_error_handler(&device);
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
@@ -217,9 +377,9 @@ impl Renderer {
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera globals"),
-            // Camera slots, then one slot per local shadow face (only its light_vp is used).
+            // Camera slots, then local shadow faces, then reflection probe cubemap capture faces.
             size: u64::from(GLOBALS_STRIDE)
-                * (axiom_core::MAX_CAMERAS + crate::shadow_local::FACES) as u64,
+                * (crate::ibl::CAPTURE_SLOT_BASE + crate::ibl::CAPTURE_FACE_SLOTS) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -234,32 +394,8 @@ impl Renderer {
             count: None,
         };
         let local_shadows = crate::shadow_local::LocalShadowGpu::new(&device);
-        let [local3, local4, local5] = crate::shadow_local::LocalShadowGpu::layout_entries();
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("scene bindings"),
-            entries: &[
-                uniform_entry,
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
-                local3,
-                local4,
-                local5,
-            ],
-        });
+        let ibl = crate::ibl::IblGpu::new(&device);
+        let layout = scene_bind_layout(&device);
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shadow uniform only"),
             entries: &[uniform_entry],
@@ -271,6 +407,7 @@ impl Renderer {
             &shadow,
             &sampler,
             &local_shadows,
+            &ibl,
         );
         let shadow_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow bind"),
@@ -354,17 +491,21 @@ impl Renderer {
             &shadow,
             &sampler,
             &local_shadows,
+            &ibl,
         );
-        let shaders = crate::shader_gpu::ShaderGpu::new(&device, format, &layout, meshes.layouts());
+        let shaders =
+            crate::shader_gpu::ShaderGpu::new(&device, &queue, format, &layout, meshes.layouts());
         let vfx = crate::vfx_gpu::VfxGpu::new(&device, format, &uniform, &depth);
         let post =
             crate::postfx_gpu::PostGpu::new(&device, format, config.width, config.height, &depth);
         let finish = crate::hdr::Finish::new(&device, format);
+        let ssao = crate::ssao::SsaoGpu::new(&device, format);
         Ok(Self {
             surface,
             vfx,
             post,
             finish,
+            ssao,
             pipeline_layout,
             scene_shader: shader,
             hdr_scene: None,
@@ -389,10 +530,12 @@ impl Renderer {
             scene_layout: layout,
             shadow_sampler: sampler,
             local_shadows,
+            ibl,
             shadow_bind,
             vertices,
             instances,
             depth,
+            depth_epoch: 1,
             shadow,
             can_capture,
             meshes,
@@ -405,6 +548,11 @@ impl Renderer {
             unlit_view: None,
             grab: false,
             grab_readback: None,
+            polygon_mode_line,
+            wireframe_cube: None,
+            wireframe_cube_hdr: None,
+            debug_line_hdr: None,
+            debug_lines_gpu: None,
         })
     }
 
@@ -519,6 +667,7 @@ impl Renderer {
             &self.shadow,
             &self.shadow_sampler,
             &self.local_shadows,
+            &self.ibl,
         );
         self.meshes.rebind_camera(
             &self.device,
@@ -526,6 +675,7 @@ impl Renderer {
             &self.shadow,
             &self.shadow_sampler,
             &self.local_shadows,
+            &self.ibl,
         );
     }
 
@@ -554,55 +704,149 @@ impl Renderer {
         self.config.height = size.height;
         self.surface.configure(&self.device, &self.config);
         self.depth = depth_view(&self.device, size.width, size.height, "scene depth", true);
+        self.depth_epoch = self.depth_epoch.wrapping_add(1);
         self.vfx.resize(&self.device, &self.uniform, &self.depth);
         self.post
             .resize(&self.device, size.width, size.height, &self.depth);
     }
 
-    /// What `requested` needs that is not installed yet (`hdr_build`). No allocation when the
-    /// active material programs are already prepared for HDR.
+    /// What `requested` (and any active `source: scene` reflection probes) need that is not
+    /// installed yet (`hdr_build`). Owned solely by `PostBuild` so Post and IBL never compile
+    /// duplicate HDR variants or ping-pong failure latches.
     fn post_need(
         &self,
         requested: &crate::hdr::Settings,
+        need_scene_capture: bool,
         book: &Arc<crate::shader::Prepared>,
     ) -> crate::hdr_build::Need {
-        let hdr_built = self.hdr_scene.is_some() && self.meshes.has_hdr() && self.vfx.has_hdr();
-        let programs = if requested.hdr.is_some() && !self.shaders.prepared_hdr_for(book) {
-            self.shaders.missing_hdr(book)
+        let programs = if requested.hdr.is_some() {
+            if self.shaders.prepared_hdr_for(book) {
+                vec![]
+            } else {
+                self.shaders.missing_hdr(book)
+            }
+        } else if need_scene_capture && self.shaders.has_missing_hdr_used(book) {
+            self.shaders.missing_hdr_used(book)
         } else {
             vec![]
         };
-        crate::hdr_build::need(requested, self.finish.has_pipelines(), hdr_built, programs)
+        crate::hdr_build::need(
+            requested,
+            need_scene_capture,
+            self.finish.has_pipelines(),
+            self.ssao.has_pipelines(),
+            self.hdr_scene.is_some(),
+            self.meshes.has_hdr(),
+            self.vfx.has_hdr(),
+            programs,
+        )
+    }
+
+    fn post_build_inputs(&self, need: &crate::hdr_build::Need) -> crate::hdr_build::Inputs {
+        crate::hdr_build::Inputs {
+            device: self.device.clone(),
+            post: need.post.then(|| self.finish.post_inputs()),
+            ssao: need.ssao.then(|| self.ssao.inputs()),
+            scene: (need.hdr_scene && self.hdr_scene.is_none()).then(|| {
+                (
+                    self.pipeline_layout.clone(),
+                    self.scene_shader.clone(),
+                    self.scene_layout.clone(),
+                    self.polygon_mode_line,
+                )
+            }),
+            mesh: (need.hdr_mesh && !self.meshes.has_hdr())
+                .then(|| self.meshes.hdr_inputs(self.polygon_mode_line)),
+            vfx: (need.hdr_vfx && !self.vfx.has_hdr()).then(|| self.vfx.hdr_inputs()),
+            compiler: self.shaders.compiler(),
+            programs: need.programs.clone(),
+        }
     }
 
     fn spawn_post_build(&mut self, need: crate::hdr_build::Need) {
-        let inputs = crate::hdr_build::Inputs {
-            device: self.device.clone(),
-            post: need.post.then(|| self.finish.post_inputs()),
-            scene: (need.hdr && self.hdr_scene.is_none())
-                .then(|| (self.pipeline_layout.clone(), self.scene_shader.clone())),
-            mesh: (need.hdr && !self.meshes.has_hdr()).then(|| self.meshes.hdr_inputs()),
-            vfx: (need.hdr && !self.vfx.has_hdr()).then(|| self.vfx.hdr_inputs()),
-            compiler: self.shaders.compiler(),
-            programs: need.programs.clone(),
-        };
+        let inputs = self.post_build_inputs(&need);
         self.post_build.spawn(need, inputs);
     }
 
-    fn install_post_build(&mut self, built: crate::hdr_build::Built) {
+    fn record_post_build_frame(
+        &mut self,
+        render_started: std::time::Instant,
+        started_build: bool,
+        installed_build: bool,
+    ) {
+        // Main-thread work of this render (the swapchain acquire wait is GPU pacing, not work).
+        let ms = render_started
+            .elapsed()
+            .saturating_sub(self.last_acquire)
+            .as_secs_f64()
+            * 1000.0;
+        if started_build {
+            self.post_build.request_frame_ms = ms;
+            self.post_build.before_frame_ms = self.post_build.last_frame_ms;
+        }
+        if installed_build {
+            self.post_build.install_frame_ms = ms;
+        }
+        self.post_build.last_frame_ms = ms;
+    }
+
+    fn install_post_build(
+        &mut self,
+        book: &crate::shader::Prepared,
+        built: crate::hdr_build::Built,
+    ) {
         if let Some(p) = built.post {
-            self.finish.install(p);
+            if !self.finish.has_pipelines() {
+                self.finish.install(p);
+            } else {
+                crate::jobs::drop_off_thread(p);
+            }
+        }
+        if let Some(p) = built.ssao {
+            if !self.ssao.has_pipelines() {
+                self.ssao.install(p);
+            } else {
+                crate::jobs::drop_off_thread(p);
+            }
         }
         if let Some(p) = built.scene {
-            self.hdr_scene = Some(p);
+            if self.hdr_scene.is_none() {
+                self.hdr_scene = Some(p);
+            } else {
+                crate::jobs::drop_off_thread(p);
+            }
+        }
+        if let Some(w) = built.scene_wireframe {
+            if self.wireframe_cube_hdr.is_none() {
+                self.wireframe_cube_hdr = Some(w);
+            } else {
+                crate::jobs::drop_off_thread(w);
+            }
+        }
+        if let Some(dl) = built.debug_line {
+            if self.debug_line_hdr.is_none() {
+                self.debug_line_hdr = Some(dl);
+            } else {
+                crate::jobs::drop_off_thread(dl);
+            }
         }
         if let Some(p) = built.mesh {
-            self.meshes.install_hdr(p);
+            if !self.meshes.has_hdr() {
+                self.meshes.install_hdr(p, built.mesh_wireframe);
+            } else {
+                crate::jobs::drop_off_thread((p, built.mesh_wireframe));
+            }
+        } else if let Some(w) = built.mesh_wireframe {
+            crate::jobs::drop_off_thread(w);
         }
         if let Some(p) = built.vfx {
-            self.vfx.install_hdr(p);
+            if !self.vfx.has_hdr() {
+                self.vfx.install_hdr(p);
+            } else {
+                crate::jobs::drop_off_thread(p);
+            }
         }
-        self.shaders.install_hdr(built.programs);
+        self.shaders.install_hdr(book, built.programs);
         self.finish.stats.pipeline_ms += built.ms;
     }
 
@@ -610,7 +854,10 @@ impl Renderer {
     /// pipeline build (`build`).
     pub fn post_observation(&self) -> Option<serde_json::Value> {
         let build = self.post_build.observation();
-        match self.finish.observation() {
+        match self
+            .finish
+            .observation_with_ssao(self.ssao.target_bytes(), self.ssao.target_builds)
+        {
             Some(mut post) => {
                 post["build"] = build;
                 Some(post)
@@ -624,9 +871,14 @@ impl Renderer {
         }
     }
 
-    /// Status-bar text of the post pipeline build (`(text, is_error)`).
+    /// Status-bar text of background pipeline builds (`post` or `IBL`, `(text, is_error)`).
     pub fn post_status(&self) -> Option<(String, bool)> {
-        self.post_build.status()
+        match (self.post_build.status(), self.ibl.build_status()) {
+            (Some(p @ (_, true)), _) => Some(p),
+            (_, Some(i @ (_, true))) => Some(i),
+            (Some(p), _) => Some(p),
+            (None, i) => i,
+        }
     }
 
     pub fn prepare_shaders(&mut self, book: &Arc<crate::shader::Prepared>) -> Result<()> {
@@ -649,21 +901,113 @@ impl Renderer {
         screenshot: Option<&Path>,
     ) -> Result<bool> {
         let render_started = std::time::Instant::now();
+        let has_ibl_sources = snapshot.draw_world
+            && (!snapshot.probes.is_empty()
+                || matches!(
+                    snapshot.environment.sky,
+                    Some(axiom_core::Sky::Equirectangular { .. })
+                ));
+        // On strict headless `--screenshot` / `snapshot` frames (including interface-only editor
+        // screenshots where `draw_world == false`), revalidate EVERY declared env image (including
+        // disabled probes, inactive scenes, and previously failed probes) BEFORE
+        // `IblPlan::build_filtered`, so a repaired probe is restored into the active bake plan
+        // and any corrupt declaration (even disabled or UI-only) fails certification immediately.
+        // Its decodes also give this frame's lightmap atlases, whatever the shared image cache
+        // evicts meanwhile.
+        let strict = screenshot.is_some() && self.wait_post_build;
+        let mut strict_images = crate::ibl::HeadlessImages::default();
+        if strict {
+            match self.ibl.revalidate_headless_declared_images(snapshot) {
+                Ok(images) => strict_images = images,
+                Err((path, reason)) => {
+                    if let Some(ptr) = snapshot.lightmap_ptrs.get(&path) {
+                        return Err(axiom_core::Diagnostic::error(
+                            "render_lightmap_not_ready",
+                            ptr.clone(),
+                            format!(
+                                "the --screenshot frame has an unavailable lightmap atlas; no PNG written: {reason}"
+                            ),
+                        ));
+                    }
+                    return Err(axiom_core::Diagnostic::error(
+                        "render_ibl_not_ready",
+                        "/resources/render.environment",
+                        format!(
+                            "the --screenshot frame has an unavailable IBL image; no PNG written: {reason}"
+                        ),
+                    ));
+                }
+            }
+        }
+        // Lightmap atlases are decoded by the same loader.
+        let has_lightmaps =
+            snapshot.draw_world && snapshot.meshes.iter().any(|m| m.lightmap.is_some());
+        if has_ibl_sources || has_lightmaps {
+            self.ibl.poll_images(snapshot.probe_bake_epoch);
+        }
+        let ibl_plan = if has_ibl_sources {
+            Some(crate::ibl::IblPlan::build_filtered(
+                snapshot,
+                // The atlases of the previous `prepare`: a probe captured while an atlas
+                // was loading re-bakes on the next frame. A strict capture uses the atlases it
+                // revalidated, so its probes never keep reflections of a replaced atlas.
+                crate::ibl::with_lightmap_atlases(
+                    crate::ibl::frame_world_signature_with_shadow(snapshot, self.shadow_texels),
+                    if strict {
+                        crate::lightmap::atlas_signature(strict_images.atlases.iter().map(
+                            |(path, image)| {
+                                (path.as_str(), (image.width, image.height, image.bytes_hash))
+                            },
+                        ))
+                    } else {
+                        self.meshes.lightmap_signature()
+                    },
+                ),
+                self.ibl.failed_paths(),
+            ))
+        } else {
+            None
+        };
+        let need_scene_capture = ibl_plan.as_ref().is_some_and(|p| p.has_scene_probe());
+        self.post_build
+            .sync_probe_bake_epoch(snapshot.probe_bake_epoch);
+
         // Without a world pass the post state stays as it is (nothing to finish). The pipelines
-        // a setting needs are built on a worker (`hdr_build`); until all are installed the
-        // frame keeps the legacy output, then switches in one frame.
+        // a setting (or active scene reflection probe) needs are built on a single worker
+        // (`hdr_build`); until all are installed the frame keeps the legacy output, then switches
+        // in one frame.
         let mut requested = crate::hdr::Settings::of(snapshot.environment.post.as_ref());
         requested.fxaa &= self.player_fxaa;
         let mut post = crate::hdr::Settings::default();
         let (mut started_build, mut installed_build) = (false, false);
+        if !snapshot.draw_world {
+            let need = self.post_need(&requested, false, &snapshot.shaders);
+            if let Some(built) = self.post_build.sync_when_hidden(&need) {
+                self.install_post_build(&snapshot.shaders, *built);
+                installed_build = true;
+                let need_after = self.post_need(&requested, false, &snapshot.shaders);
+                let _ = self.post_build.sync_when_hidden(&need_after);
+            }
+            self.ssao.release_targets();
+            self.finish.sync_when_hidden(requested);
+        }
         if snapshot.draw_world {
-            // Headless `--screenshot` frames wait (bounded by the watchdog) so the capture shows
-            // the requested output; interactive frames never wait.
-            let waiting = screenshot.is_some() && self.wait_post_build;
+            // When the main view renders in LDR (`requested.hdr.is_none()`), prepare LDR custom
+            // shaders BEFORE computing `post_need` so any cache eviction under HDR->LDR transition
+            // pressure is immediately seen and rebuilt by `PostBuild` before scene-probe capture.
+            if requested.hdr.is_none() {
+                self.shaders.hdr = false;
+                self.prepare_shaders(&snapshot.shaders)?;
+            }
+            // Headless `--screenshot` frames (and headless scene-probe capture runs) wait up to
+            // `HEADLESS_WAIT` (`BUILD_TIMEOUT + STOP_GRACE + 250ms`) so late-completing builds
+            // inside `STOP_GRACE` still deliver `Outcome::Done`; interactive frames never wait.
+            let waiting_screenshot = screenshot.is_some() && self.wait_post_build;
+            let waiting = waiting_screenshot || (self.wait_post_build && need_scene_capture);
             for _ in 0..4 {
-                let need = self.post_need(&requested, &snapshot.shaders);
+                let need = self.post_need(&requested, need_scene_capture, &snapshot.shaders);
                 let wait = if waiting && (self.post_build.running() || !need.is_empty()) {
-                    crate::hdr_build::BUILD_TIMEOUT
+                    crate::hdr_build::HEADLESS_WAIT
                 } else {
                     std::time::Duration::ZERO
                 };
@@ -676,15 +1020,18 @@ impl Renderer {
                         }
                     }
                     crate::hdr_build::Step::Install(built) => {
-                        self.install_post_build(built);
+                        self.install_post_build(&snapshot.shaders, *built);
                         installed_build = true;
                     }
                     crate::hdr_build::Step::Nothing => break,
                 }
             }
-            if self.post_need(&requested, &snapshot.shaders).is_empty() {
-                post = requested;
-            } else if waiting {
+            let remaining = self.post_need(&requested, need_scene_capture, &snapshot.shaders);
+            let post_remaining = remaining.post
+                || remaining.ssao
+                || (requested.hdr.is_some()
+                    && (remaining.any_hdr_world() || !remaining.programs.is_empty()));
+            if waiting_screenshot && post_remaining {
                 // A smoke capture must show the requested post settings: fail with the build
                 // state instead of writing the fallback frame as if it were the result.
                 return Err(axiom_core::Diagnostic::error(
@@ -695,7 +1042,25 @@ impl Renderer {
                         self.post_build.observation()
                     ),
                 ));
-            } else {
+            }
+            // Activate each post feature independently as soon as ITS OWN pipelines are installed,
+            // so enabling SSAO never drops active HDR/bloom/FXAA (and vice versa).
+            let finish_ready = self.finish.has_pipelines();
+            let hdr_ready = finish_ready
+                && requested.hdr.is_some()
+                && !remaining.any_hdr_world()
+                && remaining.programs.is_empty();
+            let ssao_ready = self.ssao.has_pipelines();
+            post = crate::hdr::Settings {
+                hdr: if hdr_ready { requested.hdr } else { None },
+                fxaa: finish_ready && requested.fxaa,
+                ssao: if ssao_ready {
+                    requested.ssao_active()
+                } else {
+                    None
+                },
+            };
+            if post_remaining {
                 self.post_build.fallback_frames += 1;
             }
             let hdr = post.hdr.is_some();
@@ -737,17 +1102,29 @@ impl Renderer {
                 snapshot.tick,
             );
         }
+        let ssao_runnable = snapshot.draw_world
+            && post.ssao_active().is_some()
+            && snapshot.debug_overlay.shading == crate::presentation::DebugShading::Lit
+            && views.iter().any(|v| self.unlit_view != Some(v.id.as_str()));
         if snapshot.draw_world {
+            let finish_settings = crate::hdr::Settings {
+                ssao: if ssao_runnable {
+                    post.ssao_active()
+                } else {
+                    None
+                },
+                ..post
+            };
             self.finish.prepare(
                 &self.device,
                 &self.queue,
-                post,
+                finish_settings,
                 views.iter().map(|v| v.camera.viewport),
                 self.config.width,
                 self.config.height,
             );
         }
-        let lighting = crate::lighting::pack(snapshot);
+        let lighting = crate::lighting::pack_with_texels(snapshot, self.shadow_texels);
         if snapshot.draw_world {
             self.local_lights = (lighting.local_count, lighting.dropped);
         }
@@ -756,26 +1133,11 @@ impl Renderer {
         let mut uniforms = vec![0_u8; views.len() * GLOBALS_STRIDE as usize];
         let mut geometry = snapshot.instances.clone();
         let shared = geometry.len() as u32;
-        let mut cube_runs = Vec::with_capacity(snapshot.cube_materials.len() * 2 + 1);
-        let mut first = 0;
-        for (range, id) in &snapshot.cube_materials {
-            if first < range.start {
-                cube_runs.push((first..range.start, None));
-            }
-            let material = self
-                .shaders
-                .materials
-                .get(id)
-                .context("prepared cube material missing")?;
-            cube_runs.push((range.clone(), Some(material)));
-            first = range.end;
-        }
-        if first < shared {
-            cube_runs.push((first..shared, None));
-        }
         let mut ranges = vec![];
+        let mut ssao_views = [crate::ssao::SsaoViewInput::default(); axiom_core::MAX_CAMERAS];
+        let mut ssao_view_count = 0usize;
         for (i, v) in views.iter().enumerate() {
-            let (viewport, _) =
+            let (viewport, scissor) =
                 pixel_rect(v.camera.viewport, self.config.width, self.config.height);
             let aspect = viewport[2] / viewport[3];
             let projection = match v.camera.projection {
@@ -794,6 +1156,15 @@ impl Renderer {
                     v.camera.far,
                 ),
             };
+            if ssao_runnable {
+                ssao_views[ssao_view_count] = crate::ssao::SsaoViewInput {
+                    proj: projection,
+                    inv_proj: projection.inverse(),
+                    viewport,
+                    scissor,
+                };
+                ssao_view_count += 1;
+            }
             let view_proj = projection * Mat4::look_at_rh(v.eye, v.eye + v.forward, v.up);
             let mut global = Globals {
                 view_proj: view_proj.to_cols_array_2d(),
@@ -828,6 +1199,12 @@ impl Renderer {
             };
             if self.unlit_view == Some(v.id.as_str()) {
                 unlit_globals(&mut global);
+            } else if snapshot.debug_overlay.shading != crate::presentation::DebugShading::Lit {
+                if snapshot.debug_overlay.shading == crate::presentation::DebugShading::Unlit {
+                    unlit_globals(&mut global);
+                } else {
+                    global.view_params[3] = snapshot.debug_overlay.shading.as_shader_mode();
+                }
             }
             // ambient_ground.w: lit shaders write linear radiance for the tone map pass.
             if hdr {
@@ -841,14 +1218,48 @@ impl Renderer {
             ranges.push(first..geometry.len() as u32);
         }
         anyhow::ensure!(geometry.len() <= 8192, "instance budget exceeded");
+        if snapshot.draw_world {
+            if ssao_runnable {
+                self.ssao.prepare(
+                    &self.device,
+                    &self.queue,
+                    post.ssao_active(),
+                    &ssao_views[..ssao_view_count],
+                    &self.depth,
+                    self.depth_epoch,
+                    self.config.width,
+                    self.config.height,
+                );
+            } else {
+                self.ssao.release_targets();
+            }
+        }
+        let mut probe_custom_shadow = [false; crate::ibl::MAX_PROBES];
+        let mut prepared_ibl: Option<crate::ibl::PreparedIblFrame> = None;
+        if ibl_plan.is_none() {
+            if has_lightmaps {
+                self.ibl
+                    .reset_keeping_images(&self.queue, &snapshot.lightmap_ptrs);
+            } else {
+                self.ibl.reset_if_active(&self.queue);
+            }
+        }
         // Without a world pass the GPU mesh and buffer contents stay as they are (no re-upload
         // when the view comes back).
         if snapshot.draw_world {
             self.queue.write_buffer(&self.uniform, 0, &uniforms);
-            if self
+            let mut need_rebind = self
                 .local_shadows
-                .ensure(&self.device, &lighting.local_shadows)
-            {
+                .ensure(&self.device, &lighting.local_shadows);
+            if let Some(plan) = &ibl_plan {
+                if self
+                    .ibl
+                    .step_prepare(&self.device, plan, self.wait_post_build)
+                {
+                    need_rebind = true;
+                }
+            }
+            if need_rebind {
                 self.bind = scene_bind(
                     &self.device,
                     &self.scene_layout,
@@ -856,6 +1267,7 @@ impl Renderer {
                     &self.shadow,
                     &self.shadow_sampler,
                     &self.local_shadows,
+                    &self.ibl,
                 );
                 self.meshes.rebind_camera(
                     &self.device,
@@ -863,7 +1275,124 @@ impl Renderer {
                     &self.shadow,
                     &self.shadow_sampler,
                     &self.local_shadows,
+                    &self.ibl,
                 );
+            }
+            if let Some(plan) = &ibl_plan {
+                let scene_capture_ready = self.hdr_scene.is_some()
+                    && self.meshes.has_hdr()
+                    && !self.shaders.has_missing_hdr_used(&snapshot.shaders);
+                let prepared =
+                    self.ibl
+                        .prepare_frame(plan, self.wait_post_build, scene_capture_ready);
+                if screenshot.is_some() && self.wait_post_build {
+                    if let Some(reason) = self.ibl.validate_headless_frame_with(
+                        snapshot,
+                        plan,
+                        &prepared,
+                        scene_capture_ready,
+                        Some(&strict_images),
+                    ) {
+                        return Err(axiom_core::Diagnostic::error(
+                            "render_ibl_not_ready",
+                            "/resources/render.environment",
+                            format!(
+                                "the --screenshot frame needs IBL resources that are not ready; no PNG written: {reason}"
+                            ),
+                        ));
+                    }
+                }
+                if !prepared.scene_slots().is_empty() {
+                    let res = axiom_core::IBL_CUBEMAP_RES as f32;
+                    let mut cap_ambient = lighting.ambient;
+                    // Linear HDR radiance output for Rgba16Float cubemap faces.
+                    cap_ambient[2][3] = 1.0;
+                    let uses_sky_ambient = snapshot.environment.sky_ambient().is_some();
+                    let main_shadow_center = snapshot.shadow_center.unwrap_or(Vec3::ZERO);
+                    let main_shadow_extent = snapshot.settings.shadow_extent;
+                    let sun_dir = Vec3::from_slice(&lighting.suns[0].direction_shadow[..3]);
+                    for &slot in prepared.scene_slots() {
+                        let sp = &plan.probes[slot];
+                        let (near, far, capture_sky, bg_color) = match sp.probe.source {
+                            axiom_core::ReflectionProbeSource::Scene {
+                                near,
+                                far,
+                                capture_sky,
+                                background_color,
+                            } => (near, far, capture_sky, background_color),
+                            _ => (0.1, 120.0, true, [0.0; 3]),
+                        };
+                        let mut cap_sky = sky;
+                        let mut face_ambient = cap_ambient;
+                        if !capture_sky {
+                            // Suppress outdoor sky reflections on captured indoor geometry when
+                            // `capture_sky` is false so sealed rooms never reflect outdoor sky.
+                            cap_sky[0][3] = crate::lighting::SKY_NONE;
+                            if uses_sky_ambient {
+                                face_ambient[0] =
+                                    [bg_color[0], bg_color[1], bg_color[2], face_ambient[0][3]];
+                                face_ambient[1] =
+                                    [bg_color[0], bg_color[1], bg_color[2], face_ambient[1][3]];
+                                face_ambient[2] =
+                                    [bg_color[0], bg_color[1], bg_color[2], face_ambient[2][3]];
+                            }
+                        }
+                        let probe_light_vp = if lighting.shadow
+                            && sp.position.distance(main_shadow_center) > main_shadow_extent * 0.25
+                        {
+                            probe_custom_shadow[slot] = true;
+                            crate::lighting::sun_light_vp_at(
+                                sun_dir,
+                                main_shadow_extent.max(far.min(120.0)),
+                                sp.position,
+                                self.shadow_texels,
+                            )
+                        } else {
+                            light_vp
+                        };
+                        let (probe_locals, probe_local_count) =
+                            crate::lighting::pack_local_lights_for_point(
+                                snapshot,
+                                &lighting.local_shadows,
+                                sp.position,
+                                far,
+                            );
+                        let faces = crate::ibl::capture_face_cameras(sp.position, near, far);
+                        for (face, (vp, inv_vp, _, _)) in faces.into_iter().enumerate() {
+                            let global = Globals {
+                                view_proj: vp.to_cols_array_2d(),
+                                light_vp: probe_light_vp.to_cols_array_2d(),
+                                eye_time: [
+                                    sp.position.x,
+                                    sp.position.y,
+                                    sp.position.z,
+                                    snapshot.tick as f32 / 120.0,
+                                ],
+                                accent: [
+                                    snapshot.settings.accent[0],
+                                    snapshot.settings.accent[1],
+                                    snapshot.settings.accent[2],
+                                    probe_local_count as f32,
+                                ],
+                                lights: probe_locals,
+                                view_params: [near, far, 0.0, 0.0],
+                                suns: lighting.suns,
+                                ambient: face_ambient,
+                                fog: lighting.fog,
+                                inv_view_proj: inv_vp.to_cols_array_2d(),
+                                sky: cap_sky,
+                                sky_viewport: [0.0, 0.0, res, res],
+                            };
+                            let slot_idx = (crate::ibl::CAPTURE_SLOT_BASE + slot * 6 + face) as u64;
+                            self.queue.write_buffer(
+                                &self.uniform,
+                                slot_idx * u64::from(GLOBALS_STRIDE),
+                                bytemuck::bytes_of(&global),
+                            );
+                        }
+                    }
+                }
+                prepared_ibl = Some(prepared);
             }
             self.local_shadows.upload(
                 &self.queue,
@@ -873,10 +1402,59 @@ impl Renderer {
                 &lighting.local_shadows,
                 &snapshot.scene_lights,
             );
-            self.meshes
-                .prepare(&self.device, &self.queue, &snapshot.meshes)?;
+            let ibl = &mut self.ibl;
+            self.meshes.prepare(
+                &self.device,
+                &self.queue,
+                &snapshot.meshes,
+                lighting.authored,
+                &strict_images.atlases,
+                &mut |path| ibl.request_atlas(path),
+            )?;
+            if strict {
+                if let Some((reason, entity, lightmap)) = self.meshes.lightmap_unready() {
+                    let error = self
+                        .ibl
+                        .failed_paths()
+                        .get(&lightmap.path)
+                        .map_or_else(String::new, |e| format!(": {e}"));
+                    return Err(axiom_core::Diagnostic::error(
+                        "render_lightmap_not_ready",
+                        format!(
+                            "/resources/render.lightmaps/maps/{}/path",
+                            axiom_core::local::escape(&lightmap.map)
+                        ),
+                        format!(
+                            "the --screenshot frame cannot sample lightmap '{}' of '{entity}' ({reason}); no PNG written{error}",
+                            lightmap.map
+                        ),
+                    ));
+                }
+            }
             self.queue
                 .write_buffer(&self.instances, 0, bytemuck::cast_slice(&geometry));
+        }
+        type CubeRun<'a> = (
+            std::ops::Range<u32>,
+            Option<(&'a str, &'a crate::shader_gpu::GpuMaterial)>,
+        );
+        let mut cube_runs: Vec<CubeRun<'_>> =
+            Vec::with_capacity(snapshot.cube_materials.len() * 2 + 1);
+        let mut first = 0;
+        for (range, id) in &snapshot.cube_materials {
+            if first < range.start {
+                cube_runs.push((first..range.start, None));
+            }
+            let material = self
+                .shaders
+                .materials
+                .get(id)
+                .context("prepared cube material missing")?;
+            cube_runs.push((range.clone(), Some((id.as_str(), material))));
+            first = range.end;
+        }
+        if first < shared {
+            cube_runs.push((first..shared, None));
         }
         // Preserve font/texture uploads even if this surface frame must be skipped.
         for (id, delta) in &output.textures_delta.set {
@@ -913,11 +1491,16 @@ impl Renderer {
                         renderer.free_texture(id);
                     }
                 }
+                self.record_post_build_frame(render_started, started_build, installed_build);
                 return Ok(false);
             }
         };
         let view = frame.texture.create_view(&Default::default());
-        let mut stats = FrameStats::default();
+        let mut stats = FrameStats {
+            local_lights_dropped: lighting.dropped,
+            local_lights_culled: lighting.culled_frustum,
+            ..FrameStats::default()
+        };
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -933,40 +1516,45 @@ impl Renderer {
         let cast_cubes = |pass: &mut wgpu::RenderPass<'_>, stats: &mut FrameStats| {
             for (range, material) in &cube_runs {
                 use crate::shader::Alpha;
-                if material.is_none_or(|m| matches!(m.alpha, Alpha::Inherit | Alpha::Opaque)) {
+                if material.is_none_or(|(_, m)| matches!(m.alpha, Alpha::Inherit | Alpha::Opaque)) {
                     pass.draw(0..36, range.clone());
                     stats.add(1, 12 * range.len() as u64);
                 }
             }
         };
+        let render_sun_shadow =
+            |enc: &mut wgpu::CommandEncoder, camera_offset: u32, stats: &mut FrameStats| {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("sun depth"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.shadow,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&self.shadow_pipeline);
+                pass.set_bind_group(0, &self.shadow_bind, &[camera_offset]);
+                pass.set_vertex_buffer(0, self.vertices.slice(..));
+                pass.set_vertex_buffer(1, self.instances.slice(..));
+                cast_cubes(&mut pass, stats);
+                // Imported / procedural meshes cast only where they also receive (authored
+                // lighting), so the legacy look keeps its cube-only shadow map.
+                if lighting.authored {
+                    let (calls, triangles) =
+                        self.meshes
+                            .draw_shadow(&mut pass, &self.shaders, camera_offset);
+                    stats.add(calls, triangles);
+                }
+            };
         // Sun 0 without shadows: the shadow map is not sampled, so skip its depth pass.
         if lighting.shadow && snapshot.draw_world {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("sun depth"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_pipeline(&self.shadow_pipeline);
-            pass.set_bind_group(0, &self.shadow_bind, &[0]);
-            pass.set_vertex_buffer(0, self.vertices.slice(..));
-            pass.set_vertex_buffer(1, self.instances.slice(..));
-            cast_cubes(&mut pass, &mut stats);
-            // Imported / procedural meshes cast only where they also receive (authored
-            // lighting), so the legacy look keeps its cube-only shadow map.
-            if lighting.authored {
-                let (calls, triangles) = self.meshes.draw_shadow(&mut pass, &self.shaders, 0);
-                stats.add(calls, triangles);
-            }
-            drop(pass);
+            render_sun_shadow(&mut encoder, 0, &mut stats);
             self.timer
                 .mark(&mut encoder, crate::gpu_timing::Section::Shadows);
         }
@@ -989,6 +1577,246 @@ impl Renderer {
             self.timer
                 .mark(&mut encoder, crate::gpu_timing::Section::LocalShadows);
         }
+        // Reflection probe & global HDRI IBL baking (Phase E1): runs after shadow maps so captured
+        // faces receive real shadows, and before main world views so reflections are live on frame 1.
+        let mut shadow_is_main = true;
+        if let (Some(plan), Some(prepared)) = (&ibl_plan, prepared_ibl) {
+            let hdr_scene = self.hdr_scene.as_ref();
+            let late_sky = lighting.sky.mode != crate::lighting::SKY_NONE;
+            let bind_ref = &self.bind;
+            let verts_ref = &self.vertices;
+            let insts_ref = &self.instances;
+            let meshes_ref = &self.meshes;
+            let shaders_ref = &self.shaders;
+            let cube_runs_ref = &cube_runs;
+            let geometry_ref = &geometry;
+            let device_ref = &self.device;
+            let queue_ref = &self.queue;
+            let shadow_view_ref = &self.shadow;
+            let shadow_pipe_ref = &self.shadow_pipeline;
+            let shadow_bind_ref = &self.shadow_bind;
+            let authored_lighting = lighting.authored;
+            let sun_shadow_enabled = lighting.shadow;
+            let render_probe_shadow = |enc: &mut wgpu::CommandEncoder, cam_offset: u32| {
+                let mut spass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ibl probe sun depth"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: shadow_view_ref,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                spass.set_pipeline(shadow_pipe_ref);
+                spass.set_bind_group(0, shadow_bind_ref, &[cam_offset]);
+                spass.set_vertex_buffer(0, verts_ref.slice(..));
+                spass.set_vertex_buffer(1, insts_ref.slice(..));
+                for (range, material) in cube_runs_ref {
+                    use crate::shader::Alpha;
+                    if material
+                        .is_none_or(|(_, m)| matches!(m.alpha, Alpha::Inherit | Alpha::Opaque))
+                    {
+                        spass.draw(0..36, range.clone());
+                    }
+                }
+                if authored_lighting {
+                    meshes_ref.draw_shadow(&mut spass, shaders_ref, cam_offset);
+                }
+            };
+            let blended_meshes = meshes_ref.blended_capture_items(shaders_ref);
+            self.ibl.bake_frame(
+                device_ref,
+                queue_ref,
+                &mut encoder,
+                plan,
+                prepared,
+                |enc, slot, face, color_view, depth_view, capture_sky, bg| {
+                    let Some([hdr_cube, hdr_sky, hdr_sky_late]) = hdr_scene else {
+                        return;
+                    };
+                    let slot_idx = (crate::ibl::CAPTURE_SLOT_BASE + slot * 6 + face) as u32;
+                    let offset = slot_idx * GLOBALS_STRIDE;
+                    if face == 0 && sun_shadow_enabled {
+                        if probe_custom_shadow[slot] {
+                            render_probe_shadow(enc, offset);
+                            shadow_is_main = false;
+                        } else if !shadow_is_main {
+                            // Restore main sun shadow map before a nearby probe captures so it
+                            // never samples a prior distant probe's depth projection.
+                            render_probe_shadow(enc, 0);
+                            shadow_is_main = true;
+                        }
+                    }
+                    let probe_pos = plan.probes[slot].position;
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("ibl probe scene face"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: color_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: bg[0] as f64,
+                                    g: bg[1] as f64,
+                                    b: bg[2] as f64,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    pass.set_bind_group(0, bind_ref, &[offset]);
+                    if capture_sky && !late_sky {
+                        pass.set_pipeline(hdr_sky);
+                        pass.draw(0..3, 0..1);
+                    }
+                    // Opaque cubes + opaque meshes.
+                    pass.set_vertex_buffer(0, verts_ref.slice(..));
+                    pass.set_vertex_buffer(1, insts_ref.slice(..));
+                    for (range, material) in cube_runs_ref {
+                        if material.is_some_and(|(_, m)| m.alpha.blended()) {
+                            continue;
+                        }
+                        if let Some((mat_id, mat)) = material {
+                            if let Some((pipe, gpu_mat)) = shaders_ref.hdr_pipeline(
+                                mat_id,
+                                false,
+                                false,
+                                mat.double_sided.unwrap_or(false),
+                            ) {
+                                pass.set_pipeline(pipe);
+                                pass.set_bind_group(
+                                    1,
+                                    shaders_ref.bind_for(gpu_mat),
+                                    &[gpu_mat.offset],
+                                );
+                            } else {
+                                pass.set_pipeline(hdr_cube);
+                            }
+                        } else {
+                            pass.set_pipeline(hdr_cube);
+                        }
+                        pass.draw(0..36, range.clone());
+                    }
+                    meshes_ref.draw_hdr_capture_opaque(&mut pass, slot_idx, shaders_ref);
+                    // Late sky after opaque geometry, before blended transparent geometry.
+                    if capture_sky && late_sky {
+                        pass.set_bind_group(0, bind_ref, &[offset]);
+                        pass.set_pipeline(hdr_sky_late);
+                        pass.draw(0..3, 0..1);
+                    }
+                    // Unified back-to-front per-primitive sorted transparency combining blended
+                    // custom cubes and individual blended mesh primitives relative to `probe_pos`.
+                    enum BlendedCap<'a> {
+                        Cube {
+                            idx: u32,
+                            mat_id: &'a str,
+                            mat: &'a crate::shader_gpu::GpuMaterial,
+                            dist2: f32,
+                        },
+                        MeshPrim {
+                            active_idx: usize,
+                            prim_idx: usize,
+                            dist2: f32,
+                        },
+                    }
+                    let mut blended: Vec<BlendedCap<'_>> = Vec::new();
+                    for (range, material) in cube_runs_ref {
+                        if let Some((mat_id, mat)) = material {
+                            if mat.alpha.blended() {
+                                for idx in range.clone() {
+                                    let pos =
+                                        Vec3::from_slice(&geometry_ref[idx as usize].model[3][..3]);
+                                    blended.push(BlendedCap::Cube {
+                                        idx,
+                                        mat_id,
+                                        mat,
+                                        dist2: pos.distance_squared(probe_pos),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    for &(active_idx, prim_idx, center) in &blended_meshes {
+                        blended.push(BlendedCap::MeshPrim {
+                            active_idx,
+                            prim_idx,
+                            dist2: center.distance_squared(probe_pos),
+                        });
+                    }
+                    if !blended.is_empty() {
+                        blended.sort_by(|a, b| {
+                            let da = match a {
+                                BlendedCap::Cube { dist2, .. }
+                                | BlendedCap::MeshPrim { dist2, .. } => *dist2,
+                            };
+                            let db = match b {
+                                BlendedCap::Cube { dist2, .. }
+                                | BlendedCap::MeshPrim { dist2, .. } => *dist2,
+                            };
+                            db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        for item in blended {
+                            match item {
+                                BlendedCap::Cube {
+                                    idx, mat_id, mat, ..
+                                } => {
+                                    if let Some((pipe, gpu_mat)) = shaders_ref.hdr_pipeline(
+                                        mat_id,
+                                        false,
+                                        true,
+                                        mat.double_sided.unwrap_or(false),
+                                    ) {
+                                        pass.set_bind_group(0, bind_ref, &[offset]);
+                                        pass.set_vertex_buffer(0, verts_ref.slice(..));
+                                        pass.set_vertex_buffer(1, insts_ref.slice(..));
+                                        pass.set_pipeline(pipe);
+                                        pass.set_bind_group(
+                                            1,
+                                            shaders_ref.bind_for(gpu_mat),
+                                            &[gpu_mat.offset],
+                                        );
+                                        pass.draw(0..36, idx..idx + 1);
+                                    }
+                                }
+                                BlendedCap::MeshPrim {
+                                    active_idx,
+                                    prim_idx,
+                                    ..
+                                } => {
+                                    meshes_ref.draw_hdr_capture_primitive(
+                                        &mut pass,
+                                        slot_idx,
+                                        shaders_ref,
+                                        active_idx,
+                                        prim_idx,
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                },
+            );
+        }
+        // Restore main camera sun shadow map if a distant probe overwrote it during baking.
+        if !shadow_is_main && lighting.shadow && snapshot.draw_world {
+            render_sun_shadow(&mut encoder, 0, &mut stats);
+        }
         // HDR: every view draws into the float target and is tone mapped (into the postfx
         // scene colour when there are volumes). FXAA: the low dynamic range frame is drawn
         // into its own target and filtered into the swapchain after the last view.
@@ -1000,94 +1828,346 @@ impl Renderer {
         } else {
             ldr_out
         };
-        let (cube_pipeline, sky_pipeline, sky_late_pipeline) = match &self.hdr_scene {
+        let wireframe = snapshot.draw_world
+            && snapshot.debug_overlay.shading == crate::presentation::DebugShading::Wireframe
+            && self.polygon_mode_line;
+        if wireframe && !hdr {
+            self.meshes.ensure_wireframe_ldr(&self.device);
+            if self.wireframe_cube.is_none() {
+                self.wireframe_cube = Some(cube_wireframe_pipeline(
+                    &self.device,
+                    &self.pipeline_layout,
+                    &self.scene_shader,
+                    self.config.format,
+                ));
+            }
+        }
+        let debug_vert_count: u32 = if !snapshot.debug_lines.is_empty() && snapshot.draw_world {
+            let gpu = self
+                .debug_lines_gpu
+                .get_or_insert_with(|| DebugLineGpu::new(&self.device));
+            if !hdr {
+                gpu.ensure_ldr(&self.device, &self.scene_layout, self.config.format);
+            }
+            let cap = MAX_DEBUG_LINE_VERTS / 2;
+            let count = snapshot.debug_lines.len().min(cap);
+            let mut verts = Vec::with_capacity(count * 2);
+            for l in &snapshot.debug_lines[..count] {
+                verts.push(crate::presentation::DebugVertex {
+                    position: l.start,
+                    color: l.color,
+                });
+                verts.push(crate::presentation::DebugVertex {
+                    position: l.end,
+                    color: l.color,
+                });
+            }
+            self.queue
+                .write_buffer(&gpu.buffer, 0, bytemuck::cast_slice(&verts));
+            verts.len() as u32
+        } else {
+            0
+        };
+        let (base_cube_pipeline, sky_pipeline, sky_late_pipeline) = match &self.hdr_scene {
             Some([cube, sky, late]) if hdr => (cube, sky, late),
             _ => (&self.pipeline, &self.sky_pipeline, &self.sky_late_pipeline),
         };
+        let cube_pipeline = if wireframe {
+            if hdr {
+                self.wireframe_cube_hdr
+                    .as_ref()
+                    .unwrap_or(base_cube_pipeline)
+            } else {
+                self.wireframe_cube.as_ref().unwrap_or(base_cube_pipeline)
+            }
+        } else {
+            base_cube_pipeline
+        };
+        let (has_blended_cubes, has_blended_meshes) = if ssao_runnable {
+            (
+                cube_runs
+                    .iter()
+                    .any(|(_, mat)| mat.is_some_and(|(_, m)| m.alpha.blended())),
+                self.meshes.has_blended(&self.shaders),
+            )
+        } else {
+            (false, false)
+        };
         for (i, camera_view) in views.iter().enumerate() {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("world view"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: world_color,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: if i == 0 {
-                            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
-                        } else {
-                            wgpu::LoadOp::Load
-                        },
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
             let ([x, y, w, h], [sx, sy, sw, sh]) = pixel_rect(
                 camera_view.camera.viewport,
                 self.config.width,
                 self.config.height,
             );
-            pass.set_viewport(x, y, w, h, 0.0, 1.0);
-            pass.set_scissor_rect(sx, sy, sw, sh);
-            pass.set_bind_group(0, &self.bind, &[i as u32 * GLOBALS_STRIDE]);
+            let apply_ssao = ssao_runnable
+                && self.unlit_view != Some(camera_view.id.as_str())
+                && sw > 0
+                && sh > 0;
             let late_sky = lighting.sky.mode != crate::lighting::SKY_NONE;
-            if !late_sky {
-                pass.set_pipeline(sky_pipeline);
-                pass.draw(0..3, 0..1);
-                stats.add(1, 1);
-            }
-            pass.set_pipeline(cube_pipeline);
-            pass.set_vertex_buffer(0, self.vertices.slice(..));
-            pass.set_vertex_buffer(1, self.instances.slice(..));
-            for blend in [false, true] {
-                if blend {
+            if apply_ssao {
+                // Pass A: opaque world geometry + sky into color & depth.
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("world view opaque"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: world_color,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: if i == 0 {
+                                    wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                                } else {
+                                    wgpu::LoadOp::Load
+                                },
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.depth,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    pass.set_viewport(x, y, w, h, 0.0, 1.0);
+                    pass.set_scissor_rect(sx, sy, sw, sh);
                     pass.set_bind_group(0, &self.bind, &[i as u32 * GLOBALS_STRIDE]);
-                    // After every opaque draw, before the transparent ones (they blend over it).
+                    if !late_sky {
+                        pass.set_pipeline(sky_pipeline);
+                        pass.draw(0..3, 0..1);
+                        stats.add(1, 1);
+                    }
+                    pass.set_pipeline(cube_pipeline);
+                    pass.set_vertex_buffer(0, self.vertices.slice(..));
+                    pass.set_vertex_buffer(1, self.instances.slice(..));
+                    for (range, material) in &cube_runs {
+                        if material.is_some_and(|(_, m)| m.alpha.blended()) {
+                            continue;
+                        }
+                        if let Some((_, material)) = material {
+                            pass.set_pipeline(material.pipeline(
+                                false,
+                                false,
+                                material.double_sided.unwrap_or(false),
+                            ));
+                            pass.set_bind_group(
+                                1,
+                                self.shaders.bind_for(material),
+                                &[material.offset],
+                            );
+                        } else {
+                            pass.set_pipeline(cube_pipeline);
+                        }
+                        pass.draw(0..36, range.clone());
+                        stats.add(1, 12 * range.len() as u64);
+                    }
+                    if !ranges[i].is_empty() {
+                        pass.set_pipeline(cube_pipeline);
+                        pass.draw(0..36, ranges[i].clone());
+                        stats.add(1, 12 * ranges[i].len() as u64);
+                    }
+                    let (calls, triangles) =
+                        self.meshes
+                            .draw(&mut pass, i as u32, &self.shaders, false, wireframe);
+                    stats.add(calls, triangles);
                     if late_sky {
+                        pass.set_bind_group(0, &self.bind, &[i as u32 * GLOBALS_STRIDE]);
                         pass.set_pipeline(sky_late_pipeline);
                         pass.draw(0..3, 0..1);
                         stats.add(1, 1);
                     }
-                    pass.set_vertex_buffer(0, self.vertices.slice(..));
-                    pass.set_vertex_buffer(1, self.instances.slice(..));
                 }
-                for (range, material) in &cube_runs {
-                    if material.is_some_and(|m| m.alpha.blended()) != blend {
-                        continue;
+                self.timer
+                    .mark(&mut encoder, crate::gpu_timing::Section::World);
+                // SSAO runs over opaque depth before transparents, VFX, bloom & tone mapping.
+                let ssao_calls = self.ssao.apply_view(
+                    &mut encoder,
+                    &mut self.timer,
+                    world_color,
+                    hdr,
+                    i as u32,
+                    [x, y, w, h],
+                    [sx, sy, sw, sh],
+                );
+                stats.add(ssao_calls, u64::from(ssao_calls));
+                // Pass B: blended transparent geometry + debug lines (only when present).
+                if has_blended_cubes || has_blended_meshes || debug_vert_count > 0 {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("world view transparent"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: world_color,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.depth,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    pass.set_viewport(x, y, w, h, 0.0, 1.0);
+                    pass.set_scissor_rect(sx, sy, sw, sh);
+                    pass.set_bind_group(0, &self.bind, &[i as u32 * GLOBALS_STRIDE]);
+                    if has_blended_cubes {
+                        pass.set_vertex_buffer(0, self.vertices.slice(..));
+                        pass.set_vertex_buffer(1, self.instances.slice(..));
+                        for (range, material) in &cube_runs {
+                            if !material.is_some_and(|(_, m)| m.alpha.blended()) {
+                                continue;
+                            }
+                            if let Some((_, material)) = material {
+                                pass.set_pipeline(material.pipeline(
+                                    false,
+                                    true,
+                                    material.double_sided.unwrap_or(false),
+                                ));
+                                pass.set_bind_group(
+                                    1,
+                                    self.shaders.bind_for(material),
+                                    &[material.offset],
+                                );
+                            }
+                            pass.draw(0..36, range.clone());
+                            stats.add(1, 12 * range.len() as u64);
+                        }
                     }
-                    if let Some(material) = material {
-                        pass.set_pipeline(material.pipeline(
-                            false,
-                            blend,
-                            material.double_sided.unwrap_or(false),
-                        ));
-                        pass.set_bind_group(1, &self.shaders.bind, &[material.offset]);
-                    } else {
+                    if has_blended_meshes {
+                        let (calls, triangles) =
+                            self.meshes
+                                .draw(&mut pass, i as u32, &self.shaders, true, wireframe);
+                        stats.add(calls, triangles);
+                    }
+                    if debug_vert_count > 0 {
+                        if let Some(gpu) = &self.debug_lines_gpu {
+                            let pipe = if hdr {
+                                self.debug_line_hdr.as_ref()
+                            } else {
+                                gpu.pipeline_ldr.as_ref()
+                            };
+                            if let Some(pipe) = pipe {
+                                pass.set_bind_group(0, &self.bind, &[i as u32 * GLOBALS_STRIDE]);
+                                pass.set_pipeline(pipe);
+                                pass.set_vertex_buffer(0, gpu.buffer.slice(..));
+                                pass.draw(0..debug_vert_count, 0..1);
+                                stats.add(1, 0);
+                            }
+                        }
+                    }
+                    drop(pass);
+                    self.timer
+                        .mark(&mut encoder, crate::gpu_timing::Section::World);
+                }
+            } else {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("world view"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: world_color,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: if i == 0 {
+                                wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                            } else {
+                                wgpu::LoadOp::Load
+                            },
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_viewport(x, y, w, h, 0.0, 1.0);
+                pass.set_scissor_rect(sx, sy, sw, sh);
+                pass.set_bind_group(0, &self.bind, &[i as u32 * GLOBALS_STRIDE]);
+                if !late_sky {
+                    pass.set_pipeline(sky_pipeline);
+                    pass.draw(0..3, 0..1);
+                    stats.add(1, 1);
+                }
+                pass.set_pipeline(cube_pipeline);
+                pass.set_vertex_buffer(0, self.vertices.slice(..));
+                pass.set_vertex_buffer(1, self.instances.slice(..));
+                for blend in [false, true] {
+                    if blend {
+                        pass.set_bind_group(0, &self.bind, &[i as u32 * GLOBALS_STRIDE]);
+                        // After every opaque draw, before the transparent ones (they blend over it).
+                        if late_sky {
+                            pass.set_pipeline(sky_late_pipeline);
+                            pass.draw(0..3, 0..1);
+                            stats.add(1, 1);
+                        }
+                        pass.set_vertex_buffer(0, self.vertices.slice(..));
+                        pass.set_vertex_buffer(1, self.instances.slice(..));
+                    }
+                    for (range, material) in &cube_runs {
+                        if material.is_some_and(|(_, m)| m.alpha.blended()) != blend {
+                            continue;
+                        }
+                        if let Some((_, material)) = material {
+                            pass.set_pipeline(material.pipeline(
+                                false,
+                                blend,
+                                material.double_sided.unwrap_or(false),
+                            ));
+                            pass.set_bind_group(
+                                1,
+                                self.shaders.bind_for(material),
+                                &[material.offset],
+                            );
+                        } else {
+                            pass.set_pipeline(cube_pipeline);
+                        }
+                        pass.draw(0..36, range.clone());
+                        stats.add(1, 12 * range.len() as u64);
+                    }
+                    if !blend && !ranges[i].is_empty() {
                         pass.set_pipeline(cube_pipeline);
+                        pass.draw(0..36, ranges[i].clone());
+                        stats.add(1, 12 * ranges[i].len() as u64);
                     }
-                    pass.draw(0..36, range.clone());
-                    stats.add(1, 12 * range.len() as u64);
+                    let (calls, triangles) =
+                        self.meshes
+                            .draw(&mut pass, i as u32, &self.shaders, blend, wireframe);
+                    stats.add(calls, triangles);
                 }
-                if !blend && !ranges[i].is_empty() {
-                    pass.set_pipeline(cube_pipeline);
-                    pass.draw(0..36, ranges[i].clone());
-                    stats.add(1, 12 * ranges[i].len() as u64);
+                if debug_vert_count > 0 {
+                    if let Some(gpu) = &self.debug_lines_gpu {
+                        let pipe = if hdr {
+                            self.debug_line_hdr.as_ref()
+                        } else {
+                            gpu.pipeline_ldr.as_ref()
+                        };
+                        if let Some(pipe) = pipe {
+                            pass.set_bind_group(0, &self.bind, &[i as u32 * GLOBALS_STRIDE]);
+                            pass.set_pipeline(pipe);
+                            pass.set_vertex_buffer(0, gpu.buffer.slice(..));
+                            pass.draw(0..debug_vert_count, 0..1);
+                            stats.add(1, 0);
+                        }
+                    }
                 }
-                let (calls, triangles) =
-                    self.meshes.draw(&mut pass, i as u32, &self.shaders, blend);
-                stats.add(calls, triangles);
+                drop(pass);
+                self.timer
+                    .mark(&mut encoder, crate::gpu_timing::Section::World);
             }
-            drop(pass);
-            self.timer
-                .mark(&mut encoder, crate::gpu_timing::Section::World);
             if !snapshot.vfx.batches.is_empty() || !snapshot.vfx.ribbons.is_empty() {
                 let mut effects = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("VFX transparent read-only depth"),
@@ -1344,20 +2424,7 @@ impl Renderer {
                 renderer.free_texture(id);
             }
         }
-        // Main-thread work of this render (the swapchain acquire wait is GPU pacing, not work).
-        let ms = render_started
-            .elapsed()
-            .saturating_sub(self.last_acquire)
-            .as_secs_f64()
-            * 1000.0;
-        if started_build {
-            self.post_build.request_frame_ms = ms;
-            self.post_build.before_frame_ms = self.post_build.last_frame_ms;
-        }
-        if installed_build {
-            self.post_build.install_frame_ms = ms;
-        }
-        self.post_build.last_frame_ms = ms;
+        self.record_post_build_frame(render_started, started_build, installed_build);
         Ok(true)
     }
 }
@@ -1380,16 +2447,63 @@ pub(crate) fn pixel_rect(rect: [f32; 4], width: u32, height: u32) -> ([f32; 4], 
     (v, [sx, sy, sw, sh])
 }
 
-/// The scene camera group: globals, sun shadow map + comparison sampler, local shadow maps.
-fn scene_bind(
+/// Bind group layout for `@group(0)`: camera globals, sun shadow map + sampler, local shadows (3-5), IBL (6-10).
+pub(crate) fn scene_bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let [local3, local4, local5] = crate::shadow_local::LocalShadowGpu::layout_entries();
+    let [ibl6, ibl7, ibl8, ibl9, ibl10] = crate::ibl::IblGpu::layout_entries();
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("scene bindings"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                count: None,
+            },
+            local3,
+            local4,
+            local5,
+            ibl6,
+            ibl7,
+            ibl8,
+            ibl9,
+            ibl10,
+        ],
+    })
+}
+
+/// The scene camera group: globals, sun shadow map + sampler, local shadows (3-5), IBL (6-10).
+pub(crate) fn scene_bind(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     uniform: &wgpu::Buffer,
     shadow: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
     local: &crate::shadow_local::LocalShadowGpu,
+    ibl: &crate::ibl::IblGpu,
 ) -> wgpu::BindGroup {
     let [local3, local4, local5] = local.bind_entries();
+    let [ibl6, ibl7, ibl8, ibl9, ibl10] = ibl.bind_entries();
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("scene bind"),
         layout,
@@ -1413,11 +2527,20 @@ fn scene_bind(
             local3,
             local4,
             local5,
+            ibl6,
+            ibl7,
+            ibl8,
+            ibl9,
+            ibl10,
         ],
     })
 }
 
 impl Renderer {
+    /// `observe` → `metrics.ibl` (None when no probes, sky IBL, bakes, or failures exist).
+    pub fn ibl_observation(&self) -> Option<serde_json::Value> {
+        self.ibl.observation()
+    }
     /// `observe` → `metrics.local_shadows` (None without spot / point shadow casters).
     pub fn local_shadows_observation(&self) -> Option<serde_json::Value> {
         self.local_shadows.stats.observation()
@@ -1429,9 +2552,16 @@ impl Renderer {
     pub fn lighting_observation(&self) -> Option<serde_json::Value> {
         lighting_metrics(self.local_lights)
     }
+    /// `observe` -> `metrics.lightmaps` (see `MeshRenderer::lightmap_observation`).
+    pub fn lightmap_observation(&self) -> Option<serde_json::Value> {
+        self.meshes.lightmap_observation(self.ibl.failed_paths())
+    }
+    pub fn local_light_counts(&self) -> (usize, usize) {
+        self.local_lights
+    }
 }
 
-fn depth_view(
+pub(crate) fn depth_view(
     device: &wgpu::Device,
     width: u32,
     height: u32,
@@ -1546,7 +2676,7 @@ pub(crate) fn scene_color_pipelines(
     [pipeline, sky_pipeline, sky_late_pipeline]
 }
 
-fn cube_vertices() -> Vec<Vertex> {
+pub(crate) fn cube_vertices() -> Vec<Vertex> {
     let mut vertices = vec![];
     for (normal, a, b) in [
         (Vec3::X, Vec3::Y, Vec3::Z),
@@ -1716,6 +2846,17 @@ mod tests {
         let start = source.find("@vertex fn vs_sky").unwrap();
         let body = &source[start..start + source[start..].find('}').unwrap()];
         assert!(body.contains("vec4<f32>(p[i],1.0,1.0)"), "{body}");
+    }
+
+    #[test]
+    fn debug_line_wgsl_validates() {
+        let module = naga::front::wgsl::parse_str(include_str!("debug_line.wgsl")).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
     }
 }
 

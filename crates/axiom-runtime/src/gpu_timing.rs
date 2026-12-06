@@ -17,6 +17,7 @@ pub enum Section {
     Shadows,
     LocalShadows,
     World,
+    Ssao,
     VfxDraw,
     Post,
     Bloom,
@@ -26,7 +27,7 @@ pub enum Section {
     Ui,
 }
 
-pub const SECTIONS: usize = 11;
+pub const SECTIONS: usize = 12;
 
 impl Section {
     pub const ALL: [Section; SECTIONS] = [
@@ -34,6 +35,7 @@ impl Section {
         Section::Shadows,
         Section::LocalShadows,
         Section::World,
+        Section::Ssao,
         Section::VfxDraw,
         Section::Post,
         Section::Bloom,
@@ -49,6 +51,7 @@ impl Section {
             Section::Shadows => "shadows",
             Section::LocalShadows => "local_shadows",
             Section::World => "world",
+            Section::Ssao => "ssao",
             Section::VfxDraw => "vfx_draw",
             Section::Post => "post",
             Section::Bloom => "bloom",
@@ -67,10 +70,10 @@ pub struct GpuFrame {
     pub total: f32,
 }
 
-/// Timestamps one frame may write: the start, VFX compute, sun and local shadows, five per
-/// camera view (world, VFX, bloom, tone map, post; `MAX_CAMERAS` = 8), FXAA and two interface
-/// passes is 47.
-const QUERIES: u32 = 48;
+/// Timestamps one frame may write: the start, VFX compute, sun and local shadows, up to seven
+/// per camera view (world opaque, SSAO, world transparent, VFX, bloom, tone map, post;
+/// `MAX_CAMERAS` = 8), FXAA and two interface passes is 63.
+const QUERIES: u32 = 64;
 /// Frames in flight at most (readbacks usually complete 1–3 frames later).
 const SLOTS: usize = 4;
 
@@ -381,7 +384,7 @@ mod tests {
         assert!(frame(&[10], &sections, 1.0).is_none());
         assert_eq!(
             Section::ALL.map(|s| s as usize),
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
             "ALL indexes GpuFrame::ms"
         );
     }

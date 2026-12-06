@@ -24,13 +24,13 @@ fn axiom_sky(d:vec3<f32>,disk:bool)->vec3<f32> {
  var c:vec3<f32>;
  if y>=0.0 {
   var t=pow(y,g.sky_horizon.w);
-  if mode>1.5 {t=1.0-pow(1.0-y,g.sky_horizon.w);}
+  if mode>1.5&&mode<2.5 {t=1.0-pow(1.0-y,g.sky_horizon.w);}
   c=mix(g.sky_horizon.rgb,g.sky_zenith.rgb,t);
  } else {
   c=mix(g.sky_horizon.rgb,g.sky_ground.rgb,smoothstep(0.0,1.0,clamp(-y/0.17,0.0,1.0)));
  }
  c*=g.sky_ground.w;
- if mode>1.5 {
+ if mode>1.5&&mode<2.5 {
   let cs=max(dot(d,g.suns[0].direction_shadow.xyz),0.0);let above=clamp((y+0.02)/0.04,0.0,1.0);
   var glow=pow(cs,12.0)*g.sky_sun.y*above;
   if disk&&g.sky_sun.x<=1.0 {
@@ -63,9 +63,10 @@ fn axiom_ambient(n:vec3<f32>)->vec3<f32> {
  if t>=0.0 {return mix(g.ambient_equator.rgb,g.ambient_sky.rgb,t);}
  return mix(g.ambient_equator.rgb,g.ambient_ground.rgb,-t);
 }
-// The built-in tone curve of the lit paths; identity into the HDR target.
+// The built-in tone curve of the lit paths; finite Rgba16Float clamp (8192.0 leaves headroom for
+// stacked additive surfaces without ever overflowing 65504.0).
 fn axiom_tone(lit:vec3<f32>)->vec3<f32> {
- if g.ambient_ground.w>0.5 {return lit;}
+ if g.ambient_ground.w>0.5 {return clamp(select(vec3<f32>(0.0),lit,lit==lit),vec3<f32>(0.0),vec3<f32>(8192.0));}
  return lit/(lit+vec3<f32>(0.7));
 }
 fn axiom_fog(lit:vec3<f32>,p:vec3<f32>)->vec3<f32> {

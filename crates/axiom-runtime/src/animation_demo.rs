@@ -251,6 +251,7 @@ pub fn create(model: &Path, source: Option<&Path>, output: &Path) -> Result<serd
                 grid: true,
                 transform: Transform::default(),
                 emission: 0.0,
+                tags: vec![],
             }],
         },
     )?;

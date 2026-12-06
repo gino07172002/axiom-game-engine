@@ -84,6 +84,35 @@ pub struct RunOptions {
     pub smoke_frames: Option<u32>,
     pub screenshot: Option<PathBuf>,
     pub start_play: bool,
+    /// Multi-angle batch snapshot script (`axiom snapshot --camera-script`, G-05).
+    pub camera_script: Option<crate::snapshot::CameraScriptRun>,
+    /// Optional explicit window size in physical pixels (`--width`/`--height`).
+    pub window_size: Option<(u32, u32)>,
+    /// Initial debug render overlay state (`--debug-overlay`, G-09).
+    pub debug_overlay: Option<crate::presentation::DebugOverlay>,
+    /// Auto-watch assets and `world.json` inside `pack_dir` for live hot reload (`--watch`, G-06).
+    pub watch: bool,
+    /// Source content package directory when launched with `--pack DIR`.
+    pub pack_dir: Option<PathBuf>,
+}
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            mode: RunMode::Play { player: None },
+            load_slot: None,
+            replace_world: false,
+            db: PathBuf::from("data/world.sqlite"),
+            port: 0,
+            smoke_frames: None,
+            screenshot: None,
+            start_play: false,
+            camera_script: None,
+            window_size: None,
+            debug_overlay: None,
+            watch: false,
+            pack_dir: None,
+        }
+    }
 }
 pub enum RunMode {
     /// `player: Some(title)` is the shipped-game chrome (`axiom-player`): no developer bar,
@@ -161,6 +190,12 @@ struct App {
     activation: Option<Activation>,
     /// Editor Changes-list diff for an external revision, computed off the main thread.
     changes_job: Option<(i64, crate::jobs::Job<serde_json::Value>)>,
+    /// Bounded background validation for an in-game console `undo` targeting cold HDRI assets so
+    /// the frame thread never runs `ContentPackage::load` / SHA-256 hashing synchronously.
+    console_undo: Option<(Request, crate::jobs::Job<Result<()>>)>,
+    /// True while a console undo validator worker thread is still alive (even if detached after a
+    /// watchdog timeout), guaranteeing at most ONE validator worker ever runs concurrently.
+    console_undo_busy: Arc<std::sync::atomic::AtomicBool>,
     /// Model hot reload by content hash (`reload_assets`, editor `asset.reload|watch`).
     asset_reload: crate::asset_reload::Reload,
     /// Revision of the in-flight activation when `reload_assets` started it as a retry
@@ -205,6 +240,44 @@ struct App {
     /// Play without editor under `AXIOM_GPU_TIMING=1`: summed section ms, summed total ms and
     /// measured frames (reported with the `--smoke-frames` result).
     play_gpu: Option<([f64; crate::gpu_timing::SECTIONS], f64, u64)>,
+    /// Multi-angle batch snapshot runner (`axiom snapshot --camera-script`, G-05).
+    script_state: Option<ScriptState>,
+    /// Pack `world.json` hot-reload watcher (`--watch`, G-06).
+    world_watch: Option<WorldWatch>,
+}
+
+struct ScriptState {
+    shot_index: usize,
+    shot_frames: u32,
+    configured: bool,
+    hidden_by_shot: Vec<String>,
+    results: Vec<crate::snapshot::ShotResult>,
+}
+
+struct WorldWatch {
+    pack_dir: PathBuf,
+    last_stamp: Option<(u64, std::time::SystemTime)>,
+    elapsed: f32,
+}
+impl WorldWatch {
+    fn new(pack_dir: PathBuf) -> Self {
+        let last_stamp = Self::stamp(&pack_dir);
+        Self {
+            pack_dir,
+            last_stamp,
+            elapsed: 0.0,
+        }
+    }
+    fn stamp(pack_dir: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+        let path = if pack_dir.is_file() {
+            pack_dir.to_path_buf()
+        } else {
+            pack_dir.join("world.json")
+        };
+        let meta = std::fs::metadata(path).ok()?;
+        let mtime = meta.modified().ok()?;
+        Some((meta.len(), mtime))
+    }
 }
 
 /// Play-in-editor debug overlay, projected through the first active game view.
@@ -658,6 +731,7 @@ pub fn measure_edit_live(
             smoke_frames: None,
             screenshot: None,
             start_play: false,
+            ..Default::default()
         },
         registry,
         store,
@@ -796,6 +870,25 @@ impl App {
             }
         };
         let mut runtime = WorldRuntime::new(world, rev, registry.clone())?;
+        if let Some(overlay) = &options.debug_overlay {
+            runtime.set_debug_overlay(overlay.clone());
+        }
+        let script_state = options.camera_script.as_ref().map(|_| ScriptState {
+            shot_index: 0,
+            shot_frames: 0,
+            configured: false,
+            hidden_by_shot: vec![],
+            results: vec![],
+        });
+        let world_watch = if options.watch {
+            options.pack_dir.clone().map(WorldWatch::new)
+        } else {
+            None
+        };
+        let mut asset_reload = crate::asset_reload::Reload::default();
+        if options.watch {
+            asset_reload.watch = true;
+        }
         if let Some(slot) = &options.load_slot {
             anyhow::ensure!(editor.is_none(), "editor starts from the committed scene");
             runtime.load_slot(
@@ -881,7 +974,9 @@ impl App {
             background_activation: false,
             activation: None,
             changes_job: None,
-            asset_reload: Default::default(),
+            console_undo: None,
+            console_undo_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            asset_reload,
             retry_rev: None,
             reload_waiting: false,
             writer_required: false,
@@ -911,7 +1006,111 @@ impl App {
                 0.0,
                 0,
             )),
+            script_state,
+            world_watch,
         })
+    }
+
+    fn is_headless(&self) -> bool {
+        self.options.smoke_frames.is_some() || self.options.camera_script.is_some()
+    }
+
+    fn poll_world_watch(&mut self, elapsed: f32) {
+        let Some(watch) = &mut self.world_watch else {
+            return;
+        };
+        watch.elapsed += elapsed;
+        if watch.elapsed < 1.0 {
+            return;
+        }
+        watch.elapsed = 0.0;
+        let next_stamp = WorldWatch::stamp(&watch.pack_dir);
+        if next_stamp.is_none() || next_stamp == watch.last_stamp {
+            return;
+        }
+        watch.last_stamp = next_stamp;
+        let pack_dir = watch.pack_dir.clone();
+        match axiom_core::ContentPackage::load(&pack_dir, &self.store.registry) {
+            Ok(pkg) => {
+                if let Ok(rev) = self.store.revision() {
+                    match self
+                        .store
+                        .apply(Some(rev), vec![axiom_core::Edit::replace(pkg.world)])
+                    {
+                        Ok(_) => {
+                            let _ = self.reload();
+                            self.ui
+                                .output
+                                .push("HOT-RELOAD  world.json reloaded".into());
+                        }
+                        Err(e) => {
+                            self.ui
+                                .output
+                                .push(format!("HOT-RELOAD  world.json apply failed: {e:#}"));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                self.ui.output.push(format!(
+                    "HOT-RELOAD  world.json parse/validate failed: {e:#}"
+                ));
+            }
+        }
+    }
+
+    fn prepare_current_shot(&mut self) -> Result<Option<u32>> {
+        let Some(run) = self.options.camera_script.clone() else {
+            return Ok(None);
+        };
+        let Some(st) = &mut self.script_state else {
+            return Ok(None);
+        };
+        let Some(shot) = run.script.shots.get(st.shot_index) else {
+            return Ok(None);
+        };
+        let wait = shot.wait_frames.unwrap_or(run.script.default_wait_frames);
+        if !st.configured {
+            // Restore entities hidden by the previous shot.
+            for id in st.hidden_by_shot.drain(..) {
+                self.runtime.set_entity_hidden(&id, false);
+            }
+            if let Some(scenes) = &shot.active_scenes {
+                self.runtime.set_active_scenes(Some(scenes));
+            }
+            for id in &shot.hide_entities {
+                if self.runtime.set_entity_hidden(id, true) {
+                    st.hidden_by_shot.push(id.clone());
+                }
+            }
+            for id in &shot.show_entities {
+                self.runtime.set_entity_hidden(id, false);
+            }
+            for raw in &shot.commands {
+                let cmd: axiom_core::gameplay::RuntimeCommand =
+                    serde_json::from_value(raw.clone())?;
+                self.runtime.command(&cmd)?;
+            }
+            let fov = shot.fov.unwrap_or(run.script.default_fov);
+            let near = shot.near.unwrap_or(0.05);
+            let far = shot.far.unwrap_or(400.0);
+            self.runtime
+                .set_camera_override(Some(crate::world::CameraOverride {
+                    eye: glam::Vec3::from_array(shot.eye),
+                    target: glam::Vec3::from_array(shot.target),
+                    fov_degrees: fov,
+                    near,
+                    far,
+                }));
+            let overlay = shot
+                .debug_overlay
+                .clone()
+                .unwrap_or_else(|| run.default_overlay.clone());
+            self.runtime.set_debug_overlay(overlay);
+            st.configured = true;
+            st.shot_frames = 0;
+        }
+        Ok(Some(wait))
     }
 
     /// Editor commits go to a writer thread with its own connection to the database file.
@@ -1777,8 +1976,20 @@ impl App {
             if let Some(shadows) = renderer.local_shadows_observation() {
                 observation.metrics.insert("local_shadows".into(), shadows);
             }
+            // Only present once the GPU drop reaper fell behind its queue budget.
+            if let Some(peak) = crate::jobs::drop_backlog_peak() {
+                observation
+                    .metrics
+                    .insert("gpu_drop_backlog_peak".into(), serde_json::json!(peak));
+            }
+            if let Some(ibl) = renderer.ibl_observation() {
+                observation.metrics.insert("ibl".into(), ibl);
+            }
             if let Some(lighting) = renderer.lighting_observation() {
                 observation.metrics.insert("lighting".into(), lighting);
+            }
+            if let Some(lightmaps) = renderer.lightmap_observation() {
+                observation.metrics.insert("lightmaps".into(), lightmaps);
             }
             if let Some(post) = renderer.post_observation() {
                 observation.metrics.insert("render_post".into(), post);
@@ -2254,7 +2465,7 @@ impl App {
             && (self.game_input || !self.play_in_tab())
             && self.runtime.pointer_allowed()
             && self.focused
-            && self.options.smoke_frames.is_none();
+            && !self.is_headless();
         if let Some(window) = &self.window {
             if should != self.captured {
                 if should {
@@ -2661,6 +2872,57 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Unwraps `Request::Undo`, `Request::Acl { text: "undo REV" }`, and nested `Request::Execute`
+    /// wrappers so interactive console undo validation ALWAYS runs off the frame thread for cold
+    /// HDRI packages.
+    fn console_undo_target_rev(request: &Request) -> Option<i64> {
+        match request {
+            Request::Undo { rev, .. } => Some(*rev),
+            Request::Acl {
+                text,
+                preview: false,
+                propose: false,
+                ..
+            } => axiom_core::acl::undo_target(text),
+            Request::Execute { request, .. } => Self::console_undo_target_rev(request),
+            _ => None,
+        }
+    }
+
+    fn poll_console_undo(&mut self) -> Result<()> {
+        let Some((_, job)) = &mut self.console_undo else {
+            return Ok(());
+        };
+        let Some(outcome) = job.poll() else {
+            return Ok(());
+        };
+        let (request, _) = self.console_undo.take().unwrap();
+        match outcome {
+            crate::jobs::Outcome::Done {
+                value: Ok(()),
+                stop: None,
+            } => {
+                match self.store.execute(request) {
+                    Ok(v) => self.ui.output.push(v.to_string()),
+                    Err(e) => self.ui.output.push(format!("ERROR  {e:#}")),
+                }
+                self.reload()?;
+            }
+            crate::jobs::Outcome::Done { value: Err(e), .. } => {
+                self.ui.output.push(format!("ERROR  {e:#}"));
+            }
+            crate::jobs::Outcome::Done {
+                stop: Some(stop), ..
+            }
+            | crate::jobs::Outcome::Abandoned { stop } => {
+                self.ui
+                    .output
+                    .push(format!("ERROR  undo package validation {}", stop.name()));
+            }
+        }
+        Ok(())
     }
 
     fn poll_changes(&mut self) {
@@ -3307,12 +3569,11 @@ impl App {
             .as_ref()
             .is_some_and(|e| e.debug.profiler.wants());
         self.runtime.set_system_profiling(profiling);
+        self.poll_world_watch(elapsed);
+        let script_wait = self.prepare_current_shot()?;
         let mut steps = 0;
-        if self.ui.playing
-            && !self.ui.console
-            && (self.focused || self.options.smoke_frames.is_some())
-        {
-            steps = self.advance(if self.options.smoke_frames.is_some() {
+        if self.ui.playing && !self.ui.console && (self.focused || self.is_headless()) {
+            steps = self.advance(if self.is_headless() {
                 1.0 / 60.0
             } else {
                 elapsed
@@ -3339,6 +3600,7 @@ impl App {
         }
         self.poll_activation()?;
         self.poll_changes();
+        self.poll_console_undo()?;
         self.poll_asset_reload();
         phases.mark("simulate");
         let window = self.window.as_ref().unwrap().clone();
@@ -3567,15 +3829,102 @@ impl App {
                 Action::Quit => event_loop.exit(),
                 // A shipped game has no console; nothing may author through it.
                 Action::Apply(_) if self.ui.player => {}
-                Action::Apply(command) => {
-                    let response =
-                        parse_request(&command).and_then(|request| if matches!(request,Request::Observe{}) {Ok(serde_json::json!({"ok":true,"runtime":true,"observation":self.observation()}))}else if let Request::ObserveDelta{cursor,fields,trace_limit,max_bytes}=request {let snapshot=serde_json::json!(self.observation());self.history.observe(&snapshot,cursor.as_deref(),&fields,trace_limit,max_bytes)}else if request.is_runtime(){self.runtime_request(request)}else{self.store.execute(request)});
-                    self.ui.output.push(match response {
-                        Ok(v) => v.to_string(),
-                        Err(e) => format!("ERROR  {e:#}"),
-                    });
-                    self.reload()?;
-                }
+                Action::Apply(command) => match parse_request(&command) {
+                    Ok(request)
+                        if Self::console_undo_target_rev(&request).is_some()
+                            && !matches!(&request, Request::Execute { request_id, .. } if self.store.has_durable_receipt(request_id)) =>
+                    {
+                        let rev = Self::console_undo_target_rev(&request).unwrap();
+                        let cold_world = self
+                            .store
+                            .revision_json(rev)
+                            .and_then(|raw| self.store.registry.decode(serde_json::from_str(&raw)?))
+                            .ok()
+                            .filter(axiom_core::has_unverified_env_paths);
+                        if let Some(world) = cold_world {
+                            if self.console_undo.is_some()
+                                || self
+                                    .console_undo_busy
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                self.ui.output.push(
+                                    "ERROR  undo package validation is already running".into(),
+                                );
+                            } else {
+                                let reg = self.store.registry.clone();
+                                let busy = self.console_undo_busy.clone();
+                                busy.store(true, std::sync::atomic::Ordering::Release);
+                                struct BusyGuard(Arc<std::sync::atomic::AtomicBool>);
+                                impl Drop for BusyGuard {
+                                    fn drop(&mut self) {
+                                        self.0.store(false, std::sync::atomic::Ordering::Release);
+                                    }
+                                }
+                                match crate::jobs::Job::spawn(
+                                    "undo_validate",
+                                    format!("undo rev {rev}"),
+                                    std::time::Duration::from_secs(30),
+                                    move |_| {
+                                        let _guard = BusyGuard(busy);
+                                        axiom_core::validate_undo_env_paths_with_registry(
+                                            &world, &reg,
+                                        )
+                                    },
+                                ) {
+                                    Ok(job) => {
+                                        self.console_undo = Some((request, job));
+                                        self.ui.output.push(format!(
+                                            "VALIDATING package assets for undo rev {rev}..."
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        self.console_undo_busy
+                                            .store(false, std::sync::atomic::Ordering::Release);
+                                        self.ui.output.push(format!("ERROR  {e:#}"));
+                                    }
+                                }
+                            }
+                        } else {
+                            match self.store.execute(request) {
+                                Ok(v) => self.ui.output.push(v.to_string()),
+                                Err(e) => self.ui.output.push(format!("ERROR  {e:#}")),
+                            }
+                            self.reload()?;
+                        }
+                    }
+                    Ok(request) => {
+                        let response = if matches!(request, Request::Observe {}) {
+                            Ok(
+                                serde_json::json!({"ok":true,"runtime":true,"observation":self.observation()}),
+                            )
+                        } else if let Request::ObserveDelta {
+                            cursor,
+                            fields,
+                            trace_limit,
+                            max_bytes,
+                        } = request
+                        {
+                            let snapshot = serde_json::json!(self.observation());
+                            self.history.observe(
+                                &snapshot,
+                                cursor.as_deref(),
+                                &fields,
+                                trace_limit,
+                                max_bytes,
+                            )
+                        } else if request.is_runtime() {
+                            self.runtime_request(request)
+                        } else {
+                            self.store.execute(request)
+                        };
+                        self.ui.output.push(match response {
+                            Ok(v) => v.to_string(),
+                            Err(e) => format!("ERROR  {e:#}"),
+                        });
+                        self.reload()?;
+                    }
+                    Err(e) => self.ui.output.push(format!("ERROR  {e:#}")),
+                },
             }
         }
         if let Some(editor) = &mut self.editor {
@@ -3624,8 +3973,27 @@ impl App {
         }
         self.frames += 1;
         let final_frame = self.options.smoke_frames.is_some_and(|n| self.frames >= n);
-        // Only the final `--smoke-frames` frame reads back synchronously (one-shot runner).
-        let capture_path = if final_frame {
+        let mut script_capture: Option<(String, PathBuf, u32)> = None;
+        if let (Some(wait), Some(run), Some(st)) = (
+            script_wait,
+            self.options.camera_script.as_ref(),
+            self.script_state.as_mut(),
+        ) {
+            st.shot_frames += 1;
+            if st.shot_frames >= wait {
+                if let Some(shot) = run.script.shots.get(st.shot_index) {
+                    let out = run.shot_output_path(shot);
+                    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    script_capture = Some((shot.name.clone(), out, st.shot_frames));
+                }
+            }
+        }
+        // Only the final `--smoke-frames` frame or a ready camera-script shot reads back synchronously.
+        let capture_path = if let Some((_, ref path, _)) = script_capture {
+            Some(path.as_path())
+        } else if final_frame {
             self.options.screenshot.as_deref()
         } else {
             None
@@ -3752,7 +4120,51 @@ impl App {
             self.slow_frames += 1;
             self.last_slow_frame = Some(slow);
         }
-        if final_frame {
+        if let Some((shot_name, shot_out, waited)) = script_capture {
+            let (lights_local, lights_dropped) = self
+                .renderer
+                .as_ref()
+                .map_or((0, 0), |r| r.local_light_counts());
+            let done = if let (Some(run), Some(st)) = (
+                self.options.camera_script.as_ref(),
+                self.script_state.as_mut(),
+            ) {
+                st.results.push(crate::snapshot::ShotResult {
+                    name: shot_name,
+                    out: shot_out,
+                    frames_waited: waited,
+                    lights_local,
+                    lights_dropped,
+                });
+                st.shot_index += 1;
+                st.configured = false;
+                st.shot_frames = 0;
+                st.shot_index >= run.script.shots.len()
+            } else {
+                true
+            };
+            if done {
+                let results = self
+                    .script_state
+                    .as_ref()
+                    .map(|s| s.results.clone())
+                    .unwrap_or_default();
+                let gpu_memory = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| crate::measure::gpu_memory(&r.device));
+                let summary = serde_json::json!({
+                    "ok": true,
+                    "frames": self.frames,
+                    "gpu": self.ui.gpu,
+                    "gpu_memory": gpu_memory,
+                    "process_memory": crate::measure::process_memory(),
+                    "shots": results,
+                });
+                println!("{summary}");
+                event_loop.exit();
+            }
+        } else if final_frame {
             if let Some(path) = &self.options.screenshot {
                 let json_path = path.with_extension("json");
                 std::fs::write(json_path, serde_json::to_string_pretty(&obs)?)?;
@@ -3799,17 +4211,22 @@ impl ApplicationHandler for App {
                 })
                 .unwrap_or(winit::dpi::LogicalSize::new(1280.0, 800.0));
             // QA captures at an exact size: AXIOM_WINDOW_SIZE=1920x1080 (physical pixels).
-            let size: winit::dpi::Size = match std::env::var("AXIOM_WINDOW_SIZE")
-                .ok()
-                .and_then(|v| {
-                    let (w, h) = v.split_once('x')?;
-                    Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
-                })
-                .filter(|&(w, h)| (640..=7680).contains(&w) && (480..=4320).contains(&h))
-            {
-                Some((w, h)) => winit::dpi::PhysicalSize::new(w, h).into(),
-                None => size.into(),
+            let size: winit::dpi::Size = if let Some((w, h)) = self.options.window_size {
+                winit::dpi::PhysicalSize::new(w, h).into()
+            } else {
+                match std::env::var("AXIOM_WINDOW_SIZE")
+                    .ok()
+                    .and_then(|v| {
+                        let (w, h) = v.split_once('x')?;
+                        Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+                    })
+                    .filter(|&(w, h)| (640..=7680).contains(&w) && (480..=4320).contains(&h))
+                {
+                    Some((w, h)) => winit::dpi::PhysicalSize::new(w, h).into(),
+                    None => size.into(),
+                }
             };
+            let headless = self.is_headless();
             let window = Arc::new(
                 event_loop.create_window(
                     Window::default_attributes()
@@ -3826,11 +4243,11 @@ impl ApplicationHandler for App {
                         .with_window_icon(crate::branding::window_icon())
                         .with_inner_size(size)
                         .with_min_inner_size(winit::dpi::LogicalSize::new(960.0, 600.0))
-                        .with_visible(self.options.smoke_frames.is_none()),
+                        .with_visible(!headless),
                 )?,
             );
             let mut renderer = pollster::block_on(Renderer::new(window.clone()))?;
-            renderer.wait_post_build = self.options.smoke_frames.is_some();
+            renderer.wait_post_build = headless;
             renderer.prepare_shaders(self.runtime.shaders())?;
             if let Some(editor) = &mut self.editor {
                 // Asset thumbnails render off-screen on this device (from their worker).
@@ -3941,6 +4358,32 @@ impl ApplicationHandler for App {
                         return;
                     }
                     if down && !event.repeat {
+                        if key == KeyCode::F2 && !self.ui.player {
+                            let ov = self.runtime.debug_overlay_mut();
+                            ov.shading = ov.shading.next();
+                            let label = ov.shading.label();
+                            self.ui.output.push(format!("DEBUG  shading={label}"));
+                            return;
+                        }
+                        if key == KeyCode::F3 && !self.ui.player {
+                            let ov = self.runtime.debug_overlay_mut();
+                            let next = !(ov.colliders || ov.walkable || ov.zones);
+                            ov.colliders = next;
+                            ov.walkable = next;
+                            ov.zones = next;
+                            ov.waypoints = next;
+                            self.ui
+                                .output
+                                .push(format!("DEBUG  colliders/walkable/zones={next}"));
+                            return;
+                        }
+                        if key == KeyCode::F4 && !self.ui.player {
+                            let ov = self.runtime.debug_overlay_mut();
+                            ov.lights = !ov.lights;
+                            let on = ov.lights;
+                            self.ui.output.push(format!("DEBUG  light_gizmos={on}"));
+                            return;
+                        }
                         if key == KeyCode::F8 && self.editor.is_some() {
                             if let Err(error) = self.editor_play(false) {
                                 self.ui.output.push(format!("STOP FAILED: {error:#}"));
@@ -3998,7 +4441,7 @@ impl ApplicationHandler for App {
                     self.mouse_down = true;
                 }
             }
-            WindowEvent::RedrawRequested if self.options.smoke_frames.is_none() => {
+            WindowEvent::RedrawRequested if !self.is_headless() => {
                 if let Err(e) = self.frame(event_loop) {
                     self.error = Some(e);
                     event_loop.exit();
@@ -4024,7 +4467,7 @@ impl ApplicationHandler for App {
             return;
         }
         // Windows suppresses WM_PAINT for invisible windows. Drive GPU QA explicitly.
-        if self.options.smoke_frames.is_some() && self.renderer.is_some() {
+        if self.is_headless() && self.renderer.is_some() {
             if let Err(error) = self.frame(event_loop) {
                 self.error = Some(error);
                 event_loop.exit();
@@ -4090,6 +4533,7 @@ mod tests {
                 smoke_frames: None,
                 screenshot: None,
                 start_play: false,
+                ..Default::default()
             },
             registry,
             store,
@@ -4298,6 +4742,7 @@ mod tests {
                 smoke_frames: None,
                 screenshot: None,
                 start_play: false,
+                ..Default::default()
             },
             registry,
             store,
@@ -4378,6 +4823,7 @@ mod tests {
                 smoke_frames: None,
                 screenshot: None,
                 start_play: false,
+                ..Default::default()
             },
             registry,
             store,
@@ -4686,6 +5132,7 @@ mod tests {
                 smoke_frames: None,
                 screenshot: None,
                 start_play: false,
+                ..Default::default()
             },
             registry,
             store,
@@ -5752,6 +6199,7 @@ mod tests {
                 smoke_frames: None,
                 screenshot: None,
                 start_play: false,
+                ..Default::default()
             },
             registry.clone(),
             store,
@@ -5875,6 +6323,7 @@ mod tests {
                 smoke_frames: None,
                 screenshot: None,
                 start_play: false,
+                ..Default::default()
             },
             registry.clone(),
             store,
@@ -6073,6 +6522,7 @@ mod tests {
                 smoke_frames: None,
                 screenshot: None,
                 start_play: true,
+                ..Default::default()
             },
             registry.clone(),
             store,

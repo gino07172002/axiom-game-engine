@@ -4,6 +4,7 @@ use anyhow::{ensure, Result};
 use axiom_animation::AlphaMode;
 use bytemuck::{Pod, Zeroable};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use wgpu::util::DeviceExt;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -11,10 +12,12 @@ struct Vertex {
     position: [f32; 3],
     normal: [f32; 3],
     uv: [f32; 2],
+    tangent: [f32; 4],
+    uv1: [f32; 2],
 }
 pub(crate) fn mesh_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 3] =
-        wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2];
+    const ATTRIBUTES: [wgpu::VertexAttribute; 5] =
+        wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32x2];
     wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -116,6 +119,50 @@ pub(crate) fn color_pipelines(
     });
     (pipelines, outline_pipeline)
 }
+
+/// Wireframe pipeline for meshes in `format` (`hdr_build` calls this for `HDR_FORMAT` off-thread).
+pub(crate) fn wireframe_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("mesh wireframe pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vertex_main"),
+            compilation_options: Default::default(),
+            buffers: &[mesh_vertex_layout()],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fragment_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            polygon_mode: wgpu::PolygonMode::Line,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview: None,
+        cache: None,
+    })
+}
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Draw {
@@ -129,6 +176,20 @@ struct Draw {
     face: [f32; 4],
     decal: [[f32; 4]; 3],
     colors: [u32; 4],
+    /// PBR / Emissive / Unlit / Per-texture UV set & KHR_texture_transform (G-02 / G-13).
+    emissive: [f32; 4],
+    pbr: [f32; 4],
+    pbr_flags: [f32; 4],
+    uv_base: [f32; 4],
+    uv_normal: [f32; 4],
+    uv_mr: [f32; 4],
+    uv_ao: [f32; 4],
+    uv_emissive: [f32; 4],
+    uv_rot0: [f32; 4],
+    uv_rot1: [f32; 4],
+    /// `render.lightmap` (`crate::lightmap::draw_fields`).
+    lightmap: [f32; 4],
+    lightmap_params: [f32; 4],
 }
 /// Bytes between two draws' uniforms (dynamic offsets are multiples of 256).
 const DRAW_STRIDE: usize = 512;
@@ -141,6 +202,9 @@ struct Material {
     alpha: AlphaMode,
     double_sided: bool,
     color: [f32; 4],
+    pbr: axiom_animation::PbrMaterial,
+    /// Local-space AABB center of this primitive's indexed vertices (for per-primitive capture sort).
+    local_center: glam::Vec3,
 }
 struct Mesh {
     vertices: wgpu::Buffer,
@@ -168,10 +232,392 @@ pub struct MeshRenderer {
     /// `color_pipelines` for `hdr::HDR_FORMAT` (built on first use) and whether draws use them.
     hdr: Option<(Vec<wgpu::RenderPipeline>, wgpu::RenderPipeline)>,
     use_hdr: bool,
+    format: wgpu::TextureFormat,
+    wireframe_ldr: Option<wgpu::RenderPipeline>,
+    wireframe_hdr: Option<wgpu::RenderPipeline>,
     /// Clamped sampler of decal images (no repeat bleeding at the image border).
     decal_sampler: wgpu::Sampler,
     meshes: BTreeMap<String, Mesh>,
     active: Vec<ActiveMesh>,
+    /// `@group(2)` of the built-in lit, outline, wireframe and capture pipelines.
+    lightmaps: LightmapAtlases,
+}
+/// Uploaded `render.lightmaps` atlases by canonical path, decoded off-thread by the IBL image
+/// loader (`IblGpu::request_atlas`; headless captures revalidate them first), and the black
+/// default group of primitives without a bound atlas.
+struct LightmapAtlases {
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    none: wgpu::BindGroup,
+    atlases: BTreeMap<String, LightmapAtlas>,
+    /// Incremented per `prepare`; atlases unused for `LIGHTMAP_GRACE` of them, and the least
+    /// recently used beyond `MAX_LIGHTMAPS`, are released.
+    epoch: u64,
+    /// The last `prepare`'s use of `render.lightmap`, for `observe`.
+    stats: LightmapStats,
+    /// Hash of the atlases (path, size, content) sampled by the last `prepare`.
+    signature: u64,
+}
+/// Why an entity's `render.lightmap` did not light (some of) its primitives in the last
+/// `prepare`; `observe` reports each with a count of entities and one example ID.
+const LIGHTMAP_UNUSED: [&str; 8] = [
+    "pending",
+    "over_budget",
+    "custom_material",
+    "legacy_look",
+    "unlit",
+    "toon",
+    "missing_uv1",
+    "failed",
+];
+const PENDING: usize = 0;
+const OVER_BUDGET: usize = 1;
+const CUSTOM_MATERIAL: usize = 2;
+const LEGACY_LOOK: usize = 3;
+const UNLIT: usize = 4;
+const TOON: usize = 5;
+const MISSING_UV1: usize = 6;
+const FAILED: usize = 7;
+/// Per `LIGHTMAP_UNUSED` reason: entities, the first entity ID (buffer reused) and its lightmap.
+type UnusedLightmaps = (u32, String, Option<Arc<crate::lightmap::MeshLightmap>>);
+#[derive(Default)]
+struct LightmapStats {
+    /// Entities with at least one primitive sampling its atlas.
+    bound: u32,
+    unused: [UnusedLightmaps; LIGHTMAP_UNUSED.len()],
+}
+impl LightmapStats {
+    fn reset(&mut self) {
+        self.bound = 0;
+        for (count, _, lightmap) in &mut self.unused {
+            *count = 0;
+            *lightmap = None;
+        }
+    }
+    fn count(
+        &mut self,
+        reasons: [bool; LIGHTMAP_UNUSED.len()],
+        id: &str,
+        lightmap: Option<&Arc<crate::lightmap::MeshLightmap>>,
+    ) {
+        for (hit, (count, example, example_lightmap)) in reasons.into_iter().zip(&mut self.unused) {
+            if hit {
+                if *count == 0 {
+                    example.clear();
+                    example.push_str(id);
+                    *example_lightmap = lightmap.cloned();
+                }
+                *count += 1;
+            }
+        }
+    }
+    /// The first entity whose atlas could not be sampled (failed, over budget, then still
+    /// loading): its reason, ID and lightmap. Strict headless captures refuse such a frame.
+    fn unready(&self) -> Option<(&'static str, &str, &crate::lightmap::MeshLightmap)> {
+        [FAILED, OVER_BUDGET, PENDING]
+            .into_iter()
+            .find_map(|reason| {
+                let (count, example, lightmap) = &self.unused[reason];
+                match lightmap {
+                    Some(lightmap) if *count > 0 => {
+                        Some((LIGHTMAP_UNUSED[reason], example.as_str(), lightmap.as_ref()))
+                    }
+                    _ => None,
+                }
+            })
+    }
+}
+/// Atlases to release, least recently used first, so `need` more texels fit beside the
+/// resident `(path, texels, last used)` atlases other than `path`; never one used in `epoch`
+/// (bound, or wanted by a primitive of this `prepare`).
+/// None (nothing released) when even releasing all the others would not make room.
+fn lightmap_evictions<'a>(
+    resident: impl Iterator<Item = (&'a str, u64, u64)> + Clone,
+    path: &str,
+    need: u64,
+    epoch: u64,
+) -> Option<Vec<&'a str>> {
+    use axiom_core::lightmap::MAX_LIGHTMAP_TEXELS;
+    let others = resident.filter(|(p, ..)| *p != path);
+    let (mut total, mut bound) = (0u64, 0u64);
+    for (_, texels, used) in others.clone() {
+        total += texels;
+        bound += if used == epoch { texels } else { 0 };
+    }
+    // Checked before collecting: a rejected atlas is retried every frame without allocating.
+    if bound + need > MAX_LIGHTMAP_TEXELS {
+        return None;
+    }
+    if total + need <= MAX_LIGHTMAP_TEXELS {
+        return Some(vec![]);
+    }
+    let mut others: Vec<_> = others.filter(|(.., used)| *used != epoch).collect();
+    others.sort_by_key(|(.., used)| std::cmp::Reverse(epoch.wrapping_sub(*used)));
+    let mut evict = vec![];
+    for (p, texels, _) in others {
+        if total + need <= MAX_LIGHTMAP_TEXELS {
+            break;
+        }
+        total -= texels;
+        evict.push(p);
+    }
+    (total + need <= MAX_LIGHTMAP_TEXELS).then_some(evict)
+}
+/// Why a primitive does not sample its entity's atlas: UV1 copied from UV0 does not address
+/// the atlas rect; unlit and toon shading have no ambient term to replace.
+/// The shader branch decides first: unlit and toon never sample, whatever UV1 holds.
+fn lightmap_skip(pbr: &axiom_animation::PbrMaterial, toon_bands: f32) -> Option<usize> {
+    if pbr.unlit {
+        Some(UNLIT)
+    } else if toon_bands > 0.5 {
+        Some(TOON)
+    } else if !pbr.has_uv1 {
+        Some(MISSING_UV1)
+    } else {
+        None
+    }
+}
+/// The `render.toon` bands of primitive `i` (0 = no toon look).
+fn toon_bands(frame: &MeshFrame, i: usize) -> f32 {
+    frame
+        .style
+        .as_ref()
+        .and_then(|s| s.primitives.get(i))
+        .map_or(0.0, |p| p.toon[0])
+}
+/// Some drawn primitive of `frame` samples a bound atlas (asset materials map one-to-one to
+/// the uploaded primitives).
+fn samples_lightmap(frame: &MeshFrame) -> bool {
+    frame.asset.materials.iter().enumerate().any(|(i, m)| {
+        m.index_count > 0
+            && !axiom_animation::part_set(&frame.hidden, i)
+            && lightmap_skip(&m.pbr, toon_bands(frame, i)).is_none()
+    })
+}
+/// Result of binding an atlas for this `prepare`.
+enum AtlasBind {
+    Bound(wgpu::BindGroup),
+    /// Not decoded yet (the IBL image loader decodes it off-thread).
+    Pending,
+    /// The decode failed (`IblGpu::failed_paths` has the error); nothing stays uploaded.
+    Failed,
+    /// Larger than `MAX_LIGHTMAP_SIDE` per side or past `MAX_LIGHTMAP_TEXELS` with the atlases
+    /// this `prepare` uses: not uploaded.
+    OverBudget,
+}
+/// `prepare` calls an unused atlas stays uploaded (about 10 s at 60 fps), so meshes culled
+/// for a moment do not re-upload it.
+const LIGHTMAP_GRACE: u64 = 600;
+struct LightmapAtlas {
+    /// Width, height and content hash of the uploaded decode (the pixels are not retained).
+    source: (u32, u32, u64),
+    bind: wgpu::BindGroup,
+    used: u64,
+    /// Image publish sequence when this decode was taken: a newer publish of the path (a hot
+    /// reload) is requested even if the shared cache evicted it before this renderer saw it.
+    token: u64,
+    /// Epoch of the last `prepare` whose drawn primitives sample this atlas (marked before any
+    /// atlas is bound, so a budget eviction never releases one needed later in the same frame).
+    wanted: u64,
+}
+impl LightmapAtlases {
+    fn new(device: &wgpu::Device) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lightmap atlas"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("lightmap sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        // wgpu zero-initializes texture contents: a never-written 1x1 atlas is black.
+        let black = device
+            .create_texture(&lightmap_texture(1, 1))
+            .create_view(&Default::default());
+        let none = lightmap_bind(device, &layout, &black, &sampler);
+        Self {
+            layout,
+            sampler,
+            none,
+            atlases: BTreeMap::new(),
+            epoch: 0,
+            stats: LightmapStats::default(),
+            signature: 0,
+        }
+    }
+    /// The atlas group of `path`: uploads the decode when it differs from the uploaded one.
+    /// `frame_images` (a strict capture's revalidated decodes) come first. Otherwise an atlas
+    /// not uploaded yet is requested from `load`, and an uploaded one is only compared with the
+    /// shared image cache (hot reload publishes there): an eviction keeps it without decoding
+    /// again, a failed reload requests it, and a failed decode releases it.
+    fn bind(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        path: &str,
+        frame_images: &BTreeMap<String, Arc<crate::ibl::EquirectImage>>,
+        load: &mut dyn FnMut(&str) -> crate::ibl::AtlasLoad,
+    ) -> AtlasBind {
+        use crate::ibl::AtlasLoad;
+        use axiom_core::lightmap::MAX_LIGHTMAP_SIDE;
+        // Taken before the lookup: a publish racing it stays newer than the recorded token.
+        let token = crate::ibl::publish_token();
+        let cached = match frame_images.get(path) {
+            Some(image) => Some(image.clone()),
+            None => crate::ibl::try_cached_equirectangular(path),
+        };
+        let image = match cached {
+            Some(image) => Some(image),
+            None if self.atlases.get(path).is_some_and(|a| {
+                !crate::ibl::published_since(path, a.token)
+                    && !crate::ibl::env_path_needs_recovery(std::path::Path::new(path))
+            }) =>
+            {
+                None
+            }
+            None => match load(path) {
+                AtlasLoad::Ready(image) => Some(image),
+                AtlasLoad::Pending => None,
+                AtlasLoad::Failed => {
+                    self.atlases.remove(path);
+                    return AtlasBind::Failed;
+                }
+            },
+        };
+        if let Some(image) = image {
+            let source = (image.width, image.height, image.bytes_hash);
+            if let Some(atlas) = self.atlases.get_mut(path) {
+                atlas.token = token;
+            }
+            if self.atlases.get(path).is_none_or(|a| a.source != source) {
+                // Commit checks the budget; this guards images replaced on disk afterwards.
+                if image.width > MAX_LIGHTMAP_SIDE || image.height > MAX_LIGHTMAP_SIDE {
+                    // The stale upload would otherwise stay `wanted` and hold budget.
+                    self.atlases.remove(path);
+                    return AtlasBind::OverBudget;
+                }
+                let need = u64::from(image.width) * u64::from(image.height);
+                let epoch = self.epoch;
+                let resident = self.atlases.iter().map(move |(p, a)| {
+                    (
+                        p.as_str(),
+                        u64::from(a.source.0) * u64::from(a.source.1),
+                        if a.wanted == epoch { epoch } else { a.used },
+                    )
+                });
+                let Some(evict) = lightmap_evictions(resident, path, need, self.epoch) else {
+                    self.atlases.remove(path);
+                    return AtlasBind::OverBudget;
+                };
+                let evict: Vec<String> = evict.into_iter().map(str::to_owned).collect();
+                for p in &evict {
+                    self.atlases.remove(p);
+                }
+                let view =
+                    upload_lightmap(device, queue, image.width, image.height, &image.rgba16f);
+                let bind = lightmap_bind(device, &self.layout, &view, &self.sampler);
+                self.atlases.insert(
+                    path.to_string(),
+                    LightmapAtlas {
+                        source,
+                        bind,
+                        used: self.epoch,
+                        token,
+                        wanted: self.epoch,
+                    },
+                );
+            }
+        }
+        let Some(atlas) = self.atlases.get_mut(path) else {
+            return AtlasBind::Pending;
+        };
+        atlas.used = self.epoch;
+        AtlasBind::Bound(atlas.bind.clone())
+    }
+}
+fn upload_lightmap(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    rgba16f: &[u16],
+) -> wgpu::TextureView {
+    let descriptor = lightmap_texture(width, height);
+    let texture = device.create_texture(&descriptor);
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(rgba16f),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 8),
+            rows_per_image: Some(height),
+        },
+        descriptor.size,
+    );
+    texture.create_view(&Default::default())
+}
+fn lightmap_texture(width: u32, height: u32) -> wgpu::TextureDescriptor<'static> {
+    wgpu::TextureDescriptor {
+        label: Some("lightmap atlas"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    }
+}
+fn lightmap_bind(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("lightmap atlas"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
 }
 struct ActiveMesh {
     key: String,
@@ -181,12 +627,18 @@ struct ActiveMesh {
     hidden: axiom_animation::PartMask,
     /// The style when some primitive has a `render.outline` width.
     outline: Option<std::sync::Arc<crate::mesh_style::MeshStyle>>,
+    /// False disables shadow casting for this mesh (`render.static_mesh.cast_shadow = false`).
+    cast_shadow: bool,
+    /// World model transform of this mesh (used to transform per-primitive centers for capture sort).
+    model: glam::Mat4,
+    /// The bound `render.lightmap` atlas (else the black default group).
+    lightmap: Option<wgpu::BindGroup>,
 }
 impl MeshRenderer {
     pub fn layouts(&self) -> [&wgpu::BindGroupLayout; 2] {
         [&self.camera_layout, &self.material_layout]
     }
-    /// Rebuilds the camera group after the local shadow maps were allocated.
+    /// Rebuilds the camera group after the local shadow maps or IBL cubemaps were allocated.
     pub(crate) fn rebind_camera(
         &mut self,
         device: &wgpu::Device,
@@ -194,6 +646,7 @@ impl MeshRenderer {
         shadow: &wgpu::TextureView,
         shadow_sampler: &wgpu::Sampler,
         local: &crate::shadow_local::LocalShadowGpu,
+        ibl: &crate::ibl::IblGpu,
     ) {
         self.camera = camera_bind(
             device,
@@ -202,6 +655,7 @@ impl MeshRenderer {
             shadow,
             shadow_sampler,
             local,
+            ibl,
         );
     }
     /// `shadow` / `shadow_sampler`: the sun shadow map the meshes sample (bindings 1 and 2 of
@@ -213,8 +667,10 @@ impl MeshRenderer {
         shadow: &wgpu::TextureView,
         shadow_sampler: &wgpu::Sampler,
         local: &crate::shadow_local::LocalShadowGpu,
+        ibl: &crate::ibl::IblGpu,
     ) -> Self {
         let [local3, local4, local5] = crate::shadow_local::LocalShadowGpu::layout_entries();
+        let [ibl6, ibl7, ibl8, ibl9, ibl10] = crate::ibl::IblGpu::layout_entries();
         let uniform_entry = wgpu::BindGroupLayoutEntry {
             binding: 0,
             visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -248,6 +704,11 @@ impl MeshRenderer {
                 local3,
                 local4,
                 local5,
+                ibl6,
+                ibl7,
+                ibl8,
+                ibl9,
+                ibl10,
             ],
         });
         let globals_binding = || {
@@ -264,6 +725,7 @@ impl MeshRenderer {
             shadow,
             shadow_sampler,
             local,
+            ibl,
         );
         // The depth pass writes the shadow map, so its camera group must not also bind it.
         let shadow_camera_layout =
@@ -324,11 +786,52 @@ impl MeshRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
+        let lightmaps = LightmapAtlases::new(device);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("textured triangles"),
-            bind_group_layouts: &[&camera_layout, &material_layout],
+            bind_group_layouts: &[&camera_layout, &material_layout, &lightmaps.layout],
             push_constant_ranges: &[],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -396,9 +899,25 @@ impl MeshRenderer {
             shader,
             hdr: None,
             use_hdr: false,
+            format,
+            wireframe_ldr: None,
+            wireframe_hdr: None,
             decal_sampler,
             meshes: BTreeMap::new(),
             active: vec![],
+            lightmaps,
+        }
+    }
+    /// Ensures the surface-format (LDR) wireframe pipeline is built. Never builds HDR wireframe
+    /// inline: `wireframe_hdr` is built off-thread by `PostBuild` alongside `hdr_mesh`.
+    pub fn ensure_wireframe_ldr(&mut self, device: &wgpu::Device) {
+        if self.wireframe_ldr.is_none() {
+            self.wireframe_ldr = Some(wireframe_pipeline(
+                device,
+                &self.color_layout,
+                &self.shader,
+                self.format,
+            ));
         }
     }
     /// Draws into the HDR target (`on`) once its pipeline variants are installed
@@ -406,18 +925,85 @@ impl MeshRenderer {
     pub fn set_hdr(&mut self, on: bool) {
         self.use_hdr = on;
     }
-    /// Layout and module the HDR variants are built from (`hdr_build`, worker thread).
-    pub(crate) fn hdr_inputs(&self) -> (wgpu::PipelineLayout, wgpu::ShaderModule) {
-        (self.color_layout.clone(), self.shader.clone())
+    /// Layout, shader module, and wireframe capability for `PostBuild` off-thread HDR creation.
+    pub(crate) fn hdr_inputs(
+        &self,
+        polygon_mode_line: bool,
+    ) -> (wgpu::PipelineLayout, wgpu::ShaderModule, bool) {
+        (
+            self.color_layout.clone(),
+            self.shader.clone(),
+            polygon_mode_line,
+        )
     }
     pub(crate) fn install_hdr(
         &mut self,
         pipelines: (Vec<wgpu::RenderPipeline>, wgpu::RenderPipeline),
+        wireframe_hdr: Option<wgpu::RenderPipeline>,
     ) {
         self.hdr = Some(pipelines);
+        if let Some(w) = wireframe_hdr {
+            if self.wireframe_hdr.is_none() {
+                self.wireframe_hdr = Some(w);
+            } else {
+                crate::jobs::drop_off_thread(w);
+            }
+        }
     }
     pub(crate) fn has_hdr(&self) -> bool {
         self.hdr.is_some()
+    }
+    /// `observe` -> `metrics.lightmaps` (None when no atlas is uploaded and no entity of the
+    /// last `prepare` had a lightmap). `unused` counts entities by reason, with the example's
+    /// map ID and, for `failed`, the decode error from `failures` (`IblGpu::failed_paths`).
+    pub fn lightmap_observation(
+        &self,
+        failures: &BTreeMap<String, String>,
+    ) -> Option<serde_json::Value> {
+        let lm = &self.lightmaps;
+        let unused = LIGHTMAP_UNUSED
+            .iter()
+            .zip(&lm.stats.unused)
+            .filter(|(_, (count, ..))| *count > 0)
+            .map(|(reason, (count, example, lightmap))| {
+                let mut entry = serde_json::json!({"entities":count,"example":example});
+                if let Some(lightmap) = lightmap {
+                    entry["map"] = lightmap.map.clone().into();
+                    if let Some(error) = failures.get(&lightmap.path) {
+                        entry["error"] = error.clone().into();
+                    }
+                }
+                ((*reason).to_string(), entry)
+            })
+            .collect::<serde_json::Map<_, _>>();
+        if lm.atlases.is_empty() && lm.stats.bound == 0 && unused.is_empty() {
+            return None;
+        }
+        let texels: u64 = lm
+            .atlases
+            .values()
+            .map(|a| u64::from(a.source.0) * u64::from(a.source.1))
+            .sum();
+        Some(serde_json::json!({
+            "atlases": lm.atlases.len(),
+            "texels": texels,
+            "gpu_bytes": texels * 8,
+            "budget_texels": axiom_core::lightmap::MAX_LIGHTMAP_TEXELS,
+            "bound_entities": lm.stats.bound,
+            "unused": unused,
+        }))
+    }
+    /// Hash of the atlases the last `prepare` sampled (`crate::ibl::with_lightmap_atlases`).
+    pub fn lightmap_signature(&self) -> u64 {
+        self.lightmaps.signature
+    }
+    /// An entity of the last `prepare` whose atlas failed, was over budget or was still
+    /// loading: `(reason, entity ID, lightmap)`.
+    pub fn lightmap_unready(&self) -> Option<(&'static str, &str, &crate::lightmap::MeshLightmap)> {
+        self.lightmaps.stats.unready()
+    }
+    fn lightmap_group<'a>(&'a self, active: &'a ActiveMesh) -> &'a wgpu::BindGroup {
+        active.lightmap.as_ref().unwrap_or(&self.lightmaps.none)
     }
     /// The lit pipelines and the outline pipeline of the current colour target.
     fn color(&self) -> (&[wgpu::RenderPipeline], &wgpu::RenderPipeline) {
@@ -426,16 +1012,37 @@ impl MeshRenderer {
             _ => (&self.pipelines, &self.outline_pipeline),
         }
     }
+    /// `authored_lighting`: the world authors lighting, the only look that samples lightmaps.
+    /// `frame_images`: atlas decodes this frame must use (a strict capture's revalidated
+    /// images); `load_atlas` decodes an atlas that is not uploaded (`IblGpu::request_atlas`).
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frames: &[MeshFrame],
+        authored_lighting: bool,
+        frame_images: &BTreeMap<String, Arc<crate::ibl::EquirectImage>>,
+        load_atlas: &mut dyn FnMut(&str) -> crate::ibl::AtlasLoad,
     ) -> Result<()> {
         let mut active = vec![];
         let mut keep = BTreeSet::new();
         let mut uniforms = vec![];
         let mut draw_index = 0;
+        self.lightmaps.epoch = self.lightmaps.epoch.wrapping_add(1);
+        self.lightmaps.stats.reset();
+        if authored_lighting {
+            let epoch = self.lightmaps.epoch;
+            for frame in frames {
+                let Some(lm) = frame.lightmap.as_deref() else {
+                    continue;
+                };
+                if frame.material.is_none() && samples_lightmap(frame) {
+                    if let Some(atlas) = self.lightmaps.atlases.get_mut(&lm.path) {
+                        atlas.wanted = epoch;
+                    }
+                }
+            }
+        }
         for frame in frames {
             if frame.vertices.is_empty() || frame.asset.indices.is_empty() {
                 continue;
@@ -444,10 +1051,16 @@ impl MeshRenderer {
                 frame.vertices.len() == frame.asset.vertices.len(),
                 "mesh snapshot vertex mismatch"
             );
-            let key = format!("{}:{}", frame.id, frame.asset.key);
-            keep.insert(key.clone());
             let decal = frame.style.as_ref().and_then(|s| s.decal.as_ref());
             let image = decal.map(|d| d.image.clone());
+            // Repeated immutable static meshes without a per-entity decal share ONE GPU buffer
+            // and texture/bind-group set keyed by asset key instead of duplicating per entity.
+            let key = if frame.static_geometry && image.is_none() {
+                format!("shared:{}", frame.asset.key)
+            } else {
+                format!("{}:{}", frame.id, frame.asset.key)
+            };
+            keep.insert(key.clone());
             if self.meshes.get(&key).is_some_and(|m| {
                 m.decal.as_ref().map(std::sync::Arc::as_ptr)
                     != image.as_ref().map(std::sync::Arc::as_ptr)
@@ -459,7 +1072,7 @@ impl MeshRenderer {
                 let asset = &frame.asset;
                 let vertices = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("deformed vertices"),
-                    size: (frame.vertices.len() * 32) as u64,
+                    size: (frame.vertices.len() * std::mem::size_of::<Vertex>()) as u64,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
@@ -468,11 +1081,90 @@ impl MeshRenderer {
                     contents: bytemuck::cast_slice(&asset.indices),
                     usage: wgpu::BufferUsages::INDEX,
                 });
-                let mut images = vec![];
-                for t in &asset.textures {
-                    images.push(upload_texture(device, queue, t.width, t.height, &t.rgba));
+                let mut need_srgb = vec![false; asset.textures.len()];
+                let mut need_linear = vec![false; asset.textures.len()];
+                for m in &asset.materials {
+                    if let Some(i) = m.texture {
+                        if let Some(f) = need_srgb.get_mut(i) {
+                            *f = true;
+                        }
+                    }
+                    if let Some(i) = m.pbr.emissive_texture {
+                        if let Some(f) = need_srgb.get_mut(i) {
+                            *f = true;
+                        }
+                    }
+                    for idx in [
+                        m.pbr.normal_texture,
+                        m.pbr.metallic_roughness_texture,
+                        m.pbr.occlusion_texture,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if let Some(f) = need_linear.get_mut(idx) {
+                            *f = true;
+                        }
+                    }
                 }
-                let white = upload_texture(device, queue, 1, 1, &[255, 255, 255, 255]);
+                let images_srgb: Vec<Option<wgpu::TextureView>> = asset
+                    .textures
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        need_srgb[i].then(|| {
+                            upload_texture_fmt(
+                                device,
+                                queue,
+                                t.width,
+                                t.height,
+                                &t.rgba,
+                                wgpu::TextureFormat::Rgba8UnormSrgb,
+                            )
+                        })
+                    })
+                    .collect();
+                let images_linear: Vec<Option<wgpu::TextureView>> = asset
+                    .textures
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        need_linear[i].then(|| {
+                            upload_texture_fmt(
+                                device,
+                                queue,
+                                t.width,
+                                t.height,
+                                &t.rgba,
+                                wgpu::TextureFormat::Rgba8Unorm,
+                            )
+                        })
+                    })
+                    .collect();
+                let white_srgb = upload_texture_fmt(
+                    device,
+                    queue,
+                    1,
+                    1,
+                    &[255, 255, 255, 255],
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                );
+                let white_linear = upload_texture_fmt(
+                    device,
+                    queue,
+                    1,
+                    1,
+                    &[255, 255, 255, 255],
+                    wgpu::TextureFormat::Rgba8Unorm,
+                );
+                let flat_normal = upload_texture_fmt(
+                    device,
+                    queue,
+                    1,
+                    1,
+                    &[128, 128, 255, 255],
+                    wgpu::TextureFormat::Rgba8Unorm,
+                );
                 let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                     label: Some("material sampler"),
                     address_mode_u: wgpu::AddressMode::Repeat,
@@ -481,14 +1173,44 @@ impl MeshRenderer {
                     min_filter: wgpu::FilterMode::Linear,
                     ..Default::default()
                 });
-                let overlay = image
-                    .as_ref()
-                    .map(|i| upload_texture(device, queue, i.width, i.height, &i.rgba));
+                let overlay = image.as_ref().map(|i| {
+                    upload_texture_fmt(
+                        device,
+                        queue,
+                        i.width,
+                        i.height,
+                        &i.rgba,
+                        wgpu::TextureFormat::Rgba8UnormSrgb,
+                    )
+                });
                 let materials = asset
                     .materials
                     .iter()
                     .map(|m| {
-                        let texture = m.texture.map_or(&white, |i| &images[i]);
+                        let texture = m
+                            .texture
+                            .and_then(|i| images_srgb.get(i)?.as_ref())
+                            .unwrap_or(&white_srgb);
+                        let normal_tex = m
+                            .pbr
+                            .normal_texture
+                            .and_then(|i| images_linear.get(i)?.as_ref())
+                            .unwrap_or(&flat_normal);
+                        let mr_tex = m
+                            .pbr
+                            .metallic_roughness_texture
+                            .and_then(|i| images_linear.get(i)?.as_ref())
+                            .unwrap_or(&white_linear);
+                        let ao_tex = m
+                            .pbr
+                            .occlusion_texture
+                            .and_then(|i| images_linear.get(i)?.as_ref())
+                            .unwrap_or(&white_linear);
+                        let emissive_tex = m
+                            .pbr
+                            .emissive_texture
+                            .and_then(|i| images_srgb.get(i)?.as_ref())
+                            .unwrap_or(&white_srgb);
                         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                             label: Some("mesh material"),
                             layout: &self.material_layout,
@@ -514,21 +1236,57 @@ impl MeshRenderer {
                                 wgpu::BindGroupEntry {
                                     binding: 3,
                                     resource: wgpu::BindingResource::TextureView(
-                                        overlay.as_ref().unwrap_or(&white),
+                                        overlay.as_ref().unwrap_or(&white_srgb),
                                     ),
                                 },
                                 wgpu::BindGroupEntry {
                                     binding: 4,
                                     resource: wgpu::BindingResource::Sampler(&self.decal_sampler),
                                 },
+                                wgpu::BindGroupEntry {
+                                    binding: 5,
+                                    resource: wgpu::BindingResource::TextureView(normal_tex),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 6,
+                                    resource: wgpu::BindingResource::TextureView(mr_tex),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 7,
+                                    resource: wgpu::BindingResource::TextureView(ao_tex),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 8,
+                                    resource: wgpu::BindingResource::TextureView(emissive_tex),
+                                },
                             ],
                         });
+                        let idx_end = (m.first_index + m.index_count) as usize;
+                        let mut pmin = glam::Vec3::splat(f32::INFINITY);
+                        let mut pmax = glam::Vec3::splat(f32::NEG_INFINITY);
+                        if let Some(slice) =
+                            frame.asset.indices.get(m.first_index as usize..idx_end)
+                        {
+                            for &vi in slice {
+                                if let Some(v) = frame.vertices.get(vi as usize) {
+                                    pmin = pmin.min(v.position);
+                                    pmax = pmax.max(v.position);
+                                }
+                            }
+                        }
+                        let local_center = if pmin.x.is_finite() {
+                            (pmin + pmax) * 0.5
+                        } else {
+                            glam::Vec3::ZERO
+                        };
                         Material {
                             bind,
                             range: m.first_index..m.first_index + m.index_count,
                             alpha: m.alpha,
                             double_sided: m.double_sided,
                             color: m.color,
+                            pbr: m.pbr.clone(),
+                            local_center,
                         }
                     })
                     .collect();
@@ -552,11 +1310,87 @@ impl MeshRenderer {
                         position: v.position.to_array(),
                         normal: v.normal.to_array(),
                         uv: v.uv.to_array(),
+                        tangent: v.tangent,
+                        uv1: v.uv1.to_array(),
                     })
                     .collect::<Vec<_>>();
                 queue.write_buffer(&mesh.vertices, 0, bytemuck::cast_slice(&vertices));
+                // Keep per-primitive bounding centers synced with live skinned poses so transparent
+                // capture sorting never lags behind the initial rest/first-frame upload.
+                if mesh.uploaded.is_some() && !frame.static_geometry {
+                    for mat in &mut mesh.materials {
+                        let mut pmin = glam::Vec3::splat(f32::INFINITY);
+                        let mut pmax = glam::Vec3::splat(f32::NEG_INFINITY);
+                        if let Some(slice) = frame
+                            .asset
+                            .indices
+                            .get(mat.range.start as usize..mat.range.end as usize)
+                        {
+                            for &vi in slice {
+                                if let Some(v) = frame.vertices.get(vi as usize) {
+                                    pmin = pmin.min(v.position);
+                                    pmax = pmax.max(v.position);
+                                }
+                            }
+                        }
+                        if pmin.x.is_finite() {
+                            mat.local_center = (pmin + pmax) * 0.5;
+                        }
+                    }
+                }
                 mesh.uploaded = Some(frame.vertices.clone());
             }
+            let mut unused = [false; LIGHTMAP_UNUSED.len()];
+            // Custom surface materials and the legacy look never sample the atlas group; an
+            // atlas is bound only for a drawn primitive that samples it.
+            let lightmap_bind = match frame.lightmap.as_deref() {
+                None => None,
+                Some(_) if frame.material.is_some() => {
+                    unused[CUSTOM_MATERIAL] = true;
+                    None
+                }
+                Some(_) if !authored_lighting => {
+                    unused[LEGACY_LOOK] = true;
+                    None
+                }
+                Some(lm) => {
+                    let mut eligible = false;
+                    for (i, m) in mesh.materials.iter().enumerate() {
+                        if m.range.is_empty() || axiom_animation::part_set(&frame.hidden, i) {
+                            continue;
+                        }
+                        match lightmap_skip(&m.pbr, toon_bands(frame, i)) {
+                            Some(reason) => unused[reason] = true,
+                            None => eligible = true,
+                        }
+                    }
+                    if !eligible {
+                        None
+                    } else {
+                        match self
+                            .lightmaps
+                            .bind(device, queue, &lm.path, frame_images, load_atlas)
+                        {
+                            AtlasBind::Bound(bind) => Some(bind),
+                            AtlasBind::Pending => {
+                                unused[PENDING] = true;
+                                None
+                            }
+                            AtlasBind::Failed => {
+                                unused[FAILED] = true;
+                                None
+                            }
+                            AtlasBind::OverBudget => {
+                                unused[OVER_BUDGET] = true;
+                                None
+                            }
+                        }
+                    }
+                }
+            };
+            let (lightmap, lightmap_params) =
+                crate::lightmap::draw_fields(frame.lightmap.as_deref(), lightmap_bind.is_some());
+            let mut sampled = false;
             let first = draw_index;
             let normal = frame.model.inverse().transpose();
             ensure!(normal.is_finite(), "singular mesh model transform");
@@ -598,6 +1432,22 @@ impl MeshRenderer {
                     }
                     _ => (0.0, 0.0, [[0.0; 4]; 3]),
                 };
+                let pbr = &m.pbr;
+                let samples = lightmap_bind.is_some()
+                    && !m.range.is_empty()
+                    && !axiom_animation::part_set(&frame.hidden, i)
+                    && lightmap_skip(pbr, style.toon[0]).is_none();
+                sampled |= samples;
+                let lightmap_params = if samples { lightmap_params } else { [0.0; 4] };
+                let es = pbr.emissive_strength;
+                let uv4 = |u: &axiom_animation::UvTransform| {
+                    [u.offset[0], u.offset[1], u.scale[0], u.scale[1]]
+                };
+                let uv1_mask = ((pbr.uv_transform.tex_coord == 1) as u32)
+                    | (((pbr.uv_normal.tex_coord == 1) as u32) << 1)
+                    | (((pbr.uv_mr.tex_coord == 1) as u32) << 2)
+                    | (((pbr.uv_ao.tex_coord == 1) as u32) << 3)
+                    | (((pbr.uv_emissive.tex_coord == 1) as u32) << 4);
                 let draw = Draw {
                     model: frame.model.to_cols_array_2d(),
                     normal: normal.to_cols_array_2d(),
@@ -613,6 +1463,43 @@ impl MeshRenderer {
                     face: [face.x, face.y, face.z, decal_mode],
                     decal: rows,
                     colors: style.colors,
+                    emissive: [
+                        pbr.emissive_factor[0] * es,
+                        pbr.emissive_factor[1] * es,
+                        pbr.emissive_factor[2] * es,
+                        f32::from(pbr.unlit),
+                    ],
+                    pbr: [
+                        pbr.metallic_factor,
+                        pbr.roughness_factor,
+                        pbr.normal_scale,
+                        pbr.occlusion_strength,
+                    ],
+                    pbr_flags: [
+                        f32::from(pbr.has_pbr_factors),
+                        f32::from(pbr.normal_texture.is_some()),
+                        f32::from(pbr.metallic_roughness_texture.is_some()),
+                        f32::from(pbr.occlusion_texture.is_some()),
+                    ],
+                    uv_base: uv4(&pbr.uv_transform),
+                    uv_normal: uv4(&pbr.uv_normal),
+                    uv_mr: uv4(&pbr.uv_mr),
+                    uv_ao: uv4(&pbr.uv_ao),
+                    uv_emissive: uv4(&pbr.uv_emissive),
+                    uv_rot0: [
+                        pbr.uv_transform.rotation,
+                        pbr.uv_normal.rotation,
+                        pbr.uv_mr.rotation,
+                        pbr.uv_ao.rotation,
+                    ],
+                    uv_rot1: [
+                        pbr.uv_emissive.rotation,
+                        uv1_mask as f32,
+                        f32::from(pbr.emissive_texture.is_some()),
+                        0.0,
+                    ],
+                    lightmap,
+                    lightmap_params,
                 };
                 uniforms.resize((draw_index + 1) * DRAW_STRIDE, 0);
                 let bytes = bytemuck::bytes_of(&draw);
@@ -620,32 +1507,97 @@ impl MeshRenderer {
                     .copy_from_slice(bytes);
                 draw_index += 1;
             }
+            self.lightmaps.stats.bound += u32::from(sampled);
+            self.lightmaps
+                .stats
+                .count(unused, &frame.id, frame.lightmap.as_ref());
             active.push(ActiveMesh {
                 key,
                 first,
                 material: frame.material.clone(),
                 hidden: frame.hidden,
                 outline: frame.style.clone().filter(|_| outline),
+                cast_shadow: frame.cast_shadow,
+                model: frame.model,
+                lightmap: lightmap_bind,
             });
         }
         if !uniforms.is_empty() {
             queue.write_buffer(&self.draws, 0, &uniforms);
         }
         self.meshes.retain(|k, _| keep.contains(k));
+        let epoch = self.lightmaps.epoch;
+        let atlases = &mut self.lightmaps.atlases;
+        atlases.retain(|_, a| epoch.wrapping_sub(a.used) < LIGHTMAP_GRACE);
+        // Atlases replaced by edits within the grace period: keep the most recently used.
+        while atlases.len() > axiom_core::lightmap::MAX_LIGHTMAPS {
+            let Some(oldest) = atlases
+                .iter()
+                .filter(|(_, a)| a.used != epoch)
+                .max_by_key(|(_, a)| epoch.wrapping_sub(a.used))
+                .map(|(path, _)| path.clone())
+            else {
+                break;
+            };
+            atlases.remove(&oldest);
+        }
+        self.lightmaps.signature = crate::lightmap::atlas_signature(
+            atlases
+                .iter()
+                .filter(|(_, a)| a.used == epoch)
+                .map(|(path, a)| (path.as_str(), a.source)),
+        );
         self.active = active;
         Ok(())
     }
+    /// True if any active visible mesh primitive uses alpha blending (used by SSAO pass splitting
+    /// so worlds with zero blended meshes avoid opening a second transparent pass).
+    pub fn has_blended(&self, shaders: &crate::shader_gpu::ShaderGpu) -> bool {
+        use crate::shader::Alpha;
+        for active in &self.active {
+            let mesh = &self.meshes[&active.key];
+            let surface = active
+                .material
+                .as_ref()
+                .and_then(|id| shaders.materials.get(id));
+            for (i, m) in mesh.materials.iter().enumerate() {
+                if m.range.is_empty() || axiom_animation::part_set(&active.hidden, i) {
+                    continue;
+                }
+                let is_blended = match surface.map(|s| s.alpha).unwrap_or(Alpha::Inherit) {
+                    Alpha::Inherit => matches!(m.alpha, AlphaMode::Blend),
+                    Alpha::Blend | Alpha::Additive | Alpha::Multiply => true,
+                    _ => false,
+                };
+                if is_blended {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         camera: u32,
         shaders: &crate::shader_gpu::ShaderGpu,
         blend: bool,
+        wireframe: bool,
     ) -> (u32, u64) {
         let (mut calls, mut triangles) = (0, 0);
         if self.active.is_empty() {
             return (calls, triangles);
         }
+        let wire_pipe = if wireframe {
+            if self.use_hdr {
+                self.wireframe_hdr.as_ref()
+            } else {
+                self.wireframe_ldr.as_ref()
+            }
+        } else {
+            None
+        };
         pass.set_bind_group(0, &self.camera, &[camera * crate::render::GLOBALS_STRIDE]);
         for active in &self.active {
             let mesh = &self.meshes[&active.key];
@@ -668,16 +1620,20 @@ impl MeshRenderer {
                 {
                     continue;
                 }
-                if let Some(surface) = surface {
+                if let Some(wp) = wire_pipe {
+                    pass.set_pipeline(wp);
+                    pass.set_bind_group(2, self.lightmap_group(active), &[]);
+                } else if let Some(surface) = surface {
                     pass.set_pipeline(surface.pipeline(
                         true,
                         blend,
                         surface.double_sided.unwrap_or(m.double_sided),
                     ));
-                    pass.set_bind_group(2, &shaders.bind, &[surface.offset]);
+                    pass.set_bind_group(2, shaders.bind_for(surface), &[surface.offset]);
                 } else {
                     let pipeline = usize::from(blend) * 2 + usize::from(m.double_sided);
                     pass.set_pipeline(&self.color().0[pipeline]);
+                    pass.set_bind_group(2, self.lightmap_group(active), &[]);
                 }
                 pass.set_bind_group(1, &m.bind, &[((active.first + i) * DRAW_STRIDE) as u32]);
                 pass.draw_indexed(m.range.clone(), 0, 0..1);
@@ -685,7 +1641,7 @@ impl MeshRenderer {
                 triangles += m.range.len() as u64 / 3;
             }
         }
-        if !blend {
+        if !blend && wire_pipe.is_none() {
             let (c, t) = self.draw_outlines(pass, shaders);
             calls += c;
             triangles += t;
@@ -712,6 +1668,8 @@ impl MeshRenderer {
                 .and_then(|id| shaders.materials.get(id));
             if !bound {
                 pass.set_pipeline(self.color().1);
+                // Same layout as the lit pipelines; slot 2 may hold a surface material group.
+                pass.set_bind_group(2, &self.lightmaps.none, &[]);
                 bound = true;
             }
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
@@ -752,6 +1710,9 @@ impl MeshRenderer {
         pass.set_pipeline(&self.shadow_pipeline);
         pass.set_bind_group(0, &self.shadow_camera, &[camera_offset]);
         for active in &self.active {
+            if !active.cast_shadow {
+                continue;
+            }
             let mesh = &self.meshes[&active.key];
             let surface = active
                 .material
@@ -775,8 +1736,149 @@ impl MeshRenderer {
         }
         (calls, triangles)
     }
+    /// Returns `(active_mesh_index, primitive_index, world_primitive_center)` for every visible
+    /// alpha-blended primitive, enabling per-primitive unified cube+mesh back-to-front capture sort.
+    pub(crate) fn blended_capture_items(
+        &self,
+        shaders: &crate::shader_gpu::ShaderGpu,
+    ) -> Vec<(usize, usize, glam::Vec3)> {
+        use crate::shader::Alpha;
+        let mut out = Vec::new();
+        for (idx, active) in self.active.iter().enumerate() {
+            let mesh = &self.meshes[&active.key];
+            let surface_meta = active
+                .material
+                .as_deref()
+                .and_then(|id| shaders.materials.get(id));
+            for (i, m) in mesh.materials.iter().enumerate() {
+                let is_blended = match surface_meta.map(|s| s.alpha).unwrap_or(Alpha::Inherit) {
+                    Alpha::Inherit => matches!(m.alpha, AlphaMode::Blend),
+                    Alpha::Blend | Alpha::Additive | Alpha::Multiply => true,
+                    _ => false,
+                };
+                if is_blended
+                    && !m.range.is_empty()
+                    && !axiom_animation::part_set(&active.hidden, i)
+                {
+                    out.push((idx, i, active.model.transform_point3(m.local_center)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Draws one specific primitive of an active mesh into an `Rgba16Float` capture face.
+    pub(crate) fn draw_hdr_capture_primitive(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera_slot: u32,
+        shaders: &crate::shader_gpu::ShaderGpu,
+        active_idx: usize,
+        prim_idx: usize,
+        blend: bool,
+    ) -> (u32, u64) {
+        let Some((hdr_pipes, _)) = &self.hdr else {
+            return (0, 0);
+        };
+        let Some(active) = self.active.get(active_idx) else {
+            return (0, 0);
+        };
+        let mesh = &self.meshes[&active.key];
+        let Some(m) = mesh.materials.get(prim_idx) else {
+            return (0, 0);
+        };
+        if m.range.is_empty() || axiom_animation::part_set(&active.hidden, prim_idx) {
+            return (0, 0);
+        }
+        pass.set_bind_group(
+            0,
+            &self.camera,
+            &[camera_slot * crate::render::GLOBALS_STRIDE],
+        );
+        let mat_id = active.material.as_deref();
+        let surface_meta = mat_id.and_then(|id| shaders.materials.get(id));
+        pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+        pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+        let double_sided = surface_meta
+            .and_then(|s| s.double_sided)
+            .unwrap_or(m.double_sided);
+        if let Some((pipe, mat)) =
+            mat_id.and_then(|id| shaders.hdr_pipeline(id, true, blend, double_sided))
+        {
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(2, shaders.bind_for(mat), &[mat.offset]);
+        } else {
+            let pipeline = usize::from(blend) * 2 + usize::from(double_sided);
+            pass.set_pipeline(&hdr_pipes[pipeline]);
+            pass.set_bind_group(2, self.lightmap_group(active), &[]);
+        }
+        pass.set_bind_group(
+            1,
+            &m.bind,
+            &[((active.first + prim_idx) * DRAW_STRIDE) as u32],
+        );
+        pass.draw_indexed(m.range.clone(), 0, 0..1);
+        (1, m.range.len() as u64 / 3)
+    }
+
+    /// Draws all opaque mesh primitives into an `Rgba16Float` reflection-probe capture face.
+    pub(crate) fn draw_hdr_capture_opaque(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera_slot: u32,
+        shaders: &crate::shader_gpu::ShaderGpu,
+    ) -> (u32, u64) {
+        use crate::shader::Alpha;
+        let Some((hdr_pipes, _)) = &self.hdr else {
+            return (0, 0);
+        };
+        let (mut calls, mut triangles) = (0, 0);
+        if self.active.is_empty() {
+            return (calls, triangles);
+        }
+        pass.set_bind_group(
+            0,
+            &self.camera,
+            &[camera_slot * crate::render::GLOBALS_STRIDE],
+        );
+        for active in &self.active {
+            let mesh = &self.meshes[&active.key];
+            let mat_id = active.material.as_deref();
+            let surface_meta = mat_id.and_then(|id| shaders.materials.get(id));
+            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            for (i, m) in mesh.materials.iter().enumerate() {
+                let is_blended = match surface_meta.map(|s| s.alpha).unwrap_or(Alpha::Inherit) {
+                    Alpha::Inherit => matches!(m.alpha, AlphaMode::Blend),
+                    Alpha::Blend | Alpha::Additive | Alpha::Multiply => true,
+                    _ => false,
+                };
+                if is_blended || m.range.is_empty() || axiom_animation::part_set(&active.hidden, i)
+                {
+                    continue;
+                }
+                let double_sided = surface_meta
+                    .and_then(|s| s.double_sided)
+                    .unwrap_or(m.double_sided);
+                if let Some((pipe, mat)) =
+                    mat_id.and_then(|id| shaders.hdr_pipeline(id, true, false, double_sided))
+                {
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(2, shaders.bind_for(mat), &[mat.offset]);
+                } else {
+                    pass.set_pipeline(&hdr_pipes[usize::from(double_sided)]);
+                    pass.set_bind_group(2, self.lightmap_group(active), &[]);
+                }
+                pass.set_bind_group(1, &m.bind, &[((active.first + i) * DRAW_STRIDE) as u32]);
+                pass.draw_indexed(m.range.clone(), 0, 0..1);
+                calls += 1;
+                triangles += m.range.len() as u64 / 3;
+            }
+        }
+        (calls, triangles)
+    }
 }
-/// The mesh camera group: globals, sun shadow map + sampler, local shadow maps (bindings 3-5).
+/// The mesh camera group: globals, sun shadow map + sampler, local shadows (3-5), IBL (6-10).
 fn camera_bind(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -784,8 +1886,10 @@ fn camera_bind(
     shadow: &wgpu::TextureView,
     shadow_sampler: &wgpu::Sampler,
     local: &crate::shadow_local::LocalShadowGpu,
+    ibl: &crate::ibl::IblGpu,
 ) -> wgpu::BindGroup {
     let [local3, local4, local5] = local.bind_entries();
+    let [ibl6, ibl7, ibl8, ibl9, ibl10] = ibl.bind_entries();
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("triangle camera"),
         layout,
@@ -809,6 +1913,11 @@ fn camera_bind(
             local3,
             local4,
             local5,
+            ibl6,
+            ibl7,
+            ibl8,
+            ibl9,
+            ibl10,
         ],
     })
 }
@@ -833,15 +1942,16 @@ pub(crate) fn casts_shadow(surface: Option<crate::shader::Alpha>, primitive: Alp
         Alpha::Mask | Alpha::Blend | Alpha::Additive | Alpha::Multiply => false,
     }
 }
-fn upload_texture(
+fn upload_texture_fmt(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     width: u32,
     height: u32,
     rgba: &[u8],
+    format: wgpu::TextureFormat,
 ) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("base color"),
+        label: Some("mesh texture"),
         size: wgpu::Extent3d {
             width,
             height,
@@ -850,7 +1960,7 @@ fn upload_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
@@ -880,6 +1990,130 @@ fn upload_texture(
 mod tests {
     use super::*;
     use crate::shader::Alpha;
+
+    /// Unused-lightmap counts are per entity and reason, keep the first example of a
+    /// `prepare` and reset (reusing the example buffer) on the next one.
+    #[test]
+    fn lightmap_stats_count_entities_per_reason() {
+        let mut stats = LightmapStats::default();
+        let mut hits = [false; LIGHTMAP_UNUSED.len()];
+        hits[MISSING_UV1] = true;
+        hits[TOON] = true;
+        let lightmap = |map: &str| {
+            Arc::new(crate::lightmap::MeshLightmap {
+                map: map.into(),
+                path: format!("D:/nowhere/{map}.hdr"),
+                scale_offset: [1.0, 1.0, 0.0, 0.0],
+                intensity: 1.0,
+            })
+        };
+        let (a, b) = (lightmap("a"), lightmap("b"));
+        stats.count(hits, "panel/a", Some(&a));
+        stats.count(hits, "panel/b", Some(&b));
+        stats.count([false; LIGHTMAP_UNUSED.len()], "floor", None);
+        let (count, example, example_lightmap) = &stats.unused[MISSING_UV1];
+        assert_eq!((*count, example.as_str()), (2, "panel/a"));
+        assert_eq!(
+            example_lightmap.as_deref().map(|l| l.map.as_str()),
+            Some("a")
+        );
+        assert_eq!(stats.unused[TOON].0, 2);
+        assert_eq!(stats.unused[PENDING].0, 0);
+        stats.reset();
+        assert!(stats
+            .unused
+            .iter()
+            .all(|(count, _, lightmap)| *count == 0 && lightmap.is_none()));
+        let mut hits = [false; LIGHTMAP_UNUSED.len()];
+        hits[MISSING_UV1] = true;
+        stats.count(hits, "x", Some(&b));
+        assert_eq!(stats.unused[MISSING_UV1].0, 1);
+        assert_eq!(stats.unused[MISSING_UV1].1, "x");
+        assert_eq!(LIGHTMAP_UNUSED[MISSING_UV1], "missing_uv1");
+        assert_eq!(LIGHTMAP_UNUSED[OVER_BUDGET], "over_budget");
+        assert_eq!(LIGHTMAP_UNUSED[FAILED], "failed");
+    }
+
+    /// Strict captures report a failed atlas before an over-budget one, and that before one
+    /// still loading; skipped looks (toon, missing UV1, ...) are never unready.
+    #[test]
+    fn lightmap_unready_prefers_failed_then_over_budget_then_pending() {
+        let lightmap = |map: &str| {
+            Arc::new(crate::lightmap::MeshLightmap {
+                map: map.into(),
+                path: format!("D:/nowhere/{map}.hdr"),
+                scale_offset: [1.0, 1.0, 0.0, 0.0],
+                intensity: 1.0,
+            })
+        };
+        let hit = |reason: usize| {
+            let mut hits = [false; LIGHTMAP_UNUSED.len()];
+            hits[reason] = true;
+            hits
+        };
+        let mut stats = LightmapStats::default();
+        stats.count(hit(TOON), "toon", Some(&lightmap("t")));
+        stats.count(hit(MISSING_UV1), "flat", Some(&lightmap("m")));
+        assert!(stats.unready().is_none());
+        stats.count(hit(PENDING), "loading", Some(&lightmap("p")));
+        assert_eq!(
+            stats.unready().map(|(r, e, l)| (r, e, l.map.as_str())),
+            Some(("pending", "loading", "p"))
+        );
+        stats.count(hit(OVER_BUDGET), "huge", Some(&lightmap("o")));
+        assert_eq!(stats.unready().map(|(r, ..)| r), Some("over_budget"));
+        stats.count(hit(FAILED), "broken", Some(&lightmap("f")));
+        assert_eq!(
+            stats.unready().map(|(r, e, l)| (r, e, l.map.as_str())),
+            Some(("failed", "broken", "f"))
+        );
+        stats.reset();
+        assert!(stats.unready().is_none());
+    }
+
+    /// Nothing is released for an atlas that cannot fit; otherwise the oldest unbound go first.
+    #[test]
+    fn lightmap_evictions_admit_only_what_fits() {
+        const MI: u64 = 1024 * 1024;
+        // Prepare order a, b, c, d: a and b are bound this prepare (epoch 10) when c is replaced.
+        let resident = [
+            ("a", 4 * MI, 10),
+            ("b", MI / 2, 10),
+            ("c", MI / 2, 9),
+            ("d", 3 * MI, 9),
+        ];
+        // 4 Mi beside a and b (4.5) cannot fit: d must not be released for nothing.
+        assert_eq!(
+            lightmap_evictions(resident.into_iter(), "c", 4 * MI, 10),
+            None
+        );
+        assert_eq!(
+            lightmap_evictions(resident.into_iter(), "c", 3 * MI + MI / 2, 10),
+            Some(vec!["d"])
+        );
+        assert_eq!(
+            lightmap_evictions(resident.into_iter(), "c", MI / 2, 10),
+            Some(vec![])
+        );
+        let older = [("x", 4 * MI, 2), ("y", 4 * MI, 5)];
+        assert_eq!(
+            lightmap_evictions(older.into_iter(), "z", MI, 10),
+            Some(vec!["x"])
+        );
+        let mut pbr = axiom_animation::PbrMaterial {
+            has_uv1: true,
+            ..Default::default()
+        };
+        assert_eq!(lightmap_skip(&pbr, 0.0), None);
+        assert_eq!(lightmap_skip(&pbr, 3.0), Some(TOON));
+        pbr.unlit = true;
+        assert_eq!(lightmap_skip(&pbr, 0.0), Some(UNLIT));
+        pbr.has_uv1 = false;
+        assert_eq!(lightmap_skip(&pbr, 0.0), Some(UNLIT));
+        pbr.unlit = false;
+        assert_eq!(lightmap_skip(&pbr, 3.0), Some(TOON));
+        assert_eq!(lightmap_skip(&pbr, 0.0), Some(MISSING_UV1));
+    }
 
     /// The Rust `Draw` and the WGSL `Draw` have the same size, and the mesh module (with the
     /// outline and decal entry points / bindings) validates, also as a custom-material
@@ -918,10 +2152,21 @@ mod tests {
                 "{entry}"
             );
         }
-        // A custom surface material compiles the same module plus its wrapper (decal applied).
+        // The lightmap atlas is @group(2) of the built-in module only.
+        let groups = |module: &naga::Module| {
+            module
+                .global_variables
+                .iter()
+                .filter_map(|(_, g)| g.binding.as_ref().map(|b| b.group))
+                .max()
+        };
+        assert_eq!(groups(&module), Some(2));
+        let stubbed = validate(crate::lighting::MESH_SURFACE_WGSL);
+        assert_eq!(groups(&stubbed), Some(1));
+        // A custom surface material compiles the stubbed module plus its wrapper (decal applied).
         let toon = "fn surface(s: SurfaceInput) -> vec4<f32> { return s.base_color; }";
         validate(&crate::shader::fragment(
-            crate::lighting::MESH_WGSL,
+            crate::lighting::MESH_SURFACE_WGSL,
             toon,
             &format!(
                 "{}\n{}",

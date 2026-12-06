@@ -135,15 +135,24 @@ pub(crate) fn font_family(
 }
 /// Byte budget of one image asset file (UI images, mesh decals).
 pub(crate) const IMAGE_BYTES: u64 = 4_194_304;
-/// Decodes a PNG image asset to RGBA8 (at most 2048 x 2048).
+/// Decodes a PNG image asset to RGBA8 (at most 2048 x 2048 for UI/decals).
 pub(crate) fn decode_png(raw: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    decode_png_bounded(raw, 2048, 2048)
+}
+
+/// Decodes a PNG image asset to RGBA8 bounded by `max_w x max_h`.
+pub(crate) fn decode_png_bounded(
+    raw: &[u8],
+    max_w: u32,
+    max_h: u32,
+) -> Result<(u32, u32, Vec<u8>)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(raw));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info()?;
     let (w, h) = (reader.info().width, reader.info().height);
     ensure!(
-        w > 0 && h > 0 && w <= 2048 && h <= 2048,
-        "UI image dimensions exceed budget"
+        w > 0 && h > 0 && w <= max_w && h <= max_h,
+        "PNG image dimensions {w}x{h} exceed budget {max_w}x{max_h}"
     );
     let mut bytes = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut bytes)?;

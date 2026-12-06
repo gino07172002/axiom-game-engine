@@ -149,6 +149,11 @@ pub struct RuntimeState {
     pub events: crate::events::Events,
     pub contexts: Option<crate::input::Contexts>,
     pub combat: Option<crate::combat::Combat>,
+    /// Entities dynamically disabled via `core.set_enabled` (preserved across `sync_scenes`).
+    pub disabled_entities: BTreeSet<String>,
+    /// Optional explicit scene active flags (used by snapshot/script overrides even without
+    /// `behavior.program`). `None` falls back to `gameplay.active` or authored `scene.active`.
+    pub scene_active_override: Option<Vec<bool>>,
     pub tick: u64,
     /// SplitMix64 state. Seeded from the `core.rng` resource; checkpointed with the tick.
     pub rng: u64,
@@ -279,6 +284,8 @@ impl RuntimeState {
             events,
             contexts: None,
             combat: None,
+            disabled_entities: BTreeSet::new(),
+            scene_active_override: None,
             compiled,
             tick: 0,
         }
@@ -292,6 +299,13 @@ impl RuntimeState {
                 .as_ref()
                 .map_or(Mat4::IDENTITY, Transform::matrix)
         })
+    }
+    /// Queries enabled `render.mesh` parts by semantic tag using live runtime transforms,
+    /// returning each part's world AABB and `top_anchor` (e.g. furniture surface height).
+    pub fn tagged_parts(&self, tag: Option<&str>) -> Vec<axiom_core::TaggedPart> {
+        let matrices = self.matrices();
+        self.compiled
+            .tagged_parts_with_matrices(&matrices, tag, true)
     }
     pub fn set_position(&mut self, id: &str, p: [f32; 3]) {
         if let Some(&i) = self.compiled.indices.get(id) {
@@ -325,8 +339,27 @@ impl RuntimeState {
         );
         Ok(())
     }
-    pub fn sync_scenes(&mut self) {
+    pub fn active_scene_flags(&self) -> Vec<bool> {
+        if let Some(ov) = &self.scene_active_override {
+            return ov.clone();
+        }
         if let Some(g) = &self.gameplay {
+            return g.active.clone();
+        }
+        self.compiled
+            .source
+            .scenes
+            .iter()
+            .map(|s| s.active)
+            .collect()
+    }
+    pub fn sync_scenes(&mut self) {
+        let flags = if let Some(ov) = &self.scene_active_override {
+            Some(ov.clone())
+        } else {
+            self.gameplay.as_ref().map(|g| g.active.clone())
+        };
+        if let Some(active_flags) = flags {
             self.compiled.enabled.fill(true);
             let mut membership = vec![false; self.compiled.len()];
             for scene in &self.compiled.source.scenes {
@@ -339,11 +372,16 @@ impl RuntimeState {
                     self.compiled.enabled[i] = false;
                 }
             }
-            for (scene, active) in self.compiled.source.scenes.iter().zip(&g.active) {
+            for (scene, active) in self.compiled.source.scenes.iter().zip(&active_flags) {
                 if *active {
                     for id in &scene.entities {
                         self.compiled.enabled[self.compiled.indices[id]] = true;
                     }
+                }
+            }
+            for id in &self.disabled_entities {
+                if let Some(&i) = self.compiled.indices.get(id) {
+                    self.compiled.enabled[i] = false;
                 }
             }
         }
@@ -566,6 +604,157 @@ impl RuntimeRegistry {
                 Ok(())
             },
         );
+        authoring.action(
+            "core.set_enabled",
+            "core",
+            serde_json::json!({"entity":"entity ID","enabled":"bool; false hides entity from rendering, interaction, FSM and nameplates"}),
+            |v| {
+                let o = v.as_object().context("core.set_enabled arguments must be an object")?;
+                ensure!(
+                    o.get("entity").and_then(Value::as_str).is_some(),
+                    "core.set_enabled needs entity string"
+                );
+                ensure!(
+                    o.get("enabled").and_then(Value::as_bool).is_some(),
+                    "core.set_enabled needs enabled bool"
+                );
+                Ok(())
+            },
+        );
+        authoring.action(
+            "camera.override",
+            "camera",
+            serde_json::json!({"eye?":"[x,y,z] world camera position","target?":"[x,y,z] world look-at point","fov?":"vertical FOV degrees 10..150 (default 55)","near?":"near clip > 0 (default 0.05)","far?":"far clip > near (default 400)","clear?":"bool: clear override and restore normal game camera"}),
+            |v| {
+                let o = v
+                    .as_object()
+                    .context("camera.override arguments must be an object")?;
+                if o.get("clear").and_then(Value::as_bool) == Some(true) {
+                    return Ok(());
+                }
+                let vec3_ok = |key: &str| -> Result<[f32; 3]> {
+                    let arr = o
+                        .get(key)
+                        .and_then(Value::as_array)
+                        .with_context(|| format!("camera.override needs {key} [x,y,z]"))?;
+                    ensure!(arr.len() == 3, "camera.override {key} must be 3 finite numbers");
+                    let mut out = [0.0f32; 3];
+                    for (i, n) in arr.iter().enumerate() {
+                        let f = n.as_f64().context("camera.override coordinate must be a number")? as f32;
+                        ensure!(
+                            f.is_finite() && f.abs() <= 1e6,
+                            "camera.override {key}[{i}] must be a finite f32 within +-1e6"
+                        );
+                        out[i] = f;
+                    }
+                    Ok(out)
+                };
+                let eye = vec3_ok("eye")?;
+                let target = vec3_ok("target")?;
+                let d2 = (eye[0] - target[0]).powi(2)
+                    + (eye[1] - target[1]).powi(2)
+                    + (eye[2] - target[2]).powi(2);
+                ensure!(
+                    d2.is_finite() && d2 > 1e-8,
+                    "camera.override eye and target must be distinct"
+                );
+                if let Some(fov) = o.get("fov").or_else(|| o.get("fov_y_degrees")) {
+                    let f = fov.as_f64().context("fov must be a number")? as f32;
+                    ensure!(
+                        f.is_finite() && (10.0..=150.0).contains(&f),
+                        "fov must be finite in 10..=150"
+                    );
+                }
+                let near = if let Some(n) = o.get("near") {
+                    let f = n.as_f64().context("near must be a number")? as f32;
+                    ensure!(
+                        f.is_finite() && (0.005..=100.0).contains(&f),
+                        "near must be finite in 0.005..=100"
+                    );
+                    f
+                } else {
+                    0.05
+                };
+                if let Some(far) = o.get("far") {
+                    let f = far.as_f64().context("far must be a number")? as f32;
+                    ensure!(
+                        f.is_finite() && f > near + 0.1 && f <= 100_000.0,
+                        "far must be finite in (near + 0.1)..=100000"
+                    );
+                }
+                Ok(())
+            },
+        );
+        authoring.action(
+            "debug.overlay",
+            "debug",
+            serde_json::json!({"shading?":"lit|unlit|normals|uv_checker|wireframe","wireframe?":"bool shorthand for shading=wireframe","colliders?":"bool","lights?":"bool","zones?":"bool","walkable?":"bool","waypoints?":"bool","camera_trail?":"bool","probes?":"bool","clear?":"bool: reset all overlays"}),
+            |v| {
+                let o = v
+                    .as_object()
+                    .context("debug.overlay arguments must be an object")?;
+                if let Some(s) = o.get("shading") {
+                    let s = s.as_str().context("shading must be a string")?;
+                    ensure!(
+                        matches!(s, "lit" | "unlit" | "normals" | "uv_checker" | "wireframe"),
+                        "invalid debug shading '{s}'"
+                    );
+                }
+                Ok(())
+            },
+        );
+        authoring.action(
+            "render.set_environment",
+            "render",
+            serde_json::json!({"ambient?":"RenderEnvironment.ambient","fog?":"RenderEnvironment.fog","sky?":"RenderEnvironment.sky","post?":"RenderEnvironment.post","shadow_extent?":"1..1000","duration?":"cross-fade seconds 0..10 (default 0)","clear?":"bool: clear runtime override and restore world/scene environment"}),
+            |v| {
+                let o = v
+                    .as_object()
+                    .context("render.set_environment arguments must be an object")?;
+                if o.get("clear").and_then(Value::as_bool) == Some(true) {
+                    return Ok(());
+                }
+                if let Some(d) = o.get("duration") {
+                    let sec = d.as_f64().context("duration must be a number")? as f32;
+                    ensure!(
+                        sec.is_finite() && (0.0..=10.0).contains(&sec),
+                        "duration must be in 0..=10"
+                    );
+                }
+                if let Some(e) = o.get("shadow_extent") {
+                    let ext = e.as_f64().context("shadow_extent must be a number")? as f32;
+                    ensure!(
+                        ext.is_finite() && (1.0..=1000.0).contains(&ext),
+                        "shadow_extent must be in 1..=1000"
+                    );
+                }
+                let mut env_obj = serde_json::Map::new();
+                for k in ["ambient", "fog", "sky", "post"] {
+                    if let Some(val) = o.get(k) {
+                        env_obj.insert(k.into(), val.clone());
+                    }
+                }
+                if !env_obj.is_empty() {
+                    let env: axiom_core::RenderEnvironment =
+                        serde_json::from_value(Value::Object(env_obj))?;
+                    // Only validate full env when sky requirement is satisfiable on its own;
+                    // partial sky-ambient overrides validate once merged with base env.
+                    if env.sky.is_some() || !matches!(env.ambient, Some(axiom_core::Ambient::Sky { .. })) {
+                        env.validate()?;
+                    }
+                }
+                Ok(())
+            },
+        );
+        authoring.action(
+            "render.bake_probes",
+            "render",
+            serde_json::json!({"effect":"invalidates cached reflection probe cubemaps so active probes re-bake on the next rendered frame"}),
+            |v| {
+                ensure!(v.is_object(), "render.bake_probes arguments must be an object");
+                Ok(())
+            },
+        );
         Self {
             authoring,
             factories: BTreeMap::from([
@@ -679,6 +868,197 @@ pub struct ReconcileTimings {
 fn ms(since: std::time::Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
 }
+/// Engine-level free review/inspection camera override (`camera.override`, G-15).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CameraOverride {
+    pub eye: Vec3,
+    pub target: Vec3,
+    pub fov_degrees: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+#[derive(Clone, Debug)]
+struct EnvBlend {
+    from: axiom_core::RenderEnvironment,
+    to: axiom_core::RenderEnvironment,
+    elapsed: f32,
+    duration: f32,
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+fn lerp_env(
+    a: &axiom_core::RenderEnvironment,
+    b: &axiom_core::RenderEnvironment,
+    t: f32,
+) -> axiom_core::RenderEnvironment {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return a.clone();
+    }
+    if t >= 1.0 {
+        return b.clone();
+    }
+    let ambient = match (&a.ambient, &b.ambient) {
+        (Some(aa), Some(bb)) => match (aa, bb) {
+            (
+                axiom_core::Ambient::Color {
+                    color: c0,
+                    intensity: i0,
+                },
+                axiom_core::Ambient::Color {
+                    color: c1,
+                    intensity: i1,
+                },
+            ) => Some(axiom_core::Ambient::Color {
+                color: lerp3(*c0, *c1, t),
+                intensity: i0 + (i1 - i0) * t,
+            }),
+            (
+                axiom_core::Ambient::Gradient {
+                    sky: s0,
+                    equator: e0,
+                    ground: g0,
+                    intensity: i0,
+                },
+                axiom_core::Ambient::Gradient {
+                    sky: s1,
+                    equator: e1,
+                    ground: g1,
+                    intensity: i1,
+                },
+            ) => Some(axiom_core::Ambient::Gradient {
+                sky: lerp3(*s0, *s1, t),
+                equator: lerp3(*e0, *e1, t),
+                ground: lerp3(*g0, *g1, t),
+                intensity: i0 + (i1 - i0) * t,
+            }),
+            (
+                axiom_core::Ambient::Sky { intensity: i0 },
+                axiom_core::Ambient::Sky { intensity: i1 },
+            ) => Some(axiom_core::Ambient::Sky {
+                intensity: i0 + (i1 - i0) * t,
+            }),
+            _ => Some(if t < 0.5 { aa.clone() } else { bb.clone() }),
+        },
+        (_, Some(bb)) => Some(bb.clone()),
+        (Some(aa), None) => Some(aa.clone()),
+        (None, None) => None,
+    };
+    let fog = match (&a.fog, &b.fog) {
+        (Some(f0), Some(f1)) => Some(axiom_core::Fog {
+            color: lerp3(f0.color, f1.color, t),
+            density: f0.density + (f1.density - f0.density) * t,
+        }),
+        (None, Some(f1)) => Some(axiom_core::Fog {
+            color: f1.color,
+            density: f1.density * t,
+        }),
+        (Some(f0), None) => Some(axiom_core::Fog {
+            color: f0.color,
+            density: f0.density * (1.0 - t),
+        }),
+        (None, None) => None,
+    };
+    let sky = match (&a.sky, &b.sky) {
+        (
+            Some(axiom_core::Sky::Gradient {
+                zenith_color: z0,
+                horizon_color: h0,
+                ground_color: g0,
+                exponent: e0,
+                intensity: i0,
+            }),
+            Some(axiom_core::Sky::Gradient {
+                zenith_color: z1,
+                horizon_color: h1,
+                ground_color: g1,
+                exponent: e1,
+                intensity: i1,
+            }),
+        ) => Some(axiom_core::Sky::Gradient {
+            zenith_color: lerp3(*z0, *z1, t),
+            horizon_color: lerp3(*h0, *h1, t),
+            ground_color: lerp3(*g0, *g1, t),
+            exponent: e0 + (e1 - e0) * t,
+            intensity: i0 + (i1 - i0) * t,
+        }),
+        (
+            Some(axiom_core::Sky::Equirectangular {
+                path: p0,
+                intensity: i0,
+                rotation_degrees: r0,
+            }),
+            Some(axiom_core::Sky::Equirectangular {
+                path: p1,
+                intensity: i1,
+                rotation_degrees: r1,
+            }),
+        ) if p0 == p1 => {
+            let mut dr = (r1 - r0).rem_euclid(360.0);
+            if dr > 180.0 {
+                dr -= 360.0;
+            }
+            Some(axiom_core::Sky::Equirectangular {
+                path: p1.clone(),
+                intensity: i0 + (i1 - i0) * t,
+                rotation_degrees: (r0 + dr * t).rem_euclid(360.0),
+            })
+        }
+        (_, Some(s1)) => Some(s1.clone()),
+        (Some(s0), None) => Some(s0.clone()),
+        (None, None) => None,
+    };
+    let post = match (a.post, b.post) {
+        (Some(pa), Some(pb)) => {
+            let ssao = match (pa.ssao, pb.ssao) {
+                (Some(s0), Some(s1)) => Some(axiom_core::post::Ssao {
+                    intensity: s0.intensity + (s1.intensity - s0.intensity) * t,
+                    radius: s0.radius + (s1.radius - s0.radius) * t,
+                    bias: s0.bias + (s1.bias - s0.bias) * t,
+                    power: s0.power + (s1.power - s0.power) * t,
+                }),
+                (None, Some(s1)) => Some(axiom_core::post::Ssao {
+                    intensity: s1.intensity * t,
+                    ..s1
+                }),
+                (Some(s0), None) => Some(axiom_core::post::Ssao {
+                    intensity: s0.intensity * (1.0 - t),
+                    ..s0
+                }),
+                (None, None) => None,
+            };
+            Some(axiom_core::post::PostProcess { ssao, ..pb })
+        }
+        (None, Some(mut pb)) => {
+            if let Some(s1) = &mut pb.ssao {
+                s1.intensity *= t;
+            }
+            Some(pb)
+        }
+        (Some(mut pa), None) => {
+            if let Some(s0) = &mut pa.ssao {
+                s0.intensity *= 1.0 - t;
+            }
+            Some(pa)
+        }
+        (None, None) => None,
+    };
+    axiom_core::RenderEnvironment {
+        ambient,
+        fog,
+        sky,
+        post,
+    }
+}
+
 pub struct WorldRuntime {
     /// Phases of the `new` call that built this runtime.
     pub build_timings: BuildTimings,
@@ -715,6 +1095,26 @@ pub struct WorldRuntime {
     system_profile: Option<Vec<f64>>,
     /// Model front versus motion of every animated character (`observe facing`).
     pub(crate) facing: crate::facing::Monitor,
+    /// Engine-level camera override (`camera.override`, G-15).
+    camera_override: Option<CameraOverride>,
+    /// Active debug render overlay settings (`debug.overlay`, G-09).
+    debug_overlay: crate::presentation::DebugOverlay,
+    /// Runtime environment override (`render.set_environment`, G-03).
+    env_override: Option<axiom_core::RenderEnvironment>,
+    shadow_extent_override: Option<f32>,
+    env_blend: Option<EnvBlend>,
+    /// Bounded trail of recent primary camera eye positions for debug overlay visualization (G-09).
+    camera_trail: std::collections::VecDeque<Vec3>,
+    /// Incremented by `render.bake_probes` to force re-baking cached reflection probe cubemaps.
+    probe_bake_epoch: u64,
+    /// Unique per-world-instance ID (changes on new world / Restart; preserved on same-world
+    /// reconcile) so fresh worlds never inherit an outgoing world's `OnLoad` reflection probes.
+    world_instance_id: u64,
+    /// Pre-validated environment image paths declared in this world/scenes/probes (enforces
+    /// package containment on runtime `render.set_environment` commands and strict headless checks).
+    allowed_env_images: std::sync::Arc<std::collections::BTreeSet<String>>,
+    /// `RenderFrame::lightmap_ptrs`.
+    lightmap_ptrs: std::sync::Arc<std::collections::BTreeMap<String, String>>,
 }
 impl WorldRuntime {
     /// Run `runtime.bindings` calls for gameplay events that fired since the last scan.
@@ -788,20 +1188,30 @@ impl WorldRuntime {
             .actions
             .get(&id)
             .ok_or_else(|| Diagnostic::error("unknown_action", "/command/action", &id))?;
+        let universal = matches!(
+            (capability, action),
+            ("camera", "override")
+                | ("debug", "overlay")
+                | ("render", "set_environment")
+                | ("render", "bake_probes")
+        );
         ensure!(
             descriptor.capability == capability
-                && self
-                    .state
-                    .compiled
-                    .source
-                    .capabilities
-                    .contains_key(capability),
+                && (universal
+                    || self
+                        .state
+                        .compiled
+                        .source
+                        .capabilities
+                        .contains_key(capability)),
             "capability not enabled in this world"
         );
         axiom_core::local::at("/command/args", (descriptor.validate)(args))
     }
     /// `check_call_schema` plus the handling system's dry run (`RuntimeSystem::check_command`).
     fn check_call(&self, capability: &str, action: &str, args: &Value) -> Result<()> {
+        let resolved = axiom_core::gameplay::resolve_call_args(&self.state.compiled.source, args)?;
+        let args = &resolved;
         self.check_call_schema(capability, action, args)?;
         if capability == "input" && action == "activate" {
             // The same context ID check as the real activation.
@@ -812,6 +1222,26 @@ impl WorldRuntime {
                 .context("world has no input contexts")?
                 .check_activate(args)
                 .map(drop);
+        }
+        if capability == "core" && action == "set_enabled" {
+            let entity = args
+                .get("entity")
+                .and_then(Value::as_str)
+                .context("core.set_enabled needs entity")?;
+            ensure!(
+                self.state.compiled.indices.contains_key(entity),
+                "unknown entity {entity}"
+            );
+            return Ok(());
+        }
+        if matches!(
+            (capability, action),
+            ("camera", "override")
+                | ("debug", "overlay")
+                | ("render", "set_environment")
+                | ("render", "bake_probes")
+        ) {
+            return Ok(());
         }
         for (_, system) in &self.systems {
             if let Some(result) = system.check_command(&self.state, capability, action, args) {
@@ -1027,6 +1457,9 @@ impl WorldRuntime {
             args,
         } = command
         {
+            let resolved =
+                axiom_core::gameplay::resolve_call_args(&self.state.compiled.source, args)?;
+            let args = &resolved;
             self.check_call_schema(capability, action, args)?;
             if capability == "input" && action == "activate" {
                 self.state
@@ -1041,6 +1474,219 @@ impl WorldRuntime {
                 }
                 return Ok(
                     serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"input":self.state.contexts.as_ref().unwrap().observation()}),
+                );
+            }
+            if capability == "core" && action == "set_enabled" {
+                let entity = args
+                    .get("entity")
+                    .and_then(Value::as_str)
+                    .context("core.set_enabled needs entity")?;
+                let enabled = args
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .context("core.set_enabled needs enabled")?;
+                let &slot = self
+                    .state
+                    .compiled
+                    .indices
+                    .get(entity)
+                    .with_context(|| format!("unknown entity {entity}"))?;
+                if enabled {
+                    self.state.disabled_entities.remove(entity);
+                } else {
+                    self.state.disabled_entities.insert(entity.to_owned());
+                }
+                self.state.compiled.enabled[slot] = enabled;
+                return Ok(
+                    serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"result":{"entity":entity,"enabled":enabled}}),
+                );
+            }
+            if capability == "camera" && action == "override" {
+                if args.get("clear").and_then(Value::as_bool) == Some(true) {
+                    self.camera_override = None;
+                    return Ok(
+                        serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"result":{"active":false}}),
+                    );
+                }
+                let parse3 = |k: &str| -> Result<Vec3> {
+                    let a = args
+                        .get(k)
+                        .and_then(Value::as_array)
+                        .with_context(|| format!("camera.override needs {k}"))?;
+                    ensure!(a.len() == 3, "camera.override {k} needs 3 numbers");
+                    let v = Vec3::new(
+                        a[0].as_f64().context("invalid number")? as f32,
+                        a[1].as_f64().context("invalid number")? as f32,
+                        a[2].as_f64().context("invalid number")? as f32,
+                    );
+                    ensure!(
+                        v.is_finite() && v.abs().max_element() <= 1e6,
+                        "camera.override {k} must be finite f32 within +-1e6"
+                    );
+                    Ok(v)
+                };
+                let eye = parse3("eye")?;
+                let target = parse3("target")?;
+                ensure!(
+                    eye.distance_squared(target) > 1e-8,
+                    "camera.override eye and target must be distinct"
+                );
+                let fov_degrees = match args.get("fov").or_else(|| args.get("fov_y_degrees")) {
+                    Some(v) => {
+                        let f = v.as_f64().context("fov must be a number")? as f32;
+                        ensure!(
+                            f.is_finite() && (10.0..=150.0).contains(&f),
+                            "fov must be finite in 10..=150"
+                        );
+                        f
+                    }
+                    None => 55.0,
+                };
+                let near = match args.get("near") {
+                    Some(v) => {
+                        let f = v.as_f64().context("near must be a number")? as f32;
+                        ensure!(
+                            f.is_finite() && (0.005..=100.0).contains(&f),
+                            "near must be finite in 0.005..=100"
+                        );
+                        f
+                    }
+                    None => 0.05,
+                };
+                let far = match args.get("far") {
+                    Some(v) => {
+                        let f = v.as_f64().context("far must be a number")? as f32;
+                        ensure!(
+                            f.is_finite() && f > near + 0.1 && f <= 100_000.0,
+                            "far must be finite in (near + 0.1)..=100000"
+                        );
+                        f
+                    }
+                    None => 400.0f32.max(near + 1.0),
+                };
+                self.camera_override = Some(CameraOverride {
+                    eye,
+                    target,
+                    fov_degrees,
+                    near,
+                    far,
+                });
+                return Ok(
+                    serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"result":{"active":true,"eye":eye.to_array(),"target":target.to_array(),"fov":fov_degrees}}),
+                );
+            }
+            if capability == "debug" && action == "overlay" {
+                if args.get("clear").and_then(Value::as_bool) == Some(true) {
+                    self.debug_overlay = Default::default();
+                } else {
+                    if let Some(s) = args.get("shading").and_then(Value::as_str) {
+                        self.debug_overlay.shading = match s {
+                            "unlit" => crate::presentation::DebugShading::Unlit,
+                            "normals" => crate::presentation::DebugShading::Normals,
+                            "uv_checker" => crate::presentation::DebugShading::UvChecker,
+                            "wireframe" => crate::presentation::DebugShading::Wireframe,
+                            _ => crate::presentation::DebugShading::Lit,
+                        };
+                    }
+                    if let Some(w) = args.get("wireframe").and_then(Value::as_bool) {
+                        self.debug_overlay.shading = if w {
+                            crate::presentation::DebugShading::Wireframe
+                        } else {
+                            crate::presentation::DebugShading::Lit
+                        };
+                    }
+                    if let Some(v) = args.get("colliders").and_then(Value::as_bool) {
+                        self.debug_overlay.colliders = v;
+                    }
+                    if let Some(v) = args.get("lights").and_then(Value::as_bool) {
+                        self.debug_overlay.lights = v;
+                    }
+                    if let Some(v) = args.get("zones").and_then(Value::as_bool) {
+                        self.debug_overlay.zones = v;
+                    }
+                    if let Some(v) = args.get("walkable").and_then(Value::as_bool) {
+                        self.debug_overlay.walkable = v;
+                    }
+                    if let Some(v) = args.get("waypoints").and_then(Value::as_bool) {
+                        self.debug_overlay.waypoints = v;
+                    }
+                    if let Some(v) = args.get("camera_trail").and_then(Value::as_bool) {
+                        self.debug_overlay.camera_trail = v;
+                    }
+                    if let Some(v) = args.get("probes").and_then(Value::as_bool) {
+                        self.debug_overlay.probes = v;
+                    }
+                }
+                return Ok(
+                    serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"result":self.debug_overlay}),
+                );
+            }
+            if capability == "render" && action == "bake_probes" {
+                self.probe_bake_epoch = self.probe_bake_epoch.wrapping_add(1);
+                return Ok(
+                    serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"result":{"bake_epoch":self.probe_bake_epoch}}),
+                );
+            }
+            if capability == "render" && action == "set_environment" {
+                let duration = args
+                    .get("duration")
+                    .and_then(Value::as_f64)
+                    .map_or(0.0, |v| (v as f32).clamp(0.0, 10.0));
+                if args.get("clear").and_then(Value::as_bool) == Some(true) {
+                    let from = self.effective_environment();
+                    self.env_override = None;
+                    // Clear any in-flight blend BEFORE computing the authored destination `to`,
+                    // otherwise `effective_environment()` returns the stale intermediate blend.
+                    self.env_blend = None;
+                    self.shadow_extent_override = None;
+                    if duration > 0.0 {
+                        let to = self.effective_environment();
+                        self.env_blend = Some(EnvBlend {
+                            from,
+                            to,
+                            elapsed: 0.0,
+                            duration,
+                        });
+                    }
+                    return Ok(
+                        serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"result":{"cleared":true}}),
+                    );
+                }
+                let from = self.effective_environment();
+                let mut env_obj = serde_json::Map::new();
+                for k in ["ambient", "fog", "sky", "post"] {
+                    if let Some(val) = args.get(k) {
+                        env_obj.insert(k.into(), val.clone());
+                    }
+                }
+                if !env_obj.is_empty() {
+                    let patch: axiom_core::RenderEnvironment =
+                        serde_json::from_value(Value::Object(env_obj))?;
+                    if let Some(axiom_core::Sky::Equirectangular { path, .. }) = &patch.sky {
+                        ensure!(
+                            self.allowed_env_images.contains(path),
+                            "render.set_environment sky image '{path}' is not a package-resolved environment asset"
+                        );
+                    }
+                    let merged = from.merged(&patch);
+                    merged.validate()?;
+                    self.env_override = Some(merged.clone());
+                    if duration > 0.0 {
+                        self.env_blend = Some(EnvBlend {
+                            from,
+                            to: merged,
+                            elapsed: 0.0,
+                            duration,
+                        });
+                    } else {
+                        self.env_blend = None;
+                    }
+                }
+                if let Some(ext) = args.get("shadow_extent").and_then(Value::as_f64) {
+                    self.shadow_extent_override = Some((ext as f32).clamp(1.0, 1000.0));
+                }
+                return Ok(
+                    serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"result":{"active":true,"duration":duration}}),
                 );
             }
             for (_, system) in &mut self.systems {
@@ -1315,6 +1961,12 @@ impl WorldRuntime {
                 .any(|op| matches!(op, axiom_core::gameplay::Op::Call(_)))
         });
         let facing = crate::facing::Monitor::new(&state);
+        let allowed_env_images =
+            std::sync::Arc::new(crate::ibl::collect_world_env_images(&state.compiled));
+        // Kick off non-blocking off-thread prewarming of any uncached IBL images so neither
+        // interactive Play/Restart nor the render thread stalls on disk I/O.
+        crate::ibl::prewarm_world_images_async(&allowed_env_images);
+        let lightmap_ptrs = std::sync::Arc::new(crate::lightmap::atlas_pointers(&state.compiled));
         let build_timings = BuildTimings {
             compile_ms,
             shader_library_ms,
@@ -1363,6 +2015,20 @@ impl WorldRuntime {
             has_calls,
             system_profile: None,
             facing,
+            camera_override: None,
+            debug_overlay: Default::default(),
+            env_override: None,
+            shadow_extent_override: None,
+            env_blend: None,
+            camera_trail: std::collections::VecDeque::new(),
+            probe_bake_epoch: 0,
+            world_instance_id: {
+                static WORLD_INST: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                WORLD_INST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
+            allowed_env_images,
+            lightmap_ptrs,
         })
     }
     /// Prepare a complete replacement and migrate state before changing the active runtime.
@@ -1462,8 +2128,25 @@ impl WorldRuntime {
     fn transfer_state(&self, next: &mut Self) -> Result<()> {
         {
             next.state.tick = self.state.tick;
+            next.camera_override = self.camera_override.clone();
+            next.debug_overlay = self.debug_overlay.clone();
+            let env_allowed = |env: &axiom_core::RenderEnvironment| match &env.sky {
+                Some(axiom_core::Sky::Equirectangular { path, .. }) => {
+                    next.allowed_env_images.contains(path)
+                }
+                _ => true,
+            };
+            next.env_override = self.env_override.clone().filter(env_allowed);
+            next.shadow_extent_override = self.shadow_extent_override;
+            next.env_blend = self
+                .env_blend
+                .clone()
+                .filter(|b| env_allowed(&b.from) && env_allowed(&b.to));
+            next.probe_bake_epoch = self.probe_bake_epoch;
+            next.state.scene_active_override = self.state.scene_active_override.clone();
             // The player's settings stay across content reloads of the same world.
             if next.state.compiled.source.id == self.state.compiled.source.id {
+                next.world_instance_id = self.world_instance_id;
                 next.player = self.player;
                 next.player_rev = self.player_rev;
                 if let Some(g) = &mut next.state.gameplay {
@@ -1673,7 +2356,42 @@ impl WorldRuntime {
         }
         self.dispatch_bindings();
         self.dispatch_calls();
+        if let Some(blend) = &mut self.env_blend {
+            blend.elapsed += FIXED_DT;
+            if blend.elapsed >= blend.duration {
+                self.env_blend = None;
+            }
+        }
         self.facing.step(&self.state);
+        if self.debug_overlay.camera_trail {
+            let eye = if let Some(ov) = &self.camera_override {
+                Some(ov.eye)
+            } else {
+                self.state
+                    .compiled
+                    .entities
+                    .iter()
+                    .enumerate()
+                    .find(|(i, e)| {
+                        self.state.compiled.enabled[*i]
+                            && e.camera.as_ref().is_some_and(|c| c.active)
+                    })
+                    .and_then(|(i, _)| self.state.transforms[i].as_ref())
+                    .map(|t| Vec3::from_array(t.position))
+            };
+            if let Some(p) = eye.filter(|p| p.is_finite()) {
+                if self
+                    .camera_trail
+                    .back()
+                    .is_none_or(|prev| prev.distance_squared(p) >= 0.0625)
+                {
+                    if self.camera_trail.len() >= 128 {
+                        self.camera_trail.pop_front();
+                    }
+                    self.camera_trail.push_back(p);
+                }
+            }
+        }
     }
     /// Whether a system acts on screen pointer events (see `RuntimeSystem::uses_screen_pointer`).
     pub fn uses_screen_pointer(&self) -> bool {
@@ -1882,12 +2600,126 @@ impl WorldRuntime {
         }
         actions
     }
+    /// Sets or clears the engine-level camera override (used by `camera.override` & `snapshot`).
+    pub fn set_camera_override(&mut self, ov: Option<CameraOverride>) {
+        self.camera_override = ov;
+    }
+    /// Active debug render overlay settings.
+    pub fn debug_overlay(&self) -> &crate::presentation::DebugOverlay {
+        &self.debug_overlay
+    }
+    pub fn debug_overlay_mut(&mut self) -> &mut crate::presentation::DebugOverlay {
+        &mut self.debug_overlay
+    }
+    pub fn set_debug_overlay(&mut self, overlay: crate::presentation::DebugOverlay) {
+        self.debug_overlay = overlay;
+    }
+    /// Sets active scenes by scene IDs (for `snapshot --camera-script` or runtime switching).
+    pub fn set_active_scenes(&mut self, active_ids: Option<&[String]>) {
+        match active_ids {
+            Some(ids) => {
+                let scenes = &self.state.compiled.source.scenes;
+                let mut flags = vec![false; scenes.len()];
+                // Enforce `Scene.exclusive_group`: when multiple requested scenes share an
+                // exclusive_group, the later requested scene wins and deactivates earlier peers.
+                for req in ids {
+                    if let Some(pos) = scenes.iter().position(|s| &s.id == req) {
+                        if let Some(group) = &scenes[pos].exclusive_group {
+                            for (i, other) in scenes.iter().enumerate() {
+                                if other.exclusive_group.as_deref() == Some(group.as_str()) {
+                                    flags[i] = false;
+                                }
+                            }
+                        }
+                        flags[pos] = true;
+                    }
+                }
+                if let Some(g) = &mut self.state.gameplay {
+                    g.active = flags.clone();
+                }
+                self.state.scene_active_override = Some(flags);
+            }
+            None => {
+                self.state.scene_active_override = None;
+            }
+        }
+        self.state.sync_scenes();
+    }
+
+    /// Returns any lighting budget warnings produced by the currently active combination of scenes.
+    pub fn active_lighting_budget_warnings(&self) -> Vec<String> {
+        let active_lights = self
+            .state
+            .compiled
+            .entities
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.state.compiled.enabled[*i])
+            .filter_map(|(_, e)| e.light.as_ref().filter(|l| l.enabled))
+            .map(|l| (l.kind, l.shadows));
+        axiom_core::light::active_light_budget_warnings(active_lights)
+    }
+    /// Hides or shows an entity by ID (restored cleanly by clearing `disabled_entities`).
+    pub fn set_entity_hidden(&mut self, entity: &str, hidden: bool) -> bool {
+        let Some(&slot) = self.state.compiled.indices.get(entity) else {
+            return false;
+        };
+        if hidden {
+            self.state.disabled_entities.insert(entity.to_owned());
+            self.state.compiled.enabled[slot] = false;
+        } else {
+            self.state.disabled_entities.remove(entity);
+            self.state.compiled.enabled[slot] = true;
+            self.state.sync_scenes();
+        }
+        true
+    }
+    /// Effective render environment: world base -> active scenes' `environment` -> runtime override/blend.
+    pub fn effective_environment(&self) -> axiom_core::RenderEnvironment {
+        let mut env = self.environment.clone();
+        let active = self.state.active_scene_flags();
+        for (scene, &is_active) in self.state.compiled.source.scenes.iter().zip(&active) {
+            if is_active {
+                if let Some(scene_env) = &scene.environment {
+                    env = env.merged(scene_env);
+                }
+            }
+        }
+        if let Some(blend) = &self.env_blend {
+            let t = if blend.duration > 0.0 {
+                (blend.elapsed / blend.duration).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            return lerp_env(&blend.from, &blend.to, t);
+        }
+        if let Some(ov) = &self.env_override {
+            env = env.merged(ov);
+        }
+        env
+    }
+    /// Effective render settings (incorporating active scene `shadow_extent` & runtime override).
+    pub fn effective_settings(&self) -> RenderSettings {
+        let mut settings = self.settings.clone();
+        let active = self.state.active_scene_flags();
+        for (scene, &is_active) in self.state.compiled.source.scenes.iter().zip(&active) {
+            if is_active {
+                if let Some(ext) = scene.shadow_extent {
+                    settings.shadow_extent = ext;
+                }
+            }
+        }
+        if let Some(ext) = self.shadow_extent_override {
+            settings.shadow_extent = ext;
+        }
+        settings
+    }
     /// A frame that draws only the interface (no views, nothing extracted).
     pub fn interface_frame(&self) -> RenderFrame {
         RenderFrame {
             draw_world: false,
             tick: self.state.tick,
-            settings: self.settings.clone(),
+            settings: self.effective_settings(),
             instances: vec![],
             views: vec![],
             meshes: vec![],
@@ -1896,16 +2728,27 @@ impl WorldRuntime {
             vfx: Default::default(),
             lights: vec![],
             scene_lights: vec![],
-            environment: self.environment.clone(),
+            environment: self.effective_environment(),
             postfx: vec![],
+            shadow_center: None,
+            debug_overlay: self.debug_overlay.clone(),
+            debug_lines: vec![],
+            probes: vec![],
+            declared_env_images: self.allowed_env_images.clone(),
+            lightmap_ptrs: self.lightmap_ptrs.clone(),
+            world_rev: self.rev as u64,
+            world_instance_id: self.world_instance_id,
+            probe_bake_epoch: self.probe_bake_epoch,
         }
     }
     pub fn render_frame(&self) -> RenderFrame {
         let matrices = self.state.matrices();
+        let settings = self.effective_settings();
+        let environment = self.effective_environment();
         let mut frame = RenderFrame {
             draw_world: true,
             tick: self.state.tick,
-            settings: self.settings.clone(),
+            settings,
             instances: vec![],
             views: vec![],
             meshes: vec![],
@@ -1914,8 +2757,17 @@ impl WorldRuntime {
             vfx: Default::default(),
             lights: vec![],
             scene_lights: vec![],
-            environment: self.environment.clone(),
+            environment,
             postfx: vec![],
+            shadow_center: None,
+            debug_overlay: self.debug_overlay.clone(),
+            debug_lines: vec![],
+            probes: vec![],
+            declared_env_images: self.allowed_env_images.clone(),
+            lightmap_ptrs: self.lightmap_ptrs.clone(),
+            world_rev: self.rev as u64,
+            world_instance_id: self.world_instance_id,
+            probe_bake_epoch: self.probe_bake_epoch,
         };
         for (i, e) in self.state.compiled.entities.iter().enumerate() {
             if !self.state.compiled.enabled[i] {
@@ -1952,6 +2804,39 @@ impl WorldRuntime {
                     right: m.transform_vector3(Vec3::X).normalize_or(Vec3::X),
                 });
             }
+            if let Some(probe) = e.reflection_probe.as_ref().filter(|p| p.enabled) {
+                let pos = matrices[i].transform_point3(Vec3::ZERO);
+                frame.probes.push(crate::presentation::SceneProbe {
+                    id: e.id.clone(),
+                    probe: probe.clone(),
+                    position: pos,
+                });
+                if self.debug_overlay.probes || self.debug_overlay.lights {
+                    let ext = Vec3::from_array(probe.box_extents);
+                    crate::presentation::DebugLine::push_aabb(
+                        &mut frame.debug_lines,
+                        (pos - ext).to_array(),
+                        (pos + ext).to_array(),
+                        [0.2, 0.85, 1.0, 0.9],
+                    );
+                    if probe.blend_distance > 0.05 {
+                        let inner =
+                            (ext - Vec3::splat(probe.blend_distance)).max(Vec3::splat(0.05));
+                        crate::presentation::DebugLine::push_aabb(
+                            &mut frame.debug_lines,
+                            (pos - inner).to_array(),
+                            (pos + inner).to_array(),
+                            [0.4, 0.95, 0.85, 0.55],
+                        );
+                    }
+                    crate::presentation::DebugLine::push_sphere(
+                        &mut frame.debug_lines,
+                        pos,
+                        0.3,
+                        [0.85, 0.95, 1.0, 0.95],
+                    );
+                }
+            }
             if let Some(camera) = &e.camera {
                 if camera.active {
                     frame.views.push(RenderView {
@@ -1964,12 +2849,223 @@ impl WorldRuntime {
                     });
                 }
             }
+            if self.debug_overlay.colliders {
+                let pos = matrices[i].transform_point3(Vec3::ZERO);
+                if let Some(c) = &e.collider {
+                    let c_pos = pos;
+                    let color = if c.sensor {
+                        [0.2, 0.95, 0.45, 0.95]
+                    } else {
+                        [1.0, 0.35, 0.18, 0.95]
+                    };
+                    match c.shape {
+                        axiom_core::ColliderShape::Box { half_extents } => {
+                            let h = Vec3::from_array(half_extents);
+                            crate::presentation::DebugLine::push_aabb(
+                                &mut frame.debug_lines,
+                                (c_pos - h).to_array(),
+                                (c_pos + h).to_array(),
+                                color,
+                            );
+                        }
+                        axiom_core::ColliderShape::Sphere { radius } => {
+                            crate::presentation::DebugLine::push_sphere(
+                                &mut frame.debug_lines,
+                                c_pos,
+                                radius,
+                                color,
+                            );
+                        }
+                        axiom_core::ColliderShape::Capsule {
+                            half_height,
+                            radius,
+                        } => {
+                            let h = Vec3::new(radius, half_height + radius, radius);
+                            crate::presentation::DebugLine::push_aabb(
+                                &mut frame.debug_lines,
+                                (c_pos - h).to_array(),
+                                (c_pos + h).to_array(),
+                                color,
+                            );
+                        }
+                    }
+                }
+                if let Some(b) = e.components.get("nav.blocker").and_then(|v| {
+                    serde_json::from_value::<axiom_core::blocker::NavBlocker>(v.clone()).ok()
+                }) {
+                    let cx = pos.x + b.offset[0];
+                    let cz = pos.z + b.offset[1];
+                    crate::presentation::DebugLine::push_aabb(
+                        &mut frame.debug_lines,
+                        [cx - b.half[0], pos.y, cz - b.half[1]],
+                        [cx + b.half[0], pos.y + 2.0, cz + b.half[1]],
+                        [1.0, 0.55, 0.12, 0.95],
+                    );
+                }
+            }
+            if self.debug_overlay.zones {
+                if let Some(tz) = &e.trigger {
+                    let pos = matrices[i].transform_point3(Vec3::ZERO);
+                    let color = [0.22, 0.95, 0.58, 0.9];
+                    match tz.shape {
+                        axiom_core::trigger::TriggerShape::Box => {
+                            let h = Vec3::from_array(tz.half_extents.unwrap_or([1.0; 3]));
+                            crate::presentation::DebugLine::push_aabb(
+                                &mut frame.debug_lines,
+                                (pos - h).to_array(),
+                                (pos + h).to_array(),
+                                color,
+                            );
+                        }
+                        axiom_core::trigger::TriggerShape::Sphere => {
+                            crate::presentation::DebugLine::push_sphere(
+                                &mut frame.debug_lines,
+                                pos,
+                                tz.radius.unwrap_or(1.5),
+                                color,
+                            );
+                        }
+                    }
+                }
+            }
         }
         for (_, s) in &self.systems {
             s.extract(&self.state, &mut frame);
         }
         if let Some(contexts) = &self.state.contexts {
             frame.views.retain(|v| contexts.camera(&v.id));
+        }
+        if let Some(ov) = &self.camera_override {
+            let forward = (ov.target - ov.eye).normalize_or(-Vec3::Z);
+            let up = if forward.y.abs() > 0.98 {
+                Vec3::Z
+            } else {
+                Vec3::Y
+            };
+            let right = forward.cross(up).normalize_or(Vec3::X);
+            let true_up = right.cross(forward).normalize_or(Vec3::Y);
+            frame.views = vec![RenderView {
+                id: "engine.override".into(),
+                eye: ov.eye,
+                forward,
+                up: true_up,
+                camera: Camera {
+                    projection: axiom_core::Projection::Perspective {
+                        fov_degrees: ov.fov_degrees,
+                    },
+                    near: ov.near,
+                    far: ov.far,
+                    viewport: [0.0, 0.0, 1.0, 1.0],
+                    active: true,
+                },
+                instances: vec![],
+            }];
+            frame.shadow_center = Some(ov.target);
+        } else if frame.shadow_center.is_none() && frame.settings.shadow_follow_camera {
+            if let Some(v) = frame.views.first() {
+                let look_dist = (frame.settings.shadow_extent * 0.4).min(12.0);
+                frame.shadow_center = Some(v.eye + v.forward * look_dist);
+            }
+        }
+        if self.debug_overlay.camera_trail && self.camera_trail.len() >= 2 {
+            let mut iter = self.camera_trail.iter();
+            if let Some(mut prev) = iter.next().copied() {
+                for &next in iter {
+                    frame.debug_lines.push(crate::presentation::DebugLine {
+                        start: prev.to_array(),
+                        end: next.to_array(),
+                        color: [0.25, 0.95, 1.0, 0.95],
+                    });
+                    prev = next;
+                }
+            }
+        }
+        if self.debug_overlay.lights {
+            for sl in &frame.scene_lights {
+                let col = [
+                    sl.light.color[0].clamp(0.25, 1.0),
+                    sl.light.color[1].clamp(0.25, 1.0),
+                    sl.light.color[2].clamp(0.25, 1.0),
+                    0.9,
+                ];
+                match sl.light.kind {
+                    axiom_core::LightKind::Point => {
+                        crate::presentation::DebugLine::push_sphere(
+                            &mut frame.debug_lines,
+                            sl.position,
+                            sl.light.range.unwrap_or(1.0),
+                            col,
+                        );
+                    }
+                    axiom_core::LightKind::Spot => {
+                        let range = sl.light.range.unwrap_or(1.0);
+                        let outer = sl
+                            .light
+                            .spot
+                            .as_ref()
+                            .map_or(35.0_f32, |s| s.outer_degrees)
+                            .to_radians()
+                            * 0.5;
+                        let base_r = range * outer.tan().min(4.0);
+                        let end = sl.position + sl.direction * range;
+                        let up = sl.direction.cross(sl.right).normalize_or(Vec3::Y);
+                        crate::presentation::DebugLine::push_circle(
+                            &mut frame.debug_lines,
+                            end,
+                            sl.right,
+                            up,
+                            base_r,
+                            16,
+                            col,
+                        );
+                        for k in 0..4 {
+                            let a = k as f32 * std::f32::consts::FRAC_PI_2;
+                            let rim = end + (sl.right * a.cos() + up * a.sin()) * base_r;
+                            frame.debug_lines.push(crate::presentation::DebugLine {
+                                start: sl.position.to_array(),
+                                end: rim.to_array(),
+                                color: col,
+                            });
+                        }
+                    }
+                    axiom_core::LightKind::Area => {
+                        let (hw, hh) = sl
+                            .light
+                            .area
+                            .as_ref()
+                            .map_or((0.5, 0.5), |a| (a.size[0] * 0.5, a.size[1] * 0.5));
+                        let up = sl.direction.cross(sl.right).normalize_or(Vec3::Y);
+                        let c0 = sl.position - sl.right * hw - up * hh;
+                        let c1 = sl.position + sl.right * hw - up * hh;
+                        let c2 = sl.position + sl.right * hw + up * hh;
+                        let c3 = sl.position - sl.right * hw + up * hh;
+                        for (a, b) in [(c0, c1), (c1, c2), (c2, c3), (c3, c0)] {
+                            frame.debug_lines.push(crate::presentation::DebugLine {
+                                start: a.to_array(),
+                                end: b.to_array(),
+                                color: col,
+                            });
+                        }
+                        crate::presentation::DebugLine::push_circle(
+                            &mut frame.debug_lines,
+                            sl.position,
+                            sl.right,
+                            sl.direction,
+                            sl.light.range.unwrap_or(1.0),
+                            16,
+                            [col[0], col[1], col[2], 0.45],
+                        );
+                    }
+                    axiom_core::LightKind::Directional => {
+                        let end = sl.position + sl.direction * 3.0;
+                        frame.debug_lines.push(crate::presentation::DebugLine {
+                            start: sl.position.to_array(),
+                            end: end.to_array(),
+                            color: [1.0, 0.95, 0.4, 1.0],
+                        });
+                    }
+                }
+            }
         }
         frame
     }
@@ -2009,6 +3105,13 @@ impl WorldRuntime {
             metrics.insert(
                 "bindings".into(),
                 serde_json::json!({"events":self.event_bindings.events.len(),"calls":self.binding_calls,"fault":self.binding_fault}),
+            );
+        }
+        let light_warnings = self.active_lighting_budget_warnings();
+        if !light_warnings.is_empty() {
+            metrics.insert(
+                "lighting_budget_warnings".into(),
+                serde_json::json!(light_warnings),
             );
         }
         if let Some(g) = self.state.gameplay.as_ref().filter(|_| self.has_calls) {
@@ -2226,5 +3329,63 @@ mod generation_tests {
         let slot = running.state.compiled.indices["box"];
         assert_eq!(running.state.ids[slot], boxed);
         assert_ne!(fresh, boxed);
+    }
+
+    #[test]
+    fn clearing_in_flight_env_blend_fades_ssao_to_authored_instead_of_snapping() {
+        let mut w = World::empty("env_blend_clear");
+        w.capabilities.insert("render".into(), 1);
+        w.resources.insert(
+            "render.environment".into(),
+            serde_json::json!({
+                "post": { "ssao": { "intensity": 0.0, "radius": 0.5, "bias": 0.025, "power": 1.5 } }
+            }),
+        );
+        let mut rt = WorldRuntime::new(w, 1, crate::installed_registry()).unwrap();
+        // Start a 1.0s fade UP to intensity 2.0, step halfway (0.5s -> intensity ~1.0).
+        rt.command(&axiom_core::gameplay::RuntimeCommand::Call {
+            capability: "render".into(),
+            action: "set_environment".into(),
+            args: serde_json::json!({
+                "duration": 1.0,
+                "post": { "ssao": { "intensity": 2.0 } }
+            }),
+        })
+        .unwrap();
+        for _ in 0..60 {
+            rt.step(&ActionMap::default());
+        }
+        let mid = rt
+            .effective_environment()
+            .post
+            .and_then(|p| p.ssao)
+            .unwrap()
+            .intensity;
+        assert!(
+            (mid - 1.0).abs() < 0.05,
+            "mid-fade SSAO intensity should be ~1.0, got {mid}"
+        );
+        // Now clear WITH a 1.0s fade while the first blend is still in flight!
+        rt.command(&axiom_core::gameplay::RuntimeCommand::Call {
+            capability: "render".into(),
+            action: "set_environment".into(),
+            args: serde_json::json!({ "clear": true, "duration": 1.0 }),
+        })
+        .unwrap();
+        // Step halfway through the clear fade (0.5s): intensity must drop from ~1.0 toward ~0.5
+        // (NOT remain frozen at ~1.0 until expiration!).
+        for _ in 0..60 {
+            rt.step(&ActionMap::default());
+        }
+        let clearing_mid = rt
+            .effective_environment()
+            .post
+            .and_then(|p| p.ssao)
+            .unwrap()
+            .intensity;
+        assert!(
+            clearing_mid < mid * 0.65 && clearing_mid > 0.3,
+            "clearing in-flight blend must smoothly fade toward authored 0.0 (~0.5 at midpoint), got {clearing_mid}"
+        );
     }
 }

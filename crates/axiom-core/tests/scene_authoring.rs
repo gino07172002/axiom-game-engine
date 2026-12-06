@@ -35,6 +35,9 @@ fn fixture() -> Store {
         id: "stage".into(),
         entities: vec!["stage/root".into(), "stage/child".into()],
         active: false,
+        environment: None,
+        shadow_extent: None,
+        exclusive_group: None,
     }];
     Store::memory_with(Registry::core(), world).unwrap()
 }

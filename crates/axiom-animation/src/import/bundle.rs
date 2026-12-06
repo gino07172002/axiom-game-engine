@@ -76,5 +76,6 @@ pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
         diagnostics: vec![],
         humanoid: Some(b.humanoid),
         morphs: Default::default(),
+        has_skin: true,
     })
 }

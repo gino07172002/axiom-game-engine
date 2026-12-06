@@ -2,6 +2,192 @@
 use axiom_core::{Camera, MeshPart, RenderSettings};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
+use serde::{Deserialize, Serialize};
+
+/// Debug shading mode for visual inspection (`F2`, `debug.overlay`, `snapshot`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugShading {
+    #[default]
+    Lit,
+    Unlit,
+    Normals,
+    UvChecker,
+    Wireframe,
+}
+impl DebugShading {
+    pub fn as_shader_mode(self) -> f32 {
+        match self {
+            Self::Lit => 0.0,
+            Self::Unlit => 1.0,
+            Self::Normals => 2.0,
+            Self::UvChecker => 3.0,
+            Self::Wireframe => 4.0,
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Self::Lit => Self::Normals,
+            Self::Normals => Self::UvChecker,
+            Self::UvChecker => Self::Wireframe,
+            Self::Wireframe => Self::Unlit,
+            Self::Unlit => Self::Lit,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lit => "lit",
+            Self::Unlit => "unlit",
+            Self::Normals => "normals",
+            Self::UvChecker => "uv_checker",
+            Self::Wireframe => "wireframe",
+        }
+    }
+}
+
+/// Active debug render overlays (G-09).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugOverlay {
+    #[serde(default)]
+    pub shading: DebugShading,
+    #[serde(default)]
+    pub colliders: bool,
+    #[serde(default)]
+    pub lights: bool,
+    #[serde(default)]
+    pub zones: bool,
+    #[serde(default)]
+    pub walkable: bool,
+    #[serde(default)]
+    pub waypoints: bool,
+    #[serde(default)]
+    pub camera_trail: bool,
+    #[serde(default)]
+    pub probes: bool,
+}
+impl DebugOverlay {
+    pub fn any_gizmos(&self) -> bool {
+        self.colliders
+            || self.lights
+            || self.zones
+            || self.walkable
+            || self.waypoints
+            || self.camera_trail
+            || self.probes
+    }
+    pub fn parse_tokens(tokens: &[String]) -> anyhow::Result<Self> {
+        let mut out = Self::default();
+        for raw in tokens {
+            for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                match part.to_ascii_lowercase().as_str() {
+                    "lit" => out.shading = DebugShading::Lit,
+                    "unlit" => out.shading = DebugShading::Unlit,
+                    "normals" | "normal" => out.shading = DebugShading::Normals,
+                    "uv" | "uv_checker" => out.shading = DebugShading::UvChecker,
+                    "wireframe" | "wire" => out.shading = DebugShading::Wireframe,
+                    "colliders" | "collider" | "obstacles" => out.colliders = true,
+                    "lights" | "light" => out.lights = true,
+                    "zones" | "zone" => out.zones = true,
+                    "walkable" | "ramps" | "stairs" => out.walkable = true,
+                    "waypoints" | "nav" => out.waypoints = true,
+                    "camera_trail" | "trail" | "camera" => out.camera_trail = true,
+                    "probes" | "probe" | "ibl" => out.probes = true,
+                    "all" => {
+                        out.colliders = true;
+                        out.lights = true;
+                        out.zones = true;
+                        out.walkable = true;
+                        out.waypoints = true;
+                        out.camera_trail = true;
+                        out.probes = true;
+                    }
+                    other => anyhow::bail!(
+                        "unknown debug overlay mode '{other}' (expected lit|unlit|normals|uv_checker|wireframe|colliders|lights|zones|walkable|waypoints|camera_trail|probes|all)"
+                    ),
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One 3D line segment rendered by the debug overlay pass.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct DebugVertex {
+    pub position: [f32; 3],
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DebugLine {
+    pub start: [f32; 3],
+    pub end: [f32; 3],
+    pub color: [f32; 4],
+}
+impl DebugLine {
+    pub fn push_aabb(out: &mut Vec<Self>, min: [f32; 3], max: [f32; 3], color: [f32; 4]) {
+        let c = [
+            [min[0], min[1], min[2]],
+            [max[0], min[1], min[2]],
+            [max[0], min[1], max[2]],
+            [min[0], min[1], max[2]],
+            [min[0], max[1], min[2]],
+            [max[0], max[1], min[2]],
+            [max[0], max[1], max[2]],
+            [min[0], max[1], max[2]],
+        ];
+        const EDGES: [(usize, usize); 12] = [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 4),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+        ];
+        for (a, b) in EDGES {
+            out.push(Self {
+                start: c[a],
+                end: c[b],
+                color,
+            });
+        }
+    }
+    pub fn push_circle(
+        out: &mut Vec<Self>,
+        center: Vec3,
+        u: Vec3,
+        v: Vec3,
+        radius: f32,
+        segments: usize,
+        color: [f32; 4],
+    ) {
+        let segs = segments.max(8);
+        let step = std::f32::consts::TAU / segs as f32;
+        for i in 0..segs {
+            let a0 = i as f32 * step;
+            let a1 = (i + 1) as f32 * step;
+            let p0 = center + (u * a0.cos() + v * a0.sin()) * radius;
+            let p1 = center + (u * a1.cos() + v * a1.sin()) * radius;
+            out.push(Self {
+                start: p0.to_array(),
+                end: p1.to_array(),
+                color,
+            });
+        }
+    }
+    pub fn push_sphere(out: &mut Vec<Self>, center: Vec3, radius: f32, color: [f32; 4]) {
+        Self::push_circle(out, center, Vec3::X, Vec3::Z, radius, 20, color);
+        Self::push_circle(out, center, Vec3::X, Vec3::Y, radius, 20, color);
+        Self::push_circle(out, center, Vec3::Z, Vec3::Y, radius, 20, color);
+    }
+}
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct Instance {
@@ -91,6 +277,35 @@ pub struct RenderFrame {
     /// `render.environment` (default = legacy ambient and fog).
     pub environment: axiom_core::RenderEnvironment,
     pub postfx: Vec<crate::postfx::Volume>,
+    /// Centre of the sun shadow box (None = the world origin, the legacy behaviour). Set by a
+    /// system in `extract` (e.g. the action camera focus) so far-away areas keep sun shadows.
+    pub shadow_center: Option<Vec3>,
+    /// Active debug shading & gizmo overlay settings (G-09).
+    pub debug_overlay: DebugOverlay,
+    /// 3D world-space debug lines drawn in the debug line pass when non-empty.
+    pub debug_lines: Vec<DebugLine>,
+    /// Enabled `render.reflection_probe` entities in active scenes (Phase E1).
+    pub probes: Vec<SceneProbe>,
+    /// All declared `.hdr`/`.png` environment/probe paths in the world (including disabled probes
+    /// and inactive scenes) for strict headless screenshot validation.
+    pub declared_env_images: std::sync::Arc<std::collections::BTreeSet<String>>,
+    /// Declared `render.lightmaps` atlas path -> JSON pointer of its `path` field, so a strict
+    /// headless capture names the map whose atlas failed.
+    pub lightmap_ptrs: std::sync::Arc<std::collections::BTreeMap<String, String>>,
+    /// World revision driving change tracking.
+    pub world_rev: u64,
+    /// Unique per-world-instance ID (changes on world switch / Restart; preserved across same-world
+    /// reconcile) so a fresh world never inherits an outgoing world's `OnLoad` reflection probes.
+    pub world_instance_id: u64,
+    /// Incremented by `render.bake_probes` to force re-baking all active probes.
+    pub probe_bake_epoch: u64,
+}
+/// One authored reflection probe in world space.
+#[derive(Clone, Debug)]
+pub struct SceneProbe {
+    pub id: String,
+    pub probe: axiom_core::RenderReflectionProbe,
+    pub position: Vec3,
 }
 /// One authored light in world space. `direction` is where it shines (entity -Z),
 /// `right` the entity +X axis (orients area rectangles).
@@ -119,4 +334,11 @@ pub struct MeshFrame {
     /// This frame's face and decal-projector spaces (bone world matrices, else `model`);
     /// identity without a style.
     pub style_space: [Mat4; 2],
+    /// Whether this mesh casts shadows into sun & local shadow maps (default true).
+    pub cast_shadow: bool,
+    /// True for immutable static meshes whose GPU vertex/index/texture buffers may be shared
+    /// across instances referencing the same asset key.
+    pub static_geometry: bool,
+    /// `render.lightmap` of the entity (static and procedural meshes only).
+    pub lightmap: Option<std::sync::Arc<crate::lightmap::MeshLightmap>>,
 }

@@ -74,6 +74,7 @@ fn run() -> Result<()> {
             smoke_frames: args.smoke_frames,
             screenshot: args.screenshot,
             start_play: true,
+            ..Default::default()
         },
         registry,
         world,

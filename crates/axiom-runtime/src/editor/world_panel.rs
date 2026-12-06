@@ -187,6 +187,8 @@ pub(crate) struct WorldPanel {
     /// POST slider values while dragging (exposure, threshold, intensity, radius), reloaded
     /// from the world when it changes.
     pub(super) post_draft: [f32; 4],
+    /// SSAO slider values while dragging (intensity, radius, bias, power).
+    pub(super) ssao_draft: [f32; 4],
     post_key: Option<WorldKey>,
     /// Row rebuilds so far (tests: the rows are not rebuilt per frame).
     #[cfg(test)]
@@ -602,7 +604,9 @@ impl Editor {
             let rows = panel.rows.as_ref().unwrap();
             let hdr = rows.post.hdr.unwrap_or_default();
             let bloom = hdr.bloom.unwrap_or_default();
+            let ssao = rows.post.ssao.unwrap_or_default();
             panel.post_draft = [hdr.exposure, bloom.threshold, bloom.intensity, bloom.radius];
+            panel.ssao_draft = [ssao.intensity, ssao.radius, ssao.bias, ssao.power];
             panel.post_key = Some(key);
         }
         let mut requests: Vec<WorldRequest> = vec![];
@@ -823,6 +827,15 @@ impl Editor {
                                 if item.changed() {
                                     requests.push(WorldRequest::Post("bloom".into(), if bloom { "on" } else { "off" }.into()));
                                 }
+                                let mut ssao = post.ssao.is_some();
+                                let item = ui
+                                    .checkbox(&mut ssao, "SSAO")
+                                    .on_hover_text("Screen-space ambient occlusion contact shadows on opaque geometry");
+                                #[cfg(test)]
+                                rects.push(("world:post:ssao".into(), item.rect));
+                                if item.changed() {
+                                    requests.push(WorldRequest::Post("ssao".into(), if ssao { "on" } else { "off" }.into()));
+                                }
                             });
                             if let Some(hdr) = post.hdr {
                                 use axiom_core::post::{EXPOSURE_RANGE, INTENSITY_RANGE, RADIUS_RANGE, THRESHOLD_RANGE};
@@ -848,6 +861,35 @@ impl Editor {
                                         || (item.changed() && !item.is_pointer_button_down_on());
                                     if done && *draft != current {
                                         requests.push(WorldRequest::Post(setting.into(), format!("{:.2}", *draft)));
+                                    }
+                                }
+                            }
+                            if let Some(ssao) = post.ssao {
+                                use axiom_core::post::{
+                                    SSAO_BIAS_RANGE, SSAO_INTENSITY_RANGE, SSAO_POWER_RANGE,
+                                    SSAO_RADIUS_RANGE,
+                                };
+                                let sliders = [
+                                    ("ssao_intensity", "SSAO intensity", SSAO_INTENSITY_RANGE, ssao.intensity, 0.01),
+                                    ("ssao_radius", "SSAO radius", SSAO_RADIUS_RANGE, ssao.radius, 0.01),
+                                    ("ssao_bias", "SSAO bias", SSAO_BIAS_RANGE, ssao.bias, 0.001),
+                                    ("ssao_power", "SSAO power", SSAO_POWER_RANGE, ssao.power, 0.01),
+                                ];
+                                for (k, (setting, label, (lo, hi), current, step)) in sliders.into_iter().enumerate() {
+                                    let draft = &mut panel.ssao_draft[k];
+                                    let item = ui.add(egui::Slider::new(draft, lo..=hi).step_by(step).text(label));
+                                    #[cfg(test)]
+                                    rects.push((format!("world:post:{setting}"), item.rect));
+                                    let done = item.drag_stopped()
+                                        || item.clicked()
+                                        || (item.changed() && !item.is_pointer_button_down_on());
+                                    if done && *draft != current {
+                                        let formatted = if step < 0.01 {
+                                            format!("{:.3}", *draft)
+                                        } else {
+                                            format!("{:.2}", *draft)
+                                        };
+                                        requests.push(WorldRequest::Post(setting.into(), formatted));
                                     }
                                 }
                             }

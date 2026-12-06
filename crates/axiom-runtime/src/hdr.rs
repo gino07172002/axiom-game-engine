@@ -11,7 +11,7 @@
 //! changes (never per frame); turning every setting off frees them. The five pipelines here are
 //! built once, on a worker thread (`hdr_build`), never on the main thread.
 use crate::gpu_timing::{GpuFrame, GpuTimer, Section};
-use axiom_core::post::{Hdr, PostProcess};
+use axiom_core::post::{Hdr, PostProcess, Ssao};
 
 /// Scene colour format while HDR is on (built-in world pipelines have a variant for it).
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -26,19 +26,30 @@ const UNIFORM_STRIDE: usize = 256;
 pub struct Settings {
     pub hdr: Option<Hdr>,
     pub fxaa: bool,
+    pub ssao: Option<Ssao>,
 }
 impl Settings {
     pub fn of(post: Option<&PostProcess>) -> Self {
         post.map_or_else(Self::default, |p| Self {
             hdr: p.hdr,
             fxaa: p.fxaa(),
+            ssao: p.ssao,
         })
     }
     pub fn bloom(&self) -> bool {
         self.hdr.is_some_and(|h| h.bloom.is_some())
     }
-    pub fn any(&self) -> bool {
+    /// Active SSAO configuration (returns `None` when absent or `intensity <= 0.0`).
+    pub fn ssao_active(&self) -> Option<Ssao> {
+        self.ssao.filter(|s| s.intensity > 0.0)
+    }
+    /// True if `hdr::Finish` itself needs targets/pipelines (HDR/bloom or FXAA).
+    pub fn finish_any(&self) -> bool {
         self.hdr.is_some() || self.fxaa
+    }
+    /// True if ANY `render.environment.post` feature (HDR, FXAA, or active SSAO) is active.
+    pub fn any(&self) -> bool {
+        self.finish_any() || self.ssao_active().is_some()
     }
 }
 
@@ -112,6 +123,9 @@ struct Targets {
     tonemap: Option<wgpu::BindGroup>,
     bloom: Option<Bloom>,
     ldr: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)>,
+    hdr_bytes: u64,
+    bloom_bytes: u64,
+    ldr_bytes: u64,
     bytes: u64,
 }
 
@@ -123,8 +137,8 @@ pub struct Stats {
     /// Milliseconds the background build took (`hdr_build`, worker thread): this module's
     /// pipelines and the HDR variants of the world pipelines.
     pub pipeline_ms: f64,
-    /// Mean GPU milliseconds per measured frame (bloom, tone map, FXAA) and the frame count.
-    pub gpu_ms: [f64; 3],
+    /// Mean GPU milliseconds per measured frame (bloom, tone map, FXAA, SSAO) and the frame count.
+    pub gpu_ms: [f64; 4],
     pub gpu_frames: u64,
 }
 
@@ -140,7 +154,8 @@ pub struct Finish {
     targets: Option<Targets>,
     pub settings: Settings,
     pub stats: Stats,
-    gpu_sum: [f64; 3],
+    gpu_sum: [f64; 4],
+    gpu_counts: [u64; 4],
 }
 
 fn target(
@@ -275,7 +290,8 @@ impl Finish {
             targets: None,
             settings: Settings::default(),
             stats: Stats::default(),
-            gpu_sum: [0.0; 3],
+            gpu_sum: [0.0; 4],
+            gpu_counts: [0; 4],
         }
     }
 
@@ -445,21 +461,24 @@ impl Finish {
     ) {
         self.settings = settings;
         let needs = (settings.hdr.is_some(), settings.bloom(), settings.fxaa);
-        if !settings.any() {
+        if !settings.finish_any() {
             self.targets = None;
             return;
         }
         if self.pipelines.is_none() {
             // Not built yet (`hdr_build`): the renderer keeps the legacy path meanwhile.
-            self.settings = Settings::default();
+            self.settings = Settings {
+                hdr: None,
+                fxaa: false,
+                ssao: settings.ssao,
+            };
             self.targets = None;
             return;
         }
-        if self
-            .targets
-            .as_ref()
-            .is_none_or(|t| (t.width, t.height, t.needs) != (width, height, needs))
-        {
+        if self.targets.as_ref().is_none_or(|t| {
+            (t.width, t.height, t.needs) != (width, height, needs)
+                || (needs.0 && t.tonemap.is_none())
+        }) {
             self.targets = None;
             self.targets = Some(self.build_targets(device, width, height, needs));
             self.stats.target_builds += 1;
@@ -497,13 +516,16 @@ impl Finish {
             tonemap: None,
             bloom: None,
             ldr: None,
+            hdr_bytes: 0,
+            bloom_bytes: 0,
+            ldr_bytes: 0,
             bytes: 0,
         };
         if hdr {
             let texture = target(device, "hdr scene colour", HDR_FORMAT, size, 1);
             let view = texture.create_view(&Default::default());
             let prefilter = self.bind(device, &view, &self.dummy);
-            out.bytes += bytes(HDR_FORMAT, size, 1);
+            out.hdr_bytes = bytes(HDR_FORMAT, size, 1);
             if bloom {
                 let mips = bloom_mips(width, height);
                 let half = [(width / 2).max(1), (height / 2).max(1)];
@@ -521,7 +543,7 @@ impl Finish {
                     })
                     .collect();
                 out.tonemap = Some(self.bind(device, &view, &levels[0].0));
-                out.bytes += bytes(HDR_FORMAT, half, mips);
+                out.bloom_bytes = bytes(HDR_FORMAT, half, mips);
                 out.bloom = Some(Bloom {
                     _texture: texture,
                     levels,
@@ -548,9 +570,10 @@ impl Finish {
                     },
                 ],
             });
-            out.bytes += bytes(self.format, size, 1);
+            out.ldr_bytes = bytes(self.format, size, 1);
             out.ldr = Some((texture, view, bind));
         }
+        out.bytes = out.hdr_bytes + out.bloom_bytes + out.ldr_bytes;
         out
     }
 
@@ -694,25 +717,83 @@ impl Finish {
         1
     }
 
-    /// Accumulates the GPU time of the post sections of a measured frame.
-    pub fn record(&mut self, frame: &GpuFrame) {
-        if !self.settings.any() {
+    /// Syncs reported settings and drops unneeded HDR/bloom/FXAA targets when no world view is
+    /// drawn (e.g. editor UI-only tab), so full OR partial post disablement frees VRAM and updates
+    /// `observe` immediately.
+    pub fn sync_when_hidden(&mut self, requested: Settings) {
+        if requested.hdr.is_none() {
+            self.settings.hdr = None;
+        } else if requested.hdr.is_some_and(|h| h.bloom.is_none()) {
+            if let Some(h) = &mut self.settings.hdr {
+                h.bloom = None;
+            }
+        }
+        if !requested.fxaa {
+            self.settings.fxaa = false;
+        }
+        if requested.ssao_active().is_none() {
+            self.settings.ssao = None;
+        }
+        if !self.settings.finish_any() {
+            self.targets = None;
             return;
         }
-        for (sum, section) in
-            self.gpu_sum
-                .iter_mut()
-                .zip([Section::Bloom, Section::Tonemap, Section::Fxaa])
-        {
-            *sum += f64::from(frame.ms[section as usize]);
+        if let Some(t) = &mut self.targets {
+            if self.settings.hdr.is_none() {
+                t.hdr = None;
+                t.tonemap = None;
+                t.bloom = None;
+                t.hdr_bytes = 0;
+                t.bloom_bytes = 0;
+                t.needs.0 = false;
+                t.needs.1 = false;
+            } else if !self.settings.bloom() && t.bloom.is_some() {
+                t.bloom = None;
+                // Drop tonemap bind group too so it does not keep the bloom texture view alive.
+                t.tonemap = None;
+                t.bloom_bytes = 0;
+                t.needs.1 = false;
+            }
+            if !self.settings.fxaa {
+                t.ldr = None;
+                t.ldr_bytes = 0;
+                t.needs.2 = false;
+            }
+            t.bytes = t.hdr_bytes + t.bloom_bytes + t.ldr_bytes;
         }
-        self.stats.gpu_frames += 1;
-        let n = self.stats.gpu_frames as f64;
-        self.stats.gpu_ms = self.gpu_sum.map(|s| s / n);
+    }
+
+    /// Accumulates per-section GPU time of a measured frame without diluting a newly enabled
+    /// feature (such as SSAO) by prior frames that never ran it, and without dropping late
+    /// asynchronous readbacks when a setting was just toggled off.
+    pub fn record(&mut self, frame: &GpuFrame) {
+        let sections = [
+            Section::Bloom,
+            Section::Tonemap,
+            Section::Fxaa,
+            Section::Ssao,
+        ];
+        let mut any_recorded = false;
+        for (k, section) in sections.into_iter().enumerate() {
+            let ms = f64::from(frame.ms[section as usize]);
+            if ms > 0.0 {
+                self.gpu_sum[k] += ms;
+                self.gpu_counts[k] += 1;
+                self.stats.gpu_ms[k] = self.gpu_sum[k] / self.gpu_counts[k] as f64;
+                any_recorded = true;
+            }
+        }
+        if any_recorded {
+            self.stats.gpu_frames += 1;
+        }
     }
 
     /// `observe` -> `render_post` while a setting is on.
-    pub fn observation(&self) -> Option<serde_json::Value> {
+    pub fn observation_with_ssao(
+        &self,
+        ssao_bytes: u64,
+        ssao_target_builds: u64,
+    ) -> Option<serde_json::Value> {
         let s = &self.settings;
         if !s.any() {
             return None;
@@ -723,14 +804,16 @@ impl Finish {
             "antialiasing": if s.fxaa { "fxaa" } else { "none" },
             // Through text: f32 settings print as authored (0.4), not widened (0.4000000059604645).
             "hdr": serde_json::to_string(&s.hdr).ok().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()),
+            "ssao": serde_json::to_string(&s.ssao).ok().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()),
             "target": if s.hdr.is_some() { "rgba16float" } else { "surface" },
-            "target_bytes": self.targets.as_ref().map_or(0, |t| t.bytes),
+            "target_bytes": self.targets.as_ref().map_or(0, |t| t.bytes) + ssao_bytes,
+            "ssao_target_bytes": ssao_bytes,
             "bloom_mips": self.targets.as_ref().and_then(|t| t.bloom.as_ref()).map_or(0, |b| b.levels.len()),
-            "target_builds": t.target_builds,
+            "target_builds": t.target_builds + ssao_target_builds,
             "pipeline_ms": round(t.pipeline_ms),
             "gpu_frames": t.gpu_frames,
             "gpu_ms": if t.gpu_frames > 0 {
-                serde_json::json!({"bloom": round(t.gpu_ms[0]), "tonemap": round(t.gpu_ms[1]), "fxaa": round(t.gpu_ms[2])})
+                serde_json::json!({"bloom": round(t.gpu_ms[0]), "tonemap": round(t.gpu_ms[1]), "fxaa": round(t.gpu_ms[2]), "ssao": round(t.gpu_ms[3])})
             } else {
                 serde_json::Value::Null
             },
@@ -767,6 +850,7 @@ mod tests {
                 ..Default::default()
             }),
             fxaa: false,
+            ssao: None,
         };
         let u = uniform(&s, [0.5, 0.0, 0.5, 1.0], 3);
         // 1 + 0.5 + 0.25 = 1.75.
@@ -844,6 +928,7 @@ mod tests {
                 ..Default::default()
             }),
             fxaa: true,
+            ssao: None,
         };
         finish.prepare(
             &device,
@@ -968,5 +1053,131 @@ mod tests {
             .validate(&module)
             .unwrap();
         }
+    }
+
+    #[test]
+    fn per_section_gpu_timing_does_not_dilute_ssao_and_sync_when_hidden_clears_disabled() {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
+        else {
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&Default::default(), None))
+        else {
+            return;
+        };
+        let mut finish = Finish::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let pipelines = finish.post_inputs().build_pipelines(&device);
+        finish.install(pipelines);
+        let all_on = Settings {
+            hdr: Some(Hdr {
+                bloom: Some(Bloom::default()),
+                ..Hdr::default()
+            }),
+            fxaa: true,
+            ssao: Some(Ssao::default()),
+        };
+        finish.prepare(
+            &device,
+            &queue,
+            all_on,
+            std::iter::once([0.0, 0.0, 1.0, 1.0]),
+            64,
+            64,
+        );
+        let obs_all = finish.observation_with_ssao(0, 0).unwrap();
+        let bytes_all = obs_all["target_bytes"].as_u64().unwrap();
+        assert!(bytes_all > 0);
+        assert!(obs_all["bloom_mips"].as_u64().unwrap() > 0);
+
+        // 100 HDR-only frames (ssao == 0.0) followed by two DISTINCT SSAO samples (`0.6 ms` while
+        // active and `1.4 ms` as a late async readback after disabling SSAO): mean MUST be `1.0 ms`
+        // with count == 2 (would fail if diluted OR if the late readback were discarded!).
+        let mut hdr_only = GpuFrame::default();
+        hdr_only.ms[Section::Tonemap as usize] = 0.25;
+        for _ in 0..100 {
+            finish.record(&hdr_only);
+        }
+        let mut ssao_first = hdr_only;
+        ssao_first.ms[Section::Ssao as usize] = 0.6;
+        finish.record(&ssao_first);
+
+        // Partial disablement while hidden: turn Bloom + SSAO off while HDR + FXAA stay on.
+        finish.sync_when_hidden(Settings {
+            hdr: Some(Hdr {
+                bloom: None,
+                ..Hdr::default()
+            }),
+            fxaa: true,
+            ssao: None,
+        });
+        let obs_no_bloom = finish.observation_with_ssao(0, 0).unwrap();
+        assert!(obs_no_bloom["hdr"]["bloom"].is_null());
+        assert!(obs_no_bloom["ssao"].is_null());
+        assert_eq!(obs_no_bloom["bloom_mips"].as_u64().unwrap(), 0);
+        let bytes_no_bloom = obs_no_bloom["target_bytes"].as_u64().unwrap();
+        assert!(bytes_no_bloom > 0 && bytes_no_bloom < bytes_all);
+
+        // Late async readback with distinct value `1.4 ms` still attributes cleanly!
+        let mut ssao_late = hdr_only;
+        ssao_late.ms[Section::Ssao as usize] = 1.4;
+        finish.record(&ssao_late);
+        assert_eq!(finish.gpu_counts[3], 2);
+        assert!(
+            (finish.stats.gpu_ms[3] - 1.0).abs() < 1e-4,
+            "SSAO mean ms must average distinct 0.6 and 1.4 samples to 1.0 without dilution, got {}",
+            finish.stats.gpu_ms[3]
+        );
+
+        // Hiding and then re-showing the world with HDR on and Bloom ALREADY off must NOT drop
+        // the dummy-backed `tonemap` bind group or trigger a redundant target rebuild!
+        let hdr_no_bloom = Settings {
+            hdr: Some(Hdr {
+                bloom: None,
+                ..Hdr::default()
+            }),
+            fxaa: true,
+            ssao: None,
+        };
+        finish.prepare(
+            &device,
+            &queue,
+            hdr_no_bloom,
+            std::iter::once([0.0, 0.0, 1.0, 1.0]),
+            64,
+            64,
+        );
+        let builds_before_hide = finish.stats.target_builds;
+        finish.sync_when_hidden(hdr_no_bloom);
+        finish.prepare(
+            &device,
+            &queue,
+            hdr_no_bloom,
+            std::iter::once([0.0, 0.0, 1.0, 1.0]),
+            64,
+            64,
+        );
+        assert_eq!(
+            finish.stats.target_builds, builds_before_hide,
+            "hiding with unchanged HDR (bloom already off) must not force a target rebuild"
+        );
+
+        // Turn HDR off while FXAA remains on: frees HDR target immediately, retains only FXAA LDR.
+        finish.sync_when_hidden(Settings {
+            hdr: None,
+            fxaa: true,
+            ssao: None,
+        });
+        let obs_fxaa_only = finish.observation_with_ssao(0, 0).unwrap();
+        assert!(obs_fxaa_only["hdr"].is_null());
+        let bytes_fxaa_only = obs_fxaa_only["target_bytes"].as_u64().unwrap();
+        assert!(bytes_fxaa_only > 0 && bytes_fxaa_only < bytes_no_bloom);
+
+        // Turn everything off while hidden: frees all targets and clears observe.
+        finish.sync_when_hidden(Settings::default());
+        assert!(!finish.settings.any());
+        assert!(finish.targets.is_none());
+        assert!(finish.observation_with_ssao(0, 0).is_none());
     }
 }

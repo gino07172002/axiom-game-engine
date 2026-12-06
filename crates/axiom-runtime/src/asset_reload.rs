@@ -25,7 +25,7 @@ const RELOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often `watch` stats the model files.
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 /// Model files watched / hashed per reload.
-const MAX_FILES: usize = 64;
+const MAX_FILES: usize = 128;
 
 /// What a finished job hands to the main thread.
 pub(crate) struct Built {
@@ -35,6 +35,14 @@ pub(crate) struct Built {
     hashes: BTreeMap<String, u64>,
     /// Files whose hash differs from the last accepted reload (all on the first one).
     files_changed: Vec<String>,
+    /// Environment `.hdr`/`.png` images whose decoded `file_sig` actually changed on reload.
+    env_changed: Vec<String>,
+    /// Watched `env:*` paths to re-arm in `failed_stamps` (missing during hash pass or whose
+    /// decoded bytes raced with the hash pass) without blocking readable siblings.
+    env_rearm_paths: Vec<PathBuf>,
+    /// Per-path content hashes of `env:*` images observed in this reload (retains known-bad
+    /// decode hashes only while those exact bytes remain at that exact path).
+    env_hashes_by_path: BTreeMap<PathBuf, u64>,
     /// No accepted reload before this one (every file counted as changed).
     first: bool,
     runtime: Option<WorldRuntime>,
@@ -55,6 +63,57 @@ impl std::fmt::Display for Stopped {
 }
 impl std::error::Error for Stopped {}
 
+/// Deterministic format-decode errors of readable `.hdr`/`.png` files (distinguished from
+/// transient file-open / IO / replacement errors via [`crate::ibl::EnvImageDecodeError`] so
+/// `watch_due` retries transient failures without spinning at 1 Hz on permanently corrupt bytes).
+/// Tuple: `(actual_decoded_bytes_hash, matched_hash_pass, path, detail)`.
+#[derive(Debug)]
+struct EnvDecodeFailed {
+    entries: Vec<(u64, bool, PathBuf, String)>,
+    /// Sibling paths that decoded cleanly in the same batch with bytes differing from the hash
+    /// pass (must still be re-armed even though the batch ended in `EnvDecodeFailed`).
+    raced_paths: Vec<PathBuf>,
+}
+impl std::fmt::Display for EnvDecodeFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some((_, _, _, detail)) = self.entries.first() {
+            write!(f, "/resources/render.environment/sky/path: {detail}")
+        } else {
+            write!(f, "/resources/render.environment/sky/path: decode failed")
+        }
+    }
+}
+impl std::error::Error for EnvDecodeFailed {}
+
+/// Transient open/IO/replacement error during `env:*` decoding carrying any sibling `raced_paths`
+/// that already decoded different bytes earlier in the same batch so they are never lost.
+#[derive(Debug)]
+struct EnvTransientError {
+    raced_paths: Vec<PathBuf>,
+    detail: String,
+}
+impl std::fmt::Display for EnvTransientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "/resources/render.environment/sky/path: {}", self.detail)
+    }
+}
+impl std::error::Error for EnvTransientError {}
+
+/// One or more watched `env:*` files were missing/unreadable when no readable asset changed;
+/// carries the exact missing paths so `decide()` re-arms ONLY those missing paths (never
+/// unrelated readable siblings in the same folder).
+#[derive(Debug)]
+struct EnvMissingError {
+    paths: Vec<PathBuf>,
+    detail: String,
+}
+impl std::fmt::Display for EnvMissingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "/resources/render.environment/sky/path: {}", self.detail)
+    }
+}
+impl std::error::Error for EnvMissingError {}
+
 /// The main thread's decision about a finished job.
 pub(crate) enum Decision {
     /// Adopt this runtime (the caller prepares GPU state and swaps it in), then call
@@ -71,6 +130,13 @@ pub(crate) struct Reload {
     /// Per model file: its own and its folder's files (size, modification time) at the last
     /// poll. Kept across revisions so a change made while a revision activates still counts.
     stamps: BTreeMap<PathBuf, Vec<(PathBuf, u64, Option<SystemTime>)>>,
+    /// Watched paths whose previous scan failed (missing/unreadable/oversized) so the first
+    /// subsequent successful scan triggers a reload instead of silently setting a baseline.
+    failed_stamps: std::collections::BTreeSet<PathBuf>,
+    /// Watched paths that triggered a reload via `watch_due` and have not yet completed a
+    /// successful reload (restored to `failed_stamps` on transient IO/cancel/timeout failures so
+    /// a temporarily unreadable file never consumes its only recovery event).
+    pending_watch_paths: std::collections::BTreeSet<PathBuf>,
     last_poll: Option<Instant>,
     /// The running `watch` file scan (off the main thread).
     scanning: Option<Job<Vec<Scanned>>>,
@@ -84,30 +150,74 @@ pub(crate) struct Reload {
     watch_error_unreported: bool,
     /// Content hashes of the last accepted reload.
     hashes: BTreeMap<String, u64>,
+    /// Content hashes of `env:*` images keyed by exact canonical file path (never synthetic index)
+    /// whose exact bytes deterministically failed format decoding.
+    failed_env_hashes: BTreeMap<PathBuf, u64>,
+    /// Shared collector for `env:*` paths whose decoded bytes raced with the hash pass in the
+    /// currently running reload job (drained on EVERY `decide()` exit — including `Stopped`,
+    /// `Abandoned`, and early errors — so a raced HDRI retry can never be dropped).
+    active_raced_paths: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
     /// The pending adoption's report (filled by `decide`, completed by `adopted`).
     pending: Option<Value>,
     last: Option<Value>,
     pub reloads: u64,
 }
 
-/// Model sources of the running world (asset ID -> source), at most [`MAX_FILES`].
+/// Model sources of the running world (asset ID -> source), covering both `animation.library`
+/// and `render.mesh_library`, at most [`MAX_FILES`].
 fn sources(runtime: &WorldRuntime) -> Result<BTreeMap<String, Source>> {
-    let Some(assets) = runtime
+    let mut out = BTreeMap::new();
+    if let Some(assets) = runtime
         .state
         .compiled
         .source
         .resources
         .get("animation.library")
         .and_then(|l| l.get("assets"))
-    else {
-        return Ok(BTreeMap::new());
-    };
-    let sources: BTreeMap<String, Source> = serde_json::from_value(assets.clone())?;
+    {
+        let anim_sources: BTreeMap<String, Source> = serde_json::from_value(assets.clone())?;
+        out.extend(anim_sources);
+    }
+    if let Some(meshes) = runtime
+        .state
+        .compiled
+        .source
+        .resources
+        .get(crate::static_mesh::LIBRARY)
+        .and_then(|l| l.get("meshes"))
+    {
+        let static_sources: BTreeMap<String, crate::static_mesh::MeshSource> =
+            serde_json::from_value(meshes.clone())?;
+        for (id, src) in static_sources {
+            out.insert(
+                format!("static:{id}"),
+                Source {
+                    path: src.path,
+                    external: src.external,
+                    options: src.options,
+                },
+            );
+        }
+    }
+    // Watch pre-resolved environment .hdr/.png images keyed by exact canonical path so swapping
+    // `sky.hdr` for `sky.png` never collides on a synthetic index.
+    for env_path in crate::ibl::collect_world_env_images(&runtime.state.compiled) {
+        if axiom_core::is_verified_env_path(&env_path) {
+            out.insert(
+                format!("env:{env_path}"),
+                Source {
+                    path: PathBuf::from(&env_path),
+                    external: false,
+                    options: Default::default(),
+                },
+            );
+        }
+    }
     anyhow::ensure!(
-        sources.len() <= MAX_FILES,
+        out.len() <= MAX_FILES,
         "reload watches at most {MAX_FILES} model files"
     );
-    Ok(sources)
+    Ok(out)
 }
 
 /// Files under a model's folder an importer may read besides the model file itself (glTF
@@ -185,21 +295,64 @@ fn content_hash(source: &Source) -> Result<u64> {
 }
 
 type Stamp = Vec<(PathBuf, u64, Option<SystemTime>)>;
-/// One model file and its stamp, or why it could not be read.
-type Scanned = (PathBuf, Result<Stamp, String>);
+/// One watched file, whether it is an `env:` image, and its stamp (or why it could not be read).
+type Scanned = (PathBuf, bool, Result<Stamp, String>);
+
+/// Bounded FNV-1a byte hash for a watched `.hdr`/`.png` environment image opened strictly through
+/// [`axiom_core::open_verified_env_file`] so watcher/reload reads enforce live root containment
+/// and symlink rejection while detecting same-size, same-mtime replacements.
+fn env_file_stamp(
+    path: &std::path::Path,
+) -> std::result::Result<(u64, Option<SystemTime>), String> {
+    use std::io::Read;
+    let (file, meta) = axiom_core::open_verified_env_file(path).map_err(|e| format!("{e:#}"))?;
+    let mtime = meta.modified().ok();
+    let mut hash = crate::ibl::ENV_FNV_OFFSET;
+    let mut reader = file.take(axiom_core::MAX_ENV_IMAGE_BYTES + 1);
+    let mut buf = [0u8; 16384];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| format!("{e}"))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > axiom_core::MAX_ENV_IMAGE_BYTES {
+            return Err("environment image exceeds 32 MiB".into());
+        }
+        hash = crate::ibl::env_fnv_update(hash, &buf[..n]);
+    }
+    Ok((hash, mtime))
+}
+
+fn env_file_hash(path: &std::path::Path) -> std::result::Result<u64, String> {
+    env_file_stamp(path).map(|(hash, _)| hash)
+}
 
 /// What `watch` compares between polls, per model file: its own and its folder's files'
-/// sizes and times. Runs on a worker; each folder is listed once however many models share
-/// it, and cancellation is checked between folders. The folder bound is the one of
-/// [`companions`]: [`FOLDER_FILES`] files besides the model itself.
+/// sizes and times (and standalone single-file byte hash for watched environment `.hdr`/`.png`
+/// images so deleting or editing an unrelated sibling in the same folder never dirties them).
+#[cfg_attr(not(test), allow(dead_code))]
 fn scan(paths: Vec<PathBuf>, p: &crate::jobs::Progress) -> Vec<Scanned> {
+    scan_with_env(paths, std::collections::BTreeSet::new(), p)
+}
+
+fn scan_with_env(
+    paths: Vec<PathBuf>,
+    env_paths: std::collections::BTreeSet<PathBuf>,
+    p: &crate::jobs::Progress,
+) -> Vec<Scanned> {
     let folder = |path: &PathBuf| {
         path.parent()
             .unwrap_or(std::path::Path::new("."))
             .to_path_buf()
     };
-    let folders: std::collections::BTreeSet<PathBuf> = paths.iter().map(folder).collect();
-    p.set_total(folders.len() as u64);
+    let folders: std::collections::BTreeSet<PathBuf> = paths
+        .iter()
+        .filter(|path| !env_paths.contains(*path))
+        .map(folder)
+        .collect();
+    p.set_total(folders.len().max(1) as u64);
     let mut listed: BTreeMap<PathBuf, Result<Stamp, String>> = BTreeMap::new();
     for (i, dir) in folders.into_iter().enumerate() {
         if p.cancelled() {
@@ -213,26 +366,31 @@ fn scan(paths: Vec<PathBuf>, p: &crate::jobs::Progress) -> Vec<Scanned> {
     paths
         .into_iter()
         .map(|path| {
-            let stamp = (|| {
-                let meta = std::fs::metadata(&path).map_err(|e| format!("{e}"))?;
-                let mut files: Stamp = listed
-                    .get(&folder(&path))
-                    .ok_or("folder not listed")?
-                    .as_ref()
-                    .map_err(Clone::clone)?
-                    .iter()
-                    .filter(|(f, ..)| *f != path)
-                    .cloned()
-                    .collect();
-                if files.len() > FOLDER_FILES {
-                    return Err(format!(
-                        "model folder has more than {FOLDER_FILES} files besides the model"
-                    ));
-                }
-                files.push((path.clone(), meta.len(), meta.modified().ok()));
-                Ok(files)
-            })();
-            (path, stamp)
+            let is_env = env_paths.contains(&path);
+            let stamp = if is_env {
+                env_file_stamp(&path).map(|(hash, mtime)| vec![(path.clone(), hash, mtime)])
+            } else {
+                (|| {
+                    let meta = std::fs::metadata(&path).map_err(|e| format!("{e}"))?;
+                    let mut files: Stamp = listed
+                        .get(&folder(&path))
+                        .ok_or("folder not listed")?
+                        .as_ref()
+                        .map_err(Clone::clone)?
+                        .iter()
+                        .filter(|(f, ..)| *f != path)
+                        .cloned()
+                        .collect();
+                    if files.len() > FOLDER_FILES {
+                        return Err(format!(
+                            "model folder has more than {FOLDER_FILES} files besides the model"
+                        ));
+                    }
+                    files.push((path.clone(), meta.len(), meta.modified().ok()));
+                    Ok(files)
+                })()
+            };
+            (path, is_env, stamp)
         })
         .collect()
 }
@@ -240,35 +398,57 @@ fn scan(paths: Vec<PathBuf>, p: &crate::jobs::Progress) -> Vec<Scanned> {
 /// Watchdog of one `watch` scan (at most 64 folders of at most 512 files each).
 const SCAN_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Why `next` may not replace `current`: an animated entity's skeleton changed. `Ok(changed)`
-/// lists `entity: asset` whose model content key changed.
+/// Why `next` may not replace `current`: a skinned animated entity's skeleton changed.
+/// Unskinned GLBs and `render.static_mesh` assets may freely add/remove nodes and materials
+/// on hot reload (G-06). `Ok(changed)` lists `entity: asset` whose model content key changed.
 pub(crate) fn compare(current: &WorldRuntime, next: &WorldRuntime) -> Result<Vec<String>, String> {
-    let (Some(old), Some(new)) = (
+    let mut changed = vec![];
+    if let (Some(old), Some(new)) = (
         current.system::<crate::animation::AnimationSystem>(),
         next.system::<crate::animation::AnimationSystem>(),
-    ) else {
-        return Ok(vec![]);
-    };
-    let mut changed = vec![];
-    for (entity, asset_id, asset, source) in new.assets() {
-        let Some((_, previous_id, previous, previous_source)) =
-            old.assets().find(|(e, ..)| *e == entity)
-        else {
-            continue;
-        };
-        if previous_id != asset_id {
-            continue;
-        }
-        for (a, b) in [(previous, asset), (previous_source, source)] {
-            if a.key == b.key {
+    ) {
+        for (entity, asset_id, asset, source) in new.assets() {
+            let Some((_, previous_id, previous, previous_source)) =
+                old.assets().find(|(e, ..)| *e == entity)
+            else {
+                continue;
+            };
+            if previous_id != asset_id {
                 continue;
             }
-            if let Some(reason) = skeleton_change(&a.skeleton, &b.skeleton) {
-                return Err(format!("{entity} ({asset_id}): {reason}"));
+            for (a, b) in [(previous, asset), (previous_source, source)] {
+                if a.key == b.key {
+                    continue;
+                }
+                // Only skinned characters require identical bone hierarchy; unskinned props/scenes
+                // allow adding/removing meshes and nodes seamlessly on reload (G-06).
+                if a.has_skin || b.has_skin {
+                    if let Some(reason) = skeleton_change(&a.skeleton, &b.skeleton) {
+                        return Err(format!("{entity} ({asset_id}): {reason}"));
+                    }
+                }
+                let line = format!("{entity}: {asset_id}");
+                if !changed.contains(&line) {
+                    changed.push(line);
+                }
             }
-            let line = format!("{entity}: {asset_id}");
-            if !changed.contains(&line) {
-                changed.push(line);
+        }
+    }
+    if let (Some(old), Some(new)) = (
+        current.system::<crate::static_mesh::StaticMeshSystem>(),
+        next.system::<crate::static_mesh::StaticMeshSystem>(),
+    ) {
+        for (entity, mesh_id, asset) in new.entity_assets(&next.state) {
+            let prev = old
+                .entity_assets(&current.state)
+                .find(|(e, id, _)| *e == entity && *id == mesh_id);
+            if let Some((_, _, previous)) = prev {
+                if previous.key != asset.key {
+                    let line = format!("{entity}: static:{mesh_id}");
+                    if !changed.contains(&line) {
+                        changed.push(line);
+                    }
+                }
             }
         }
     }
@@ -308,24 +488,62 @@ impl Reload {
         let replacing = runtime.replacement(crate::world::GENERATION_HEADROOM);
         let (rev, session) = (runtime.rev, runtime.runtime_session.clone());
         let baseline = self.hashes.clone();
+        let failed_env_hashes = self.failed_env_hashes.clone();
         let first = baseline.is_empty();
+        let active_raced = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        self.active_raced_paths = active_raced.clone();
         let clone_ms = started.elapsed().as_secs_f64() * 1000.0;
         let total = sources.len() as u64 + 1;
-        let job = Job::spawn("asset_reload", trigger, RELOAD_TIMEOUT, move |p| {
+        let job = match Job::spawn("asset_reload", trigger, RELOAD_TIMEOUT, move |p| {
             p.set_total(total);
             let phase = Instant::now();
             let mut hashes = BTreeMap::new();
+            let mut env_hashes_by_path = BTreeMap::new();
             let mut files_changed = vec![];
+            let mut env_missing_errors: Vec<(PathBuf, String)> = Vec::new();
             for (i, (id, source)) in sources.iter().enumerate() {
                 anyhow::ensure!(!p.cancelled(), "asset reload cancelled");
-                let hash = axiom_core::local::at(
-                    &format!(
+                let pointer = if let Some(rest) = id.strip_prefix("static:") {
+                    format!(
+                        "/resources/render.mesh_library/meshes/{}/path",
+                        axiom_core::local::escape(rest)
+                    )
+                } else if id.starts_with("env:") {
+                    "/resources/render.environment/sky/path".to_string()
+                } else {
+                    format!(
                         "/resources/animation.library/assets/{}/path",
                         axiom_core::local::escape(id)
-                    ),
-                    content_hash(source),
-                )?;
-                if baseline.get(id) != Some(&hash) {
+                    )
+                };
+                let hash = if id.starts_with("env:") {
+                    match env_file_hash(&source.path) {
+                        Ok(h) => {
+                            env_hashes_by_path.insert(source.path.clone(), h);
+                            h
+                        }
+                        Err(msg) => {
+                            // Do NOT let one missing/unreadable `env:*` image block readable
+                            // siblings in the same reload batch; record it and keep hashing.
+                            // Renderers stop drawing its old decode (also without watching).
+                            crate::ibl::mark_env_image_unavailable(&source.path);
+                            env_missing_errors.push((source.path.clone(), msg));
+                            p.set_done(i as u64 + 1);
+                            continue;
+                        }
+                    }
+                } else {
+                    axiom_core::local::at(&pointer, content_hash(source))?
+                };
+                // Also force reload if a watched env image is missing from cache OR if the cached
+                // image's `bytes_hash` differs from the current disk bytes (e.g. a prior failed
+                // batch cached temporary bytes C while disk was restored to accepted bytes A),
+                // EXCEPT when these exact bytes at this exact path already failed format decoding.
+                let cache_mismatch_env = id.starts_with("env:")
+                    && crate::ibl::try_cached_bytes_hash(&source.path) != Some(hash);
+                let known_bad_decode =
+                    id.starts_with("env:") && failed_env_hashes.get(&source.path) == Some(&hash);
+                if (baseline.get(id) != Some(&hash) || cache_mismatch_env) && !known_bad_decode {
                     files_changed.push(id.clone());
                 }
                 hashes.insert(id.clone(), hash);
@@ -333,13 +551,127 @@ impl Reload {
             }
             let hash_ms = phase.elapsed().as_secs_f64() * 1000.0;
             let phase = Instant::now();
+            let mut env_changed = Vec::new();
+            let mut env_raced_paths = Vec::new();
+            let mut env_decode_errors: Vec<(u64, bool, PathBuf, String)> = Vec::new();
+            for id in &files_changed {
+                if id.starts_with("env:") {
+                    if let Some(src) = sources.get(id) {
+                        let hash_pass_hash = hashes.get(id).copied();
+                        let was_failed = failed_env_hashes.contains_key(&src.path)
+                            || crate::ibl::env_path_needs_recovery(&src.path);
+                        let old_sig = crate::ibl::try_cached_file_sig(&src.path);
+                        // Record `src.path` in `active_raced` BEFORE invalidating so a mid-decode
+                        // cancellation/timeout/transient error can never leave `IMAGE_CACHE` empty
+                        // without re-arming watcher reconciliation; cleared below on matched decode
+                        // or matched deterministic decode error.
+                        if let Ok(mut raced) = active_raced.lock() {
+                            raced.push(src.path.clone());
+                        }
+                        crate::ibl::invalidate_cached_image(&src.path);
+                        match crate::ibl::load_equirectangular(&src.path) {
+                            Ok(img) => {
+                                // Record the EXACT `bytes_hash` of the decoded image (never the
+                                // hash pass's separate open!) so baseline matches displayed pixels.
+                                hashes.insert(id.clone(), img.bytes_hash);
+                                env_hashes_by_path.insert(src.path.clone(), img.bytes_hash);
+                                if hash_pass_hash == Some(img.bytes_hash) {
+                                    if let Ok(mut raced) = active_raced.lock() {
+                                        if let Some(pos) =
+                                            raced.iter().rposition(|p| p == &src.path)
+                                        {
+                                            raced.remove(pos);
+                                        }
+                                    }
+                                } else {
+                                    env_raced_paths.push(src.path.clone());
+                                }
+                                if !first
+                                    || was_failed
+                                    || old_sig.is_some_and(|s| s != img.file_sig)
+                                {
+                                    env_changed.push(id.clone());
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(de) = err.chain().find_map(|c| {
+                                    c.downcast_ref::<crate::ibl::EnvImageDecodeError>()
+                                }) {
+                                    // Record the EXACT `bytes_hash` that failed decoding (never
+                                    // the hash pass's separate open!) so a mid-reload swap can
+                                    // never poison a valid hash.
+                                    let matched_hash_pass = hash_pass_hash == Some(de.bytes_hash);
+                                    if matched_hash_pass {
+                                        if let Ok(mut raced) = active_raced.lock() {
+                                            if let Some(pos) =
+                                                raced.iter().rposition(|p| p == &src.path)
+                                            {
+                                                raced.remove(pos);
+                                            }
+                                        }
+                                    }
+                                    env_decode_errors.push((
+                                        de.bytes_hash,
+                                        matched_hash_pass,
+                                        src.path.clone(),
+                                        de.message.clone(),
+                                    ));
+                                } else {
+                                    // Transient open / IO / mid-open replacement error -> abort
+                                    // immediately while preserving any sibling `raced_paths`.
+                                    return Err(anyhow::Error::new(EnvTransientError {
+                                        raced_paths: env_raced_paths,
+                                        detail: format!("{err:#}"),
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !env_decode_errors.is_empty() {
+                return Err(anyhow::Error::new(EnvDecodeFailed {
+                    entries: env_decode_errors,
+                    raced_paths: env_raced_paths,
+                }));
+            }
+            if files_changed.is_empty() && !env_missing_errors.is_empty() {
+                let detail = env_missing_errors[0].1.clone();
+                let paths = env_missing_errors
+                    .into_iter()
+                    .map(|(path, _)| path)
+                    .collect();
+                return Err(anyhow::Error::new(EnvMissingError { paths, detail }));
+            }
+            let mut env_rearm_paths: Vec<PathBuf> = env_missing_errors
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect();
+            env_rearm_paths.extend(env_raced_paths);
             let runtime = if files_changed.is_empty() {
                 None
             } else {
-                anyhow::ensure!(!p.cancelled(), "asset reload cancelled");
-                Some(WorldRuntime::new_replacing(
-                    &world, rev, registry, replacing,
-                )?)
+                if p.cancelled() {
+                    if !env_rearm_paths.is_empty() {
+                        return Err(anyhow::Error::new(EnvTransientError {
+                            raced_paths: env_rearm_paths,
+                            detail: "asset reload cancelled".into(),
+                        }));
+                    }
+                    anyhow::bail!("asset reload cancelled");
+                }
+                match WorldRuntime::new_replacing(&world, rev, registry, replacing) {
+                    Ok(rt) => Some(rt),
+                    Err(err) => {
+                        if !env_rearm_paths.is_empty() {
+                            return Err(anyhow::Error::new(EnvTransientError {
+                                raced_paths: env_rearm_paths,
+                                detail: format!("{err:#}"),
+                            }));
+                        }
+                        return Err(err);
+                    }
+                }
             };
             p.set_done(total);
             Ok(Built {
@@ -347,13 +679,24 @@ impl Reload {
                 session,
                 hashes,
                 files_changed,
+                env_changed,
+                env_rearm_paths,
+                env_hashes_by_path,
                 first,
                 runtime,
                 hash_ms,
                 build_ms: phase.elapsed().as_secs_f64() * 1000.0,
                 stopped: None,
             })
-        })?;
+        }) {
+            Ok(job) => job,
+            Err(err) => {
+                for p in std::mem::take(&mut self.pending_watch_paths) {
+                    self.failed_stamps.insert(p);
+                }
+                return Err(err);
+            }
+        };
         let observation = job.observation();
         self.job = Some((trigger, job));
         Ok(json!({"ok":true,"started":true,"job":observation,"main_thread_ms":clone_ms}))
@@ -413,7 +756,7 @@ impl Reload {
             }
             // A model whose files cannot be read is reported (once per new error), never
             // silently left unwatched.
-            match stamps.iter().find_map(|(path, stamp)| {
+            match stamps.iter().find_map(|(path, _, stamp)| {
                 stamp
                     .as_ref()
                     .err()
@@ -423,13 +766,56 @@ impl Reload {
                 None => self.watch_error = None,
             }
             let mut changed = false;
-            for (path, stamp) in stamps {
+            for (path, is_env, stamp) in stamps {
                 let Ok(stamp) = stamp else {
+                    // A deleted or no longer verifiable environment image stops being drawn
+                    // from its old decode (renderers fall back and report the failure), also
+                    // when a manual reload already recorded the failed stamp.
+                    if is_env && !crate::ibl::env_path_needs_recovery(&path) {
+                        crate::ibl::mark_env_image_unavailable(&path);
+                    }
+                    self.failed_stamps.insert(path);
                     continue;
                 };
-                match self.stamps.insert(path.clone(), stamp) {
-                    Some(old) if Some(&old) != self.stamps.get(&path) => changed = true,
-                    _ => {}
+                // Reconcile `IMAGE_CACHE` against the scanned disk hash directly:
+                // - If disk holds known-corrupt bytes (`failed_env_hashes[path] == disk_hash`),
+                //   evict any stale valid pixels still cached for `path` without spinning.
+                // - Otherwise, trigger reload if cached bytes differ from `disk_hash`, OR if the
+                //   cache is empty after a prior decode failure on `path` (`failed_env_hashes`
+                //   holds a different bad hash or `env_path_needs_recovery` recorded a failed
+                //   reload/renderer decode while watch was paused and disk was restored with its
+                //   original mtime/stamp).
+                let mut cache_mismatch = false;
+                if is_env && stamp.len() == 1 {
+                    let disk_hash = stamp[0].1;
+                    if self.failed_env_hashes.get(&path) == Some(&disk_hash) {
+                        // Recorded as a failure, not only evicted: a renderer still holding an
+                        // upload of the earlier bytes must fall back too.
+                        if crate::ibl::try_cached_bytes_hash(&path).is_some()
+                            || !crate::ibl::env_path_needs_recovery(&path)
+                        {
+                            crate::ibl::mark_env_image_unavailable(&path);
+                        }
+                    } else if match crate::ibl::try_cached_bytes_hash(&path) {
+                        Some(cached_hash) => cached_hash != disk_hash,
+                        None => {
+                            self.failed_env_hashes.contains_key(&path)
+                                || crate::ibl::env_path_needs_recovery(&path)
+                        }
+                    } {
+                        cache_mismatch = true;
+                    }
+                }
+                let recovered = self.failed_stamps.remove(&path);
+                let path_changed = match self.stamps.insert(path.clone(), stamp) {
+                    Some(_) if recovered || cache_mismatch => true,
+                    Some(old) if Some(&old) != self.stamps.get(&path) => true,
+                    None if recovered || cache_mismatch => true,
+                    _ => false,
+                };
+                if path_changed {
+                    changed = true;
+                    self.pending_watch_paths.insert(path);
                 }
             }
             self.watch_poll_ms = self
@@ -445,8 +831,13 @@ impl Reload {
             return false;
         };
         let paths: Vec<PathBuf> = sources.values().map(|s| s.path.clone()).collect();
+        let env_paths: std::collections::BTreeSet<PathBuf> = sources
+            .iter()
+            .filter(|(id, _)| id.starts_with("env:"))
+            .map(|(_, s)| s.path.clone())
+            .collect();
         if let Ok(job) = Job::spawn("asset_watch", "model files", SCAN_TIMEOUT, move |p| {
-            scan(paths, p)
+            scan_with_env(paths, env_paths, p)
         }) {
             self.scanning = Some(job);
         }
@@ -524,9 +915,56 @@ impl Reload {
         busy: bool,
     ) -> Decision {
         let mut report = json!({"elapsed_ms":elapsed_ms});
+        // Always drain any raced env paths recorded by the worker (even if the job was cancelled,
+        // timed out, abandoned, or failed early so `poll()` replaced its error with `Stopped`).
+        if let Ok(mut raced) = self.active_raced_paths.lock() {
+            for p in raced.drain(..) {
+                self.failed_stamps.insert(p);
+            }
+        }
         let built = match result {
             Ok(built) => built,
             Err(error) => {
+                // Re-arm watched paths on transient open/IO/cancel/timeout failures so a
+                // temporarily unreadable or mid-replacement file never loses its recovery event.
+                // Deterministic format-decode errors (`EnvDecodeFailed`) record their bad content
+                // hash and stay disarmed until bytes change so valid siblings never spin.
+                if let Some(me) = error.downcast_ref::<EnvMissingError>() {
+                    // Re-arm ONLY the missing env paths (never unrelated unchanged siblings whose
+                    // directory stamp happened to change when the missing file was deleted).
+                    self.pending_watch_paths.clear();
+                    for p in &me.paths {
+                        self.failed_stamps.insert(p.clone());
+                    }
+                } else {
+                    let mut decode_failed_paths = std::collections::BTreeSet::new();
+                    if let Some(df) = error.downcast_ref::<EnvDecodeFailed>() {
+                        for (actual_bad_hash, matched_hash_pass, path, _) in &df.entries {
+                            self.failed_env_hashes
+                                .insert(path.clone(), *actual_bad_hash);
+                            if *matched_hash_pass {
+                                decode_failed_paths.insert(path.as_path());
+                            } else {
+                                // File changed between hash pass and decode pass (even on manual
+                                // reload!) -> always re-arm `failed_stamps` for reconciliation.
+                                self.failed_stamps.insert(path.clone());
+                            }
+                        }
+                        for p in &df.raced_paths {
+                            self.failed_stamps.insert(p.clone());
+                        }
+                    }
+                    if let Some(te) = error.downcast_ref::<EnvTransientError>() {
+                        for p in &te.raced_paths {
+                            self.failed_stamps.insert(p.clone());
+                        }
+                    }
+                    for p in std::mem::take(&mut self.pending_watch_paths) {
+                        if !decode_failed_paths.contains(p.as_path()) {
+                            self.failed_stamps.insert(p);
+                        }
+                    }
+                }
                 // `cancelled` / `timed_out` when a stop was requested, else `failed`.
                 report["state"] = json!(error
                     .downcast_ref::<Stopped>()
@@ -540,12 +978,24 @@ impl Reload {
         report["build_ms"] = json!(built.build_ms);
         report["files_changed"] = json!(built.files_changed);
         if let Some(stop) = built.stopped {
+            for p in std::mem::take(&mut self.pending_watch_paths) {
+                self.failed_stamps.insert(p);
+            }
+            for p in built.env_rearm_paths {
+                self.failed_stamps.insert(p);
+            }
             // Same report as a job stopped before building; the hashes are not accepted.
             report["state"] = json!(stop.name());
             report["error"] = json!(Stopped(stop).to_string());
             self.finish(report);
             return Decision::Discard(built.runtime.map(Box::new));
         }
+        self.pending_watch_paths.clear();
+        for p in built.env_rearm_paths {
+            self.failed_stamps.insert(p);
+        }
+        self.failed_env_hashes
+            .retain(|path, bad_hash| built.env_hashes_by_path.get(path) == Some(bad_hash));
         let Some(next) = built.runtime else {
             report["state"] = json!("unchanged");
             self.hashes = built.hashes;
@@ -566,14 +1016,15 @@ impl Reload {
                 self.finish(report);
                 Decision::Discard(Some(Box::new(next)))
             }
-            Ok(changed) if changed.is_empty() && built.first => {
-                // No baseline yet and the same content keys: nothing to swap.
-                report["state"] = json!("unchanged");
-                self.hashes = built.hashes;
-                self.finish(report);
-                Decision::Discard(Some(Box::new(next)))
-            }
-            Ok(changed) => {
+            Ok(mut changed) => {
+                changed.extend(built.env_changed);
+                if changed.is_empty() && built.first {
+                    // No baseline yet and the same content keys: nothing to swap.
+                    report["state"] = json!("unchanged");
+                    self.hashes = built.hashes;
+                    self.finish(report);
+                    return Decision::Discard(Some(Box::new(next)));
+                }
                 // Files changed since the last accepted reload. With no live player using them
                 // (models only spawned later, a texture the keys did not change) the rebuilt
                 // runtime is still adopted, so later spawns and rebuilds see the new files.
@@ -734,7 +1185,7 @@ mod tests {
         let stamps = scan(paths, &progress);
         // Two models in one folder: one listing.
         assert_eq!(progress.total(), 1);
-        for (path, stamp) in stamps {
+        for (path, _, stamp) in stamps {
             let name = path.file_name().unwrap().to_str().unwrap().to_owned();
             // Same stamp as the per-model companions + own file the watch compared before.
             let mut expected = companions(&source(&name)).unwrap();
@@ -767,11 +1218,11 @@ mod tests {
         assert_eq!(expected.len(), FOLDER_FILES);
         let meta = std::fs::metadata(&model).unwrap();
         expected.push((model.clone(), meta.len(), meta.modified().ok()));
-        assert_eq!(stamps[0].1.as_ref().unwrap(), &expected);
+        assert_eq!(stamps[0].2.as_ref().unwrap(), &expected);
         // One more file: over the bound for the importer key and for the watch alike.
         std::fs::write(dir.join("extra.bin"), b"x").unwrap();
         assert!(companions(&source).is_err());
-        assert!(scan(vec![model.clone()], &progress)[0].1.is_err());
+        assert!(scan(vec![model.clone()], &progress)[0].2.is_err());
         let runtime = WorldRuntime::new(
             axiom_core::World::empty("w"),
             1,
@@ -817,6 +1268,9 @@ mod tests {
                     session: "s".into(),
                     hashes: BTreeMap::from([("m".into(), 7)]),
                     files_changed: vec!["m".into()],
+                    env_changed: vec![],
+                    env_rearm_paths: vec![],
+                    env_hashes_by_path: BTreeMap::new(),
                     first: false,
                     runtime: Some(runtime),
                     hash_ms: 0.0,
@@ -864,6 +1318,9 @@ mod tests {
                     session: "s".into(),
                     hashes: BTreeMap::from([("m".into(), 7)]),
                     files_changed: vec!["m".into()],
+                    env_changed: vec![],
+                    env_rearm_paths: vec![],
+                    env_hashes_by_path: BTreeMap::new(),
                     first: false,
                     runtime: None,
                     hash_ms: 0.0,
@@ -1036,5 +1493,640 @@ mod tests {
         source.options.strict = true;
         assert_ne!(second, content_hash(&source).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn watch_triggers_reload_when_missing_hdri_is_repaired_after_startup() {
+        let dir = std::env::temp_dir().join(format!(
+            "axiom-reload-hdr-recover-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hdr = dir.join("sky.hdr");
+        let runtime = WorldRuntime::new(
+            axiom_core::World::empty("w"),
+            1,
+            crate::installed_registry(),
+        )
+        .unwrap();
+        let mut reload = Reload {
+            watch: true,
+            ..Default::default()
+        };
+        let hdr_bytes = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x80\x80\x80\x80";
+        std::fs::write(&hdr, hdr_bytes).unwrap();
+        let hdr_canon = hdr.canonicalize().unwrap();
+        let dir_canon = dir.canonicalize().unwrap();
+        let hdr_str = hdr_canon.to_string_lossy().into_owned();
+        axiom_core::record_verified_env_path(hdr_str.clone(), dir_canon);
+        let _ = std::fs::remove_file(&hdr_canon);
+        let env_set = std::collections::BTreeSet::from([hdr_canon.clone()]);
+        // Poll 1: file missing -> scan fails, returns false, records `hdr_canon` in `failed_stamps`.
+        let p1 = vec![hdr_canon.clone()];
+        let e1 = env_set.clone();
+        reload.scanning = Some(
+            Job::spawn("asset_watch", "hdr missing", SCAN_TIMEOUT, move |p| {
+                scan_with_env(p1, e1, p)
+            })
+            .unwrap(),
+        );
+        assert!(!watch_scan(&mut reload, &runtime));
+        assert!(reload.failed_stamps.contains(&hdr_canon));
+        // Repair the missing file on disk -> next scan MUST return `true`!
+        std::fs::write(&hdr_canon, hdr_bytes).unwrap();
+        let orig_mtime = std::fs::metadata(&hdr_canon).unwrap().modified().unwrap();
+        let p2 = vec![hdr_canon.clone()];
+        let e2 = env_set.clone();
+        reload.scanning = Some(
+            Job::spawn("asset_watch", "hdr repaired", SCAN_TIMEOUT, move |p| {
+                scan_with_env(p2, e2, p)
+            })
+            .unwrap(),
+        );
+        assert!(
+            watch_scan(&mut reload, &runtime),
+            "first successful scan after a startup scan error must trigger reload"
+        );
+        assert!(!reload.failed_stamps.contains(&hdr_canon));
+        // Delete file again (triggers failure) then restore IDENTICAL bytes & IDENTICAL mtime
+        // (same stamp as before!) -> next scan MUST STILL return `true` because `recovered == true`!
+        let _ = std::fs::remove_file(&hdr_canon);
+        let p3 = vec![hdr_canon.clone()];
+        let e3 = env_set.clone();
+        reload.scanning = Some(
+            Job::spawn("asset_watch", "hdr vanished", SCAN_TIMEOUT, move |p| {
+                scan_with_env(p3, e3, p)
+            })
+            .unwrap(),
+        );
+        assert!(!watch_scan(&mut reload, &runtime));
+        assert!(reload.failed_stamps.contains(&hdr_canon));
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&hdr_canon).unwrap();
+            f.write_all(hdr_bytes).unwrap();
+            f.sync_all().unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+        let p4 = vec![hdr_canon.clone()];
+        let e4 = env_set.clone();
+        reload.scanning = Some(
+            Job::spawn(
+                "asset_watch",
+                "hdr restored identical",
+                SCAN_TIMEOUT,
+                move |p| scan_with_env(p4, e4, p),
+            )
+            .unwrap(),
+        );
+        assert!(
+            watch_scan(&mut reload, &runtime),
+            "restoring identical stamp after transient failure must still trigger reload"
+        );
+
+        // P1-2 end-to-end: if `Reload::start` fails while the file is temporarily unreadable
+        // after `watch_due` already recorded the recovered stamp, `decide` must re-arm
+        // `failed_stamps` so the NEXT scan (with the exact same stamp!) STILL triggers reload
+        // and recovers the HDRI into `IMAGE_CACHE`!
+        let mut env_world = axiom_core::World::empty("w_env");
+        env_world.capabilities.insert("core".into(), 1);
+        env_world.capabilities.insert("render".into(), 1);
+        env_world.resources.insert(
+            "render.environment".into(),
+            json!({ "sky": { "mode": "equirectangular", "path": hdr_str } }),
+        );
+        let env_rt = WorldRuntime::new(env_world, 1, crate::installed_registry()).unwrap();
+        crate::ibl::invalidate_cached_image(&hdr_canon);
+        // Make file temporarily missing right before `Reload::start` runs:
+        let _ = std::fs::remove_file(&hdr_canon);
+        reload.start(&env_rt, "watch").unwrap();
+        let (res, ms) = loop {
+            if let Some(done) = reload.poll() {
+                break done;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(res.is_err(), "reload must fail while file is unreadable");
+        assert!(matches!(
+            reload.decide(res, ms, &env_rt, false),
+            Decision::Discard(None)
+        ));
+        assert!(
+            reload.failed_stamps.contains(&hdr_canon),
+            "failed reload must re-arm failed_stamps instead of consuming the recovery event"
+        );
+        // Restore file with IDENTICAL bytes and IDENTICAL mtime before next watch scan!
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&hdr_canon).unwrap();
+            f.write_all(hdr_bytes).unwrap();
+            f.sync_all().unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+        let p5 = vec![hdr_canon.clone()];
+        let e5 = env_set;
+        reload.scanning = Some(
+            Job::spawn(
+                "asset_watch",
+                "hdr retry same stamp",
+                SCAN_TIMEOUT,
+                move |p| scan_with_env(p5, e5, p),
+            )
+            .unwrap(),
+        );
+        assert!(
+            watch_scan(&mut reload, &env_rt),
+            "next scan with identical stamp after failed reload MUST re-trigger reload"
+        );
+        reload.start(&env_rt, "watch").unwrap();
+        let (res2, ms2) = loop {
+            if let Some(done) = reload.poll() {
+                break done;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            res2.is_ok(),
+            "retry reload must succeed once file is readable"
+        );
+        let _ = reload.decide(res2, ms2, &env_rt, false);
+        assert!(
+            crate::ibl::try_cached_file_sig(&hdr_canon).is_some(),
+            "recovered HDRI must be cached after retry reload succeeds"
+        );
+
+        // Round 8 P1-1: Two watched HDRIs (`a_corrupt.hdr` corrupt, `b_valid.hdr` valid) change
+        // in the same scan -> Reload 1 fails on `a` (caching `b` and recording `failed_env_hashes`
+        // for `a`), re-arms `b`; Reload 2 skips `a` and succeeds on `b`; Scan 3 returns `false`
+        // (ZERO infinite retry loop!).
+        let a_hdr = dir.join("a_corrupt.hdr");
+        let b_hdr = dir.join("b_valid.hdr");
+        std::fs::write(&a_hdr, b"not-radiance-bytes").unwrap();
+        std::fs::write(&b_hdr, hdr_bytes).unwrap();
+        let a_canon = a_hdr.canonicalize().unwrap();
+        let b_canon = b_hdr.canonicalize().unwrap();
+        let a_str = a_canon.to_string_lossy().into_owned();
+        let b_str = b_canon.to_string_lossy().into_owned();
+        let dir_canon2 = dir.canonicalize().unwrap();
+        axiom_core::record_verified_env_path(a_str.clone(), dir_canon2.clone());
+        axiom_core::record_verified_env_path(b_str.clone(), dir_canon2);
+        crate::ibl::invalidate_cached_image(&a_canon);
+        crate::ibl::invalidate_cached_image(&b_canon);
+
+        let mut two_world = axiom_core::World::empty("w_two_env");
+        two_world.capabilities.insert("core".into(), 1);
+        two_world.capabilities.insert("render".into(), 1);
+        two_world.resources.insert(
+            "render.environment".into(),
+            json!({ "sky": { "mode": "equirectangular", "path": a_str } }),
+        );
+        two_world.entities.push(axiom_core::Entity {
+            id: "probe_b".into(),
+            label: None,
+            prefab: None,
+            tags: vec![],
+            components: [
+                ("core.transform".into(), json!({})),
+                (
+                    "render.reflection_probe".into(),
+                    json!({
+                        "box_extents": [5.0, 5.0, 5.0],
+                        "source": { "mode": "equirectangular", "path": b_str }
+                    }),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        });
+        let two_rt = WorldRuntime::new(two_world, 1, crate::installed_registry()).unwrap();
+        let mut two_reload = Reload {
+            watch: true,
+            ..Default::default()
+        };
+        let two_paths = vec![a_canon.clone(), b_canon.clone()];
+        let two_env: std::collections::BTreeSet<PathBuf> = two_paths.iter().cloned().collect();
+        // Seed baseline failed_stamps so both report changed in scan 1.
+        two_reload.failed_stamps.insert(a_canon.clone());
+        two_reload.failed_stamps.insert(b_canon.clone());
+        let (tp1, te1) = (two_paths.clone(), two_env.clone());
+        two_reload.scanning = Some(
+            Job::spawn("asset_watch", "two changed", SCAN_TIMEOUT, move |p| {
+                scan_with_env(tp1, te1, p)
+            })
+            .unwrap(),
+        );
+        assert!(watch_scan(&mut two_reload, &two_rt));
+        two_reload.start(&two_rt, "watch").unwrap();
+        let (r1, m1) = loop {
+            if let Some(d) = two_reload.poll() {
+                break d;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(r1.is_err(), "batch with corrupt a_corrupt.hdr must fail");
+        let _ = two_reload.decide(r1, m1, &two_rt, false);
+        assert!(
+            crate::ibl::try_cached_file_sig(&b_canon).is_some(),
+            "valid sibling b_valid.hdr must still decode and cache in same batch"
+        );
+        assert!(
+            !two_reload.failed_stamps.contains(&a_canon),
+            "corrupt a_corrupt.hdr must be disarmed"
+        );
+        assert!(
+            two_reload.failed_stamps.contains(&b_canon),
+            "valid sibling b_valid.hdr must be re-armed for follow-up adopt"
+        );
+        // Scan 2 triggers reload for `b_valid.hdr` alone (skipping known-bad `a_corrupt.hdr`):
+        let (tp2, te2) = (two_paths.clone(), two_env.clone());
+        two_reload.scanning = Some(
+            Job::spawn("asset_watch", "two follow-up", SCAN_TIMEOUT, move |p| {
+                scan_with_env(tp2, te2, p)
+            })
+            .unwrap(),
+        );
+        assert!(watch_scan(&mut two_reload, &two_rt));
+        two_reload.start(&two_rt, "watch").unwrap();
+        let (r2, m2) = loop {
+            if let Some(d) = two_reload.poll() {
+                break d;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            r2.is_ok(),
+            "follow-up reload must skip known-bad a_corrupt.hdr and succeed on b_valid.hdr"
+        );
+        let _ = two_reload.decide(r2, m2, &two_rt, false);
+        // Scan 3 with unchanged disk stamps MUST return `false` (no infinite loop!).
+        let (tp3, te3) = (two_paths.clone(), two_env.clone());
+        two_reload.scanning = Some(
+            Job::spawn("asset_watch", "two settled", SCAN_TIMEOUT, move |p| {
+                scan_with_env(tp3, te3, p)
+            })
+            .unwrap(),
+        );
+        assert!(
+            !watch_scan(&mut two_reload, &two_rt),
+            "settled watcher must NOT spin infinitely when one sibling HDRI is corrupt"
+        );
+
+        // Round 9 P1-2: Remove `a_canon` (missing!) AND update `b_canon` with new valid bytes ->
+        // scan sees `b` changed, reload MUST NOT abort on missing `a`, adopts `b` cleanly, and
+        // next scan with `a` still missing & `b` unchanged MUST return `false` (no retry spin!).
+        let _ = std::fs::remove_file(&a_canon);
+        let hdr_bytes_v2 = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x90\x88\x78\x80";
+        std::fs::write(&b_canon, hdr_bytes_v2).unwrap();
+        let (tp4, te4) = (two_paths.clone(), two_env.clone());
+        two_reload.scanning = Some(
+            Job::spawn(
+                "asset_watch",
+                "a missing b updated",
+                SCAN_TIMEOUT,
+                move |p| scan_with_env(tp4, te4, p),
+            )
+            .unwrap(),
+        );
+        assert!(
+            watch_scan(&mut two_reload, &two_rt),
+            "updating readable sibling b while a is missing must trigger reload"
+        );
+        two_reload.start(&two_rt, "watch").unwrap();
+        let (r3, m3) = loop {
+            if let Some(d) = two_reload.poll() {
+                break d;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            r3.is_ok(),
+            "missing sibling a must NOT abort reload of readable sibling b"
+        );
+        let _ = two_reload.decide(r3, m3, &two_rt, false);
+        assert!(
+            two_reload.failed_stamps.contains(&a_canon),
+            "missing sibling a must remain armed in failed_stamps for when it returns"
+        );
+        assert!(
+            !two_reload.failed_stamps.contains(&b_canon),
+            "adopted sibling b must be disarmed"
+        );
+        let (tp5, te5) = (two_paths.clone(), two_env.clone());
+        two_reload.scanning = Some(
+            Job::spawn(
+                "asset_watch",
+                "a still missing b settled",
+                SCAN_TIMEOUT,
+                move |p| scan_with_env(tp5, te5, p),
+            )
+            .unwrap(),
+        );
+        assert!(
+            !watch_scan(&mut two_reload, &two_rt),
+            "watcher must NOT spin while sibling a stays missing and b is already adopted"
+        );
+
+        // Round 10 P1-1: Restore `a_canon` (valid), let both settle, then delete `a_canon` while
+        // leaving `b_canon` in the SAME directory completely unchanged -> scan MUST return `false`
+        // (deleting A does not dirty B's standalone env stamp or trap B in a retry loop!).
+        std::fs::write(&a_canon, hdr_bytes).unwrap();
+        let (tp6, te6) = (two_paths.clone(), two_env.clone());
+        two_reload.scanning = Some(
+            Job::spawn("asset_watch", "a restored", SCAN_TIMEOUT, move |p| {
+                scan_with_env(tp6, te6, p)
+            })
+            .unwrap(),
+        );
+        assert!(watch_scan(&mut two_reload, &two_rt));
+        two_reload.start(&two_rt, "watch").unwrap();
+        let (r4, m4) = loop {
+            if let Some(d) = two_reload.poll() {
+                break d;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(r4.is_ok());
+        let _ = two_reload.decide(r4, m4, &two_rt, false);
+        // Now delete `a_canon` while leaving `b_canon` unchanged in the exact same directory!
+        let _ = std::fs::remove_file(&a_canon);
+        two_reload.scanning = Some(
+            Job::spawn(
+                "asset_watch",
+                "a deleted b unchanged",
+                SCAN_TIMEOUT,
+                move |p| scan_with_env(two_paths, two_env, p),
+            )
+            .unwrap(),
+        );
+        assert!(
+            !watch_scan(&mut two_reload, &two_rt),
+            "deleting sibling a must NOT dirty unchanged sibling b or trigger a retry loop"
+        );
+
+        // Round 10 P1-3: `failed_env_hashes` is keyed by canonical path (never synthetic index),
+        // so failing PNG bytes at `a_corrupt.hdr` MUST NOT suppress `sky.png` with identical bytes!
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 1, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[255, 128, 64, 255]).unwrap();
+        }
+        let png_path = dir.join("sky.png");
+        std::fs::write(&png_path, &png_bytes).unwrap();
+        let png_canon = png_path.canonicalize().unwrap();
+        let png_str = png_canon.to_string_lossy().into_owned();
+        axiom_core::record_verified_env_path(png_str.clone(), dir.canonicalize().unwrap());
+        crate::ibl::invalidate_cached_image(&png_canon);
+        let png_hash = crate::ibl::hash_env_bytes(&png_bytes);
+        // Record a decode failure for `png_hash` under `a_canon` (`.hdr`):
+        let mut png_reload = Reload::default();
+        png_reload
+            .failed_env_hashes
+            .insert(a_canon.clone(), png_hash);
+        let mut png_world = axiom_core::World::empty("w_png");
+        png_world.capabilities.insert("core".into(), 1);
+        png_world.capabilities.insert("render".into(), 1);
+        png_world.resources.insert(
+            "render.environment".into(),
+            json!({ "sky": { "mode": "equirectangular", "path": png_str } }),
+        );
+        let png_rt = WorldRuntime::new(png_world, 1, crate::installed_registry()).unwrap();
+        png_reload.start(&png_rt, "command").unwrap();
+        let (rp, mp) = loop {
+            if let Some(d) = png_reload.poll() {
+                break d;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            rp.is_ok(),
+            "sky.png must NOT be suppressed by prior decode failure on sky.hdr with same PNG bytes"
+        );
+        let _ = png_reload.decide(rp, mp, &png_rt, false);
+        assert!(
+            crate::ibl::try_cached_file_sig(&png_canon).is_some(),
+            "sky.png must decode and cache cleanly"
+        );
+
+        // Round 13 P1-1 & P1-2: Even when watch already recorded A's exact stamp and a manual or
+        // detached reload later populated `IMAGE_CACHE` with different bytes B before disk was
+        // restored to A (same mtime + same stamp), `watch_due` detects `cached_bytes_hash != disk`
+        // and triggers reconciliation immediately!
+        let mut watch_cache_test = Reload {
+            watch: true,
+            ..Default::default()
+        };
+        let (hash_a, mtime_a) = env_file_stamp(&b_canon).unwrap();
+        // Watch records settled stamp for A (`b_canon` currently has `hdr_bytes_v2`).
+        watch_cache_test
+            .stamps
+            .insert(b_canon.clone(), vec![(b_canon.clone(), hash_a, mtime_a)]);
+        // Simulate a manual/detached reload caching DIFFERENT bytes (`hdr_bytes`) at `b_canon`:
+        std::fs::write(&b_canon, hdr_bytes).unwrap();
+        crate::ibl::invalidate_cached_image(&b_canon);
+        let cached_b = crate::ibl::load_equirectangular(&b_canon).unwrap();
+        assert_ne!(cached_b.bytes_hash, hash_a);
+        // Restore A (`hdr_bytes_v2`) with IDENTICAL mtime (`mtime_a`) before next watch scan!
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&b_canon).unwrap();
+            f.write_all(hdr_bytes_v2).unwrap();
+            f.sync_all().unwrap();
+            if let Some(mt) = mtime_a {
+                f.set_modified(mt).unwrap();
+            }
+        }
+        let pb = vec![b_canon.clone()];
+        let eb = std::collections::BTreeSet::from([b_canon.clone()]);
+        watch_cache_test.scanning = Some(
+            Job::spawn(
+                "asset_watch",
+                "cache mismatch A vs B",
+                SCAN_TIMEOUT,
+                move |p| scan_with_env(pb, eb, p),
+            )
+            .unwrap(),
+        );
+        assert!(
+            watch_scan(&mut watch_cache_test, &two_rt),
+            "watch_due MUST detect cached bytes mismatch even when disk stamp matches prior A stamp"
+        );
+
+        // Round 14 P1: Watcher records valid A (`b_canon` with `hdr_bytes_v2`, `mtime_a`), watch
+        // is paused, A is replaced by corrupt bytes B, manual `asset.reload` runs and fails
+        // (leaving `IMAGE_CACHE` empty, `failed_env_hashes[b_canon] == hash_B`, and
+        // `env_path_needs_recovery(&b_canon) == true`), then A is restored with IDENTICAL
+        // `mtime_a` and watch resumes -> `watch_due` MUST trigger reload and recover A into cache!
+        let mut p14_world = axiom_core::World::empty("w_p14");
+        p14_world.capabilities.insert("core".into(), 1);
+        p14_world.capabilities.insert("render".into(), 1);
+        p14_world.resources.insert(
+            "render.environment".into(),
+            json!({ "sky": { "mode": "equirectangular", "path": b_str } }),
+        );
+        let p14_rt = WorldRuntime::new(p14_world, 1, crate::installed_registry()).unwrap();
+        let mut p14_reload = Reload {
+            watch: true,
+            ..Default::default()
+        };
+        // Step 1: Valid A loaded and watcher records its settled stamp.
+        crate::ibl::invalidate_cached_image(&b_canon);
+        let _ = crate::ibl::load_equirectangular(&b_canon).unwrap();
+        let pb1 = vec![b_canon.clone()];
+        let eb1 = std::collections::BTreeSet::from([b_canon.clone()]);
+        p14_reload.scanning = Some(
+            Job::spawn("asset_watch", "p14 baseline A", SCAN_TIMEOUT, move |p| {
+                scan_with_env(pb1, eb1, p)
+            })
+            .unwrap(),
+        );
+        assert!(!watch_scan(&mut p14_reload, &p14_rt));
+        // Step 2: Pause watching, replace A with corrupt B, run manual `asset.reload` (fails!).
+        p14_reload.set_watch(&p14_rt, false).unwrap();
+        let corrupt_bytes = b"not-radiance-corrupt-b";
+        std::fs::write(&b_canon, corrupt_bytes).unwrap();
+        p14_reload.start(&p14_rt, "command").unwrap();
+        let (r_bad, m_bad) = loop {
+            if let Some(d) = p14_reload.poll() {
+                break d;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(r_bad.is_err(), "manual reload of corrupt B must fail");
+        let _ = p14_reload.decide(r_bad, m_bad, &p14_rt, false);
+        assert!(
+            crate::ibl::try_cached_bytes_hash(&b_canon).is_none(),
+            "failed manual reload leaves cache empty"
+        );
+        assert!(
+            crate::ibl::env_path_needs_recovery(&b_canon),
+            "failed decode marks env path as needing recovery"
+        );
+        // Step 3: Known-corrupt stale-cache eviction regression: while disk still has corrupt B
+        // and `stamps` is updated to B, seeding stale valid pixels in `IMAGE_CACHE` must be
+        // evicted by `watch_due` WITHOUT returning `true` (no reload spin on known-bad bytes!).
+        let bad_hash = crate::ibl::hash_env_bytes(corrupt_bytes);
+        let bad_mtime = std::fs::metadata(&b_canon).unwrap().modified().ok();
+        let mut evict_test = Reload {
+            watch: true,
+            ..Default::default()
+        };
+        evict_test.stamps.insert(
+            b_canon.clone(),
+            vec![(b_canon.clone(), bad_hash, bad_mtime)],
+        );
+        evict_test
+            .failed_env_hashes
+            .insert(b_canon.clone(), bad_hash);
+        // Temporarily write valid A to seed stale cache, then put corrupt B back with `bad_mtime`:
+        std::fs::write(&b_canon, hdr_bytes_v2).unwrap();
+        let _ = crate::ibl::load_equirectangular(&b_canon).unwrap();
+        assert!(crate::ibl::try_cached_bytes_hash(&b_canon).is_some());
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&b_canon).unwrap();
+            f.write_all(corrupt_bytes).unwrap();
+            f.sync_all().unwrap();
+            if let Some(mt) = bad_mtime {
+                f.set_modified(mt).unwrap();
+            }
+        }
+        let pb_ev = vec![b_canon.clone()];
+        let eb_ev = std::collections::BTreeSet::from([b_canon.clone()]);
+        evict_test.scanning = Some(
+            Job::spawn(
+                "asset_watch",
+                "evict stale cache on known bad",
+                SCAN_TIMEOUT,
+                move |p| scan_with_env(pb_ev, eb_ev, p),
+            )
+            .unwrap(),
+        );
+        assert!(
+            !watch_scan(&mut evict_test, &p14_rt),
+            "known-corrupt bytes must NOT trigger a reload spin"
+        );
+        assert!(
+            crate::ibl::try_cached_bytes_hash(&b_canon).is_none(),
+            "watch_due MUST evict stale valid cache entry when disk holds known-corrupt bytes"
+        );
+        // Simulate renderer decode failure on corrupt B too so `env_path_needs_recovery` is true:
+        assert!(crate::ibl::load_equirectangular_revalidating(&b_canon).is_err());
+        assert!(crate::ibl::env_path_needs_recovery(&b_canon));
+        // Step 4: Restore valid A with its ORIGINAL `mtime_a` and resume watching!
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&b_canon).unwrap();
+            f.write_all(hdr_bytes_v2).unwrap();
+            f.sync_all().unwrap();
+            if let Some(mt) = mtime_a {
+                f.set_modified(mt).unwrap();
+            }
+        }
+        p14_reload.set_watch(&p14_rt, true).unwrap();
+        let pb2 = vec![b_canon.clone()];
+        let eb2 = std::collections::BTreeSet::from([b_canon.clone()]);
+        p14_reload.scanning = Some(
+            Job::spawn(
+                "asset_watch",
+                "p14 restored A identical mtime",
+                SCAN_TIMEOUT,
+                move |p| scan_with_env(pb2, eb2, p),
+            )
+            .unwrap(),
+        );
+        assert!(
+            watch_scan(&mut p14_reload, &p14_rt),
+            "resuming watch after restoring A (identical mtime) following failed reload MUST trigger reload"
+        );
+        p14_reload.start(&p14_rt, "watch").unwrap();
+        let (r_ok, m_ok) = loop {
+            if let Some(d) = p14_reload.poll() {
+                break d;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            r_ok.is_ok(),
+            "watch recovery reload of restored A must succeed"
+        );
+        let _ = p14_reload.decide(r_ok, m_ok, &p14_rt, false);
+        assert_eq!(
+            crate::ibl::try_cached_bytes_hash(&b_canon),
+            Some(hash_a),
+            "restored A must be re-cached so renderer clears failed_images"
+        );
+        assert!(!crate::ibl::env_path_needs_recovery(&b_canon));
+        assert!(p14_reload.failed_env_hashes.is_empty());
+        // Follow-up scan with A settled must return false (no spin).
+        let pb3 = vec![b_canon.clone()];
+        let eb3 = std::collections::BTreeSet::from([b_canon.clone()]);
+        p14_reload.scanning = Some(
+            Job::spawn("asset_watch", "p14 settled", SCAN_TIMEOUT, move |p| {
+                scan_with_env(pb3, eb3, p)
+            })
+            .unwrap(),
+        );
+        assert!(
+            !watch_scan(&mut p14_reload, &p14_rt),
+            "settled restored A must not spin"
+        );
+
+        crate::ibl::invalidate_cached_image(&png_canon);
+        axiom_core::forget_verified_env_path(&png_str);
+
+        crate::ibl::invalidate_cached_image(&a_canon);
+        crate::ibl::invalidate_cached_image(&b_canon);
+        axiom_core::forget_verified_env_path(&a_str);
+        axiom_core::forget_verified_env_path(&b_str);
+        crate::ibl::invalidate_cached_image(&hdr_canon);
+        axiom_core::forget_verified_env_path(&hdr_str);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

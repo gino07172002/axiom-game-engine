@@ -343,6 +343,7 @@ pub fn create_object(world: &World, preset: &str, place: &Placement) -> Result<C
                     },
                     emission: 0.0,
                     grid: false,
+                    tags: vec![],
                 }],
             },
         )?;
@@ -785,11 +786,14 @@ pub fn create_scene(world: &World, id: &str, active: bool) -> Result<Vec<Edit>> 
         ));
     }
     Ok(vec![Edit::Core(CoreEdit::PutScene {
-        scene: Scene {
+        scene: Box::new(Scene {
             id: id.to_owned(),
             entities: vec![],
             active,
-        },
+            environment: None,
+            shadow_extent: None,
+            exclusive_group: None,
+        }),
     })])
 }
 
@@ -2838,6 +2842,9 @@ mod tests {
             id: "s".into(),
             entities: vec![],
             active: true,
+            environment: None,
+            shadow_extent: None,
+            exclusive_group: None,
         });
         w
     }

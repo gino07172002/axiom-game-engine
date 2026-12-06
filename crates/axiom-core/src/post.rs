@@ -33,6 +33,46 @@ fn bloom_intensity() -> f32 {
 fn bloom_radius() -> f32 {
     0.7
 }
+fn ssao_radius() -> f32 {
+    0.5
+}
+fn ssao_bias() -> f32 {
+    0.025
+}
+fn ssao_power() -> f32 {
+    1.5
+}
+
+/// Screen-space ambient occlusion (`render.environment.post.ssao`): depth-only horizon/hemisphere
+/// contact darkening with edge-preserving cross-bilateral blur. Runs on opaque geometry before
+/// transparent surfaces, VFX, bloom and tone mapping.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Ssao {
+    /// Occlusion darkening strength (0..4, default 1.0; 0 disables darkening cleanly).
+    #[serde(default = "one")]
+    pub intensity: f32,
+    /// World-space sampling radius in meters (0.05..4.0, default 0.5).
+    #[serde(default = "ssao_radius")]
+    pub radius: f32,
+    /// World-space depth bias preventing self-occlusion on flat/sloped planes (0.001..0.5, default 0.025).
+    #[serde(default = "ssao_bias")]
+    pub bias: f32,
+    /// Contrast exponent applied to occlusion (0.5..4.0, default 1.5).
+    #[serde(default = "ssao_power")]
+    pub power: f32,
+}
+
+impl Default for Ssao {
+    fn default() -> Self {
+        Self {
+            intensity: one(),
+            radius: ssao_radius(),
+            bias: ssao_bias(),
+            power: ssao_power(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +130,9 @@ pub struct PostProcess {
     /// Present = the scene renders into an HDR (16-bit float) target and is tone mapped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr: Option<Hdr>,
+    /// Present = screen-space ambient occlusion contact shadows on opaque geometry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssao: Option<Ssao>,
 }
 
 /// Ranges of the numeric settings (also the editor slider ranges).
@@ -97,6 +140,10 @@ pub const EXPOSURE_RANGE: (f32, f32) = (0.05, 16.0);
 pub const THRESHOLD_RANGE: (f32, f32) = (0.0, 16.0);
 pub const INTENSITY_RANGE: (f32, f32) = (0.0, 4.0);
 pub const RADIUS_RANGE: (f32, f32) = (0.0, 1.0);
+pub const SSAO_INTENSITY_RANGE: (f32, f32) = (0.0, 4.0);
+pub const SSAO_RADIUS_RANGE: (f32, f32) = (0.05, 4.0);
+pub const SSAO_BIAS_RANGE: (f32, f32) = (0.001, 0.5);
+pub const SSAO_POWER_RANGE: (f32, f32) = (0.5, 4.0);
 
 fn within(v: f32, (lo, hi): (f32, f32)) -> bool {
     v.is_finite() && (lo..=hi).contains(&v)
@@ -124,6 +171,24 @@ impl PostProcess {
                 );
             }
         }
+        if let Some(s) = &self.ssao {
+            ensure!(
+                within(s.intensity, SSAO_INTENSITY_RANGE),
+                "post ssao intensity must be 0..4"
+            );
+            ensure!(
+                within(s.radius, SSAO_RADIUS_RANGE),
+                "post ssao radius must be 0.05..4"
+            );
+            ensure!(
+                within(s.bias, SSAO_BIAS_RANGE),
+                "post ssao bias must be 0.001..0.5"
+            );
+            ensure!(
+                within(s.power, SSAO_POWER_RANGE),
+                "post ssao power must be 0.5..4"
+            );
+        }
         Ok(())
     }
 
@@ -133,12 +198,12 @@ impl PostProcess {
 
     /// Nothing differs from the legacy output (no pass runs).
     pub fn is_off(&self) -> bool {
-        !self.fxaa() && self.hdr.is_none()
+        !self.fxaa() && self.hdr.is_none() && self.ssao.is_none()
     }
 }
 
 /// Schema text of `render.environment.post`.
-pub const POST_SCHEMA: &str = "optional {antialiasing: none (default) | fxaa (post-process edge filter, not MSAA), hdr: optional {exposure 0.05..16 (default 1), tonemap: aces (default; Hill ACES fitted), bloom: optional {threshold 0..16 (default 1, linear brightness), intensity 0..4 (default 0.4), radius 0..1 (default 0.7, wider glow)}}}. hdr renders the scene into a 16-bit float target (built-in lit shaders skip their x/(x+0.7) curve) and tone maps it; omitted = the legacy 8-bit output, unchanged";
+pub const POST_SCHEMA: &str = "optional {antialiasing: none (default) | fxaa (post-process edge filter, not MSAA), hdr: optional {exposure 0.05..16 (default 1), tonemap: aces (default; Hill ACES fitted), bloom: optional {threshold 0..16 (default 1, linear brightness), intensity 0..4 (default 0.4), radius 0..1 (default 0.7, wider glow)}}, ssao: optional {intensity 0..4 (default 1), radius 0.05..4 (default 0.5, meters), bias 0.001..0.5 (default 0.025), power 0.5..4 (default 1.5)}}. hdr renders the scene into a 16-bit float target (built-in lit shaders skip their x/(x+0.7) curve) and tone maps it; ssao adds depth-aware contact shadows on opaque surfaces; omitted = the legacy 8-bit output, unchanged";
 
 #[cfg(test)]
 mod tests {
@@ -179,5 +244,18 @@ mod tests {
             v,
             json!({"antialiasing":"none","hdr":{"exposure":1.0,"tonemap":"aces"}})
         );
+        // SSAO defaults, validation, and round-trip.
+        let s = parse(json!({"ssao":{}})).unwrap();
+        assert!(!s.is_off());
+        assert_eq!(s.ssao, Some(Ssao::default()));
+        assert!(err(json!({"ssao":{"samples":16}})).contains("unknown field"));
+        assert!(err(json!({"ssao":{"intensity":-0.1}})).contains("ssao intensity"));
+        assert!(err(json!({"ssao":{"intensity":4.5}})).contains("ssao intensity"));
+        assert!(err(json!({"ssao":{"radius":0.01}})).contains("ssao radius"));
+        assert!(err(json!({"ssao":{"radius":5.0}})).contains("ssao radius"));
+        assert!(err(json!({"ssao":{"bias":0.0}})).contains("ssao bias"));
+        assert!(err(json!({"ssao":{"bias":0.6}})).contains("ssao bias"));
+        assert!(err(json!({"ssao":{"power":0.2}})).contains("ssao power"));
+        assert!(err(json!({"ssao":{"power":4.5}})).contains("ssao power"));
     }
 }

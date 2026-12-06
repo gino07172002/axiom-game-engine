@@ -289,11 +289,18 @@ pub struct Sdef {
     pub r0: Vec3,
     pub r1: Vec3,
 }
+fn default_tangent() -> [f32; 4] {
+    [1.0, 0.0, 0.0, 1.0]
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Vertex {
     pub position: Vec3,
     pub normal: Vec3,
     pub uv: Vec2,
+    #[serde(default = "default_tangent")]
+    pub tangent: [f32; 4],
+    #[serde(default)]
+    pub uv1: Vec2,
     pub joints: [usize; 4],
     pub weights: [f32; 4],
     #[serde(default)]
@@ -306,12 +313,127 @@ pub struct SkinnedVertex {
     pub position: Vec3,
     pub normal: Vec3,
     pub uv: Vec2,
+    pub tangent: [f32; 4],
+    pub uv1: Vec2,
 }
 #[derive(Clone, Debug)]
 pub struct Texture {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+fn default_uv_scale() -> [f32; 2] {
+    [1.0, 1.0]
+}
+/// glTF `KHR_texture_transform` & UV attribute set (`TEXCOORD_0` / `TEXCOORD_1`) per texture slot.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UvTransform {
+    #[serde(default)]
+    pub offset: [f32; 2],
+    #[serde(default = "default_uv_scale")]
+    pub scale: [f32; 2],
+    #[serde(default)]
+    pub rotation: f32,
+    /// UV attribute set index (`0` = `TEXCOORD_0`, `1` = `TEXCOORD_1`).
+    #[serde(default)]
+    pub tex_coord: u32,
+}
+impl Default for UvTransform {
+    fn default() -> Self {
+        Self {
+            offset: [0.0, 0.0],
+            scale: [1.0, 1.0],
+            rotation: 0.0,
+            tex_coord: 0,
+        }
+    }
+}
+impl UvTransform {
+    pub fn is_identity(&self) -> bool {
+        self.offset == [0.0, 0.0]
+            && self.scale == [1.0, 1.0]
+            && self.rotation == 0.0
+            && self.tex_coord == 0
+    }
+}
+/// glTF 2.0 PBR texture slots, factors, emissive, unlit, and per-slot UV set/transform (G-02 / G-13).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PbrMaterial {
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    /// True when the material explicitly authored PBR maps or metallic/roughness factors.
+    pub has_pbr_factors: bool,
+    pub normal_texture: Option<usize>,
+    pub normal_scale: f32,
+    pub metallic_roughness_texture: Option<usize>,
+    pub occlusion_texture: Option<usize>,
+    pub occlusion_strength: f32,
+    pub emissive_texture: Option<usize>,
+    pub emissive_factor: [f32; 3],
+    pub emissive_strength: f32,
+    pub unlit: bool,
+    /// Base color texture UV transform / UV set (kept named `uv_transform` for compatibility).
+    #[serde(default)]
+    pub uv_transform: UvTransform,
+    #[serde(default)]
+    pub uv_normal: UvTransform,
+    #[serde(default)]
+    pub uv_mr: UvTransform,
+    #[serde(default)]
+    pub uv_ao: UvTransform,
+    #[serde(default)]
+    pub uv_emissive: UvTransform,
+    /// The primitive carries its own `TEXCOORD_1`; without it the importer copies UV0 into UV1,
+    /// which cannot address a baked lightmap atlas.
+    #[serde(default)]
+    pub has_uv1: bool,
+}
+impl PbrMaterial {
+    pub fn any_uv_transform(&self) -> bool {
+        [
+            &self.uv_transform,
+            &self.uv_normal,
+            &self.uv_mr,
+            &self.uv_ao,
+            &self.uv_emissive,
+        ]
+        .iter()
+        .any(|u| !u.is_identity())
+    }
+    pub fn uses_uv1(&self) -> bool {
+        [
+            self.uv_transform.tex_coord,
+            self.uv_normal.tex_coord,
+            self.uv_mr.tex_coord,
+            self.uv_ao.tex_coord,
+            self.uv_emissive.tex_coord,
+        ]
+        .contains(&1)
+    }
+}
+impl Default for PbrMaterial {
+    fn default() -> Self {
+        Self {
+            metallic_factor: 0.0,
+            roughness_factor: 1.0,
+            has_pbr_factors: false,
+            normal_texture: None,
+            normal_scale: 1.0,
+            metallic_roughness_texture: None,
+            occlusion_texture: None,
+            occlusion_strength: 1.0,
+            emissive_texture: None,
+            emissive_factor: [0.0; 3],
+            emissive_strength: 1.0,
+            unlit: false,
+            uv_transform: UvTransform::default(),
+            uv_normal: UvTransform::default(),
+            uv_mr: UvTransform::default(),
+            uv_ao: UvTransform::default(),
+            uv_emissive: UvTransform::default(),
+            has_uv1: false,
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Material {
@@ -329,6 +451,9 @@ pub struct Material {
     /// `animation.visibility`): its glTF mesh, material and node names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
+    /// PBR maps, emissive, unlit and UV transform parameters.
+    #[serde(default)]
+    pub pbr: PbrMaterial,
 }
 /// One bit per material (primitive) of an asset (at most 256 materials).
 pub type PartMask = [u64; 4];
@@ -355,6 +480,8 @@ pub struct Asset {
     pub diagnostics: Vec<String>,
     pub humanoid: Option<humanoid::Profile>,
     pub morphs: morph::Morphs,
+    /// True if the source file contains skeletal skins (false for static architectural/prop GLBs).
+    pub has_skin: bool,
 }
 impl Asset {
     pub fn validate(&self) -> Result<()> {
@@ -367,7 +494,11 @@ impl Asset {
         );
         for v in &self.vertices {
             ensure!(
-                v.position.is_finite() && v.normal.is_finite() && v.uv.is_finite(),
+                v.position.is_finite()
+                    && v.normal.is_finite()
+                    && v.uv.is_finite()
+                    && v.uv1.is_finite()
+                    && v.tangent.iter().all(|t| t.is_finite()),
                 "non-finite vertex"
             );
             let sum: f32 = v.weights.iter().sum();

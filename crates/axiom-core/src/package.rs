@@ -336,8 +336,18 @@ pub struct ContentPackage {
 impl ContentPackage {
     pub fn load(path: impl AsRef<Path>, registry: &Registry) -> Result<Self> {
         let root = path.as_ref().canonicalize()?;
+        // Transactional staging: any `record_verified_env_path` calls from parent or dependency
+        // resolvers commit atomically ONLY after the entire package graph and `world.compile`
+        // succeed; a failed load discards all staged entries without touching live authorizations.
+        let staging = crate::light::EnvPathStagingGuard::begin();
+        let pkg = Self::load_canonical(&root, registry)?;
+        staging.commit();
+        Ok(pkg)
+    }
+
+    fn load_canonical(root: &Path, registry: &Registry) -> Result<Self> {
         let mut loader = Loader {
-            boundary: root.clone(),
+            boundary: root.to_path_buf(),
             registry,
             visiting: BTreeSet::new(),
             nodes: BTreeMap::new(),
@@ -345,7 +355,7 @@ impl ContentPackage {
             bytes: 0,
             asset_bytes: 0,
         };
-        let id = loader.visit(&root, None)?;
+        let id = loader.visit(root, None)?;
         let manifest = loader.nodes[&id].0.clone();
         let mut world = World::empty(&id);
         for id in &loader.order {

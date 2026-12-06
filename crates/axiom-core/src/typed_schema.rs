@@ -24,7 +24,7 @@ const META: [&str; 12] = [
 ];
 
 /// References the description text cannot name: (type, field) -> `x-ref` (+ `x-has`).
-const REFS: [(&str, &str, &str, Option<&str>); 9] = [
+const REFS: [(&str, &str, &str, Option<&str>); 10] = [
     (
         "render.material",
         "id",
@@ -49,6 +49,7 @@ const REFS: [(&str, &str, &str, Option<&str>); 9] = [
     ("path.follow", "path", "entity", Some("path.spline")),
     ("physics.joint", "to", "entity", Some("physics.body")),
     ("render.decal", "image", "key:ui.document/images", None),
+    ("render.lightmap", "map", "key:render.lightmaps/maps", None),
 ];
 
 /// The typed schema of component or resource `id`: registered types from their description

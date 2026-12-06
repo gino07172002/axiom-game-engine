@@ -276,6 +276,14 @@ impl Editor {
                     MUTED,
                 )
                 .on_hover_text("Draw calls recorded last frame: world passes + interface meshes (CPU count, not GPU time)");
+                if s.local_lights_dropped > 0 {
+                    item(
+                        ui,
+                        format!("Lights dropped: {}", s.local_lights_dropped),
+                        ERROR,
+                    )
+                    .on_hover_text("Visible local lights exceeded the 32 GPU slot budget after frustum culling and distance sorting");
+                }
                 if let Some(job) = self.assets.thumbs.running() {
                     let (done, total) = job.progress();
                     item(ui, format!("thumbnails {done}/{total}"), WARNING);
@@ -287,7 +295,7 @@ impl Editor {
                 self.build_status(ui);
                 if let Some((text, error)) = &self.post_status {
                     item(ui, text.clone(), if *error { ERROR } else { WARNING }).on_hover_text(
-                        "render.environment.post pipelines build on a worker thread; the view keeps the legacy output until they are ready",
+                        "Background GPU pipeline builds (render.environment.post / IBL reflection probes) run on a worker thread so the viewport stays responsive",
                     );
                 }
                 if let Some(job) = &self.scenario_job {

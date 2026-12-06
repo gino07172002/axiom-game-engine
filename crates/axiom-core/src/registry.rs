@@ -197,6 +197,8 @@ pub struct Registry {
     pub package_resolvers: Vec<fn(&std::path::Path, &mut World) -> Result<()>>,
     pub edit_handlers: Vec<EditHandler>,
     pub summaries: Vec<SummaryProvider>,
+    /// Non-fatal static verification hooks (e.g. font glyph coverage) run by `Registry::verify`.
+    pub verify_warnings: Vec<fn(&World) -> Vec<Value>>,
     /// Component -> the system that writes the transform of entities carrying it. An entity
     /// may have at most one mover; `path.follow` or `nav.agent` next to one of these is an
     /// authoring error.
@@ -207,7 +209,7 @@ impl Registry {
         let mut r = Self::default();
         for id in [
             "core", "render", "physics", "motion", "trigger", "path", "nav", "interact", "tween",
-            "audio", "camera",
+            "audio", "camera", "debug",
         ] {
             r.capabilities.insert(id.into(), 1);
         }
@@ -262,7 +264,7 @@ impl Registry {
         typed!(r.component(
             "render.mesh",
             "render",
-            json!({"parts":"1..1024 cube parts: transform, color[3], emission, grid"}),
+            json!({"parts":"1..1024 cube parts: transform, color[3], emission, grid, tags? (up to 16 semantic tags)"}),
             RenderMesh
         ));
         typed!(r.component("render.camera","render",json!({"projection":"{kind:perspective,fov_degrees} | {kind:orthographic,height}","near":"positive number","far":"number > near","viewport":"normalized [x,y,width,height]","active":"bool"}), Camera));
@@ -277,6 +279,12 @@ impl Registry {
             "render",
             crate::light::surface_schema(),
             crate::light::RenderSurface
+        ));
+        typed!(r.component(
+            "render.reflection_probe",
+            "render",
+            crate::light::reflection_probe_schema(),
+            crate::light::RenderReflectionProbe
         ));
         typed!(r.component(
             "render.toon",
@@ -303,6 +311,19 @@ impl Registry {
             crate::light::environment_schema(),
             crate::light::RenderEnvironment
         ));
+        typed!(r.resource(
+            crate::lightmap::LIGHTMAPS,
+            "render",
+            crate::lightmap::lightmaps_schema(),
+            crate::lightmap::RenderLightmaps
+        ));
+        typed!(r.component(
+            crate::lightmap::LIGHTMAP,
+            "render",
+            crate::lightmap::lightmap_schema(),
+            crate::lightmap::RenderLightmap
+        ));
+        r.world_validators.push(crate::lightmap::validate_world);
         typed!(r.component(
             "trigger.zone",
             "trigger",
@@ -403,10 +424,34 @@ impl Registry {
         ));
         r.movers
             .insert(crate::physics::BODY.into(), crate::physics::SYSTEM.into());
+        typed!(r.resource(
+            crate::spatial::WALKABLE_SURFACES,
+            "core",
+            crate::spatial::walkable_schema(),
+            crate::spatial::WalkableSurfaces
+        ));
+        typed!(r.resource(
+            crate::spatial::ZONES,
+            "core",
+            crate::spatial::zones_schema(),
+            crate::spatial::NavZones
+        ));
+        typed!(r.resource(
+            crate::spatial::WAYPOINTS,
+            "core",
+            crate::spatial::waypoints_schema(),
+            crate::spatial::NavWaypoints
+        ));
+        typed!(r.resource(
+            crate::spatial::AREAS,
+            "core",
+            crate::spatial::areas_schema(),
+            crate::spatial::NavAreas
+        ));
         r.resource(
             "render.settings",
             "render",
-            json!({"accent":"rgb[3]","shadow_extent":"positive number"}),
+            json!({"accent":"rgb[3]","shadow_extent":"positive number","shadow_follow_camera":"optional bool (default false): center sun shadow box on active camera focus"}),
             |v| {
                 let s: RenderSettings = serde_json::from_value(v.clone())?;
                 ensure!(
@@ -428,6 +473,14 @@ impl Registry {
         // Key names and the button-or-axis rule came after bindings were already stored:
         // strict on write, and only for the actions an edit changes.
         r.write_validators.push(InputBindings::validate_written);
+        // Environment .hdr/.png paths must come from a package resolver (never raw import/edits).
+        r.write_validators
+            .push(crate::light::validate_written_env_paths);
+        // After provenance: the budget opens the atlas headers through the verified opener.
+        r.write_validators
+            .push(crate::lightmap::validate_written_budget);
+        r.write_validators
+            .push(crate::lightmap::validate_written_owners);
         r.systems.insert(
             "motion.integrate".into(),
             SystemDescriptor {
@@ -598,6 +651,10 @@ impl Registry {
         }));
         r.topics
             .insert("local".into(), crate::discovery::local_schema());
+        r.topics
+            .insert("unity_mapping".into(), crate::discovery::unity_mapping());
+        r.topics
+            .insert("lightmaps".into(), crate::lightmap::topic());
         r.topics.insert(
             "acl".into(),
             json!({"op":"acl","request":{"op":"acl","text":"script","preview":"optional bool","expected_rev":"optional CAS revision"},"cli":"axiom acl -e \"select enemy/* fields core.health/value limit 5\" | axiom acl FILE | stdin","grammar":crate::acl::GRAMMAR}),
@@ -874,7 +931,11 @@ impl Registry {
                     &call.capability,
                 ));
             }
-            crate::local::at(&format!("{path}/args"), (descriptor.validate)(&call.args))?;
+            let resolved = crate::local::at(
+                &format!("{path}/args"),
+                crate::gameplay::resolve_call_args(w, &call.args),
+            )?;
+            crate::local::at(&format!("{path}/args"), (descriptor.validate)(&resolved))?;
         }
         Ok(())
     }
@@ -906,6 +967,9 @@ impl Registry {
         let entities = w.compile(self)?.len();
         let mut diagnostics = crate::camera::deprecations(w);
         diagnostics.extend(self.write_warnings(w));
+        for check in &self.verify_warnings {
+            diagnostics.extend(check(w));
+        }
         Ok((entities, diagnostics))
     }
     /// Strict-on-write rules `w` breaks, as `verify` warnings (never an error: the revision

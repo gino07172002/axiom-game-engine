@@ -2122,11 +2122,79 @@ fn set_post_toggles_settings_and_keeps_the_rest_of_the_environment() {
         s.current().unwrap().1.resources["render.environment"]["post"]["hdr"]["bloom"]["radius"],
         0.7
     );
+    acl(&mut s, "post ssao on").unwrap();
+    acl(&mut s, "post ssao_intensity 1.8").unwrap();
+    acl(&mut s, "post ssao_radius 0.8").unwrap();
+    acl(&mut s, "post ssao_bias 0.03").unwrap();
+    acl(&mut s, "post ssao_power 2.0").unwrap();
+    let ssao_val = &s.current().unwrap().1.resources["render.environment"]["post"]["ssao"];
+    assert_eq!(ssao_val["intensity"], 1.8);
+    assert_eq!(ssao_val["radius"], 0.8);
+    assert_eq!(ssao_val["bias"], 0.03);
+    assert_eq!(ssao_val["power"], 2.0);
+    acl(&mut s, "post ssao off").unwrap();
+    assert!(
+        s.current().unwrap().1.resources["render.environment"]["post"]
+            .get("ssao")
+            .is_none()
+    );
+    assert!(acl(&mut s, "post ssao_radius 0.5").is_err());
+    // Explicit `post: null` (valid per RenderEnvironment schema) must not block post/SSAO edits.
+    let mut null_post = world.clone();
+    null_post.capabilities.insert("render".into(), 1);
+    null_post.resources.insert(
+        "render.environment".into(),
+        serde_json::json!({"post": null}),
+    );
+    let with_ssao = apply(ops::set_post(&null_post, &registry, "ssao", "on").unwrap());
+    assert_eq!(
+        with_ssao.resources["render.environment"]["post"]["ssao"]["intensity"],
+        1.0
+    );
     acl(&mut s, "post none").unwrap();
     assert_eq!(code(acl(&mut s, "post").unwrap_err()), "acl_syntax");
     assert_eq!(code(acl(&mut s, "post hdr").unwrap_err()), "acl_syntax");
     assert_eq!(
         code(acl(&mut s, "post hdr on extra").unwrap_err()),
         "acl_syntax"
+    );
+}
+
+/// `add SEL render.lightmap` without JSON is `ops::add_component` with the first declared
+/// atlas; with none declared it is `no_default` and writes nothing. (Committing on a
+/// `render.geometry` owner needs the runtime registry: `parity::lightmap_component_and_field_edits_match_acl`.)
+#[test]
+fn lightmap_add_defaults_to_the_first_declared_atlas() {
+    let mut s = store();
+    acl(&mut s, "create empty id=ball").unwrap();
+    assert_eq!(
+        code(acl(&mut s, "add ball render.lightmap").unwrap_err()),
+        "no_default"
+    );
+    // `resource create render.lightmaps` makes an empty list; the default still needs a map.
+    acl(&mut s, "resource create render.lightmaps").unwrap();
+    let rev = s.current().unwrap().0;
+    assert_eq!(
+        code(acl(&mut s, "add ball render.lightmap").unwrap_err()),
+        "no_default"
+    );
+    assert_eq!(s.current().unwrap().0, rev, "a failed add must not write");
+
+    let mut world = s.current().unwrap().1;
+    assert_eq!(
+        world.resources["render.lightmaps"],
+        serde_json::json!({"maps": {}})
+    );
+    world.resources.insert(
+        "render.lightmaps".into(),
+        serde_json::json!({"maps": {"room": {"path": "room.hdr"}, "attic": {"path": "attic.hdr"}}}),
+    );
+    let r = Registry::core();
+    let edits =
+        ops::add_component(&world, &r, &["ball".to_string()], "render.lightmap", None).unwrap();
+    let added = serde_json::to_value(&edits).unwrap().to_string();
+    assert!(
+        added.contains(r#""map":"attic""#) && added.contains(r#""scale_offset":[1.0,1.0,0.0,0.0]"#),
+        "{added}"
     );
 }

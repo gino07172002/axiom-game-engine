@@ -17,8 +17,22 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) world: vec3<f3
 }
 @fragment fn fs_main(v: Out) -> @location(0) vec4<f32> {
     let n=normalize(v.normal);
+    let debug_mode = g.view_params.w;
+    if debug_mode > 1.5 && debug_mode < 2.5 {
+        return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
+    }
+    if debug_mode > 2.5 && debug_mode < 3.5 {
+        let an = abs(n);
+        let uv = select(select(v.world.xy, v.world.zy, an.x >= an.y && an.x >= an.z), v.world.xz, an.y >= an.x && an.y >= an.z);
+        let cell = floor(uv * 2.0);
+        let chk = ((cell.x + cell.y) - 2.0 * floor((cell.x + cell.y) * 0.5));
+        let col = mix(vec3<f32>(0.16, 0.19, 0.24), vec3<f32>(0.85, 0.88, 0.92), chk);
+        return vec4<f32>(col, 1.0);
+    }
+    if debug_mode > 3.5 {
+        return vec4<f32>(0.25, 0.92, 0.78, 1.0);
+    }
     let shadow=sun_shadow(v.light);
-    let ambient=axiom_ambient(n);
     var base=v.color.rgb;
     let emission=v.material.x;
     let grid_width=max(fwidth(v.world.xz/2.0),vec2<f32>(0.001));
@@ -36,13 +50,23 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) world: vec3<f3
         spec+=sun.specular.rgb*(pow(max(dot(n,normalize(ld+view)),0.0),48.0)*0.17*lit_by);
     }
     // material.zw = render.surface (metallic, smoothness + 1; 0 = no render.surface);
-    // view_params.w = 1 is the Unlit display (no reflections).
-    var diffuse=base;var reflection=vec3<f32>(0.0);
-    if v.material.w>0.5 && g.view_params.w<0.5 {
-        diffuse=base*(1.0-v.material.z);
-        reflection=axiom_reflection(base,n,view,v.material.z,v.material.w-1.0);
+    // view_params.w = 1 is the Unlit display (no reflections or probes).
+    let use_surface = v.material.w > 0.5 && g.view_params.w < 0.5;
+    let metallic = select(0.0, v.material.z, use_surface);
+    let smoothness = select(0.0, v.material.w - 1.0, use_surface);
+    let diffuse = base * (1.0 - metallic);
+    let has_ibl = g.view_params.w < 0.5 && axiom_ibl_has_influence(v.world);
+    var lit: vec3<f32>;
+    if has_ibl {
+        let ibl_out = axiom_ibl(v.world, n, view, base, metallic, smoothness, 1.0, use_surface);
+        lit = ibl_out.diffuse + diffuse * direct + spec + base * emission + ibl_out.specular;
+    } else {
+        var reflection = vec3<f32>(0.0);
+        if use_surface {
+            reflection = axiom_reflection(base, n, view, metallic, smoothness);
+        }
+        lit = diffuse * (axiom_ambient(n) + direct) + spec + base * emission + reflection;
     }
-    var lit=diffuse*(ambient+direct)+spec+base*emission+reflection;
     lit+=diffuse*axiom_lighting(v.world,n);
     lit=axiom_fog(lit,v.world);
     lit=axiom_tone(lit);
@@ -65,6 +89,11 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) world: vec3<f3
     let near=g.inv_view_proj*vec4<f32>(ndc,0.0,1.0);
     let far=g.inv_view_proj*vec4<f32>(ndc,1.0,1.0);
     let d=normalize(far.xyz/far.w-near.xyz/near.w);
-    let sky=axiom_sky(d,true);
-    return vec4<f32>(select(min(sky,vec3<f32>(1.0)),sky,g.ambient_ground.w>0.5),1.0);
+    var sky=vec3<f32>(0.0);
+    if ibl.sky_info.x>0.5 {
+        sky=axiom_ibl_sky_background(d);
+    } else {
+        sky=axiom_sky(d,true);
+    }
+    return vec4<f32>(select(min(sky,vec3<f32>(1.0)),clamp(select(vec3<f32>(0.0),sky,sky==sky),vec3<f32>(0.0),vec3<f32>(8192.0)),g.ambient_ground.w>0.5),1.0);
 }
