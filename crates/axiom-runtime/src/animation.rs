@@ -146,6 +146,8 @@ struct Controller {
     overrides: BTreeMap<usize, Quat>,
     fault: Option<String>,
     ik_results: BTreeMap<String, IkResult>,
+    ik_pending: Vec<(IkResult, Option<[Quat; 3]>)>,
+    aim_globals: Vec<Mat4>,
     /// The next step starts a clip (markers at 0 fire), set by `play` and on build.
     marker_fresh: bool,
     /// This step's playback interval of the primary clip (prev, end; unwrapped): seconds,
@@ -314,6 +316,8 @@ impl Controller {
             fade: None,
             fault: None,
             ik_results: BTreeMap::new(),
+            ik_pending: Vec::new(),
+            aim_globals: Vec::new(),
             animator: None,
             marker_fresh: true,
             crossing: None,
@@ -553,21 +557,38 @@ impl Controller {
                 return at(&format!("/twists/{id}"), Err(e));
             }
         }
-        // IK results are committed with the pose (IK solving allocates anyway; without IK
-        // this list stays empty and allocation-free).
-        let mut results = Vec::new();
+        let s = &self.asset.skeleton;
+        let grounding_enabled = self.rig.as_ref().is_some_and(|rig| rig.grounding_enabled());
+        let target = |rig: Option<&rig::Rig>, id: &str, ik: &CompiledIk| {
+            rig.and_then(|r| r.ik_target(id))
+                .unwrap_or(ik.source.target)
+        };
+        self.ik_pending.clear();
         for (id, ik) in &self.ik {
-            let result = match self.rig.as_ref().and_then(|r| r.ik_target(id)) {
-                Some(target) => ik.apply_to(&self.asset.skeleton, &mut self.accum, target),
-                None => ik.apply(&self.asset.skeleton, &mut self.accum),
-            };
-            match result {
-                Ok(r) => results.push(r),
-                Err(e) => return at(&format!("/ik/{id}"), Err(e)),
-            }
+            let before = (grounding_enabled && ik.source.aim_only && ik.source.weight > 0.0)
+                .then(|| ik.rotations(&self.accum));
+            let goal = target(self.rig.as_deref(), id, ik);
+            let result = ik.apply_to_with_scratch(s, &mut self.accum, goal, &mut self.aim_globals);
+            let result = result.or_else(|e| at(&format!("/ik/{id}"), Err(e)))?;
+            self.ik_pending.push((result, before));
         }
         if let Some(rig) = &mut self.rig {
-            rig.apply(&self.asset.skeleton, &mut self.accum)?;
+            if rig.apply(s, &mut self.accum, &self.ik)? {
+                // Undo the initial aim blends in reverse order, then solve on the grounded pose.
+                for (ik, (_, before)) in self.ik.values().zip(&self.ik_pending).rev() {
+                    if let Some(before) = before {
+                        ik.restore_rotations(&mut self.accum, *before);
+                    }
+                }
+                for ((id, ik), (result, before)) in self.ik.iter().zip(&mut self.ik_pending) {
+                    if before.is_some() {
+                        let goal = target(Some(rig), id, ik);
+                        *result = ik
+                            .apply_to_with_scratch(s, &mut self.accum, goal, &mut self.aim_globals)
+                            .or_else(|e| at(&format!("/ik/{id}"), Err(e)))?;
+                    }
+                }
+            }
         }
         self.asset
             .skeleton
@@ -575,7 +596,7 @@ impl Controller {
         if let Some(rig) = &mut self.rig {
             rig.commit();
         }
-        for ((id, _), result) in self.ik.iter().zip(results) {
+        for ((id, _), (result, _)) in self.ik.iter().zip(self.ik_pending.drain(..)) {
             match self.ik_results.get_mut(id) {
                 Some(slot) => *slot = result,
                 None => {
@@ -1097,7 +1118,7 @@ impl RuntimeSystem for AnimationSystem {
                 }
             }
             if let Some(rig) = &mut p.rig {
-                // Springs and look-at smoothing advance every step, also while paused.
+                // Rig simulation advances every step, also while paused.
                 rig.dt = FIXED_DT;
             }
             let evaluated = p.evaluate(if p.playing { FIXED_DT } else { 0. });

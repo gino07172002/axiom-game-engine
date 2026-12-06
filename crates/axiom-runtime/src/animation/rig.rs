@@ -1,4 +1,4 @@
-//! Runtime side of `animation.spring`, `animation.look_at` and IK sockets: per-player state,
+//! Runtime side of grounding, springs, look-at and IK sockets: per-player state,
 //! target resolution, checkpoints, hot-reload carry-over, metrics and debug draw.
 //!
 //! Ordering: at the start of each `animation.evaluate` step every target (look-at entity /
@@ -10,12 +10,12 @@ use super::{AnimationSystem, Controller};
 use crate::{presentation::Instance, world::RuntimeState};
 use anyhow::{bail, ensure, Context, Result};
 use axiom_animation::{
-    ik::Socket,
+    ik::{CompiledIk, Socket},
     rig::{
-        CompiledLook, CompiledSpring, LookAtSet, LookState, LookTarget, RigScratch, SpringSet,
-        SpringState, LOOK_AT, SPRING,
+        CompiledGroundIk, CompiledLook, CompiledSpring, GroundIkSet, GroundIkState, LookAtSet,
+        LookState, LookTarget, RigScratch, SpringSet, SpringState, GROUND_IK, LOOK_AT, SPRING,
     },
-    CompiledSkeleton, Pose,
+    CompiledSkeleton, Pose, MAX_BONES,
 };
 use axiom_core::local::at;
 use glam::{Mat4, Quat, Vec3};
@@ -33,6 +33,9 @@ enum Source {
 
 #[derive(Clone)]
 pub(super) struct Rig {
+    ground: Option<(Arc<CompiledGroundIk>, GroundIkSet)>,
+    ground_state: GroundIkState,
+    ground_next: GroundIkState,
     spring: Option<(Arc<CompiledSpring>, SpringSet)>,
     spring_state: SpringState,
     spring_next: SpringState,
@@ -54,6 +57,9 @@ pub(super) struct Rig {
 impl Rig {
     fn empty() -> Self {
         Self {
+            ground: None,
+            ground_state: GroundIkState::default(),
+            ground_next: GroundIkState::default(),
             spring: None,
             spring_state: SpringState::default(),
             spring_next: SpringState::default(),
@@ -69,7 +75,14 @@ impl Rig {
         }
     }
     fn used(&self) -> bool {
-        self.spring.is_some() || self.look.is_some() || !self.ik_sockets.is_empty()
+        self.ground.is_some()
+            || self.spring.is_some()
+            || self.look.is_some()
+            || !self.ik_sockets.is_empty()
+    }
+
+    pub(super) fn grounding_enabled(&self) -> bool {
+        self.ground.as_ref().is_some_and(|(_, set)| set.enabled)
     }
     /// The resolved model-space target of IK constraint `id`, if it is socket-bound and has
     /// resolved at least once.
@@ -79,9 +92,19 @@ impl Rig {
             .find(|(k, _, _)| k == id)
             .and_then(|(_, _, t)| *t)
     }
-    /// Look-at then springs on `pose`; the next state is kept until [`Self::commit`].
-    pub(super) fn apply(&mut self, s: &CompiledSkeleton, pose: &mut Pose) -> Result<()> {
+    /// Evaluate grounding, look-at and springs. Returns whether grounding changed the pose.
+    /// The next state is kept until [`Self::commit`].
+    pub(super) fn apply(
+        &mut self,
+        s: &CompiledSkeleton,
+        pose: &mut Pose,
+        ik: &BTreeMap<String, Arc<CompiledIk>>,
+    ) -> Result<bool> {
+        let grounding_enabled = self.grounding_enabled();
         let Self {
+            ground,
+            ground_state,
+            ground_next,
             spring,
             spring_state,
             spring_next,
@@ -94,6 +117,11 @@ impl Rig {
             scratch,
             ..
         } = self;
+        if let Some((ground, _)) = ground {
+            *ground_next = ground
+                .apply(s, pose, *model, *dt, ground_state.pelvis_shift, scratch)
+                .context(GROUND_IK)?;
+        }
         if let Some((look, _)) = look {
             // Targets are read through a fixed-size view (no allocation): at most 4 chains.
             let mut targets = [None; axiom_animation::rig::MAX_LOOK_CHAINS];
@@ -106,16 +134,36 @@ impl Rig {
             }
         }
         if let Some((spring, _)) = spring {
-            if let Err(e) = spring.apply(s, pose, *model, *dt, spring_state, spring_next, scratch) {
-                return Err(e.context(SPRING));
+            let mut claims = [false; MAX_BONES];
+            if let Some((ground, _)) = ground {
+                ground.mark_claims(s, *ground_next, &mut claims);
             }
+            for constraint in ik.values() {
+                // Preserve the order of legacy rigs with ordinary IK and springs.
+                if grounding_enabled || constraint.source.aim_only {
+                    constraint.mark_claims(s, &mut claims);
+                }
+            }
+            spring
+                .apply_with_claims(
+                    s,
+                    pose,
+                    *model,
+                    *dt,
+                    spring_state,
+                    spring_next,
+                    scratch,
+                    |bone| claims[bone],
+                )
+                .context(SPRING)?;
         }
         self.pending = true;
-        Ok(())
+        Ok(ground_next.affected_pose())
     }
     /// Keeps the state computed by the last successful [`Self::apply`].
     pub(super) fn commit(&mut self) {
         if std::mem::take(&mut self.pending) {
+            self.ground_state = self.ground_next;
             if self.spring.is_some() {
                 std::mem::swap(&mut self.spring_state, &mut self.spring_next);
             }
@@ -172,6 +220,12 @@ impl Controller {
         let mut rig = Rig::empty();
         rig.model = model;
         let skeleton = &self.asset.skeleton;
+        if let Some(v) = components.get(GROUND_IK) {
+            let p = format!("{path}/components/{GROUND_IK}");
+            let set: GroundIkSet = at(&p, serde_json::from_value(v.clone()).map_err(Into::into))?;
+            let compiled = at(&p, set.compile(skeleton))?;
+            rig.ground = Some((Arc::new(compiled), set));
+        }
         if let Some(v) = components.get(SPRING) {
             let p = format!("{path}/components/{SPRING}");
             let set: SpringSet = at(&p, serde_json::from_value(v.clone()).map_err(Into::into))?;
@@ -387,6 +441,9 @@ pub(super) struct SavedRig {
     /// IK constraint ID -> resolved socket point (model space).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     sockets: BTreeMap<String, Option<Vec3>>,
+    /// Smoothed vertical offset in world meters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ground_shift: Option<f32>,
     model: Mat4,
 }
 
@@ -427,6 +484,7 @@ impl Rig {
                 .iter()
                 .map(|(id, _, t)| (id.clone(), *t))
                 .collect(),
+            ground_shift: self.ground.as_ref().map(|_| self.ground_state.pelvis_shift),
             model: self.model,
         }
     }
@@ -434,6 +492,19 @@ impl Rig {
     pub(super) fn load(&mut self, saved: &SavedRig) -> Result<()> {
         let finite = |v: &Vec3| v.is_finite();
         ensure!(saved.model.is_finite(), "invalid checkpoint rig transform");
+        match (&self.ground, saved.ground_shift) {
+            (Some((_, set)), Some(shift)) => {
+                ensure!(
+                    shift.is_finite()
+                        && shift.abs() <= set.max_pelvis_shift
+                        && (set.enabled || shift == 0.0),
+                    "invalid checkpoint ground_ik pelvis shift"
+                );
+                self.ground_state.pelvis_shift = shift;
+            }
+            (None, None) => {}
+            _ => bail!("checkpoint ground_ik state does not match the content"),
+        }
         match &self.spring {
             Some((spring, _)) => {
                 ensure!(
@@ -512,9 +583,14 @@ impl Rig {
         Ok(())
     }
 
-    /// Keeps the simulation of an unchanged spring / look-at component across a rebuild
+    /// Keeps the simulation of an unchanged secondary rig component across a rebuild
     /// (hot reload, live edits); a changed component restarts from the animated pose.
     pub(super) fn carry(&mut self, old: &Rig) {
+        if let (Some((_, new)), Some((_, previous))) = (&self.ground, &old.ground) {
+            if new == previous {
+                self.ground_state = old.ground_state;
+            }
+        }
         // Toggling the debug draw is not a change of the simulation.
         if let (Some((_, a)), Some((_, b))) = (&self.spring, &old.spring) {
             if (SpringSet {
@@ -555,7 +631,7 @@ impl Rig {
     }
 
     /// `metrics.animation.players.ID.rig` (in `state_hash`): spring tip points, look-at
-    /// angles (degrees) and resolved socket points.
+    /// angles (degrees), resolved socket points and grounding.
     pub(super) fn metrics(&self) -> Value {
         let mut out = json!({});
         if let Some((spring, _)) = &self.spring {
@@ -586,6 +662,14 @@ impl Rig {
                 .map(|(id, _, t)| (id.clone(), json!(t)))
                 .collect::<serde_json::Map<_, _>>()
                 .into();
+        }
+        if self.ground.is_some() {
+            let state = self.ground_state;
+            out["ground_ik"] = json!({
+                "pelvis_shift": state.pelvis_shift,
+                "active_chains": state.active_chains(),
+                "min_clearance": state.min_clearance,
+            });
         }
         out
     }
@@ -666,10 +750,10 @@ pub(super) fn load_rig(p: &mut Controller, saved: Option<&SavedRig>) -> Result<(
         (None, None) => Ok(()),
         (Some(rig), Some(saved)) => rig.load(saved),
         (Some(_), None) => {
-            bail!("checkpoint lacks spring / look-at / IK socket state for this player")
+            bail!("checkpoint lacks spring / look-at / IK socket state or ground_ik state for this player")
         }
         (None, Some(_)) => {
-            bail!("checkpoint has spring / look-at / IK socket state the content does not")
+            bail!("checkpoint has spring / look-at / IK socket state or ground_ik state the content does not")
         }
     }
 }

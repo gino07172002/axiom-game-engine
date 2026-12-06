@@ -1,9 +1,12 @@
 //! Secondary motion applied after the animated pose (clip / controller, overrides, twist, IK)
 //! and before skinning: spring-bone chains with bone-attached colliders (`animation.spring`)
-//! and look-at chains (`animation.look_at`). Pure functions of the pose, a model matrix, a
+//! look-at chains (`animation.look_at`) and grounding (`animation.ground_ik`). Pure functions of the pose, a model matrix, a
 //! fixed step and an explicit state; once the state and scratch buffers are sized a step
 //! does not allocate.
 use crate::*;
+
+mod ground;
+pub use ground::*;
 
 pub const MAX_SPRING_CHAINS: usize = 8;
 /// Bones of one chain, the tip included.
@@ -421,6 +424,23 @@ impl CompiledSpring {
         out: &mut SpringState,
         scratch: &mut RigScratch,
     ) -> Result<()> {
+        self.apply_with_claims(s, pose, model, dt, input, out, scratch, |_| false)
+    }
+
+    /// A chain intersecting a claimed bone yields for this evaluation. Its state
+    /// follows the input pose so that it can resume without a stale spring impulse.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_with_claims(
+        &self,
+        s: &CompiledSkeleton,
+        pose: &mut Pose,
+        model: Mat4,
+        dt: f32,
+        input: &SpringState,
+        out: &mut SpringState,
+        scratch: &mut RigScratch,
+        claims: impl Fn(usize) -> bool,
+    ) -> Result<()> {
         ensure!(model.is_finite(), "non-finite entity transform");
         s.globals_into(pose, &mut scratch.globals)?;
         let globals = &mut scratch.globals;
@@ -441,6 +461,9 @@ impl CompiledSpring {
         out.ready = true;
         let inverse = model.inverse();
         for chain in &self.chains {
+            let yields = chain.bones[..chain.bones.len() - 1]
+                .iter()
+                .any(|&bone| claims(bone));
             for k in 0..chain.bones.len() - 1 {
                 let (b, child) = (chain.bones[k], chain.bones[k + 1]);
                 let parent = s.source.bones[b]
@@ -453,7 +476,7 @@ impl CompiledSpring {
                 let animated = model.transform_point3(child_m);
                 let len = head.distance(animated);
                 let slot = chain.slot + k;
-                if len < 1e-6 {
+                if yields || len < 1e-6 {
                     globals[b] = g;
                     out.current[slot] = animated;
                     out.previous[slot] = animated;
@@ -752,7 +775,7 @@ impl CompiledLook {
 pub const SPRING: &str = "animation.spring";
 pub const LOOK_AT: &str = "animation.look_at";
 
-/// Registers `animation.spring` and `animation.look_at` (both need an `animation.player`
+/// Registers the secondary rig components (each needs an `animation.player`
 /// on the same entity; bones are resolved when the runtime builds the player).
 pub fn register(r: &mut axiom_core::Registry) {
     r.component(
@@ -763,7 +786,7 @@ pub fn register(r: &mut axiom_core::Registry) {
             "colliders": format!("stable ID -> {{bone, offset:[x,y,z] bone-local m, tail?:[x,y,z] (capsule end), radius:m}}; at most {MAX_SPRING_COLLIDERS}"),
             "reset_distance": "meters 0.05..100, default 1: a point farther than this from its animated place snaps back (teleports)",
             "debug": "bool: draw joints and colliders in the scene view",
-            "order": "after clip / controller, overrides, twist, IK and look-at; before skinning; simulated at the 120 Hz fixed step",
+            "order": "after IK, grounding and look-at; chains sharing a driven bone yield on grounded rigs or to active aim-only IK",
         }),
         |v| serde_json::from_value::<SpringSet>(v.clone())?.validate(),
     );
@@ -773,14 +796,30 @@ pub fn register(r: &mut axiom_core::Registry) {
         serde_json::json!({
             "chains": format!("stable ID -> {{bones:[{{bone, weight:0..1}}] parent to child (weights add up to <= 1), target:{{kind:camera}}|{{kind:entity, entity, bone?, offset?}}|{{kind:point, position:[x,y,z] world}}, forward:[x,y,z] model space at rest ([0,0,1]), up ([0,1,0]), max_yaw:degrees 0..180 (60), max_pitch:degrees 0..89 (30), weight:0..1, smoothing:seconds 0..10 (0.15), enabled}}; at most {MAX_LOOK_CHAINS} chains of {MAX_LOOK_BONES} bones"),
             "debug": "bool: draw the reference bone's facing ray",
-            "order": "after IK, before springs; entity / bone targets read the end of the previous fixed step (one step lag)",
+            "order": "after IK and grounding, before springs; entity / bone targets read the end of the previous fixed step (one step lag)",
         }),
         |v| serde_json::from_value::<LookAtSet>(v.clone())?.validate(),
+    );
+    r.component(
+        GROUND_IK,
+        "animation",
+        serde_json::json!({
+            "hips": "bone translated along world Y (default hips)",
+            "floor_y": "world-vertical meters above entity world Y (default 0)",
+            "contacts": format!("[{{bone, radius:0..1 world m (0.04)}}]; at most {MAX_GROUND_CONTACTS}"),
+            "chains": format!("stable ID -> {{root, middle, end, foot_height:0..1 m (0.08), pole_offset:[x,y,z] in rest model space ([0,0,1]), snap_above:0..1 m (0.14), min_middle_y:-1..2 m (0.22), weight:0..1 (1), prevent_penetration:bool (true), enabled:bool (true)}}; at most {MAX_GROUND_CHAINS}"),
+            "max_pelvis_shift": "0..2 world m (0.35): maximum shift in either direction",
+            "max_float_snap": "0..4 world m (0.45): lower the hips if the lowest contact is within this distance",
+            "smoothing": "0..2 seconds (0.03): pelvis smoothing time constant, 0 snaps",
+            "enabled": "bool (true)",
+            "order": "after IK, before look-at and springs; active aim-only IK is solved again if grounding affects the pose",
+        }),
+        |v| serde_json::from_value::<GroundIkSet>(v.clone())?.validate(),
     );
     r.world_validators.push(|w| {
         for e in &w.entities {
             let components = w.resolved_components(e);
-            for id in [SPRING, LOOK_AT] {
+            for id in [SPRING, LOOK_AT, GROUND_IK] {
                 if components.contains_key(id) {
                     ensure!(
                         components.contains_key("animation.player"),

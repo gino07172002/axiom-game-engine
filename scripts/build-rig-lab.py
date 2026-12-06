@@ -2,10 +2,11 @@
 IK sockets and look-at (python3 standard library only, deterministic output).
 
 Skeleton (rest rotations are identity): root > body > neck > head > hair.0..hair.5 (a ponytail
-hanging behind the head), body > upper/fore/hand .L/.R (two-bone IK arms), root > legs. Every box
-is rigidly skinned to one bone. One clip, `sway`: the body turns and the root slides so the
-ponytail swings. Run: python scripts/build-rig-lab.py
+hanging behind the head), body > upper/fore/hand .L/.R (two-bone IK arms). Every box is rigidly
+skinned to one bone. One clip, `sway`: the body turns and the root slides so the ponytail swings.
+Use --ground to build the Ground IK Lab variant with articulated legs and asymmetric rest feet.
 """
+import argparse
 import json
 import math
 import os
@@ -30,7 +31,15 @@ BONES = [
     ("fore.R", "upper.R", (-0.21, 0.76, 0.0)),
     ("hand.R", "fore.R", (-0.21, 0.53, 0.0)),
 ]
-INDEX = {b[0]: i for i, b in enumerate(BONES)}
+GROUND_LEGS = [
+    ("thigh.L", "root", (0.09, 0.50, 0.00)),
+    ("shin.L", "thigh.L", (0.09, 0.33, 0.15)),
+    ("foot.L", "shin.L", (0.09, 0.10, 0.02)),
+    ("thigh.R", "root", (-0.09, 0.50, 0.00)),
+    ("shin.R", "thigh.R", (-0.09, 0.35, 0.20)),
+    ("foot.R", "shin.R", (-0.09, 0.19, 0.02)),
+]
+INDEX = {b[0]: i for i, b in enumerate(BONES + GROUND_LEGS)}
 MATERIALS = [
     ("cloth", (0.18, 0.5, 0.78, 1.0)),
     ("skin", (0.96, 0.78, 0.66, 1.0)),
@@ -68,12 +77,20 @@ def segment(a, b, width, bone, material, out):
     box(lo, hi, bone, material, out)
 
 
-def build_mesh():
+def build_mesh(bones):
     out = {m: {"pos": [], "nrm": [], "jnt": [], "wgt": [], "idx": []} for m, _ in MATERIALS}
-    pos = {b[0]: b[2] for b in BONES}
+    pos = {b[0]: b[2] for b in bones}
     box((-0.17, 0.5, -0.1), (0.17, 1.05, 0.1), "body", "cloth", out)
-    box((-0.15, 0.0, -0.08), (-0.03, 0.5, 0.08), "root", "dark", out)
-    box((0.03, 0.0, -0.08), (0.15, 0.5, 0.08), "root", "dark", out)
+    if "foot.L" in pos:
+        for side in "LR":
+            thigh, shin, foot = (f"{part}.{side}" for part in ("thigh", "shin", "foot"))
+            segment(pos[thigh], pos[shin], 0.10, thigh, "dark", out)
+            segment(pos[shin], pos[foot], 0.08, shin, "cloth", out)
+            x, y, z = pos[foot]
+            box((x - 0.065, y - 0.04, z - 0.05), (x + 0.065, y + 0.035, z + 0.13), foot, "dark", out)
+    else:
+        box((-0.15, 0.0, -0.08), (-0.03, 0.5, 0.08), "root", "dark", out)
+        box((0.03, 0.0, -0.08), (0.15, 0.5, 0.08), "root", "dark", out)
     box((-0.04, 1.03, -0.04), (0.04, 1.14, 0.04), "neck", "skin", out)
     box((-0.13, 1.13, -0.12), (0.13, 1.39, 0.12), "head", "skin", out)
     box((-0.135, 1.33, -0.125), (0.135, 1.41, 0.125), "head", "hair", out)
@@ -111,9 +128,14 @@ def quat_z(angle):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ground", action="store_true", help="build the articulated ground IK puppet")
+    args = parser.parse_args()
+    bones = BONES + GROUND_LEGS if args.ground else BONES
     here = os.path.dirname(os.path.abspath(__file__))
-    target = os.path.join(here, "..", "content", "rig-lab", "puppet.glb")
-    mesh = build_mesh()
+    pack = "ground-ik-lab" if args.ground else "rig-lab"
+    target = os.path.join(here, "..", "content", pack, "puppet.glb")
+    mesh = build_mesh(bones)
     blob = bytearray()
     views, accessors = [], []
 
@@ -152,14 +174,14 @@ def main():
             "material": i,
         })
     nodes = []
-    for name, parent, p in BONES:
-        local = p if parent is None else tuple(p[k] - BONES[INDEX[parent]][2][k] for k in range(3))
+    for name, parent, p in bones:
+        local = p if parent is None else tuple(p[k] - bones[INDEX[parent]][2][k] for k in range(3))
         nodes.append({"name": name, "translation": [round(v, 6) for v in local]})
-    for i, (name, parent, _) in enumerate(BONES):
+    for i, (name, parent, _) in enumerate(bones):
         if parent is not None:
             nodes[INDEX[parent]].setdefault("children", []).append(i)
     inverse = []
-    for _, _, p in BONES:
+    for _, _, p in bones:
         inverse.append((1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -p[0], -p[1], -p[2], 1))
     ibm = accessor(inverse, "f" * 16, 5126, "MAT4")
     nodes.append({"name": "puppet-mesh", "mesh": 0, "skin": 0})
@@ -191,7 +213,7 @@ def main():
         "nodes": nodes,
         "meshes": [{"name": "puppet", "primitives": primitives}],
         "materials": materials,
-        "skins": [{"joints": list(range(len(BONES))), "inverseBindMatrices": ibm, "skeleton": INDEX["root"]}],
+        "skins": [{"joints": list(range(len(bones))), "inverseBindMatrices": ibm, "skeleton": INDEX["root"]}],
         "animations": [animation],
         "accessors": accessors,
         "bufferViews": views,

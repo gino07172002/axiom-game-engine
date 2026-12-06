@@ -255,6 +255,7 @@ fn two_bone_ik_uses_pole_preserves_lengths_and_reports_unreachable() {
         weight: 1.,
         end_rotation: None,
         socket: None,
+        aim_only: false,
     };
     let result = config.compile(&s).unwrap().apply(&s, &mut p).unwrap();
     assert!(result.reachable && result.residual < 1e-4);
@@ -269,6 +270,34 @@ fn two_bone_ik_uses_pole_preserves_lengths_and_reports_unreachable() {
     let before = json!(p);
     far.compile(&s).unwrap().apply(&s, &mut p).unwrap();
     assert_eq!(json!(p), before);
+}
+
+#[test]
+fn aim_only_keeps_both_segments_straight_at_a_close_target() {
+    let s = chain();
+    let goal = Vec3::new(0.4, 0.4, 0.0);
+    let ik = TwoBoneIk {
+        root: s.source.bones[0].id.clone(),
+        middle: s.source.bones[1].id.clone(),
+        end: s.source.bones[2].id.clone(),
+        target: goal,
+        pole: Vec3::Z,
+        weight: 1.0,
+        end_rotation: None,
+        socket: None,
+        aim_only: true,
+    }
+    .compile(&s)
+    .unwrap();
+    let mut pose = s.rest_pose();
+    let result = ik.apply(&s, &mut pose).unwrap();
+    let globals = s.globals(&pose).unwrap();
+    let [root, middle, end] = [0, 1, 2].map(|i| globals[i].w_axis.truncate());
+    let direction = (goal - root).normalize();
+    near(middle - root, direction);
+    near(end - middle, direction);
+    assert!(!result.reachable);
+    assert!((result.residual - (2.0 - root.distance(goal))).abs() < 1e-5);
 }
 #[test]
 fn retarget_respects_reference_frames_without_changing_limb_lengths() {

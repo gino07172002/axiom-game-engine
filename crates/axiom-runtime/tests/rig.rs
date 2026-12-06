@@ -455,3 +455,202 @@ fn springs_start_at_rest_where_the_entity_stands() {
         assert!(a.distance(b) < 1e-4, "{a} vs {b}");
     }
 }
+
+fn ground_lab() -> World {
+    ContentPackage::load(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/ground-ik-lab"),
+        &axiom_runtime::installed_registry().authoring,
+    )
+    .unwrap()
+    .world
+}
+
+fn ground_metrics(r: &WorldRuntime) -> Value {
+    rig(r, "puppet")["ground_ik"].clone()
+}
+
+#[test]
+fn ground_ik_plants_both_feet_at_the_authored_raised_plane() {
+    let mut world = ground_lab();
+    component(&mut world, "puppet", "animation.ground_ik")["smoothing"] = json!(0.0);
+    // A conflicting spring cannot pull a planted ankle off the floor.
+    component(&mut world, "puppet", "animation.spring")["chains"]["leg"] =
+        json!({"root":"thigh.R","gravity":[3,2,1]});
+    world.entities.push(
+        serde_json::from_value(json!({
+            "id":"anchor","components":{"core.transform":{"position":[0,0,0]}}
+        }))
+        .unwrap(),
+    );
+    world.relations.push(
+        serde_json::from_value(json!({"kind":"parent","source":"puppet","target":"anchor"}))
+            .unwrap(),
+    );
+    let mut r = runtime(world);
+    for entity_y in [0.65, 2.0] {
+        r.state.set_position("anchor", [0.0, entity_y - 0.65, 0.0]);
+        run(&mut r, 30);
+        let floor_y = entity_y + 0.16;
+        for id in ["foot.L", "foot.R"] {
+            let foot = bone(&mut r, "puppet", id).0 + Vec3::Y * entity_y;
+            assert!(
+                (foot.y - (floor_y + 0.04)).abs() < 1e-4,
+                "{id} at {foot} above floor Y={floor_y}"
+            );
+        }
+        let ground = ground_metrics(&r);
+        assert_eq!(ground["active_chains"], json!(2));
+        assert!((ground["pelvis_shift"].as_f64().unwrap() - 0.10).abs() < 1e-5);
+        assert!((ground["min_clearance"].as_f64().unwrap() + 0.10).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn ground_ik_smoothing_survives_checkpoint_and_hot_reload_mid_shift() {
+    let mut running = runtime(ground_lab());
+    run(&mut running, 5);
+    let metrics = ground_metrics(&running);
+    let shift = metrics["pelvis_shift"].as_f64().unwrap();
+    assert!(shift > 0.0 && shift < 0.09, "{metrics}");
+    let pose = bone(&mut running, "puppet", "root");
+    let saved = running.checkpoint().unwrap();
+    let saved: axiom_runtime::checkpoint::Checkpoint =
+        serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+    let mut restored = runtime(ground_lab());
+    restored.restore_checkpoint(&saved).unwrap();
+    assert_eq!(ground_metrics(&restored), metrics);
+    assert_eq!(bone(&mut restored, "puppet", "root"), pose);
+    assert_eq!(hash(&restored), hash(&running));
+
+    let mut reloaded = runtime(ground_lab());
+    reloaded.restore_checkpoint(&saved).unwrap();
+    let mut edited = ground_lab();
+    component(&mut edited, "stage/platform", "render.mesh")["parts"][0]["color"] =
+        json!([0.2, 0.4, 0.6]);
+    reloaded.reconcile(&edited, 2).unwrap();
+    assert_eq!(ground_metrics(&reloaded), metrics);
+    for _ in 0..30 {
+        run(&mut restored, 1);
+        run(&mut running, 1);
+        run(&mut reloaded, 1);
+        assert_eq!(hash(&restored), hash(&running));
+        assert_eq!(ground_metrics(&reloaded), ground_metrics(&running));
+    }
+    component(&mut edited, "puppet", "animation.ground_ik")["smoothing"] = json!(0.25);
+    reloaded.reconcile(edited, 3).unwrap();
+    assert_eq!(ground_metrics(&reloaded)["pelvis_shift"], json!(0.0));
+
+    let mut incomplete = saved;
+    incomplete.systems.get_mut("animation.evaluate").unwrap()["players"]["puppet"]["rig"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ground_shift");
+    let error = format!(
+        "{:#}",
+        restored.restore_checkpoint(&incomplete).unwrap_err()
+    );
+    assert!(error.contains("checkpoint ground_ik state"), "{error}");
+}
+
+#[test]
+fn grounding_resolves_close_moving_aim_and_only_the_conflicting_spring_yields() {
+    let mut world = ground_lab();
+    component(&mut world, "puppet", "animation.spring")["chains"]["arm"] =
+        json!({"root":"upper.L","gravity":[3,2,-4],"drag":0.0});
+    let mut stiff_world = world.clone();
+    component(&mut stiff_world, "puppet", "animation.spring")["chains"]["ponytail"]["enabled"] =
+        json!(false);
+    let mut stiff = runtime(stiff_world);
+    let mut mixed = runtime(world);
+    let mut max_spring_motion = 0.0f32;
+    let mut previous_shift = 0.0;
+    for step in 0..24 {
+        let target = [0.34 + step as f32 * 0.003, 1.68, 0.18 - step as f32 * 0.004];
+        for runtime in [&mut mixed, &mut stiff] {
+            runtime.state.set_position("target", target);
+            run(runtime, 1);
+        }
+        let shift = ground_metrics(&mixed)["pelvis_shift"].as_f64().unwrap();
+        assert!(shift > previous_shift);
+        previous_shift = shift;
+        let root = bone(&mut mixed, "puppet", "upper.L").0;
+        let middle = bone(&mut mixed, "puppet", "fore.L").0;
+        let end = bone(&mut mixed, "puppet", "hand.L").0;
+        let goal = Vec3::from_array(target) - Vec3::Y * 0.65;
+        assert!(root.distance(goal) < 0.4);
+        let direction = (goal - root).normalize();
+        assert!((middle - root).distance(direction * 0.24) < 1e-4);
+        assert!((end - middle).distance(direction * 0.23) < 1e-4);
+        let sprung = bone(&mut mixed, "puppet", "hair.5").0;
+        let animated = bone(&mut stiff, "puppet", "hair.5").0;
+        max_spring_motion = max_spring_motion.max(sprung.distance(animated));
+    }
+    assert!(
+        max_spring_motion > 0.01,
+        "spring displacement {max_spring_motion}"
+    );
+    let saved = mixed.checkpoint().unwrap();
+    let springs = &saved.systems["animation.evaluate"]["players"]["puppet"]["rig"]["springs"];
+    for points in springs["arm"].as_array().unwrap() {
+        assert_eq!(points[0], points[1], "conflicting spring gained velocity");
+    }
+    assert!(springs["ponytail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p[0] != p[1]));
+}
+
+#[test]
+fn grounding_aim_reapplies_the_authored_weight_once() {
+    let mut poses = [Quat::IDENTITY; 3];
+    for (slot, weight) in poses.iter_mut().zip([0.0, 0.4, 1.0]) {
+        let mut world = ground_lab();
+        component(&mut world, "puppet", "animation.player")["ik"]["arm"]["weight"] = json!(weight);
+        let mut r = runtime(world);
+        run(&mut r, 12);
+        *slot = bone(&mut r, "puppet", "upper.L").1;
+    }
+    let expected = poses[0].slerp(poses[2], 0.4);
+    assert!(poses[0].dot(poses[2]).abs() < 0.95);
+    assert!(expected.dot(poses[1]).abs() > 1.0 - 1e-6);
+}
+
+#[test]
+fn ground_ik_validates_budgets_and_skeleton_bindings() {
+    let limits = axiom_animation::rig::MAX_GROUND_CONTACTS;
+    let chains = axiom_animation::rig::MAX_GROUND_CHAINS;
+    let oversized_chains = (0..=chains)
+        .map(|i| {
+            (
+                format!("leg-{i}"),
+                json!({"root":"thigh.L","middle":"shin.L","end":"foot.L"}),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    for (field, value, message) in [
+        (
+            "contacts",
+            json!(vec![json!({"bone":"foot.L"}); limits + 1]),
+            "at most 16 contacts",
+        ),
+        ("chains", json!(oversized_chains), "at most 8 chains"),
+        ("hips", json!("unknown"), "bone not found: unknown"),
+        (
+            "chains",
+            json!({"broken":{"root":"thigh.L","middle":"shin.R","end":"foot.L"}}),
+            "invalid bone hierarchy",
+        ),
+    ] {
+        let mut world = ground_lab();
+        component(&mut world, "puppet", "animation.ground_ik")[field] = value;
+        let Err(error) = WorldRuntime::new(world, 1, axiom_runtime::installed_registry()) else {
+            panic!("invalid ground_ik {field} accepted");
+        };
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("animation.ground_ik") && error.contains(message),
+            "{error}"
+        );
+    }
+}
