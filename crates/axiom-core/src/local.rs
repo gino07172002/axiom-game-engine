@@ -450,6 +450,9 @@ pub struct Selection {
     pub format: Format,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Filter entities whose `render.mesh` has at least one part carrying every tag listed here.
+    #[serde(default)]
+    pub part_tags: Vec<String>,
     #[serde(default)]
     pub components: Vec<String>,
     #[serde(default)]
@@ -472,6 +475,7 @@ impl Selection {
             filter: vec![],
             format: Format::Json,
             tags: vec![],
+            part_tags: vec![],
             components: vec![],
             parent: None,
             fields: vec![],
@@ -485,12 +489,19 @@ fn validate_selection(q: &Selection) -> Result<()> {
     ensure!(
         q.ids.len() <= 128
             && q.tags.len() <= 32
+            && q.part_tags.len() <= 32
             && q.components.len() <= 32
             && q.fields.len() <= 32
             && q.filter.len() <= 16,
         "selection budget exceeded"
     );
-    for id in q.ids.iter().chain(&q.tags).chain(&q.components) {
+    for id in q
+        .ids
+        .iter()
+        .chain(&q.tags)
+        .chain(&q.part_tags)
+        .chain(&q.components)
+    {
         valid_id(id)?;
     }
     for field in q.fields.iter().chain(q.filter.iter().map(|p| &p.field)) {
@@ -506,8 +517,9 @@ fn validate_selection(q: &Selection) -> Result<()> {
         }
     }
     ensure!(
-        (q.tags.is_empty() && q.components.is_empty()) || q.from == Collection::Entities,
-        "tags/components only filter entities"
+        (q.tags.is_empty() && q.part_tags.is_empty() && q.components.is_empty())
+            || q.from == Collection::Entities,
+        "tags/part_tags/components only filter entities"
     );
     ensure!(
         q.from == Collection::Choices || q.parent.is_none(),
@@ -549,9 +561,18 @@ pub fn matches(w: &World, r: &Registry, q: &Selection) -> Result<Vec<(Target, Va
             let compiled = w.compile(r)?;
             let required = compiled.tag_index.resolve(&q.tags);
             for (slot, (source, e)) in w.entities.iter().zip(compiled.entities).enumerate() {
+                let part_tags_ok = q.part_tags.is_empty()
+                    || e.mesh.as_ref().is_some_and(|m| {
+                        m.parts.iter().any(|p| {
+                            q.part_tags
+                                .iter()
+                                .all(|want| p.tags.iter().any(|t| t == want))
+                        })
+                    });
                 if required
                     .as_ref()
                     .is_some_and(|t| compiled.tag_index.set(slot).contains_all(t))
+                    && part_tags_ok
                     && q.components.iter().all(|c| e.components.contains_key(c))
                 {
                     add(

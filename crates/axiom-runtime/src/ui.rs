@@ -280,3 +280,249 @@ fn draw_world_overlays(
             });
     }
 }
+
+/// Static `verify` check (G-11): scans UI catalog strings, entity nameplates and initial text
+/// variables against the effective font fallback chain (bundled `ui.document.theme.fonts` plus
+/// built-in / host proportional fonts) and reports any characters that would render as tofu `□`.
+pub fn verify_font_glyphs(w: &axiom_core::World) -> Vec<serde_json::Value> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // Collect proportional base font byte slices + face indices.
+    let default_defs;
+    let defs = match base_fonts() {
+        Some(f) => f,
+        None => {
+            default_defs = egui::FontDefinitions::default();
+            &default_defs
+        }
+    };
+    let mut base_slices: Vec<(&[u8], u32)> = vec![];
+    if let Some(names) = defs.families.get(&egui::FontFamily::Proportional) {
+        for name in names {
+            if let Some(data) = defs.font_data.get(name) {
+                base_slices.push((data.font.as_ref(), data.index));
+            }
+        }
+    }
+    let mut font_warnings: Vec<serde_json::Value> = Vec::new();
+    let mut content_fonts: Vec<(String, Vec<u8>)> = vec![];
+    if let Some(doc_val) = w.resources.get("ui.document") {
+        if let Some(fonts) = doc_val
+            .pointer("/theme/fonts")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (font_id, font) in fonts {
+                if let Some(path) = font.get("path").and_then(serde_json::Value::as_str) {
+                    match std::fs::read(path) {
+                        Ok(bytes) => content_fonts.push((font_id.clone(), bytes)),
+                        Err(err) => font_warnings.push(serde_json::json!({
+                            "code": "font_load_failed",
+                            "severity": "warning",
+                            "path": format!("/resources/ui.document/theme/fonts/{font_id}/path"),
+                            "message": format!("could not read UI font '{path}': {err}"),
+                        })),
+                    }
+                }
+            }
+        }
+    }
+    let mut faces: Vec<ttf_parser::Face<'_>> = Vec::new();
+    for (font_id, bytes) in &content_fonts {
+        match ttf_parser::Face::parse(bytes, 0) {
+            Ok(face) => faces.push(face),
+            Err(err) => font_warnings.push(serde_json::json!({
+                "code": "font_load_failed",
+                "severity": "warning",
+                "path": format!("/resources/ui.document/theme/fonts/{font_id}/path"),
+                "message": format!("UI font '{font_id}' is not a valid TTF/OTF face: {err}"),
+            })),
+        }
+    }
+    for (bytes, index) in &base_slices {
+        if let Ok(face) = ttf_parser::Face::parse(bytes, *index) {
+            faces.push(face);
+        }
+    }
+    if faces.is_empty() {
+        font_warnings.push(serde_json::json!({
+            "code": "font_load_failed",
+            "severity": "warning",
+            "path": "/resources/ui.document/theme/fonts",
+            "message": "no parseable UI font faces available to verify glyph coverage",
+        }));
+        return font_warnings;
+    }
+
+    let mut missing_by_path: BTreeMap<String, BTreeSet<char>> = BTreeMap::new();
+    let mut check_text = |path: String, text: &str| {
+        for ch in text.chars() {
+            if ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '\u{200B}'..='\u{200D}' | '\u{FE0E}' | '\u{FE0F}')
+            {
+                continue;
+            }
+            if !faces.iter().any(|f| f.glyph_index(ch).is_some()) {
+                missing_by_path.entry(path.clone()).or_default().insert(ch);
+            }
+        }
+    };
+
+    fn walk_ui_text(val: &serde_json::Value, path: &str, check: &mut impl FnMut(String, &str)) {
+        match val {
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    if matches!(
+                        k.as_str(),
+                        "text" | "label" | "title" | "speaker" | "placeholder"
+                    ) {
+                        if let Some(s) = v.as_str() {
+                            if !s.starts_with('$') {
+                                check(format!("{path}/{k}"), s);
+                            }
+                        }
+                    } else if k != "theme" && k != "images" && k != "catalogs" {
+                        walk_ui_text(v, &format!("{path}/{k}"), check);
+                    }
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for (i, v) in arr.iter().enumerate() {
+                    walk_ui_text(v, &format!("{path}/{i}"), check);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(doc_val) = w.resources.get("ui.document") {
+        if let Some(catalogs) = doc_val
+            .get("catalogs")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (locale, entries) in catalogs {
+                if let Some(map) = entries.as_object() {
+                    for (key, val) in map {
+                        if let Some(text) = val.as_str() {
+                            check_text(
+                                format!("/resources/ui.document/catalogs/{locale}/{key}"),
+                                text,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        walk_ui_text(doc_val, "/resources/ui.document", &mut check_text);
+    }
+    if let Some(narr) = w.resources.get("narrative.graph") {
+        walk_ui_text(narr, "/resources/narrative.graph", &mut check_text);
+    }
+    if let Some(prog) = w.resources.get("behavior.program") {
+        if let Some(vars) = prog.get("variables").and_then(serde_json::Value::as_object) {
+            for (name, val) in vars {
+                if let Some(text) = val.as_str() {
+                    check_text(
+                        format!("/resources/behavior.program/variables/{name}"),
+                        text,
+                    );
+                }
+            }
+        }
+    }
+    for e in &w.entities {
+        if let Some(np) = e.components.get("ui.nameplate") {
+            if let Some(text) = np.get("text").and_then(serde_json::Value::as_str) {
+                check_text(
+                    format!("/entities/{}/components/ui.nameplate/text", e.id),
+                    text,
+                );
+            }
+        }
+    }
+
+    const MAX_WARNINGS: usize = 32;
+    let total = missing_by_path.len();
+    let mut out = font_warnings;
+    out.extend(missing_by_path
+        .into_iter()
+        .take(MAX_WARNINGS)
+        .map(|(path, chars)| {
+            let list: Vec<String> = chars
+                .iter()
+                .take(8)
+                .map(|c| format!("'{c}' (U+{:04X})", *c as u32))
+                .collect();
+            let extra = if chars.len() > 8 {
+                format!(" (+{} more)", chars.len() - 8)
+            } else {
+                String::new()
+            };
+            serde_json::json!({
+                "code": "missing_glyph",
+                "severity": "warning",
+                "path": path,
+                "message": format!(
+                    "UI font lacks glyph(s): {}{extra} — will render as tofu box '□'; replace with ASCII/CJK text or bundle a font in ui.document.theme.fonts",
+                    list.join(", ")
+                ),
+            })
+        }));
+    if total > MAX_WARNINGS {
+        out.push(serde_json::json!({
+            "code": "missing_glyph",
+            "severity": "warning",
+            "path": "/resources/ui.document",
+            "message": format!("{} additional UI strings contain missing font glyphs (truncated at {MAX_WARNINGS})", total - MAX_WARNINGS),
+        }));
+    }
+    out
+}
+
+#[cfg(test)]
+mod glyph_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn verify_font_glyphs_flags_tofu_emoji_and_accepts_ascii() {
+        let mut w = axiom_core::World::empty("glyphs");
+        w.resources.insert(
+            "ui.document".into(),
+            json!({
+                "catalogs": {
+                    "en": {
+                        "ok": "Health 100 / OK",
+                        "bad": "Alchemy \u{1F9EA} Dice \u{1F3B2}"
+                    }
+                }
+            }),
+        );
+        let warns = verify_font_glyphs(&w);
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert_eq!(warns[0]["code"], "missing_glyph");
+        assert!(warns[0]["message"].as_str().unwrap().contains("U+1F9EA"));
+        assert!(warns[0]["path"]
+            .as_str()
+            .unwrap()
+            .contains("/catalogs/en/bad"));
+
+        // Missing content font file produces a font_load_failed warning instead of silent skip.
+        let mut w2 = axiom_core::World::empty("missing_font");
+        w2.resources.insert(
+            "ui.document".into(),
+            json!({
+                "theme": {
+                    "fonts": {
+                        "custom": { "path": "nonexistent_dir/missing_font.ttf" }
+                    }
+                }
+            }),
+        );
+        let warns2 = verify_font_glyphs(&w2);
+        assert!(
+            warns2.iter().any(|v| v["code"] == "font_load_failed"),
+            "{warns2:?}"
+        );
+    }
+}

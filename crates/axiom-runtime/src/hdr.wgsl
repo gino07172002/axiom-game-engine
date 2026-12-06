@@ -28,7 +28,8 @@ struct Varying { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f
 fn tap(uv: vec2<f32>, texel: vec2<f32>) -> vec3<f32> {
  let lo = f.rect.xy + texel * 0.5;
  let hi = f.rect.xy + f.rect.zw - texel * 0.5;
- return textureSampleLevel(source, linear_clamp, clamp(uv, lo, hi), 0.0).rgb;
+ let raw = textureSampleLevel(source, linear_clamp, clamp(uv, lo, hi), 0.0).rgb;
+ return clamp(select(vec3<f32>(0.0), raw, raw == raw), vec3<f32>(0.0), vec3<f32>(60000.0));
 }
 fn luma(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
 fn karis(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
@@ -106,8 +107,8 @@ fn aces_fitted(c: vec3<f32>) -> vec3<f32> {
 // the sRGB target encodes the result.
 @fragment fn tonemap(v: Varying) -> @location(0) vec4<f32> {
  var c = textureLoad(source, vec2<i32>(v.position.xy), 0).rgb;
- // Guard against f16 infinity / NaN from extreme authored values.
- c = clamp(c, vec3<f32>(0.0), vec3<f32>(60000.0));
+ // Guard against f16 infinity / NaN from extreme authored values or stacked additive blends.
+ c = clamp(select(vec3<f32>(0.0), c, c == c), vec3<f32>(0.0), vec3<f32>(60000.0));
  if f.tone.y > 0.5 {
   let t = 1.0 / vec2<f32>(textureDimensions(glow));
   let lo = f.rect.xy + t * 0.5;

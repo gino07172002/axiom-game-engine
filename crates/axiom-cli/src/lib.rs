@@ -7,6 +7,22 @@ use std::{
     io::{BufRead, Read},
     path::PathBuf,
 };
+
+/// Removes a temporary PID-scoped SQLite database (and its WAL/SHM sidecars) when dropped.
+struct TempDbGuard(Option<PathBuf>);
+impl Drop for TempDbGuard {
+    fn drop(&mut self) {
+        if let Some(base) = self.0.take() {
+            let _ = std::fs::remove_file(&base);
+            let mut wal = base.clone().into_os_string();
+            wal.push("-wal");
+            let _ = std::fs::remove_file(PathBuf::from(wal));
+            let mut shm = base.into_os_string();
+            shm.push("-shm");
+            let _ = std::fs::remove_file(PathBuf::from(shm));
+        }
+    }
+}
 #[derive(Parser)]
 #[command(
     name = "axiom",
@@ -234,6 +250,12 @@ enum Command {
         smoke_frames: Option<u32>,
         #[arg(long)]
         screenshot: Option<PathBuf>,
+        /// Watch GLB/glTF assets and pack world.json for live hot reload.
+        #[arg(long)]
+        watch: bool,
+        /// Initial debug overlays (comma-separated: normals,uv_checker,wireframe,colliders,lights,zones,walkable,waypoints,all).
+        #[arg(long)]
+        debug_overlay: Vec<String>,
     },
     /// Open the native scene editor with the same authoring protocol used by AI agents.
     Editor {
@@ -245,6 +267,56 @@ enum Command {
         smoke_frames: Option<u32>,
         #[arg(long)]
         screenshot: Option<PathBuf>,
+        /// Watch GLB/glTF assets and pack world.json for live hot reload.
+        #[arg(long)]
+        watch: bool,
+        /// Initial debug overlays.
+        #[arg(long)]
+        debug_overlay: Vec<String>,
+    },
+    /// Boot the GPU once and capture N camera angles / scene setups from a JSON script (G-05).
+    Snapshot {
+        #[arg(long)]
+        camera_script: PathBuf,
+        #[arg(long, default_value = "artifacts/snapshots")]
+        out: PathBuf,
+        #[arg(long)]
+        width: Option<u32>,
+        #[arg(long)]
+        height: Option<u32>,
+        #[arg(long)]
+        debug_overlay: Vec<String>,
+        #[arg(long)]
+        start: bool,
+    },
+    /// Standalone GLB / glTF inspector with coplanar z-fighting report & multi-angle studio render (G-05/G-17).
+    #[command(name = "inspect-glb")]
+    InspectGlb {
+        file: PathBuf,
+        /// Output directory for headless PNG renders + report.json. Omit to open interactive preview (unless --report-only).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Render N evenly spaced turntable angles (1..=64).
+        #[arg(long)]
+        turntable: Option<u32>,
+        /// Named views (comma-separated: front,back,left,right,top,iso).
+        #[arg(long, value_delimiter = ',')]
+        views: Vec<String>,
+        #[arg(long)]
+        width: Option<u32>,
+        #[arg(long)]
+        height: Option<u32>,
+        /// Print the geometry/material/coplanar-overlap JSON report without starting the GPU.
+        #[arg(long)]
+        report_only: bool,
+        /// Omit the 1.70 m human-height scale reference prop in studio renders.
+        #[arg(long)]
+        no_reference: bool,
+        /// Plane distance tolerance (m) for coplanar overlap detection.
+        #[arg(long, default_value_t = 0.005)]
+        overlap_eps: f32,
+        #[arg(long)]
+        debug_overlay: Vec<String>,
     },
     Schema {
         topic: Option<String>,
@@ -342,6 +414,8 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
         start: false,
         smoke_frames: None,
         screenshot: None,
+        watch: false,
+        debug_overlay: vec![],
     });
     match &command {
         Command::AnimationInspect {
@@ -480,6 +554,8 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
         start,
         smoke_frames,
         screenshot,
+        watch,
+        debug_overlay,
     } = command
     {
         ensure!(cli.connect.is_none(), "play cannot use --connect");
@@ -488,6 +564,13 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             screenshot.is_none() || smoke_frames.is_some(),
             "screenshot requires smoke_frames"
         );
+        let overlay = if debug_overlay.is_empty() {
+            None
+        } else {
+            Some(axiom_runtime::presentation::DebugOverlay::parse_tokens(
+                &debug_overlay,
+            )?)
+        };
         let world = initial(cli.pack.as_deref(), &registry.authoring)?;
         return axiom_runtime::run(
             axiom_runtime::RunOptions {
@@ -499,6 +582,150 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
                 start_play: start,
                 smoke_frames,
                 screenshot,
+                debug_overlay: overlay,
+                watch,
+                pack_dir: cli.pack,
+                ..Default::default()
+            },
+            registry,
+            world,
+        );
+    }
+    if let Command::Snapshot {
+        camera_script,
+        out,
+        width,
+        height,
+        debug_overlay,
+        start,
+    } = command
+    {
+        ensure!(cli.connect.is_none(), "snapshot cannot use --connect");
+        let script = axiom_runtime::snapshot::CameraScript::load(&camera_script)?;
+        let default_overlay =
+            axiom_runtime::presentation::DebugOverlay::parse_tokens(&debug_overlay)?;
+        let window_size = match (width, height) {
+            (Some(w), Some(h)) => Some((w.clamp(320, 7680), h.clamp(240, 4320))),
+            (Some(w), None) => Some((w.clamp(320, 7680), (w * 9 / 16).clamp(240, 4320))),
+            (None, Some(h)) => Some(((h * 16 / 9).clamp(320, 7680), h.clamp(240, 4320))),
+            (None, None) => None,
+        };
+        let world = initial(cli.pack.as_deref(), &registry.authoring)?;
+        let temp_db = cli.db.is_none().then(|| {
+            std::env::temp_dir().join(format!("axiom-snapshot-{}.sqlite", std::process::id()))
+        });
+        let db = cli
+            .db
+            .unwrap_or_else(|| temp_db.clone().expect("temp db path"));
+        let _cleanup = TempDbGuard(temp_db);
+        return axiom_runtime::run(
+            axiom_runtime::RunOptions {
+                mode: axiom_runtime::RunMode::Play { player: None },
+                db,
+                replace_world: true,
+                port: 0,
+                start_play: start,
+                camera_script: Some(axiom_runtime::snapshot::CameraScriptRun {
+                    script,
+                    out_dir: out,
+                    default_overlay: default_overlay.clone(),
+                }),
+                window_size,
+                debug_overlay: Some(default_overlay),
+                ..Default::default()
+            },
+            registry,
+            world,
+        );
+    }
+    if let Command::InspectGlb {
+        file,
+        out,
+        turntable,
+        views,
+        width,
+        height,
+        report_only,
+        no_reference,
+        overlap_eps,
+        debug_overlay,
+    } = command
+    {
+        ensure!(cli.connect.is_none(), "inspect-glb cannot use --connect");
+        let opts = axiom_runtime::inspect_glb::InspectOptions {
+            overlap_eps,
+            ..Default::default()
+        };
+        let report = axiom_runtime::inspect_glb::inspect_glb_file(&file, &opts)?;
+        if let Some(dir) = &out {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(dir.join("report.json"), serde_json::to_vec_pretty(&report)?)?;
+        }
+        if report_only {
+            return print(&serde_json::to_value(&report)?, cli.pretty);
+        }
+        let default_overlay =
+            axiom_runtime::presentation::DebugOverlay::parse_tokens(&debug_overlay)?;
+        let (world, script) = axiom_runtime::inspect_glb::build_studio_world(
+            &file,
+            &report,
+            turntable,
+            &views,
+            !no_reference,
+        )?;
+        let window_size = match (width, height) {
+            (Some(w), Some(h)) => Some((w.clamp(320, 7680), h.clamp(240, 4320))),
+            (Some(w), None) => Some((w.clamp(320, 7680), (w * 9 / 16).clamp(240, 4320))),
+            (None, Some(h)) => Some(((h * 16 / 9).clamp(320, 7680), h.clamp(240, 4320))),
+            (None, None) => None,
+        };
+        let db = std::env::temp_dir().join(format!("axiom-inspect-{}.sqlite", std::process::id()));
+        let _cleanup = TempDbGuard(Some(db.clone()));
+        if let Some(out_dir) = out {
+            // Print inspection report to stderr so stdout stays a single clean JSON snapshot payload,
+            // or print combined report in report.json.
+            eprintln!(
+                "inspect-glb: {} tris, {} materials, {} coplanar overlap group(s) (area {:.4} m²)",
+                report.triangle_count,
+                report.materials.len(),
+                report.coplanar_overlaps.warning_groups.len(),
+                report.coplanar_overlaps.total_overlap_area_m2
+            );
+            return axiom_runtime::run(
+                axiom_runtime::RunOptions {
+                    mode: axiom_runtime::RunMode::Play { player: None },
+                    db,
+                    replace_world: true,
+                    port: 0,
+                    start_play: true,
+                    camera_script: Some(axiom_runtime::snapshot::CameraScriptRun {
+                        script,
+                        out_dir,
+                        default_overlay: default_overlay.clone(),
+                    }),
+                    window_size,
+                    debug_overlay: Some(default_overlay),
+                    ..Default::default()
+                },
+                registry,
+                world,
+            );
+        }
+        // Interactive viewer mode: open Editor viewport focused on the subject.
+        print(&serde_json::to_value(&report)?, cli.pretty)?;
+        return axiom_runtime::run(
+            axiom_runtime::RunOptions {
+                mode: axiom_runtime::RunMode::Editor {
+                    selected: Some("subject".into()),
+                    pack: None,
+                },
+                db,
+                replace_world: true,
+                port: 0,
+                start_play: false,
+                window_size,
+                debug_overlay: Some(default_overlay),
+                ..Default::default()
             },
             registry,
             world,
@@ -539,6 +766,8 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
         select,
         smoke_frames,
         screenshot,
+        watch,
+        debug_overlay,
     } = command
     {
         ensure!(cli.connect.is_none(), "editor cannot use --connect");
@@ -547,6 +776,13 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             screenshot.is_none() || smoke_frames.is_some(),
             "screenshot requires smoke_frames"
         );
+        let overlay = if debug_overlay.is_empty() {
+            None
+        } else {
+            Some(axiom_runtime::presentation::DebugOverlay::parse_tokens(
+                &debug_overlay,
+            )?)
+        };
         let world = if let Some(path) = cli.pack.as_deref() {
             initial(Some(path), &registry.authoring)?
         } else {
@@ -569,6 +805,10 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
                 start_play: false,
                 smoke_frames,
                 screenshot,
+                debug_overlay: overlay,
+                watch,
+                pack_dir: cli.pack,
+                ..Default::default()
             },
             registry,
             world,
@@ -582,37 +822,14 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
         }
     }
     let db = cli.db.unwrap_or_else(|| "data/world.sqlite".into());
-    let mut store = if cli.connect.is_none() {
-        // The initial world (default: the content/fps package) is only loaded for a new
-        // database, so `schema`/`query` on an existing one never depend on that package.
-        let mut store = Store::open_lazy(&db, registry.authoring.clone(), || {
-            initial(cli.pack.as_deref(), &registry.authoring)
-        })?;
-        // The CLI is how agents author (people use the editor).
-        store.set_author(Some(axiom_core::Author::Agent));
-        Some(store)
-    } else {
-        None
-    };
-    let mut dispatch = |request: Request| -> Result<serde_json::Value> {
-        let request = if let Some(id) = &cli.request_id {
-            ensure!(
-                !matches!(request, Request::Execute { .. }),
-                "request already has an execute envelope"
-            );
-            Request::Execute {
-                request_id: id.clone(),
-                runtime_session: cli.runtime_session.clone(),
-                request: Box::new(request),
-            }
-        } else {
-            request
-        };
-        if let Some(address) = &cli.connect {
-            axiom_runtime::bridge::call(address, &request)
-        } else {
-            store.as_mut().unwrap().execute(request)
-        }
+    let mut client = CliClient {
+        connect: cli.connect.clone(),
+        request_id: cli.request_id.clone(),
+        runtime_session: cli.runtime_session.clone(),
+        db,
+        pack: cli.pack.clone(),
+        registry: registry.authoring.clone(),
+        store: None,
     };
     let request = match command {
         Command::RtsStress { .. } => unreachable!(),
@@ -668,7 +885,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
                 }
             } else {
                 ensure!(ticks <= 1_000_000, "tick budget exceeds 1000000");
-                let (rev, w) = store.as_ref().unwrap().current()?;
+                let (rev, w) = client.store()?.current()?;
                 let mut runtime = axiom_runtime::WorldRuntime::new(w, rev, registry)?;
                 for _ in 0..ticks {
                     runtime.step(&axiom_runtime::ActionMap::default());
@@ -783,7 +1000,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
                 cli.connect.is_none(),
                 "narrative-check requires a local content database"
             );
-            let (_, w) = store.as_ref().unwrap().current()?;
+            let (_, w) = client.store()?.current()?;
             print(&axiom_runtime::narrative::analyze(&w, budget)?, cli.pretty)?;
             return Ok(());
         }
@@ -842,19 +1059,18 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             // revision that was both validated and simulated.
             let (mut result, snapshot) =
                 if ticks > 0 && cli.connect.is_none() && cli.request_id.is_none() {
-                    let local = store.as_ref().unwrap();
+                    let local = client.store()?;
                     let (rev, w) = local.current()?;
                     (local.verify_world(rev, &w)?, Some((rev, w)))
                 } else {
-                    (dispatch(Request::Verify {})?, None)
+                    (client.dispatch(Request::Verify {})?, None)
                 };
             if let Some(runs) = measure {
                 ensure!(
                     cli.connect.is_none(),
                     "load measurement requires a local database"
                 );
-                let load =
-                    axiom_runtime::measure::load_profile(store.as_ref().unwrap(), &registry, runs)?;
+                let load = axiom_runtime::measure::load_profile(client.store()?, &registry, runs)?;
                 // The profile re-reads the database: a commit in between would make it about
                 // another revision than the one verified.
                 ensure!(
@@ -872,7 +1088,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
                 );
                 let (rev, w) = match snapshot {
                     Some(snapshot) => snapshot,
-                    None => store.as_ref().unwrap().current()?,
+                    None => client.store()?.current()?,
                 };
                 let mut runtime = axiom_runtime::WorldRuntime::new(w, rev, registry)?;
                 let start = std::time::Instant::now();
@@ -892,7 +1108,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             );
             let raw = axiom_core::read_bounded_string(&file, 1_048_576, "scenario")?;
             let scenario = serde_json::from_str(&raw)?;
-            let (rev, w) = store.as_ref().unwrap().current()?;
+            let (rev, w) = client.store()?.current()?;
             print(
                 &axiom_runtime::scenario::run_with_saves(
                     w,
@@ -919,7 +1135,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             })],
         },
         Command::Export { file } => {
-            let result = dispatch(Request::Query {
+            let result = client.dispatch(Request::Query {
                 scope: Scope::World,
                 limit: None,
             })?;
@@ -947,7 +1163,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
                     )),
                     Line::Complete => match std::str::from_utf8(&line) {
                         Ok(text) if text.trim().is_empty() => continue,
-                        Ok(text) => parse_request(text).and_then(&mut dispatch),
+                        Ok(text) => parse_request(text).and_then(|req| client.dispatch(req)),
                         Err(_) => Err(anyhow::anyhow!("request line is not valid UTF-8")),
                     },
                 };
@@ -961,12 +1177,79 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
         }
         Command::Play { .. }
         | Command::Editor { .. }
+        | Command::Snapshot { .. }
+        | Command::InspectGlb { .. }
         | Command::Package { .. }
         | Command::AnimationInspect { .. }
         | Command::AnimationDemo { .. }
         | Command::AnimationRetarget { .. } => unreachable!(),
     };
-    print(&dispatch(request)?, cli.pretty)
+    print(&client.dispatch(request)?, cli.pretty)
+}
+/// Lazy local-store / remote-bridge dispatcher for CLI commands.
+///
+/// Opens the SQLite `Store` lazily so a fresh CLI process replaying a committed durable
+/// `Request::Execute` receipt (`--request-id` or an `execute` RPC envelope) answers directly from
+/// WAL via [`Store::try_replay_durable_receipt`] without running DDL or acquiring `BEGIN IMMEDIATE`.
+struct CliClient {
+    connect: Option<String>,
+    request_id: Option<String>,
+    runtime_session: Option<String>,
+    db: PathBuf,
+    pack: Option<PathBuf>,
+    registry: axiom_core::Registry,
+    store: Option<Store>,
+}
+impl CliClient {
+    fn store(&mut self) -> Result<&mut Store> {
+        if self.store.is_none() {
+            // The initial world (default: the content/fps package) is only loaded for a new
+            // database, so `schema`/`query` on an existing one never depend on that package.
+            let mut opened = Store::open_lazy(&self.db, self.registry.clone(), || {
+                initial(self.pack.as_deref(), &self.registry)
+            })?;
+            // The CLI is how agents author (people use the editor).
+            opened.set_author(Some(axiom_core::Author::Agent));
+            self.store = Some(opened);
+        }
+        Ok(self.store.as_mut().unwrap())
+    }
+    fn dispatch(&mut self, request: Request) -> Result<serde_json::Value> {
+        let request = if let Some(id) = &self.request_id {
+            ensure!(
+                !matches!(request, Request::Execute { .. }),
+                "request already has an execute envelope"
+            );
+            Request::Execute {
+                request_id: id.clone(),
+                runtime_session: self.runtime_session.clone(),
+                request: Box::new(request),
+            }
+        } else {
+            request
+        };
+        if let Some(address) = &self.connect {
+            axiom_runtime::bridge::call(address, &request)
+        } else {
+            if self.store.is_none() {
+                if let Request::Execute {
+                    request_id,
+                    runtime_session,
+                    request: inner,
+                } = &request
+                {
+                    if runtime_session.is_none() {
+                        if let Some(replayed) =
+                            Store::try_replay_durable_receipt(&self.db, request_id, inner)?
+                        {
+                            return Ok(replayed);
+                        }
+                    }
+                }
+            }
+            self.store()?.execute(request)
+        }
+    }
 }
 /// The local answer to `schema` / `discover` of a registry-only topic (`None`: the command
 /// needs the world, e.g. `typed:ID`, or is not a schema read).
@@ -1145,5 +1428,88 @@ mod tests {
             assert!(line.capacity() <= 64, "buffer stays bounded");
         }
         assert_eq!(seen, ["ok", "<too long>", "next", "last"]);
+    }
+
+    #[test]
+    fn cli_client_replays_durable_receipt_without_opening_writable_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "axiom-cli-receipt-replay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("world.sqlite");
+        let registry = axiom_core::Registry::core();
+        let mut init = Store::open_with(&db, registry.clone(), World::empty("w")).unwrap();
+        let committed = init
+            .execute(Request::Execute {
+                request_id: "cli_undo_replay_1".into(),
+                runtime_session: None,
+                request: Box::new(Request::Undo {
+                    rev: 1,
+                    expected_rev: None,
+                }),
+            })
+            .unwrap();
+        drop(init);
+
+        // Fresh CLI process with `--request-id` replays directly via read-only WAL lookup without
+        // ever opening `Store` (so `store` remains `None` and zero `BEGIN IMMEDIATE` is acquired).
+        let mut client = CliClient {
+            connect: None,
+            request_id: Some("cli_undo_replay_1".into()),
+            runtime_session: None,
+            db: db.clone(),
+            pack: None,
+            registry: registry.clone(),
+            store: None,
+        };
+        let replayed = client
+            .dispatch(Request::Undo {
+                rev: 1,
+                expected_rev: None,
+            })
+            .unwrap();
+        assert_eq!(replayed, committed);
+        assert!(
+            client.store.is_none(),
+            "durable receipt replay must return without opening writable Store"
+        );
+        // Mismatched payload for the same receipt ID also rejects without opening writable Store.
+        assert!(client
+            .dispatch(Request::Undo {
+                rev: 2,
+                expected_rev: None,
+            })
+            .is_err());
+        assert!(client.store.is_none());
+
+        // Same fast path works when the `execute` envelope arrives via `rpc` (no `--request-id`).
+        let mut rpc_client = CliClient {
+            connect: None,
+            request_id: None,
+            runtime_session: None,
+            db: db.clone(),
+            pack: None,
+            registry,
+            store: None,
+        };
+        let rpc_replayed = rpc_client
+            .dispatch(Request::Execute {
+                request_id: "cli_undo_replay_1".into(),
+                runtime_session: None,
+                request: Box::new(Request::Undo {
+                    rev: 1,
+                    expected_rev: None,
+                }),
+            })
+            .unwrap();
+        assert_eq!(rpc_replayed, committed);
+        assert!(rpc_client.store.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

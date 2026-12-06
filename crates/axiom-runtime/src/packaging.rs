@@ -924,6 +924,50 @@ pub fn resolved_files(world: &Value) -> Vec<(String, String)> {
             }
         }
     }
+    if let Some(path) = world.pointer("/resources/render.environment/sky/path") {
+        add("/resources/render.environment/sky/path".into(), path);
+    }
+    if let Some(maps) = world
+        .pointer("/resources/render.lightmaps/maps")
+        .and_then(Value::as_object)
+    {
+        for (id, map) in maps {
+            add(
+                format!("/resources/render.lightmaps/maps/{}/path", esc(id)),
+                &map["path"],
+            );
+        }
+    }
+    if let Some(scenes) = world.pointer("/scenes").and_then(Value::as_array) {
+        for (idx, scene) in scenes.iter().enumerate() {
+            if let Some(path) = scene.pointer("/environment/sky/path") {
+                add(format!("/scenes/{idx}/environment/sky/path"), path);
+            }
+        }
+    }
+    if let Some(prefabs) = world.pointer("/prefabs").and_then(Value::as_object) {
+        for (id, prefab) in prefabs {
+            if let Some(path) = prefab.pointer("/components/render.reflection_probe/source/path") {
+                add(
+                    format!(
+                        "/prefabs/{}/components/render.reflection_probe/source/path",
+                        esc(id)
+                    ),
+                    path,
+                );
+            }
+        }
+    }
+    if let Some(entities) = world.pointer("/entities").and_then(Value::as_array) {
+        for (idx, entity) in entities.iter().enumerate() {
+            if let Some(path) = entity.pointer("/components/render.reflection_probe/source/path") {
+                add(
+                    format!("/entities/{idx}/components/render.reflection_probe/source/path"),
+                    path,
+                );
+            }
+        }
+    }
     found
 }
 
@@ -1349,6 +1393,24 @@ pub fn inside_repo(out: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lightmap atlases are files the game reads: listed as referenced, checked to be inside.
+    #[test]
+    fn resolved_files_include_lightmap_atlases() {
+        let world = json!({"resources": {"render.lightmaps": {"maps": {
+            "room": {"path": "D:/pack/lightmaps/room.hdr"},
+            "a/b": {"path": "D:/pack/lightmaps/hall.png"}
+        }}}});
+        let files = resolved_files(&world);
+        assert!(files.contains(&(
+            "/resources/render.lightmaps/maps/room/path".into(),
+            "D:/pack/lightmaps/room.hdr".into()
+        )));
+        assert!(files.contains(&(
+            "/resources/render.lightmaps/maps/a~1b/path".into(),
+            "D:/pack/lightmaps/hall.png".into()
+        )));
+    }
 
     #[test]
     fn exclude_patterns_match_directories_extensions_and_paths() {

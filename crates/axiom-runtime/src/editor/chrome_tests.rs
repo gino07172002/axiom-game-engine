@@ -183,6 +183,8 @@ fn status_bar_shows_the_render_counters_and_switches_mode() {
         draw_calls: 7,
         triangles: 1_234_567,
         ui_draw_calls: 3,
+        local_lights_culled: 0,
+        local_lights_dropped: 0,
     };
     h.editor.gpu_alloc = Some(256 * 1024 * 1024);
     let out = h.frame();

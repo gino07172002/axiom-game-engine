@@ -1,14 +1,26 @@
 @group(2) @binding(0) var<uniform> material_surface: SurfaceMaterial;
+@group(2) @binding(1) var axiom_tex0: texture_2d<f32>;
+@group(2) @binding(2) var axiom_tex1: texture_2d<f32>;
+@group(2) @binding(3) var axiom_tex2: texture_2d<f32>;
+@group(2) @binding(4) var axiom_tex3: texture_2d<f32>;
+@group(2) @binding(5) var axiom_tex_sampler: sampler;
 
 @fragment fn fs_surface(v: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let uv = mesh_uv_slot(v.uv, v.uv1, d.uv_base, d.uv_rot0.x, 0u);
     let n = normalize(v.normal) * select(-1.0, 1.0, front);
+    let t_raw = v.tangent.xyz - n * dot(n, v.tangent.xyz);
+    let t_dir = select(vec3<f32>(1.0, 0.0, 0.0), normalize(t_raw), length(t_raw) > 1e-5);
     let light = g.suns[0].direction_shadow.xyz;
-    let color = mesh_decal(textureSample(base, base_sampler, v.uv) * d.color, v.uv, v.world, n)
+    let color = mesh_decal(textureSample(base, base_sampler, uv) * d.color, uv, v.world, n)
         * material_surface.tint;
-    let result = surface(SurfaceInput(color, v.world, n, v.uv,
+    let result = surface(SurfaceInput(color, v.world, n, uv,
         normalize(g.eye_time.xyz - v.world), g.eye_time.w, max(dot(n, light), 0.0),
-        mesh_shadow(v.world), material_surface.params));
+        mesh_shadow(v.world), material_surface.params, vec4<f32>(t_dir, v.tangent.w), v.uv1));
     let inherit = material_surface.alpha.x < 0.0;
-    return surface_alpha(result, select(material_surface.alpha.x, d.params.x, inherit),
-        select(material_surface.alpha.y, d.params.y, inherit));
+    return surface_alpha(
+        result,
+        select(material_surface.alpha.x, d.params.x, inherit),
+        select(material_surface.alpha.y, d.params.y, inherit),
+        material_surface.alpha.z,
+    );
 }

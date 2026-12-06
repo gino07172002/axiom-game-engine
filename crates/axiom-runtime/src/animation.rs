@@ -1388,6 +1388,9 @@ impl RuntimeSystem for AnimationSystem {
                             crate::mesh_style::bone_global(&p.asset.skeleton, &p.pose, b)
                         })
                     }),
+                    cast_shadow: true,
+                    static_geometry: false,
+                    lightmap: None,
                 });
             }
             if p.config.debug_skeleton {

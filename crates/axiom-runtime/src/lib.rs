@@ -26,10 +26,13 @@ pub mod geometry;
 pub mod gpu_timing;
 pub mod hdr;
 pub mod hdr_build;
+pub mod ibl;
 mod input;
+pub mod inspect_glb;
 pub mod interact;
 pub mod jobs;
 pub mod lighting;
+pub mod lightmap;
 pub mod measure;
 mod mesh_render;
 pub mod mesh_style;
@@ -52,7 +55,10 @@ pub mod shader;
 mod shader_gpu;
 pub mod shadow_local;
 pub mod showcase;
+pub mod snapshot;
 pub mod spatial_audio;
+pub mod ssao;
+pub mod static_mesh;
 pub mod trigger;
 pub mod tween;
 pub mod ui;
@@ -77,6 +83,7 @@ pub fn installed_registry() -> world::RuntimeRegistry {
     combat::register(&mut r);
     rhythm::register(&mut r);
     geometry::register(&mut r);
+    static_mesh::register(&mut r);
     fsm::register(&mut r);
     trigger::register(&mut r);
     interact::register(&mut r);
@@ -91,6 +98,8 @@ pub fn installed_registry() -> world::RuntimeRegistry {
     postfx::register(&mut r);
     showcase::register(&mut r);
     shader::register(&mut r.authoring);
+    r.authoring.package_resolvers.push(ibl::resolve_package);
     editor::register_topics(&mut r.authoring);
+    r.authoring.verify_warnings.push(ui::verify_font_glyphs);
     r
 }

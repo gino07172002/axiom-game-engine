@@ -116,6 +116,7 @@ impl Store {
             let version = value["schema_version"].as_u64();
             let w = registry.decode(value)?;
             w.compile(&registry)?;
+            crate::light::validate_stored_env_paths_with_registry(&w, &registry)?;
             if version != Some(2) {
                 tx.execute(
                     "INSERT INTO revisions(world,reason) VALUES (?1,'migrate:1->2')",
@@ -775,6 +776,11 @@ impl Store {
                     }
                     Scope::Resources => json!({"rev":rev,"resources":w.resources}),
                     Scope::Systems => json!({"rev":rev,"systems":c.schedule}),
+                    Scope::Parts => {
+                        let all = c.tagged_parts(None);
+                        let cap = limit.unwrap_or(128).min(512);
+                        json!({"rev":rev,"total":all.len(),"parts":all.into_iter().take(cap).collect::<Vec<_>>()})
+                    }
                     Scope::Behavior => {
                         json!({"rev":rev,"behaviors":w.resources.iter().filter(|(id,_)|id.ends_with(".behavior")||id.as_str()=="behavior.program"||id.as_str()=="narrative.graph").collect::<std::collections::BTreeMap<_,_>>()})
                     }
@@ -833,6 +839,7 @@ impl Store {
             .context("revision not found")?;
         let world = registry.decode(serde_json::from_str(&raw)?)?;
         world.compile(registry)?;
+        crate::light::validate_undo_env_paths_with_registry(&world, registry)?;
         tx.execute(
             "INSERT INTO revisions(world,reason,author) VALUES (?1,?2,?3)",
             params![
@@ -1016,6 +1023,65 @@ impl Store {
         )?;
         Ok((rev, registry.decode(serde_json::from_str(&raw)?)?))
     }
+    /// Returns `true` if `request_id` already has a durable receipt in `request_receipts`
+    /// (O(1) primary-key lookup so interactive consoles never prevalidate removed packages before
+    /// replaying a durable receipt).
+    pub fn has_durable_receipt(&self, id: &str) -> bool {
+        self.connection
+            .query_row(
+                "SELECT 1 FROM request_receipts WHERE request_id=?1",
+                [id],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Fast read-only WAL lookup for an already-committed durable `Request::Execute` receipt
+    /// without opening a writable `Store`, running schema DDL, or acquiring `BEGIN IMMEDIATE`.
+    /// Supports both filesystem paths and SQLite `file:` URIs (matching `Connection::open`).
+    /// Returns `Ok(Some(response))` on an identical receipt replay, `Err(idempotency_conflict)`
+    /// if the receipt exists with a different payload, and `Ok(None)` when the database does not
+    /// exist yet, has no `request_receipts` table, or has no receipt for `id`.
+    pub fn try_replay_durable_receipt(
+        path: impl AsRef<Path>,
+        id: &str,
+        request: &Request,
+    ) -> Result<Option<Value>> {
+        crate::retry::validate_id(id)?;
+        if !matches!(request, Request::Apply { .. } | Request::Undo { .. }) {
+            return Ok(None);
+        }
+        let Some(open_path) = read_only_uri_path(path.as_ref()) else {
+            return Ok(None);
+        };
+        let Ok(connection) = Connection::open_with_flags(
+            open_path.as_ref(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            return Ok(None);
+        };
+        let _ = connection.busy_timeout(Duration::from_secs(3));
+        let row = match connection
+            .query_row(
+                "SELECT payload,response FROM request_receipts WHERE request_id=?1",
+                [id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+        {
+            Ok(Some(row)) => row,
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        let payload = serde_json::to_string(request)?;
+        ensure_same(id, &row.0, &payload)?;
+        Ok(Some(serde_json::from_str(&row.1)?))
+    }
+
     fn execute_once(&mut self, id: &str, request: Request) -> Result<Value> {
         crate::retry::validate_id(id)?;
         ensure!(
@@ -1023,6 +1089,21 @@ impl Store {
             "durable execute supports apply and undo; runtime operations require a live session"
         );
         let payload = serde_json::to_string(&request)?;
+        // Fast read-only WAL lookup BEFORE acquiring `BEGIN IMMEDIATE` (write lock): durable
+        // receipts are immutable once committed, so an identical replay (or conflict check)
+        // returns immediately without stalling on an unrelated writer's write transaction.
+        if let Some((old, response)) = self
+            .connection
+            .query_row(
+                "SELECT payload,response FROM request_receipts WHERE request_id=?1",
+                [id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            ensure_same(id, &old, &payload)?;
+            return Ok(serde_json::from_str(&response)?);
+        }
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1075,6 +1156,105 @@ impl Store {
         Ok(result)
     }
 }
+fn uri_percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            break;
+        }
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                let octet = ((h << 4) | l) as u8;
+                // Match SQLite's `sqlite3ParseUri`: `%00` terminates the current name/value.
+                if octet == 0 {
+                    break;
+                }
+                out.push(octet);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn read_only_uri_path(path: &Path) -> Option<std::borrow::Cow<'_, Path>> {
+    const RO: u32 = 0x01;
+    const RW: u32 = 0x02;
+    const CREATE: u32 = 0x04;
+    const MEMORY: u32 = 0x80;
+
+    let Some(s) = path.to_str() else {
+        return Some(std::borrow::Cow::Borrowed(path));
+    };
+    let Some(rest) = s.strip_prefix("file:") else {
+        return Some(std::borrow::Cow::Borrowed(path));
+    };
+    let (without_frag, frag) = match rest.split_once('#') {
+        Some((before, after)) => (before, Some(after)),
+        None => (rest, None),
+    };
+    let Some((base, query)) = without_frag.split_once('?') else {
+        return Some(std::borrow::Cow::Borrowed(path));
+    };
+    // Simulate `sqlite3ParseUri` (`mode=` access-limit transitions starting from `Connection::open`'s
+    // `RW | CREATE`): reject any URI that escalates past a lowered limit (e.g. `mode=rw&mode=rwc`
+    // or `mode=ro&mode=rw`) by returning `None` so read-only replay never accepts a URI that normal
+    // `Connection::open` rejects, and rewrite valid `mode=rw`/`mode=rwc` to `mode=ro` (preserving
+    // last-wins precedence over earlier `mode=memory`).
+    let mut limit_flags: u32 = RW | CREATE;
+    let mut rewritten = Vec::new();
+    for p in query.split('&') {
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = p.split_once('=') {
+            let dk = uri_percent_decode(k);
+            let dv = uri_percent_decode(v);
+            if dk == "mode" {
+                let mode = match dv.as_str() {
+                    "ro" => RO,
+                    "rw" => RW,
+                    "rwc" => RW | CREATE,
+                    "memory" => MEMORY,
+                    _ => {
+                        rewritten.push(p);
+                        continue;
+                    }
+                };
+                if (mode & !MEMORY) > limit_flags {
+                    return None;
+                }
+                limit_flags = mode;
+                if matches!(dv.as_str(), "rw" | "rwc") {
+                    rewritten.push("mode=ro");
+                } else {
+                    rewritten.push(p);
+                }
+                continue;
+            }
+        }
+        rewritten.push(p);
+    }
+    let mut out = format!("file:{base}");
+    if !rewritten.is_empty() {
+        out.push('?');
+        out.push_str(&rewritten.join("&"));
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    Some(std::borrow::Cow::Owned(std::path::PathBuf::from(out)))
+}
+
 fn ensure_same(id: &str, a: &str, b: &str) -> Result<()> {
     if a != b {
         return Err(Diagnostic::error(

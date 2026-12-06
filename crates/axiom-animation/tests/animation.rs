@@ -35,6 +35,8 @@ fn asset(s: CompiledSkeleton) -> Asset {
             position: Vec3::new(1., 1., 0.),
             normal: Vec3::Z,
             uv: Vec2::ZERO,
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv1: Vec2::ZERO,
             joints: [0, 1, 0, 0],
             weights: [0.5, 0.5, 0., 0.],
             sdef: None,
@@ -51,12 +53,14 @@ fn asset(s: CompiledSkeleton) -> Asset {
             double_sided: false,
             alpha: AlphaMode::Opaque,
             groups: vec![],
+            pbr: Default::default(),
         }],
         textures: vec![],
         clips: vec![],
         diagnostics: vec![],
         humanoid: None,
         morphs: Default::default(),
+        has_skin: true,
     }
 }
 fn near(a: Vec3, b: Vec3) {
@@ -396,4 +400,392 @@ fn malformed_assets_fail_recoverably_and_clip_queries_stay_compact() {
     )
     .unwrap();
     assert!(serde_json::to_vec(&a.summary()).unwrap().len() < 4096);
+}
+
+#[test]
+fn gltf_pbr_emissive_unlit_uv_transform_and_generated_tangents() {
+    // Build a minimal valid binary GLB (single unskinned triangle with TEXCOORD_0, TEXCOORD_1,
+    // KHR_materials_unlit, KHR_materials_emissive_strength, emissiveFactor, no TANGENT).
+    let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let normals: [[f32; 3]; 3] = [[0.0, 0.0, 1.0]; 3];
+    let uv0: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+    let uv1: [[f32; 2]; 3] = [[0.1, 0.2], [0.8, 0.2], [0.1, 0.9]];
+    let indices: [u16; 3] = [0, 1, 2];
+    let mut bin = Vec::new();
+    let push_f32s = |buf: &mut Vec<u8>, xs: &[f32]| {
+        let off = buf.len();
+        for f in xs {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        (off, buf.len() - off)
+    };
+    let (p_off, p_len) = push_f32s(&mut bin, positions.as_flattened());
+    let (n_off, n_len) = push_f32s(&mut bin, normals.as_flattened());
+    let (u0_off, u0_len) = push_f32s(&mut bin, uv0.as_flattened());
+    let (u1_off, u1_len) = push_f32s(&mut bin, uv1.as_flattened());
+    let i_off = bin.len();
+    for idx in indices {
+        bin.extend_from_slice(&idx.to_le_bytes());
+    }
+    let i_len = bin.len() - i_off;
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let json_val = serde_json::json!({
+        "asset": { "version": "2.0" },
+        "extensionsUsed": ["KHR_materials_unlit", "KHR_materials_emissive_strength"],
+        "scene": 0,
+        "scenes": [{ "nodes": [0] }],
+        "nodes": [{ "name": "neon_sign", "mesh": 0 }],
+        "meshes": [{
+            "name": "sign",
+            "primitives": [{
+                "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TEXCOORD_1": 3 },
+                "indices": 4,
+                "material": 0
+            }]
+        }],
+        "materials": [{
+            "name": "neon",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.9, 0.2, 0.6, 1.0],
+                "metallicFactor": 0.25,
+                "roughnessFactor": 0.4
+            },
+            "emissiveFactor": [1.0, 0.3, 0.8],
+            "extensions": {
+                "KHR_materials_unlit": {},
+                "KHR_materials_emissive_strength": { "emissiveStrength": 3.5 }
+            }
+        }],
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": p_off, "byteLength": p_len },
+            { "buffer": 0, "byteOffset": n_off, "byteLength": n_len },
+            { "buffer": 0, "byteOffset": u0_off, "byteLength": u0_len },
+            { "buffer": 0, "byteOffset": u1_off, "byteLength": u1_len },
+            { "buffer": 0, "byteOffset": i_off, "byteLength": i_len }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] },
+            { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2" },
+            { "bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC2" },
+            { "bufferView": 4, "componentType": 5123, "count": 3, "type": "SCALAR" }
+        ]
+    });
+    let load = |json_val: &serde_json::Value| {
+        let mut json_bytes = serde_json::to_vec(json_val).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        let path = std::env::temp_dir().join(format!("axiom-pbr-{}.glb", std::process::id()));
+        std::fs::write(&path, &glb).unwrap();
+        let asset = import::load(&path, &Default::default()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        asset
+    };
+    let asset = load(&json_val);
+    // Without TEXCOORD_1 the importer copies UV0 and records that UV1 was not authored.
+    let mut no_uv1 = json_val.clone();
+    no_uv1["meshes"][0]["primitives"][0]["attributes"]
+        .as_object_mut()
+        .unwrap()
+        .remove("TEXCOORD_1");
+    let copied = load(&no_uv1);
+    assert!(!copied.materials[0].pbr.has_uv1);
+    assert_eq!(copied.vertices[0].uv1, copied.vertices[0].uv);
+
+    assert!(!asset.has_skin, "static GLB must report has_skin == false");
+    assert_eq!(asset.materials.len(), 1);
+    let pbr = &asset.materials[0].pbr;
+    assert!(pbr.unlit);
+    assert!(pbr.has_uv1);
+    assert!((pbr.emissive_strength - 3.5).abs() < 1e-4);
+    assert!((pbr.emissive_factor[0] - 1.0).abs() < 1e-4);
+    assert!(pbr.has_pbr_factors);
+    assert!((pbr.metallic_factor - 0.25).abs() < 1e-4);
+    assert!((pbr.roughness_factor - 0.4).abs() < 1e-4);
+    assert_eq!(asset.vertices.len(), 3);
+    assert!((asset.vertices[0].uv1.x - 0.1).abs() < 1e-4);
+    // Auto-generated tangent along +X for triangle in XY plane with UV aligned to XY.
+    let t = asset.vertices[0].tangent;
+    assert!(t.iter().all(|v| v.is_finite()));
+    assert!((t[0] - 1.0).abs() < 1e-3 && t[3].abs() > 0.5, "{t:?}");
+}
+
+#[test]
+fn gltf_per_texture_uv_sets_and_independent_transforms() {
+    // 1x1 white PNG encoded inline so texture slots resolve cleanly.
+    let mut png_bytes = Vec::new();
+    {
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 255, 255, 255]));
+        let mut cursor = std::io::Cursor::new(&mut png_bytes);
+        img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+    }
+    let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let normals: [[f32; 3]; 3] = [[0.0, 0.0, 1.0]; 3];
+    let uv0: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+    let uv1: [[f32; 2]; 3] = [[0.2, 0.2], [0.8, 0.2], [0.2, 0.8]];
+    let indices: [u16; 3] = [0, 1, 2];
+    let mut bin = Vec::new();
+    let push_f32s = |buf: &mut Vec<u8>, xs: &[f32]| {
+        let off = buf.len();
+        for f in xs {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        (off, buf.len() - off)
+    };
+    let (p_off, p_len) = push_f32s(&mut bin, positions.as_flattened());
+    let (n_off, n_len) = push_f32s(&mut bin, normals.as_flattened());
+    let (u0_off, u0_len) = push_f32s(&mut bin, uv0.as_flattened());
+    let (u1_off, u1_len) = push_f32s(&mut bin, uv1.as_flattened());
+    let i_off = bin.len();
+    for idx in indices {
+        bin.extend_from_slice(&idx.to_le_bytes());
+    }
+    let i_len = bin.len() - i_off;
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let img_off = bin.len();
+    bin.extend_from_slice(&png_bytes);
+    let img_len = bin.len() - img_off;
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let json_val = serde_json::json!({
+        "asset": { "version": "2.0" },
+        "extensionsUsed": ["KHR_texture_transform"],
+        "scene": 0,
+        "scenes": [{ "nodes": [0] }],
+        "nodes": [{ "name": "panel", "mesh": 0 }],
+        "images": [{ "bufferView": 5, "mimeType": "image/png" }],
+        "textures": [{ "source": 0 }],
+        "meshes": [{
+            "name": "panel",
+            "primitives": [{
+                "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TEXCOORD_1": 3 },
+                "indices": 4,
+                "material": 0
+            }]
+        }],
+        "materials": [{
+            "name": "multi_uv",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {
+                    "index": 0,
+                    "texCoord": 0,
+                    "extensions": { "KHR_texture_transform": { "offset": [0.1, 0.2], "scale": [2.0, 3.0] } }
+                },
+                "metallicRoughnessTexture": {
+                    "index": 0,
+                    "texCoord": 0,
+                    "extensions": { "KHR_texture_transform": { "scale": [5.0, 5.0] } }
+                }
+            },
+            "normalTexture": {
+                "index": 0,
+                "texCoord": 0,
+                "extensions": { "KHR_texture_transform": { "scale": [4.0, 4.0], "rotation": 0.5 } }
+            },
+            "occlusionTexture": {
+                "index": 0,
+                "texCoord": 1,
+                "extensions": { "KHR_texture_transform": { "offset": [0.25, 0.0] } }
+            },
+            "emissiveTexture": {
+                "index": 0,
+                "texCoord": 0,
+                "extensions": { "KHR_texture_transform": { "texCoord": 1, "scale": [0.5, 0.5] } }
+            },
+            "emissiveFactor": [1.0, 1.0, 1.0]
+        }],
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": p_off, "byteLength": p_len },
+            { "buffer": 0, "byteOffset": n_off, "byteLength": n_len },
+            { "buffer": 0, "byteOffset": u0_off, "byteLength": u0_len },
+            { "buffer": 0, "byteOffset": u1_off, "byteLength": u1_len },
+            { "buffer": 0, "byteOffset": i_off, "byteLength": i_len },
+            { "buffer": 0, "byteOffset": img_off, "byteLength": img_len }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] },
+            { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2" },
+            { "bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC2" },
+            { "bufferView": 4, "componentType": 5123, "count": 3, "type": "SCALAR" }
+        ]
+    });
+    let mut json_bytes = serde_json::to_vec(&json_val).unwrap();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+
+    let path = std::env::temp_dir().join(format!("axiom-multi-uv-{}.glb", std::process::id()));
+    std::fs::write(&path, &glb).unwrap();
+    let asset = import::load(&path, &Default::default()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    let pbr = &asset.materials[0].pbr;
+    assert!(pbr.any_uv_transform());
+    assert!(pbr.uses_uv1());
+    assert_eq!(pbr.uv_transform.tex_coord, 0);
+    assert!((pbr.uv_transform.scale[0] - 2.0).abs() < 1e-4);
+    assert!((pbr.uv_normal.scale[0] - 4.0).abs() < 1e-4);
+    assert!((pbr.uv_normal.rotation - 0.5).abs() < 1e-4);
+    assert!((pbr.uv_mr.scale[0] - 5.0).abs() < 1e-4);
+    assert_eq!(pbr.uv_ao.tex_coord, 1);
+    assert!((pbr.uv_ao.offset[0] - 0.25).abs() < 1e-4);
+    assert_eq!(pbr.uv_emissive.tex_coord, 1);
+    assert!((pbr.uv_emissive.scale[0] - 0.5).abs() < 1e-4);
+}
+
+#[test]
+fn gltf_malformed_raw_texture_transform_is_rejected() {
+    let mut png_bytes = Vec::new();
+    {
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([128, 128, 255, 255]));
+        let mut cursor = std::io::Cursor::new(&mut png_bytes);
+        img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+    }
+    let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let normals: [[f32; 3]; 3] = [[0.0, 0.0, 1.0]; 3];
+    let uv0: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+    let indices: [u16; 3] = [0, 1, 2];
+    let mut bin = Vec::new();
+    let p_off = bin.len();
+    for p in positions {
+        for v in p {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let p_len = bin.len() - p_off;
+    let n_off = bin.len();
+    for n in normals {
+        for v in n {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let n_len = bin.len() - n_off;
+    let u0_off = bin.len();
+    for u in uv0 {
+        for v in u {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let u0_len = bin.len() - u0_off;
+    let i_off = bin.len();
+    for i in indices {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    let i_len = bin.len() - i_off;
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let img_off = bin.len();
+    bin.extend_from_slice(&png_bytes);
+    let img_len = bin.len() - img_off;
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+
+    let bad_cases = [
+        ("non_object", serde_json::json!(123)),
+        ("short_offset", serde_json::json!({ "offset": [0.5] })),
+        ("bad_scale", serde_json::json!({ "scale": ["x", 1.0] })),
+        (
+            "u64_wrap_texcoord",
+            serde_json::json!({ "texCoord": 4294967296u64 }),
+        ),
+    ];
+    for (tag, bad_ext) in bad_cases {
+        let json_val = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["KHR_texture_transform"],
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "panel", "mesh": 0 }],
+            "images": [{ "bufferView": 4, "mimeType": "image/png" }],
+            "textures": [{ "source": 0 }],
+            "meshes": [{
+                "name": "panel",
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 },
+                    "indices": 3,
+                    "material": 0
+                }]
+            }],
+            "materials": [{
+                "name": "bad_mat",
+                "normalTexture": {
+                    "index": 0,
+                    "texCoord": 0,
+                    "extensions": { "KHR_texture_transform": bad_ext }
+                }
+            }],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": p_off, "byteLength": p_len },
+                { "buffer": 0, "byteOffset": n_off, "byteLength": n_len },
+                { "buffer": 0, "byteOffset": u0_off, "byteLength": u0_len },
+                { "buffer": 0, "byteOffset": i_off, "byteLength": i_len },
+                { "buffer": 0, "byteOffset": img_off, "byteLength": img_len }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] },
+                { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2" },
+                { "bufferView": 3, "componentType": 5123, "count": 3, "type": "SCALAR" }
+            ]
+        });
+        let mut json_bytes = serde_json::to_vec(&json_val).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let path =
+            std::env::temp_dir().join(format!("axiom-bad-xform-{tag}-{}.glb", std::process::id()));
+        std::fs::write(&path, &glb).unwrap();
+        let res = import::load(&path, &Default::default());
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            res.is_err(),
+            "malformed normalTexture KHR_texture_transform ({tag}) must be rejected"
+        );
+    }
 }

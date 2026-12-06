@@ -103,3 +103,107 @@ pub fn gameplay_schema() -> Value {
     ));
     json!({"$schema":"https://json-schema.org/draft/2020-12/schema","$defs":{"operand":operand,"condition":condition,"action":{"oneOf":actions},"choice":choice,"node":node,"graph":graph,"command":command,"batch_command":plain},"$ref":"#/$defs/graph","description":"Graph resource schema. Shared condition/action/command schemas are available through $defs. Runtime also validates types, references and budgets."})
 }
+
+/// Unity URP / Engine concept mapping for AI agents transitioning from Unity terminology.
+pub fn unity_mapping() -> Value {
+    json!({
+        "description": "Maps Unity / URP terminology and workflows to Axiom Engine equivalents, plus workarounds for unsupported features.",
+        "entries": [
+            {
+                "unity": "MeshFilter + MeshRenderer (static GLB/FBX)",
+                "axiom": "render.static_mesh component + render.mesh_library resource",
+                "notes": "First-class static GLB/glTF mesh without animation.player quota or CPU skinning; supports multi-submesh, static AABB frustum culling, shadows, PBR textures, and hot reload even when nodes change."
+            },
+            {
+                "unity": "Primitive meshes (Cube / Sphere / Plane / Torus)",
+                "axiom": "render.mesh (instanced box parts, supports optional part tags) or render.geometry (sphere | plane | torus)",
+                "notes": "Use render.mesh for blockout walls/props with semantic part tags; use render.geometry for smooth procedural primitives."
+            },
+            {
+                "unity": "SkinnedMeshRenderer + Animator",
+                "axiom": "animation.player + animation.library (+ animation.animator / animation.spring / animation.look_at)",
+                "notes": "Up to 64 active skinned players. Never put static architectural GLBs into animation.player; use render.static_mesh instead."
+            },
+            {
+                "unity": "URP Lit Material (BaseMap, BumpMap/Normal, MetallicGlossMap, OcclusionMap, EmissionMap, Tiling/Offset)",
+                "axiom": "glTF 2.0 PBR textures on render.static_mesh / animation.player + optional render.surface scalar override",
+                "notes": "Supports baseColorTexture, normalTexture (with TANGENT or auto-computed tangents), metallicRoughnessTexture, occlusionTexture, emissiveTexture + emissiveFactor + KHR_materials_emissive_strength, KHR_materials_unlit, KHR_texture_transform (offset/scale/rotation), and TEXCOORD_1 (UV1)."
+            },
+            {
+                "unity": "URP Unlit / Emissive Glow + Bloom",
+                "axiom": "glTF KHR_materials_unlit or emissiveFactor / emissiveTexture / KHR_materials_emissive_strength, or render.mesh emission, with render.environment.post.bloom",
+                "notes": "Emissive output > 1.0 drives HDR bloom directly."
+            },
+            {
+                "unity": "ShaderGraph / Custom HLSL Shader",
+                "axiom": "render.shaders resource + render.material component",
+                "notes": "Provide fn surface(s: SurfaceInput) -> vec4<f32> and optional fn vertex_offset(p, n, uv, time, params) -> vec3<f32>. Supports 4 float params, up to 4 custom texture slots via axiom_sample_tex0..3(uv), s.tangent, and s.uv1."
+            },
+            {
+                "unity": "Toon / Anime Cel Shader + Inverted-Hull Outline + Decal Projector",
+                "axiom": "render.toon + render.outline + render.decal",
+                "notes": "Attach alongside render.static_mesh, render.geometry, or animation.player."
+            },
+            {
+                "unity": "Directional / Point / Spot / Area Light",
+                "axiom": "render.light component",
+                "notes": "GPU packs up to 4 directional lights and top 32 frustum-culled, distance/influence-prioritized local lights per frame (up to 128 authored local lights per active scene, 256 per world). Shadow casters: Sun 0 + up to 2 spots + 1 point cube."
+            },
+            {
+                "unity": "Lighting Settings (Skybox, Ambient Trilight, Fog, PostProcess Volume)",
+                "axiom": "render.environment (world default) + Scene.environment (per-scene override) + render.set_environment runtime action + postfx.volume",
+                "notes": "Ambient supports color, gradient (Unity Trilight), and sky irradiance. Switching scenes automatically applies Scene.environment and Scene.shadow_extent; render.set_environment supports smooth cross-fade."
+            },
+            {
+                "unity": "Reflection Probe / HDRI Skybox / Image-Based Lighting (IBL)",
+                "axiom": "render.reflection_probe component + Sky::Equirectangular (render.environment.sky mode: 'equirectangular') + render.bake_probes action",
+                "notes": "Supports up to 8 active GPU reflection probes (box-projected parallax correction, smooth blend_distance falloff, priority sorting, split-sum GGX specular prefilter + diffuse irradiance) sourced from live 6-face HDR scene capture ('scene'), '.hdr'/'.png' equirectangular maps ('equirectangular'), or analytic trilight ('gradient'). Equirectangular HDRI skies also provide automatic global IBL."
+            },
+            {
+                "unity": "Screen Space Ambient Occlusion (URP SSAO Renderer Feature)",
+                "axiom": "render.environment.post.ssao {intensity, radius, bias, power} (or ACL: post ssao on|off)",
+                "notes": "Depth-based horizon/hemisphere SSAO with edge-preserving normal reconstruction and separable cross-bilateral depth blur. Works in both LDR and HDR pipelines, perspective and orthographic cameras, and split-screen viewports; runs on opaque geometry before transparents, VFX, bloom, and tone mapping."
+            },
+            {
+                "unity": "Baked Lightmap (Mixed lights, Baked Indirect; LightmapSettings.lightmaps, MeshRenderer.lightmapIndex / lightmapScaleOffset)",
+                "axiom": "render.lightmaps resource (atlases) + render.lightmap component {map, scale_offset, intensity}",
+                "notes": "Atlases are baked outside the engine (Blender Cycles, UV1 = glTF TEXCOORD_1) and declared by the content package. The atlas replaces ambient / IBL diffuse; direct, local and specular light stay dynamic. Steps, budget and diagnostics: discover lightmaps."
+            },
+            {
+                "unity": "Light Probe (baked SH for dynamic objects)",
+                "axiom": "not_supported_yet",
+                "workaround": "render.reflection_probe diffuse_intensity bounce, per-scene render.environment ambient, render.environment.post.ssao, local point/spot lights."
+            },
+            {
+                "unity": "Scene / SceneManager.LoadScene",
+                "axiom": "world.scenes (with active flag, optional environment and shadow_extent) + behavior 'scene' action",
+                "notes": "Light budgets are scene-aware: inactive scenes do not consume active light budgets."
+            },
+            {
+                "unity": "Camera / Cinemachine / Scene View inspection",
+                "axiom": "render.camera + camera.follow + core camera.override action + CLI 'axiom snapshot --camera-script' + 'axiom inspect-glb'",
+                "notes": "Use camera.override {eye, target, fov} to place a review camera in any game, 'axiom snapshot --camera-script' for single-startup multi-angle PNG capture, and 'axiom inspect-glb' for standalone GLB turntable + coplanar z-fighting analysis."
+            },
+            {
+                "unity": "NavMesh / NavMeshObstacle / OffMeshLink / Area Volumes",
+                "axiom": "nav.grid + nav.agent + nav.blocker + nav.walkable_surfaces + nav.zones + nav.waypoints + nav.areas",
+                "notes": "Declare stairs/ramps/elevated floors in nav.walkable_surfaces, named 3D room volumes in nav.zones, multi-floor waypoint graphs in nav.waypoints, and per-area bounds/3D obstacles in nav.areas."
+            },
+            {
+                "unity": "Box/Sphere/Capsule Collider & Trigger vs MeshCollider",
+                "axiom": "physics.collider (box | capsule | sphere) + physics.body + trigger.zone",
+                "notes": "MeshCollider and Terrain Heightmap are not supported yet; approximate with compound boxes/obstacles and nav.walkable_surfaces ramps/floors."
+            },
+            {
+                "unity": "ScriptableObject / Large Data Configs",
+                "axiom": "world.resources entries + rule call {\"$resource\": \"resource.id\"} reference",
+                "notes": "Rule call inline args are capped at 16 KiB; store large configs in world.resources and reference them via $resource or typed resources."
+            },
+            {
+                "unity": "Scene View Wireframe / Gizmos / Debug.DrawLine",
+                "axiom": "core debug.overlay action, F2 (shading: lit/normals/uv_checker/wireframe), F3 (colliders/walkable/zones), F4 (light ranges), and snapshot shot debug_overlay",
+                "notes": "Renders 3D depth-tested gizmo overlays and surface inspection modes in play, editor, and headless snapshots."
+            }
+        ]
+    })
+}

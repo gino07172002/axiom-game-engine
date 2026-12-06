@@ -67,7 +67,10 @@ pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
     );
     for extension in doc.extensions_required() {
         ensure!(
-            extension == "KHR_materials_unlit",
+            matches!(
+                extension,
+                "KHR_materials_unlit" | "KHR_materials_emissive_strength" | "KHR_texture_transform"
+            ),
             "required glTF extension is not supported: {extension}"
         );
     }
@@ -171,7 +174,7 @@ pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
     let mut vertices = vec![];
     let mut indices = vec![];
     let mut materials = vec![];
-    let mut diagnostics = vec![];
+    let diagnostics = vec![];
     let mut morphs = morph::Builder::default();
     // Node index -> the asset morph targets of its mesh (weight channels target nodes).
     let mut morph_nodes: BTreeMap<usize, Vec<u16>> = BTreeMap::new();
@@ -212,6 +215,11 @@ pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
                 let uv = reader
                     .read_tex_coords(0)
                     .map(|v| v.into_f32().collect::<Vec<_>>());
+                let uv1 = reader
+                    .read_tex_coords(1)
+                    .map(|v| v.into_f32().collect::<Vec<_>>());
+                let has_uv1 = uv1.is_some();
+                let tangents = reader.read_tangents().map(|v| v.collect::<Vec<_>>());
                 let js = reader
                     .read_joints(0)
                     .map(|v| v.into_u16().collect::<Vec<_>>());
@@ -227,9 +235,12 @@ pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
                 }
                 ensure!(
                     normals.as_ref().is_none_or(|v| v.len() == positions.len())
-                        && uv.as_ref().is_none_or(|v| v.len() == positions.len()),
+                        && uv.as_ref().is_none_or(|v| v.len() == positions.len())
+                        && uv1.as_ref().is_none_or(|v| v.len() == positions.len())
+                        && tangents.as_ref().is_none_or(|v| v.len() == positions.len()),
                     "vertex attribute count mismatch"
                 );
+                let reflected = coord.reflected()?;
                 let base = vertices.len() as u32;
                 for (i, p) in positions.iter().enumerate() {
                     let mut joints = [node.index(), 0, 0, 0];
@@ -252,6 +263,20 @@ pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
                             };
                         }
                     }
+                    let uv0 = uv.as_ref().map_or(Vec2::ZERO, |v| Vec2::from_array(v[i]));
+                    let uv1_val = uv1.as_ref().map_or(uv0, |v| Vec2::from_array(v[i]));
+                    let tangent = match &tangents {
+                        Some(ts) => {
+                            let t = ts[i];
+                            let dir = basis
+                                .transform_vector3(Vec3::new(t[0], t[1], t[2]))
+                                .normalize_or(Vec3::X);
+                            let handed = if t[3] < 0.0 { -1.0 } else { 1.0 };
+                            let w = if reflected { -handed } else { handed };
+                            [dir.x, dir.y, dir.z, w]
+                        }
+                        None => [1.0, 0.0, 0.0, 1.0],
+                    };
                     vertices.push(Vertex {
                         position: coord.point(Vec3::from_array(*p))?,
                         normal: basis
@@ -259,7 +284,9 @@ pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
                                 normals.as_ref().map_or(Vec3::Y, |v| Vec3::from_array(v[i])),
                             )
                             .normalize_or_zero(),
-                        uv: uv.as_ref().map_or(Vec2::ZERO, |v| Vec2::from_array(v[i])),
+                        uv: uv0,
+                        tangent,
+                        uv1: uv1_val,
                         joints,
                         weights,
                         sdef: None,
@@ -277,7 +304,7 @@ pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
                         && local.iter().all(|i| (*i as usize) < positions.len()),
                     "invalid mesh index buffer"
                 );
-                if coord.reflected()? {
+                if reflected {
                     for t in local.as_chunks_mut::<3>().0 {
                         t.swap(1, 2)
                     }
@@ -294,6 +321,12 @@ pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
                     for (i, n) in generated.iter().enumerate() {
                         vertices[base as usize + i].normal = n.try_normalize().unwrap_or(Vec3::Y);
                     }
+                }
+                if tangents.is_none() {
+                    compute_tangents(
+                        &mut vertices[base as usize..base as usize + positions.len()],
+                        &local,
+                    );
                 }
                 indices.extend(local.into_iter().map(|i| i + base));
                 for (j, (dp, dn, _)) in reader.read_morph_targets().enumerate() {
@@ -318,13 +351,197 @@ pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
                 }
                 let mat = primitive.material();
                 let pbr = mat.pbr_metallic_roughness();
-                let texture = pbr
-                    .base_color_texture()
-                    .map(|t| {
-                        ensure!(t.tex_coord() == 0, "base color requires TEXCOORD_0");
-                        Ok(t.texture().source().index())
-                    })
-                    .transpose()?;
+                let parse_info_uv =
+                    |info: &::gltf::texture::Info<'_>, slot: &str| -> Result<UvTransform> {
+                        let mut uv = UvTransform {
+                            tex_coord: info.tex_coord(),
+                            ..Default::default()
+                        };
+                        if let Some(x) = info.texture_transform() {
+                            uv.offset = x.offset();
+                            uv.scale = x.scale();
+                            uv.rotation = x.rotation();
+                            if let Some(tc) = x.tex_coord() {
+                                uv.tex_coord = tc;
+                            }
+                        }
+                        ensure!(
+                            uv.tex_coord <= 1,
+                            "{slot} requires TEXCOORD_0 or TEXCOORD_1 (got TEXCOORD_{})",
+                            uv.tex_coord
+                        );
+                        ensure!(
+                            uv.offset
+                                .iter()
+                                .chain(uv.scale.iter())
+                                .all(|v| v.is_finite())
+                                && uv.rotation.is_finite(),
+                            "{slot} has non-finite KHR_texture_transform"
+                        );
+                        Ok(uv)
+                    };
+                let parse_ext_uv = |base_tc: u32,
+                                    ext: Option<&serde_json::Value>,
+                                    slot: &str|
+                 -> Result<UvTransform> {
+                    let mut uv = UvTransform {
+                        tex_coord: base_tc,
+                        ..Default::default()
+                    };
+                    if let Some(ext_val) = ext {
+                        let obj = ext_val.as_object().with_context(|| {
+                            format!("{slot} KHR_texture_transform must be a JSON object")
+                        })?;
+                        if let Some(raw_off) = obj.get("offset") {
+                            let arr = raw_off.as_array().with_context(|| {
+                                format!("{slot} KHR_texture_transform.offset must be an array")
+                            })?;
+                            ensure!(
+                                arr.len() == 2,
+                                "{slot} KHR_texture_transform.offset must have 2 elements"
+                            );
+                            uv.offset = [
+                                arr[0].as_f64().with_context(|| {
+                                    format!(
+                                        "{slot} KHR_texture_transform.offset[0] must be a number"
+                                    )
+                                })? as f32,
+                                arr[1].as_f64().with_context(|| {
+                                    format!(
+                                        "{slot} KHR_texture_transform.offset[1] must be a number"
+                                    )
+                                })? as f32,
+                            ];
+                        }
+                        if let Some(raw_scale) = obj.get("scale") {
+                            let arr = raw_scale.as_array().with_context(|| {
+                                format!("{slot} KHR_texture_transform.scale must be an array")
+                            })?;
+                            ensure!(
+                                arr.len() == 2,
+                                "{slot} KHR_texture_transform.scale must have 2 elements"
+                            );
+                            uv.scale = [
+                                arr[0].as_f64().with_context(|| {
+                                    format!(
+                                        "{slot} KHR_texture_transform.scale[0] must be a number"
+                                    )
+                                })? as f32,
+                                arr[1].as_f64().with_context(|| {
+                                    format!(
+                                        "{slot} KHR_texture_transform.scale[1] must be a number"
+                                    )
+                                })? as f32,
+                            ];
+                        }
+                        if let Some(raw_rot) = obj.get("rotation") {
+                            let rot = raw_rot.as_f64().with_context(|| {
+                                format!("{slot} KHR_texture_transform.rotation must be a number")
+                            })?;
+                            uv.rotation = rot as f32;
+                        }
+                        if let Some(raw_tc) = obj.get("texCoord") {
+                            let tc = raw_tc.as_u64().with_context(|| {
+                                format!(
+                                    "{slot} KHR_texture_transform.texCoord must be a non-negative integer"
+                                )
+                            })?;
+                            ensure!(
+                                tc <= 1,
+                                "{slot} requires TEXCOORD_0 or TEXCOORD_1 (got TEXCOORD_{tc})"
+                            );
+                            uv.tex_coord = tc as u32;
+                        }
+                    }
+                    ensure!(
+                        uv.tex_coord <= 1,
+                        "{slot} requires TEXCOORD_0 or TEXCOORD_1 (got TEXCOORD_{})",
+                        uv.tex_coord
+                    );
+                    ensure!(
+                        uv.offset
+                            .iter()
+                            .chain(uv.scale.iter())
+                            .all(|v| v.is_finite())
+                            && uv.rotation.is_finite(),
+                        "{slot} has non-finite KHR_texture_transform"
+                    );
+                    Ok(uv)
+                };
+                let base_tex = pbr.base_color_texture();
+                let (texture, uv_transform) = match &base_tex {
+                    Some(t) => (
+                        Some(t.texture().source().index()),
+                        parse_info_uv(t, "base color")?,
+                    ),
+                    None => (None, UvTransform::default()),
+                };
+                let normal_tex = mat.normal_texture();
+                let (normal_texture, uv_normal) = match &normal_tex {
+                    Some(t) => (
+                        Some(t.texture().source().index()),
+                        parse_ext_uv(
+                            t.tex_coord(),
+                            t.extension_value("KHR_texture_transform"),
+                            "normal texture",
+                        )?,
+                    ),
+                    None => (None, UvTransform::default()),
+                };
+                let normal_scale = normal_tex
+                    .as_ref()
+                    .map_or(1.0, |t| t.scale())
+                    .clamp(0.0, 4.0);
+                let mr_tex = pbr.metallic_roughness_texture();
+                let (metallic_roughness_texture, uv_mr) = match &mr_tex {
+                    Some(t) => (
+                        Some(t.texture().source().index()),
+                        parse_info_uv(t, "metallicRoughness texture")?,
+                    ),
+                    None => (None, UvTransform::default()),
+                };
+                let occ_tex = mat.occlusion_texture();
+                let (occlusion_texture, uv_ao) = match &occ_tex {
+                    Some(t) => (
+                        Some(t.texture().source().index()),
+                        parse_ext_uv(
+                            t.tex_coord(),
+                            t.extension_value("KHR_texture_transform"),
+                            "occlusion texture",
+                        )?,
+                    ),
+                    None => (None, UvTransform::default()),
+                };
+                let occlusion_strength = occ_tex
+                    .as_ref()
+                    .map_or(1.0, |t| t.strength())
+                    .clamp(0.0, 1.0);
+                let em_tex = mat.emissive_texture();
+                let (emissive_texture, uv_emissive) = match &em_tex {
+                    Some(t) => (
+                        Some(t.texture().source().index()),
+                        parse_info_uv(t, "emissive texture")?,
+                    ),
+                    None => (None, UvTransform::default()),
+                };
+                let emissive_factor = mat.emissive_factor();
+                let emissive_strength = mat.emissive_strength().unwrap_or(1.0).clamp(0.0, 100.0);
+                let unlit = mat.unlit();
+                let raw_metallic = pbr.metallic_factor().clamp(0.0, 1.0);
+                let raw_roughness = pbr.roughness_factor().clamp(0.0, 1.0);
+                // Bare glTFs omitting pbrMetallicRoughness default to (metallic=1, roughness=1);
+                // treat that un-authored default with no PBR textures as matte legacy so old
+                // fixtures do not unexpectedly turn metallic.
+                let has_pbr_factors = metallic_roughness_texture.is_some()
+                    || normal_texture.is_some()
+                    || occlusion_texture.is_some()
+                    || raw_metallic < 0.999
+                    || raw_roughness < 0.999;
+                let (metallic_factor, roughness_factor) = if has_pbr_factors {
+                    (raw_metallic, raw_roughness)
+                } else {
+                    (0.0, 1.0)
+                };
                 let alpha = match mat.alpha_mode() {
                     ::gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
                     ::gltf::material::AlphaMode::Mask => {
@@ -342,6 +559,26 @@ pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
                     double_sided: mat.double_sided(),
                     alpha,
                     groups: part_groups(&[mesh.name(), mat.name(), node.name()]),
+                    pbr: PbrMaterial {
+                        metallic_factor,
+                        roughness_factor,
+                        has_pbr_factors,
+                        normal_texture,
+                        normal_scale,
+                        metallic_roughness_texture,
+                        occlusion_texture,
+                        occlusion_strength,
+                        emissive_texture,
+                        emissive_factor,
+                        emissive_strength,
+                        unlit,
+                        uv_transform,
+                        uv_normal,
+                        uv_mr,
+                        uv_ao,
+                        uv_emissive,
+                        has_uv1,
+                    },
                 });
             }
         }
@@ -478,16 +715,7 @@ pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
             morphs: morph_tracks,
         });
     }
-    if doc.materials().any(|m| {
-        m.normal_texture().is_some()
-            || m.occlusion_texture().is_some()
-            || m.emissive_texture().is_some()
-            || m.pbr_metallic_roughness()
-                .metallic_roughness_texture()
-                .is_some()
-    }) {
-        diagnostics.push("Renderer uses base color/alpha and diffuse lighting; normal, metallic, occlusion and emissive maps are not rendered".into());
-    }
+    let has_skin = doc.skins().next().is_some();
     Ok(Asset {
         key: String::new(),
         skeleton,
@@ -499,7 +727,56 @@ pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
         diagnostics,
         humanoid: None,
         morphs,
+        has_skin,
     })
+}
+
+/// Generates area-weighted smooth vertex tangents with Gram-Schmidt orthogonalization and
+/// bitangent handedness (`w = ±1`) when a glTF primitive does not author `TANGENT`.
+fn compute_tangents(verts: &mut [Vertex], indices: &[u32]) {
+    let mut tan1 = vec![Vec3::ZERO; verts.len()];
+    let mut tan2 = vec![Vec3::ZERO; verts.len()];
+    for tri in indices.as_chunks::<3>().0 {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let p0 = verts[i0].position;
+        let p1 = verts[i1].position;
+        let p2 = verts[i2].position;
+        let uv0 = verts[i0].uv;
+        let uv1 = verts[i1].uv;
+        let uv2 = verts[i2].uv;
+        let e1 = p1 - p0;
+        let e2 = p2 - p0;
+        let du1 = uv1.x - uv0.x;
+        let dv1 = uv1.y - uv0.y;
+        let du2 = uv2.x - uv0.x;
+        let dv2 = uv2.y - uv0.y;
+        let det = du1 * dv2 - du2 * dv1;
+        if det.abs() > 1e-8 {
+            let inv = 1.0 / det;
+            let sdir = (e1 * dv2 - e2 * dv1) * inv;
+            let tdir = (e2 * du1 - e1 * du2) * inv;
+            if sdir.is_finite() && tdir.is_finite() {
+                for &idx in &[i0, i1, i2] {
+                    tan1[idx] += sdir;
+                    tan2[idx] += tdir;
+                }
+            }
+        }
+    }
+    for (i, v) in verts.iter_mut().enumerate() {
+        let n = v.normal.try_normalize().unwrap_or(Vec3::Y);
+        let t = tan1[i];
+        let ortho = (t - n * n.dot(t)).try_normalize().unwrap_or_else(|| {
+            let helper = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+            n.cross(helper).normalize_or(Vec3::X)
+        });
+        let w = if n.cross(ortho).dot(tan2[i]) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        v.tangent = [ortho.x, ortho.y, ortho.z, w];
+    }
 }
 
 /// Registers the morph targets of `mesh` as instanced by `node` (names from the
@@ -646,7 +923,9 @@ fn check_accessors(doc: &::gltf::Document, buffers: &[Vec<u8>]) -> Result<()> {
             for (semantic, a) in p.attributes() {
                 match semantic {
                     S::Positions | S::Normals => expect(a, "POSITION/NORMAL", D::Vec3, FLOAT)?,
+                    S::Tangents => expect(a, "TANGENT", D::Vec4, FLOAT)?,
                     S::TexCoords(0) => expect(a, "TEXCOORD_0", D::Vec2, &[T::U8, T::U16, T::F32])?,
+                    S::TexCoords(1) => expect(a, "TEXCOORD_1", D::Vec2, &[T::U8, T::U16, T::F32])?,
                     S::Joints(0) => expect(a, "JOINTS_0", D::Vec4, &[T::U8, T::U16])?,
                     S::Weights(0) => expect(a, "WEIGHTS_0", D::Vec4, &[T::U8, T::U16, T::F32])?,
                     _ => {}

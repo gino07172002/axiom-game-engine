@@ -21,17 +21,31 @@ pub const SCENE_WGSL: &str = concat!(
     include_str!("lighting.wgsl"),
     include_str!("shadow.wgsl"),
     include_str!("shadow_local.wgsl"),
+    include_str!("ibl.wgsl"),
     include_str!("scene.wgsl")
 );
 pub const MESH_WGSL: &str = concat!(
     include_str!("lighting.wgsl"),
     include_str!("shadow.wgsl"),
     include_str!("shadow_local.wgsl"),
+    include_str!("ibl.wgsl"),
+    include_str!("lightmap.wgsl"),
+    include_str!("mesh.wgsl")
+);
+/// The mesh module custom surface materials extend: their `@group(2)` is the material group,
+/// so the lightmap atlas is a stub.
+pub const MESH_SURFACE_WGSL: &str = concat!(
+    include_str!("lighting.wgsl"),
+    include_str!("shadow.wgsl"),
+    include_str!("shadow_local.wgsl"),
+    include_str!("ibl.wgsl"),
+    include_str!("lightmap_none.wgsl"),
     include_str!("mesh.wgsl")
 );
 pub const VFX_DRAW_WGSL: &str = concat!(
     include_str!("lighting.wgsl"),
     include_str!("shadow_local_none.wgsl"),
+    include_str!("ibl_none.wgsl"),
     include_str!("vfx_draw.wgsl")
 );
 
@@ -63,6 +77,7 @@ pub struct GpuSun {
 pub const SKY_NONE: f32 = 0.0;
 pub const SKY_GRADIENT: f32 = 1.0;
 pub const SKY_PROCEDURAL: f32 = 2.0;
+pub const SKY_EQUIRECT: f32 = 3.0;
 
 /// The authored sky reduced to what the shader evaluates (`axiom_sky` in lighting.wgsl; the
 /// same formula as [`SkyParams::radiance`]). Procedural colours depend only on the sun
@@ -155,6 +170,17 @@ impl SkyParams {
                     sun_color,
                 }
             }
+            Some(Sky::Equirectangular { intensity, .. }) => SkyParams {
+                mode: SKY_EQUIRECT,
+                // Neutral fallback trilight when sampled on CPU; GPU uses the prefiltered
+                // equirectangular sky cubemap in slot 8 (`ibl.sky_info.x > 0.5`).
+                zenith: [0.35, 0.42, 0.52],
+                horizon: [0.45, 0.46, 0.48],
+                ground: [0.18, 0.17, 0.16],
+                shape: 1.0,
+                scale: *intensity,
+                ..Self::NONE
+            },
         }
     }
 
@@ -241,6 +267,8 @@ pub struct PackedLighting {
     pub local_count: usize,
     /// Local lights that did not fit the 32 GPU slots.
     pub dropped: usize,
+    /// Local lights culled because their influence sphere lay completely outside all view frustums.
+    pub culled_frustum: usize,
     pub suns: [GpuSun; GPU_SUNS],
     pub sun_count: usize,
     /// Sun 0 renders and samples the shadow map.
@@ -289,8 +317,47 @@ pub fn sun_light_vp(toward: Vec3, extent: f32) -> Mat4 {
         * Mat4::look_at_rh(toward * 95.0, Vec3::ZERO, up)
 }
 
+/// [`sun_light_vp`] centred on `center` instead of the origin. The centre is snapped to
+/// whole shadow-map texels in light space, so a moving centre does not make shadow edges
+/// shimmer.
+pub fn sun_light_vp_at(toward: Vec3, extent: f32, center: Vec3, texels: u32) -> Mat4 {
+    let up = if toward.y.abs() > 0.99 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    let view = Mat4::look_at_rh(toward * 95.0, Vec3::ZERO, up);
+    let texel = (2.0 * extent) / texels.max(1) as f32;
+    let local = view.transform_point3(center);
+    let snapped = Vec3::new(
+        (local.x / texel).round() * texel,
+        (local.y / texel).round() * texel,
+        local.z,
+    );
+    let center = view.inverse().transform_point3(snapped);
+    Mat4::orthographic_rh(-extent, extent, -extent, extent, 1.0, 190.0)
+        * Mat4::look_at_rh(center + toward * 95.0, center, up)
+}
+
+/// Sun shadow map resolution (the depth target in `render.rs`).
+pub const SUN_SHADOW_TEXELS: u32 = 2048;
+
+fn sphere_in_frustum(planes: &[glam::Vec4; 6], center: Vec3, radius: f32) -> bool {
+    for p in planes {
+        if p.x * center.x + p.y * center.y + p.z * center.z + p.w < -radius {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn pack(frame: &RenderFrame) -> PackedLighting {
+    pack_with_texels(frame, SUN_SHADOW_TEXELS)
+}
+
+pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting {
     let extent = frame.settings.shadow_extent;
+    let texels = sun_texels.clamp(256, 8192);
     let mut suns = [GpuSun::zeroed(); GPU_SUNS];
     let directional: Vec<_> = frame
         .scene_lights
@@ -306,7 +373,11 @@ pub fn pack(frame: &RenderFrame) -> PackedLighting {
             color: [r, g, b, 1.0],
             specular: [1.0; 4],
         };
-        (1, true, legacy_light_vp(extent))
+        let vp = match frame.shadow_center {
+            Some(c) => sun_light_vp_at(toward, extent, c, texels),
+            None => legacy_light_vp(extent),
+        };
+        (1, true, vp)
     } else {
         for (out, l) in suns.iter_mut().zip(&directional) {
             let toward = -l.direction;
@@ -322,87 +393,187 @@ pub fn pack(frame: &RenderFrame) -> PackedLighting {
         (
             directional.len(),
             shadow,
-            sun_light_vp(-directional[0].direction, extent),
+            match frame.shadow_center {
+                Some(c) => sun_light_vp_at(-directional[0].direction, extent, c, texels),
+                None => sun_light_vp(-directional[0].direction, extent),
+            },
         )
     };
 
     let mut locals = [GpuLocalLight::zeroed(); GPU_LOCAL_LIGHTS];
     let local_shadows = crate::shadow_local::plan(&frame.scene_lights);
-    let authored_locals = frame
-        .scene_lights
+    let view_frustums: Vec<[glam::Vec4; 6]> = frame
+        .views
         .iter()
-        .enumerate()
-        .filter(|(_, l)| l.light.kind != LightKind::Directional)
-        .map(|(i, s)| {
-            let l = &s.light;
-            let (kind, mut params) = match l.kind {
-                LightKind::Spot => {
-                    let cone = l.spot.expect("validated spot");
-                    let outer = (cone.outer_degrees.to_radians() * 0.5).cos();
-                    // smoothstep needs inner > outer; equal angles become a hard edge.
-                    let inner = (cone.inner_degrees.to_radians() * 0.5)
-                        .cos()
-                        .max(outer + 1e-4);
-                    (KIND_SPOT, [inner, outer, 0.0, 0.0])
-                }
-                LightKind::Area => {
-                    let area = l.area.expect("validated area");
-                    let kind = match area.shape {
-                        AreaShape::Rect => KIND_RECT,
-                        AreaShape::Disk => KIND_DISK,
-                    };
-                    (kind, [0.0, 0.0, area.size[0] * 0.5, area.size[1] * 0.5])
-                }
-                _ => (KIND_POINT, [0.0; 4]),
-            };
-            // Spot / point casters: params.zw = (1 + first shadow face, texel size per meter).
-            if let Some([face, texel]) = local_shadows.params(i) {
-                params[2] = face;
-                params[3] = texel;
-            }
-            GpuLocalLight {
-                position_range: [
-                    s.position.x,
-                    s.position.y,
-                    s.position.z,
-                    l.range.unwrap_or(1.0),
-                ],
-                color_intensity: [l.color[0], l.color[1], l.color[2], l.intensity],
-                direction_kind: [s.direction.x, s.direction.y, s.direction.z, kind],
-                params,
-                axis: [
-                    s.right.x,
-                    s.right.y,
-                    s.right.z,
-                    l.source_radius.unwrap_or(0.0),
-                ],
-            }
-        });
-    let vfx = frame.lights.iter().map(|light| GpuLocalLight {
-        position_range: [
-            light.position.x,
-            light.position.y,
-            light.position.z,
-            light.radius,
-        ],
-        color_intensity: [
-            light.color[0],
-            light.color[1],
-            light.color[2],
-            light.intensity,
-        ],
-        direction_kind: [0.0, 0.0, 0.0, KIND_POINT],
-        params: [0.0; 4],
-        axis: [0.0; 4],
-    });
-    let mut total = 0;
-    for light in authored_locals.chain(vfx) {
-        if let Some(slot) = locals.get_mut(total) {
-            *slot = light;
+        .map(|v| crate::static_mesh::frustum_planes(v, 3.6))
+        .collect();
+    let camera_anchors: Vec<(Vec3, Vec3)> = frame
+        .views
+        .iter()
+        .map(|v| (v.eye, v.eye + v.forward * 4.0))
+        .collect();
+
+    struct Candidate {
+        gpu: GpuLocalLight,
+        order: usize,
+        casts_shadow: bool,
+        authored: bool,
+        priority: f32,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut culled_frustum = 0usize;
+    let mut order = 0usize;
+
+    let score_light = |pos: Vec3, range: f32, intensity: f32| -> f32 {
+        if camera_anchors.is_empty() {
+            return intensity * range * range;
         }
-        total += 1;
+        let min_d2 = camera_anchors
+            .iter()
+            .map(|&(eye, focus)| pos.distance_squared(eye).min(pos.distance_squared(focus)))
+            .fold(f32::INFINITY, f32::min);
+        (intensity.max(0.05) * range * range) / min_d2.max(0.25)
+    };
+
+    for (i, s) in frame.scene_lights.iter().enumerate() {
+        let l = &s.light;
+        if l.kind == LightKind::Directional {
+            continue;
+        }
+        let (kind, mut params) = match l.kind {
+            LightKind::Spot => {
+                let cone = l.spot.expect("validated spot");
+                let outer = (cone.outer_degrees.to_radians() * 0.5).cos();
+                // smoothstep needs inner > outer; equal angles become a hard edge.
+                let inner = (cone.inner_degrees.to_radians() * 0.5)
+                    .cos()
+                    .max(outer + 1e-4);
+                (KIND_SPOT, [inner, outer, 0.0, 0.0])
+            }
+            LightKind::Area => {
+                let area = l.area.expect("validated area");
+                let kind = match area.shape {
+                    AreaShape::Rect => KIND_RECT,
+                    AreaShape::Disk => KIND_DISK,
+                };
+                (kind, [0.0, 0.0, area.size[0] * 0.5, area.size[1] * 0.5])
+            }
+            _ => (KIND_POINT, [0.0; 4]),
+        };
+        let mut casts_shadow = false;
+        // Spot / point casters: params.zw = (1 + first shadow face, texel size per meter).
+        if let Some([face, texel]) = local_shadows.params(i) {
+            params[2] = face;
+            params[3] = texel;
+            casts_shadow = true;
+        }
+        let range = l.range.unwrap_or(1.0);
+        // Area lights have half-extents adding to their bounding sphere radius.
+        let cull_radius = range
+            + if l.kind == LightKind::Area {
+                params[2].max(params[3])
+            } else {
+                0.0
+            };
+        // Shadow casters use a 1.4x margin so lights just outside the screen that still throw
+        // shadows into view stay kept, while distant off-screen shadow casters don't waste slots.
+        let effective_radius = if casts_shadow {
+            cull_radius * 1.4
+        } else {
+            cull_radius
+        };
+        if !view_frustums.is_empty()
+            && !view_frustums
+                .iter()
+                .any(|fr| sphere_in_frustum(fr, s.position, effective_radius))
+        {
+            culled_frustum += 1;
+            continue;
+        }
+        let gpu = GpuLocalLight {
+            position_range: [s.position.x, s.position.y, s.position.z, range],
+            color_intensity: [l.color[0], l.color[1], l.color[2], l.intensity],
+            direction_kind: [s.direction.x, s.direction.y, s.direction.z, kind],
+            params,
+            axis: [
+                s.right.x,
+                s.right.y,
+                s.right.z,
+                l.source_radius.unwrap_or(0.0),
+            ],
+        };
+        candidates.push(Candidate {
+            gpu,
+            order,
+            casts_shadow,
+            authored: true,
+            priority: score_light(s.position, range, l.intensity),
+        });
+        order += 1;
+    }
+
+    for light in &frame.lights {
+        if !view_frustums.is_empty()
+            && !view_frustums
+                .iter()
+                .any(|fr| sphere_in_frustum(fr, light.position, light.radius))
+        {
+            culled_frustum += 1;
+            continue;
+        }
+        let gpu = GpuLocalLight {
+            position_range: [
+                light.position.x,
+                light.position.y,
+                light.position.z,
+                light.radius,
+            ],
+            color_intensity: [
+                light.color[0],
+                light.color[1],
+                light.color[2],
+                light.intensity,
+            ],
+            direction_kind: [0.0, 0.0, 0.0, KIND_POINT],
+            params: [0.0; 4],
+            axis: [0.0; 4],
+        };
+        candidates.push(Candidate {
+            gpu,
+            order,
+            casts_shadow: false,
+            authored: false,
+            priority: score_light(light.position, light.radius, light.intensity),
+        });
+        order += 1;
+    }
+
+    let total = candidates.len();
+    if total > GPU_LOCAL_LIGHTS && !camera_anchors.is_empty() {
+        // Priority-sort visible lights: shadow casters first, then highest intensity*range^2/dist^2,
+        // breaking ties by authored first and deterministic entity order.
+        candidates.sort_by(|a, b| {
+            b.casts_shadow
+                .cmp(&a.casts_shadow)
+                .then_with(|| {
+                    b.priority
+                        .partial_cmp(&a.priority)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| b.authored.cmp(&a.authored))
+                .then_with(|| a.order.cmp(&b.order))
+        });
+        candidates.truncate(GPU_LOCAL_LIGHTS);
+        // Restore deterministic authored order among the kept top-N lights.
+        candidates.sort_by_key(|c| c.order);
     }
     let local_count = total.min(GPU_LOCAL_LIGHTS);
+    for (slot, cand) in locals
+        .iter_mut()
+        .zip(candidates.into_iter().take(local_count))
+    {
+        *slot = cand.gpu;
+    }
 
     let env = &frame.environment;
     let authored =
@@ -438,6 +609,7 @@ pub fn pack(frame: &RenderFrame) -> PackedLighting {
         locals,
         local_count,
         dropped: total - local_count,
+        culled_frustum,
         suns,
         sun_count,
         shadow,
@@ -457,6 +629,139 @@ pub fn pack(frame: &RenderFrame) -> PackedLighting {
         sky: sky_params,
         local_shadows,
     }
+}
+
+/// Packs up to `GPU_LOCAL_LIGHTS` (32) local lights around a 360° probe capture `center`
+/// without main-camera frustum culling, so reflections capture lamps behind the camera too.
+pub fn pack_local_lights_for_point(
+    frame: &RenderFrame,
+    local_shadows: &crate::shadow_local::LocalShadowPlan,
+    center: Vec3,
+    far: f32,
+) -> ([GpuLocalLight; GPU_LOCAL_LIGHTS], usize) {
+    struct Cand {
+        gpu: GpuLocalLight,
+        order: usize,
+        casts_shadow: bool,
+        authored: bool,
+        priority: f32,
+    }
+    let mut cands = Vec::new();
+    let mut order = 0usize;
+    let corner_far = far * 1.732_050_8; // sqrt(3) * far reaches 90-degree capture frustum corners
+    let score = |pos: Vec3, range: f32, intensity: f32| -> f32 {
+        let d2 = pos.distance_squared(center).max(0.25);
+        (intensity.max(0.05) * range * range) / d2
+    };
+    for (i, s) in frame.scene_lights.iter().enumerate() {
+        let l = &s.light;
+        if l.kind == LightKind::Directional {
+            continue;
+        }
+        let (kind, mut params) = match l.kind {
+            LightKind::Spot => {
+                let cone = l.spot.expect("validated spot");
+                let outer = (cone.outer_degrees.to_radians() * 0.5).cos();
+                let inner = (cone.inner_degrees.to_radians() * 0.5)
+                    .cos()
+                    .max(outer + 1e-4);
+                (KIND_SPOT, [inner, outer, 0.0, 0.0])
+            }
+            LightKind::Area => {
+                let area = l.area.expect("validated area");
+                let kind = match area.shape {
+                    AreaShape::Rect => KIND_RECT,
+                    AreaShape::Disk => KIND_DISK,
+                };
+                (kind, [0.0, 0.0, area.size[0] * 0.5, area.size[1] * 0.5])
+            }
+            _ => (KIND_POINT, [0.0; 4]),
+        };
+        let mut casts_shadow = false;
+        if let Some([face, texel]) = local_shadows.params(i) {
+            params[2] = face;
+            params[3] = texel;
+            casts_shadow = true;
+        }
+        let range = l.range.unwrap_or(1.0);
+        let extra = if l.kind == LightKind::Area {
+            params[2].max(params[3])
+        } else {
+            0.0
+        };
+        if s.position.distance(center) > corner_far + range + extra {
+            continue;
+        }
+        cands.push(Cand {
+            gpu: GpuLocalLight {
+                position_range: [s.position.x, s.position.y, s.position.z, range],
+                color_intensity: [l.color[0], l.color[1], l.color[2], l.intensity],
+                direction_kind: [s.direction.x, s.direction.y, s.direction.z, kind],
+                params,
+                axis: [
+                    s.right.x,
+                    s.right.y,
+                    s.right.z,
+                    l.source_radius.unwrap_or(0.0),
+                ],
+            },
+            order,
+            casts_shadow,
+            authored: true,
+            priority: score(s.position, range, l.intensity),
+        });
+        order += 1;
+    }
+    for light in &frame.lights {
+        if light.position.distance(center) > corner_far + light.radius {
+            continue;
+        }
+        cands.push(Cand {
+            gpu: GpuLocalLight {
+                position_range: [
+                    light.position.x,
+                    light.position.y,
+                    light.position.z,
+                    light.radius,
+                ],
+                color_intensity: [
+                    light.color[0],
+                    light.color[1],
+                    light.color[2],
+                    light.intensity,
+                ],
+                direction_kind: [0.0, 0.0, 0.0, KIND_POINT],
+                params: [0.0; 4],
+                axis: [0.0; 4],
+            },
+            order,
+            casts_shadow: false,
+            authored: false,
+            priority: score(light.position, light.radius, light.intensity),
+        });
+        order += 1;
+    }
+    if cands.len() > GPU_LOCAL_LIGHTS {
+        cands.sort_by(|a, b| {
+            b.casts_shadow
+                .cmp(&a.casts_shadow)
+                .then_with(|| {
+                    b.priority
+                        .partial_cmp(&a.priority)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| b.authored.cmp(&a.authored))
+                .then_with(|| a.order.cmp(&b.order))
+        });
+        cands.truncate(GPU_LOCAL_LIGHTS);
+        cands.sort_by_key(|c| c.order);
+    }
+    let count = cands.len().min(GPU_LOCAL_LIGHTS);
+    let mut locals = [GpuLocalLight::zeroed(); GPU_LOCAL_LIGHTS];
+    for (slot, cand) in locals.iter_mut().zip(cands.into_iter().take(count)) {
+        *slot = cand.gpu;
+    }
+    (locals, count)
 }
 
 #[cfg(test)]
@@ -481,6 +786,15 @@ mod tests {
             scene_lights: vec![],
             environment: RenderEnvironment::default(),
             postfx: vec![],
+            shadow_center: None,
+            debug_overlay: Default::default(),
+            debug_lines: vec![],
+            probes: vec![],
+            declared_env_images: Default::default(),
+            lightmap_ptrs: Default::default(),
+            world_rev: 0,
+            world_instance_id: 0,
+            probe_bake_epoch: 0,
         }
     }
     fn light(id: &str, v: serde_json::Value, position: Vec3, direction: Vec3) -> SceneLight {
@@ -854,5 +1168,63 @@ mod tests {
         assert!((p.sky.sun_toward - Vec3::new(0.0, 1.0, 1.0).normalize()).length() < 1e-5);
         assert_eq!(p.sky.sun_color, [2.0, 1.8, 1.6]);
         assert!(p.authored);
+    }
+
+    #[test]
+    fn frustum_culls_behind_camera_and_sorts_by_distance_priority() {
+        let mut f = frame();
+        f.views.push(crate::presentation::RenderView {
+            id: "cam".into(),
+            eye: Vec3::new(0.0, 2.0, 10.0),
+            forward: -Vec3::Z,
+            up: Vec3::Y,
+            camera: axiom_core::Camera::perspective(),
+            instances: vec![],
+        });
+        // 5 lights behind the camera (z = 40, range = 3 -> completely behind camera).
+        for i in 0..5 {
+            f.scene_lights.push(light(
+                &format!("behind/{i}"),
+                json!({"kind":"point","range":3.0,"intensity":5.0}),
+                Vec3::new(i as f32, 2.0, 40.0),
+                -Vec3::Z,
+            ));
+        }
+        // 35 far lights in front (z = -60) + 2 very close bright lights (z = 4).
+        for i in 0..35 {
+            f.scene_lights.push(light(
+                &format!("far/{i}"),
+                json!({"kind":"point","range":4.0,"intensity":1.0}),
+                Vec3::new((i as f32 - 17.0) * 0.5, 2.0, -60.0),
+                -Vec3::Z,
+            ));
+        }
+        f.scene_lights.push(light(
+            "near/a",
+            json!({"kind":"point","range":6.0,"intensity":3.0}),
+            Vec3::new(-1.0, 2.0, 4.0),
+            -Vec3::Z,
+        ));
+        f.scene_lights.push(light(
+            "near/b",
+            json!({"kind":"point","range":6.0,"intensity":3.0}),
+            Vec3::new(1.0, 2.0, 4.0),
+            -Vec3::Z,
+        ));
+        let p = pack(&f);
+        assert_eq!(p.culled_frustum, 5);
+        assert_eq!(p.local_count, 32);
+        assert_eq!(p.dropped, 5);
+        // Both nearby lights MUST be kept ahead of the far ones!
+        let has_near_a = p.locals[..32].iter().any(|l| {
+            (l.position_range[0] + 1.0).abs() < 1e-4 && (l.position_range[2] - 4.0).abs() < 1e-4
+        });
+        let has_near_b = p.locals[..32].iter().any(|l| {
+            (l.position_range[0] - 1.0).abs() < 1e-4 && (l.position_range[2] - 4.0).abs() < 1e-4
+        });
+        assert!(
+            has_near_a && has_near_b,
+            "nearby lights must survive priority sorting"
+        );
     }
 }

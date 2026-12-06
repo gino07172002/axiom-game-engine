@@ -76,7 +76,8 @@ pub fn deform_scratch(
             (v.position, v.normal)
         };
         let sdef = v.sdef.filter(|_| rigid && matches!(mode, Skinning::Auto));
-        let (position, normal) = if let Some(d) = sdef {
+        let base_t = Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
+        let (position, normal, tangent_xyz) = if let Some(d) = sdef {
             let a = v.joints[0];
             let b = v.joints[1];
             let w = v.weights[0];
@@ -94,6 +95,7 @@ pub fn deform_scratch(
                     + matrices[a].transform_point3(r0) * w
                     + matrices[b].transform_point3(r1) * (1. - w),
                 q * base_normal,
+                q * base_t,
             )
         } else if rigid
             && (matches!(mode, Skinning::DualQuaternion)
@@ -119,26 +121,41 @@ pub fn deform_scratch(
             let d = dual / length;
             let d = d - q * q.dot(d);
             let translation = (d * q.conjugate()).xyz() * 2.;
-            (q * base + translation, q * base_normal)
+            (q * base + translation, q * base_normal, q * base_t)
         } else {
             let mut p = Vec3::ZERO;
             let mut n = Vec3::ZERO;
+            let mut t = Vec3::ZERO;
             for (&j, w) in v.joints.iter().zip(v.weights) {
                 if w > 0. {
                     p += matrices[j].transform_point3(base) * w;
                     n += normals[j].transform_vector3(base_normal) * w;
+                    t += matrices[j].transform_vector3(base_t) * w;
                 }
             }
-            (p, n)
+            (p, n, t)
         };
         ensure!(
             position.is_finite() && normal.is_finite(),
             "non-finite deformed vertex"
         );
+        let n_unit = normal.try_normalize().unwrap_or(Vec3::Y);
+        let t_ortho = (tangent_xyz - n_unit * n_unit.dot(tangent_xyz))
+            .try_normalize()
+            .unwrap_or_else(|| {
+                let fallback = if n_unit.y.abs() < 0.9 {
+                    Vec3::Y
+                } else {
+                    Vec3::X
+                };
+                n_unit.cross(fallback).normalize_or(Vec3::X)
+            });
         out.push(SkinnedVertex {
             position,
-            normal: normal.try_normalize().unwrap_or(Vec3::Y),
+            normal: n_unit,
             uv: v.uv,
+            tangent: [t_ortho.x, t_ortho.y, t_ortho.z, v.tangent[3]],
+            uv1: v.uv1,
         });
     }
     Ok(out)

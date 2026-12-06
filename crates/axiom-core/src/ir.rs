@@ -191,6 +191,8 @@ impl World {
             let camera = decode::<Camera>(&c, "render.camera")?;
             let light = decode::<crate::light::RenderLight>(&c, "render.light")?;
             let surface = decode::<crate::light::RenderSurface>(&c, "render.surface")?;
+            let reflection_probe =
+                decode::<crate::light::RenderReflectionProbe>(&c, "render.reflection_probe")?;
             let trigger = decode::<crate::trigger::TriggerZone>(&c, "trigger.zone")?;
             let path = decode::<crate::path::PathSpline>(&c, "path.spline")?;
             let follow = decode::<crate::path::PathFollow>(&c, "path.follow")?;
@@ -208,6 +210,7 @@ impl World {
                 (mesh.is_none()
                     && camera.is_none()
                     && light.is_none()
+                    && reflection_probe.is_none()
                     && trigger.is_none()
                     && path.is_none()
                     && follow.is_none()
@@ -241,6 +244,7 @@ impl World {
                 camera,
                 light,
                 surface,
+                reflection_probe,
                 trigger,
                 path,
                 follow,
@@ -256,12 +260,6 @@ impl World {
                 motion,
             });
         }
-        crate::light::validate_budget(
-            entities
-                .iter()
-                .filter_map(|e: &CompiledEntity| e.light.as_ref().map(|l| (l.kind, l.shadows))),
-        )
-        .map_err(|err| Diagnostic::error("light_budget", "/entities", format!("{err:#}")))?;
         let zones: Vec<(&str, &crate::trigger::TriggerZone)> = entities
             .iter()
             .filter_map(|e| Some((e.id.as_str(), e.trigger.as_ref()?)))
@@ -341,11 +339,40 @@ impl World {
             visit(i, &parents, &mut marks, &mut transform_order)?;
         }
         let mut scene_ids = BTreeSet::new();
+        let mut active_groups: BTreeMap<&str, &str> = BTreeMap::new();
         let mut mentioned = BTreeSet::new();
         let mut active = BTreeSet::new();
+        let mut scene_members: Vec<(&str, bool, BTreeSet<usize>)> =
+            Vec::with_capacity(self.scenes.len());
         for s in &self.scenes {
             valid_id(&s.id)?;
             ensure!(scene_ids.insert(&s.id), "duplicate scene");
+            if let Some(group) = &s.exclusive_group {
+                valid_id(group)?;
+                if s.active {
+                    if let Some(prev) = active_groups.insert(group.as_str(), s.id.as_str()) {
+                        return Err(Diagnostic::error(
+                            "scene_conflict",
+                            format!("/scenes/@{}", crate::local::escape(&s.id)),
+                            format!(
+                                "scenes '{prev}' and '{}' share exclusive_group '{group}' and cannot both be initially active",
+                                s.id
+                            ),
+                        ));
+                    }
+                }
+            }
+            if let Some(env) = &s.environment {
+                env.validate()
+                    .with_context(|| format!("scenes/{}/environment", s.id))?;
+            }
+            if let Some(extent) = s.shadow_extent {
+                ensure!(
+                    extent.is_finite() && (1.0..=1000.0).contains(&extent),
+                    "invalid shadow_extent in scene '{}'",
+                    s.id
+                );
+            }
             let mut local = BTreeSet::new();
             for id in &s.entities {
                 let &i = ids.get(id).context("scene references missing entity")?;
@@ -355,7 +382,21 @@ impl World {
                     active.insert(i);
                 }
             }
+            scene_members.push((s.id.as_str(), s.active, local));
         }
+        let light_entries: Vec<(usize, crate::LightKind, bool)> = entities
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.light.as_ref().map(|l| (i, l.kind, l.shadows)))
+            .collect();
+        crate::light::validate_scene_budgets(&light_entries, &scene_members)
+            .map_err(|err| Diagnostic::error("light_budget", "/entities", format!("{err:#}")))?;
+        let probe_count = entities
+            .iter()
+            .filter(|e| e.reflection_probe.is_some())
+            .count();
+        crate::light::validate_reflection_probe_budget(probe_count)
+            .map_err(|err| Diagnostic::error("probe_budget", "/entities", format!("{err:#}")))?;
         let enabled = (0..entities.len())
             .map(|i| !mentioned.contains(&i) || active.contains(&i))
             .collect();
@@ -455,6 +496,14 @@ pub struct Scene {
     pub id: String,
     pub entities: Vec<String>,
     pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<crate::RenderEnvironment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_extent: Option<f32>,
+    /// Optional mutual-exclusion group ID: at most one scene per `exclusive_group` may be
+    /// active at a time (validated at compile time and enforced at runtime).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive_group: Option<String>,
 }
 
 fn rotation() -> [f32; 4] {
@@ -521,6 +570,8 @@ pub struct MeshPart {
     pub emission: f32,
     #[serde(default)]
     pub grid: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -542,6 +593,10 @@ impl RenderMesh {
                     && p.emission.is_finite()
                     && (0.0..=16.0).contains(&p.emission),
                 "invalid material"
+            );
+            ensure!(
+                p.tags.len() <= 16 && p.tags.iter().all(|t| !t.is_empty() && t.len() <= 64),
+                "invalid mesh part tags (at most 16 non-empty tags <= 64 chars)"
             );
         }
         Ok(())
@@ -734,12 +789,15 @@ impl Motion {
 pub struct RenderSettings {
     pub accent: [f32; 3],
     pub shadow_extent: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shadow_follow_camera: bool,
 }
 impl Default for RenderSettings {
     fn default() -> Self {
         Self {
             accent: [0.18, 0.93, 0.78],
             shadow_extent: 33.0,
+            shadow_follow_camera: false,
         }
     }
 }
@@ -1122,6 +1180,8 @@ pub struct CompiledEntity {
     pub light: Option<crate::light::RenderLight>,
     /// `render.surface`: metallic / smoothness of the entity's parts and meshes.
     pub surface: Option<crate::light::RenderSurface>,
+    /// `render.reflection_probe`: local box-projected IBL reflection probe volume.
+    pub reflection_probe: Option<crate::light::RenderReflectionProbe>,
     pub trigger: Option<crate::trigger::TriggerZone>,
     pub path: Option<crate::path::PathSpline>,
     pub follow: Option<crate::path::PathFollow>,
@@ -1156,11 +1216,103 @@ pub struct CompiledWorld {
     /// Interned entity tags (one set per slot) for runtime tag queries.
     pub tag_index: crate::tags::TagIndex,
 }
+/// World-space bounding volume and top surface anchor of a tagged `render.mesh` part (附記 2/4).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TaggedPart {
+    pub entity: String,
+    pub part_index: usize,
+    pub tags: Vec<String>,
+    pub world_min: [f32; 3],
+    pub world_max: [f32; 3],
+    pub center: [f32; 3],
+    /// `[center.x, world_max.y, center.z]` — exact top-surface furniture anchor point.
+    pub top_anchor: [f32; 3],
+}
+
+/// Computes `(world_min, world_max, center, top_anchor)` for a unit-cube `MeshPart` under `entity_matrix`.
+pub fn part_world_bounds(
+    entity_matrix: Mat4,
+    part: &MeshPart,
+) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
+    let m = entity_matrix * part.transform.matrix();
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for sx in [-0.5f32, 0.5] {
+        for sy in [-0.5f32, 0.5] {
+            for sz in [-0.5f32, 0.5] {
+                let p = m.transform_point3(Vec3::new(sx, sy, sz));
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+        }
+    }
+    let c = (lo + hi) * 0.5;
+    (lo.to_array(), hi.to_array(), c.to_array(), [c.x, hi.y, c.z])
+}
+
 impl CompiledWorld {
     pub fn len(&self) -> usize {
         self.entities.len()
     }
     pub fn is_empty(&self) -> bool {
         self.entities.is_empty()
+    }
+    /// Composed world transform matrices for every entity in `transform_order`.
+    pub fn world_matrices(&self) -> Vec<Mat4> {
+        let mut out = vec![Mat4::IDENTITY; self.entities.len()];
+        for &i in &self.transform_order {
+            let local = self.entities[i]
+                .transform
+                .as_ref()
+                .map_or(Mat4::IDENTITY, Transform::matrix);
+            out[i] = match self.parents[i] {
+                Some(p) => out[p] * local,
+                None => local,
+            };
+        }
+        out
+    }
+    /// Returns every `render.mesh` `MeshPart` carrying `tag` (or any non-empty tags when `None`),
+    /// with its world-space AABB and top-surface anchor point.
+    pub fn tagged_parts(&self, tag: Option<&str>) -> Vec<TaggedPart> {
+        let matrices = self.world_matrices();
+        self.tagged_parts_with_matrices(&matrices, tag, false)
+    }
+    /// Same as [`tagged_parts`] using caller-supplied world matrices (e.g. live runtime transforms).
+    pub fn tagged_parts_with_matrices(
+        &self,
+        matrices: &[Mat4],
+        tag: Option<&str>,
+        only_enabled: bool,
+    ) -> Vec<TaggedPart> {
+        let mut out = Vec::new();
+        for (slot, e) in self.entities.iter().enumerate() {
+            if only_enabled && !self.enabled[slot] {
+                continue;
+            }
+            let Some(mesh) = &e.mesh else {
+                continue;
+            };
+            let mat = matrices.get(slot).copied().unwrap_or(Mat4::IDENTITY);
+            for (part_index, p) in mesh.parts.iter().enumerate() {
+                let matched = match tag {
+                    Some(want) => p.tags.iter().any(|t| t == want),
+                    None => !p.tags.is_empty(),
+                };
+                if matched {
+                    let (world_min, world_max, center, top_anchor) = part_world_bounds(mat, p);
+                    out.push(TaggedPart {
+                        entity: e.id.clone(),
+                        part_index,
+                        tags: p.tags.clone(),
+                        world_min,
+                        world_max,
+                        center,
+                        top_anchor,
+                    });
+                }
+            }
+        }
+        out
     }
 }

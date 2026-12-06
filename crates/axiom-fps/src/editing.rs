@@ -151,7 +151,8 @@ pub fn handle(w: &mut World, kind: &str, args: &Value) -> Result<bool> {
                         "render.settings".into(),
                         json!(RenderSettings {
                             accent: updated.arena.accent,
-                            shadow_extent: updated.arena.half_size * 1.5
+                            shadow_extent: updated.arena.half_size * 1.5,
+                            shadow_follow_camera: false,
                         }),
                     );
                     if let Some(e) = w.entity_mut("scene/arena") {

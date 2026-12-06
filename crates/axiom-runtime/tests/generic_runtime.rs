@@ -179,6 +179,7 @@ fn parent_transform_and_disabled_scenes_affect_extraction() {
                     color: [1.0; 3],
                     emission: 0.0,
                     grid: false,
+                    tags: vec![],
                 }],
             },
         )
@@ -200,6 +201,9 @@ fn parent_transform_and_disabled_scenes_affect_extraction() {
         id: "hidden".into(),
         entities: vec!["child".into()],
         active: false,
+        environment: None,
+        shadow_extent: None,
+        exclusive_group: None,
     });
     r.reconcile(w, 2).unwrap();
     assert!(r.render_frame().instances.is_empty());

@@ -1507,13 +1507,43 @@ pub fn widget_variable(w: &BoundWidget) -> Option<usize> {
     }
 }
 /// Capability arguments: a JSON object of bounded size.
+/// For large structured payloads (> 16 KiB), store the object under `world.resources` and
+/// pass `{"$resource": "<resource_id>"}` (with optional override keys).
 fn call_args(args: &Value) -> Result<()> {
     ensure!(args.is_object(), "capability arguments must be an object");
     ensure!(
         serde_json::to_vec(args).is_ok_and(|b| b.len() <= 16_384),
-        "capability arguments exceed 16 KiB"
+        "capability arguments exceed 16 KiB (store large configs in world.resources and pass {{\"$resource\":\"<id>\"}})"
     );
     Ok(())
+}
+
+/// Resolves an optional `"$resource": "<resource_id>"` reference inside a capability call's
+/// argument object against `world.resources`, merging any sibling keys as shallow overrides.
+pub fn resolve_call_args(w: &World, args: &Value) -> Result<Value> {
+    let Some(obj) = args.as_object() else {
+        return Ok(args.clone());
+    };
+    let Some(res_val) = obj.get("$resource") else {
+        return Ok(args.clone());
+    };
+    let res_id = res_val
+        .as_str()
+        .context("'$resource' reference must be a resource ID string")?;
+    let base = w
+        .resources
+        .get(res_id)
+        .with_context(|| format!("'$resource' references missing resource '{res_id}'"))?;
+    let mut merged = base
+        .as_object()
+        .with_context(|| format!("'$resource' target '{res_id}' must be a JSON object"))?
+        .clone();
+    for (k, v) in obj {
+        if k != "$resource" {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(Value::Object(merged))
 }
 fn compile_effects(
     u: &UiDocument,

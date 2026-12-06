@@ -57,6 +57,7 @@ pub fn demo_world(population: usize) -> Result<World> {
                         color,
                         emission: 0.05,
                         grid: false,
+                        tags: vec![],
                     },
                     MeshPart {
                         transform: Transform {
@@ -67,6 +68,7 @@ pub fn demo_world(population: usize) -> Result<World> {
                         color: [0.8, 0.9, 0.8],
                         emission: 0.0,
                         grid: false,
+                        tags: vec![],
                     },
                 ],
             },
@@ -160,6 +162,7 @@ pub fn demo_world(population: usize) -> Result<World> {
                     transform: Transform::default(),
                     emission: 0.0,
                     grid: false,
+                    tags: vec![],
                 }],
             },
         )?;
@@ -208,6 +211,7 @@ pub fn demo_world(population: usize) -> Result<World> {
                         },
                         emission: 0.1,
                         grid: false,
+                        tags: vec![],
                     },
                     MeshPart {
                         transform: Transform {
@@ -218,6 +222,7 @@ pub fn demo_world(population: usize) -> Result<World> {
                         color: [0.8, 0.75, 0.4],
                         emission: 0.3,
                         grid: false,
+                        tags: vec![],
                     },
                 ],
             },
@@ -254,6 +259,7 @@ pub fn demo_world(population: usize) -> Result<World> {
                     color: [0.25, 0.95, 0.7],
                     emission: 0.4,
                     grid: false,
+                    tags: vec![],
                 }],
             },
         )?;
@@ -276,6 +282,7 @@ pub fn demo_world(population: usize) -> Result<World> {
                 grid: true,
                 transform: Transform::default(),
                 emission: 0.0,
+                tags: vec![],
             }],
         },
     )?;
@@ -358,7 +365,8 @@ pub fn demo_world(population: usize) -> Result<World> {
         "render.settings".into(),
         json!(RenderSettings {
             accent: [0.2, 0.85, 0.7],
-            shadow_extent: 64.0
+            shadow_extent: 64.0,
+            shadow_follow_camera: false,
         }),
     );
     w.resources.insert("input.bindings".into(),json!({"axes":{"camera.x":{"positive":"KeyD","negative":"KeyA"},"camera.z":{"positive":"KeyS","negative":"KeyW"},"camera.zoom":{"positive":"KeyE","negative":"KeyQ"}},"buttons":{},"capture_pointer":false}));

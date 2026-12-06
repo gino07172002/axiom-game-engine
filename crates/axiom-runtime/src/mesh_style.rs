@@ -17,6 +17,8 @@ pub struct DecalImage {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// Full-file content hash (computed once on load; detects same-dimension pixel edits).
+    pub content_hash: u64,
 }
 
 /// Shader parameters of one primitive (glTF material) of the mesh.
@@ -309,6 +311,7 @@ fn load_image(path: &str) -> Result<Arc<DecalImage>> {
         width,
         height,
         rgba,
+        content_hash: hash,
     });
     if let Ok(mut cache) = IMAGE_CACHE.lock() {
         if cache.len() >= IMAGE_CACHE_ENTRIES && !cache.contains_key(path) {

@@ -171,6 +171,8 @@ pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
             position,
             normal,
             uv,
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv1: uv,
             joints,
             weights,
             sdef,
@@ -256,6 +258,7 @@ pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
                 AlphaMode::Mask(0.1)
             },
             groups: vec![],
+            pbr: Default::default(),
         });
         offset = offset
             .checked_add(count)
@@ -359,5 +362,6 @@ pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
         diagnostics,
         humanoid: None,
         morphs: Default::default(),
+        has_skin: true,
     })
 }

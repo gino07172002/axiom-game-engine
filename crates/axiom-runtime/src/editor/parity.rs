@@ -3030,6 +3030,7 @@ fn post_settings_match_acl() {
         ("antialiasing fxaa", "post antialiasing fxaa"),
         ("hdr on", "post hdr on"),
         ("bloom on", "post bloom on"),
+        ("ssao on", "post ssao on"),
     ] {
         assert_parity(
             blank.clone(),
@@ -3037,13 +3038,21 @@ fn post_settings_match_acl() {
             script,
         );
     }
-    let bloom = headless(&blank, "post antialiasing fxaa\npost bloom on");
+    let bloom = headless(
+        &blank,
+        "post antialiasing fxaa\npost bloom on\npost ssao on",
+    );
     assert_eq!(bloom.capabilities.get("render"), Some(&1));
     for (arg, script) in [
         ("exposure 1.25", "post exposure 1.25"),
         ("threshold 0.8", "post threshold 0.8"),
         ("intensity 1.5", "post intensity 1.5"),
         ("radius 0.4", "post radius 0.4"),
+        ("ssao_intensity 1.8", "post ssao_intensity 1.8"),
+        ("ssao_radius 0.8", "post ssao_radius 0.8"),
+        ("ssao_bias 0.03", "post ssao_bias 0.03"),
+        ("ssao_power 2.0", "post ssao_power 2.0"),
+        ("ssao off", "post ssao off"),
         ("bloom off", "post bloom off"),
         ("hdr off", "post hdr off"),
         ("none", "post none"),
@@ -3430,6 +3439,62 @@ fn stylized_mesh_components_match_acl() {
         })
         .unwrap_err();
     assert!(format!("{error:#}").contains("bands"), "{error:#}");
+}
+
+#[test]
+fn lightmap_component_and_field_edits_match_acl() {
+    // Inspector ▸ Add component == `add SEL render.lightmap` (default: the first declared map).
+    let mut start = headless(&lab(), "create empty id=ball\nadd ball render.geometry");
+    // A 1x1 atlas recorded the way a content package load records it.
+    let dir = std::env::temp_dir().join(format!("axiom_parity_lm_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let hdr = dir.join("room.hdr");
+    std::fs::write(
+        &hdr,
+        b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x80\x80\x80\x80",
+    )
+    .unwrap();
+    let hdr = hdr.canonicalize().unwrap().to_string_lossy().into_owned();
+    axiom_core::record_verified_env_path(hdr.clone(), dir.clone());
+    start.resources.insert(
+        axiom_core::lightmap::LIGHTMAPS.into(),
+        serde_json::json!({"maps": {"room": {"path": hdr}}}),
+    );
+    assert_parity(
+        start.clone(),
+        |e| {
+            e.select(Some("ball".into()));
+            vec![e
+                .run_command_with("object.add_component", Some("render.lightmap"))
+                .unwrap()]
+        },
+        "add ball render.lightmap",
+    );
+    let baked = headless(&start, "add ball render.lightmap");
+    assert_eq!(
+        baked.entity("ball").unwrap().components["render.lightmap"]["map"],
+        "room"
+    );
+    // Inspector form edit == `set SEL render.lightmap/FIELD`.
+    assert_parity(
+        baked,
+        |e| {
+            e.select(Some("ball".into()));
+            let entity = e.world.entity("ball").unwrap().clone();
+            let world = e.world.clone();
+            let draft = e.draft.as_mut().unwrap();
+            draft.open_component(&world, &entity, "render.lightmap");
+            let form = draft.form.as_mut().unwrap();
+            form["intensity"] = serde_json::json!(0.5);
+            form["scale_offset"] = serde_json::json!([0.5, 0.5, 0.5, 0.0]);
+            draft.form_dirty = true;
+            let edits = draft.edits().unwrap();
+            vec![vec![e.write(edits, None)]]
+        },
+        "set ball render.lightmap/intensity 0.5\nset ball render.lightmap/scale_offset [0.5,0.5,0.5,0.0]",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// ui.document v2 (plan M1a): theme frames, panel styles and panels. The editor commands

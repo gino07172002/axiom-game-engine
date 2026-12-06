@@ -16,6 +16,7 @@ pub fn arena_parts(world: &LegacyWorld) -> Vec<MeshPart> {
             color,
             emission,
             grid: grid > 0.5,
+            tags: vec![],
         });
     };
     let id = Quat::IDENTITY;
@@ -121,6 +122,7 @@ pub fn arena_parts(world: &LegacyWorld) -> Vec<MeshPart> {
             color: teal,
             emission: 0.5,
             grid: false,
+            tags: vec![],
         });
     }
     out
@@ -140,6 +142,7 @@ pub fn cover_parts(o: &Obstacle, teal: [f32; 3]) -> Vec<MeshPart> {
             color,
             emission,
             grid: grid > 0.5,
+            tags: vec![],
         });
     };
 

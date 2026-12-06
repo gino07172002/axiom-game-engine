@@ -410,7 +410,7 @@ pub fn register(r: &mut Registry) {
             .transpose()?
             .unwrap_or_default();
         ensure!(
-            compiled_players.len() <= 32 && w.systems.iter().any(|s| s == "animation.evaluate"),
+            compiled_players.len() <= 64 && w.systems.iter().any(|s| s == "animation.evaluate"),
             "animation system missing or player budget exceeded"
         );
         for (id, value, transform, attach) in compiled_players {

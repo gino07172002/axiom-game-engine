@@ -101,6 +101,9 @@ fn disabled_and_scene_inactive_lights_are_not_drawn() {
         id: "off".into(),
         entities: vec!["statue/spot".into()],
         active: false,
+        environment: None,
+        shadow_extent: None,
+        exclusive_group: None,
     });
     let runtime = WorldRuntime::new(world, 1, installed_registry()).unwrap();
     let frame = runtime.render_frame();

@@ -8,9 +8,11 @@ use std::{collections::BTreeMap, io::Read, path::Path};
 const SOURCE_LIMIT: usize = 16 * 1024;
 const MAX_PROGRAMS: usize = 16;
 pub(crate) const MAX_MATERIALS: usize = 128;
+pub(crate) const MAX_MATERIAL_TEXTURES: usize = 4;
+const MAX_SHADER_TEXTURE_BYTES: usize = 4 * 1024 * 1024;
 const ABI: &str = include_str!("surface.wgsl");
 const VERTEX_DEFAULT: &str = "fn vertex_offset(p: vec3<f32>, n: vec3<f32>, uv: vec2<f32>, time: f32, params: vec4<f32>) -> vec3<f32> { return p; }";
-const PROBE: &str = "@fragment fn axiom_validate() -> @location(0) vec4<f32> { let displaced: vec3<f32> = vertex_offset(vec3<f32>(0.),vec3<f32>(0.,1.,0.),vec2<f32>(0.),0.,vec4<f32>(0.)); return surface(SurfaceInput(vec4<f32>(1.), vec3<f32>(0.), vec3<f32>(0.,1.,0.), vec2<f32>(0.), vec3<f32>(0.,0.,1.), 0., 1., 1., vec4<f32>(0.))); }";
+const PROBE: &str = "@fragment fn axiom_validate() -> @location(0) vec4<f32> { let displaced: vec3<f32> = vertex_offset(vec3<f32>(0.),vec3<f32>(0.,1.,0.),vec2<f32>(0.),0.,vec4<f32>(0.)); return surface(SurfaceInput(vec4<f32>(1.), vec3<f32>(0.), vec3<f32>(0.,1.,0.), vec2<f32>(0.), vec3<f32>(0.,0.,1.), 0., 1., 1., vec4<f32>(0.), vec4<f32>(1.,0.,0.,1.), vec2<f32>(0.))); }";
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -63,6 +65,9 @@ pub struct Material {
     pub alpha_cutoff: f32,
     #[serde(default)]
     pub double_sided: Option<bool>,
+    /// Up to 4 custom texture paths (or `ui.document.images` keys), sampled via `axiom_sample_tex0..3(uv)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub textures: Vec<String>,
 }
 fn white() -> [f32; 4] {
     [1.0; 4]
@@ -79,6 +84,15 @@ struct Library {
 }
 
 #[derive(Clone)]
+pub struct ShaderTexture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    /// Full-buffer content hash (computed once on decode; covers all pixels and channels).
+    pub content_hash: u64,
+}
+
+#[derive(Clone)]
 pub struct PreparedMaterial {
     pub shader: String,
     pub values: [f32; 4],
@@ -86,6 +100,7 @@ pub struct PreparedMaterial {
     pub alpha: Alpha,
     pub cutoff: f32,
     pub double_sided: Option<bool>,
+    pub textures: [Option<std::sync::Arc<ShaderTexture>>; MAX_MATERIAL_TEXTURES],
 }
 
 #[derive(Default)]
@@ -212,7 +227,7 @@ pub fn validate_hook(id: &str, hook: &str) -> Result<()> {
             "expected fn surface(s: SurfaceInput) -> vec4<f32>".into(),
         ));
     }
-    let engine_functions = 1 + usize::from(!has_vertex_hook(hook));
+    let engine_functions = 5 + usize::from(!has_vertex_hook(hook));
     if module.functions.len().saturating_sub(engine_functions) > 16
         || module
             .functions
@@ -312,6 +327,29 @@ impl Prepared {
                 }
                 values[param.slot] = value;
             }
+            ensure!(
+                material.textures.len() <= MAX_MATERIAL_TEXTURES,
+                "material '{id}' supports at most {MAX_MATERIAL_TEXTURES} custom textures"
+            );
+            let mut textures: [Option<std::sync::Arc<ShaderTexture>>; MAX_MATERIAL_TEXTURES] =
+                Default::default();
+            let ui_images = world
+                .resources
+                .get("ui.document")
+                .and_then(|d| d.get("images"))
+                .and_then(serde_json::Value::as_object);
+            for (slot, spec) in material.textures.iter().enumerate() {
+                if spec.is_empty() {
+                    continue;
+                }
+                let img_path = ui_images
+                    .and_then(|m| m.get(spec))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(spec.as_str());
+                let decoded = load_shader_texture(Path::new(img_path))
+                    .with_context(|| format!("{path}/textures/{slot}"))?;
+                textures[slot] = Some(decoded);
+            }
             out.programs
                 .entry(material.shader.clone())
                 .or_insert_with(|| p.wgsl.clone().unwrap());
@@ -324,6 +362,7 @@ impl Prepared {
                     alpha: material.alpha,
                     cutoff: material.alpha_cutoff,
                     double_sided: material.double_sided,
+                    textures,
                 },
             );
         }
@@ -332,6 +371,13 @@ impl Prepared {
 }
 
 fn resolve_files(root: &Path, world: &mut World) -> Result<()> {
+    let ui_image_keys: std::collections::BTreeSet<String> = world
+        .resources
+        .get("ui.document")
+        .and_then(|d| d.get("images"))
+        .and_then(serde_json::Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
     let Some(resource) = world.resources.get_mut("render.shaders") else {
         return Ok(());
     };
@@ -372,8 +418,82 @@ fn resolve_files(root: &Path, world: &mut World) -> Result<()> {
             )?);
         }
     }
+    for (id, material) in &mut library.materials {
+        ensure!(
+            material.textures.len() <= MAX_MATERIAL_TEXTURES,
+            "material '{id}' supports at most {MAX_MATERIAL_TEXTURES} custom textures"
+        );
+        for (slot, spec) in material.textures.iter_mut().enumerate() {
+            if spec.is_empty() || ui_image_keys.contains(spec.as_str()) {
+                continue;
+            }
+            let p = Path::new(spec.as_str());
+            if p.is_absolute() {
+                continue;
+            }
+            let canon = root.join(p).canonicalize().with_context(|| {
+                format!("missing shader texture {spec} (material {id} slot {slot})")
+            })?;
+            ensure!(
+                canon.starts_with(root),
+                "shader texture {spec} escapes package root"
+            );
+            *spec = canon.to_string_lossy().into_owned();
+        }
+    }
     *resource = serde_json::to_value(library)?;
     Ok(())
+}
+
+fn load_shader_texture(path: &Path) -> Result<std::sync::Arc<ShaderTexture>> {
+    static CACHE: std::sync::Mutex<BTreeMap<(String, u64, u128), std::sync::Arc<ShaderTexture>>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("read shader texture {}", path.display()))?;
+    ensure!(
+        meta.len() as usize <= MAX_SHADER_TEXTURE_BYTES,
+        "shader texture {} exceeds 4 MiB",
+        path.display()
+    );
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let key = (path.to_string_lossy().into_owned(), meta.len(), mtime);
+    if let Some(hit) = CACHE.lock().ok().and_then(|c| c.get(&key).cloned()) {
+        return Ok(hit);
+    }
+    let bytes =
+        std::fs::read(path).with_context(|| format!("read shader texture {}", path.display()))?;
+    let (width, height, rgba) = crate::bound_ui::decode_png(&bytes)
+        .with_context(|| format!("decode shader texture {}", path.display()))?;
+    ensure!(
+        width > 0 && height > 0 && width <= 4096 && height <= 4096,
+        "shader texture {} dimensions out of range ({width}x{height})",
+        path.display()
+    );
+    let content_hash = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        width.hash(&mut h);
+        height.hash(&mut h);
+        rgba.hash(&mut h);
+        h.finish()
+    };
+    let tex = std::sync::Arc::new(ShaderTexture {
+        width,
+        height,
+        rgba,
+        content_hash,
+    });
+    if let Ok(mut c) = CACHE.lock() {
+        if c.len() >= 64 {
+            c.clear();
+        }
+        c.insert(key, tex.clone());
+    }
+    Ok(tex)
 }
 
 pub fn register(registry: &mut Registry) {
@@ -387,7 +507,7 @@ pub fn register(registry: &mut Registry) {
             axiom_core::valid_id(&binding.id)
         },
     );
-    registry.resource("render.shaders", "shader", json!({"shaders":"id -> {wgsl or package file, parameters: name -> {slot,default,min,max}}", "materials":"id -> {shader,tint?,parameters?,alpha?,alpha_cutoff?,double_sided?}"}), |v| {
+    registry.resource("render.shaders", "shader", json!({"shaders":"id -> {wgsl or package file, parameters: name -> {slot,default,min,max}}", "materials":"id -> {shader,tint?,parameters?,alpha?,alpha_cutoff?,double_sided?,textures?: [up to 4 image paths or ui.document.images keys]}"}), |v| {
         let _: Library = serde_json::from_value(v.clone())?;
         Ok(())
     });
@@ -452,6 +572,24 @@ const MESH_WORLD: &str = "let world=d.model*vec4<f32>(position,1.);";
 const MESH_WORLD_HOOKED: &str = "let world=d.model*vec4<f32>(vertex_offset(position,normal,uv,g.eye_time.w,material_surface.params),1.);";
 const ABI_LIGHT_STUB: &str = "return vec3<f32>(0.0);";
 const ABI_LIGHT: &str = "return axiom_lighting(p,n);";
+const ABI_TEX_STUBS: [(&str, &str); 4] = [
+    (
+        "return vec4<f32>(1.0,1.0,1.0,0.0);",
+        "return textureSample(axiom_tex0,axiom_tex_sampler,uv);",
+    ),
+    (
+        "return vec4<f32>(1.0,1.0,1.0,1.0);",
+        "return textureSample(axiom_tex1,axiom_tex_sampler,uv);",
+    ),
+    (
+        "return vec4<f32>(1.0,1.0,1.0,2.0);",
+        "return textureSample(axiom_tex2,axiom_tex_sampler,uv);",
+    ),
+    (
+        "return vec4<f32>(1.0,1.0,1.0,3.0);",
+        "return textureSample(axiom_tex3,axiom_tex_sampler,uv);",
+    ),
+];
 const MATERIAL_WGSL: &str = include_str!("surface_material.wgsl");
 
 /// `text` with its single `from` replaced. The inputs are compile-time templates, so a miss is
@@ -477,7 +615,10 @@ fn assemble(template: &str, hook: &str, wrapper: &str) -> (String, u32) {
     } else {
         inject_once(template, MESH_WORLD, MESH_WORLD_HOOKED)
     };
-    let abi = inject_once(ABI, ABI_LIGHT_STUB, ABI_LIGHT);
+    let mut abi = inject_once(ABI, ABI_LIGHT_STUB, ABI_LIGHT);
+    for (from, to) in ABI_TEX_STUBS {
+        abi = inject_once(&abi, from, to);
+    }
     let prefix = format!("{template}\n{abi}\n");
     let first = prefix.matches('\n').count() as u32 + 1;
     (format!("{prefix}{hook}\n{vertex}\n{wrapper}"), first)
@@ -493,7 +634,7 @@ pub(crate) fn fragment(template: &str, hook: &str, wrapper: &str) -> String {
 fn material_module(mesh: bool, hook: &str) -> (String, u32) {
     let (base, wrapper) = if mesh {
         (
-            crate::lighting::MESH_WGSL,
+            crate::lighting::MESH_SURFACE_WGSL,
             include_str!("mesh_surface.wgsl"),
         )
     } else {
@@ -621,5 +762,27 @@ mod tests {
         let error = error.downcast_ref::<Diagnostic>().unwrap().message.clone();
         assert!(error.contains("axiom_fog"), "{error}");
         assert_eq!(error_location(&error).map(|l| l.0), Some(3), "{error}");
+    }
+
+    #[test]
+    fn custom_shader_supports_textures_tangent_and_uv1() {
+        let hook = r#"
+fn surface(s: SurfaceInput) -> vec4<f32> {
+    let mask = axiom_sample_tex0(s.uv + s.uv1 * 0.25);
+    let tint = clamp(abs(s.tangent.xyz), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(s.base_color.rgb * mask.rgb * (0.5 + 0.5 * tint), s.base_color.a);
+}
+"#;
+        validate_hook("pbr_fx", hook).unwrap();
+        for mesh in [false, true] {
+            let source = material_source(mesh, hook);
+            let module = naga::front::wgsl::parse_str(&source).unwrap();
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap();
+        }
     }
 }

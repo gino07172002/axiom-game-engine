@@ -99,19 +99,30 @@ impl Geometry {
                     let reverse = cross.dot(p[0].1) < 0.0;
                     for k in if reverse { [0, 2, 1] } else { [0, 1, 2] } {
                         let (position, normal) = p[k];
+                        let n_final = if self.flat {
+                            cross.normalize() * if reverse { -1.0 } else { 1.0 }
+                        } else {
+                            normal
+                        };
+                        let helper = if n_final.y.abs() < 0.9 {
+                            Vec3::Y
+                        } else {
+                            Vec3::X
+                        };
+                        let t_dir = n_final.cross(helper).normalize_or(Vec3::X);
+                        let uv_val = if self.barycentric_uv {
+                            [Vec2::X, Vec2::Y, Vec2::ZERO][k]
+                        } else {
+                            uv[tri[k]]
+                        };
                         indices.push(vertices.len() as u32);
                         vertices.push(Vertex {
                             position,
-                            normal: if self.flat {
-                                cross.normalize() * if reverse { -1.0 } else { 1.0 }
-                            } else {
-                                normal
-                            },
-                            uv: if self.barycentric_uv {
-                                [Vec2::X, Vec2::Y, Vec2::ZERO][k]
-                            } else {
-                                uv[tri[k]]
-                            },
+                            normal: n_final,
+                            uv: uv_val,
+                            tangent: [t_dir.x, t_dir.y, t_dir.z, 1.0],
+                            // The surface unwrap even with barycentric UV0: a baked atlas rect addresses it.
+                            uv1: uv[tri[k]],
                             joints: [0; 4],
                             weights: [1.0, 0.0, 0.0, 0.0],
                             sdef: None,
@@ -176,23 +187,30 @@ impl Geometry {
                 double_sided: false,
                 alpha: AlphaMode::Opaque,
                 groups: vec![],
+                // UV1 is the surface unwrap (see the vertices above).
+                pbr: axiom_animation::PbrMaterial {
+                    has_uv1: true,
+                    ..Default::default()
+                },
             }],
             textures,
             clips: vec![],
             diagnostics: vec![],
             humanoid: None,
             morphs: Default::default(),
+            has_skin: false,
         };
         asset.validate()?;
         Ok(asset)
     }
 }
-/// Slot, asset, undeformed vertices and the slot's stylized look.
+/// Slot, asset, undeformed vertices, the slot's stylized look and its lightmap.
 type GeometryMesh = (
     usize,
     Arc<Asset>,
     Arc<Vec<SkinnedVertex>>,
     Option<Arc<crate::mesh_style::MeshStyle>>,
+    Option<Arc<crate::lightmap::MeshLightmap>>,
 );
 struct GeometrySystem {
     /// Slot, asset and its undeformed vertices (built once; presented every frame).
@@ -208,7 +226,7 @@ impl RuntimeSystem for GeometrySystem {
     fn step(&mut self, _state: &mut RuntimeState, _input: &ActionMap) {}
     fn extract(&self, state: &RuntimeState, frame: &mut RenderFrame) {
         let matrices = state.matrices();
-        for (slot, asset, vertices, style) in &self.meshes {
+        for (slot, asset, vertices, style, lightmap) in &self.meshes {
             if !state.compiled.enabled[*slot] {
                 continue;
             }
@@ -227,6 +245,9 @@ impl RuntimeSystem for GeometrySystem {
                 style_space: style.as_ref().map_or([glam::Mat4::IDENTITY; 2], |s| {
                     crate::mesh_style::spaces(s, matrices[*slot], |_| glam::Mat4::IDENTITY)
                 }),
+                cast_shadow: true,
+                static_geometry: false,
+                lightmap: lightmap.clone(),
             });
         }
     }
@@ -316,6 +337,7 @@ pub fn register(r: &mut RuntimeRegistry) {
         },
     );
     r.factories.insert("geometry.prepare".into(), |state| {
+        let atlases = crate::lightmap::Atlases::of(state)?;
         let mut meshes = vec![];
         let mut total = 0;
         for (i, e) in state.compiled.entities.iter().enumerate() {
@@ -337,11 +359,14 @@ pub fn register(r: &mut RuntimeRegistry) {
                             position: v.position,
                             normal: v.normal,
                             uv: v.uv,
+                            tangent: v.tangent,
+                            uv1: v.uv1,
                         })
                         .collect(),
                 );
                 let style = crate::mesh_style::prepare(state, i, &asset)?;
-                meshes.push((i, asset, vertices, style));
+                let lightmap = atlases.for_slot(state, i)?;
+                meshes.push((i, asset, vertices, style, lightmap));
             }
         }
         Ok(Box::new(GeometrySystem { meshes }))

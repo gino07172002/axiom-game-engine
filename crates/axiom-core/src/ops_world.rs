@@ -383,6 +383,7 @@ pub fn default_value(world: &World, registry: &Registry, id: &str) -> Option<Val
                 color: [0.20, 0.65, 0.73],
                 emission: 0.0,
                 grid: false,
+                tags: vec![],
             }],
         })),
         "render.camera" => {
@@ -413,9 +414,25 @@ pub fn default_value(world: &World, registry: &Registry, id: &str) -> Option<Val
         crate::physics::SETTINGS => typed::<crate::physics::PhysicsSettings>(),
         "render.environment" => typed::<crate::light::RenderEnvironment>(),
         "nav.grid" => Some(json!(crate::navigation::NavSettings::default())),
+        crate::spatial::WALKABLE_SURFACES => typed::<crate::spatial::WalkableSurfaces>(),
+        crate::spatial::ZONES => typed::<crate::spatial::NavZones>(),
+        crate::spatial::WAYPOINTS => typed::<crate::spatial::NavWaypoints>(),
+        crate::spatial::AREAS => typed::<crate::spatial::NavAreas>(),
         "audio.library" => typed::<crate::audio::AudioLibrary>(),
         "input.bindings" => typed::<InputBindings>(),
         "behavior.program" => typed::<crate::gameplay::Program>(),
+        crate::lightmap::LIGHTMAPS => Some(json!({"maps":{}})),
+        // The alphabetically first atlas with a path (keys are sorted); none -> no default.
+        crate::lightmap::LIGHTMAP => world
+            .resources
+            .get(crate::lightmap::LIGHTMAPS)
+            .and_then(|r| r.get("maps"))
+            .and_then(Value::as_object)
+            .and_then(|maps| {
+                maps.iter()
+                    .find(|(_, m)| m.get("path").is_some_and(Value::is_string))
+            })
+            .map(|(map, _)| json!({"map":map,"scale_offset":[1.0,1.0,0.0,0.0],"intensity":1.0})),
         _ => None,
     };
     let validate = registry
@@ -672,7 +689,7 @@ pub fn set_post(
     setting: &str,
     value: &str,
 ) -> Result<Vec<Edit>> {
-    use crate::post::{Antialiasing, Bloom, Hdr, PostProcess};
+    use crate::post::{Antialiasing, Bloom, Hdr, PostProcess, Ssao};
     let path = format!("/resources/render.environment/post/{}", escape(setting));
     let current = world.resources.get("render.environment");
     let mut env_value = current.cloned().unwrap_or_else(|| json!({}));
@@ -683,13 +700,13 @@ pub fn set_post(
         ));
     };
     let before: PostProcess = match env.get("post") {
-        Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
             invalid(
                 "/resources/render.environment/post",
                 format!("authored post is invalid: {e}"),
             )
         })?,
-        None => PostProcess::default(),
+        None | Some(_) => PostProcess::default(),
     };
     let mut post = before;
     let switch = |v: &str| match v {
@@ -757,10 +774,30 @@ pub fn set_post(
                 _ => bloom.radius = x,
             }
         }
+        "ssao" => {
+            if switch(value)? {
+                post.ssao.get_or_insert_with(Ssao::default);
+            } else {
+                post.ssao = None;
+            }
+        }
+        "ssao_intensity" | "ssao_radius" | "ssao_bias" | "ssao_power" => {
+            let x = number(value)?;
+            let ssao = post
+                .ssao
+                .as_mut()
+                .ok_or_else(|| invalid(&path, "post ssao is off (post ssao on first)"))?;
+            match setting {
+                "ssao_intensity" => ssao.intensity = x,
+                "ssao_radius" => ssao.radius = x,
+                "ssao_bias" => ssao.bias = x,
+                _ => ssao.power = x,
+            }
+        }
         other => {
             return Err(invalid(
                 &path,
-                format!("post takes antialiasing|hdr|bloom|exposure|threshold|intensity|radius VALUE or none, not '{other}{}'", if value.is_empty() { String::new() } else { format!(" {value}") }),
+                format!("post takes antialiasing|hdr|bloom|ssao|exposure|threshold|intensity|radius|ssao_intensity|ssao_radius|ssao_bias|ssao_power VALUE or none, not '{other}{}'", if value.is_empty() { String::new() } else { format!(" {value}") }),
             ))
         }
     }

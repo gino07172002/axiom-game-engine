@@ -97,6 +97,9 @@ fn duplicate_ids_dangling_references_and_parent_cycles_fail() {
         id: "room".into(),
         entities: vec!["missing".into()],
         active: true,
+        environment: None,
+        shadow_extent: None,
+        exclusive_group: None,
     });
     assert!(w.compile(&Registry::core()).is_err());
 }
@@ -107,6 +110,9 @@ fn inactive_scene_members_are_disabled_and_globals_remain_active() {
         id: "sleeping".into(),
         entities: vec!["room".into()],
         active: false,
+        environment: None,
+        shadow_extent: None,
+        exclusive_group: None,
     });
     assert_eq!(
         w.compile(&Registry::core()).unwrap().enabled,

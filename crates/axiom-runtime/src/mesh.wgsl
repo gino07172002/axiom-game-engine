@@ -4,16 +4,23 @@
 // decal opacity), face = (face direction xyz in world; decal mode: 0 none, 1 alpha,
 // 2 multiply, 3 add, + 4 projected), decal_u/v/w = rows giving (image u, image v, box depth)
 // from (uv, 0, 1) or (world, 1), colors = RGBA8 shadow, rim (a = strength), skin tint, outline.
-struct Draw { model:mat4x4<f32>, normal:mat4x4<f32>, color:vec4<f32>, params:vec4<f32>, toon:vec4<f32>, style:vec4<f32>, face:vec4<f32>, decal_u:vec4<f32>, decal_v:vec4<f32>, decal_w:vec4<f32>, colors:vec4<u32> }
+// lightmap = atlas scale_offset of TEXCOORD_1 (uv1 * xy + zw); lightmap_params = (1 = atlas bound,
+// intensity, 0, 0).
+struct Draw { model:mat4x4<f32>, normal:mat4x4<f32>, color:vec4<f32>, params:vec4<f32>, toon:vec4<f32>, style:vec4<f32>, face:vec4<f32>, decal_u:vec4<f32>, decal_v:vec4<f32>, decal_w:vec4<f32>, colors:vec4<u32>, emissive:vec4<f32>, pbr:vec4<f32>, pbr_flags:vec4<f32>, uv_base:vec4<f32>, uv_normal:vec4<f32>, uv_mr:vec4<f32>, uv_ao:vec4<f32>, uv_emissive:vec4<f32>, uv_rot0:vec4<f32>, uv_rot1:vec4<f32>, lightmap:vec4<f32>, lightmap_params:vec4<f32> }
 @group(1) @binding(0) var<uniform> d:Draw;
 @group(1) @binding(1) var base:texture_2d<f32>;
 @group(1) @binding(2) var base_sampler:sampler;
 @group(1) @binding(3) var decal_map:texture_2d<f32>;
 @group(1) @binding(4) var decal_sampler:sampler;
-struct Out { @builtin(position) clip:vec4<f32>, @location(0) normal:vec3<f32>, @location(1) uv:vec2<f32>, @location(2) world:vec3<f32> }
-@vertex fn vertex_main(@location(0) position:vec3<f32>,@location(1) normal:vec3<f32>,@location(2) uv:vec2<f32>)->Out{
+@group(1) @binding(5) var normal_map:texture_2d<f32>;
+@group(1) @binding(6) var mr_map:texture_2d<f32>;
+@group(1) @binding(7) var ao_map:texture_2d<f32>;
+@group(1) @binding(8) var emissive_map:texture_2d<f32>;
+struct Out { @builtin(position) clip:vec4<f32>, @location(0) normal:vec3<f32>, @location(1) uv:vec2<f32>, @location(2) world:vec3<f32>, @location(3) tangent:vec4<f32>, @location(4) uv1:vec2<f32> }
+@vertex fn vertex_main(@location(0) position:vec3<f32>,@location(1) normal:vec3<f32>,@location(2) uv:vec2<f32>,@location(3) tangent:vec4<f32>,@location(4) uv1:vec2<f32>)->Out{
  let world=d.model*vec4<f32>(position,1.);
- var o:Out;o.clip=g.view_proj*world;o.normal=(d.normal*vec4<f32>(normal,0.)).xyz;o.uv=uv;o.world=world.xyz;return o;
+ var o:Out;o.clip=g.view_proj*world;o.normal=(d.normal*vec4<f32>(normal,0.)).xyz;o.uv=uv;o.world=world.xyz;
+ o.tangent=vec4<f32>((d.model*vec4<f32>(tangent.xyz,0.)).xyz,tangent.w);o.uv1=uv1;return o;
 }
 // Sun depth pass (authored lighting only): meshes cast into the same map as cubes.
 @vertex fn vs_mesh_shadow(@location(0) position:vec3<f32>)->@builtin(position) vec4<f32>{
@@ -115,34 +122,221 @@ fn toon_fragment(color:vec4<f32>,n:vec3<f32>,world:vec3<f32>,alpha:f32)->vec4<f3
  lit=axiom_fog(lit,world);
  return vec4<f32>(axiom_tone(lit),alpha);
 }
+// Per-slot KHR_texture_transform + UV set selector (TEXCOORD_0 vs TEXCOORD_1): scale -> rotate -> offset.
+fn mesh_uv_slot(uv0:vec2<f32>,uv1:vec2<f32>,xform:vec4<f32>,rot:f32,bit:u32)->vec2<f32>{
+ let mask=u32(d.uv_rot1.y+0.5);
+ let uv=select(uv0,uv1,(mask&(1u<<bit))!=0u);
+ let s=uv*xform.zw;
+ if abs(rot)<1e-6 {return s+xform.xy;}
+ let c=cos(rot);let sn=sin(rot);
+ return vec2<f32>(c*s.x-sn*s.y,sn*s.x+c*s.y)+xform.xy;
+}
+// Tangent-space normal mapping (G-02).
+// Builds an orthonormal Gram-Schmidt TBN basis on the unflipped geometric normal `n_geom`
+// (matching `compute_tangents` in `gltf.rs`), then flips the final perturbed normal once for
+// back-facing double-sided triangles (`!front`) per glTF 2.0. Switches to the scale-invariant
+// screen-space cotangent frame whenever the normal map uses TEXCOORD_1 or has rotation / flip /
+// non-uniform KHR_texture_transform scale.
+fn mesh_perturb_normal(
+ n_geom:vec3<f32>,front:bool,t_in:vec4<f32>,uv:vec2<f32>,
+ dp1:vec3<f32>,dp2:vec3<f32>,duv1:vec2<f32>,duv2:vec2<f32>
+)->vec3<f32>{
+ let n_out=select(-n_geom,n_geom,front);
+ if d.pbr_flags.y<0.5 {return n_out;}
+ let map=textureSample(normal_map,base_sampler,uv).xyz*2.0-vec3<f32>(1.0);
+ let ts=vec3<f32>(map.xy*d.pbr.z,max(map.z,0.001));
+ let mask=u32(d.uv_rot1.y+0.5);
+ let need_cot=((mask&2u)!=0u)
+  || (abs(d.uv_rot0.y)>=1e-6)
+  || (d.uv_normal.z<=0.0)
+  || (d.uv_normal.w<=0.0)
+  || (abs(d.uv_normal.z-d.uv_normal.w)>1e-4);
+ if need_cot {
+  let det=duv1.x*duv2.y-duv1.y*duv2.x;
+  let uv_scale=dot(duv1,duv1)*dot(duv2,duv2);
+  if uv_scale>0.0 && (det*det)>(uv_scale*1e-12) {
+   let sgn=select(-1.0,1.0,det>=0.0);
+   let t_cot=(dp1*duv2.y-dp2*duv1.y)*sgn;
+   let b_cot=(dp2*duv1.x-dp1*duv2.x)*sgn;
+   let t_p=t_cot-n_geom*dot(n_geom,t_cot);
+   let b_p=b_cot-n_geom*dot(n_geom,b_cot);
+   let t2=dot(t_p,t_p);
+   let b2=dot(b_p,b_p);
+   if t2>1e-30 && b2>1e-30 {
+    let t=t_p*inverseSqrt(t2);
+    let w=select(-1.0,1.0,dot(cross(n_geom,t),b_p)>=0.0);
+    let b=cross(n_geom,t)*w;
+    let p=normalize(t*ts.x+b*ts.y+n_geom*ts.z);
+    return select(-p,p,front);
+   }
+  }
+ }
+ let t_raw=t_in.xyz-n_geom*dot(n_geom,t_in.xyz);
+ let t2=dot(t_raw,t_raw);
+ if t2<=1e-12 {return n_out;}
+ let t=t_raw*inverseSqrt(t2);
+ let b=cross(n_geom,t)*t_in.w;
+ let p=normalize(t*ts.x+b*ts.y+n_geom*ts.z);
+ return select(-p,p,front);
+}
+// Compact Cook-Torrance GGX direct specular term for PBR metallic-roughness materials.
+fn pbr_ggx(n:vec3<f32>,v:vec3<f32>,l:vec3<f32>,f0:vec3<f32>,roughness:f32)->vec3<f32>{
+ let ndl=max(dot(n,l),0.0);
+ let ndv=max(dot(n,v),0.001);
+ if ndl<=0.0 {return vec3<f32>(0.0);}
+ let h=normalize(l+v);
+ let ndh=max(dot(n,h),0.0);
+ let vdh=max(dot(v,h),0.0);
+ let a=roughness*roughness;
+ let a2=max(a*a,0.0004);
+ let denom=ndh*ndh*(a2-1.0)+1.0;
+ let d_term=a2/(3.14159265*denom*denom);
+ let k=(roughness+1.0)*(roughness+1.0)*0.125;
+ let gv=ndv/(ndv*(1.0-k)+k);
+ let gl=ndl/(ndl*(1.0-k)+k);
+ let f=f0+(vec3<f32>(1.0)-f0)*pow(1.0-vdh,5.0);
+ return (d_term*gv*gl*f)/(4.0*ndv*ndl+0.0001)*ndl;
+}
 @fragment fn fragment_main(v:Out,@builtin(front_facing) front:bool)->@location(0) vec4<f32>{
- var color=textureSample(base,base_sampler,v.uv)*d.color;
+ let uv_b=mesh_uv_slot(v.uv,v.uv1,d.uv_base,d.uv_rot0.x,0u);
+ let uv_n=mesh_uv_slot(v.uv,v.uv1,d.uv_normal,d.uv_rot0.y,1u);
+ let uv_m=mesh_uv_slot(v.uv,v.uv1,d.uv_mr,d.uv_rot0.z,2u);
+ let uv_a=mesh_uv_slot(v.uv,v.uv1,d.uv_ao,d.uv_rot0.w,3u);
+ let uv_e=mesh_uv_slot(v.uv,v.uv1,d.uv_emissive,d.uv_rot1.x,4u);
+ // Compute screen-space derivatives in uniform control flow (before alpha-cutout discard).
+ let dp1=dpdx(v.world);
+ let dp2=dpdy(v.world);
+ let duv1=dpdx(uv_n);
+ let duv2=dpdy(uv_n);
+ var color=textureSample(base,base_sampler,uv_b)*d.color;
  if d.params.x>0.5 && color.a<max(d.params.y,0.003){discard;}
- var n=normalize(v.normal);if !front{n=-n;}
- color=mesh_decal(color,v.uv,v.world,n);
+ let n_geom=normalize(v.normal);
+ var n=mesh_perturb_normal(n_geom,front,v.tangent,uv_n,dp1,dp2,duv1,duv2);
+ let debug_mode=g.view_params.w;
+ if debug_mode>1.5 && debug_mode<2.5 {return vec4<f32>(n*0.5+vec3<f32>(0.5),1.0);}
+ if debug_mode>2.5 && debug_mode<3.5 {
+  let cell=floor(uv_b*8.0);
+  let chk=(cell.x+cell.y)-2.0*floor((cell.x+cell.y)*0.5);
+  let base_chk=mix(vec3<f32>(0.15,0.18,0.24),vec3<f32>(0.88,0.90,0.94),chk);
+  let tint=vec3<f32>(fract(uv_b.x)*0.35+0.65,fract(uv_b.y)*0.35+0.65,0.85);
+  return vec4<f32>(base_chk*tint,1.0);
+ }
+ if debug_mode>3.5 {return vec4<f32>(0.32,0.95,0.82,1.0);}
+ color=mesh_decal(color,uv_b,v.world,n);
  let alpha=select(1.,color.a,d.params.x>1.5);
+ var emissive=d.emissive.rgb;
+ if d.uv_rot1.z>0.5 {emissive=emissive*textureSample(emissive_map,base_sampler,uv_e).rgb;}
+ // KHR_materials_unlit (G-13): flat self-illuminated output, drives HDR bloom when > 1.
+ if d.emissive.w>0.5 && debug_mode<0.5 {
+  var u=color.rgb+emissive;
+  if g.ambient_equator.w>0.5 {
+   u=axiom_fog(u,v.world);
+   return vec4<f32>(axiom_tone(u),alpha);
+  }
+  return vec4<f32>(u,alpha);
+ }
  // view_params.w = 1: Unlit display (flat base colour: no toon look, no reflections).
- if d.toon.x>0.5 && g.view_params.w<0.5 {return toon_fragment(color,n,v.world,alpha);}
+ if d.toon.x>0.5 && debug_mode<0.5 {
+  let toon_out=toon_fragment(color,n,v.world,alpha);
+  return vec4<f32>(toon_out.rgb+emissive,toon_out.a);
+ }
  if g.ambient_equator.w>0.5 {
-  // Authored lighting: the same ambient + sun (sun 0 shadowed) + local + fog + tone curve as
-  // cube geometry, plus the render.surface reflection.
+  // Authored lighting: ambient (with AO) + suns (GGX specular when PBR) + local + sky reflection + emissive.
   let shadow=mesh_shadow(v.world);
+  let view=normalize(g.eye_time.xyz-v.world);
+  var ao=1.0;
+  if d.pbr_flags.w>0.5 {ao=mix(1.0,textureSample(ao_map,base_sampler,uv_a).r,d.pbr.w);}
+  var metallic=0.0;
+  var roughness=1.0;
+  var raw_smoothness=0.0;
+  var use_pbr=false;
+  if d.params.w>0.5 && debug_mode<0.5 {
+   metallic=d.params.z;
+   raw_smoothness=d.params.w-1.0;
+   roughness=clamp(1.0-raw_smoothness,0.04,1.0);
+   use_pbr=true;
+  } else if d.pbr_flags.x>0.5 && debug_mode<0.5 {
+   metallic=d.pbr.x;
+   roughness=d.pbr.y;
+   raw_smoothness=1.0-roughness;
+   use_pbr=true;
+  }
+  if d.pbr_flags.z>0.5 && use_pbr {
+   let mr=textureSample(mr_map,base_sampler,uv_m);
+   roughness=clamp(roughness*mr.g,0.04,1.0);
+   raw_smoothness=1.0-roughness;
+   metallic=clamp(metallic*mr.b,0.0,1.0);
+  }
+  let f0=mix(vec3<f32>(0.04),color.rgb,metallic);
   var direct=vec3<f32>(0.0);
+  var spec=vec3<f32>(0.0);
   for(var i=0u;i<min(u32(g.ambient_sky.w),4u);i=i+1u){
    let sun=g.suns[i];
-   direct+=sun.color.rgb*max(dot(n,sun.direction_shadow.xyz),0.0)*select(1.0,shadow,i==0u);
+   let ld=sun.direction_shadow.xyz;
+   let vis=select(1.0,shadow,i==0u);
+   direct+=sun.color.rgb*max(dot(n,ld),0.0)*vis;
+   if use_pbr {
+    spec+=sun.specular.rgb*sun.color.rgb*pbr_ggx(n,view,ld,f0,roughness)*vis;
+   }
   }
-  var diffuse=color.rgb;var reflection=vec3<f32>(0.0);
-  if d.params.w>0.5 && g.view_params.w<0.5 {
-   let view=normalize(g.eye_time.xyz-v.world);
-   diffuse=color.rgb*(1.0-d.params.z);
-   reflection=axiom_reflection(color.rgb,n,view,d.params.z,d.params.w-1.0);
+  let diffuse=select(color.rgb,color.rgb*(1.0-metallic),use_pbr);
+  let has_ibl=debug_mode<0.5 && axiom_ibl_has_influence(v.world);
+  // Baked Indirect: a bound lightmap replaces the ambient / IBL diffuse light.
+  let baked=debug_mode<0.5 && d.lightmap_params.x>0.5;
+  var lightmap=vec3<f32>(0.0);
+  if baked {lightmap=axiom_lightmap(v.uv1*d.lightmap.xy+d.lightmap.zw)*d.lightmap_params.y;}
+  var lit:vec3<f32>;
+  if has_ibl {
+   let ibl_out=axiom_ibl(v.world,n,view,color.rgb,metallic,raw_smoothness,ao,use_pbr);
+   let indirect=select(ibl_out.diffuse,diffuse*lightmap*ao,baked);
+   lit=indirect+diffuse*(direct+axiom_lighting(v.world,n))+spec+ibl_out.specular+emissive;
+  } else {
+   let reflection=select(vec3<f32>(0.0),axiom_reflection(color.rgb,n,view,metallic,raw_smoothness)*ao,use_pbr);
+   let ambient=select(axiom_ambient(n),lightmap,baked);
+   lit=diffuse*(ambient*ao+direct+axiom_lighting(v.world,n))+spec+reflection+emissive;
   }
-  var lit=diffuse*(axiom_ambient(n)+direct+axiom_lighting(v.world,n))+reflection;
   lit=axiom_fog(lit,v.world);
   return vec4<f32>(axiom_tone(lit),alpha);
  }
- // Legacy look (no authored directional light or environment): flat key light.
+ // Legacy look (no authored directional light or environment): flat key light + emissive.
+ // In probe-only worlds, pixels inside ready reflection probe volumes smoothly blend into IBL
+ // while pixels outside (or while probes are pending/failed) preserve the exact legacy look.
  let lighting=0.67+0.33*max(dot(n,normalize(vec3<f32>(-0.4,0.8,0.5))),0.);
- return vec4<f32>(color.rgb*(vec3<f32>(lighting)+axiom_lighting(v.world,n)),alpha);
+ let legacy_rgb=color.rgb*(vec3<f32>(lighting)+axiom_lighting(v.world,n))+emissive;
+ if debug_mode<0.5 && ibl.header.x>0.5 {
+  let pw=axiom_ibl_max_probe_weight(v.world);
+  if pw>1e-4 {
+   let view=normalize(g.eye_time.xyz-v.world);
+   var ao=1.0;
+   if d.pbr_flags.w>0.5 {ao=mix(1.0,textureSample(ao_map,base_sampler,uv_a).r,d.pbr.w);}
+   var metallic=0.0;
+   var roughness=1.0;
+   var raw_smoothness=0.0;
+   var use_pbr=false;
+   if d.params.w>0.5 {
+    metallic=d.params.z;
+    raw_smoothness=d.params.w-1.0;
+    roughness=clamp(1.0-raw_smoothness,0.04,1.0);
+    use_pbr=true;
+   } else if d.pbr_flags.x>0.5 {
+    metallic=d.pbr.x;
+    roughness=d.pbr.y;
+    raw_smoothness=1.0-roughness;
+    use_pbr=true;
+   }
+   if d.pbr_flags.z>0.5 && use_pbr {
+    let mr=textureSample(mr_map,base_sampler,uv_m);
+    roughness=clamp(roughness*mr.g,0.04,1.0);
+    raw_smoothness=1.0-roughness;
+    metallic=clamp(metallic*mr.b,0.0,1.0);
+   }
+   let diffuse=select(color.rgb,color.rgb*(1.0-metallic),use_pbr);
+   let ibl_out=axiom_ibl(v.world,n,view,color.rgb,metallic,raw_smoothness,ao,use_pbr);
+   let probe_lit=axiom_tone(ibl_out.diffuse+diffuse*axiom_lighting(v.world,n)+ibl_out.specular+emissive);
+   let leg_out=select(legacy_rgb,clamp(select(vec3<f32>(0.0),legacy_rgb,legacy_rgb==legacy_rgb),vec3<f32>(0.0),vec3<f32>(8192.0)),g.ambient_ground.w>0.5);
+   return vec4<f32>(mix(leg_out,probe_lit,pw),alpha);
+  }
+ }
+ let leg_out=select(legacy_rgb,clamp(select(vec3<f32>(0.0),legacy_rgb,legacy_rgb==legacy_rgb),vec3<f32>(0.0),vec3<f32>(8192.0)),g.ambient_ground.w>0.5);
+ return vec4<f32>(leg_out,alpha);
 }

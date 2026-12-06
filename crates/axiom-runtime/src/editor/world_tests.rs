@@ -301,4 +301,48 @@ fn world_window_post_row_toggles_and_slider_write_through_the_shared_op() {
         post["hdr"]["exposure"].as_f64().unwrap(),
         value.parse::<f64>().unwrap()
     );
+    // SSAO toggle and slider also write through the shared `ops::set_post`.
+    h.frame(vec![]);
+    let before = h.editor.world.clone();
+    let clicked = h.click("world:post:ssao");
+    let edits = h.commit(clicked);
+    assert_eq!(
+        json(&edits),
+        json(&ops::set_post(&before, &registry, "ssao", "on").unwrap())
+    );
+    h.frame(vec![]);
+    // Scroll the World panel down so the SSAO sliders below the HDR/Bloom sliders are inside the
+    // ScrollArea clip rect before dragging.
+    let anchor = h.rect("world:post:ssao").center();
+    h.frame(vec![
+        Event::PointerMoved(anchor),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -240.0),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    h.frame(vec![]);
+    let before = h.editor.world.clone();
+    let rect = h.rect("world:post:ssao_intensity");
+    let from = rect.left_center() + vec2(rect.height() * 0.5, 0.0);
+    let to = from + vec2(40.0, 0.0);
+    assert!(h
+        .frame(vec![Event::PointerMoved(from), button(from, true)])
+        .is_empty());
+    assert!(h.frame(vec![Event::PointerMoved(to)]).is_empty());
+    let ssao_draft = h.editor.world_panel.ssao_draft[0];
+    assert!(ssao_draft > 1.0, "dragged right: {ssao_draft}");
+    let actions = h.frame(vec![button(to, false)]);
+    let edits = h.commit(actions);
+    let ssao_value = format!("{ssao_draft:.2}");
+    assert_eq!(
+        json(&edits),
+        json(&ops::set_post(&before, &registry, "ssao_intensity", &ssao_value).unwrap())
+    );
+    let post = &h.editor.world.resources["render.environment"]["post"];
+    assert_eq!(
+        post["ssao"]["intensity"].as_f64().unwrap(),
+        ssao_value.parse::<f64>().unwrap()
+    );
 }

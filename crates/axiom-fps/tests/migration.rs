@@ -172,6 +172,9 @@ fn compatibility_deletes_share_the_v2_reference_cleanup_and_prefab_resolution() 
         id: "arena".into(),
         entities: vec!["enemy/0".into(), "enemy/7".into(), cover_entity.clone()],
         active: true,
+        environment: None,
+        shadow_extent: None,
+        exclusive_group: None,
     });
     w.compile(&axiom_fps::registry()).unwrap();
     let mut s = Store::memory_with(axiom_fps::registry(), w).unwrap();

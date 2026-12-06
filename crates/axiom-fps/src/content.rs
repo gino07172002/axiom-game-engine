@@ -74,7 +74,8 @@ pub fn convert(old: &LegacyWorld) -> Result<World> {
         "render.settings".into(),
         json!(RenderSettings {
             accent: old.arena.accent,
-            shadow_extent: old.arena.half_size * 1.5
+            shadow_extent: old.arena.half_size * 1.5,
+            shadow_follow_camera: false,
         }),
     );
     w.resources.insert(
