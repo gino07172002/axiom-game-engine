@@ -61,7 +61,9 @@ impl RuntimeState {
     /// next `step` or `finish_step`: within the current fixed step when queued from another
     /// system's `step`, otherwise (commands, a `finish_step` that runs after the animation
     /// system's) at the start of the next one. A later request for the same entity replaces
-    /// an earlier one that has not been applied yet. Entities driven by `animation.animator` ignore
+    /// an earlier one that has not been applied yet, and so does a later `animation.play`
+    /// command. A queued play is kept by checkpoints and by reloads of the same world that keep
+    /// its entity and clip. Entities driven by `animation.animator` ignore
     /// direct plays (counted in the animation metrics), as they ignore `animation.play`.
     pub fn play_animation(&mut self, entity: &str, clip: &str, options: PlayOptions) -> Result<()> {
         ensure!(
@@ -1233,6 +1235,7 @@ impl RuntimeSystem for AnimationSystem {
             finished: state.animation_cues.finished.iter().cloned().collect(),
             stage: self.choreo.save(),
             picks: self.parts.save(),
+            pending: state.animation_cues.pending.clone(),
         };
         Some(serde_json::to_value(saved).map_err(Into::into))
     }
@@ -1242,6 +1245,16 @@ impl RuntimeSystem for AnimationSystem {
             saved.players.keys().eq(self.players.keys()),
             "checkpoint animation players do not match the content"
         );
+        for cue in &saved.pending {
+            ensure!(
+                self.players
+                    .get(&cue.entity)
+                    .is_some_and(|p| p.clips.contains_key(&cue.clip)),
+                "checkpoint queues clip {} on {}, which the content does not have",
+                cue.clip,
+                cue.entity
+            );
+        }
         for (id, s) in &saved.players {
             let p = self.players.get_mut(id).expect("same keys");
             at(&component_path(id), p.load(s))?;
@@ -1255,6 +1268,7 @@ impl RuntimeSystem for AnimationSystem {
             .collect();
         self.choreo.load(saved.stage.as_ref())?;
         self.parts.load(saved.picks.as_ref())?;
+        state.animation_cues.pending = saved.pending;
         self.publish(state);
         Ok(())
     }
@@ -1297,6 +1311,8 @@ impl RuntimeSystem for AnimationSystem {
             let (entity, mut p) = self.prepare(state, action, args)?;
             if action == "play" {
                 state.animation_cues.finished.remove(&entity);
+                // The command is the newest request: an older queued play must not undo it.
+                state.animation_cues.pending.retain(|c| c.entity != entity);
             }
             let response = p.inspect(&[], false)?;
             // A command never changes the asset or skinning mode: the committed copy keeps
@@ -2066,6 +2082,9 @@ struct SavedAnimation {
     /// `animation.parts` click counters (worlds with parts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     picks: Option<parts::SavedPicks>,
+    /// Plays queued by commands or other systems and not applied yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending: Vec<PlayArgs>,
 }
 
 fn save_layer(c: &controller::Compiled, l: &controller::Layer) -> SavedLayer {

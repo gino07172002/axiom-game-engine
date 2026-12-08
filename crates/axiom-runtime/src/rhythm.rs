@@ -520,6 +520,9 @@ impl RuntimeSystem for Duet {
         }) {
             self.progress = old.progress.clone();
             self.held = old.held.clone();
+            next.animation_cues
+                .pending
+                .retain(|cue| !self.sequence.performers.contains(&cue.entity));
             next.animation_cues.pending.extend(
                 previous
                     .animation_cues

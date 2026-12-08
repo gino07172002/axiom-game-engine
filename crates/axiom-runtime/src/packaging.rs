@@ -213,22 +213,25 @@ pub fn player_exe_for(plugins: &[String]) -> Result<PathBuf> {
         return default_player_exe();
     }
     let exe = std::env::current_exe()?;
-    let stem = exe
-        .file_stem()
-        .context("running executable has no file name")?
-        .to_string_lossy()
-        .into_owned();
-    let player = exe
-        .with_file_name(format!("{stem}-player"))
-        .with_extension(std::env::consts::EXE_EXTENSION);
+    let player = plugin_player_beside(&exe)?;
     ensure!(
         player.is_file(),
-        "this build has plugins ({}); its player {} was not found (build it beside {}, or pass --player)",
+        "this build has plugins ({}); its player {} was not found (build it beside {}; `package` also accepts --player)",
         plugins.join(", "),
         player.display(),
         exe.display()
     );
     Ok(player)
+}
+
+/// `<stem>-player<EXE_SUFFIX>` beside `exe`. The suffix is appended rather than set with
+/// `with_extension`, so a dotted stem survives (`game.dev.exe` -> `game.dev-player.exe`).
+fn plugin_player_beside(exe: &Path) -> Result<PathBuf> {
+    let stem = exe
+        .file_stem()
+        .context("running executable has no file name")?
+        .to_string_lossy();
+    Ok(exe.with_file_name(format!("{stem}-player{}", std::env::consts::EXE_SUFFIX)))
 }
 
 /// Builds the game folder and returns the compact report (file list with SHA-256).
@@ -1596,6 +1599,18 @@ mod tests {
             player_exe: player.into(),
             expected_pack_digest: None,
             plugins: vec![],
+        }
+    }
+
+    #[test]
+    fn plugin_player_name_keeps_dotted_executable_stems() {
+        let suffix = std::env::consts::EXE_SUFFIX;
+        for (exe, player) in [("game", "game-player"), ("game.dev", "game.dev-player")] {
+            let dir = Path::new("dist").join("bin");
+            assert_eq!(
+                plugin_player_beside(&dir.join(format!("{exe}{suffix}"))).unwrap(),
+                dir.join(format!("{player}{suffix}"))
+            );
         }
     }
 

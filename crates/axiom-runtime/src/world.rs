@@ -2174,6 +2174,25 @@ impl WorldRuntime {
                 if let Some(g) = &mut next.state.gameplay {
                     g.settings = self.player;
                 }
+                // Plays queued but not applied yet survive the edit while their player and
+                // clip do; a play the new runtime queued while starting is newer and wins.
+                // Systems that drop their own cues on a reload remove them in `transfer`.
+                let cues = &mut next.state.animation_cues;
+                let started = std::mem::take(&mut cues.pending);
+                let carried: Vec<_> = self
+                    .state
+                    .animation_cues
+                    .pending
+                    .iter()
+                    .filter(|c| {
+                        cues.catalog
+                            .get(&c.entity)
+                            .is_some_and(|clips| clips.contains_key(&c.clip))
+                            && !started.iter().any(|s| s.entity == c.entity)
+                    })
+                    .cloned()
+                    .collect();
+                cues.pending = carried.into_iter().chain(started).collect();
             }
             // Content edits continue the random stream; editing the seed restarts it.
             if next.state.compiled.source.resources.get("core.rng")

@@ -492,8 +492,12 @@ impl RuntimeSystem for ActionSystem {
                     .cloned(),
             );
         } else {
-            // Timeline changes start a new round at the host's current fixed tick.
+            // Timeline changes start a new round at the host's current fixed tick; the old
+            // round's queued clips do not apply to it.
             self.sim.tick = next.tick;
+            next.animation_cues
+                .pending
+                .retain(|p| !old.clips.contains_key(&p.entity));
             self.clips.clear();
         }
         self.sync(next);

@@ -1,17 +1,27 @@
 //! Runtime services that native systems outside `axiom-runtime` use (plugin SDK):
 //! animation playback through `RuntimeState`, on `content/character-lab`.
-use axiom_core::ContentPackage;
+use axiom_core::{gameplay::RuntimeCommand, ContentPackage, World};
 use axiom_runtime::animation::PlayOptions;
 use axiom_runtime::world::{ActionMap, WorldRuntime};
+use serde_json::json;
 
-fn lab() -> WorldRuntime {
-    let world = ContentPackage::load(
+fn world() -> World {
+    ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/character-lab"),
         &axiom_runtime::installed_registry().authoring,
     )
     .unwrap()
-    .world;
-    WorldRuntime::new(world, 1, axiom_runtime::installed_registry()).unwrap()
+    .world
+}
+
+fn lab() -> WorldRuntime {
+    WorldRuntime::new(world(), 1, axiom_runtime::installed_registry()).unwrap()
+}
+
+fn queue(r: &mut WorldRuntime, entity: &str, clip: &str) {
+    r.state
+        .play_animation(entity, clip, PlayOptions::default())
+        .unwrap();
 }
 
 fn clip(r: &WorldRuntime, id: &str) -> String {
@@ -82,4 +92,46 @@ fn play_animation_rejects_unknown_targets_and_invalid_options() {
     assert_eq!(clip(&r, "face"), "pulse");
     assert!(r.state.animation_clips("nobody").is_none());
     assert!(!r.state.animation_finished("face"));
+}
+
+#[test]
+fn a_checkpoint_keeps_plays_that_were_queued_but_not_applied() {
+    let mut w = world();
+    w.capabilities.insert("save".into(), 1);
+    let savable = || WorldRuntime::new(w.clone(), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = savable();
+    queue(&mut r, "face", "pulse_cubic");
+    let saved = r.checkpoint().unwrap();
+    let text = serde_json::to_string(&saved).unwrap();
+    let mut restored = savable();
+    restored
+        .restore_checkpoint(&serde_json::from_str(&text).unwrap())
+        .unwrap();
+    restored.step(&ActionMap::default());
+    assert_eq!(clip(&restored, "face"), "pulse_cubic");
+}
+
+#[test]
+fn a_hot_reload_keeps_queued_plays_whose_target_and_clip_survive() {
+    let mut r = lab();
+    queue(&mut r, "face", "pulse_cubic");
+    let mut edited = world();
+    edited.title = format!("{} (edited)", edited.title);
+    r.reconcile(edited, 2).unwrap();
+    r.step(&ActionMap::default());
+    assert_eq!(clip(&r, "face"), "pulse_cubic");
+}
+
+#[test]
+fn an_animation_play_command_supersedes_an_older_queued_play() {
+    let mut r = lab();
+    queue(&mut r, "face", "pulse_cubic");
+    r.command(&RuntimeCommand::Call {
+        capability: "animation".into(),
+        action: "play".into(),
+        args: json!({"entity":"face","clip":"pulse"}),
+    })
+    .unwrap();
+    r.step(&ActionMap::default());
+    assert_eq!(clip(&r, "face"), "pulse");
 }
