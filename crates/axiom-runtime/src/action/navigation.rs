@@ -1,5 +1,5 @@
 use crate::world::RuntimeState;
-use anyhow::{ensure, Result};
+use anyhow::{Context, Result};
 use axiom_action::{
     simulation::{walkable_with, Simulation},
     Obstacle, Session,
@@ -22,28 +22,9 @@ pub(super) struct Navigation {
     obstacle_scenes: Vec<Option<usize>>,
     // Scene validation limits the world to 128 scenes.
     active_scenes: u128,
-    requested_scenes: u128,
+    pending_placement: Option<(Vec2, f32)>,
+    pub(super) scene_placement_blocked: bool,
     pub(super) hero_y: f32,
-}
-
-fn requested_scenes(state: &RuntimeState) -> u128 {
-    let flags = state
-        .scene_active_override
-        .as_deref()
-        .or_else(|| state.gameplay.as_ref().map(|g| g.active.as_slice()));
-    state
-        .compiled
-        .source
-        .scenes
-        .iter()
-        .enumerate()
-        .fold(0, |mask, (i, scene)| {
-            let active = flags
-                .and_then(|flags| flags.get(i))
-                .copied()
-                .unwrap_or(scene.active);
-            mask | (u128::from(active) << i)
-        })
 }
 
 fn scene_enabled(scenes: u128, index: usize) -> bool {
@@ -89,13 +70,15 @@ impl Navigation {
             scene_indices,
             obstacle_scenes,
             active_scenes: 0,
-            requested_scenes: 0,
+            pending_placement: None,
+            scene_placement_blocked: false,
             hero_y,
         };
-        ensure!(
-            navigation.prepare(sim, state),
-            "no safe action actor placement near the authored start"
-        );
+        let scenes = state.scene_mask();
+        navigation
+            .prepare(sim, scenes, true, sim.combat.as_ref())
+            .context("no safe action actor placement near the authored start")?;
+        navigation.commit(sim, scenes);
         Ok(Some(navigation))
     }
 
@@ -142,41 +125,31 @@ impl Navigation {
         );
     }
 
-    /// Construction and reload must validate placement before publishing the runtime.
-    pub(super) fn prepare(&mut self, sim: &mut Simulation, state: &RuntimeState) -> bool {
-        self.requested_scenes = requested_scenes(state);
-        self.try_scenes(sim, self.requested_scenes)
-    }
-
-    pub(super) fn update_scenes(&mut self, sim: &mut Simulation, state: &RuntimeState) {
-        let scenes = requested_scenes(state);
-        if scenes != self.requested_scenes {
-            // A rejected configuration is tried once. Keep the previous projections and
-            // surfaces until the request changes.
-            self.requested_scenes = scenes;
-            if scenes != self.active_scenes {
-                self.try_scenes(sim, scenes);
+    pub(super) fn prepare(
+        &mut self,
+        sim: &Simulation,
+        scenes: u128,
+        force_placement: bool,
+        combat: Option<&axiom_combat::Scene>,
+    ) -> Result<()> {
+        self.pending_placement = None;
+        if force_placement || scenes != self.active_scenes {
+            self.pending_placement = self.placement(sim, scenes, combat);
+            if self.pending_placement.is_none() {
+                self.scene_placement_blocked = true;
+                return Err(axiom_core::Diagnostic::error(
+                    "scene_placement_blocked",
+                    "/scenes",
+                    "scene activation requires safe placement for all Action actors",
+                ));
             }
         }
+        Ok(())
     }
 
-    pub(super) fn scene_placement_blocked(&self) -> bool {
-        self.requested_scenes != self.active_scenes
-    }
-
-    fn try_scenes(&mut self, sim: &mut Simulation, scenes: u128) -> bool {
-        if !sim.actors.iter().enumerate().all(|(i, actor)| {
-            i == sim.hero
-                || walkable_with(
-                    &sim.session.bounds,
-                    self.blockers(0.0, scenes),
-                    actor.position,
-                    actor.def.radius,
-                )
-        }) {
-            return false;
-        }
-        let Some((position, y)) = self.find_placement(sim, scenes) else {
+    pub(super) fn commit(&mut self, sim: &mut Simulation, scenes: u128) -> bool {
+        self.scene_placement_blocked = false;
+        let Some((position, y)) = self.pending_placement.take() else {
             return false;
         };
         self.active_scenes = scenes;
@@ -190,7 +163,23 @@ impl Navigation {
         true
     }
 
-    fn find_placement(&self, sim: &Simulation, scenes: u128) -> Option<(Vec2, f32)> {
+    fn placement(
+        &self,
+        sim: &Simulation,
+        scenes: u128,
+        combat: Option<&axiom_combat::Scene>,
+    ) -> Option<(Vec2, f32)> {
+        if !sim.actors.iter().enumerate().all(|(i, actor)| {
+            i == sim.hero
+                || walkable_with(
+                    &sim.session.bounds,
+                    self.blockers(0.0, scenes),
+                    actor.position,
+                    actor.def.radius,
+                )
+        }) {
+            return None;
+        }
         let hero = &sim.actors[sim.hero];
         let current = hero.position;
         let radius = hero.def.radius;
@@ -204,10 +193,7 @@ impl Navigation {
                         || p.distance_squared(actor.position) + 1e-6
                             >= (radius + actor.def.radius).powi(2)
                 })
-                && sim
-                    .combat
-                    .as_ref()
-                    .is_none_or(|scene| scene.clear(&hero.id, p, radius))
+                && combat.is_none_or(|scene| scene.clear(&hero.id, p, radius))
         };
         if clear(current, ground.unwrap_or(self.hero_y)) {
             Some((current, ground.unwrap_or(self.hero_y)))

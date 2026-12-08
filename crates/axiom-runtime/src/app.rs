@@ -1071,12 +1071,12 @@ impl App {
         };
         let wait = shot.wait_frames.unwrap_or(run.script.default_wait_frames);
         if !st.configured {
+            if let Some(scenes) = &shot.active_scenes {
+                self.runtime.set_active_scenes(Some(scenes))?;
+            }
             // Restore entities hidden by the previous shot.
             for id in st.hidden_by_shot.drain(..) {
                 self.runtime.set_entity_hidden(&id, false);
-            }
-            if let Some(scenes) = &shot.active_scenes {
-                self.runtime.set_active_scenes(Some(scenes));
             }
             for id in &shot.hide_entities {
                 if self.runtime.set_entity_hidden(id, true) {

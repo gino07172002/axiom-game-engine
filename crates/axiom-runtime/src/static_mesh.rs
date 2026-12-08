@@ -732,7 +732,7 @@ mod tests {
 
         // Activate cave scene -> per-scene environment + shadow_extent kick in;
         // prop_far is behind the camera (z = 150 vs cam at z = 6 looking -Z) and has cast_shadow=false so it frustum-culls!
-        rt.set_active_scenes(Some(&["cave".into()]));
+        rt.set_active_scenes(Some(&["cave".into()])).unwrap();
         let frame1 = rt.render_frame();
         assert!((frame1.environment.fog.unwrap().density - 0.05).abs() < 1e-4);
         assert!((frame1.settings.shadow_extent - 12.0).abs() < 1e-4);
@@ -831,13 +831,15 @@ mod tests {
         assert!(rt.active_lighting_budget_warnings().is_empty());
 
         // Requesting both mutually-exclusive scenes s1 and s2 keeps only the latter (s2) active -> 1 point shadow, 0 warnings!
-        rt.set_active_scenes(Some(&["s1".into(), "s2".into()]));
+        rt.set_active_scenes(Some(&["s1".into(), "s2".into()]))
+            .unwrap();
         assert!(!rt.state.compiled.enabled[0]);
         assert!(rt.state.compiled.enabled[1]);
         assert!(rt.active_lighting_budget_warnings().is_empty());
 
         // Activating non-exclusive s3 alongside s2 produces 2 active point shadows -> surfaced as a runtime warning!
-        rt.set_active_scenes(Some(&["s2".into(), "s3".into()]));
+        rt.set_active_scenes(Some(&["s2".into(), "s3".into()]))
+            .unwrap();
         let warns = rt.active_lighting_budget_warnings();
         assert!(
             warns.iter().any(|w| w.contains("point shadow budget")),

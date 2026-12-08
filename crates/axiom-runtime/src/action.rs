@@ -429,15 +429,42 @@ impl RuntimeSystem for ActionSystem {
     fn pointer(&mut self, dx: f32, _dy: f32) {
         self.yaw = (self.yaw - dx * 0.0035).rem_euclid(std::f32::consts::TAU);
     }
+    fn guards_scene_activation(&self) -> bool {
+        self.navigation.is_some()
+    }
+    fn prepare_scene_activation(
+        &mut self,
+        state: &RuntimeState,
+        scenes: u128,
+        force_placement: bool,
+    ) -> Result<()> {
+        if let Some(nav) = &mut self.navigation {
+            let combat = if force_placement {
+                self.sim.combat.as_ref()
+            } else {
+                state.combat.as_ref().map(|combat| &combat.scene)
+            };
+            nav.prepare(&self.sim, scenes, force_placement, combat)?;
+        }
+        Ok(())
+    }
+    fn commit_scene_activation(&mut self, state: &mut RuntimeState) {
+        if let Some(nav) = &mut self.navigation {
+            if nav.commit(&mut self.sim, state.scene_mask()) {
+                if let Some(combat) = &mut state.combat {
+                    let hero = &self.sim.actors[self.sim.hero];
+                    combat.scene.set_position(&hero.id, hero.position);
+                }
+                self.sync(state);
+            }
+        }
+    }
     fn step(&mut self, state: &mut RuntimeState, input: &ActionMap) {
         self.sim.combat = state.combat.as_ref().map(|c| c.scene.clone());
         self.yaw = (self.yaw
             + input.axis("orbit") * FIXED_DT * tuning(&self.sim.session).orbit_speed())
         .rem_euclid(std::f32::consts::TAU);
         self.zoom(input.axis("zoom"));
-        if let Some(nav) = &mut self.navigation {
-            nav.update_scenes(&mut self.sim, state);
-        }
         self.input(input);
         let direction = self.direction(input);
         if let Some(nav) = &mut self.navigation {
@@ -497,9 +524,6 @@ impl RuntimeSystem for ActionSystem {
             })());
         }
         self.sim.combat = state.combat.as_ref().map(|c| c.scene.clone());
-        if let Some(nav) = &mut self.navigation {
-            nav.update_scenes(&mut self.sim, state);
-        }
         Some((|| {
             let result = match action {
                 "lock" => {
@@ -551,20 +575,16 @@ impl RuntimeSystem for ActionSystem {
             self.sim.tick = next.tick;
             self.clips.clear();
         }
-        if let Some(nav) = &mut self.navigation {
-            ensure!(
-                nav.prepare(&mut self.sim, next),
-                "no safe action actor placement after reload"
-            );
+        if self.navigation.is_none() {
+            self.sync(next);
         }
-        self.sync(next);
         Ok(())
     }
     fn metrics(&self) -> BTreeMap<String, Value> {
         let mut observation = self.sim.observation();
         if let Some(nav) = &self.navigation {
             observation["hero_y"] = json!(nav.hero_y);
-            if nav.scene_placement_blocked() {
+            if nav.scene_placement_blocked {
                 observation["scene_placement_blocked"] = json!(true);
             }
         }

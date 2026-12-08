@@ -911,20 +911,6 @@ impl crate::world::RuntimeSystem for BehaviorSystem {
             state.sync_scenes();
         }
     }
-    fn transfer(
-        &mut self,
-        _old: &dyn crate::world::RuntimeSystem,
-        previous: &crate::world::RuntimeState,
-        next: &mut crate::world::RuntimeState,
-    ) -> Result<()> {
-        if previous.compiled.source.id == next.compiled.source.id {
-            if let (Some(g), Some(old)) = (&mut next.gameplay, &previous.gameplay) {
-                g.transfer(old, next.tick)?;
-            }
-        }
-        next.sync_scenes();
-        Ok(())
-    }
     fn checkpoint_supported(&self) -> bool {
         true
     }

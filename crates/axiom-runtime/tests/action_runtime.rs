@@ -321,10 +321,11 @@ fn identical_xz_blockers_are_filtered_by_floor_and_active_scene() {
             {"min":[0,-1],"max":[0.4,1],"min_y":4,"max_y":6,"scene":"upper"}
         ]);
         let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
-        r.set_active_scenes(Some(&[own_scene.into(), other_scene.into()]));
+        r.set_active_scenes(Some(&[own_scene.into(), other_scene.into()]))
+            .unwrap();
         walk_x(&mut r, 40);
         assert!(position(&r, "hero")[0] <= -0.27);
-        r.set_active_scenes(Some(&[other_scene.into()]));
+        r.set_active_scenes(Some(&[other_scene.into()])).unwrap();
         walk_x(&mut r, 40);
         assert!(position(&r, "hero")[0] > 0.67);
         assert_eq!(position(&r, "hero")[1], y);
@@ -365,7 +366,7 @@ fn elevated_camera_clamps_before_a_near_thin_wall_only_when_it_is_active() {
     ]);
     let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
     assert_eq!(position(&r, "camera"), [0.0, 7.2, 5.5]);
-    r.set_active_scenes(Some(&["walls".into()]));
+    r.set_active_scenes(Some(&["walls".into()])).unwrap();
     steps(&mut r, 1);
     let eye = position(&r, "camera");
     assert!(eye[2] > 0.0 && eye[2] < 0.31, "{eye:?}");
@@ -414,7 +415,8 @@ fn m3a_ground_wall_blocks_an_enemy_hit_after_windup_begins() {
     let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
     steps(&mut r, 1);
     assert_eq!(r.observation().metrics["action"]["stats"]["attacks"], 1);
-    r.set_active_scenes(Some(&["court".into(), "wall".into()]));
+    r.set_active_scenes(Some(&["court".into(), "wall".into()]))
+        .unwrap();
     steps(&mut r, 150);
     assert_eq!(r.observation().metrics["action"]["stats"]["attacks"], 1);
     assert_eq!(r.observation().metrics["action"]["stats"]["hits"], 0);
@@ -437,7 +439,8 @@ fn m3a_unplaceable_scene_activation_keeps_the_hero_valid_and_mobile() {
     w.resources.get_mut("action.session").unwrap()["obstacles"] = json!(obstacles);
     let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
 
-    r.set_active_scenes(Some(&["court".into(), "walls/126".into()]));
+    r.set_active_scenes(Some(&["court".into(), "walls/126".into()]))
+        .unwrap_err();
     steps(&mut r, 1);
     r.assert_valid().unwrap();
     assert_eq!(position(&r, "hero"), [0.0, 0.0, 0.0]);
@@ -449,9 +452,106 @@ fn m3a_unplaceable_scene_activation_keeps_the_hero_valid_and_mobile() {
     assert!(position(&r, "hero")[0] > 1.4);
     r.assert_valid().unwrap();
 
-    r.set_active_scenes(Some(&["court".into()]));
+    r.set_active_scenes(Some(&["court".into()])).unwrap();
     steps(&mut r, 1);
     assert!(r.observation().metrics["action"]["scene_placement_blocked"].is_null());
+}
+
+#[test]
+fn m3a_rejected_scene_switch_keeps_rendering_collision_and_camera_in_sync() {
+    let w = unplaceable_wall_scene();
+    let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
+    let camera = position(&r, "camera");
+    let instances = r.render_frame().instances.len();
+
+    let error = r
+        .set_active_scenes(Some(&["court".into(), "blocked".into()]))
+        .unwrap_err();
+
+    assert_eq!(r.state.active_scene_flags(), [true, false]);
+    assert!(!r.state.compiled.enabled[r.state.compiled.indices["court/walls"]]);
+    assert_eq!(r.render_frame().instances.len(), instances);
+    assert_eq!(position(&r, "camera"), camera);
+    let obs = r.observation();
+    assert_eq!(obs.metrics["action"]["scene_placement_blocked"], true);
+    assert_eq!(
+        obs.metrics["scene_activation"]["active_scenes"],
+        json!(["court"])
+    );
+    assert_eq!(
+        obs.metrics["scene_activation"]["error"]["error"],
+        error.to_string()
+    );
+    walk_x(&mut r, 50);
+    assert!(position(&r, "hero")[0] > 1.4);
+    r.assert_valid().unwrap();
+}
+
+fn unplaceable_wall_scene() -> World {
+    let mut w = exploration([0.0, 0.0, 0.0]);
+    w.scenes[0].entities.retain(|id| id != "court/walls");
+    w.scenes.push(
+        serde_json::from_value(json!({"id":"blocked","entities":["court/walls"],"active":false}))
+            .unwrap(),
+    );
+    w.resources.get_mut("action.session").unwrap()["obstacles"] =
+        json!([{"min":[-7,-7],"max":[7,7],"min_y":0,"max_y":2,"scene":"blocked"}]);
+    w
+}
+
+#[test]
+fn m3a_behavior_scene_rejection_keeps_the_accepted_scene() {
+    let mut w = unplaceable_wall_scene();
+    w.capabilities.insert("behavior".into(), 1);
+    w.systems.push("behavior.execute".into());
+    w.resources.get_mut("input.bindings").unwrap()["buttons"]["switch"] = json!("KeyT");
+    w.resources.insert("behavior.program".into(), json!({
+        "events":{"switch":{"fields":{}}},
+        "inputs":{"switch":"switch"},
+        "rules":[{"id":"switch","event":"switch","actions":[{"kind":"scene","scene":"blocked"}]}]
+    }));
+    let mut r = WorldRuntime::new(w.clone(), 1, installed_registry()).unwrap();
+    r.step(&ActionMap([("switch".into(), 1.0)].into()));
+
+    let obs = r.observation();
+    assert_eq!(obs.metrics["action"]["scene_placement_blocked"], true);
+    assert_eq!(obs.metrics["gameplay"]["active_scenes"], json!(["court"]));
+    assert_eq!(obs.cameras, 1);
+    assert!(!r.state.compiled.enabled[r.state.compiled.indices["court/walls"]]);
+
+    w.title = "Court after a rule requests a switch".into();
+    r.reconcile(w, 2).unwrap();
+    assert_eq!(
+        r.observation().metrics["gameplay"]["active_scenes"],
+        json!(["court"])
+    );
+    assert!(!r.observation().metrics.contains_key("scene_activation"));
+}
+
+#[test]
+fn m3a_title_edit_reloads_after_a_rejected_scene_switch() {
+    let mut w = unplaceable_wall_scene();
+    let mut r = WorldRuntime::new(w.clone(), 1, installed_registry()).unwrap();
+    r.set_active_scenes(Some(&["court".into(), "blocked".into()]))
+        .unwrap_err();
+    steps(&mut r, 1);
+    assert_eq!(
+        r.observation().metrics["action"]["scene_placement_blocked"],
+        true
+    );
+
+    walk_x(&mut r, 50);
+    let hero = position(&r, "hero");
+    w.title = "Reloaded court".into();
+    r.reconcile(w, 2).unwrap();
+
+    assert_eq!(r.observation().rev, 2);
+    assert_eq!(r.observation().activation, "applied");
+    assert_eq!(r.state.compiled.source.title, "Reloaded court");
+    assert_eq!(r.state.active_scene_flags(), [true, false]);
+    assert_eq!(position(&r, "hero"), hero);
+    assert!(!r.observation().metrics.contains_key("scene_activation"));
+    r.assert_valid().unwrap();
 }
 
 #[test]
@@ -459,18 +559,32 @@ fn m3a_scene_override_keeps_its_floor_when_scenes_are_reordered_on_reload() {
     let mut w = exploration([0.0, 0.0, 0.0]);
     add_decks(&mut w, false);
     for (i, id) in ["lower", "upper"].into_iter().enumerate() {
-        w.scenes
-            .push(serde_json::from_value(json!({"id":id,"entities":[],"active":true})).unwrap());
+        let mut deck = w.entity("court/floor").unwrap().clone();
+        deck.id = format!("deck/{id}");
+        deck.components.get_mut("core.transform").unwrap()["position"] =
+            json!([0.0, i as f32 * 4.0 - 0.18, 0.0]);
+        w.scenes.push(
+            serde_json::from_value(json!({"id":id,"entities":[deck.id],"active":true})).unwrap(),
+        );
+        w.entities.push(deck);
         w.resources.get_mut("nav.walkable_surfaces").unwrap()["floors"][i]["scene"] = json!(id);
     }
+    w.scenes[0].entities.retain(|id| id != "court/floor");
+    w.entities.retain(|e| e.id != "court/floor");
     let mut r = WorldRuntime::new(w.clone(), 1, installed_registry()).unwrap();
-    r.set_active_scenes(Some(&["court".into(), "lower".into()]));
+    assert!(r.state.gameplay.is_none());
+    r.set_active_scenes(Some(&["court".into(), "lower".into()]))
+        .unwrap();
     steps(&mut r, 1);
     assert_eq!(position(&r, "hero"), [0.0, 0.0, 0.0]);
+    let instances = r.render_frame().instances.len();
 
     w.scenes.swap(1, 2);
     r.reconcile(w, 2).unwrap();
     assert_eq!(position(&r, "hero"), [0.0, 0.0, 0.0]);
+    assert!(r.state.compiled.enabled[r.state.compiled.indices["deck/lower"]]);
+    assert!(!r.state.compiled.enabled[r.state.compiled.indices["deck/upper"]]);
+    assert_eq!(r.render_frame().instances.len(), instances);
     steps(&mut r, 1);
     assert_eq!(r.state.active_scene_flags(), vec![true, false, true]);
     assert_eq!(position(&r, "hero"), [0.0, 0.0, 0.0]);
