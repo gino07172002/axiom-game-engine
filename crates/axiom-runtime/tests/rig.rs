@@ -615,8 +615,7 @@ fn ground_ik_missing_bones_are_rejected_by_authoring() {
         edits: edits.clone(),
     });
     let apply = store.apply(Some(rev), edits);
-    let verify = store.verify_world(rev, &invalid);
-    for (operation, result) in [("preview", preview), ("apply", apply), ("verify", verify)] {
+    for (operation, result) in [("preview", preview), ("apply", apply)] {
         let error = format!("{:#}", result.expect_err(operation));
         assert!(
             error.contains("/entities/@puppet/components/animation.ground_ik")
@@ -625,7 +624,74 @@ fn ground_ik_missing_bones_are_rejected_by_authoring() {
             "{error}"
         );
     }
+    let verify = store.verify_world(rev, &invalid).unwrap();
+    let warning = &verify["diagnostics"][0];
+    assert_eq!(warning["severity"], "warning", "{verify}");
+    assert_eq!(
+        warning["path"], "/entities/@puppet/components/animation.ground_ik",
+        "{verify}"
+    );
+    assert!(
+        warning["message"]
+            .as_str()
+            .unwrap()
+            .contains("bone not found: missing"),
+        "{verify}"
+    );
     assert_eq!(store.revision().unwrap(), rev);
+}
+
+#[test]
+fn ground_ik_legacy_revision_opens_and_accepts_a_repair() {
+    let mut world = ground_lab();
+    world.capabilities.remove("save");
+    let good_ground = component(&mut world, "puppet", "animation.ground_ik").clone();
+    component(&mut world, "puppet", "animation.ground_ik")["hips"] = json!("missing");
+
+    let database =
+        std::env::temp_dir().join(format!("axiom-legacy-ground-{}.sqlite", std::process::id()));
+    let mut legacy = axiom_core::Registry::core();
+    axiom_animation::authoring::register(&mut legacy);
+    drop(axiom_core::Store::open_with(&database, legacy, world.clone()).unwrap());
+
+    let mut store = axiom_core::Store::open_with(
+        &database,
+        axiom_runtime::installed_registry().authoring,
+        world,
+    )
+    .expect("open the stored revision with a missing hips bone");
+    let (rev, stored) = store.current().unwrap();
+    let mut running = runtime(stored);
+    run(&mut running, 1);
+    let ground = ground_metrics(&running);
+    assert!(
+        ground["fault"]
+            .as_str()
+            .unwrap()
+            .contains("bone not found: missing"),
+        "{ground}"
+    );
+    running.assert_valid().unwrap();
+
+    store
+        .apply(
+            Some(rev),
+            vec![axiom_core::Edit::Core(axiom_core::CoreEdit::SetComponent {
+                entity: "puppet".into(),
+                component: "animation.ground_ik".into(),
+                value: good_ground,
+            })],
+        )
+        .unwrap();
+    let (new_rev, fixed) = store.current().unwrap();
+    assert!(new_rev > rev);
+    running.reconcile(fixed, new_rev).unwrap();
+    run(&mut running, 30);
+    let ground = ground_metrics(&running);
+    assert!(ground["fault"].is_null(), "{ground}");
+    assert_eq!(ground["active_chains"], 2);
+    drop(store);
+    std::fs::remove_file(database).unwrap();
 }
 
 #[test]
@@ -776,7 +842,7 @@ fn grounding_aim_reapplies_the_authored_weight_once() {
 }
 
 #[test]
-fn ground_ik_validates_budgets_and_skeleton_bindings() {
+fn ground_ik_validates_budgets_and_reports_skeleton_faults() {
     let limits = axiom_animation::rig::MAX_GROUND_CONTACTS;
     let chains = axiom_animation::rig::MAX_GROUND_CHAINS;
     let oversized_chains = (0..=chains)
@@ -794,12 +860,6 @@ fn ground_ik_validates_budgets_and_skeleton_bindings() {
             "at most 16 contacts",
         ),
         ("chains", json!(oversized_chains), "at most 8 chains"),
-        ("hips", json!("unknown"), "bone not found: unknown"),
-        (
-            "chains",
-            json!({"broken":{"root":"thigh.L","middle":"shin.R","end":"foot.L"}}),
-            "invalid bone hierarchy",
-        ),
     ] {
         let mut world = ground_lab();
         component(&mut world, "puppet", "animation.ground_ik")[field] = value;
@@ -811,5 +871,25 @@ fn ground_ik_validates_budgets_and_skeleton_bindings() {
             error.contains("animation.ground_ik") && error.contains(message),
             "{error}"
         );
+    }
+    for (field, value, message) in [
+        ("hips", json!("unknown"), "bone not found: unknown"),
+        (
+            "chains",
+            json!({"broken":{"root":"thigh.L","middle":"shin.R","end":"foot.L"}}),
+            "invalid bone hierarchy",
+        ),
+    ] {
+        let mut world = ground_lab();
+        component(&mut world, "puppet", "animation.ground_ik")[field] = value;
+        let mut r = runtime(world);
+        run(&mut r, 1);
+        let ground = ground_metrics(&r);
+        let error = ground["fault"].as_str().expect("ground_ik fault");
+        assert!(
+            error.contains("animation.ground_ik") && error.contains(message),
+            "{error}"
+        );
+        r.assert_valid().unwrap();
     }
 }

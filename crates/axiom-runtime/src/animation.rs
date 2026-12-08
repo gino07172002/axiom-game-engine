@@ -917,8 +917,8 @@ pub fn register(registry: &mut RuntimeRegistry) {
     axiom_animation::authoring::register(&mut registry.authoring);
     registry
         .authoring
-        .world_validators
-        .push(rig::validate_ground_bindings);
+        .write_validators
+        .push(rig::validate_written_ground_bindings);
     choreo::register(&mut registry.authoring);
     parts::register(&mut registry.authoring);
     axiom_animation::authoring::actions_topic(&mut registry.authoring);

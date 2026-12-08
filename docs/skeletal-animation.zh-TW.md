@@ -170,6 +170,7 @@ ACL:`animctl C create|remove`、`animctl C state add|remove|rename|set ..`、`an
 
 - 以最低的接觸球底端計算地面淨空。穿入時沿世界 Y 抬起 `hips`，懸空距離在 `max_float_snap` 內則降低。位移受 `max_pelvis_shift` 限制，`smoothing` 是指數平滑的時間常數（秒），設 0 會立即調整。每個實體最多 16 個接觸球。
 - 接著用解析雙骨 IK 將肢端移到平面上方 `foot_height`，保留原先的世界 XZ 目標。中間骨離地至少 `min_middle_y` 才會解算。肢端在 `snap_above` 距離內時會逐漸接手，`prevent_penetration` 開啟時也會修正低於目標高度的姿勢。用 `pole_offset` 指定彎曲方向，向量用靜止模型座標表示並跟隨髖骨轉動。每個實體最多 8 條鏈，各鏈支援 `weight` 與 `enabled`。
+- 寫入時會比對新增或變更的接地骨骼名稱與模型骨架。模型或匯入選項變更時會重新檢查該實體的接地綁定。若已儲存的修訂在執行時無法解析接地綁定，該實體暫停接地，其他動畫照常執行。可在 `observe` 的播放器 `rig.ground_ik.fault` 找到原因，並提交修訂修正。
 - `observe` 的播放器 `rig.ground_ik` 回報 `pelvis_shift`、`active_chains` 及位移前的 `min_clearance`（公尺）。接地阻止 aim-only 再求解時，該 IK 的 `applied_weight` 為零，`residual` 以最後的端點位置計算。暫停片段時仍會接地。Checkpoint 保存平滑位移，缺少對應狀態時拒絕載入。熱重載以延續的即時變換重新求值。元件定義相同會沿用位移，定義變更時重新開始。
 
 `content/ground-ik-lab` 示範高台上的雙腳著地、手臂朝向標記與馬尾彈簧。實體 Y 為 0.65 m，`floor_y` 為 0.16 m，高台表面位於世界 Y = 0.81 m。人偶資產可用 `python scripts/build-rig-lab.py --ground` 重建。
