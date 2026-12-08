@@ -39,6 +39,10 @@ struct Active {
     cycles: u32,
     /// Expose live participant rates after a stage-wide speed command.
     speed_set: bool,
+    /// The `after` condition was met; the successor starts at the beginning of the next
+    /// step, so calls that the ending step queues (e.g. `stage_stop` from an end-event rule)
+    /// apply first.
+    successor_due: bool,
 }
 
 /// Checkpoint form of the choreography state (only for worlds with stages).
@@ -51,6 +55,8 @@ pub(super) struct SavedStage {
     cycles: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     speed_set: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    successor_due: bool,
     #[serde(default)]
     runs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,6 +127,7 @@ impl Choreo {
             active: self.active.as_ref().map(|a| a.name.clone()),
             cycles: self.active.as_ref().map_or(0, |a| a.cycles),
             speed_set: self.active.as_ref().is_some_and(|a| a.speed_set),
+            successor_due: self.active.as_ref().is_some_and(|a| a.successor_due),
             runs: self.runs,
             fault: self.fault.clone(),
         })
@@ -139,8 +146,8 @@ impl Choreo {
             "checkpoint holds stages this world does not have"
         );
         ensure!(
-            s.active.is_some() || !s.speed_set,
-            "checkpoint tracks stage speeds without an active stage"
+            s.active.is_some() || !(s.speed_set || s.successor_due),
+            "checkpoint tracks stage speeds or a due successor without an active stage"
         );
         self.active = match &s.active {
             Some(name) => {
@@ -152,6 +159,7 @@ impl Choreo {
                     name: name.clone(),
                     cycles: s.cycles,
                     speed_set: s.speed_set,
+                    successor_due: s.successor_due,
                 })
             }
             None => None,
@@ -199,21 +207,19 @@ impl Choreo {
                 "fault": self.fault,
             });
             if let Some(active) = self.active.as_ref().filter(|a| a.speed_set) {
-                let speeds = self.def.stages[&active.name]
-                    .actors
-                    .iter()
-                    .map(|a| {
-                        let p = &players[&a.entity];
-                        // Individual commands can set a negative rate; controllers hold at zero.
-                        let speed = if p.animator.is_some() {
-                            p.speed.max(0.0)
-                        } else {
-                            p.speed
-                        };
-                        (&a.entity, speed)
-                    })
-                    .collect::<BTreeMap<_, _>>();
-                metrics["speeds"] = json!(speeds);
+                // Written straight into the observation (no intermediate map per frame).
+                let mut speeds = serde_json::Map::new();
+                for a in &self.def.stages[&active.name].actors {
+                    let p = &players[&a.entity];
+                    // Individual commands can set a negative rate; controllers hold at zero.
+                    let speed = if p.animator.is_some() {
+                        p.speed.max(0.0)
+                    } else {
+                        p.speed
+                    };
+                    speeds.insert(a.entity.clone(), json!(speed));
+                }
+                metrics["speeds"] = Value::Object(speeds);
             }
             metrics
         })
@@ -495,6 +501,7 @@ impl AnimationSystem {
             name: name.to_owned(),
             cycles: 0,
             speed_set: false,
+            successor_due: false,
         });
         self.choreo.runs += 1;
         self.publish(state);
@@ -579,13 +586,22 @@ impl AnimationSystem {
         active.cycles >= after.cycles
     }
 
-    /// Starts the running stage's `after.next` (same step). A refused next stage leaves the
-    /// current one running and is reported in observe (`animation.stage.fault`).
+    /// Marks the running stage's successor due (its `after` condition was met this step).
+    pub(super) fn successor_due(&mut self) {
+        if let Some(active) = &mut self.choreo.active {
+            active.successor_due = true;
+        }
+    }
+
+    /// Starts `after.next` of a stage whose successor became due in the previous step (unless
+    /// a stop or another stage replaced it since). A refused next stage is reported in
+    /// observe (`animation.stage.fault`) and ends the chain.
     pub(super) fn advance_stage(&mut self, state: &mut RuntimeState) {
         let Some(next) = self
             .choreo
             .active
             .as_ref()
+            .filter(|a| a.successor_due)
             .and_then(|a| self.choreo.def.stages.get(&a.name))
             .and_then(|s| s.after.as_ref())
             .map(|a| a.next.clone())

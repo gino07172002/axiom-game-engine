@@ -174,7 +174,7 @@ fn a_stage_starts_every_actor_and_chains_on_clip_end() {
     assert_eq!(stage["active"], "greet", "{stage}");
     assert_eq!(stage["runs"], 1);
     assert!(stage.get("speeds").is_none(), "legacy observation: {stage}");
-    // The wave is a one-shot: when Axi's wave completes, `rest` starts on that step.
+    // The wave is a one-shot: `rest` starts at the beginning of the step after the wave ends.
     let clips = call(&mut r, "animation", "inspect", json!({"entity":"axi"})).unwrap();
     assert_eq!(clips["result"]["clip"], "wave");
     let mut ticks = 0;
@@ -843,4 +843,85 @@ fn a_slider_without_a_variable_keeps_its_committed_value_in_the_runtime() {
         })
         .is_err());
     assert_eq!(bound(&r), 1.0);
+}
+
+#[test]
+fn a_stop_queued_by_the_ending_steps_event_rule_cancels_the_successor() {
+    let mut w = lab();
+    let program = w.resources.get_mut("behavior.program").unwrap();
+    program["events"]["waved"] = json!({"fields":{}});
+    program["rules"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"stop_on_end","event":"waved",
+        "actions":[{"kind":"call","capability":"animation","action":"stage_stop","args":{}}]}));
+    w.entities
+        .iter_mut()
+        .find(|e| e.id == "axi")
+        .unwrap()
+        .components
+        .get_mut("animation.player")
+        .unwrap()["on_end"] = json!("waved");
+    let mut r = runtime(w);
+    let stage = |r: &WorldRuntime| r.observation().metrics["animation"]["stage"].clone();
+    call(&mut r, "animation", "stage", json!({"stage":"greet"})).unwrap();
+    let mut ticks = 0;
+    while stage(&r)["active"] == "greet" {
+        run(&mut r, 1);
+        ticks += 1;
+        assert!(ticks < 2400, "the wave never ended");
+    }
+    run(&mut r, 10);
+    assert_eq!(
+        stage(&r),
+        json!({"active":null,"cycles":0,"runs":1,"fault":null})
+    );
+    // `rest` never started: the actors keep the clips the stopped stage left them.
+    assert_eq!(player(&r, "axi")["clip"], "wave");
+    assert_eq!(player(&r, "lyn")["clip"], "bow");
+}
+
+#[test]
+fn a_reload_that_edits_the_after_entitys_controller_cancels_a_speed_set_stage() {
+    let mut world = lab();
+    let lyn = world.entities.iter_mut().find(|e| e.id == "lyn").unwrap();
+    lyn.components
+        .insert("animation.controller".into(), json!({"controller":"bow"}));
+    world.resources.insert(
+        "animation.controllers".into(),
+        json!({"controllers":{"bow":{"initial":"bow","states":{
+            "bow":{"motion":{"kind":"clip","clip":"bow"}}
+        }}}}),
+    );
+    let stages = &mut world.resources.get_mut("animation.choreography").unwrap()["stages"];
+    // A controller-driven actor takes params, not a clip, in every stage.
+    for stage in stages.as_object_mut().unwrap().values_mut() {
+        for actor in stage["actors"].as_array_mut().unwrap() {
+            if actor["entity"] == "lyn" {
+                *actor = json!({"entity":"lyn","speed":1});
+            }
+        }
+    }
+    stages["greet"]["after"] = json!({"entity":"lyn","next":"rest","cycles":2});
+    let mut r = runtime(world.clone());
+    let stage = |r: &WorldRuntime| r.observation().metrics["animation"]["stage"].clone();
+    call(&mut r, "animation", "stage", json!({"stage":"greet"})).unwrap();
+    call(&mut r, "animation", "stage_speed", json!({"speed":2})).unwrap();
+    let mut ticks = 0;
+    while stage(&r)["cycles"] != 1 {
+        run(&mut r, 1);
+        ticks += 1;
+        assert!(ticks < 2400, "the bow never looped");
+    }
+    // The controller's motion no longer advances: the pending stage could never finish.
+    let mut edited = world.clone();
+    edited.resources.get_mut("animation.controllers").unwrap()["controllers"]["bow"]["states"]
+        ["bow"]["motion"]["speed"] = json!(0);
+    r.reconcile(edited, 2).unwrap();
+    let s = stage(&r);
+    assert!(s["active"].is_null(), "{s}");
+    assert!(
+        s["fault"].as_str().unwrap().contains("cancelled on reload"),
+        "{s}"
+    );
 }

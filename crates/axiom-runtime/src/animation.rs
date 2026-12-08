@@ -853,6 +853,17 @@ fn asset_signature(source: &axiom_animation::authoring::Source) -> Option<u64> {
     Some(hasher.finish())
 }
 
+/// The authored `animation.controllers` definition of controller `id`.
+fn authored_controller<'a>(state: &'a RuntimeState, id: &str) -> Option<&'a Value> {
+    state
+        .compiled
+        .source
+        .resources
+        .get("animation.controllers")?
+        .get("controllers")?
+        .get(id)
+}
+
 fn load_asset(source: &axiom_animation::authoring::Source) -> Result<Arc<Asset>> {
     let Some(key) = asset_signature(source) else {
         return Ok(Arc::new(axiom_animation::import::load(
@@ -1005,6 +1016,8 @@ impl RuntimeSystem for AnimationSystem {
         Some(self)
     }
     fn step(&mut self, state: &mut RuntimeState, _: &ActionMap) {
+        // Before queued plays, as when the successor started at the end of the last step.
+        self.advance_stage(state);
         for cue in std::mem::take(&mut state.animation_cues.pending) {
             if let Some(player) = self.players.get_mut(&cue.entity) {
                 if let Some(a) = &mut player.animator {
@@ -1124,7 +1137,7 @@ impl RuntimeSystem for AnimationSystem {
         let stage_done = self.stage_cycles();
         self.fire_markers(state);
         if stage_done {
-            self.advance_stage(state);
+            self.successor_due();
         }
         self.publish(state);
         if !state.animation_cues.socket_requests.is_empty() {
@@ -1392,6 +1405,7 @@ impl RuntimeSystem for AnimationSystem {
                 }
             }
         }
+        let (state_before, state_after) = (previous, &*next);
         self.choreo.transfer(&old.choreo, |id| {
             let (Some(p), Some(previous)) = (self.players.get(id), old.players.get(id)) else {
                 return false;
@@ -1405,6 +1419,12 @@ impl RuntimeSystem for AnimationSystem {
                 && p.speed == previous.speed
                 && p.ramp == previous.ramp
                 && p.animator.as_ref().map(|a| &a.id) == previous.animator.as_ref().map(|a| &a.id)
+                // An edited controller graph (e.g. a motion's authored speed) can change how
+                // fast the stage progresses, so a live stage speed does not carry over it.
+                && p.animator.as_ref().is_none_or(|a| {
+                    authored_controller(state_before, &a.id)
+                        == authored_controller(state_after, &a.id)
+                })
         });
         self.parts.transfer(&old.parts);
         self.publish(next);
