@@ -131,7 +131,7 @@ ACL:`animctl C create|remove`、`animctl C state add|remove|rename|set ..`、`an
 
 ## 次級運動與接地
 
-這些約束在 `animation.evaluate` 的 120 Hz 固定步內求值。片段／控制器 → retarget → 淡入 → 骨骼覆寫 → twist → 雙骨 IK → **接地** → **look-at** → **彈簧骨** → 接地改變姿勢時再解一次 **aim-only IK** → 蒙皮。第二次求解沿用原本的混合起點，部分權重只套用一次。啟用接地的 rig 上，與有效雙骨 IK 或當步著地肢體共用受驅動骨骼的彈簧鏈會暫時交出控制。有效的 aim-only IK 也會讓重疊的彈簧鏈交出控制。交出控制的鏈以當步姿勢重置模擬點，其他鏈繼續運作。look-at 依序套用，有共用骨骼的約束會受後續求解影響。
+這些約束在 `animation.evaluate` 的 120 Hz 固定步內求值。片段／控制器 → retarget → 淡入 → 骨骼覆寫 → twist → 雙骨 IK → **接地** → **look-at** → **彈簧骨** → 接地改變姿勢時再解一次 **aim-only IK** → 蒙皮。接地鏈按 ID 排序。肢體著地後，端點的祖先骨骼會受保護，包括肢體根骨以上的骨骼。會轉動受保護骨骼的後續接地鏈、look-at、彈簧鏈和 aim-only 再求解會讓出控制。讓出的彈簧鏈會依當步姿勢重置模擬點，look-at 角度歸零。未受限制的 aim-only 再求解沿用原本的混合起點，部分權重只套用一次。啟用接地時，有效的雙骨 IK 也會保護其驅動骨骼免受彈簧影響。有效的 aim-only IK 在未啟用接地時也享有相同優先權。
 
 - **彈簧骨 `animation.spring`**(元件,需同一實體有 `animation.player`):`chains:{ID:{root, tip?, stiffness, drag, gravity, radius, colliders?, enabled}}`、`colliders:{ID:{bone, offset, tail?, radius}}`(沒有 `tail` = 球,有 = 膠囊,都在骨骼局部座標)、`reset_distance`、`debug`。鏈從 `root` 沿唯一子骨往下(遇到葉骨或分岔停止),或到 `tip`;每根骨(除了尾端)被轉向,讓它的子骨跟著一個模擬點。模擬點在世界座標(實體移動、轉身會甩動),每步:慣性 `(現在 − 上一步) × (1 − drag)`、往動畫方向拉回 `stiffness × dt`、`gravity × dt`(VRM 式單位:每秒位移,不是加速度),再約束回骨長並推出碰撞體(半徑 = 碰撞體 + 鏈的 `radius`)。碰撞體讀「彈簧之前」的姿勢。上限:每實體 8 條鏈、每鏈 32 根骨、合計 64 段、16 個碰撞體;鏈不能共用或巢狀(一條鏈的骨是另一條鏈 root 的祖先)— 建置時明確錯誤並指出 `/entities/@ID/components/animation.spring`。
 - **重置規則**:第一次求值從實體目前位置的動畫姿勢開始(世界座標,沒有速度);模擬點離動畫位置超過 `reset_distance`(預設 1 m,傳送 / 場景切換)時,該點回到動畫位置、速度歸零;熱重載(編輯中修改世界)時 `animation.spring` / `animation.look_at` 內容沒變(只切換 `debug` 也算沒變)就延續模擬,改了就從動畫姿勢重新開始;只有旋轉、移動距離小於 `reset_distance` 的瞬間轉身不會重置(會甩動);暫停播放(`playing:false`)時彈簧照常模擬。
@@ -170,7 +170,7 @@ ACL:`animctl C create|remove`、`animctl C state add|remove|rename|set ..`、`an
 
 - 以最低的接觸球底端計算地面淨空。穿入時沿世界 Y 抬起 `hips`，懸空距離在 `max_float_snap` 內則降低。位移受 `max_pelvis_shift` 限制，`smoothing` 是指數平滑的時間常數（秒），設 0 會立即調整。每個實體最多 16 個接觸球。
 - 接著用解析雙骨 IK 將肢端移到平面上方 `foot_height`，保留原先的世界 XZ 目標。中間骨離地至少 `min_middle_y` 才會解算。肢端在 `snap_above` 距離內時會逐漸接手，`prevent_penetration` 開啟時也會修正低於目標高度的姿勢。用 `pole_offset` 指定彎曲方向，向量用靜止模型座標表示並跟隨髖骨轉動。每個實體最多 8 條鏈，各鏈支援 `weight` 與 `enabled`。
-- `observe` 的播放器 `rig.ground_ik` 回報 `pelvis_shift`、`active_chains` 及位移前的 `min_clearance`（公尺）。暫停片段時仍會接地。Checkpoint 保存平滑位移，缺少對應狀態時拒絕載入。熱重載時元件定義相同會沿用位移，定義變更時重新開始。
+- `observe` 的播放器 `rig.ground_ik` 回報 `pelvis_shift`、`active_chains` 及位移前的 `min_clearance`（公尺）。接地阻止 aim-only 再求解時，該 IK 的 `applied_weight` 為零，`residual` 以最後的端點位置計算。暫停片段時仍會接地。Checkpoint 保存平滑位移，缺少對應狀態時拒絕載入。熱重載以延續的即時變換重新求值。元件定義相同會沿用位移，定義變更時重新開始。
 
 `content/ground-ik-lab` 示範高台上的雙腳著地、手臂朝向標記與馬尾彈簧。實體 Y 為 0.65 m，`floor_y` 為 0.16 m，高台表面位於世界 Y = 0.81 m。人偶資產可用 `python scripts/build-rig-lab.py --ground` 重建。
 

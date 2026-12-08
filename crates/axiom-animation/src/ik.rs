@@ -113,6 +113,17 @@ impl CompiledIk {
         }
     }
 
+    /// Whether solving this constraint would rotate a protected bone.
+    pub fn rotates_claimed_bone(&self, claims: &[bool; MAX_BONES]) -> bool {
+        claims[self.root]
+            || claims[self.middle]
+            || (self.source.end_rotation.is_some() && claims[self.end])
+    }
+
+    pub fn residual(&self, globals: &[Mat4], goal: Vec3) -> f32 {
+        globals[self.end].w_axis.truncate().distance(goal)
+    }
+
     /// Local rotations that are blended by this constraint.
     pub fn rotations(&self, pose: &Pose) -> [Quat; 3] {
         [self.root, self.middle, self.end].map(|bone| pose.local[bone].rotation)

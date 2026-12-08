@@ -246,8 +246,8 @@ impl GroundIkSet {
 }
 
 impl CompiledGroundIk {
-    /// Bones along any limb that planted this evaluation. A spring can still run on
-    /// a branch growing from the end joint, which this solver leaves free to rotate.
+    /// Rotations that could move an endpoint planted this evaluation. The end joint
+    /// itself can rotate, as can bones in branches that don't lead to the endpoint.
     pub fn mark_claims(
         &self,
         s: &CompiledSkeleton,
@@ -256,7 +256,7 @@ impl CompiledGroundIk {
     ) {
         for (i, chain) in self.chains.iter().enumerate() {
             if state.active & (1 << i) != 0 {
-                ik::mark_chain(s, chain.root, chain.end, claims);
+                chain.mark_claims(s, claims);
             }
         }
     }
@@ -320,9 +320,14 @@ impl CompiledGroundIk {
             min_clearance: min_clearance.unwrap_or(0.0),
             active: 0,
         };
+        let mut claims = [false; MAX_BONES];
         for (i, chain) in self.chains.iter().enumerate() {
-            if chain.plant(s, pose, model, inv_model, floor_y, self.hips, globals)? {
+            if !claims[chain.root]
+                && !claims[chain.middle]
+                && chain.plant(s, pose, model, inv_model, floor_y, self.hips, globals)?
+            {
                 state.active |= 1 << i;
+                chain.mark_claims(s, &mut claims);
             }
         }
         Ok(state)
@@ -330,6 +335,14 @@ impl CompiledGroundIk {
 }
 
 impl CompiledChain {
+    fn mark_claims(&self, s: &CompiledSkeleton, claims: &mut [bool; MAX_BONES]) {
+        let mut bone = self.end;
+        while let Some(parent) = s.source.bones[bone].parent {
+            claims[parent] = true;
+            bone = parent;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn plant(
         &self,

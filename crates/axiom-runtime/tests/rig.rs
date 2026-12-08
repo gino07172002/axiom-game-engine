@@ -469,6 +469,165 @@ fn ground_metrics(r: &WorldRuntime) -> Value {
     rig(r, "puppet")["ground_ik"].clone()
 }
 
+fn two_meter_limb() -> World {
+    let mut world = ground_lab();
+    let puppet = world
+        .entities
+        .iter_mut()
+        .find(|e| e.id == "puppet")
+        .unwrap();
+    puppet.components.remove("animation.spring");
+    puppet.components.insert("core.transform".into(), json!({}));
+    puppet.components.insert(
+        "animation.player".into(),
+        json!({"asset":"puppet","clip":"limb","playing":false}),
+    );
+    puppet.components.insert(
+        "animation.ground_ik".into(),
+        json!({"hips":"root","smoothing":0.0,"chains":{"leg":{
+            "root":"thigh.L","middle":"shin.L","end":"foot.L",
+            "foot_height":0.0,"min_middle_y":0.0
+        }}}),
+    );
+    world.resources.get_mut("animation.library").unwrap()["clips"] = json!({
+        "limb":{"id":"limb","duration":1.0,"tracks":[
+            {"bone":"thigh.L","property":"translation","times":[0],"values":[[0,1,0,0]]},
+            {"bone":"shin.L","property":"translation","times":[0],"values":[[0,-0.6,0.8,0]]},
+            {"bone":"foot.L","property":"translation","times":[0],"values":[[0,-0.8,-0.6,0]]}
+        ]}
+    });
+    world
+}
+
+fn assert_planted(r: &mut WorldRuntime) -> Vec3 {
+    let ground = ground_metrics(r);
+    assert_eq!(ground["active_chains"], 1, "{ground}");
+    let foot = bone(r, "puppet", "foot.L").0;
+    assert!(foot.y.abs() < 1e-4, "foot at {foot} with {ground}");
+    foot
+}
+
+#[test]
+fn ground_ik_owns_a_planted_limb_over_the_aim_resolve() {
+    let mut world = two_meter_limb();
+    component(&mut world, "puppet", "animation.player")["ik"] = json!({"aim":{
+        "root":"thigh.L","middle":"shin.L","end":"foot.L",
+        "target":[0.6,0.2,0.0],"pole":[0,0,1],"aim_only":true
+    }});
+    let mut r = runtime(world);
+    run(&mut r, 1);
+    let foot = assert_planted(&mut r);
+    let aim = &r.observation().metrics["animation"]["players"]["puppet"]["ik"]["aim"];
+    assert_eq!(aim["applied_weight"], 0.0, "{aim}");
+    let residual = aim["residual"].as_f64().unwrap() as f32;
+    assert!((residual - foot.distance(Vec3::new(0.6, 0.2, 0.0))).abs() < 1e-5);
+}
+
+#[test]
+fn ground_ik_protects_a_planted_limb_from_an_ancestor_spring() {
+    let mut world = two_meter_limb();
+    let puppet = world
+        .entities
+        .iter_mut()
+        .find(|e| e.id == "puppet")
+        .unwrap();
+    puppet.components.insert(
+        "animation.spring".into(),
+        json!({"chains":{"parent":{"root":"root","tip":"thigh.L","gravity":[0,0,6]}}}),
+    );
+    let mut r = runtime(world);
+    run(&mut r, 8);
+    assert_planted(&mut r);
+    let saved = r.checkpoint().unwrap();
+    let points =
+        &saved.systems["animation.evaluate"]["players"]["puppet"]["rig"]["springs"]["parent"][0];
+    assert_eq!(points[0], points[1], "yielding spring gained velocity");
+}
+
+#[test]
+fn ground_ik_protects_a_planted_limb_from_an_ancestor_look_at() {
+    let mut world = two_meter_limb();
+    let puppet = world
+        .entities
+        .iter_mut()
+        .find(|e| e.id == "puppet")
+        .unwrap();
+    puppet.components.insert(
+        "animation.look_at".into(),
+        json!({"chains":{"parent":{"bones":[{"bone":"root","weight":1.0}],
+            "target":{"kind":"point","position":[0,1,1]},"smoothing":0.0
+        }}}),
+    );
+    let mut r = runtime(world);
+    run(&mut r, 1);
+    assert_planted(&mut r);
+    assert_eq!(rig(&r, "puppet")["look_at"]["parent"], json!([0.0, 0.0]));
+}
+
+#[test]
+fn ground_ik_reloads_with_the_transferred_live_scale() {
+    let mut world = ground_lab();
+    *component(&mut world, "puppet", "animation.player") =
+        json!({"asset":"puppet","clip":"contact","playing":false});
+    world.resources.get_mut("animation.library").unwrap()["clips"] = json!({
+        "contact":{"id":"contact","duration":1.0,"tracks":[
+            {"bone":"root","property":"translation","times":[0],"values":[[0,0.2,0,0]]}
+        ]}
+    });
+    *component(&mut world, "puppet", "animation.ground_ik") = json!({
+        "hips":"root","floor_y":0.10,"smoothing":0.0,
+        "contacts":[{"bone":"root","radius":0.0}]
+    });
+    let mut r = runtime(world.clone());
+    let puppet = r.state.compiled.indices["puppet"];
+    r.state.transforms[puppet].as_mut().unwrap().scale[1] = 2.0;
+    run(&mut r, 1);
+    let before = ground_metrics(&r);
+    assert!((before["min_clearance"].as_f64().unwrap() - 0.30).abs() < 1e-5);
+    let pose = bone(&mut r, "puppet", "root");
+    world
+        .entities
+        .iter_mut()
+        .find(|e| e.id == "puppet")
+        .unwrap()
+        .label = Some("Reloaded puppet".into());
+    r.reconcile(world, 2).unwrap();
+    assert_eq!(ground_metrics(&r), before);
+    assert_eq!(bone(&mut r, "puppet", "root"), pose);
+}
+
+#[test]
+fn ground_ik_missing_bones_are_rejected_by_authoring() {
+    let registry = &axiom_runtime::installed_registry().authoring;
+    let world = ground_lab();
+    let mut store = axiom_core::Store::memory_with(registry.clone(), world.clone()).unwrap();
+    let rev = store.revision().unwrap();
+    let mut invalid = world;
+    let ground = component(&mut invalid, "puppet", "animation.ground_ik");
+    ground["hips"] = json!("missing");
+    let edits = vec![axiom_core::Edit::Core(axiom_core::CoreEdit::SetComponent {
+        entity: "puppet".into(),
+        component: "animation.ground_ik".into(),
+        value: ground.clone(),
+    })];
+    let preview = store.execute(axiom_core::Request::Preview {
+        expected_rev: Some(rev),
+        edits: edits.clone(),
+    });
+    let apply = store.apply(Some(rev), edits);
+    let verify = store.verify_world(rev, &invalid);
+    for (operation, result) in [("preview", preview), ("apply", apply), ("verify", verify)] {
+        let error = format!("{:#}", result.expect_err(operation));
+        assert!(
+            error.contains("/entities/@puppet/components/animation.ground_ik")
+                && error.contains("ground_ik hips")
+                && error.contains("bone not found: missing"),
+            "{error}"
+        );
+    }
+    assert_eq!(store.revision().unwrap(), rev);
+}
+
 #[test]
 fn ground_ik_plants_both_feet_at_the_authored_raised_plane() {
     let mut world = ground_lab();

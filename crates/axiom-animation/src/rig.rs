@@ -688,9 +688,32 @@ impl CompiledLook {
         out: &mut LookState,
         scratch: &mut RigScratch,
     ) -> Result<()> {
+        self.apply_with_claims(s, pose, dt, targets, input, out, scratch, |_| false)
+    }
+
+    /// A chain that would rotate a claimed bone yields and resumes from neutral.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_with_claims(
+        &self,
+        s: &CompiledSkeleton,
+        pose: &mut Pose,
+        dt: f32,
+        targets: &[Option<Vec3>],
+        input: &LookState,
+        out: &mut LookState,
+        scratch: &mut RigScratch,
+        claims: impl Fn(usize) -> bool,
+    ) -> Result<()> {
         out.angles.clone_from(&input.angles);
         out.angles.resize(self.chains.len(), [0.0; 2]);
         for (i, c) in self.chains.iter().enumerate() {
+            if c.bones
+                .iter()
+                .any(|&(bone, weight)| weight > 0.0 && claims(bone))
+            {
+                out.angles[i] = [0.0; 2];
+                continue;
+            }
             s.globals_into(pose, &mut scratch.globals)?;
             let globals = &scratch.globals;
             let reference = c.bones.last().expect("compiled").0;
@@ -786,7 +809,7 @@ pub fn register(r: &mut axiom_core::Registry) {
             "colliders": format!("stable ID -> {{bone, offset:[x,y,z] bone-local m, tail?:[x,y,z] (capsule end), radius:m}}; at most {MAX_SPRING_COLLIDERS}"),
             "reset_distance": "meters 0.05..100, default 1: a point farther than this from its animated place snaps back (teleports)",
             "debug": "bool: draw joints and colliders in the scene view",
-            "order": "after IK, grounding and look-at; chains sharing a driven bone yield on grounded rigs or to active aim-only IK",
+            "order": "after IK, grounding and look-at; chains that would move a planted endpoint yield, as do chains sharing a bone claimed by IK on a grounded rig or by aim-only IK",
         }),
         |v| serde_json::from_value::<SpringSet>(v.clone())?.validate(),
     );
@@ -796,7 +819,7 @@ pub fn register(r: &mut axiom_core::Registry) {
         serde_json::json!({
             "chains": format!("stable ID -> {{bones:[{{bone, weight:0..1}}] parent to child (weights add up to <= 1), target:{{kind:camera}}|{{kind:entity, entity, bone?, offset?}}|{{kind:point, position:[x,y,z] world}}, forward:[x,y,z] model space at rest ([0,0,1]), up ([0,1,0]), max_yaw:degrees 0..180 (60), max_pitch:degrees 0..89 (30), weight:0..1, smoothing:seconds 0..10 (0.15), enabled}}; at most {MAX_LOOK_CHAINS} chains of {MAX_LOOK_BONES} bones"),
             "debug": "bool: draw the reference bone's facing ray",
-            "order": "after IK and grounding, before springs; entity / bone targets read the end of the previous fixed step (one step lag)",
+            "order": "after IK and grounding, before springs; chains that would move a planted endpoint yield; entity / bone targets read the end of the previous fixed step (one step lag)",
         }),
         |v| serde_json::from_value::<LookAtSet>(v.clone())?.validate(),
     );
@@ -812,7 +835,7 @@ pub fn register(r: &mut axiom_core::Registry) {
             "max_float_snap": "0..4 world m (0.45): lower the hips if the lowest contact is within this distance",
             "smoothing": "0..2 seconds (0.03): pelvis smoothing time constant, 0 snaps",
             "enabled": "bool (true)",
-            "order": "after IK, before look-at and springs; active aim-only IK is solved again if grounding affects the pose",
+            "order": "after IK, before look-at and springs; planted endpoints are protected from later chains and aim-only re-solves that would move them",
         }),
         |v| serde_json::from_value::<GroundIkSet>(v.clone())?.validate(),
     );

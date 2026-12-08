@@ -572,12 +572,21 @@ impl Controller {
             let result = result.or_else(|e| at(&format!("/ik/{id}"), Err(e)))?;
             self.ik_pending.push((result, before));
         }
+        let mut grounded = false;
         if let Some(rig) = &mut self.rig {
-            if rig.apply(s, &mut self.accum, &self.ik)? {
-                // Undo the initial aim blends in reverse order, then solve on the grounded pose.
-                for (ik, (_, before)) in self.ik.values().zip(&self.ik_pending).rev() {
-                    if let Some(before) = before {
-                        ik.restore_rotations(&mut self.accum, *before);
+            let mut claims = [false; MAX_BONES];
+            grounded = rig.apply(s, &mut self.accum, &self.ik, &mut claims)?;
+            if grounded {
+                // Undo the initial aim blends in reverse order only where the final
+                // aim solve can leave the planted endpoints in place.
+                for (ik, (result, before)) in self.ik.values().zip(&mut self.ik_pending).rev() {
+                    if let Some(rotations) = *before {
+                        if ik.rotates_claimed_bone(&claims) {
+                            *before = None;
+                            result.applied_weight = 0.0;
+                        } else {
+                            ik.restore_rotations(&mut self.accum, rotations);
+                        }
                     }
                 }
                 for ((id, ik), (result, before)) in self.ik.iter().zip(&mut self.ik_pending) {
@@ -596,7 +605,13 @@ impl Controller {
         if let Some(rig) = &mut self.rig {
             rig.commit();
         }
-        for ((id, _), (result, _)) in self.ik.iter().zip(self.ik_pending.drain(..)) {
+        for ((id, ik), (mut result, _)) in self.ik.iter().zip(self.ik_pending.drain(..)) {
+            if grounded {
+                result.residual = ik.residual(&self.globals, target(self.rig.as_deref(), id, ik));
+                if result.applied_weight == 0.0 && ik.source.weight > 0.0 {
+                    result.reachable = result.residual <= 1e-5;
+                }
+            }
             match self.ik_results.get_mut(id) {
                 Some(slot) => *slot = result,
                 None => {
@@ -900,6 +915,10 @@ fn load_asset(source: &axiom_animation::authoring::Source) -> Result<Arc<Asset>>
 }
 pub fn register(registry: &mut RuntimeRegistry) {
     axiom_animation::authoring::register(&mut registry.authoring);
+    registry
+        .authoring
+        .world_validators
+        .push(rig::validate_ground_bindings);
     choreo::register(&mut registry.authoring);
     parts::register(&mut registry.authoring);
     axiom_animation::authoring::actions_topic(&mut registry.authoring);
@@ -1310,6 +1329,11 @@ impl RuntimeSystem for AnimationSystem {
         self.fired = old.fired;
         self.emit_fault.clone_from(&old.emit_fault);
         for (id, p) in &mut self.players {
+            // The world has already transferred the live transforms, including parents.
+            let mut reevaluate = p
+                .rig
+                .as_mut()
+                .is_some_and(|rig| rig.set_model(rig::model_of(next, next.compiled.indices[id])));
             if let Some(previous) = old.players.get(id) {
                 // The running clip continues only while the new revision still has it (a
                 // clip started by `animation.play` may have been removed); otherwise the
@@ -1354,12 +1378,12 @@ impl RuntimeSystem for AnimationSystem {
                             p.hidden = previous.hidden;
                         }
                     }
-                    p.evaluate(0.)?;
+                    reevaluate = true;
                 }
                 if p.config.asset == previous.config.asset {
                     if let (Some(a), Some(b)) = (&mut p.rig, &previous.rig) {
                         a.carry(b);
-                        p.evaluate(0.)?;
+                        reevaluate = true;
                     }
                 }
                 // A controller keeps its state and parameters by name across edits (live
@@ -1370,9 +1394,12 @@ impl RuntimeSystem for AnimationSystem {
                         a.last_position = b.last_position;
                         a.ignored_cues = b.ignored_cues;
                         p.marker_fresh = previous.marker_fresh;
-                        p.evaluate(0.)?;
+                        reevaluate = true;
                     }
                 }
+            }
+            if reevaluate {
+                p.evaluate(0.)?;
             }
         }
         self.choreo.transfer(&old.choreo);

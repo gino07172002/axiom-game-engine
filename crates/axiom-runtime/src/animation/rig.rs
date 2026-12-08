@@ -84,6 +84,10 @@ impl Rig {
     pub(super) fn grounding_enabled(&self) -> bool {
         self.ground.as_ref().is_some_and(|(_, set)| set.enabled)
     }
+
+    pub(super) fn set_model(&mut self, model: Mat4) -> bool {
+        std::mem::replace(&mut self.model, model) != model
+    }
     /// The resolved model-space target of IK constraint `id`, if it is socket-bound and has
     /// resolved at least once.
     pub(super) fn ik_target(&self, id: &str) -> Option<Vec3> {
@@ -99,6 +103,7 @@ impl Rig {
         s: &CompiledSkeleton,
         pose: &mut Pose,
         ik: &BTreeMap<String, Arc<CompiledIk>>,
+        ground_claims: &mut [bool; MAX_BONES],
     ) -> Result<bool> {
         let grounding_enabled = self.grounding_enabled();
         let Self {
@@ -121,6 +126,7 @@ impl Rig {
             *ground_next = ground
                 .apply(s, pose, *model, *dt, ground_state.pelvis_shift, scratch)
                 .context(GROUND_IK)?;
+            ground.mark_claims(s, *ground_next, ground_claims);
         }
         if let Some((look, _)) = look {
             // Targets are read through a fixed-size view (no allocation): at most 4 chains.
@@ -128,16 +134,20 @@ impl Rig {
             for (slot, (_, t)) in targets.iter_mut().zip(look_targets.iter()) {
                 *slot = *t;
             }
-            if let Err(e) = look.apply(s, pose, *dt, &targets, look_state, look_next, scratch) {
-                // The caller adds the entity's component path.
-                return Err(e.context(LOOK_AT));
-            }
+            look.apply_with_claims(
+                s,
+                pose,
+                *dt,
+                &targets,
+                look_state,
+                look_next,
+                scratch,
+                |bone| ground_claims[bone],
+            )
+            .context(LOOK_AT)?;
         }
         if let Some((spring, _)) = spring {
-            let mut claims = [false; MAX_BONES];
-            if let Some((ground, _)) = ground {
-                ground.mark_claims(s, *ground_next, &mut claims);
-            }
+            let mut claims = *ground_claims;
             for constraint in ik.values() {
                 // Preserve the order of legacy rigs with ordinary IK and springs.
                 if grounding_enabled || constraint.source.aim_only {
@@ -188,6 +198,44 @@ fn source(target: &LookTarget) -> Source {
         }),
         LookTarget::Point { position } => Source::Point(*position),
     }
+}
+
+/// Authoring uses the same imported skeleton and binding checks as activation.
+pub(super) fn validate_ground_bindings(world: &axiom_core::World) -> Result<()> {
+    if !world.capabilities.contains_key("animation") {
+        return Ok(());
+    }
+    let library: axiom_animation::authoring::Library = world.resource("animation.library")?;
+    let mut assets = BTreeMap::new();
+    for entity in &world.entities {
+        let components = world.resolved_components(entity);
+        let Some(ground) = components.get(GROUND_IK) else {
+            continue;
+        };
+        let Some(id) = components["animation.player"]["asset"].as_str() else {
+            continue;
+        };
+        let Some(source) = library.assets.get(id) else {
+            continue;
+        };
+        // An unavailable model is diagnosed by the runtime asset load.
+        let Some(asset) = assets
+            .entry(id.to_owned())
+            .or_insert_with(|| super::load_asset(source).ok())
+        else {
+            continue;
+        };
+        let path = format!(
+            "/entities/@{}/components/{GROUND_IK}",
+            axiom_core::local::escape(&entity.id)
+        );
+        let set: GroundIkSet = at(
+            &path,
+            serde_json::from_value(ground.clone()).map_err(Into::into),
+        )?;
+        at(&path, set.compile(&asset.skeleton))?;
+    }
+    Ok(())
 }
 
 /// World matrix of entity `slot` without allocating (same composition as `matrices()`).
