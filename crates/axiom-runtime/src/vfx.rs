@@ -12,6 +12,7 @@ use std::{
 };
 
 pub const MAX_PARTICLES: usize = 8192;
+const MAX_TRAIL_POINTS: usize = 96;
 /// Keys of `size_curve` / stops of `color_gradient` (the GPU uniform has room for this many).
 pub const MAX_CURVE_KEYS: usize = 8;
 /// One `size_curve` key: particle size (m) at normalized age `t`.
@@ -57,6 +58,10 @@ pub struct Emitter {
     pub attachment: Option<String>,
     pub bone: Option<String>,
     pub texture_mask: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub start_paused: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hidden_when_paused: bool,
 }
 impl Default for Emitter {
     fn default() -> Self {
@@ -82,6 +87,8 @@ impl Default for Emitter {
             attachment: None,
             bone: None,
             texture_mask: None,
+            start_paused: false,
+            hidden_when_paused: false,
         }
     }
 }
@@ -413,17 +420,32 @@ pub fn evaluate_masked(
         ],
     }
 }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Running {
     time: f32,
     paused: bool,
     trail: VecDeque<Vec3>,
     /// `mask_pixels` of the emitter's `texture_mask` (empty without one).
+    #[serde(skip)]
     mask: Vec<(u16, u16)>,
 }
 pub struct VfxSystem {
     pub library: Library,
     running: BTreeMap<String, Running>,
 }
+
+fn emitter_arg(args: &Value) -> Result<&str> {
+    args["id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .context("invalid emitter ID")
+}
+
+fn paused_arg(args: &Value) -> Result<bool> {
+    args["paused"].as_bool().context("paused bool required")
+}
+
 impl VfxSystem {
     /// World origin of `e`. `matrices` is the caller's lazily built world matrix table, shared
     /// by every emitter of one `step` / `extract` / command (built at most once, only when an
@@ -456,6 +478,36 @@ impl RuntimeSystem for VfxSystem {
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         Some(self)
     }
+    fn checkpoint_supported(&self) -> bool {
+        true
+    }
+    fn save_state(&self, _: &RuntimeState) -> Option<Result<Value>> {
+        Some(serde_json::to_value(&self.running).map_err(Into::into))
+    }
+    fn load_state(&mut self, _: &mut RuntimeState, value: &Value) -> Result<()> {
+        let saved: BTreeMap<String, Running> = serde_json::from_value(value.clone())?;
+        ensure!(
+            saved.keys().eq(self.running.keys()),
+            "checkpoint VFX emitters do not match the content"
+        );
+        for (id, r) in &saved {
+            let emitter = &self.library.emitters[id];
+            ensure!(
+                (r.time / emitter.lifetime).is_finite()
+                    && r.time >= 0.0
+                    && r.trail.len() <= MAX_TRAIL_POINTS
+                    && (r.trail.is_empty() || (r.time > 0.0 && emitter.renderer == "ribbon"))
+                    && r.trail.iter().all(|point| point.is_finite()),
+                "invalid checkpoint VFX playback for emitter {id}"
+            );
+        }
+        for (id, mut r) in saved {
+            let old = self.running.get_mut(&id).expect("same emitter IDs");
+            r.mask = std::mem::take(&mut old.mask);
+            *old = r;
+        }
+        Ok(())
+    }
     fn step(&mut self, state: &mut RuntimeState, _input: &ActionMap) {
         let mut matrices = None;
         for (id, e) in &self.library.emitters {
@@ -468,7 +520,7 @@ impl RuntimeSystem for VfxSystem {
             if e.renderer == "ribbon" {
                 let origin = Self::origin(state, e, &mut matrices);
                 r.trail.push_back(origin);
-                if r.trail.len() > 96 {
+                if r.trail.len() > MAX_TRAIL_POINTS {
                     r.trail.pop_front();
                 }
             }
@@ -485,7 +537,7 @@ impl RuntimeSystem for VfxSystem {
             return None;
         }
         Some((|| {
-            let id = args["id"].as_str().context("emitter ID required")?;
+            let id = emitter_arg(args)?;
             let e = self.library.emitters.get(id).context("emitter not found")?;
             let r = self.running.get_mut(id).unwrap();
             match action {
@@ -494,7 +546,7 @@ impl RuntimeSystem for VfxSystem {
                     r.trail.clear();
                 }
                 "pause" => {
-                    r.paused = args["paused"].as_bool().context("paused bool required")?;
+                    r.paused = paused_arg(args)?;
                 }
                 "inspect" => {}
                 _ => anyhow::bail!("unknown VFX action"),
@@ -506,10 +558,28 @@ impl RuntimeSystem for VfxSystem {
             let sample = (0..e.count.min(8))
                 .map(|i| evaluate_masked(e, &r.mask, i, time, origin).position_size)
                 .collect::<Vec<_>>();
-            Ok(
-                json!({"id":id,"backend":e.backend,"renderer":e.renderer,"time":time,"paused":paused,"count":e.count,"trail_points":trail,"cpu_reference_sample":sample,"gpu_note":if e.backend=="gpu"{Some("reference values; GPU execution is checked separately by readback")}else{None}}),
-            )
+            let mut result = json!({"id":id,"backend":e.backend,"renderer":e.renderer,"time":time,"paused":paused,"count":e.count,"trail_points":trail,"cpu_reference_sample":sample,"gpu_note":if e.backend=="gpu"{Some("reference values; GPU execution is checked separately by readback")}else{None}});
+            if e.hidden_when_paused {
+                result["hidden"] = json!(paused);
+            }
+            Ok(result)
         })())
+    }
+    fn check_command(
+        &self,
+        _: &RuntimeState,
+        cap: &str,
+        action: &str,
+        args: &Value,
+    ) -> Option<Result<()>> {
+        (cap == "vfx").then(|| {
+            let id = emitter_arg(args)?;
+            ensure!(self.running.contains_key(id), "emitter not found");
+            if action == "pause" {
+                paused_arg(args)?;
+            }
+            Ok(())
+        })
     }
     fn transfer(
         &mut self,
@@ -536,6 +606,9 @@ impl RuntimeSystem for VfxSystem {
         let mut matrices = None;
         for (id, e) in &self.library.emitters {
             let r = &self.running[id];
+            if r.paused && e.hidden_when_paused {
+                continue;
+            }
             if e.renderer == "ribbon" {
                 frame.vfx.ribbons.push(Ribbon {
                     points: r.trail.iter().copied().collect(),
@@ -581,15 +654,23 @@ impl RuntimeSystem for VfxSystem {
         }
     }
     fn metrics(&self) -> BTreeMap<String, Value> {
+        let emitters = self.running.iter().map(|(id, r)| {
+            let e = &self.library.emitters[id];
+            let mut value = json!({"backend":e.backend,"count":e.count,"time":r.time,"paused":r.paused,"trail_points":r.trail.len()});
+            if e.hidden_when_paused {
+                value["hidden"] = json!(r.paused);
+            }
+            (id, value)
+        });
         BTreeMap::from([(
             "vfx".into(),
-            json!({"emitters":self.running.iter().map(|(id,r)|(id,json!({"backend":self.library.emitters[id].backend,"count":self.library.emitters[id].count,"time":r.time,"paused":r.paused,"trail_points":r.trail.len()}))).collect::<BTreeMap<_,_>>() }),
+            json!({"emitters": emitters.collect::<BTreeMap<_, _>>() }),
         )])
     }
 }
 pub fn register(r: &mut RuntimeRegistry) {
     r.authoring.capabilities.insert("vfx".into(), 1);
-    r.authoring.resource("vfx.library","vfx",json!({"emitters":"stable ID -> seeded emitter: backend cpu|gpu, renderer sprite|mesh|ribbon|light, count, lifetime, origin, velocity, acceleration, color/end_color, size/end_size, optional size_curve [{t,size}] and color_gradient [{t,color}] (2..8 keys, t 0..1 increasing; replace the two-point size/colour for particles; on a ribbon they set width/colour along the trail, head t=0 to tail t=1, else a ribbon uses size and color only), field fountain|smoke|snow|texture, optional floor/bounce, attachment/bone and 1-bit texture_mask"}),|v|serde_json::from_value::<Library>(v.clone())?.validate());
+    r.authoring.resource("vfx.library","vfx",json!({"emitters":"stable ID -> seeded emitter: backend cpu|gpu, renderer sprite|mesh|ribbon|light, count, lifetime, origin, velocity, acceleration, color/end_color, size/end_size, optional size_curve [{t,size}] and color_gradient [{t,color}] (2..8 keys, t 0..1 increasing; replace the two-point size/colour for particles; on a ribbon they set width/colour along the trail, head t=0 to tail t=1, else a ribbon uses size and color only), field fountain|smoke|snow|texture, optional floor/bounce, attachment/bone and 1-bit texture_mask, start_paused (bool, default false, freezes local time at zero until resumed), hidden_when_paused (bool, default false, skips all rendering while paused)"}),|v|serde_json::from_value::<Library>(v.clone())?.validate());
     r.authoring.systems.insert(
         "vfx.simulate".into(),
         SystemDescriptor {
@@ -601,22 +682,23 @@ pub fn register(r: &mut RuntimeRegistry) {
             after: vec!["animation.evaluate".into(), "motion.integrate".into()],
         },
     );
-    for action in ["restart", "pause", "inspect"] {
+    for action in ["restart", "inspect"] {
         r.authoring.action(
             &format!("vfx.{action}"),
             "vfx",
-            json!({"id":"emitter stable ID","paused":"required bool for pause"}),
-            |v| {
-                ensure!(
-                    v["id"]
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty() && s.len() <= 128),
-                    "invalid emitter ID"
-                );
-                Ok(())
-            },
+            json!({"id":"emitter stable ID"}),
+            |v| emitter_arg(v).map(drop),
         );
     }
+    r.authoring.action(
+        "vfx.pause",
+        "vfx",
+        json!({"id":"emitter stable ID","paused":"required bool; true freezes local time and trail, false resumes from the same time"}),
+        |v| {
+            emitter_arg(v)?;
+            paused_arg(v).map(drop)
+        },
+    );
     r.factories.insert("vfx.simulate".into(), |state| {
         let library: Library = state.compiled.source.resource("vfx.library")?;
         library.validate()?;
@@ -648,7 +730,7 @@ pub fn register(r: &mut RuntimeRegistry) {
                 id.clone(),
                 Running {
                     time: 0.0,
-                    paused: false,
+                    paused: e.start_paused,
                     trail: VecDeque::new(),
                     mask: e
                         .texture_mask
@@ -660,12 +742,216 @@ pub fn register(r: &mut RuntimeRegistry) {
         }
         Ok(Box::new(VfxSystem { library, running }))
     });
-    r.authoring.topics.insert("vfx".into(),json!({"library":"vfx.library","actions":["vfx.restart","vfx.pause","vfx.inspect"],"observe":"project /vfx/emitters/<stable-id>","gpu":"analytic trajectories evaluated in a compute pass; validation readback compares CPU reference","checkpoints":"explicitly unsupported for active VFX state"}));
+    r.authoring.topics.insert("vfx".into(),json!({"library":"vfx.library","actions":["vfx.restart","vfx.pause","vfx.inspect"],"pause":"vfx.pause {id, paused:false} resumes the frozen emitter clock; restart resets time and trail and keeps the pause state","observe":"project /vfx/emitters/<stable-id>; hidden reports pause visibility for emitters with hidden_when_paused","gpu":"analytic trajectories evaluated in a compute pass; validation readback compares CPU reference","checkpoints":"preserve emitter time, pause state and ribbon trail"}));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axiom_core::gameplay::RuntimeCommand;
+
+    fn vfx_world(emitters: Value) -> World {
+        let mut world: World =
+            serde_json::from_str(include_str!("../../../content/two-cameras/world.json")).unwrap();
+        world.capabilities.extend([
+            ("animation".into(), 1),
+            ("vfx".into(), 1),
+            ("save".into(), 1),
+        ]);
+        world
+            .systems
+            .extend(["animation.evaluate".into(), "vfx.simulate".into()]);
+        world
+            .resources
+            .insert("animation.library".into(), json!({"assets":{}}));
+        world
+            .resources
+            .insert("vfx.library".into(), json!({"emitters":emitters}));
+        world
+    }
+
+    fn runtime(world: World) -> WorldRuntime {
+        WorldRuntime::new(world, 1, crate::installed_registry()).unwrap()
+    }
+
+    fn call(runtime: &mut WorldRuntime, action: &str, args: Value) -> Result<Value> {
+        runtime.command(&RuntimeCommand::Call {
+            capability: "vfx".into(),
+            action: action.into(),
+            args,
+        })
+    }
+
+    #[test]
+    fn initially_paused_emitters_resume_on_a_fresh_local_clock() {
+        let emitters = json!({
+            "cpu":{"count":8,"seed":40,"field":"texture","texture_mask":["10","11"],"attachment":"marker"},
+            "gpu":{"count":8,"backend":"gpu","seed":41},
+            "light":{"count":1,"renderer":"light"},
+            "mesh":{"count":4,"backend":"gpu","renderer":"mesh"},
+            "ribbon":{"count":1,"renderer":"ribbon","attachment":"marker"}
+        });
+        let mut paused = emitters.clone();
+        for e in paused.as_object_mut().unwrap().values_mut() {
+            e["start_paused"] = json!(true);
+            e["hidden_when_paused"] = json!(true);
+        }
+        paused["visible"] = json!({"start_paused":true,"count":1});
+        let mut r = runtime(vfx_world(paused));
+        for _ in 0..17 {
+            r.step(&ActionMap::default());
+        }
+        let frame = r.render_frame();
+        assert_eq!(frame.vfx.batches.len(), 1);
+        assert_eq!(frame.vfx.batches[0].id, "visible");
+        assert_eq!(frame.vfx.batches[0].time, 0.0);
+        assert!(frame.lights.is_empty());
+        assert!(frame.vfx.ribbons.is_empty());
+        let metrics = &r.observation().metrics["vfx"]["emitters"];
+        for id in ["cpu", "gpu", "light", "mesh", "ribbon"] {
+            assert_eq!(metrics[id]["time"], 0.0);
+            assert_eq!(metrics[id]["paused"], true);
+            assert_eq!(metrics[id]["hidden"], true);
+            assert_eq!(metrics[id]["trail_points"], 0);
+            let reply = call(&mut r, "pause", json!({"id":id,"paused":false})).unwrap();
+            assert_eq!(reply["result"]["time"], 0.0);
+            assert_eq!(reply["result"]["hidden"], false);
+        }
+
+        let mut fresh = runtime(vfx_world(emitters));
+        let legacy = &fresh.observation().metrics["vfx"]["emitters"]["cpu"];
+        assert_eq!(
+            legacy,
+            &json!({"backend":"cpu","count":8,"time":0.0,"paused":false,"trail_points":0})
+        );
+        for tick in 0..8 {
+            for runtime in [&mut fresh, &mut r] {
+                let marker = runtime.state.compiled.indices["marker"];
+                runtime.state.transforms[marker].as_mut().unwrap().position[0] = 2.0 + tick as f32;
+            }
+            let expected = fresh.render_frame();
+            let resumed = r.render_frame();
+            assert_eq!(expected.vfx.batches.len(), 4);
+            assert_eq!(resumed.vfx.batches.len(), 5);
+            for (a, b) in expected.vfx.batches.iter().zip(&resumed.vfx.batches[..4]) {
+                assert_eq!(a.id, b.id);
+                assert_eq!(a.origin, b.origin);
+                assert_eq!(a.time, b.time);
+                assert_eq!(a.emitter.seed, b.emitter.seed);
+                assert_eq!(
+                    bytemuck::cast_slice::<_, u8>(&a.particles),
+                    bytemuck::cast_slice::<_, u8>(&b.particles)
+                );
+            }
+            assert_eq!(
+                expected.vfx.ribbons[0].points,
+                resumed.vfx.ribbons[0].points
+            );
+            assert_eq!(expected.lights[0].position, resumed.lights[0].position);
+            assert_eq!(expected.lights[0].intensity, resumed.lights[0].intensity);
+            r.step(&ActionMap::default());
+            fresh.step(&ActionMap::default());
+        }
+    }
+
+    #[test]
+    fn vfx_checkpoint_and_reload_keep_live_pause_time_and_trail() {
+        let world = vfx_world(json!({
+            "cpu":{"count":8,"field":"texture","texture_mask":["10","11"],"start_paused":true},
+            "held":{"count":1,"start_paused":true,"hidden_when_paused":true},
+            "ribbon":{"renderer":"ribbon","count":1,"hidden_when_paused":true,"attachment":"marker"}
+        }));
+        let mut r = runtime(world.clone());
+        call(&mut r, "pause", json!({"id":"cpu","paused":false})).unwrap();
+        for tick in 0..100 {
+            let marker = r.state.compiled.indices["marker"];
+            r.state.transforms[marker].as_mut().unwrap().position[0] = tick as f32 / 10.0;
+            r.step(&ActionMap::default());
+        }
+        call(&mut r, "pause", json!({"id":"ribbon","paused":true})).unwrap();
+        let before = r.observation().metrics["vfx"].clone();
+        assert_eq!(
+            before["emitters"]["ribbon"]["trail_points"],
+            MAX_TRAIL_POINTS
+        );
+        assert!(r.render_frame().vfx.ribbons.is_empty());
+        r.reconcile(world.clone(), 2).unwrap();
+        assert_eq!(r.observation().metrics["vfx"], before);
+
+        let saved = serde_json::to_vec(&r.checkpoint().unwrap()).unwrap();
+        let saved: crate::checkpoint::Checkpoint = serde_json::from_slice(&saved).unwrap();
+        let mut restored = runtime(world);
+        restored.restore_checkpoint(&saved).unwrap();
+        assert_eq!(restored.observation().metrics["vfx"], before);
+        assert_eq!(before["emitters"]["held"]["time"], 0.0);
+        assert_eq!(before["emitters"]["held"]["paused"], true);
+        assert!(restored.render_frame().vfx.ribbons.is_empty());
+        let mut missing_state = saved.clone();
+        missing_state.systems.remove("vfx.simulate");
+        assert!(restored.restore_checkpoint(&missing_state).is_err());
+        let mut wrong_state = saved;
+        wrong_state.systems.get_mut("vfx.simulate").unwrap()["ribbon"]["time"] = json!(-1);
+        assert!(restored.restore_checkpoint(&wrong_state).is_err());
+        assert_eq!(restored.observation().metrics["vfx"], before);
+
+        for runtime in [&mut r, &mut restored] {
+            call(runtime, "pause", json!({"id":"ribbon","paused":false})).unwrap();
+        }
+        for _ in 0..3 {
+            let a = r.render_frame();
+            let b = restored.render_frame();
+            assert_eq!(a.vfx.ribbons[0].points, b.vfx.ribbons[0].points);
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(&a.vfx.batches[0].particles),
+                bytemuck::cast_slice::<_, u8>(&b.vfx.batches[0].particles)
+            );
+            r.step(&ActionMap::default());
+            restored.step(&ActionMap::default());
+        }
+        call(&mut restored, "pause", json!({"id":"ribbon","paused":true})).unwrap();
+        let restart = call(&mut restored, "restart", json!({"id":"ribbon"})).unwrap();
+        assert_eq!(restart["result"]["time"], 0.0);
+        assert_eq!(restart["result"]["trail_points"], 0);
+        assert_eq!(restart["result"]["paused"], true);
+    }
+
+    #[test]
+    fn vfx_rejects_invalid_pause_configuration_and_batch_arguments() {
+        for field in ["start_paused", "hidden_when_paused"] {
+            let mut emitter = json!({});
+            emitter[field] = json!("true");
+            let world = vfx_world(json!({"fx":emitter}));
+            let error = world
+                .compile(&crate::installed_registry().authoring)
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("expected a boolean"));
+        }
+        let mut r = runtime(vfx_world(json!({"fx":{}})));
+        r.step(&ActionMap::default());
+        let before = r.observation().metrics["vfx"].clone();
+        for args in [
+            json!({"id":"fx"}),
+            json!({"id":"fx","paused":1}),
+            json!({"id":"missing","paused":true}),
+        ] {
+            let result = r.command(&RuntimeCommand::Batch {
+                commands: vec![
+                    RuntimeCommand::Call {
+                        capability: "vfx".into(),
+                        action: "restart".into(),
+                        args: json!({"id":"fx"}),
+                    },
+                    RuntimeCommand::Call {
+                        capability: "vfx".into(),
+                        action: "pause".into(),
+                        args,
+                    },
+                ],
+            });
+            assert!(result.is_err());
+            assert_eq!(r.observation().metrics["vfx"], before);
+        }
+    }
 
     /// The per-emitter mask table gives bit-identical particles to the old per-particle scan
     /// (same row-major order), so seeded results do not change.

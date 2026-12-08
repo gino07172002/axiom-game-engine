@@ -38,7 +38,12 @@
 
 執行期動作 `animation.stage {stage}`:**同一個固定步**套用所有演出者 —— 先在每個玩家的副本上套用並求值,全部成功才一起寫回(真正原子,任一失敗都不改變);成功後成為目前階段(循環數歸零)。`after` 達成時,在**同一步**開始下一個階段;下一階段被拒(不可能在建置驗證後發生,除非執行期改了速度等)時記在 `observe animation.stage.fault`,停止串接。建置時檢查:演出者有 `animation.player`、片段存在、有 `clip` 的演出者不能由控制器驅動、`params` 需要控制器且參數存在、`after.entity` 有玩家、`after.next` 存在(錯誤碼 `invalid_choreography`,路徑到 `/resources/animation.choreography/stages/ID`)。
 
-觀測:`animation.stage = {active, cycles, runs, fault}`(只有有這個資源的世界才出現,舊世界的 `state_hash` 不變)。Checkpoint:存 `active / cycles / runs / fault`(`SavedAnimation.stage`,舊存檔沒有這欄;有編排的世界讀到沒有這欄的存檔會明確拒絕)。熱重載:目前階段名稱仍存在就延續(循環數保留)。
+執行中的階段可以接收兩個動作，參數也可由 `discover actions` 查詢。
+
+- `animation.stage_speed {"speed":2}` 在目前的 tick 將所有演出者的播放倍率立即設為 2，取代各自的速度漸變，保留播放時間與已累計的循環數。倍率接受 0..8（包含端點），適用於片段與控制器。0 讓播放時間停止累加，控制器仍會檢查狀態切換條件。已有的播放／暫停旗標照常生效。沒有作用中的階段時，回傳空的演出者清單。
+- `animation.stage_stop {}` 取消目前階段與自動接續的 `after` 排程。演出者繼續以當時的速率播放，結束事件照常發送。重複呼叫安全，沒有階段可取消時回傳 `stopped: null`。
+
+`observe` 的 `animation.stage` 提供 `active / cycles / runs / fault`，只出現在有此資源的世界。執行過 `stage_speed` 的作用中階段另有 `speeds`，以實體 ID 為鍵列出目前的玩家倍率，反映後續個別調速。控制器各動作或狀態的倍率仍會套用。Checkpoint 保存階段、循環、是否啟用倍率觀測，以及各玩家的倍率與播放時間。有編排的世界讀到缺少階段狀態的舊存檔時會明確拒絕。熱重載若改變已整組調速的階段定義，或改變演出者及循環來源的播放狀態，會取消排程並在 `fault` 回報原因。已取消的排程在重載與讀檔後仍維持取消。
 
 編寫:ACL `stage ID set {JSON} | stage ID remove`(刪除被其他階段 `after.next` 指到的階段 → `in_use`);編輯器 `anim.stage ID set {..} | ID remove`(World 選單;同一個 `ops::edit_stage`);資源不存在時建立。
 

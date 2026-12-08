@@ -173,6 +173,7 @@ fn a_stage_starts_every_actor_and_chains_on_clip_end() {
     let stage = &r.observation().metrics["animation"]["stage"];
     assert_eq!(stage["active"], "greet", "{stage}");
     assert_eq!(stage["runs"], 1);
+    assert!(stage.get("speeds").is_none(), "legacy observation: {stage}");
     // The wave is a one-shot: when Axi's wave completes, `rest` starts on that step.
     let clips = call(&mut r, "animation", "inspect", json!({"entity":"axi"})).unwrap();
     assert_eq!(clips["result"]["clip"], "wave");
@@ -448,6 +449,230 @@ fn savable() -> World {
     w.entities
         .push(serde_json::from_value(json!({"id":"camera/fixed","components":cam})).unwrap());
     w
+}
+
+#[test]
+fn stage_speed_changes_every_actor_in_place_and_rejects_invalid_args_before_a_batch() {
+    let mut world = lab();
+    let lyn = world.entities.iter_mut().find(|e| e.id == "lyn").unwrap();
+    lyn.components
+        .insert("animation.controller".into(), json!({"controller":"bow"}));
+    world.resources.insert(
+        "animation.controllers".into(),
+        json!({"controllers":{"bow":{"initial":"bow","states":{
+            "bow":{"motion":{"kind":"clip","clip":"bow"}}
+        }}}}),
+    );
+    let stages = &mut world.resources.get_mut("animation.choreography").unwrap()["stages"];
+    for stage in stages.as_object_mut().unwrap().values_mut() {
+        let lyn = stage["actors"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|actor| actor["entity"] == "lyn")
+            .unwrap();
+        *lyn = json!({"entity":"lyn","speed":1});
+    }
+    let mut r = runtime(world);
+    let stage = |r: &WorldRuntime| r.observation().metrics["animation"]["stage"].clone();
+    let times = |r: &WorldRuntime| ["axi", "lyn"].map(|id| player(r, id)["time"].as_f64().unwrap());
+    call(&mut r, "animation", "stage", json!({"stage":"greet"})).unwrap();
+    run(&mut r, 10);
+    assert_eq!(
+        stage(&r),
+        json!({"active":"greet","cycles":0,"runs":1,"fault":null})
+    );
+    call(
+        &mut r,
+        "animation",
+        "speed",
+        json!({"entity":"lyn","speed":4,"ramp_seconds":10}),
+    )
+    .unwrap();
+    let initial = times(&r);
+    let tick = r.state.tick;
+    let frozen = call(&mut r, "animation", "stage_speed", json!({"speed":0})).unwrap();
+    assert_eq!(frozen["result"]["actors"], json!(["axi", "lyn"]));
+    assert_eq!(r.state.tick, tick);
+    assert_eq!(times(&r), initial);
+    run(&mut r, 20);
+    assert_eq!(times(&r), initial, "the previous ramp was cancelled");
+    let speeds = &stage(&r)["speeds"];
+    assert_eq!(*speeds, json!({"axi":0.0,"lyn":0.0}));
+    for bad in [
+        json!({}),
+        json!({"speed":"2"}),
+        json!({"speed":8.00000001}),
+        json!({"speed":-1}),
+        json!({"speed":2,"entity":"axi"}),
+    ] {
+        let result = r.command(&RuntimeCommand::Batch {
+            commands: vec![
+                RuntimeCommand::Call {
+                    capability: "animation".into(),
+                    action: "stage_stop".into(),
+                    args: json!({}),
+                },
+                RuntimeCommand::Call {
+                    capability: "animation".into(),
+                    action: "stage_speed".into(),
+                    args: bad,
+                },
+            ],
+        });
+        assert!(result.is_err());
+        assert_eq!(stage(&r)["active"], "greet");
+    }
+    assert!(call(&mut r, "animation", "stage_stop", json!({"stage":"greet"})).is_err());
+    call(&mut r, "animation", "stage_speed", json!({"speed":2})).unwrap();
+    run(&mut r, 10);
+    for (actual, before) in times(&r).into_iter().zip(initial) {
+        let expected = 20.0 * f64::from(axiom_runtime::world::FIXED_DT);
+        assert!((actual - before - expected).abs() < 1e-6);
+    }
+    assert_eq!(stage(&r)["speeds"], json!({"axi":2.0,"lyn":2.0}));
+    call(
+        &mut r,
+        "animation",
+        "speed",
+        json!({"entity":"axi","speed":1}),
+    )
+    .unwrap();
+    assert_eq!(stage(&r)["speeds"], json!({"axi":1.0,"lyn":2.0}));
+}
+
+#[test]
+fn stage_speed_and_cancel_survive_checkpoints_and_same_stage_reload() {
+    let mut world = savable();
+    let stages = &mut world.resources.get_mut("animation.choreography").unwrap()["stages"];
+    stages["greet"]["actors"][0]["looping"] = json!(true);
+    stages["greet"]["after"]["cycles"] = json!(2);
+    let mut r = runtime(world.clone());
+    let stage = |r: &WorldRuntime| r.observation().metrics["animation"]["stage"].clone();
+    call(&mut r, "animation", "stage", json!({"stage":"greet"})).unwrap();
+    call(&mut r, "animation", "stage_speed", json!({"speed":3})).unwrap();
+    for _ in 0..1200 {
+        if stage(&r)["cycles"] == 1 {
+            break;
+        }
+        run(&mut r, 1);
+    }
+    let pending = stage(&r);
+    assert_eq!(pending["active"], "greet");
+    assert_eq!(pending["cycles"], 1);
+    assert_eq!(pending["speeds"], json!({"axi":3.0,"lyn":3.0}));
+    r.reconcile(world.clone(), 2).unwrap();
+    assert_eq!(stage(&r), pending);
+
+    let round_trip = |r: &WorldRuntime| {
+        let saved = serde_json::to_vec(&r.checkpoint().unwrap()).unwrap();
+        let mut restored = runtime(world.clone());
+        restored
+            .restore_checkpoint(&serde_json::from_slice(&saved).unwrap())
+            .unwrap();
+        assert_eq!(stage(&restored), stage(r));
+        for id in ["axi", "lyn"] {
+            assert_eq!(player(&restored, id), player(r, id));
+        }
+        restored
+    };
+    let mut changed = round_trip(&r);
+    let mut edited = world.clone();
+    edited.resources.get_mut("animation.choreography").unwrap()["stages"]["greet"]["after"]
+        ["cycles"] = json!(3);
+    changed.reconcile(edited, 3).unwrap();
+    assert!(stage(&changed)["active"].is_null());
+    assert!(stage(&changed)["fault"]
+        .as_str()
+        .unwrap()
+        .contains("cancelled on reload"));
+    let mut changed = round_trip(&r);
+    let mut edited = world.clone();
+    edited
+        .entities
+        .iter_mut()
+        .find(|e| e.id == "axi")
+        .unwrap()
+        .components
+        .get_mut("animation.player")
+        .unwrap()["speed"] = json!(1.5);
+    changed.reconcile(edited, 3).unwrap();
+    assert!(stage(&changed)["active"].is_null());
+    assert!(stage(&changed)["fault"]
+        .as_str()
+        .unwrap()
+        .contains("playback changed"));
+
+    let mut with_schedule = round_trip(&r);
+    let stopped = call(&mut r, "animation", "stage_stop", json!({})).unwrap();
+    assert_eq!(stopped["result"]["stopped"], "greet");
+    let stopped = call(&mut r, "animation", "stage_stop", Value::Null).unwrap();
+    assert_eq!(stopped["result"]["stopped"], Value::Null);
+    let no_stage = call(&mut r, "animation", "stage_speed", json!({"speed":8})).unwrap();
+    assert_eq!(no_stage["result"]["actors"], json!([]));
+    r.reconcile(world.clone(), 3).unwrap();
+    let mut cancelled = round_trip(&r);
+    let before = player(&cancelled, "axi");
+    run(&mut cancelled, 1);
+    assert_ne!(player(&cancelled, "axi")["time"], before["time"]);
+    run(&mut cancelled, 600);
+    run(&mut with_schedule, 601);
+    assert_eq!(stage(&with_schedule)["active"], "rest");
+    assert_eq!(
+        stage(&cancelled),
+        json!({"active":null,"cycles":0,"runs":1,"fault":null})
+    );
+    assert_eq!(player(&cancelled, "axi")["clip"], "wave");
+    assert_eq!(
+        call(
+            &mut cancelled,
+            "animation",
+            "inspect",
+            json!({"entity":"axi"})
+        )
+        .unwrap()["result"]["speed"],
+        3.0
+    );
+}
+
+#[test]
+fn a_bone_attached_emitter_resumes_at_the_saved_socket_before_the_next_tick() {
+    let mut world = savable();
+    world
+        .capabilities
+        .extend([("motion".into(), 1), ("vfx".into(), 1)]);
+    world
+        .systems
+        .extend(["motion.integrate".into(), "vfx.simulate".into()]);
+    world.resources.insert(
+        "vfx.library".into(),
+        json!({"emitters":{"fx":{
+            "attachment":"axi","bone":"chest","count":1,
+            "start_paused":true,"hidden_when_paused":true
+        }}}),
+    );
+    let mut original = runtime(world.clone());
+    run(&mut original, 10);
+    let saved = serde_json::to_vec(&original.checkpoint().unwrap()).unwrap();
+    let mut restored = runtime(world);
+    restored
+        .restore_checkpoint(&serde_json::from_slice(&saved).unwrap())
+        .unwrap();
+
+    for r in [&mut original, &mut restored] {
+        assert!(r.render_frame().vfx.batches.is_empty());
+        call(r, "vfx", "pause", json!({"id":"fx","paused":false})).unwrap();
+    }
+    let expected = original.render_frame();
+    let actual = restored.render_frame();
+    let emitter = &actual.vfx.batches[0];
+    assert_eq!(emitter.time, 0.0);
+    assert!(emitter.origin.y > 0.5, "must use the chest socket");
+    assert_eq!(emitter.origin, expected.vfx.batches[0].origin);
+    assert_eq!(
+        emitter.particles[0].position_size,
+        expected.vfx.batches[0].particles[0].position_size
+    );
 }
 
 #[test]

@@ -92,6 +92,14 @@ cargo build -p axiom
 
 用 `vfx.inspect {id}` 讀取最多 8 個 CPU 參考樣本；GPU backend 的回覆明確標示為參考資料，實際 GPU 運算另由 storage readback 驗證。材質局部修改以 resource `render.shaders`、欄位 `/materials/metal/parameters/metalness` 為例，仍使用 select、preview、apply/execute、observe_delta 和 undo。
 
+### 發射器暫停
+
+在 `vfx.library.emitters` 的發射器中可選填布林值 `start_paused` 與 `hidden_when_paused`，預設皆為 `false`。前者讓發射器從暫停狀態啟動，當地時間為 0，緞帶尚未收集任何點。後者在暫停期間隱藏粒子、網格、燈光與緞帶；省略時仍可顯示凍結的效果。啟用 `hidden_when_paused` 時，`observe` 與 `vfx.inspect` 會回報 `hidden`。
+
+以 `vfx.pause {"id":"fx/02-gpu","paused":false}` 恢復。恢復當下仍是當地時間 0，下一個固定步才開始累加時間。使用相同的發射器參數、種子及恢復後相同的掛點軌跡，各步的粒子樣本與緞帶就等同於在恢復當下新建一個持續運作的發射器。再次暫停會凍結當時的時間與緞帶，恢復則接著運作。`vfx.restart {id}` 清零時間和緞帶並保留暫停狀態。
+
+Checkpoint 保存各發射器的當地時間、暫停狀態和緞帶取樣點。骨骼掛點會保留最後一次取樣，載入後可在下一個固定步之前從相同位置取樣。相同定義的發射器在熱重載時延續狀態，修改過的發射器則依編寫值重新啟動。
+
 ## 驗證與再生
 
 ```powershell
@@ -112,4 +120,4 @@ cargo run -p axiom-runtime --example verify_vfx_gpu
 
 PBR 的環境反射使用程序天空／棚燈，不是反射探針、SSR 或即時光追。細分展台是 CPU 均勻網格細分，不是 GPU adaptive tessellation、Phong 或 PN triangles。Forward 展台呈現材質屬性，不提供 deferred G-buffer 採樣。次表面展台是 wrap diffuse／薄表面透射近似，不是屏幕空間 SSS。體積霧採限定體積的密度步進，不是完整全域體積光或多重散射。CPU 位圖發射為二值遮罩，不宣稱 GPU 任意貼圖取樣。
 
-透明粒子與材質仍受繪製順序影響；目前沒有 OIT。程序三角網格沿用既有網格渲染的陰影限制。VFX 與導覽私有狀態 checkpoint 目前會明確回報未支援；authoring 修訂仍會保存。
+透明粒子與材質仍受繪製順序影響；目前沒有 OIT。程序三角網格沿用既有網格渲染的陰影限制。導覽系統仍會明確拒絕 checkpoint；authoring 修訂仍會保存。

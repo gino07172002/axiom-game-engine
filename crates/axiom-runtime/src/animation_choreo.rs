@@ -37,6 +37,8 @@ struct Active {
     name: String,
     /// Clip cycles the `after` entity completed since the stage started.
     cycles: u32,
+    /// Expose live participant rates after a stage-wide speed command.
+    speed_set: bool,
 }
 
 /// Checkpoint form of the choreography state (only for worlds with stages).
@@ -47,6 +49,8 @@ pub(super) struct SavedStage {
     active: Option<String>,
     #[serde(default)]
     cycles: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    speed_set: bool,
     #[serde(default)]
     runs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,6 +120,7 @@ impl Choreo {
         self.present.then(|| SavedStage {
             active: self.active.as_ref().map(|a| a.name.clone()),
             cycles: self.active.as_ref().map_or(0, |a| a.cycles),
+            speed_set: self.active.as_ref().is_some_and(|a| a.speed_set),
             runs: self.runs,
             fault: self.fault.clone(),
         })
@@ -133,6 +138,10 @@ impl Choreo {
             self.present,
             "checkpoint holds stages this world does not have"
         );
+        ensure!(
+            s.active.is_some() || !s.speed_set,
+            "checkpoint tracks stage speeds without an active stage"
+        );
         self.active = match &s.active {
             Some(name) => {
                 ensure!(
@@ -142,6 +151,7 @@ impl Choreo {
                 Some(Active {
                     name: name.clone(),
                     cycles: s.cycles,
+                    speed_set: s.speed_set,
                 })
             }
             None => None,
@@ -151,24 +161,61 @@ impl Choreo {
         Ok(())
     }
 
-    /// Hot reload: the running stage continues (its cycle count kept) while it still exists.
-    pub(super) fn transfer(&mut self, old: &Self) {
+    /// A live speed change is tied to the stage definition and to the playback that was
+    /// carried over. Cancel its schedule if an authoring edit resets either.
+    pub(super) fn transfer(&mut self, old: &Self, mut playback_kept: impl FnMut(&str) -> bool) {
         self.runs = old.runs;
         self.fault.clone_from(&old.fault);
-        self.active = old
-            .active
-            .clone()
-            .filter(|a| self.def.stages.contains_key(&a.name));
+        let Some(active) = &old.active else {
+            return;
+        };
+        let stage = self.def.stages.get(&active.name);
+        if !active.speed_set {
+            self.active = stage.map(|_| active.clone());
+        } else if stage.is_some_and(|stage| {
+            old.def.stages.get(&active.name) == Some(stage)
+                && stage
+                    .actors
+                    .iter()
+                    .map(|actor| actor.entity.as_str())
+                    .chain(stage.after.iter().map(|after| after.entity.as_str()))
+                    .all(&mut playback_kept)
+        }) {
+            self.active = Some(active.clone());
+        } else {
+            self.fault = Some(format!(
+                "stage {} cancelled on reload: stage definition or playback changed",
+                active.name
+            ));
+        }
     }
 
-    pub(super) fn metrics(&self) -> Option<Value> {
+    pub(super) fn metrics(&self, players: &BTreeMap<String, Controller>) -> Option<Value> {
         self.present.then(|| {
-            json!({
+            let mut metrics = json!({
                 "active": self.active.as_ref().map(|a| &a.name),
                 "cycles": self.active.as_ref().map_or(0, |a| a.cycles),
                 "runs": self.runs,
                 "fault": self.fault,
-            })
+            });
+            if let Some(active) = self.active.as_ref().filter(|a| a.speed_set) {
+                let speeds = self.def.stages[&active.name]
+                    .actors
+                    .iter()
+                    .map(|a| {
+                        let p = &players[&a.entity];
+                        // Individual commands can set a negative rate; controllers hold at zero.
+                        let speed = if p.animator.is_some() {
+                            p.speed.max(0.0)
+                        } else {
+                            p.speed
+                        };
+                        (&a.entity, speed)
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                metrics["speeds"] = json!(speeds);
+            }
+            metrics
         })
     }
 }
@@ -212,6 +259,25 @@ pub(super) fn stage_arg(args: &Value) -> Result<&str> {
         .context("animation.stage needs {\"stage\":\"stage ID\"}")
 }
 
+pub(super) fn stage_speed_arg(args: &Value) -> Result<f32> {
+    let speed = args
+        .as_object()
+        .filter(|obj| obj.len() == 1)
+        .and_then(|obj| obj.get("speed"))
+        .and_then(Value::as_f64)
+        .context("animation.stage_speed needs {\"speed\": number}")?;
+    ensure!((0.0..=8.0).contains(&speed), "stage speed must be 0..8");
+    Ok(speed as f32)
+}
+
+pub(super) fn stage_stop_args(args: &Value) -> Result<()> {
+    ensure!(
+        args.is_null() || args.as_object().is_some_and(serde_json::Map::is_empty),
+        "animation.stage_stop takes no arguments"
+    );
+    Ok(())
+}
+
 pub(super) fn register(r: &mut Registry) {
     r.resource_mergers.insert(RESOURCE.into(), |a, b| {
         axiom_core::package::merge_resource(a, b, &["stages"], &[])
@@ -227,6 +293,18 @@ pub(super) fn register(r: &mut Registry) {
         "animation",
         json!({"stage":"animation.choreography stage ID","effect":"starts every actor of the stage on this step, or none of them when one is refused (unknown clip, controller conflict, unknown parameter)"}),
         |v| stage_arg(v).and_then(axiom_core::valid_id),
+    );
+    r.action(
+        "animation.stage_speed",
+        "animation",
+        json!({"speed":"number 0..8 (0 holds playback); immediately sets every active stage actor's rate and replaces any speed ramp", "effect":"preserves playheads and cycle progress; no-op when no stage is active; observe /animation/stage/speeds for live per-actor rates"}),
+        |v| stage_speed_arg(v).map(drop),
+    );
+    r.action(
+        "animation.stage_stop",
+        "animation",
+        json!({"effect":"takes no arguments; cancels the active stage and its automatic successor while actor playback continues; safe to repeat"}),
+        stage_stop_args,
     );
 }
 
@@ -416,10 +494,38 @@ impl AnimationSystem {
         self.choreo.active = Some(Active {
             name: name.to_owned(),
             cycles: 0,
+            speed_set: false,
         });
         self.choreo.runs += 1;
         self.publish(state);
         Ok(json!({"stage": name, "actors": actors, "tick": state.tick}))
+    }
+
+    pub(super) fn set_stage_speed(&mut self, state: &mut RuntimeState, speed: f32) -> Value {
+        let Some(active) = &mut self.choreo.active else {
+            return json!({"stage": null, "actors": []});
+        };
+        let actors = &self.choreo.def.stages[&active.name].actors;
+        for actor in actors {
+            let player = self
+                .players
+                .get_mut(&actor.entity)
+                .expect("validated stage actor");
+            player.speed = speed;
+            player.ramp = None;
+        }
+        active.speed_set = true;
+        let result = json!({
+            "stage": active.name,
+            "speed": speed,
+            "actors": actors.iter().map(|a| &a.entity).collect::<Vec<_>>(),
+        });
+        self.publish(state);
+        result
+    }
+
+    pub(super) fn stop_stage(&mut self) -> Value {
+        json!({"stopped": self.choreo.active.take().map(|a| a.name)})
     }
 
     /// Counts the clip cycles the running stage's `after` entity completed this step (from
