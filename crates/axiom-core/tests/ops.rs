@@ -2,6 +2,122 @@
 use axiom_core::{error_response, ops, Camera, CoreEdit, Edit, Registry, Request, Store, World};
 use serde_json::Value;
 
+#[test]
+fn gauge_and_fade_ops_match_acl_and_reject_invalid_edits_atomically() {
+    use serde_json::json;
+    let mut world = World::empty("ui-test");
+    for capability in ["behavior", "ui"] {
+        world.capabilities.insert(capability.into(), 1);
+    }
+    world.systems.push("behavior.execute".into());
+    world.resources.insert(
+        "behavior.program".into(),
+        json!({"variables":{"level":24,"label":"title","visible":true}}),
+    );
+    world.resources.insert(
+        "ui.document".into(),
+        json!({
+            "locale":"en", "catalogs":{"en":{"title":"Level"}},
+            "widgets":[{"kind":"progress","id":"bar","variable":"level","max":100}]
+        }),
+    );
+    let new_store = || Store::memory_with(Registry::core(), world.clone()).unwrap();
+    let mut via_ops = new_store();
+    let mut via_acl = new_store();
+    let fade = json!({"variable":"level","color":[10,20,30,255],"ticks":45,
+        "direction":"to_color","caption":"title","caption_variable":"label"});
+    let set_fade = format!("ui fade {fade}");
+    let edits = ops::set_ui_widget_fields(
+        &world,
+        "bar",
+        &[
+            ("/vertical".into(), json!(true)),
+            ("/marks".into(), json!([0.25, 0.8])),
+        ],
+    )
+    .unwrap();
+    via_ops.apply(None, edits).unwrap();
+    acl(
+        &mut via_acl,
+        "set widgets[id=bar] /marks [0.25,0.8]\nset widgets[id=bar] /vertical true",
+    )
+    .unwrap();
+    let class = axiom_core::ui_theme::ProgressClass {
+        length: Some(140.0),
+        mark: Some([15, 20, 30, 255]),
+        ..Default::default()
+    };
+    let at = via_ops.current().unwrap().1;
+    via_ops
+        .apply(
+            None,
+            ops::set_ui_progress_class(&at, "bar", Some(class)).unwrap(),
+        )
+        .unwrap();
+    acl(
+        &mut via_acl,
+        "ui progressclass bar length=140 mark=0F141EFF",
+    )
+    .unwrap();
+    let at = via_ops.current().unwrap().1;
+    via_ops
+        .apply(
+            None,
+            ops::set_ui_fade(&at, Some(serde_json::from_value(fade.clone()).unwrap())).unwrap(),
+        )
+        .unwrap();
+    acl(&mut via_acl, &set_fade).unwrap();
+    let committed = via_acl.current().unwrap();
+    assert_eq!(via_ops.current().unwrap().1, committed.1);
+    for (line, path) in [
+        ("set widgets[id=bar] /marks [0,0.8]", "/widgets/@bar/marks"),
+        (
+            "set widgets[id=bar] /marks [0.8,0.25]",
+            "/widgets/@bar/marks",
+        ),
+        (
+            r#"set widgets[id=bar] /when {"kind":"eq","left":{"kind":"variable","id":"missing"},"right":{"kind":"literal","value":true}}"#,
+            "/widgets/@bar/when",
+        ),
+        (
+            r#"set widgets[id=bar] /label "missing""#,
+            "/widgets/@bar/label",
+        ),
+        ("ui progressclass bar length=513", "/progress/bar/length"),
+        (
+            r#"ui fade {"variable":"label","color":[0,0,0,255]}"#,
+            "/fade/variable",
+        ),
+        (
+            r#"ui fade {"variable":"level","color":[0,0,0,255],"ticks":1201}"#,
+            "/fade/ticks",
+        ),
+        (
+            r#"ui fade {"variable":"level","color":[0,0,0,255],"caption":"missing"}"#,
+            "/fade/caption",
+        ),
+        (
+            r#"ui fade {"variable":"level","color":[0,0,0,255],"caption_variable":"visible"}"#,
+            "/fade/caption_variable",
+        ),
+        (
+            r#"ui fade {"variable":"level","color":[0,0,0,255],"caption_class":"missing"}"#,
+            "/fade/caption_class",
+        ),
+    ] {
+        let error = acl(&mut via_acl, line).unwrap_err();
+        assert!(error.to_string().contains(path), "{line}: {error}");
+        assert_eq!(via_acl.current().unwrap(), committed);
+    }
+    for line in [
+        r#"ui fade {"variable":"level","color":[0,0,0,256]}"#,
+        r#"ui fade {"variable":"level","color":[0,0,0,255],"direction":"left"}"#,
+    ] {
+        assert!(acl(&mut via_acl, line).is_err(), "{line}");
+        assert_eq!(via_acl.current().unwrap(), committed);
+    }
+}
+
 fn lab() -> World {
     serde_json::from_str(include_str!("../../../content/editor-lab/world.json")).unwrap()
 }

@@ -148,8 +148,9 @@ EDIT (any number, atomic):
   ui textclass CLASS [size=N] [font=ID] [color=RRGGBB[AA]] [shadow=RRGGBB[AA]] | ui textclass CLASS none
   ui buttonclass CLASS [size=N] [font=ID] [padding=N] [STATE.frame=ID] [STATE.fill=..] [STATE.text=..] | none
                                   STATE: normal|hover|pressed|disabled (unset fields use normal)
-  ui progressclass CLASS [fill=RRGGBB[AA]] [track=..] [frame=ID] [height=N] [corner=N] [value=on|off] | none
+  ui progressclass CLASS [fill=RRGGBB[AA]] [track=..] [frame=ID] [height=N] [length=N] [mark=..] [corner=N] [value=on|off] | none
                                   progress bar look (assign with ui class PROGRESS_WIDGET CLASS)
+  ui fade JSON|none               fullscreen fade bound to a gameplay variable
   ui prompt [class=TEXT_CLASS] [style=PANEL_STYLE] | ui prompt none
                                   look of the engine's default interaction prompt
   ui class WIDGET CLASS|none      text -> text class, button and choices -> button class, progress ->
@@ -830,6 +831,7 @@ enum UiStatement {
     Screen(Option<[f32; 2]>, Option<crate::ui_theme::UiScale>),
     TextClass(String, Option<crate::ui_theme::TextClass>),
     ProgressClass(String, Option<crate::ui_theme::ProgressClass>),
+    Fade(Option<crate::gameplay::ScreenFade>),
     Prompt(Option<crate::ui_theme::PromptTheme>),
     ButtonClass(String, Option<crate::ui_theme::ButtonClass>),
     Class(String, Option<String>),
@@ -974,7 +976,7 @@ fn ui_statement(tokens: &[String]) -> Result<UiStatement> {
             }
         }
         "progressclass" => {
-            let usage = "use: ui progressclass CLASS [fill=RRGGBB[AA]] [track=RRGGBB[AA]] [frame=ID] [height=N] [corner=N] [value=on|off] | ui progressclass CLASS none";
+            let usage = "use: ui progressclass CLASS [fill=RRGGBB[AA]] [track=RRGGBB[AA]] [frame=ID] [height=N] [length=N] [mark=RRGGBB[AA]] [corner=N] [value=on|off] | ui progressclass CLASS none";
             ensure!(tokens.len() >= 3, "{usage}");
             if tokens.len() == 4 && tokens[3] == "none" {
                 UiStatement::ProgressClass(tokens[2].clone(), None)
@@ -1034,6 +1036,14 @@ fn ui_statement(tokens: &[String]) -> Result<UiStatement> {
                     Some(crate::ui_theme::page_from(&key_values(&tokens[3..])?)?),
                 )
             }
+        }
+        "fade" => {
+            ensure!(tokens.len() == 3, "use: ui fade JSON|none");
+            UiStatement::Fade(if tokens[2] == "none" {
+                None
+            } else {
+                Some(serde_json::from_value(json_value(&tokens[2])?)?)
+            })
         }
         "template" => {
             let usage = "use: ui template ID {\"params\":[..],\"widgets\":[..],\"panel\"?:{..},\"classes\"?:{..}} | ui template ID none";
@@ -1231,6 +1241,7 @@ fn ui_edits(w: &World, r: &Registry, stmt: &UiStatement) -> Result<Vec<Edit>> {
         UiStatement::ProgressClass(class, progress) => {
             crate::ops::set_ui_progress_class(w, class, progress.clone())
         }
+        UiStatement::Fade(fade) => crate::ops::set_ui_fade(w, fade.clone()),
         UiStatement::Prompt(p) => crate::ops::set_ui_prompt(w, p.clone()),
         UiStatement::ButtonClass(class, button) => {
             crate::ops::set_ui_button_class(w, class, button.clone())

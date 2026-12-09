@@ -30,6 +30,42 @@ pub struct Progress {
     /// Open `ui.document` pages, bottom to top (plan M6; absent when none: older saves load).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<String>,
+    /// Fixed-step fade interpolation, only present for timed fades.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade: Option<FadeProgress>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FadeProgress {
+    from: f64,
+    target: f64,
+    elapsed: u32,
+}
+
+impl FadeProgress {
+    fn steady(value: f64, ticks: u32) -> Self {
+        Self {
+            from: value,
+            target: value,
+            elapsed: ticks,
+        }
+    }
+
+    fn amount(self, ticks: u32) -> f64 {
+        if self.elapsed >= ticks {
+            return self.target;
+        }
+        let fraction = f64::from(self.elapsed) / f64::from(ticks);
+        self.from + (self.target - self.from) * fraction
+    }
+
+    fn valid(self, ticks: u32) -> bool {
+        ticks > 0
+            && self.elapsed <= ticks
+            && (0.0..=1.0).contains(&self.from)
+            && (0.0..=1.0).contains(&self.target)
+    }
 }
 /// Outcome of the capability calls `call` actions queued (observe `calls`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -96,6 +132,7 @@ pub struct Gameplay {
     pub slider_values: BTreeMap<String, f64>,
     /// Open `ui.document` pages, bottom to top (`open` / `close` commands, plan M6).
     pub pages: Vec<String>,
+    fade: Option<FadeProgress>,
     /// A copy of the player's settings (kept by `WorldRuntime`), for setting sliders.
     pub settings: axiom_core::settings::PlayerSettings,
 }
@@ -130,6 +167,7 @@ impl Gameplay {
             call_stats: CallStats::default(),
             slider_values: BTreeMap::new(),
             pages: vec![],
+            fade: None,
             settings: Default::default(),
             animation: compiled
                 .animation_reads
@@ -143,6 +181,7 @@ impl Gameplay {
             g.enter(n, 0, &mut budget)?;
             g.drain(0, &mut budget)?;
         }
+        g.reset_fade();
         Ok(g)
     }
     fn record(&mut self, tick: u64, kind: &str, id: &str) {
@@ -528,13 +567,82 @@ impl Gameplay {
         })
     }
     pub fn text(&self, key: &str) -> String {
+        self.localized(key).to_owned()
+    }
+
+    fn localized<'a>(&'a self, key: &'a str) -> &'a str {
         self.compiled
             .ui
             .as_ref()
             .and_then(|u| self.locale.as_ref().and_then(|l| u.catalogs.get(l)))
             .and_then(|c| c.get(key))
-            .cloned()
-            .unwrap_or_else(|| key.into())
+            .map_or(key, String::as_str)
+    }
+
+    fn fade_binding(&self) -> Option<(&ScreenFade, &BoundScreenFade)> {
+        self.compiled
+            .ui
+            .as_ref()?
+            .fade
+            .as_ref()
+            .zip(self.compiled.fade.as_ref())
+    }
+
+    fn fade_target(&self, config: &ScreenFade, binding: &BoundScreenFade) -> f64 {
+        let value = crate::ui_effects::number(&self.values[binding.variable]).clamp(0.0, 1.0);
+        match config.direction {
+            FadeDirection::ToColor => value,
+            FadeDirection::FromColor => 1.0 - value,
+        }
+    }
+
+    fn reset_fade(&mut self) {
+        self.fade = self.fade_binding().and_then(|(config, binding)| {
+            (config.ticks > 0)
+                .then(|| FadeProgress::steady(self.fade_target(config, binding), config.ticks))
+        });
+    }
+
+    /// Sample the binding once after the fixed step's gameplay commands and event delivery.
+    pub(crate) fn step_fade(&mut self) {
+        let Some((config, binding)) = self.fade_binding() else {
+            return;
+        };
+        let Some(mut fade) = self.fade else { return };
+        let ticks = config.ticks;
+        let target = self.fade_target(config, binding);
+        if target != fade.target {
+            fade = FadeProgress {
+                from: fade.amount(ticks),
+                target,
+                elapsed: 0,
+            };
+        }
+        if fade.elapsed < ticks {
+            fade.elapsed += 1;
+            if fade.elapsed == ticks {
+                fade.from = fade.target;
+            }
+        }
+        self.fade = Some(fade);
+    }
+
+    pub(crate) fn screen_fade(&self) -> Option<(&ScreenFade, f64, Option<&str>)> {
+        let (config, binding) = self.fade_binding()?;
+        let amount = self.fade.map_or_else(
+            || self.fade_target(config, binding),
+            |fade| fade.amount(config.ticks),
+        );
+        let caption = binding
+            .caption_variable
+            .and_then(|i| match &self.values[i] {
+                Scalar::Text(key) if !key.is_empty() => Some(key.as_str()),
+                _ => None,
+            })
+            .or(config.caption.as_deref())
+            .map(|key| self.localized(key))
+            .filter(|text| !text.is_empty());
+        Some((config, amount, caption))
     }
     pub fn progress(&self) -> Progress {
         Progress {
@@ -561,6 +669,7 @@ impl Gameplay {
             calls: self.call_stats.clone(),
             sliders: self.slider_values.clone(),
             pages: self.pages.clone(),
+            fade: self.fade,
         }
     }
     pub fn restore(&mut self, p: &Progress, tick: u64) -> Result<()> {
@@ -681,6 +790,15 @@ impl Gameplay {
             "save page missing"
         );
         next.pages = p.pages.clone();
+        next.reset_fade();
+        if let Some(fade) = p.fade {
+            ensure!(
+                next.fade_binding()
+                    .is_some_and(|(config, _)| fade.valid(config.ticks)),
+                "invalid saved screen fade"
+            );
+            next.fade = Some(fade);
+        }
         next.slider_values.clear();
         for (id, value) in &p.sliders {
             let s = self
@@ -705,6 +823,19 @@ impl Gameplay {
                 if self.compiled.initial[i] == old.compiled.initial[j] {
                     self.values[i] = old.values[j].clone();
                 }
+            }
+        }
+        self.reset_fade();
+        if let (Some((new, binding)), Some((old_config, old_binding))) =
+            (self.fade_binding(), old.fade_binding())
+        {
+            if new.variable == old_config.variable
+                && new.ticks == old_config.ticks
+                && new.direction == old_config.direction
+                && self.compiled.initial[binding.variable]
+                    == old.compiled.initial[old_binding.variable]
+            {
+                self.fade = old.fade;
             }
         }
         if let Some(n) = old.node {
@@ -817,13 +948,9 @@ impl Gameplay {
                 BoundWidget::Text(id, b, when) if self.test(when) => {
                     Some((id.clone(), json!(self.bound_text(b))))
                 }
-                BoundWidget::Progress(id, i, max) => {
-                    let n = match &self.values[*i] {
-                        Scalar::Int(v) => *v as f64,
-                        Scalar::Number(v) => *v,
-                        _ => 0.0,
-                    };
-                    Some((id.clone(), json!((n / max).clamp(0.0, 1.0))))
+                BoundWidget::Progress(p) if self.test(&p.when) => {
+                    let value = crate::ui_effects::number(&self.values[p.variable]);
+                    Some((p.id.clone(), json!(p.fraction(value))))
                 }
                 // A setting slider shows a player preference, not game state (observe
                 // `settings` has it): kept out of bindings and so out of state_hash.
@@ -834,6 +961,9 @@ impl Gameplay {
             })
             .collect::<BTreeMap<_, _>>();
         let mut out = json!({"bindings":bindings,"variables":self.progress().variables,"node":self.node.map(|n|&self.compiled.nodes[n].id),"ending":self.ending,"choices":self.choices().iter().map(|c|json!({"id":c.id,"text":self.text(&c.text)})).collect::<Vec<_>>(),"active_scenes":self.progress().active_scenes,"pending_events":self.pending.len(),"locale":self.locale,"trace":self.trace,"error":self.fault});
+        if let Some((_, amount, caption)) = self.screen_fade() {
+            out["screen_fade"] = json!({"amount": amount, "caption": caption});
+        }
         // Open pages (plan M6), only for documents that have pages.
         if self
             .compiled

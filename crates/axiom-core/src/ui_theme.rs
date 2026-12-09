@@ -110,6 +110,12 @@ pub struct ProgressClass {
     /// Bar height, pixels 4..=64 (default 18).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<f32>,
+    /// Long axis of a vertical gauge, 16..=512 pixels (default 120).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<f32>,
+    /// Threshold mark RGBA. Defaults to the UI's text color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<[u8; 4]>,
     /// Corner radius, pixels 0..=32 (default 4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corner: Option<f32>,
@@ -679,6 +685,14 @@ pub fn validate(doc: &UiDocument, widgets: &BTreeSet<&str>) -> Result<()> {
                     ));
                 }
             }
+            if let Some(length) = p.length {
+                if !(16.0..=512.0).contains(&length) {
+                    return Err(invalid(
+                        format!("{path}/length"),
+                        "length is 16..=512 px".into(),
+                    ));
+                }
+            }
             if let Some(c) = p.corner {
                 if !(c.is_finite() && (0.0..=32.0).contains(&c)) {
                     return Err(invalid(
@@ -1133,7 +1147,7 @@ pub fn text_class_from(options: &[(String, String)]) -> Result<TextClass> {
     Ok(t)
 }
 
-/// `ui progressclass CLASS fill=.. track=.. frame=ID height=N corner=N value=on|off` options.
+/// `ui progressclass CLASS fill=.. track=.. frame=ID height=N length=N mark=.. corner=N value=on|off`.
 pub fn progress_class_from(options: &[(String, String)]) -> Result<ProgressClass> {
     let mut p = ProgressClass::default();
     for (k, v) in options {
@@ -1146,6 +1160,8 @@ pub fn progress_class_from(options: &[(String, String)]) -> Result<ProgressClass
             "track" => p.track = Some(parse_rgba(v)?),
             "frame" => p.frame = Some(v.clone()),
             "height" => p.height = Some(number()?),
+            "length" => p.length = Some(number()?),
+            "mark" => p.mark = Some(parse_rgba(v)?),
             "corner" => p.corner = Some(number()?),
             "value" => {
                 p.value = Some(match v.as_str() {
@@ -1155,7 +1171,7 @@ pub fn progress_class_from(options: &[(String, String)]) -> Result<ProgressClass
                 })
             }
             _ => anyhow::bail!(
-                "unknown progress class option '{k}' (fill, track, frame, height, corner, value)"
+                "unknown progress class option '{k}' (fill, track, frame, height, length, mark, corner, value)"
             ),
         }
     }

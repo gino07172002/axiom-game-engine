@@ -46,12 +46,17 @@
     }},
     "input.bindings":{"axes":{"zoom":{"positive":"WheelDown","negative":"WheelUp"}}},
     "behavior.program":{
-      "variables":{"gauge":0.0,"rate":1.0,"part":"-","who":"-"},
-      "events":{"fill":{},"part_clicked":{"fields":{"entity":"text","part":"text"}}},
+      "variables":{"gauge":0.0,"rate":1.0,"part":"-","who":"-","screen_cover":0.0,"stage_level":65},
+      "events":{"fill":{},"part_clicked":{"fields":{"entity":"text","part":"text"}},"fade_demo":{},"fade_clear":{}},
       "rules":[
         {"id":"fill_gauge","event":"fill","actions":[{"kind":"add","variable":"gauge","value":{"kind":"literal","value":25.0}}]},
         {"id":"gauge_full","event":"fill","when":{"kind":"ge","left":{"kind":"variable","id":"gauge"},"right":{"kind":"literal","value":100.0}},
           "actions":[{"kind":"set","variable":"gauge","value":{"kind":"literal","value":0.0}},{"kind":"call","capability":"animation","action":"stage","args":{"stage":"greet"}}]},
+        {"id":"demo_curtain","event":"fade_demo","actions":[
+          {"kind":"set","variable":"screen_cover","value":{"kind":"literal","value":1.0}},
+          {"kind":"delay","event":"fade_clear","ticks":108}]},
+        {"id":"clear_curtain","event":"fade_clear","actions":[
+          {"kind":"set","variable":"screen_cover","value":{"kind":"literal","value":0.0}}]},
         {"id":"clicked","event":"part_clicked","actions":[
           {"kind":"set","variable":"part","value":{"kind":"event","field":"part"}},
           {"kind":"set","variable":"who","value":{"kind":"event","field":"entity"}}]}
@@ -70,8 +75,17 @@
         "rest":"Rest",
         "fill":"Fill gauge +25",
         "speed":"Axi speed",
-        "clicked":"Clicked:"
+        "clicked":"Clicked:",
+        "stage_level":"Stage level",
+        "fade_demo":"Preview curtain",
+        "fade_caption":"Stage transition"
       }},
+      "theme":{
+        "progress":{"stage_meter":{"fill":[38,168,148,255],"track":[24,36,42,255],"height":32,"length":144,"corner":3,"mark":[233,251,249,255],"value":false}},
+        "text":{"curtain_caption":{"size":34,"color":[248,252,250,255],"shadow":[12,24,32,220]}}
+      },
+      "classes":{"stage_meter":"stage_meter"},
+      "fade":{"variable":"screen_cover","color":[24,46,54,255],"ticks":90,"caption":"fade_caption","caption_class":"curtain_caption"},
       "widgets":[
         {"kind":"text","id":"title","binding":{"kind":"key","id":"title"}},
         {"kind":"text","id":"clicked_label","binding":{"kind":"key","id":"clicked"}},
@@ -87,9 +101,12 @@
         {"kind":"button","id":"fill","text":"fill","command":{"kind":"emit","event":"fill"}},
         {"kind":"slider","id":"speed","text":"speed","min":0.25,"max":2.0,"step":0.25,"variable":"rate",
           "command":{"kind":"call","capability":"animation","action":"speed","args":{"entity":"axi"}},"arg":"speed"},
-        {"kind":"progress","id":"gauge","variable":"gauge","max":100}
+        {"kind":"progress","id":"gauge","variable":"gauge","max":100},
+        {"kind":"progress","id":"stage_meter","variable":"stage_level","max":100,"vertical":true,"marks":[0.25,0.5,0.8],"label":"stage_level",
+          "when":{"kind":"ge","left":{"kind":"variable","id":"stage_level"},"right":{"kind":"literal","value":20}}},
+        {"kind":"button","id":"fade_demo","text":"fade_demo","command":{"kind":"emit","event":"fade_demo"}}
       ],
-      "regions":{"title":"top_left","clicked_label":"top_right","clicked_who":"top_right","clicked_part":"top_right"}
+      "regions":{"title":"top_left","clicked_label":"top_right","clicked_who":"top_right","clicked_part":"top_right","stage_meter":"left","fade_demo":"top"}
     }
   }
 }

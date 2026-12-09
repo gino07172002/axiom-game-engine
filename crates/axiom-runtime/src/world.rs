@@ -2356,6 +2356,9 @@ impl WorldRuntime {
         }
         self.dispatch_bindings();
         self.dispatch_calls();
+        if let Some(g) = &mut self.state.gameplay {
+            g.step_fade();
+        }
         if let Some(blend) = &mut self.env_blend {
             blend.elapsed += FIXED_DT;
             if blend.elapsed >= blend.duration {

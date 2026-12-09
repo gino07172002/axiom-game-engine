@@ -56,11 +56,43 @@ ui button resume close pause
 | 同一組元件用很多次 | `templates` + `uses`(`{參數}`、`{i}`、`count`) | `ui template`、`ui use` |
 | 選單、彈窗、暫停 | `pages`(modal / pause / escape)、指令 `open` / `close` | `ui page`、`ui button W open|close` |
 | 檢查排版 | `observe` 的 `ui_layout`(視窗像素、重疊、超出畫面) | — |
-| 進度條的樣子 | `theme.progress`(底色、填色、邊框、高度、圓角、要不要顯示百分比) | `ui progressclass`、`ui class 進度條 類別` |
+| 條件式進度條和直式量表 | `progress` 元件的 `when`、`vertical`、`marks`、`label`，以及 `theme.progress` 的外觀 | `set widgets[id=ID]`、`ui progressclass`、`ui class` |
+| 全畫面淡入淡出 | `ui.document.fade` 的數值綁定、顏色、固定步長和字幕 | `ui fade JSON\|none` |
 | 對話選項按鈕 | `classes` 裡給 choices 元件一個按鈕類別,每個選項都套用 | `ui class choices 按鈕類別` |
 | 引擎的互動提示 | `theme.prompt`(文字類別、面板樣式);文件自己有 `prompt` 綁定的文字元件時不畫 | `ui prompt` |
 | 引擎介面文字 | 語系表的 `axiom.save`、`axiom.load`、`axiom.paused` 取代 SAVE / LOAD / PAUSED | `loc set L KEY TEXT` |
 | 角色頭上的名牌 | `theme.nameplate`(預設的文字類別、面板樣式、淡出和隱藏距離);每個 `ui.nameplate` 可以有自己的 `key`、`class`、`style` | `ui nameplate` |
+
+## 條件式進度條與直式量表
+
+`progress` 綁定整數或數值變數。必填的 `max` 必須是有限正數。執行時將變數除以 `max`，再限制在 0 到 1。`observe` 的 `gameplay.bindings[ID]` 回報此比例，條件不成立時省略該元件。搭配 `ui.effects` 的 `on: show` / `on: hide` 可播放進出場效果。退場效果可以在條件已不成立時繼續繪製。
+
+預設為橫式。設定 `vertical: true` 後填色由下往上增加。同一區域或底部文件內連續的直式量表會橫向排列。使用面板時可用 `layout: row` 明確控制排列。`marks` 最多 16 個，按由小到大排列，且每個刻度都在 0 與 1 之間。`label` 是選填的語系鍵。
+
+進度類別的 `fill`、`track`、`frame`、`corner`、`value` 同時適用於橫式和直式。`height` 決定橫式的高度或直式的寬度（4–64 px，預設 18）。`length` 決定直式的高度（16–512 px，預設 120）。`mark` 指定刻度 RGBA，省略時使用 UI 文字顏色。`value=off` 會隱藏百分比。
+
+```text
+set widgets[id=stage_meter] /vertical true
+set widgets[id=stage_meter] /marks [0.25,0.5,0.8]
+set widgets[id=stage_meter] /when {"kind":"ge","left":{"kind":"variable","id":"stage_level"},"right":{"kind":"literal","value":20}}
+ui progressclass stage_meter height=32 length=144 fill=26A894 track=18242A mark=E9FBF9 value=off
+ui class stage_meter stage_meter
+```
+
+UI Editor 的 Fields 可調整已存在的元件欄位。新增選填欄位或調整刻度數量時可用 `ui.document` 的 Inspector JSON 模式，或使用上面的 ACL。
+
+## 全畫面淡入淡出
+
+```text
+ui fade {"variable":"screen_cover","color":[24,46,54,255],"ticks":90,"direction":"to_color","caption":"fade_caption","caption_class":"curtain_caption"}
+```
+
+- `variable` 綁定整數或數值變數，取值限制在 0 到 1。`to_color`（預設）直接將該值當成遮罩比例，`from_color` 使用 1 減去該值。比例 1 使用 `color` 完整的 RGBA，比例 0 不繪製。
+- `ticks` 為 0–1200 個固定步長（120 步／秒）。0 直接跟隨變數。指定步數時，初始畫面使用變數初值。每次目標改變會在固定步長上從當前比例線性前進。暫停固定步進會暫停漸變，存檔會保留進度。
+- `caption` 是選填的語系鍵。`caption_variable` 可綁定一個文字變數，非空值優先當成語系鍵。字幕跟著當前語系與遮罩比例，在畫面中央顯示。`caption_class` 可引用 `theme.text`，設定字型、大小、顏色和陰影。
+- `observe` 的 `gameplay.screen_fade` 回報 `amount` 與翻譯後的 `caption`。在編輯器可用 `ui.fade` 命令或 `ui.document` 資源的 JSON 模式。使用 `ui fade none` 移除綁定。
+
+`content/duet-lab` 左側的 Stage level 展示刻度與直式填色。按 Preview curtain 可觀看帶字幕的全畫面淡入淡出。
 
 ## 名牌
 

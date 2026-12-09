@@ -3643,3 +3643,56 @@ fn ui_theme_and_panel_commands_match_acl() {
         .is_err());
     assert!(e.problem_codes().contains(&"invalid_value".to_owned()));
 }
+
+#[test]
+fn gauge_fields_and_screen_fade_match_headless_authoring() {
+    use serde_json::json;
+    let start = town();
+    let condition = json!({"kind":"ge","left":{"kind":"variable","id":"coins"},
+        "right":{"kind":"literal","value":0}});
+    assert_parity(
+        start.clone(),
+        |e| {
+            vec![e
+                .ui_widget_fields(
+                    "affection",
+                    &[
+                        ("/vertical".into(), json!(true)),
+                        ("/marks".into(), json!([0.25, 0.75])),
+                        ("/when".into(), condition.clone()),
+                        ("/label".into(), json!("title")),
+                    ],
+                )
+                .into_iter()
+                .collect()]
+        },
+        &format!(
+            "set widgets[id=affection] /vertical true\nset widgets[id=affection] /marks [0.25,0.75]\nset widgets[id=affection] /when {condition}\nset widgets[id=affection] /label \"title\""
+        ),
+    );
+    let fade = json!({"variable":"coins","color":[12,32,44,255],"ticks":25,
+        "direction":"from_color","caption":"title"});
+    assert_parity(
+        start.clone(),
+        |e| {
+            vec![e
+                .run_command_with("ui.fade", Some(&fade.to_string()))
+                .unwrap()]
+        },
+        &format!("ui fade {fade}"),
+    );
+    assert_parity(
+        headless(&start, &format!("ui fade {fade}")),
+        |e| vec![e.run_command_with("ui.fade", Some("none")).unwrap()],
+        "ui fade none",
+    );
+    assert_parity(
+        start,
+        |e| {
+            vec![e
+                .run_command_with("ui.progress_class", Some("gauge length=144 mark=EEEEFF80"))
+                .unwrap()]
+        },
+        "ui progressclass gauge length=144 mark=EEEEFF80",
+    );
+}
