@@ -7,7 +7,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const MAX_STAGES: usize = 64;
+pub const MAX_STAGES: usize = 128;
 pub const MAX_ACTORS: usize = 16;
 pub const MAX_ACTOR_PARAMS: usize = 16;
 pub const MAX_CYCLES: u32 = 1000;
@@ -136,10 +136,13 @@ impl Actor {
 
 impl Choreography {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.stages.len() <= MAX_STAGES,
-            "at most {MAX_STAGES} stages"
-        );
+        if self.stages.len() > MAX_STAGES {
+            return Err(axiom_core::Diagnostic::error(
+                "invalid_choreography",
+                "/resources/animation.choreography/stages",
+                format!("{} stages (at most {MAX_STAGES})", self.stages.len()),
+            ));
+        }
         for (id, stage) in &self.stages {
             (|| -> Result<()> {
                 axiom_core::valid_id(id)?;

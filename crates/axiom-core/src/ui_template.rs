@@ -21,7 +21,7 @@ pub const MAX_PARAMS: usize = 8;
 pub const MAX_USES: usize = 32;
 pub const MAX_INSTANCES: usize = 32;
 /// Widgets a document may have after expansion (the document widget budget).
-pub const MAX_EXPANDED_WIDGETS: usize = 64;
+pub const MAX_EXPANDED_WIDGETS: usize = 96;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -88,6 +88,15 @@ fn fill(text: &str, params: &BTreeMap<String, String>, index: usize) -> String {
 /// The document with every use expanded and `templates` / `uses` removed. Errors name the
 /// field (`/resources/ui.document/uses/0/instances/2`, `.../templates/T/widgets/1`).
 pub fn expand(doc: &UiDocument) -> Result<UiDocument> {
+    if doc.widgets.len() > MAX_EXPANDED_WIDGETS {
+        return Err(invalid(
+            format!("{DOC}/widgets"),
+            format!(
+                "{} widgets (at most {MAX_EXPANDED_WIDGETS})",
+                doc.widgets.len()
+            ),
+        ));
+    }
     if doc.templates.is_empty() && doc.uses.is_empty() {
         return Ok(doc.clone());
     }

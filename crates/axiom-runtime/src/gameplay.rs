@@ -278,21 +278,21 @@ impl Gameplay {
         Ok(())
     }
     fn drain(&mut self, tick: u64, b: &mut Budget) -> Result<()> {
+        let compiled = self.compiled.clone();
         while let Some(i) = self.pending.iter().position(|e| e.due <= tick) {
             b.spend()?;
             let e = self.pending.remove(i).unwrap();
-            let event = self
-                .compiled
+            let event = compiled
                 .event_ids
                 .iter()
                 .position(|id| id == &e.event)
                 .context("missing queued event")?;
             self.record(tick, "event", &e.event);
-            let payload = self.compiled.event_fields[event]
+            let payload = compiled.event_fields[event]
                 .iter()
                 .map(|(id, _)| e.fields[id].clone())
                 .collect::<Vec<_>>();
-            for rule in self.compiled.rules[event].clone() {
+            for rule in &compiled.rules[event] {
                 if self.test_budget(&rule.when, &payload, b)? {
                     self.record(tick, "rule", &rule.id);
                     self.ops(&rule.ops, &payload, tick, b)?;

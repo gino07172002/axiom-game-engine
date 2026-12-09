@@ -23,6 +23,8 @@
 
 ## 編排資源 `animation.choreography`(A1)
 
+每份資源最多 128 個階段，每個階段最多 16 位演出者。超出階段上限時，驗證回報 `/resources/animation.choreography/stages`。
+
 ```json
 "animation.choreography":{"stages":{
   "greet":{"actors":[{"entity":"axi","clip":"wave","looping":false,"fade_seconds":0.15},

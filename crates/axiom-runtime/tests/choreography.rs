@@ -224,6 +224,36 @@ fn stages_are_checked_against_the_players_when_built() {
 }
 
 #[test]
+fn choreography_stage_capacity() {
+    let mut world = lab();
+    let stages: serde_json::Map<_, _> = (0..128)
+        .map(|i| {
+            (
+                format!("stage_{i:03}"),
+                json!({"actors":[{"entity":"axi","clip":"idle"}]}),
+            )
+        })
+        .collect();
+    let registry = axiom_runtime::installed_registry();
+    world.resources.get_mut("animation.choreography").unwrap()["stages"] = json!(stages);
+    let mut rt = WorldRuntime::new(&world, 1, registry.clone()).unwrap();
+    let result = call(&mut rt, "animation", "stage", json!({"stage":"stage_127"})).unwrap();
+    assert_eq!(result["result"]["actors"], json!(["axi"]));
+
+    world.resources.get_mut("animation.choreography").unwrap()["stages"]["extra"] =
+        json!({"actors":[{"entity":"axi","clip":"idle"}]});
+    let Err(err) = world.compile(&registry.authoring) else {
+        panic!("accepted stage 129");
+    };
+    let diag = err
+        .downcast_ref::<axiom_core::Diagnostic>()
+        .unwrap_or_else(|| panic!("{err:#}"));
+    assert_eq!(diag.code, "invalid_choreography");
+    assert_eq!(diag.path, "/resources/animation.choreography/stages");
+    assert_eq!(diag.message, "129 stages (at most 128)");
+}
+
+#[test]
 fn a_rule_calls_a_capability_when_the_gauge_fills() {
     let mut r = runtime(lab());
     run(&mut r, 5);
