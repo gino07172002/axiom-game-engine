@@ -134,13 +134,6 @@ pub(crate) fn compose_matrices(
     out
 }
 #[derive(Clone)]
-struct SceneActivation {
-    active: u128,
-    pending: Option<u128>,
-    error: Option<Value>,
-}
-
-#[derive(Clone)]
 pub struct RuntimeState {
     pub registry: Registry,
     pub gameplay: Option<crate::gameplay::Gameplay>,
@@ -161,7 +154,6 @@ pub struct RuntimeState {
     /// Optional explicit scene active flags (used by snapshot/script overrides even without
     /// `behavior.program`). `None` falls back to `gameplay.active` or authored `scene.active`.
     pub scene_active_override: Option<Vec<bool>>,
-    scene_activation: Option<SceneActivation>,
     pub tick: u64,
     /// SplitMix64 state. Seeded from the `core.rng` resource; checkpointed with the tick.
     pub rng: u64,
@@ -294,7 +286,6 @@ impl RuntimeState {
             combat: None,
             disabled_entities: BTreeSet::new(),
             scene_active_override: None,
-            scene_activation: None,
             compiled,
             tick: 0,
         }
@@ -349,61 +340,71 @@ impl RuntimeState {
         Ok(())
     }
     pub fn active_scene_flags(&self) -> Vec<bool> {
-        let active = self.scene_mask();
-        (0..self.compiled.source.scenes.len())
-            .map(|i| active & (1 << i) != 0)
+        if let Some(ov) = &self.scene_active_override {
+            return ov.clone();
+        }
+        if let Some(g) = &self.gameplay {
+            return g.active.clone();
+        }
+        self.compiled
+            .source
+            .scenes
+            .iter()
+            .map(|s| s.active)
             .collect()
     }
-    pub(crate) fn scene_mask(&self) -> u128 {
-        self.scene_activation
-            .as_ref()
-            .map_or_else(|| self.requested_scene_mask(), |scene| scene.active)
-    }
-    fn requested_scene_mask(&self) -> u128 {
-        self.scene_mask_for(self.scene_active_override.as_deref())
-    }
-    fn scene_mask_for(&self, override_flags: Option<&[bool]>) -> u128 {
-        let flags = override_flags.or_else(|| self.gameplay.as_ref().map(|g| g.active.as_slice()));
-        // World validation limits the number of scenes to 128.
+    /// Active scenes as a bit mask (bit i = scene i; worlds have at most 128 scenes), from the
+    /// same flags as [`Self::active_scene_flags`] without allocating: cheap enough for systems
+    /// to poll every fixed step.
+    pub fn scene_mask(&self) -> u128 {
+        let flags = self
+            .scene_active_override
+            .as_deref()
+            .or_else(|| self.gameplay.as_ref().map(|g| g.active.as_slice()));
         self.compiled
             .source
             .scenes
             .iter()
             .enumerate()
-            .fold(0, |mask, (i, s)| {
+            .take(128)
+            .fold(0, |mask, (i, scene)| {
                 let active = flags
                     .and_then(|flags| flags.get(i))
                     .copied()
-                    .unwrap_or(s.active);
+                    .unwrap_or(scene.active);
                 mask | (u128::from(active) << i)
             })
     }
     pub fn sync_scenes(&mut self) {
-        let requested = self.requested_scene_mask();
-        if let Some(scene) = &mut self.scene_activation {
-            // The runtime resolves the request before another system or observer sees it.
-            scene.pending = (requested != scene.active).then_some(requested);
-        } else if self.gameplay.is_some() || self.scene_active_override.is_some() {
-            self.update_scene_visibility(requested);
-        }
-    }
-    fn update_scene_visibility(&mut self, active: u128) {
-        self.compiled.enabled.fill(true);
-        for scene in &self.compiled.source.scenes {
-            for id in &scene.entities {
-                self.compiled.enabled[self.compiled.indices[id]] = false;
-            }
-        }
-        for (i, scene) in self.compiled.source.scenes.iter().enumerate() {
-            if active & (1 << i) != 0 {
+        let flags = if let Some(ov) = &self.scene_active_override {
+            Some(ov.clone())
+        } else {
+            self.gameplay.as_ref().map(|g| g.active.clone())
+        };
+        if let Some(active_flags) = flags {
+            self.compiled.enabled.fill(true);
+            let mut membership = vec![false; self.compiled.len()];
+            for scene in &self.compiled.source.scenes {
                 for id in &scene.entities {
-                    self.compiled.enabled[self.compiled.indices[id]] = true;
+                    membership[self.compiled.indices[id]] = true;
                 }
             }
-        }
-        for id in &self.disabled_entities {
-            if let Some(&i) = self.compiled.indices.get(id) {
-                self.compiled.enabled[i] = false;
+            for (i, member) in membership.iter().enumerate() {
+                if *member {
+                    self.compiled.enabled[i] = false;
+                }
+            }
+            for (scene, active) in self.compiled.source.scenes.iter().zip(&active_flags) {
+                if *active {
+                    for id in &scene.entities {
+                        self.compiled.enabled[self.compiled.indices[id]] = true;
+                    }
+                }
+            }
+            for id in &self.disabled_entities {
+                if let Some(&i) = self.compiled.indices.get(id) {
+                    self.compiled.enabled[i] = false;
+                }
             }
         }
     }
@@ -470,21 +471,6 @@ pub trait RuntimeSystem: Any + Send {
     }
     fn step(&mut self, state: &mut RuntimeState, input: &ActionMap);
     fn finish_step(&mut self, _state: &mut RuntimeState) {}
-    /// Systems with scene-dependent placement opt into preflighting scene changes.
-    fn guards_scene_activation(&self) -> bool {
-        false
-    }
-    /// Prepare private scratch data only. A failure leaves all published scene state intact.
-    fn prepare_scene_activation(
-        &mut self,
-        _state: &RuntimeState,
-        _scenes: u128,
-        _force_placement: bool,
-    ) -> Result<()> {
-        Ok(())
-    }
-    /// All systems have accepted the change. Publish the prepared placement and projections.
-    fn commit_scene_activation(&mut self, _state: &mut RuntimeState) {}
     fn combat_bodies(&self) -> Vec<axiom_combat::Body> {
         vec![]
     }
@@ -1390,8 +1376,6 @@ impl WorldRuntime {
             .as_mut()
             .context("world has no gameplay command capability")?
             .command(&slide, tick)?;
-        self.state.sync_scenes();
-        Self::finish_scene_request(&mut self.state, &mut self.systems)?;
         Ok(
             serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"value":v,"result":result}),
         )
@@ -1729,12 +1713,8 @@ impl WorldRuntime {
             }
             for (_, system) in &mut self.systems {
                 if let Some(result) = system.command(&mut self.state, capability, action, args) {
-                    let scene_result =
-                        Self::finish_scene_request(&mut self.state, &mut self.systems);
-                    let result = result?;
-                    scene_result?;
                     return Ok(
-                        serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"result":result}),
+                        serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"result":result?}),
                     );
                 }
             }
@@ -1746,12 +1726,10 @@ impl WorldRuntime {
             .context("world has no gameplay command capability")?
             .command(command, self.state.tick)?;
         self.state.sync_scenes();
-        let scene_result = Self::finish_scene_request(&mut self.state, &mut self.systems);
         // Choices, UI emits and loopback events may fire bound native actions immediately.
         self.dispatch_bindings();
-        scene_result?;
         Ok(
-            serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"gameplay":self.gameplay_observation(self.state.gameplay.as_ref().unwrap())}),
+            serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"gameplay":self.state.gameplay.as_ref().unwrap().observation()}),
         )
     }
     /// Read-only runtime state of entity `id`: the result of every installed
@@ -1960,18 +1938,6 @@ impl WorldRuntime {
             let system = factory(&mut state)?;
             system_build_ms.push((d.id.clone(), ms(started)));
             systems.push((d.id, system));
-        }
-        if systems
-            .iter()
-            .any(|(_, system)| system.guards_scene_activation())
-        {
-            let active = state.scene_mask();
-            state.scene_activation = Some(SceneActivation {
-                active,
-                pending: None,
-                error: None,
-            });
-            Self::activate_scene_mask(&mut state, &mut systems, active, false)?;
         }
         crate::bound_ui::prepare_assets(state.gameplay.as_mut())?;
         if let Some(combat) = &mut state.combat {
@@ -2200,24 +2166,16 @@ impl WorldRuntime {
                 .filter(|b| env_allowed(&b.from) && env_allowed(&b.to));
             next.probe_bake_epoch = self.probe_bake_epoch;
             next.state.scene_active_override =
-                self.state.scene_active_override.as_ref().map(|flags| {
-                    let active_ids: BTreeSet<_> = self
-                        .state
-                        .compiled
-                        .source
-                        .scenes
-                        .iter()
-                        .zip(flags)
-                        .filter_map(|(scene, &active)| active.then_some(scene.id.as_str()))
-                        .collect();
-                    next.state
-                        .compiled
-                        .source
-                        .scenes
-                        .iter()
-                        .map(|scene| active_ids.contains(scene.id.as_str()))
-                        .collect()
+                self.state.scene_active_override.as_ref().and_then(|flags| {
+                    remap_scene_flags(
+                        &self.state.compiled.source.scenes,
+                        flags,
+                        &next.state.compiled.source.scenes,
+                    )
                 });
+            if next.state.scene_active_override.is_some() {
+                next.state.sync_scenes();
+            }
             // The player's settings stay across content reloads of the same world.
             if next.state.compiled.source.id == self.state.compiled.source.id {
                 next.world_instance_id = self.world_instance_id;
@@ -2243,17 +2201,6 @@ impl WorldRuntime {
                 for trace in &mut g.trace {
                     trace.tick = trace.tick.saturating_add(next.state.tick);
                 }
-                if let Some(previous) = &self.state.gameplay {
-                    g.transfer(previous, next.state.tick)?;
-                }
-            }
-            // Apply the remapped flags even when there is no behavior system.
-            let scenes = next.state.requested_scene_mask();
-            if let Some(activation) = &mut next.state.scene_activation {
-                activation.active = scenes;
-            }
-            if next.state.gameplay.is_some() || next.state.scene_active_override.is_some() {
-                next.state.update_scene_visibility(scenes);
             }
             // A replacement from `new_replacing` already holds these handles (its system
             // factories saw them); one built by `new` gets them here.
@@ -2336,10 +2283,6 @@ impl WorldRuntime {
                     system.transfer(old.as_ref(), &self.state, &mut next.state)?;
                 }
             }
-            if next.state.scene_activation.is_some() {
-                Self::activate_scene_mask(&mut next.state, &mut next.systems, scenes, true)
-                    .context("no safe actor placement after reload")?;
-            }
             // Combat events whose damage already committed wait for bus room; they may only
             // move into the same contract graph (as `Events::transfer` requires of a pending
             // batch), never be dropped by a reload.
@@ -2389,8 +2332,7 @@ impl WorldRuntime {
             contexts.step(input.pressed("context.next"));
         }
         let empty = ActionMap::default();
-        for index in 0..self.systems.len() {
-            let (id, system) = &mut self.systems[index];
+        for (index, (id, system)) in self.systems.iter_mut().enumerate() {
             let input = if self.state.contexts.as_ref().is_none_or(|c| c.routes(id)) {
                 input
             } else {
@@ -2409,12 +2351,10 @@ impl WorldRuntime {
                 }
                 None => system.step(&mut self.state, input),
             }
-            let _ = Self::finish_scene_request(&mut self.state, &mut self.systems);
         }
         crate::combat::resolve(&mut self.state);
-        for index in 0..self.systems.len() {
-            self.systems[index].1.combat_commit(&mut self.state);
-            let _ = Self::finish_scene_request(&mut self.state, &mut self.systems);
+        for (_, system) in &mut self.systems {
+            system.combat_commit(&mut self.state);
         }
         let routed = |state: &RuntimeState, systems: &[(String, Box<dyn RuntimeSystem>)]| {
             systems
@@ -2443,10 +2383,8 @@ impl WorldRuntime {
                 Err(error) => self.state.events.fault = Some(error_response(&error)),
             }
         }
-        let _ = Self::finish_scene_request(&mut self.state, &mut self.systems);
-        for index in 0..self.systems.len() {
-            self.systems[index].1.finish_step(&mut self.state);
-            let _ = Self::finish_scene_request(&mut self.state, &mut self.systems);
+        for (_, system) in &mut self.systems {
+            system.finish_step(&mut self.state);
         }
         self.dispatch_bindings();
         self.dispatch_calls();
@@ -2599,13 +2537,9 @@ impl WorldRuntime {
             direction: (far - near).normalize().to_array(),
             additive,
         };
-        for index in 0..self.systems.len() {
-            let (id, system) = &mut self.systems[index];
+        for (id, system) in &mut self.systems {
             if self.state.contexts.as_ref().is_none_or(|c| c.routes(id)) {
-                let result = system.screen_pointer(&mut self.state, &pointer);
-                let scene_result = Self::finish_scene_request(&mut self.state, &mut self.systems);
-                result?;
-                scene_result?;
+                system.screen_pointer(&mut self.state, &pointer)?;
             }
         }
         // A click may have fired rules (`animation.parts` events) that queued calls.
@@ -2713,86 +2647,35 @@ impl WorldRuntime {
         self.debug_overlay = overlay;
     }
     /// Sets active scenes by scene IDs (for `snapshot --camera-script` or runtime switching).
-    /// A rejected placement leaves both the effective scenes and the override unchanged.
-    pub fn set_active_scenes(&mut self, active_ids: Option<&[String]>) -> Result<()> {
-        let flags = active_ids.map(|ids| {
-            let scenes = &self.state.compiled.source.scenes;
-            let mut flags = vec![false; scenes.len()];
-            // The last request within an exclusive group wins.
-            for req in ids {
-                if let Some(pos) = scenes.iter().position(|s| &s.id == req) {
-                    if let Some(group) = &scenes[pos].exclusive_group {
-                        for (i, other) in scenes.iter().enumerate() {
-                            if other.exclusive_group.as_ref() == Some(group) {
-                                flags[i] = false;
+    pub fn set_active_scenes(&mut self, active_ids: Option<&[String]>) {
+        match active_ids {
+            Some(ids) => {
+                let scenes = &self.state.compiled.source.scenes;
+                let mut flags = vec![false; scenes.len()];
+                // Enforce `Scene.exclusive_group`: when multiple requested scenes share an
+                // exclusive_group, the later requested scene wins and deactivates earlier peers.
+                for req in ids {
+                    if let Some(pos) = scenes.iter().position(|s| &s.id == req) {
+                        if let Some(group) = &scenes[pos].exclusive_group {
+                            for (i, other) in scenes.iter().enumerate() {
+                                if other.exclusive_group.as_deref() == Some(group.as_str()) {
+                                    flags[i] = false;
+                                }
                             }
                         }
+                        flags[pos] = true;
                     }
-                    flags[pos] = true;
                 }
+                if let Some(g) = &mut self.state.gameplay {
+                    g.active = flags.clone();
+                }
+                self.state.scene_active_override = Some(flags);
             }
-            flags
-        });
-        let scenes = self.state.scene_mask_for(flags.as_deref());
-        Self::activate_scene_mask(&mut self.state, &mut self.systems, scenes, false)?;
-        if let (Some(g), Some(flags)) = (&mut self.state.gameplay, &flags) {
-            g.active.clone_from(flags);
-        }
-        self.state.scene_active_override = flags;
-        Ok(())
-    }
-
-    fn activate_scene_mask(
-        state: &mut RuntimeState,
-        systems: &mut [(String, Box<dyn RuntimeSystem>)],
-        scenes: u128,
-        force_placement: bool,
-    ) -> Result<()> {
-        if state.scene_activation.is_none() {
-            state.update_scene_visibility(scenes);
-            return Ok(());
-        }
-        let prepared = systems.iter_mut().try_for_each(|(_, system)| {
-            system.prepare_scene_activation(state, scenes, force_placement)
-        });
-        let activation = state.scene_activation.as_mut().unwrap();
-        activation.pending = None;
-        if let Err(error) = prepared {
-            activation.error = Some(error_response(&error));
-            return Err(error);
-        }
-        activation.active = scenes;
-        activation.error = None;
-        state.update_scene_visibility(scenes);
-        for (_, system) in systems {
-            system.commit_scene_activation(state);
-        }
-        Ok(())
-    }
-
-    fn finish_scene_request(
-        state: &mut RuntimeState,
-        systems: &mut [(String, Box<dyn RuntimeSystem>)],
-    ) -> Result<()> {
-        let Some(scenes) = state
-            .scene_activation
-            .as_mut()
-            .and_then(|s| s.pending.take())
-        else {
-            return Ok(());
-        };
-        let result = Self::activate_scene_mask(state, systems, scenes, false);
-        if result.is_err() {
-            // Discard the rejected gameplay flags so later steps and reloads only see
-            // the accepted scenes.
-            let active = state.scene_mask();
-            if let Some(gameplay) = &mut state.gameplay {
-                for (i, flag) in gameplay.active.iter_mut().enumerate() {
-                    *flag = active & (1 << i) != 0;
-                }
+            None => {
+                self.state.scene_active_override = None;
             }
         }
-        result
+        self.state.sync_scenes();
     }
 
     /// Returns any lighting budget warnings produced by the currently active combination of scenes.
@@ -2819,12 +2702,7 @@ impl WorldRuntime {
         } else {
             self.state.disabled_entities.remove(entity);
             self.state.compiled.enabled[slot] = true;
-            if self.state.scene_activation.is_some() {
-                let active = self.state.scene_mask();
-                self.state.update_scene_visibility(active);
-            } else {
-                self.state.sync_scenes();
-            }
+            self.state.sync_scenes();
         }
         true
     }
@@ -3223,25 +3101,6 @@ impl WorldRuntime {
         }
         frame
     }
-    fn active_scene_ids(&self) -> Vec<&str> {
-        self.state
-            .compiled
-            .source
-            .scenes
-            .iter()
-            .zip(self.state.active_scene_flags())
-            .filter_map(|(scene, active)| active.then_some(scene.id.as_str()))
-            .collect()
-    }
-
-    fn gameplay_observation(&self, gameplay: &crate::gameplay::Gameplay) -> Value {
-        let mut observation = gameplay.observation();
-        if self.state.scene_activation.is_some() {
-            observation["active_scenes"] = serde_json::json!(self.active_scene_ids());
-        }
-        observation
-    }
-
     pub fn observation(&self) -> Observation {
         let mut metrics = BTreeMap::new();
         if let Some(combat) = &self.state.combat {
@@ -3257,21 +3116,8 @@ impl WorldRuntime {
         for (_, s) in &self.systems {
             metrics.extend(s.metrics());
         }
-        if let Some(error) = self
-            .state
-            .scene_activation
-            .as_ref()
-            .and_then(|s| s.error.as_ref())
-        {
-            metrics.insert(
-                "scene_activation".into(),
-                serde_json::json!({
-                    "active_scenes": self.active_scene_ids(), "error": error,
-                }),
-            );
-        }
         if let Some(g) = &self.state.gameplay {
-            metrics.insert("gameplay".into(), self.gameplay_observation(g));
+            metrics.insert("gameplay".into(), g.observation());
         }
         if !self.facing.is_empty() {
             metrics.insert("facing".into(), self.facing.observation());
@@ -3374,6 +3220,34 @@ impl WorldRuntime {
         }
         Ok(())
     }
+}
+
+/// Scene flags of `old` scenes mapped onto `new` scenes by ID (scenes can be reordered,
+/// added or removed; absent scenes are inactive). `None` when the edit made the flags violate
+/// an `exclusive_group` (two active scenes in one group): the authored activity applies.
+fn remap_scene_flags(
+    old: &[axiom_core::Scene],
+    flags: &[bool],
+    new: &[axiom_core::Scene],
+) -> Option<Vec<bool>> {
+    let active: BTreeSet<&str> = old
+        .iter()
+        .zip(flags)
+        .filter_map(|(scene, &on)| on.then_some(scene.id.as_str()))
+        .collect();
+    let out: Vec<bool> = new
+        .iter()
+        .map(|scene| active.contains(scene.id.as_str()))
+        .collect();
+    let mut groups = BTreeSet::new();
+    for (scene, &on) in new.iter().zip(&out) {
+        if let Some(group) = scene.exclusive_group.as_deref().filter(|_| on) {
+            if !groups.insert(group) {
+                return None;
+            }
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]

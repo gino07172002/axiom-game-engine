@@ -306,6 +306,105 @@ fn hero_locks_and_kills_rts_enemy_and_rts_removes_dead_selection_paths() {
         0
     );
 }
+
+#[test]
+fn m3a_p2_title_reload_keeps_a_defeated_rts_unit_hidden() {
+    let mut w = stage();
+    position(&mut w, "enemy/guard", [8.0, -8.0]);
+    raider(&mut w, [0.0, -1.2], 10.0);
+    w.resources.get_mut("action.session").unwrap()["obstacles"] =
+        json!([{"min":[9,9],"max":[10,10],"min_y":4}]);
+    let mut r = WorldRuntime::new(w.clone(), 1, installed_registry()).unwrap();
+    call(&mut r, "action", "lock", json!({}));
+    call(&mut r, "action", "attack", json!({}));
+    step(&mut r, 45);
+    assert_eq!(hp(&r, "enemy/raider"), 0.0);
+    assert!(!r.state.compiled.enabled[r.state.compiled.indices["enemy/raider"]]);
+    let instances = r.render_frame().instances.len();
+
+    w.title = "Renamed battlefield".into();
+    r.reconcile(w, 2).unwrap();
+
+    assert_eq!(hp(&r, "enemy/raider"), 0.0);
+    assert!(!r.state.compiled.enabled[r.state.compiled.indices["enemy/raider"]]);
+    assert_eq!(r.render_frame().instances.len(), instances);
+}
+
+#[test]
+fn m3a_p2_decorative_switch_leaves_a_defeated_hero_under_an_rts_unit() {
+    let mut w = stage();
+    // RTS moves arrive at navigation cell centres; the hero stands on one.
+    position(&mut w, "hero", [0.5, 0.5]);
+    position(&mut w, "enemy/guard", [8.0, -8.0]);
+    w.entity_mut("hero")
+        .unwrap()
+        .set(
+            "core.health",
+            Health {
+                value: 1.0,
+                max: 1.0,
+            },
+        )
+        .unwrap();
+    raider(&mut w, [0.5, -0.3], 100.0);
+    w.resources.get_mut("rts.session").unwrap()["auto_combat"] = json!(true);
+    w.resources.get_mut("action.session").unwrap()["obstacles"] =
+        json!([{"min":[9,9],"max":[10,10],"min_y":4}]);
+    let mut decoration = w.entity("alliance/floor").unwrap().clone();
+    decoration.id = "decoration".into();
+    w.entities.push(decoration);
+    w.scenes.push(
+        serde_json::from_value(json!({"id":"decoration","entities":["decoration"],"active":false}))
+            .unwrap(),
+    );
+    let mut active: Vec<_> = w
+        .scenes
+        .iter()
+        .filter(|s| s.active)
+        .map(|s| s.id.clone())
+        .collect();
+    let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
+    for _ in 0..240 {
+        if hp(&r, "hero") == 0.0 {
+            break;
+        }
+        step(&mut r, 1);
+    }
+    assert_eq!(hp(&r, "hero"), 0.0);
+    let hero = r.state.combat.as_ref().unwrap().scene.bodies["hero"].position;
+    call(
+        &mut r,
+        "rts",
+        "move",
+        json!({"units":["squad/soldier/4"], "destination":hero.to_array()}),
+    );
+    step(&mut r, 240);
+    let combat = &r.state.combat.as_ref().unwrap().scene;
+    let soldier = &combat.bodies["squad/soldier/4"];
+    assert!(soldier.alive());
+    assert!(
+        soldier.position.distance(hero) < soldier.radius,
+        "{:?} {hero:?}",
+        soldier.position
+    );
+    let slot = r.state.compiled.indices["decoration"];
+    assert!(!r.state.compiled.enabled[slot]);
+
+    active.push("decoration".into());
+    r.set_active_scenes(Some(&active));
+    // The switch reaches collision at the next fixed step and does not touch scoped geometry.
+    step(&mut r, 1);
+
+    assert!(r.state.compiled.enabled[slot]);
+    assert_eq!(
+        r.state.combat.as_ref().unwrap().scene.bodies["hero"].position,
+        hero
+    );
+    assert_eq!(
+        r.observation().metrics["action"]["placement_blocked"],
+        Value::Null
+    );
+}
 #[test]
 fn action_enemy_targets_nearby_squad_instead_of_distant_hero() {
     let mut w = stage();
@@ -341,8 +440,6 @@ fn shared_wall_blocks_rts_damage_hero_motion_and_survives_hot_reload() {
     let mut w = stage();
     position(&mut w, "hero", [1.0, 0.0]);
     position(&mut w, "enemy/guard", [8.0, -8.0]);
-    position(&mut w, "squad/soldier/4", [4.0, 3.0]);
-    position(&mut w, "squad/soldier/5", [5.0, 3.0]);
     raider(&mut w, [-1.0, 0.0], 100.0);
     w.entities
         .iter_mut()

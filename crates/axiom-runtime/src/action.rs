@@ -429,38 +429,22 @@ impl RuntimeSystem for ActionSystem {
     fn pointer(&mut self, dx: f32, _dy: f32) {
         self.yaw = (self.yaw - dx * 0.0035).rem_euclid(std::f32::consts::TAU);
     }
-    fn guards_scene_activation(&self) -> bool {
-        self.navigation.is_some()
-    }
-    fn prepare_scene_activation(
-        &mut self,
-        state: &RuntimeState,
-        scenes: u128,
-        force_placement: bool,
-    ) -> Result<()> {
-        if let Some(nav) = &mut self.navigation {
-            let combat = if force_placement {
-                self.sim.combat.as_ref()
-            } else {
-                state.combat.as_ref().map(|combat| &combat.scene)
-            };
-            nav.prepare(&self.sim, scenes, force_placement, combat)?;
-        }
-        Ok(())
-    }
-    fn commit_scene_activation(&mut self, state: &mut RuntimeState) {
-        if let Some(nav) = &mut self.navigation {
-            if nav.commit(&mut self.sim, state.scene_mask()) {
-                if let Some(combat) = &mut state.combat {
-                    let hero = &self.sim.actors[self.sim.hero];
-                    combat.scene.set_position(&hero.id, hero.position);
-                }
-                self.sync(state);
-            }
-        }
-    }
     fn step(&mut self, state: &mut RuntimeState, input: &ActionMap) {
         self.sim.combat = state.combat.as_ref().map(|c| c.scene.clone());
+        // Scene switches (commands, rules, reloads) reach collision at the next fixed step;
+        // they are never refused. Switches that do not change scoped blockers or floors leave
+        // the hero alone.
+        let scenes = state.scene_mask();
+        if self
+            .navigation
+            .as_mut()
+            .is_some_and(|nav| nav.update_scenes(&mut self.sim, state, scenes))
+        {
+            if let Some(combat) = &mut state.combat {
+                let hero = &self.sim.actors[self.sim.hero];
+                combat.scene.set_position(&hero.id, hero.position);
+            }
+        }
         self.yaw = (self.yaw
             + input.axis("orbit") * FIXED_DT * tuning(&self.sim.session).orbit_speed())
         .rem_euclid(std::f32::consts::TAU);
@@ -552,7 +536,7 @@ impl RuntimeSystem for ActionSystem {
             self.victory_sent = old.victory_sent;
             self.sim = old.sim.clone();
             if let (Some(nav), Some(old)) = (&mut self.navigation, &old.navigation) {
-                nav.hero_y = old.hero_y;
+                nav.carry_placement(old);
             }
             self.held = old.held.clone();
             self.clips = old.clips.clone();
@@ -575,17 +559,16 @@ impl RuntimeSystem for ActionSystem {
             self.sim.tick = next.tick;
             self.clips.clear();
         }
-        if self.navigation.is_none() {
-            self.sync(next);
-        }
+        self.sync(next);
         Ok(())
     }
     fn metrics(&self) -> BTreeMap<String, Value> {
         let mut observation = self.sim.observation();
         if let Some(nav) = &self.navigation {
             observation["hero_y"] = json!(nav.hero_y);
-            if nav.scene_placement_blocked {
-                observation["scene_placement_blocked"] = json!(true);
+            if nav.placement_blocked {
+                observation["placement_blocked"] = json!(true);
+                observation["placement_scene_ids"] = json!(nav.active_scene_ids());
             }
         }
         // Only for worlds that use the zoom: others keep their observation (and the
@@ -621,12 +604,18 @@ impl RuntimeSystem for ActionSystem {
                         && a.health.is_finite()
                         && a.stamina.is_finite()
                         && (0.0..=a.def.stamina).contains(&a.stamina)
-                        && walkable_with(
+                        && (self.navigation.as_ref().is_some_and(|nav| {
+                            // A newly active wall can leave an actor on the obstructed side.
+                            i != self.sim.hero
+                                || nav.placement_blocked
+                                || a.health <= 0.0
+                                || !state.compiled.enabled[state.compiled.indices[&a.id]]
+                        }) || walkable_with(
                             &self.sim.session.bounds,
                             self.sim.obstacles_for(i).iter(),
                             a.position,
                             a.def.radius,
-                        )),
+                        ))),
             "invalid action state"
         );
         state.validate()

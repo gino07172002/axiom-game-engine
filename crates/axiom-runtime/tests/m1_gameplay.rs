@@ -86,6 +86,62 @@ fn scene_activation_reaches_render_extraction() {
     assert_eq!(r.render_frame().views.len(), 1);
     assert_eq!(r.render_frame().instances.len(), before);
 }
+
+#[test]
+fn m3a_p2_variable_slider_preserves_an_explicitly_enabled_entity() {
+    let mut w = world();
+    w.resources.get_mut("ui.document").unwrap()["widgets"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "kind":"slider","id":"test_slider","text":"title","min":0,"max":10,
+            "variable":"test_slider_value"
+        }));
+    w.resources.get_mut("behavior.program").unwrap()["variables"]["test_slider_value"] = json!(0);
+    let mut r = WorldRuntime::new(w, 1, RuntimeRegistry::core()).unwrap();
+    let slot = r.state.compiled.indices["workbench"];
+    assert!(!r.state.compiled.enabled[slot]);
+    r.command(&RuntimeCommand::Call {
+        capability: "core".into(),
+        action: "set_enabled".into(),
+        args: json!({"entity":"workbench","enabled":true}),
+    })
+    .unwrap();
+    assert!(r.state.compiled.enabled[slot]);
+    let before = r.render_frame().instances.len();
+
+    r.command(&RuntimeCommand::Slide {
+        widget: "test_slider".into(),
+        value: 4.0,
+    })
+    .unwrap();
+
+    assert_eq!(obs(&r)["variables"]["test_slider_value"], 4);
+    assert!(r.state.compiled.enabled[slot]);
+    assert_eq!(r.render_frame().instances.len(), before);
+}
+
+#[test]
+fn m3a_p2_reload_uses_authored_visibility_when_scenes_become_exclusive() {
+    let mut w = World::empty("exclusive_reload");
+    for id in ["first", "second"] {
+        w.entities.push(Entity::new(id));
+        w.scenes
+            .push(serde_json::from_value(json!({"id":id,"entities":[id],"active":true})).unwrap());
+    }
+    let mut r = WorldRuntime::new(w.clone(), 1, RuntimeRegistry::core()).unwrap();
+    r.set_active_scenes(Some(&["first".into(), "second".into()]));
+    assert_eq!(r.state.compiled.enabled, [true, true]);
+
+    for scene in &mut w.scenes {
+        scene.exclusive_group = Some("region".into());
+    }
+    w.scenes[1].active = false;
+    r.reconcile(w, 2).unwrap();
+
+    assert!(r.state.compiled.enabled[r.state.compiled.indices["first"]]);
+    assert!(!r.state.compiled.enabled[r.state.compiled.indices["second"]]);
+}
 #[test]
 fn typed_payloads_and_overflow_are_atomic() {
     let mut w = World::empty("counter");

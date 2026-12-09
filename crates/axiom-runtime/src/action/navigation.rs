@@ -1,5 +1,5 @@
 use crate::world::RuntimeState;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use axiom_action::{
     simulation::{walkable_with, Simulation},
     Obstacle, Session,
@@ -20,10 +20,11 @@ pub(super) struct Navigation {
     pub(super) obstacles: Vec<Obstacle>,
     scene_indices: BTreeMap<String, usize>,
     obstacle_scenes: Vec<Option<usize>>,
+    obstacle_scene_mask: u128,
+    surface_scopes: Vec<u128>,
     // Scene validation limits the world to 128 scenes.
     active_scenes: u128,
-    pending_placement: Option<(Vec2, f32)>,
-    pub(super) scene_placement_blocked: bool,
+    pub(super) placement_blocked: bool,
     pub(super) hero_y: f32,
 }
 
@@ -62,24 +63,71 @@ impl Navigation {
         let obstacle_scenes = obstacles
             .iter()
             .map(|o| o.scene.as_ref().map(|id| scene_indices[id]))
+            .collect::<Vec<_>>();
+        let obstacle_scene_mask = obstacle_scenes
+            .iter()
+            .flatten()
+            .fold(0, |mask, i| mask | (1 << i));
+        let scene_bit = |id: Option<&str>| {
+            id.and_then(|id| scene_indices.get(id))
+                .map_or(0, |i| 1 << i)
+        };
+        let mut surface_scopes: Vec<_> = surfaces
+            .floors
+            .iter()
+            .map(|f| (f.scene.as_deref(), f.area.as_deref()))
+            .chain(
+                surfaces
+                    .ramps
+                    .iter()
+                    .map(|r| (r.scene.as_deref(), r.area.as_deref())),
+            )
+            .map(|(scene, area)| {
+                let area_scene = area
+                    .and_then(|id| areas.by_id(id))
+                    .and_then(|area| area.scene.as_deref());
+                scene_bit(scene) | scene_bit(area_scene)
+            })
+            .filter(|&scope| scope != 0)
             .collect();
+        surface_scopes.sort_unstable();
+        surface_scopes.dedup();
         let mut navigation = Self {
             surfaces,
             areas,
             obstacles,
             scene_indices,
             obstacle_scenes,
-            active_scenes: 0,
-            pending_placement: None,
-            scene_placement_blocked: false,
+            obstacle_scene_mask,
+            surface_scopes,
+            active_scenes: state.scene_mask(),
+            placement_blocked: false,
             hero_y,
         };
-        let scenes = state.scene_mask();
-        navigation
-            .prepare(sim, scenes, true, sim.combat.as_ref())
-            .context("no safe action actor placement near the authored start")?;
-        navigation.commit(sim, scenes);
+        navigation.place_and_project(sim, state);
         Ok(Some(navigation))
+    }
+
+    pub(super) fn carry_placement(&mut self, old: &Self) {
+        self.hero_y = old.hero_y;
+        self.placement_blocked = old.placement_blocked;
+        self.active_scenes = self.scene_indices.iter().fold(0, |mask, (id, &i)| {
+            let active = old
+                .scene_indices
+                .get(id)
+                .is_some_and(|&j| scene_enabled(old.active_scenes, j));
+            mask | (u128::from(active) << i)
+        });
+    }
+
+    pub(super) fn active_scene_ids(&self) -> Vec<&str> {
+        let mut active: Vec<_> = self
+            .scene_indices
+            .iter()
+            .filter(|(_, i)| scene_enabled(self.active_scenes, **i))
+            .collect();
+        active.sort_unstable_by_key(|(_, i)| **i);
+        active.into_iter().map(|(id, _)| id.as_str()).collect()
     }
 
     fn sample(&self, p: Vec2, prev_y: f32, scenes: u128) -> Option<f32> {
@@ -125,61 +173,47 @@ impl Navigation {
         );
     }
 
-    pub(super) fn prepare(
+    pub(super) fn update_scenes(
         &mut self,
-        sim: &Simulation,
+        sim: &mut Simulation,
+        state: &RuntimeState,
         scenes: u128,
-        force_placement: bool,
-        combat: Option<&axiom_combat::Scene>,
-    ) -> Result<()> {
-        self.pending_placement = None;
-        if force_placement || scenes != self.active_scenes {
-            self.pending_placement = self.placement(sim, scenes, combat);
-            if self.pending_placement.is_none() {
-                self.scene_placement_blocked = true;
-                return Err(axiom_core::Diagnostic::error(
-                    "scene_placement_blocked",
-                    "/scenes",
-                    "scene activation requires safe placement for all Action actors",
-                ));
+    ) -> bool {
+        let previous = std::mem::replace(&mut self.active_scenes, scenes);
+        if previous == scenes {
+            return false;
+        }
+        let changed = (previous ^ scenes) & self.obstacle_scene_mask != 0
+            || self
+                .surface_scopes
+                .iter()
+                .any(|&scope| (previous & scope == scope) != (scenes & scope == scope));
+        if changed {
+            self.place_and_project(sim, state);
+        }
+        changed
+    }
+
+    fn place_and_project(&mut self, sim: &mut Simulation, state: &RuntimeState) {
+        let hero = &sim.actors[sim.hero];
+        if hero.health > 0.0 && state.compiled.enabled[state.compiled.indices[&hero.id]] {
+            let placement = self.placement(sim, state);
+            self.placement_blocked = placement.is_none();
+            if let Some((position, y)) = placement {
+                self.hero_y = y;
+                sim.actors[sim.hero].position = position;
+                if let Some(scene) = &mut sim.combat {
+                    scene.set_position(&sim.actors[sim.hero].id, position);
+                }
             }
         }
-        Ok(())
-    }
-
-    pub(super) fn commit(&mut self, sim: &mut Simulation, scenes: u128) -> bool {
-        self.scene_placement_blocked = false;
-        let Some((position, y)) = self.pending_placement.take() else {
-            return false;
-        };
-        self.active_scenes = scenes;
-        self.hero_y = y;
-        sim.actors[sim.hero].position = position;
-        if let Some(scene) = &mut sim.combat {
-            scene.set_position(&sim.actors[sim.hero].id, position);
-        }
-        self.project_obstacles(&mut sim.session.obstacles, y);
+        self.project_obstacles(&mut sim.session.obstacles, self.hero_y);
         self.project_obstacles(sim.ground_obstacles.get_or_insert_default(), 0.0);
-        true
     }
 
-    fn placement(
-        &self,
-        sim: &Simulation,
-        scenes: u128,
-        combat: Option<&axiom_combat::Scene>,
-    ) -> Option<(Vec2, f32)> {
-        if !sim.actors.iter().enumerate().all(|(i, actor)| {
-            i == sim.hero
-                || walkable_with(
-                    &sim.session.bounds,
-                    self.blockers(0.0, scenes),
-                    actor.position,
-                    actor.def.radius,
-                )
-        }) {
-            return None;
-        }
+    fn placement(&self, sim: &Simulation, state: &RuntimeState) -> Option<(Vec2, f32)> {
+        let scenes = self.active_scenes;
+        let combat = state.combat.as_ref().map(|combat| &combat.scene);
         let hero = &sim.actors[sim.hero];
         let current = hero.position;
         let radius = hero.def.radius;
@@ -190,6 +224,7 @@ impl Navigation {
                 && sim.actors.iter().enumerate().all(|(i, actor)| {
                     i == sim.hero
                         || actor.health <= 0.0
+                        || !state.compiled.enabled[state.compiled.indices[&actor.id]]
                         || p.distance_squared(actor.position) + 1e-6
                             >= (radius + actor.def.radius).powi(2)
                 })
