@@ -325,6 +325,7 @@ pub struct MeshFrame {
     pub vertices: std::sync::Arc<Vec<axiom_animation::SkinnedVertex>>,
     pub model: Mat4,
     pub material: Option<String>,
+    pub material_slots: Option<std::sync::Arc<axiom_core::MaterialSlots>>,
     /// The entity's `render.surface` (reflections; used when the world authors lighting).
     pub surface: Option<axiom_core::RenderSurface>,
     /// Primitives (asset materials) not drawn: one bit per material.
@@ -341,4 +342,27 @@ pub struct MeshFrame {
     pub static_geometry: bool,
     /// `render.lightmap` of the entity (static and procedural meshes only).
     pub lightmap: Option<std::sync::Arc<crate::lightmap::MeshLightmap>>,
+}
+
+impl MeshFrame {
+    /// The `render.shaders` material primitive `index` draws with (`None` = built-in shading).
+    pub fn material_for(&self, index: usize) -> Option<&str> {
+        mesh_material(
+            self.material.as_deref(),
+            self.material_slots.as_deref(),
+            self.asset.materials[index].name.as_deref(),
+            index,
+        )
+    }
+}
+
+pub(crate) fn mesh_material<'a>(
+    material: Option<&'a str>,
+    slots: Option<&'a axiom_core::MaterialSlots>,
+    name: Option<&str>,
+    index: usize,
+) -> Option<&'a str> {
+    slots
+        .and_then(|slots| slots.slot(name, index))
+        .unwrap_or(material)
 }

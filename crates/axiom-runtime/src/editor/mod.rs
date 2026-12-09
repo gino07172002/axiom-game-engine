@@ -1634,6 +1634,22 @@ impl Editor {
         self.op_write(result, None)
     }
 
+    /// `object.material_slot name|index KEY [MATERIAL|native]` (ACL `materialslot`): edits
+    /// `render.material_slots` on the selection.
+    pub(super) fn material_slot_selection(
+        &mut self,
+        key: &ops::MaterialSlotKey,
+        assign: &ops::SlotAssign,
+    ) -> Option<Action> {
+        let ids = self.selection();
+        let result = ops::material_slot(&self.world, &ids, key, assign);
+        if result.as_ref().is_ok_and(Vec::is_empty) {
+            self.notice("Material slot unchanged");
+            return None;
+        }
+        self.op_write(result, None)
+    }
+
     pub(super) fn camera_blocker_selection(&mut self, on: bool) -> Option<Action> {
         let ids = self.selection();
         self.camera_blocker(&ids, on)

@@ -1599,6 +1599,7 @@ impl RuntimeSystem for AnimationSystem {
                         .material
                         .as_ref()
                         .map(|m| m.id.clone()),
+                    material_slots: state.compiled.entities[slot].material_slots.clone(),
                     surface: state.compiled.entities[slot].surface,
                     hidden: p.hidden,
                     style: p.style.clone(),

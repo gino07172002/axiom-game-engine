@@ -239,6 +239,7 @@ impl RuntimeSystem for GeometrySystem {
                     .material
                     .as_ref()
                     .map(|m| m.id.clone()),
+                material_slots: None,
                 surface: state.compiled.entities[*slot].surface,
                 hidden: [0; 4],
                 style: style.clone(),

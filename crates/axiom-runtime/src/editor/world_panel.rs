@@ -482,6 +482,9 @@ impl Editor {
                 "object.mesh_part" => self.notice(
                     "Pass hide|show PART (a material ID or glTF mesh / material / node name; animation.inspect lists parts)",
                 ),
+                "object.material_slot" => self.notice(
+                    "Pass name|index KEY [MATERIAL|native] (a glTF material name, or an unnamed primitive's index; omit MATERIAL to clear)",
+                ),
                 "object.camera_blocker" => self.notice(
                     "Use the Inspector render.mesh checkbox 'Blocks follow cameras', or on|off",
                 ),
@@ -535,6 +538,13 @@ impl Editor {
                     }
                 }
             }
+            "object.material_slot" => match axiom_core::acl::material_slot_text(arg) {
+                Ok((key, assign)) => self.material_slot_selection(&key, &assign),
+                Err(e) => {
+                    self.set_error(format!("{e:#}"));
+                    None
+                }
+            },
             "object.camera_blocker" => match arg {
                 "on" => self.camera_blocker_selection(true),
                 "off" => self.camera_blocker_selection(false),

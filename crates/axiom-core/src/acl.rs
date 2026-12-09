@@ -198,6 +198,8 @@ EDIT (any number, atomic):
   animctl C layer set NAME JSON | animctl C layer remove NAME   layer over the states {\"clip\":ID,\"mode\"?:\"override|additive\",
                                   \"weight\"?:0..1,\"weight_parameter\"?:P,\"mask\"?:{\"bones\"?:[B],\"subtrees\"?:[B]},\"speed\"?,\"looping\"?}
   meshpart SEL hide|show PART     animation.player.hidden: a primitive's material ID or glTF mesh / material / node name
+  materialslot SEL name|index KEY [MATERIAL|native]   render.material_slots entry (glTF material name or
+                                  unnamed primitive index); native = built-in shading; omit to clear
   behavior SEL patrol|guard|dialogue [machine=ID] [tag=T] [range=M] [speed=M/S] [event=E]
                                   new machine from the template + fsm.agent (dialogue declares E)
   rules: append|remove|reorder resources[id=behavior.program] rules ..; set rules[id=ID] when|actions|event V
@@ -536,6 +538,11 @@ enum Statement {
     AnimAttach(Box<Selection>, String),
     AnimLayer(String, String, Option<Value>),
     MeshPart(Box<Selection>, String, bool),
+    MaterialSlot(
+        Box<Selection>,
+        crate::ops::MaterialSlotKey,
+        crate::ops::SlotAssign,
+    ),
     Behavior(
         Box<Selection>,
         crate::ops::BehaviorTemplate,
@@ -1849,6 +1856,11 @@ fn parse(tokens: &[String]) -> Result<Statement> {
             };
             Statement::MeshPart(Box::new(selector(arg(1)?)?), part, visible)
         }
+        "materialslot" => {
+            let rest: Vec<&str> = tokens[2..].iter().map(String::as_str).collect();
+            let (key, assign) = material_slot_args(&rest)?;
+            Statement::MaterialSlot(Box::new(selector(arg(1)?)?), key, assign)
+        }
         "behavior" => behavior(tokens)?,
         "prefab" => {
             let rest: Vec<&str> = tokens[1..].iter().map(String::as_str).collect();
@@ -1886,6 +1898,40 @@ fn parse(tokens: &[String]) -> Result<Statement> {
         "asset" => asset(tokens)?,
         other => bail!("unknown statement '{other}'"),
     })
+}
+
+/// The editor's `object.material_slot name|index KEY [MATERIAL|native]` argument, parsed like
+/// ACL `materialslot` after its selector (a quoted KEY keeps its spaces).
+pub fn material_slot_text(
+    text: &str,
+) -> Result<(crate::ops::MaterialSlotKey, crate::ops::SlotAssign)> {
+    let tokens = tokenize(text)?;
+    material_slot_args(&tokens.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn material_slot_args(
+    tokens: &[&str],
+) -> Result<(crate::ops::MaterialSlotKey, crate::ops::SlotAssign)> {
+    use crate::ops::{MaterialSlotKey, SlotAssign};
+    const USE: &str = "use: materialslot SEL name|index KEY [MATERIAL|native]";
+    ensure!((2..=3).contains(&tokens.len()), "{USE}");
+    let key = match (tokens[0], value(tokens[1])) {
+        ("name", Value::String(s)) => MaterialSlotKey::Name(s),
+        ("name", _) => MaterialSlotKey::Name(tokens[1].into()),
+        ("index", Value::Number(n)) => MaterialSlotKey::Index(
+            n.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .with_context(|| format!("slot index must be a non-negative integer ({USE})"))?,
+        ),
+        ("index", _) => bail!("slot index must be a non-negative integer ({USE})"),
+        (other, _) => bail!("unknown slot key kind '{other}' ({USE})"),
+    };
+    let assign = match tokens.get(2) {
+        None => SlotAssign::Clear,
+        Some(&"native") => SlotAssign::Native,
+        Some(id) => SlotAssign::Material((*id).into()),
+    };
+    Ok((key, assign))
 }
 
 /// `asset place KIND:ID P` | `asset create KIND ..` | `asset rename KIND:ID NEW`.
@@ -2938,6 +2984,8 @@ pub fn run(
             }
             Statement::MeshPart(select, part, visible) => entity_ids(w, r, &select, line)
                 .and_then(|ids| crate::ops::mesh_part(w, &ids, &part, visible)),
+            Statement::MaterialSlot(select, key, assign) => entity_ids(w, r, &select, line)
+                .and_then(|ids| crate::ops::material_slot(w, &ids, &key, &assign)),
             Statement::Behavior(select, template, options) => entity_ids(w, r, &select, line)
                 .and_then(|ids| crate::ops::add_behavior(w, r, &ids, template, &options)),
             Statement::AssetPlace(kind, id, place) => {

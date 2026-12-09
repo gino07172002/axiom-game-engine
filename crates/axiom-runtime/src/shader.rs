@@ -1,6 +1,6 @@
 //! CPU-side material authoring and bounded WGSL surface validation.
 use anyhow::{ensure, Context, Result};
-use axiom_core::{local::escape, Diagnostic, Registry, World};
+use axiom_core::{local::escape, Components, Diagnostic, MaterialSlots, Registry, World};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::BTreeMap, io::Read, path::Path};
@@ -507,6 +507,16 @@ pub fn register(registry: &mut Registry) {
             axiom_core::valid_id(&binding.id)
         },
     );
+    registry.component(
+        MaterialSlots::COMPONENT,
+        "shader",
+        json!({
+            "names": "optional map: exact glTF material name -> material ID, or null for built-in shading",
+            "indices": "optional map: zero-based imported primitive index -> material ID for unnamed materials",
+            "budget": format!("up to {} slots total; primitives without an entry use render.material, else built-in shading", MaterialSlots::MAX_SLOTS),
+        }),
+        |v| serde_json::from_value::<MaterialSlots>(v.clone())?.validate(),
+    );
     registry.resource("render.shaders", "shader", json!({"shaders":"id -> {wgsl or package file, parameters: name -> {slot,default,min,max}}", "materials":"id -> {shader,tint?,parameters?,alpha?,alpha_cutoff?,double_sided?,textures?: [up to 4 image paths or ui.document.images keys]}"}), |v| {
         let _: Library = serde_json::from_value(v.clone())?;
         Ok(())
@@ -521,7 +531,7 @@ pub fn register(registry: &mut Registry) {
             "shader capability requires render"
         );
         let book = Prepared::from_world(w)?;
-        for (kind, id, components) in w
+        for (kind, owner_id, components) in w
             .entities
             .iter()
             .map(|e| ("entities", e.id.as_str(), &e.components))
@@ -534,7 +544,7 @@ pub fn register(registry: &mut Registry) {
             if let Some(value) = components.get("render.material") {
                 let binding: axiom_core::MaterialBinding = serde_json::from_value(value.clone())?;
                 if !book.materials.contains_key(&binding.id) {
-                    let id = escape(id);
+                    let id = escape(owner_id);
                     let prefix = if kind == "entities" { "@" } else { "" };
                     return Err(Diagnostic::error(
                         "unknown_material",
@@ -543,16 +553,169 @@ pub fn register(registry: &mut Registry) {
                     ));
                 }
             }
+            if let Some(value) = components.get(MaterialSlots::COMPONENT) {
+                for map in ["names", "indices"] {
+                    if let Some(slots) = value[map].as_object() {
+                        for (key, id) in slots
+                            .iter()
+                            .filter_map(|(key, id)| Some((key, id.as_str()?)))
+                        {
+                            if !book.materials.contains_key(id) {
+                                let prefix = if kind == "entities" { "@" } else { "" };
+                                return Err(Diagnostic::error(
+                                    "unknown_material",
+                                    format!(
+                                        "/{kind}/{prefix}{}/components/{}/{map}/{}",
+                                        escape(owner_id),
+                                        MaterialSlots::COMPONENT,
+                                        escape(key)
+                                    ),
+                                    id,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     });
+    registry.write_validators.push(validate_material_slots);
     registry.topics.insert("shader".into(), json!({
-        "binding": {"render.material":{"id":"material_id"}},
+        "binding": {
+            "render.material":{"id":"material_id"},
+            "render.material_slots":{"names":{"Material Name":"material_id"},"indices":{"2":"material_id"}}
+        },
+        "slots": "Exact glTF material names, or zero-based imported primitive indices for unnamed materials. null = built-in shading; primitives without an entry use render.material, else built-in shading. Cube render.mesh parts ignore slots. ACL: materialslot SEL name|index KEY [MATERIAL|native]; omit MATERIAL to clear.",
         "library":"render.shaders", "abi":ABI, "hook":"fn surface(s: SurfaceInput) -> vec4<f32>",
-        "builtins":builtins(), "limits":{"source_bytes":SOURCE_LIMIT,"custom_shaders":MAX_PROGRAMS,"materials":MAX_MATERIALS,"float_parameters":4},
+        "builtins":builtins(), "limits":{"source_bytes":SOURCE_LIMIT,"custom_shaders":MAX_PROGRAMS,"materials":MAX_MATERIALS,"float_parameters":4,"material_slots":MaterialSlots::MAX_SLOTS},
         "alpha":["inherit","opaque","mask","blend","additive","multiply"], "geometry":["cube parts","imported triangle meshes"],
         "reload":"transactional apply/undo, CPU validate and GPU stage before runtime activation"
     }));
+}
+
+fn model_paths<'a>(world: &'a World, components: &Components) -> [Option<&'a str>; 2] {
+    [
+        ("animation.player", "asset", "animation.library", "assets"),
+        (
+            "render.static_mesh",
+            "mesh",
+            "render.mesh_library",
+            "meshes",
+        ),
+    ]
+    .map(|(component, field, resource, collection)| {
+        let id = components.get(component)?.get(field)?.as_str()?;
+        world
+            .resources
+            .get(resource)?
+            .get(collection)?
+            .get(id)?
+            .get("path")?
+            .as_str()
+    })
+}
+
+fn validate_material_slots(world: &World, previous: Option<&World>) -> Result<()> {
+    let component = MaterialSlots::COMPONENT;
+    if !world
+        .entities
+        .iter()
+        .any(|e| e.components.contains_key(component))
+        && !world
+            .prefabs
+            .values()
+            .any(|p| p.components.contains_key(component))
+    {
+        return Ok(());
+    }
+    let mut models = BTreeMap::new();
+    let mut check = |owner: String, next: &Components, old: Option<&Components>| -> Result<()> {
+        let Some(value) = next.get(component) else {
+            return Ok(());
+        };
+        let paths = model_paths(world, next);
+        if let Some((previous, old)) = previous.zip(old) {
+            if old.get(component) == Some(value) && model_paths(previous, old) == paths {
+                return Ok(());
+            }
+        }
+        let slots: MaterialSlots = serde_json::from_value(value.clone())?;
+        for source in paths.into_iter().flatten() {
+            let names = models.entry(source).or_insert_with(|| {
+                let path = Path::new(source);
+                path.extension()
+                    .filter(|ext| {
+                        ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf")
+                    })
+                    .and_then(|_| {
+                        axiom_animation::import::gltf::primitive_material_names(path).ok()
+                    })
+            });
+            let Some(names) = names else { continue };
+            let unknown = |map, key: &str, problem| {
+                Diagnostic::error(
+                    "unknown_material_slot",
+                    format!("{owner}/components/{component}/{map}/{}", escape(key)),
+                    problem,
+                )
+            };
+            for (name, _) in slots.names.iter().filter(|(_, id)| id.is_some()) {
+                if !names.iter().any(|n| n.as_deref() == Some(name)) {
+                    return Err(unknown(
+                        "names",
+                        name,
+                        format!("no primitive uses glTF material '{name}'"),
+                    ));
+                }
+            }
+            for (&index, _) in slots.indices.iter().filter(|(_, id)| id.is_some()) {
+                if !matches!(names.get(index), Some(None)) {
+                    return Err(unknown(
+                        "indices",
+                        &index.to_string(),
+                        format!("primitive {index} is absent or has a named glTF material"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+    for (id, prefab) in &world.prefabs {
+        check(
+            format!("/prefabs/{}", escape(id)),
+            &prefab.components,
+            previous
+                .and_then(|p| p.prefabs.get(id))
+                .map(|p| &p.components),
+        )?;
+    }
+    let old_entities: BTreeMap<_, _> = previous
+        .into_iter()
+        .flat_map(|w| &w.entities)
+        .map(|e| (e.id.as_str(), e))
+        .collect();
+    for entity in &world.entities {
+        if !entity.components.contains_key(component)
+            && !entity
+                .prefab
+                .as_ref()
+                .and_then(|id| world.prefabs.get(id))
+                .is_some_and(|p| p.components.contains_key(component))
+        {
+            continue;
+        }
+        let next = world.resolved_components(entity);
+        let old = previous
+            .zip(old_entities.get(entity.id.as_str()))
+            .map(|(w, e)| w.resolved_components(e));
+        check(
+            format!("/entities/@{}", escape(&entity.id)),
+            &next,
+            old.as_ref(),
+        )?;
+    }
+    Ok(())
 }
 
 fn has_vertex_hook(hook: &str) -> bool {

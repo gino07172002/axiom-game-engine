@@ -197,6 +197,7 @@ const _: () = assert!(std::mem::size_of::<Draw>() <= DRAW_STRIDE);
 /// Mesh primitive draws per frame (the uniform buffer holds this many strides).
 const MAX_DRAWS: usize = 8192;
 struct Material {
+    name: Option<String>,
     bind: wgpu::BindGroup,
     range: std::ops::Range<u32>,
     alpha: AlphaMode,
@@ -391,6 +392,7 @@ fn samples_lightmap(frame: &MeshFrame) -> bool {
     frame.asset.materials.iter().enumerate().any(|(i, m)| {
         m.index_count > 0
             && !axiom_animation::part_set(&frame.hidden, i)
+            && frame.material_for(i).is_none()
             && lightmap_skip(&m.pbr, toon_bands(frame, i)).is_none()
     })
 }
@@ -623,6 +625,7 @@ struct ActiveMesh {
     key: String,
     first: usize,
     material: Option<String>,
+    material_slots: Option<std::sync::Arc<axiom_core::MaterialSlots>>,
     /// Primitives not drawn (`MeshFrame::hidden`).
     hidden: axiom_animation::PartMask,
     /// The style when some primitive has a `render.outline` width.
@@ -633,6 +636,17 @@ struct ActiveMesh {
     model: glam::Mat4,
     /// The bound `render.lightmap` atlas (else the black default group).
     lightmap: Option<wgpu::BindGroup>,
+}
+
+impl ActiveMesh {
+    fn material_for(&self, m: &Material, index: usize) -> Option<&str> {
+        crate::presentation::mesh_material(
+            self.material.as_deref(),
+            self.material_slots.as_deref(),
+            m.name.as_deref(),
+            index,
+        )
+    }
 }
 impl MeshRenderer {
     pub fn layouts(&self) -> [&wgpu::BindGroupLayout; 2] {
@@ -1036,7 +1050,7 @@ impl MeshRenderer {
                 let Some(lm) = frame.lightmap.as_deref() else {
                     continue;
                 };
-                if frame.material.is_none() && samples_lightmap(frame) {
+                if samples_lightmap(frame) {
                     if let Some(atlas) = self.lightmaps.atlases.get_mut(&lm.path) {
                         atlas.wanted = epoch;
                     }
@@ -1280,6 +1294,7 @@ impl MeshRenderer {
                             glam::Vec3::ZERO
                         };
                         Material {
+                            name: m.name.clone(),
                             bind,
                             range: m.first_index..m.first_index + m.index_count,
                             alpha: m.alpha,
@@ -1345,7 +1360,7 @@ impl MeshRenderer {
             // atlas is bound only for a drawn primitive that samples it.
             let lightmap_bind = match frame.lightmap.as_deref() {
                 None => None,
-                Some(_) if frame.material.is_some() => {
+                Some(_) if frame.material.is_some() && frame.material_slots.is_none() => {
                     unused[CUSTOM_MATERIAL] = true;
                     None
                 }
@@ -1357,6 +1372,10 @@ impl MeshRenderer {
                     let mut eligible = false;
                     for (i, m) in mesh.materials.iter().enumerate() {
                         if m.range.is_empty() || axiom_animation::part_set(&frame.hidden, i) {
+                            continue;
+                        }
+                        if frame.material_for(i).is_some() {
+                            unused[CUSTOM_MATERIAL] = true;
                             continue;
                         }
                         match lightmap_skip(&m.pbr, toon_bands(frame, i)) {
@@ -1436,6 +1455,7 @@ impl MeshRenderer {
                 let samples = lightmap_bind.is_some()
                     && !m.range.is_empty()
                     && !axiom_animation::part_set(&frame.hidden, i)
+                    && frame.material_for(i).is_none()
                     && lightmap_skip(pbr, style.toon[0]).is_none();
                 sampled |= samples;
                 let lightmap_params = if samples { lightmap_params } else { [0.0; 4] };
@@ -1515,6 +1535,7 @@ impl MeshRenderer {
                 key,
                 first,
                 material: frame.material.clone(),
+                material_slots: frame.material_slots.clone(),
                 hidden: frame.hidden,
                 outline: frame.style.clone().filter(|_| outline),
                 cast_shadow: frame.cast_shadow,
@@ -1556,14 +1577,13 @@ impl MeshRenderer {
         use crate::shader::Alpha;
         for active in &self.active {
             let mesh = &self.meshes[&active.key];
-            let surface = active
-                .material
-                .as_ref()
-                .and_then(|id| shaders.materials.get(id));
             for (i, m) in mesh.materials.iter().enumerate() {
                 if m.range.is_empty() || axiom_animation::part_set(&active.hidden, i) {
                     continue;
                 }
+                let surface = active
+                    .material_for(m, i)
+                    .and_then(|id| shaders.materials.get(id));
                 let is_blended = match surface.map(|s| s.alpha).unwrap_or(Alpha::Inherit) {
                     Alpha::Inherit => matches!(m.alpha, AlphaMode::Blend),
                     Alpha::Blend | Alpha::Additive | Alpha::Multiply => true,
@@ -1601,14 +1621,13 @@ impl MeshRenderer {
         pass.set_bind_group(0, &self.camera, &[camera * crate::render::GLOBALS_STRIDE]);
         for active in &self.active {
             let mesh = &self.meshes[&active.key];
-            let surface = active
-                .material
-                .as_ref()
-                .and_then(|id| shaders.materials.get(id));
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
             for (i, m) in mesh.materials.iter().enumerate() {
                 use crate::shader::Alpha;
+                let surface = active
+                    .material_for(m, i)
+                    .and_then(|id| shaders.materials.get(id));
                 let is_blended = match surface.map(|s| s.alpha).unwrap_or(Alpha::Inherit) {
                     Alpha::Inherit => matches!(m.alpha, AlphaMode::Blend),
                     Alpha::Blend | Alpha::Additive | Alpha::Multiply => true,
@@ -1662,10 +1681,6 @@ impl MeshRenderer {
                 continue;
             };
             let mesh = &self.meshes[&active.key];
-            let surface = active
-                .material
-                .as_ref()
-                .and_then(|id| shaders.materials.get(id));
             if !bound {
                 pass.set_pipeline(self.color().1);
                 // Same layout as the lit pipelines; slot 2 may hold a surface material group.
@@ -1676,6 +1691,9 @@ impl MeshRenderer {
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
             for (i, m) in mesh.materials.iter().enumerate() {
                 let width = style.primitives.get(i).map_or(0.0, |p| p.outline);
+                let surface = active
+                    .material_for(m, i)
+                    .and_then(|id| shaders.materials.get(id));
                 let double_sided = surface
                     .and_then(|s| s.double_sided)
                     .unwrap_or(m.double_sided);
@@ -1714,14 +1732,13 @@ impl MeshRenderer {
                 continue;
             }
             let mesh = &self.meshes[&active.key];
-            let surface = active
-                .material
-                .as_ref()
-                .and_then(|id| shaders.materials.get(id))
-                .map(|s| s.alpha);
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
             for (i, m) in mesh.materials.iter().enumerate() {
+                let surface = active
+                    .material_for(m, i)
+                    .and_then(|id| shaders.materials.get(id))
+                    .map(|s| s.alpha);
                 if !casts_shadow(surface, m.alpha)
                     || m.range.is_empty()
                     || axiom_animation::part_set(&active.hidden, i)
@@ -1746,11 +1763,10 @@ impl MeshRenderer {
         let mut out = Vec::new();
         for (idx, active) in self.active.iter().enumerate() {
             let mesh = &self.meshes[&active.key];
-            let surface_meta = active
-                .material
-                .as_deref()
-                .and_then(|id| shaders.materials.get(id));
             for (i, m) in mesh.materials.iter().enumerate() {
+                let surface_meta = active
+                    .material_for(m, i)
+                    .and_then(|id| shaders.materials.get(id));
                 let is_blended = match surface_meta.map(|s| s.alpha).unwrap_or(Alpha::Inherit) {
                     Alpha::Inherit => matches!(m.alpha, AlphaMode::Blend),
                     Alpha::Blend | Alpha::Additive | Alpha::Multiply => true,
@@ -1795,7 +1811,7 @@ impl MeshRenderer {
             &self.camera,
             &[camera_slot * crate::render::GLOBALS_STRIDE],
         );
-        let mat_id = active.material.as_deref();
+        let mat_id = active.material_for(m, prim_idx);
         let surface_meta = mat_id.and_then(|id| shaders.materials.get(id));
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -1843,11 +1859,11 @@ impl MeshRenderer {
         );
         for active in &self.active {
             let mesh = &self.meshes[&active.key];
-            let mat_id = active.material.as_deref();
-            let surface_meta = mat_id.and_then(|id| shaders.materials.get(id));
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
             for (i, m) in mesh.materials.iter().enumerate() {
+                let mat_id = active.material_for(m, i);
+                let surface_meta = mat_id.and_then(|id| shaders.materials.get(id));
                 let is_blended = match surface_meta.map(|s| s.alpha).unwrap_or(Alpha::Inherit) {
                     Alpha::Inherit => matches!(m.alpha, AlphaMode::Blend),
                     Alpha::Blend | Alpha::Additive | Alpha::Multiply => true,
