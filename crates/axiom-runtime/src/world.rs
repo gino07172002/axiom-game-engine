@@ -2275,6 +2275,10 @@ impl WorldRuntime {
         {
             next.state.tick = self.state.tick;
             next.state.queued_call_stats = self.state.queued_call_stats.clone();
+            // Calls queued between scheduling points (pointer input, host code) run at the next
+            // one; the new world validates them then and counts failures.
+            next.state.queued_calls = self.state.queued_calls.clone();
+            next.state.queued_call_count = self.state.queued_call_count;
             next.camera_override = self.camera_override.clone();
             next.debug_overlay = self.debug_overlay.clone();
             let env_allowed = |env: &axiom_core::RenderEnvironment| match &env.sky {

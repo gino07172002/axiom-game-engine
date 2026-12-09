@@ -207,6 +207,19 @@ fn a_queued_animation_action_dispatches_at_the_end_of_the_step() {
 }
 
 #[test]
+fn a_call_queued_before_a_reload_runs_in_the_reloaded_world() {
+    let mut r = lab();
+    queue_play(&mut r, json!({"entity":"face","clip":"pulse_cubic"})).unwrap();
+    let mut w = world();
+    w.title = "Reloaded lab".into();
+    r.reconcile(w, 2).unwrap();
+    r.step(&ActionMap::default());
+    assert_eq!(r.observation().metrics["queued_calls"]["run"], 1);
+    r.step(&ActionMap::default());
+    assert_eq!(clip(&r, "face"), "pulse_cubic");
+}
+
+#[test]
 fn queue_call_rejects_unknown_or_disabled_capabilities_and_unknown_actions() {
     let mut r = lab();
     for capability in ["missing", "camera"] {
