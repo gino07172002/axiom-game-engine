@@ -1,6 +1,6 @@
 //! Plan M3 cost check: CPU time of one HUD frame (egui pass + tessellation) for the Axiom
-//! Town document as authored, and with 30 extra framed grid panels (one text widget each;
-//! the document budget is 64 widgets) laid
+//! Town document as authored, and with 30 extra framed grid panels (one text widget each)
+//! laid
 //! out against the 1920x1080 reference and scaled into a 1280x720 window.
 //!
 //! `cargo run -p axiom-runtime --example ui_layout_bench [--release]`; prints one JSON line.

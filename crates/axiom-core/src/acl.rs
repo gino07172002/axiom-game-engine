@@ -140,7 +140,7 @@ EDIT (any number, atomic):
                                   reusable widgets; strings may use {NAME} and {i} (instance index)
   ui use ID TEMPLATE [into=PANEL] [count=VARIABLE] [[{NAME:value},..]] (JSON) | ui use ID none
                                   one instance per parameter object, expanded at compile time after the
-                                  authored widgets (<= 64 widgets in all); into = panel receiving them;
+                                  authored widgets (see discover ui for the total widget budget); into = panel receiving them;
                                   count = number variable, instance i shown while it is > i
   ui font ID PATH license=OFL-1.1|Apache-2.0|MIT|CC0-1.0 | ui font ID none
                                   content font (.ttf/.otf <= 24 MiB, package-relative; at most 4); used by

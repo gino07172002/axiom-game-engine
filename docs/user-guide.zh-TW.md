@@ -119,7 +119,7 @@ RTS 操作（`content/rts`，邊境之戰）：左鍵拖曳框選藍方單位，
 
 ## 共用玩法、敘事與存檔
 
-`behavior.program` 定義 bool／i64／f64／text 變數、具型別事件、條件及動作；`narrative.graph` 組合進入動作、條件選項、節點跳轉與結局。條件支援 always／eq／ge／all／not；動作支援 set／add／emit／delay／go_to／scene／end。參照先編譯成索引，執行時不解析 JSON 路徑。每批命令或固定步進最多 512 指令、128 個待處理事件，敘事進入深度最多 16；超額失敗會保留前一份玩法狀態。
+`behavior.program` 定義 bool／i64／f64／text 變數、具型別事件、條件及動作；`narrative.graph` 組合進入動作、條件選項、節點跳轉與結局。條件支援 always／eq／ge／all／not；動作支援 set／add／emit／delay／go_to／scene／end。參照先編譯成索引，執行時不解析 JSON 路徑。每份玩法程式最多宣告 256 種事件與 512 條規則。每批命令或固定步進最多 512 指令、128 個待處理事件，敘事進入深度最多 16；超額失敗會保留前一份玩法狀態。
 
 `ui.document` 定義多語系 catalog、文字／變數／本地化變數／對話綁定、條件按鈕、選項、圖片及進度條。UI、ActionMap、scenario 和 loopback 命令使用相同玩法介面。包內圖片為相對路徑，載入包時檢查範圍並解析；PNG 在 runtime 準備階段解碼，缺少資產會導致啟用失敗並保留舊世界。
 

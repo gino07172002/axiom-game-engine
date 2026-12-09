@@ -2,7 +2,7 @@
 //! `behavior.program` conditions (`Operand::Animation`). A child module of `animation`, so
 //! it works on the players directly; the parent only calls in at a few points.
 use super::*;
-use axiom_animation::choreography::{Actor, Choreography};
+use axiom_animation::choreography::{Actor, Choreography, MAX_STAGES};
 use axiom_core::gameplay::{AnimationField, Scalar};
 use axiom_core::Registry;
 
@@ -64,8 +64,13 @@ impl Choreo {
             return Ok(Self::default());
         };
         let def: Choreography = serde_json::from_value(value.clone())?;
-        def.validate()
-            .map_err(|e| invalid(format!("/resources/{RESOURCE}"), format!("{e:#}")))?;
+        def.validate().map_err(|e| {
+            if e.downcast_ref::<axiom_core::Diagnostic>().is_some() {
+                e
+            } else {
+                invalid(format!("/resources/{RESOURCE}"), format!("{e:#}"))
+            }
+        })?;
         for (id, stage) in &def.stages {
             for a in &stage.actors {
                 check_actor(players, a).map_err(|e| invalid(stage_path(id), format!("{e:#}")))?;
@@ -219,7 +224,7 @@ pub(super) fn register(r: &mut Registry) {
     r.resource(
         RESOURCE,
         "animation",
-        json!({"stages":"stable ID -> {actors:[1..16 {entity, clip?, fade_seconds?, looping?, speed?, ramp_seconds?, params?:{NAME: number|bool}}], after?:{entity, cycles? (default 1), next: stage ID}}; animation.stage starts every actor on the same fixed step (all checked first); after: next stage once entity completed that many clip cycles (one-shot: reached its end)"}),
+        json!({"max_stages": MAX_STAGES, "stages":"stable ID -> {actors:[1..16 {entity, clip?, fade_seconds?, looping?, speed?, ramp_seconds?, params?:{NAME: number|bool}}], after?:{entity, cycles? (default 1), next: stage ID}}; animation.stage starts every actor on the same fixed step (all checked first); after: next stage once entity completed that many clip cycles (one-shot: reached its end)"}),
         |v| serde_json::from_value::<Choreography>(v.clone())?.validate(),
     );
     r.action(

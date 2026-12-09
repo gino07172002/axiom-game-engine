@@ -604,7 +604,7 @@ pub fn register(r: &mut RuntimeRegistry) {
             "fade":"{variable, color, ticks?, direction?, caption?, caption_variable?, caption_class?} (ui fade JSON|none); gameplay.screen_fade {amount, caption}",
             "panels":"[{id, anchor REGION, offset, width/height px|N%, layout column|row|grid|stack, columns, gap, z, style, children: widget or panel IDs}] nested <= 4 (ui panel)",
             "classes":"widget -> text class (text) / button class (button and choices) / progress class (progress) (ui class)",
-            "templates":"ID -> {params, widgets with {PARAM}/{i}, panel?, classes?} + uses [{id, template, instances, into?, count?}] expanded at compile time, <= 64 widgets (ui template / ui use)",
+            "templates":"ID -> {params, widgets with {PARAM}/{i}, panel?, classes?} + uses [{id, template, instances, into?, count?}] expanded at compile time (ui template / ui use); see widgets_after_expansion",
             "pages":"ID -> {panels, modal, pause, escape}; commands {kind:open,page} / {kind:close,page?}; open pages saved in checkpoints (ui page; ui button W open PAGE|close)",
             "observe":"ui_layout (live, --connect): screen, scale, regions/panels/widgets rects [x,y,w,h] in window px, diagnostics ui_overlap|ui_offscreen; gameplay.pages",
             "editor":"UI Editor: drag panels / edge handle (8 px snap), panel style steps, nine-slice guides; commands ui.frame|panel_style|panel|screen|font|template|use|page|text_class|button_class|class|progress_class|fade",

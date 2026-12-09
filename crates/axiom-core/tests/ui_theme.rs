@@ -486,11 +486,19 @@ fn templates_expand_into_widgets_panels_and_classes() {
         );
         assert_eq!(rev(&s), start, "{script} must not commit");
     }
-    // 64 widgets after expansion at most: 4 authored + 4 now + 2 x 30 more is too many.
+    // 4 authored + 4 existing + 30 four-widget instances exceeds the budget. The template has
+    // no panel and no `into`, so neither the panel count nor a panel's children cap trips first.
     let many: Vec<_> = (0..30).map(|n| json!({"k": format!("k{n}")})).collect();
+    let row: Vec<_> = (0..4)
+        .map(|n| json!({"kind":"text","id":format!("row_{{k}}_{n}"),"binding":{"kind":"key","id":"title"}}))
+        .collect();
     let e = acl(
         &mut s,
-        &format!("ui use u3 card into=shelf {}", json!(many)),
+        &format!(
+            "ui template row {}\nui use u3 row {many}",
+            json!({"params":["k"],"widgets":row}),
+            many = json!(many)
+        ),
     )
     .expect_err("over the widget budget");
     assert!(e.to_string().contains("after expansion"), "{e}");
