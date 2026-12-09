@@ -65,9 +65,18 @@ fn main() { axiom_player::main_with(axiom_runtime::installed_registry().with(my_
 
 - 外部 crate 以 cargo 依賴引用 `axiom`(crate 目錄 `crates/axiom-cli`)、`axiom-player`、`axiom-runtime`、`axiom-core`;profile 不會從依賴繼承,請複製本 workspace 的 `[profile.*]` 設定。範例:`crates/axiom-cli/examples/custom_plugin`。
 - 外掛 id(`Plugin::id`)是 1–64 個 ASCII 字母、數字、`-`、`_`、`.`;同一個 id 不能裝兩次。`RuntimeRegistry::plugins` 依安裝順序記錄。
-- 外掛系統可用的引擎服務(公開方法):`RuntimeState::play_animation(entity, clip, PlayOptions)`(規則與預設同 `animation.play`;同一步內對同一實體的後一個請求取代前一個;由 `animation.animator` 驅動的實體會忽略)、`animation_clips(entity)`、`animation_finished(entity)`。
 - 打包:`game.exe package --pack … --out …` 會把 `plugins` 寫進 `game.json`。沒給 `--player` 時,沒有外掛的建置用旁邊的 `axiom-player.exe`;有外掛的建置用旁邊的 `<執行檔名>-player.exe`(例如 `game.exe` → `game-player.exe`),找不到就失敗。也可以用 `--player PATH` 指定。編輯器 `File > Build Game…` 用同樣的規則。
 - 玩家程式啟動時確認 `game.json` 的每個外掛都編進自己裡面;缺少時寫 crash log 並結束(例如用內建 `axiom-player` 執行外掛遊戲)。
+
+#### 原生外掛的 runtime 服務
+
+使用 `axiom discover plugin_services` 查詢 `RuntimeState` 的公開服務。
+
+- 動畫可用 `play_animation(entity, clip, PlayOptions)`、`animation_clips(entity)` 和 `animation_finished(entity)`。`play_animation` 沿用 `animation.play` 的規則與預設值。同一步內，同一實體只會套用最後的播放請求。由 `animation.animator` 驅動的實體會忽略這類請求。
+- `audio_cues()` 列出 `audio.events` 已準備好的 cue。`emit_audio(cue)` 會以目前的模擬 tick 發出音效，未知的 cue 會回傳錯誤。
+- `queue_call(capability, action, args)` 要求世界已啟用該能力且動作已註冊。一次固定步或頂層指令最多接受 64 筆，滿了就回傳 `call queue full`。佇列在固定步的 `finish_step` 後或頂層指令結束時執行，沿用規則 `call` 的引數驗證。每輪先執行已排入的外掛呼叫，再執行規則呼叫。處理中新增的呼叫等到下一輪，合計最多四輪。
+- `observe.metrics.queued_calls` 的 `run`、`failed` 和 `dropped` 分別累計成功、執行失敗和第四輪後丟棄的外掛呼叫。`fault` 記錄最近一次失敗或丟棄的原因。仍有外掛呼叫待執行時，checkpoint 會回傳錯誤。
+- `entities_tagged(tag)` 透過既有索引逐一回傳有該實體標籤的 ID，包含停用的實體。`tagged_parts` 查詢有標籤的網格部件。`random_u64` 和 `random_f32` 提供固定步使用的確定性亂數。
 
 ### 打包報告、外部素材與編輯器
 

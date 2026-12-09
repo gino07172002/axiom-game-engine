@@ -14,6 +14,7 @@ pub struct SpinPlugin;
 struct Spin {
     /// (entity slot, radians per second): dense, built once per activation.
     spinners: Vec<(usize, f32)>,
+    announce: bool,
 }
 
 fn rate(v: &Value) -> Result<f32> {
@@ -36,7 +37,24 @@ impl RuntimeSystem for Spin {
         // Stateless: everything lives in transforms, which checkpoints already store.
         true
     }
+    fn command(
+        &mut self,
+        state: &mut RuntimeState,
+        capability: &str,
+        action: &str,
+        _: &Value,
+    ) -> Option<Result<Value>> {
+        if (capability, action) == ("spin", "announce") {
+            return Some(state.emit_audio("spin-start").map(|()| Value::Null));
+        }
+        None
+    }
     fn step(&mut self, state: &mut RuntimeState, _input: &ActionMap) {
+        if state.tick == 1 && self.announce && state.audio_cues().any(|cue| cue == "spin-start") {
+            if let Err(error) = state.queue_call("spin", "announce", Value::Null) {
+                eprintln!("spin.announce: {error:#}");
+            }
+        }
         for &(slot, radians) in &self.spinners {
             if !state.compiled.enabled[slot] {
                 continue;
@@ -61,6 +79,11 @@ impl Plugin for SpinPlugin {
             json!({"degrees_per_second":"-3600..3600"}),
             |v| rate(v).map(|_| ()),
         );
+        r.authoring
+            .action("spin.announce", "spin", json!({}), |args| {
+                ensure!(args.is_null(), "spin.announce takes no arguments");
+                Ok(())
+            });
         r.authoring.systems.insert(
             "spin.step".into(),
             SystemDescriptor {
@@ -84,7 +107,8 @@ impl Plugin for SpinPlugin {
                     spinners.push((slot, rate(v)?.to_radians()));
                 }
             }
-            Ok(Box::new(Spin { spinners }) as Box<dyn RuntimeSystem>)
+            let announce = state.entities_tagged("spin.announce").next().is_some();
+            Ok(Box::new(Spin { spinners, announce }) as Box<dyn RuntimeSystem>)
         });
     }
 }
