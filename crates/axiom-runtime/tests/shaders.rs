@@ -129,3 +129,78 @@ fn shader_preview_rejects_hook_names_reserved_by_the_engine_templates() {
         .execute(edit("preview", "/shaders/scan/wgsl", json!(renamed)))
         .unwrap();
 }
+
+#[test]
+fn material_slots_pick_custom_materials_per_primitive_and_refuse_unknown_names_on_write() {
+    let registry = installed_registry();
+    let world = ContentPackage::load(pack(), &registry.authoring)
+        .unwrap()
+        .world;
+    let runtime = WorldRuntime::new(world.clone(), 1, registry.clone()).unwrap();
+    let frame = runtime.render_frame();
+    let mesh = frame.meshes.iter().find(|m| m.id == "slots").unwrap();
+    let by_name = |name: &str| {
+        let i = mesh
+            .asset
+            .materials
+            .iter()
+            .position(|m| m.name.as_deref() == Some(name))
+            .unwrap();
+        mesh.material_for(i)
+    };
+    assert_eq!(by_name("hair"), Some("slot-scan"));
+    assert_eq!(by_name("white"), Some("slot-toon"));
+    assert_eq!(by_name("skin"), None);
+
+    let authoring = &registry.authoring;
+    let slots = |w: &mut axiom_core::World| {
+        w.entities
+            .iter_mut()
+            .find(|e| e.id == "slots")
+            .unwrap()
+            .components
+            .insert(
+                "render.material_slots".into(),
+                json!({"names":{"cape":"scanner"}}),
+            );
+    };
+    let mut bad = world.clone();
+    slots(&mut bad);
+    let error =
+        axiom_core::error_response(&authoring.validate_write(&bad, Some(&world)).unwrap_err());
+    assert_eq!(error["diagnostics"][0]["code"], "unknown_material_slot");
+    assert_eq!(
+        error["diagnostics"][0]["path"],
+        "/entities/@slots/components/render.material_slots/names/cape"
+    );
+    // A stored revision that already names a missing slot stays editable elsewhere.
+    let mut renamed = bad.clone();
+    renamed.title = "Renamed".into();
+    authoring.validate_write(&renamed, Some(&bad)).unwrap();
+    // A slot that masks to built-in shading is not checked against the model.
+    let mut masked = world.clone();
+    masked
+        .entities
+        .iter_mut()
+        .find(|e| e.id == "slots")
+        .unwrap()
+        .components
+        .insert(
+            "render.material_slots".into(),
+            json!({"names":{"cape":null}}),
+        );
+    authoring.validate_write(&masked, Some(&world)).unwrap();
+    let mut unknown = world.clone();
+    unknown
+        .entities
+        .iter_mut()
+        .find(|e| e.id == "slots")
+        .unwrap()
+        .components
+        .insert(
+            "render.material_slots".into(),
+            json!({"names":{"hair":"nosuch"}}),
+        );
+    let error = axiom_core::error_response(&authoring.validate_world(&unknown).unwrap_err());
+    assert_eq!(error["diagnostics"][0]["code"], "unknown_material");
+}

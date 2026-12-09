@@ -188,6 +188,8 @@ impl World {
             let transform = decode::<Transform>(&c, "core.transform")?;
             let mesh = decode::<RenderMesh>(&c, "render.mesh")?;
             let material = decode::<MaterialBinding>(&c, "render.material")?;
+            let material_slots =
+                decode::<MaterialSlots>(&c, MaterialSlots::COMPONENT)?.map(std::sync::Arc::new);
             let camera = decode::<Camera>(&c, "render.camera")?;
             let light = decode::<crate::light::RenderLight>(&c, "render.light")?;
             let surface = decode::<crate::light::RenderSurface>(&c, "render.surface")?;
@@ -241,6 +243,7 @@ impl World {
                 transform,
                 mesh,
                 material,
+                material_slots,
                 camera,
                 light,
                 surface,
@@ -1176,6 +1179,7 @@ pub struct CompiledEntity {
     pub transform: Option<Transform>,
     pub mesh: Option<RenderMesh>,
     pub material: Option<MaterialBinding>,
+    pub material_slots: Option<std::sync::Arc<MaterialSlots>>,
     pub camera: Option<Camera>,
     pub light: Option<crate::light::RenderLight>,
     /// `render.surface`: metallic / smoothness of the entity's parts and meshes.
@@ -1202,6 +1206,56 @@ pub struct CompiledEntity {
 #[serde(deny_unknown_fields)]
 pub struct MaterialBinding {
     pub id: String,
+}
+
+/// `render.material_slots`: per-primitive material overrides for imported meshes, keyed by
+/// exact glTF material name or, for unnamed materials, by imported primitive index. A null entry
+/// selects built-in shading; a primitive without an entry uses `render.material`, else built-in
+/// shading.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MaterialSlots {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub names: BTreeMap<String, Option<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub indices: BTreeMap<usize, Option<String>>,
+}
+
+impl MaterialSlots {
+    pub const COMPONENT: &str = "render.material_slots";
+    pub const MAX_SLOTS: usize = 64;
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.names.len() + self.indices.len() <= Self::MAX_SLOTS,
+            "at most {} material slots per component",
+            Self::MAX_SLOTS
+        );
+        for name in self.names.keys() {
+            ensure!(
+                !name.is_empty() && name.len() <= 256,
+                "material slot names must contain 1..256 bytes"
+            );
+        }
+        for id in self.names.values().chain(self.indices.values()).flatten() {
+            valid_id(id)?;
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty() && self.indices.is_empty()
+    }
+
+    /// The entry of an imported primitive: `Some(Some(id))` a material, `Some(None)` built-in
+    /// shading, `None` no entry. Named materials match by name only; unnamed ones by index.
+    pub fn slot(&self, name: Option<&str>, index: usize) -> Option<Option<&str>> {
+        match name.filter(|name| !name.is_empty()) {
+            Some(name) => self.names.get(name),
+            None => self.indices.get(&index),
+        }
+        .map(Option::as_deref)
+    }
 }
 #[derive(Clone, Debug)]
 pub struct CompiledWorld {

@@ -54,6 +54,39 @@ fn open(path: &Path) -> Result<::gltf::Gltf> {
     }
     Ok(::gltf::Gltf::from_slice(&bytes)?)
 }
+
+/// Material names in the same node/primitive order as the imported asset, reading only
+/// glTF metadata. Shared mesh instances each contribute their own primitive indices.
+pub fn primitive_material_names(path: &Path) -> Result<Vec<Option<String>>> {
+    let meta = std::fs::metadata(path)?;
+    ensure!(meta.len() <= 134_217_728, "asset file exceeds 128 MiB");
+    let is_glb = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"));
+    let bytes = if is_glb {
+        super::read_glb_json(path, meta.len())?
+    } else {
+        std::fs::read(path)?
+    };
+    let doc = ::gltf::Gltf::from_slice(&bytes)?.document;
+    let mut names = Vec::new();
+    for node in doc.nodes() {
+        if let Some(mesh) = node.mesh() {
+            for primitive in mesh.primitives() {
+                ensure!(names.len() < 256, "glTF primitive budget exceeded");
+                names.push(
+                    primitive
+                        .material()
+                        .name()
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned),
+                );
+            }
+        }
+    }
+    Ok(names)
+}
+
 pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
     let gltf = open(path)?;
     let doc = &gltf.document;

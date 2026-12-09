@@ -438,6 +438,7 @@ impl RuntimeSystem for StaticMeshSystem {
                 vertices: entry.baked.vertices.clone(),
                 model,
                 material: e.material.as_ref().map(|m| m.id.clone()),
+                material_slots: e.material_slots.clone(),
                 surface: e.surface,
                 hidden: entry.hidden,
                 style: entry.style.clone(),

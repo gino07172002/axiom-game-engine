@@ -1,6 +1,6 @@
 # Shader 與材質
 
-雙擊 `Play Shader Lab.cmd`。畫面從左至右展示 Lit、Toon、WGSL 掃描線、Alpha Mask 格柵和半透明外殼。展示資料位於 `content/shader-lab`。
+雙擊 `Play Shader Lab.cmd`。畫面從左至右展示 Lit、Toon、WGSL 掃描線、Alpha Mask 格柵和半透明外殼，前方的吉祥物示範逐 primitive 材質槽。展示資料位於 `content/shader-lab`。
 
 ```powershell
 . .\scripts\env.ps1
@@ -9,6 +9,30 @@ cargo build --workspace
 ```
 
 內容包在 manifest 與 world 同時宣告 `render: 1` 和 `shader: 1`。`render.shaders` 保存可重用的 shader 程式和材質實例，物件或 prefab 的 `render.material` 以 `{"id":"scanner"}` 指定材質。方塊材質會套到物件的全部 parts。匯入蒙皮網格的材質會套到該物件全部 primitive，並保留各 primitive 的 base color 和貼圖。原本內容可以繼續使用預設渲染。
+
+## 材質槽(逐 primitive)
+
+匯入模型(`animation.player` 的 GLB/glTF、`render.static_mesh`)可以用 `render.material_slots` 讓不同 primitive 使用不同材質,類似 Unity 每個 submesh 一個材質槽:
+
+```json
+"render.material_slots": {"names": {"hair": "scanner", "white": "violet", "skin": null}, "indices": {"3": "glass"}}
+```
+
+- `names` 以 glTF 材質名稱精確比對;`indices` 以匯入後的 primitive 索引(從 0 起)比對,只用於沒有名稱的 glTF 材質。
+- 值為材質 ID 時使用該材質;`null` 強制使用內建渲染(可遮蔽 `render.material` 或 prefab 繼承的槽)。沒有條目的 primitive 沿用物件的 `render.material`,沒有時使用內建渲染。
+- 每個元件最多 64 個條目。材質 ID 必須存在於 `render.shaders`;寫入時若模型檔可讀,指定材質的名稱或索引必須存在於模型(`unknown_material_slot`)。已存的舊 revision 不因此無法開啟,只有改動到該元件或模型路徑時才檢查。
+- 方塊 `render.mesh` 不使用材質槽。
+- 指定自訂材質的 primitive 不取樣烘焙光照貼圖,與整個物件使用 `render.material` 時相同。
+
+`shader-lab` 的 `slots` 物件把 `hair` 設為橘色掃描線 `slot-scan`、`white` 設為紫色分段光照 `slot-toon`,其餘 primitive 保留內建渲染。
+
+編輯器:選取物件後執行 `object.material_slot name|index KEY [MATERIAL|native]`(省略 MATERIAL 會清除條目);Inspector 的通用表單也能直接編輯 `render.material_slots`。AI 使用對應的 ACL:
+
+```text
+materialslot slots name hair scanner
+materialslot slots name skin native
+materialslot slots name hair
+```
 
 | Shader | 行為 |
 |---|---|

@@ -240,6 +240,117 @@ pub fn mesh_part(world: &World, ids: &[String], group: &str, visible: bool) -> R
 /// Most entries `animation.player.hidden` may list (the validator's budget).
 pub const MAX_HIDDEN_PARTS: usize = 64;
 
+/// The imported primitive a `render.material_slots` entry selects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MaterialSlotKey {
+    /// The exact glTF material name.
+    Name(String),
+    /// Zero-based imported primitive index (primitives whose glTF material has no name).
+    Index(usize),
+}
+
+/// What a `render.material_slots` entry assigns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlotAssign {
+    /// A `render.shaders` material ID.
+    Material(String),
+    /// Built-in shading (null; masks a `render.material` or an inherited prefab slot).
+    Native,
+    /// No entry: the primitive falls back to `render.material`, else built-in shading.
+    Clear,
+}
+
+/// Inspector ▸ render.material_slots / `object.material_slot` / ACL
+/// `materialslot SEL name|index KEY [MATERIAL|native]`: sets or clears one slot in each selected
+/// entity's own `render.material_slots`, creating the component on first use and removing it
+/// when its last entry goes. Material IDs and slot names are checked at commit by the shader
+/// validators. Unchanged = no edit.
+pub fn material_slot(
+    world: &World,
+    ids: &[String],
+    key: &MaterialSlotKey,
+    assign: &SlotAssign,
+) -> Result<Vec<Edit>> {
+    if ids.is_empty() {
+        return Err(Diagnostic::error(
+            "empty_selection",
+            "/ids",
+            "select the models whose material slots to edit",
+        ));
+    }
+    if let MaterialSlotKey::Name(name) = key {
+        if name.is_empty() || name.len() > 256 {
+            return Err(invalid("/key", "a slot name is 1..256 bytes"));
+        }
+    }
+    let value = match assign {
+        SlotAssign::Material(id) => {
+            valid_id(id).map_err(|e| invalid("/material", e.to_string()))?;
+            Some(Some(id.clone()))
+        }
+        SlotAssign::Native => Some(None),
+        SlotAssign::Clear => None,
+    };
+    let mut edits = vec![];
+    for id in ids {
+        let path = format!(
+            "/entities/@{}/components/{}",
+            escape(id),
+            MaterialSlots::COMPONENT
+        );
+        let Some(entity) = world.entities.iter().find(|e| &e.id == id) else {
+            return Err(Diagnostic::error(
+                "not_found",
+                format!("/entities/@{}", escape(id)),
+                format!("no entity '{id}'"),
+            ));
+        };
+        let own = entity.components.get(MaterialSlots::COMPONENT);
+        let mut slots: MaterialSlots = match own {
+            Some(v) => {
+                serde_json::from_value(v.clone()).map_err(|e| invalid(&path, e.to_string()))?
+            }
+            None => MaterialSlots::default(),
+        };
+        let before = slots.clone();
+        match (key, value.clone()) {
+            (MaterialSlotKey::Name(name), Some(v)) => {
+                slots.names.insert(name.clone(), v);
+            }
+            (MaterialSlotKey::Name(name), None) => {
+                slots.names.remove(name);
+            }
+            (MaterialSlotKey::Index(i), Some(v)) => {
+                slots.indices.insert(*i, v);
+            }
+            (MaterialSlotKey::Index(i), None) => {
+                slots.indices.remove(i);
+            }
+        }
+        if slots == before && own.is_some() == !slots.is_empty() {
+            continue;
+        }
+        if slots.is_empty() {
+            if own.is_some() {
+                edits.push(Edit::Core(CoreEdit::RemoveComponent {
+                    entity: id.clone(),
+                    component: MaterialSlots::COMPONENT.into(),
+                }));
+            }
+            continue;
+        }
+        slots
+            .validate()
+            .map_err(|e| invalid(&path, e.to_string()))?;
+        edits.push(Edit::Core(CoreEdit::SetComponent {
+            entity: id.clone(),
+            component: MaterialSlots::COMPONENT.into(),
+            value: serde_json::to_value(&slots)?,
+        }));
+    }
+    Ok(edits)
+}
+
 /// Graphs ▸ Animator ▸ Parameters / ACL `animctl C param set NAME JSON` and
 /// `animctl C param remove NAME`: adds or replaces parameter `name` with `def`
 /// (`{"kind":"float|bool|trigger","default"?,"source"?:"speed"}`), or removes it (`None`;
@@ -773,6 +884,65 @@ mod layer_tests {
         assert_eq!(
             code(mesh_part(&w, &[], "hat", false).unwrap_err()),
             "empty_selection"
+        );
+    }
+
+    #[test]
+    fn material_slots_set_mask_and_clear_the_own_component() {
+        let mut w = World::empty("t");
+        w.entities.push(Entity::new("hero"));
+        let ids = vec!["hero".to_owned()];
+        let hair = MaterialSlotKey::Name("hair".into());
+        let first = MaterialSlotKey::Index(0);
+        let w = apply(
+            &w,
+            material_slot(&w, &ids, &hair, &SlotAssign::Material("scan".into())).unwrap(),
+        );
+        let w = apply(
+            &w,
+            material_slot(&w, &ids, &first, &SlotAssign::Native).unwrap(),
+        );
+        assert_eq!(
+            w.entities[0].components[MaterialSlots::COMPONENT],
+            json!({"names":{"hair":"scan"},"indices":{"0":null}})
+        );
+        let slots: MaterialSlots =
+            serde_json::from_value(w.entities[0].components[MaterialSlots::COMPONENT].clone())
+                .unwrap();
+        assert_eq!(slots.slot(Some("hair"), 3), Some(Some("scan")));
+        assert_eq!(slots.slot(None, 0), Some(None));
+        assert_eq!(slots.slot(Some("skin"), 0), None);
+        assert!(material_slot(&w, &ids, &first, &SlotAssign::Native)
+            .unwrap()
+            .is_empty());
+        let w = apply(
+            &w,
+            material_slot(&w, &ids, &first, &SlotAssign::Clear).unwrap(),
+        );
+        let w = apply(
+            &w,
+            material_slot(&w, &ids, &hair, &SlotAssign::Clear).unwrap(),
+        );
+        assert!(!w.entities[0]
+            .components
+            .contains_key(MaterialSlots::COMPONENT));
+        assert!(material_slot(&w, &ids, &hair, &SlotAssign::Clear)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            code(
+                material_slot(&w, &ids, &hair, &SlotAssign::Material("bad id!".into()))
+                    .unwrap_err()
+            ),
+            "invalid_value"
+        );
+        assert_eq!(
+            code(material_slot(&w, &[], &hair, &SlotAssign::Native).unwrap_err()),
+            "empty_selection"
+        );
+        assert_eq!(
+            code(material_slot(&w, &["nobody".into()], &hair, &SlotAssign::Native).unwrap_err()),
+            "not_found"
         );
     }
 }

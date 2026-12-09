@@ -170,22 +170,7 @@ pub fn clip_ids(path: &Path) -> Result<Option<Arc<Vec<String>>>> {
     let source = match extension.as_str() {
         "pmx" => return Ok(Some(Arc::new(vec![]))),
         "gltf" | "axrig" => std::fs::read(path)?,
-        "glb" => {
-            use std::io::Read;
-            let mut file = std::fs::File::open(path)?;
-            let mut header = [0u8; 20];
-            file.read_exact(&mut header)?;
-            ensure!(
-                &header[0..4] == b"glTF" && &header[16..20] == b"JSON",
-                "invalid GLB header"
-            );
-            let len = u32::from_le_bytes(header[12..16].try_into()?) as u64;
-            ensure!(len <= meta.len(), "truncated GLB JSON chunk");
-            let mut json = vec![];
-            file.take(len).read_to_end(&mut json)?;
-            ensure!(json.len() as u64 == len, "truncated GLB JSON chunk");
-            json
-        }
+        "glb" => read_glb_json(path, meta.len())?,
         _ => return Ok(None),
     };
     let key = (source.len(), content_hash(&source));
@@ -203,6 +188,23 @@ pub fn clip_ids(path: &Path) -> Result<Option<Arc<Vec<String>>>> {
     let ids = Arc::new(ids);
     remember_clip_ids(path, key, ids.clone());
     Ok(Some(ids))
+}
+
+fn read_glb_json(path: &Path, file_len: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut header = [0u8; 20];
+    file.read_exact(&mut header)?;
+    ensure!(
+        &header[0..4] == b"glTF" && &header[16..20] == b"JSON",
+        "invalid GLB header"
+    );
+    let len = u32::from_le_bytes(header[12..16].try_into()?) as u64;
+    ensure!(20 + len <= file_len, "truncated GLB JSON chunk");
+    let mut json = vec![];
+    file.take(len).read_to_end(&mut json)?;
+    ensure!(json.len() as u64 == len, "truncated GLB JSON chunk");
+    Ok(json)
 }
 pub fn confined(root: &Path, uri: &str) -> Result<PathBuf> {
     ensure!(

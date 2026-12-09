@@ -2902,6 +2902,34 @@ fn animation_layer_and_mesh_part_edits_match_acl() {
 }
 
 #[test]
+fn material_slot_edits_match_materialslot() {
+    let lab = package("shader-lab");
+    for (arg, script) in [
+        ("name skin core", "materialslot slots name skin core"),
+        ("name hair native", "materialslot slots name hair native"),
+        ("name white", "materialslot slots name white"),
+        ("index 0 glass", "materialslot lit index 0 glass"),
+    ] {
+        let target = script.split_whitespace().nth(1).unwrap().to_owned();
+        assert_parity(
+            lab.clone(),
+            |e| {
+                e.select(Some(target));
+                vec![e
+                    .run_command_with("object.material_slot", Some(arg))
+                    .unwrap()]
+            },
+            script,
+        );
+    }
+    let e = Editor::new(lab, 1, None);
+    assert_eq!(
+        e.command_blocked("object.material_slot"),
+        Some("nothing selected")
+    );
+}
+
+#[test]
 fn clip_marker_commands_match_the_marker_verb() {
     let lab = animator_lab();
     assert_parity(
