@@ -818,6 +818,23 @@ pub fn set_ui_progress_class(
     ))
 }
 
+/// UI Editor / ACL `ui fade JSON|none`. The transaction compiles the gameplay binding.
+pub fn set_ui_fade(world: &World, fade: Option<crate::gameplay::ScreenFade>) -> Result<Vec<Edit>> {
+    let (mut raw, _) = document(world)?;
+    let value = fade.map(|fade| json!(fade));
+    if raw.get("fade") == value.as_ref() {
+        return Ok(vec![]);
+    }
+    let object = raw
+        .as_object_mut()
+        .expect("ui.document parsed as an object");
+    match value {
+        Some(value) => object.insert("fade".into(), value),
+        None => object.remove("fade"),
+    };
+    Ok(put(raw))
+}
+
 /// UI Editor ▸ prompt / ACL `ui prompt [class=C] [style=S] | ui prompt none` (plan U1): the look
 /// of the engine's default interaction prompt.
 pub fn set_ui_prompt(

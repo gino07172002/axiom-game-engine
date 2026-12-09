@@ -11,8 +11,8 @@
 use crate::{gameplay::Gameplay, world::*};
 use anyhow::{Context, Result};
 use axiom_core::gameplay::{
-    BoundText, BoundWidget, CompiledEffect, CompiledGameplay, EffectTrigger, Scalar,
-    SlideDirection, UiEffectKind, MAX_ACTIVE_UI_EFFECTS,
+    bound_widget_id, BoundText, BoundWidget, CompiledEffect, CompiledGameplay, EffectTrigger,
+    Scalar, SlideDirection, UiEffectKind, MAX_ACTIVE_UI_EFFECTS,
 };
 use axiom_core::SystemDescriptor;
 use serde_json::{json, Value};
@@ -167,7 +167,7 @@ pub fn widget_visible(g: &Gameplay, w: &BoundWidget) -> bool {
             .node
             .is_some_and(|n| g.compiled.nodes[n].choices.iter().any(|c| g.test(&c.when))),
         BoundWidget::Image(_, image) => g.images.contains_key(image),
-        BoundWidget::Progress(..) => true,
+        BoundWidget::Progress(p) => g.test(&p.when),
         BoundWidget::Slider(s) => g.test(&s.when),
     }
 }
@@ -395,7 +395,7 @@ impl UiEffects {
                 contribution(e, s.elapsed, s.from, s.to, &mut v);
                 let mut row = json!({
                     "id": e.id,
-                    "widget": widget_name(&self.compiled.widgets[e.widget]),
+                    "widget": bound_widget_id(&self.compiled.widgets[e.widget]),
                     "kind": e.kind.name(),
                     "elapsed": s.elapsed,
                     "ticks": e.ticks,
@@ -416,17 +416,6 @@ impl UiEffects {
     /// Effects running now (steady state: none; checkpoints need none).
     pub fn active(&self) -> usize {
         self.active
-    }
-}
-
-fn widget_name(w: &BoundWidget) -> &str {
-    match w {
-        BoundWidget::Text(id, ..)
-        | BoundWidget::Button(id, ..)
-        | BoundWidget::Choices(id)
-        | BoundWidget::Image(id, _)
-        | BoundWidget::Progress(id, ..) => id,
-        BoundWidget::Slider(s) => &s.id,
     }
 }
 
@@ -531,7 +520,7 @@ impl RuntimeSystem for UiEffects {
                 .compiled
                 .widgets
                 .iter()
-                .position(|o| widget_name(o) == widget_name(w))
+                .position(|o| bound_widget_id(o) == bound_widget_id(w))
             {
                 *seen = old.seen[j];
             }
@@ -609,14 +598,16 @@ pub fn register(r: &mut RuntimeRegistry) {
     // ui.document v2 (docs/plan-ui-styling.zh-TW.md M1-M7): one topic for AI agents.
     r.authoring.topics.insert(
         "ui_styling".into(),
-        json!({"resource":"ui.document (theme, panels, classes, templates, uses, pages)",
+        json!({"resource":"ui.document (theme, panels, classes, templates, uses, pages, fade)",
             "theme":{"frames":"ID -> {image, slice [l,t,r,b] px, center stretch|tile|hidden} (ui frame)","panel":"CLASS -> {fill, corner, padding, frame} (ui panelstyle)","text":"CLASS -> {size, font, color, shadow} (ui textclass)","button":"CLASS -> {size, font, padding, normal|hover|pressed|disabled {frame, fill, text}} (ui buttonclass)","fonts":"ID -> {path .ttf|.otf, license OFL-1.1|Apache-2.0|MIT|CC0-1.0} <= 4, <= 24 MiB (ui font)","reference":"[w,h] + scale fit_height|fit_width|fit|none: panels lay out in reference px, the panel layer scales (ui screen)"},
+            "progress":"widget {variable, max, when?, vertical?, marks?, label?}; theme.progress class {fill, track, frame, height, length, mark, corner, value} (ui progressclass / ui class)",
+            "fade":"{variable, color, ticks?, direction?, caption?, caption_variable?, caption_class?} (ui fade JSON|none); gameplay.screen_fade {amount, caption}",
             "panels":"[{id, anchor REGION, offset, width/height px|N%, layout column|row|grid|stack, columns, gap, z, style, children: widget or panel IDs}] nested <= 4 (ui panel)",
-            "classes":"widget -> text class (text) / button class (button) (ui class)",
+            "classes":"widget -> text class (text) / button class (button and choices) / progress class (progress) (ui class)",
             "templates":"ID -> {params, widgets with {PARAM}/{i}, panel?, classes?} + uses [{id, template, instances, into?, count?}] expanded at compile time, <= 64 widgets (ui template / ui use)",
             "pages":"ID -> {panels, modal, pause, escape}; commands {kind:open,page} / {kind:close,page?}; open pages saved in checkpoints (ui page; ui button W open PAGE|close)",
             "observe":"ui_layout (live, --connect): screen, scale, regions/panels/widgets rects [x,y,w,h] in window px, diagnostics ui_overlap|ui_offscreen; gameplay.pages",
-            "editor":"UI Editor: drag panels / edge handle (8 px snap), panel style steps, nine-slice guides; commands ui.frame|panel_style|panel|screen|font|template|use|page|text_class|button_class|class",
+            "editor":"UI Editor: drag panels / edge handle (8 px snap), panel style steps, nine-slice guides; commands ui.frame|panel_style|panel|screen|font|template|use|page|text_class|button_class|class|progress_class|fade",
             "budget":{"frames":axiom_core::ui_theme::MAX_FRAMES,"panels":axiom_core::ui_theme::MAX_PANELS,"panel_children":axiom_core::ui_theme::MAX_PANEL_CHILDREN,"classes":axiom_core::ui_theme::MAX_CLASSES,"fonts":axiom_core::ui_theme::MAX_FONTS,"pages":axiom_core::ui_theme::MAX_PAGES,"templates":axiom_core::ui_template::MAX_TEMPLATES,"widgets_after_expansion":axiom_core::ui_template::MAX_EXPANDED_WIDGETS},
             "doc":"docs/ui-styling.zh-TW.md"}),
     );

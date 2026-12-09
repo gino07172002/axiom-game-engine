@@ -471,6 +471,41 @@ fn missing_strings_are_counted_per_locale() {
     assert!(h.shows("2 missing string(s)"), "{:?}", h.shown);
 }
 
+#[test]
+fn grouped_gauges_hit_the_original_widget_indices() {
+    let mut world = town();
+    let doc = world.resources.get_mut("ui.document").unwrap();
+    let widgets = doc["widgets"].as_array_mut().unwrap();
+    let first = widgets.len();
+    for (id, when) in [
+        ("meter_first", serde_json::json!({"kind":"always"})),
+        (
+            "meter_hidden",
+            serde_json::json!({"kind":"not","condition":{"kind":"always"}}),
+        ),
+        ("meter_last", serde_json::json!({"kind":"always"})),
+    ] {
+        widgets.push(
+            serde_json::json!({"kind":"progress","id":id,"variable":"coins","max":10,
+            "vertical":true,"marks":[0.5],"when":when}),
+        );
+    }
+    assert!(first > 0);
+    for id in ["meter_first", "meter_hidden", "meter_last"] {
+        doc["regions"][id] = serde_json::json!("left");
+    }
+    let mut h = Harness::new(world);
+    let a = h.rect("ui_canvas:meter_first");
+    let b = h.rect("ui_canvas:meter_last");
+    assert!(a.right() <= b.left());
+    assert_eq!(a.top(), b.top());
+    assert!(!h.editor.rects.contains_key("ui_canvas:meter_hidden"));
+    assert!(h.click("ui_canvas:meter_last").is_empty());
+    assert_eq!(h.editor.ui_editor.selected.as_deref(), Some("meter_last"));
+    assert!(h.click("ui_canvas:meter_first").is_empty());
+    assert_eq!(h.editor.ui_editor.selected.as_deref(), Some("meter_first"));
+}
+
 /// R8 F4: a revision from elsewhere (an agent's unrelated edit) keeps the form value being
 /// edited; a revision that changed the same effect drops it with an error naming it.
 #[test]

@@ -573,8 +573,9 @@ pub(crate) const COMMANDS: &[Command] = &[
         "ui.progress_class",
         "UI: Progress Bar Class…",
         "World",
-        "CLASS [fill=RRGGBB[AA]] [track=RRGGBB[AA]] [frame=ID] [height=N] [corner=N] [value=on|off] | CLASS none",
+        "CLASS [fill=RRGGBB[AA]] [track=RRGGBB[AA]] [frame=ID] [height=N] [length=N] [mark=RRGGBB[AA]] [corner=N] [value=on|off] | CLASS none",
     ),
+    a("ui.fade", "UI: Screen Fade…", "World", "JSON | none"),
     a(
         "ui.prompt",
         "UI: Interaction Prompt Look…",
@@ -816,6 +817,7 @@ pub(crate) const CONTENT_COMMANDS: &[&str] = &[
     "ui.screen",
     "ui.nameplate",
     "ui.progress_class",
+    "ui.fade",
     "ui.prompt",
     "ui.font",
     "ui.page",
@@ -1390,9 +1392,9 @@ impl Editor {
             }
             "ui.place" | "ui.style" | "ui.button" | "ui.slider" | "ui.effect_add"
             | "ui.effect_set" | "ui.effect_remove" | "ui.frame" | "ui.panel_style" | "ui.panel"
-            | "ui.screen" | "ui.nameplate" | "ui.progress_class" | "ui.prompt" | "ui.font"
-            | "ui.page" | "ui.template" | "ui.use" | "ui.text_class" | "ui.button_class"
-            | "ui.class"
+            | "ui.screen" | "ui.nameplate" | "ui.progress_class" | "ui.fade" | "ui.prompt"
+            | "ui.font" | "ui.page" | "ui.template" | "ui.use" | "ui.text_class"
+            | "ui.button_class" | "ui.class"
                 if busy =>
             {
                 Some("apply or reload the inspector draft first")

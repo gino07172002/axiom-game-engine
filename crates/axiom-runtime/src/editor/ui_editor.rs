@@ -217,7 +217,7 @@ impl EffectVisuals for CanvasFx<'_> {
             // Nothing to count at the authored value: roll to the bar's end (or +100).
             let to = if to == from {
                 match &self.compiled.widgets[widget] {
-                    BoundWidget::Progress(_, _, max) => *max,
+                    BoundWidget::Progress(progress) => progress.max,
                     _ => from + 100.0,
                 }
             } else {
@@ -386,6 +386,7 @@ impl Editor {
             "ui.screen" => format!("screen {arg}"),
             "ui.nameplate" => format!("nameplate {arg}"),
             "ui.progress_class" => format!("progressclass {arg}"),
+            "ui.fade" => format!("fade {arg}"),
             "ui.prompt" => format!("prompt {arg}"),
             "ui.font" => format!("font {arg}"),
             "ui.page" => format!("page {arg}"),

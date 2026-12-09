@@ -5,7 +5,9 @@ use crate::{
     ui_effects::{EffectVisuals, Visual},
 };
 use anyhow::{ensure, Context, Result};
-use axiom_core::gameplay::{BoundText, BoundWidget, Region, RuntimeCommand, Scalar, TextStyle};
+use axiom_core::gameplay::{
+    BoundProgress, BoundText, BoundWidget, Region, RuntimeCommand, Scalar, TextStyle,
+};
 use egui::{Color32, RichText, Vec2};
 /// A content font (plan M4): bytes read and parsed off the main thread, and the egui family
 /// it is installed under (`ui:ID:FINGERPRINT`, so a changed file installs as a new family).
@@ -351,6 +353,7 @@ pub fn draw(
                     ui.colored_label(Color32::LIGHT_RED, error.to_string())
                 });
         }
+        draw_screen_fade(ctx, g, state.fonts_ready);
         return actions;
     }
     egui::TopBottomPanel::bottom("bound_document")
@@ -379,7 +382,47 @@ pub fn draw(
                 ui.add_space(8.0);
             });
         });
+    draw_screen_fade(ctx, g, state.fonts_ready);
     actions
+}
+
+fn draw_screen_fade(ctx: &egui::Context, g: &Gameplay, fonts_ready: bool) {
+    let Some((config, amount, caption)) = g.screen_fade() else {
+        return;
+    };
+    if amount == 0.0 {
+        return;
+    }
+    let screen = ctx.screen_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("bound_screen_fade"),
+    ));
+    let opacity = amount as f32;
+    painter.rect_filled(screen, 0.0, rgba(config.color).gamma_multiply(opacity));
+    if let Some(caption) = caption {
+        let class = config
+            .caption_class
+            .as_ref()
+            .and_then(|class| g.compiled.ui.as_ref()?.theme.as_ref()?.text.get(class));
+        let font = class.map_or_else(
+            || egui::FontId::proportional(28.0),
+            |c| egui::FontId::new(c.size.unwrap_or(28.0), font_family(g, fonts_ready, &c.font)),
+        );
+        let color = class
+            .and_then(|c| c.color)
+            .map_or_else(|| ctx.style().visuals.text_color(), rgba);
+        let galley = painter.layout(caption.to_owned(), font, color, screen.width() * 0.9);
+        let at = screen.center() - galley.size() / 2.0;
+        if let Some(shadow) = class.and_then(|c| c.shadow) {
+            painter.galley_with_override_text_color(
+                at + Vec2::splat(2.0),
+                galley.clone(),
+                rgba(shadow).gamma_multiply(opacity),
+            );
+        }
+        painter.galley_with_override_text_color(at, galley, color.gamma_multiply(opacity));
+    }
 }
 
 /// HUD regions: compact translucent panels anchored over the 3D view (or the canvas).
@@ -721,11 +764,42 @@ fn draw_widgets(
     let flow = mode == Flow::Wrap;
     // Natural-size buttons (no 220 px column minimum) in wrapping rows and panel cells.
     let compact = mode != Flow::Column;
-    for (index, widget) in g.compiled.widgets.iter().enumerate() {
+    let mut widgets = g.compiled.widgets.iter().enumerate().peekable();
+    while let Some((index, widget)) = widgets.next() {
         if !filter(widget) {
             continue;
         }
         let visual = fx.map_or(Visual::IDENTITY, |f| f.visual(index));
+        if let BoundWidget::Progress(p) = widget {
+            if !visual.forced && !g.test(&p.when) {
+                continue;
+            }
+            let mut draw = |ui: &mut egui::Ui, index, p: &BoundProgress, visual| {
+                let rect = draw_progress(ui, g, state, p, visual);
+                if let Some(rects) = rects.as_deref_mut() {
+                    rects.push((index, rect));
+                }
+            };
+            if p.vertical && mode != Flow::Cells {
+                ui.horizontal_wrapped(|ui| {
+                    draw(ui, index, p, visual);
+                    // Keep the compiled index for effects and editor hit testing.
+                    while let Some(&(next, widget @ BoundWidget::Progress(p))) = widgets.peek() {
+                        if !p.vertical || !filter(widget) {
+                            break;
+                        }
+                        widgets.next();
+                        let visual = fx.map_or(Visual::IDENTITY, |f| f.visual(next));
+                        if visual.forced || g.test(&p.when) {
+                            draw(ui, next, p, visual);
+                        }
+                    }
+                });
+            } else {
+                draw(ui, index, p, visual);
+            }
+            continue;
+        }
         let mut drawn = None;
         match widget {
             BoundWidget::Text(id, binding, when) if visual.forced || g.test(when) => {
@@ -896,50 +970,66 @@ fn draw_widgets(
                     );
                 }
             }
-            BoundWidget::Progress(id, i, max) => {
-                let value = visual
-                    .number
-                    .unwrap_or_else(|| crate::ui_effects::number(&g.values[*i]));
-                let style = g.compiled.ui.as_ref().and_then(|d| d.styles.get(id));
-                drawn = Some(
-                    ui.push_id(id, |ui| {
-                        with_effects(ui, visual, |ui| {
-                            // A styled progress also shows its number in that style.
-                            if let Some(style) = style {
-                                let integer = matches!(g.compiled.initial[*i], Scalar::Int(_));
-                                let (size, color, strong) =
-                                    text_look(Some(*style), &BoundText::Variable(*i));
-                                ui.label(styled(
-                                    format!(
-                                        "{} / {}",
-                                        rolled(value, integer),
-                                        rolled(*max, integer)
-                                    ),
-                                    size,
-                                    color,
-                                    strong,
-                                ));
-                            }
-                            let fraction = (value / max).clamp(0.0, 1.0) as f32;
-                            match progress_class(g, id) {
-                                Some(class) => {
-                                    themed_progress(ui, g, state, fraction, class);
-                                }
-                                None => {
-                                    ui.add(egui::ProgressBar::new(fraction).show_percentage());
-                                }
-                            }
-                        })
-                    })
-                    .inner,
-                );
-            }
             _ => {}
         }
         if let (Some(rects), Some(rect)) = (rects.as_deref_mut(), drawn) {
             rects.push((index, rect));
         }
     }
+}
+
+fn draw_progress(
+    ui: &mut egui::Ui,
+    g: &Gameplay,
+    state: &mut UiState,
+    p: &BoundProgress,
+    visual: Visual,
+) -> egui::Rect {
+    let value = visual
+        .number
+        .unwrap_or_else(|| crate::ui_effects::number(&g.values[p.variable]));
+    let fraction = p.fraction(value) as f32;
+    let style = g.compiled.ui.as_ref().and_then(|d| d.styles.get(&p.id));
+    let class = progress_class(g, &p.id);
+    ui.push_id(&p.id, |ui| {
+        with_effects(ui, visual, |ui| {
+            let mut add = |ui: &mut egui::Ui| {
+                if let Some(label) = &p.label {
+                    ui.label(g.text(label));
+                }
+                // A legacy styled progress also shows its number in that style.
+                if let Some(style) = style {
+                    let integer = matches!(g.compiled.initial[p.variable], Scalar::Int(_));
+                    let (size, color, strong) =
+                        text_look(Some(*style), &BoundText::Variable(p.variable));
+                    ui.label(styled(
+                        format!("{} / {}", rolled(value, integer), rolled(p.max, integer)),
+                        size,
+                        color,
+                        strong,
+                    ));
+                }
+                if class.is_some() || p.vertical || !p.marks.is_empty() {
+                    themed_progress(
+                        ui,
+                        g,
+                        state,
+                        fraction,
+                        class.unwrap_or(&Default::default()),
+                        p,
+                    );
+                } else {
+                    ui.add(egui::ProgressBar::new(fraction).show_percentage());
+                }
+            };
+            if p.vertical {
+                ui.vertical(add);
+            } else {
+                add(ui);
+            }
+        })
+    })
+    .inner
 }
 
 /// A slider: dragging only moves a local draft; the release (or a keyboard / click change)
@@ -1825,12 +1915,15 @@ fn themed_progress(
     state: &mut UiState,
     fraction: f32,
     class: &axiom_core::ui_theme::ProgressClass,
+    progress: &BoundProgress,
 ) -> egui::Response {
     let height = class.height.unwrap_or(18.0);
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), height),
-        egui::Sense::hover(),
-    );
+    let size = if progress.vertical {
+        Vec2::new(height, class.length.unwrap_or(120.0))
+    } else {
+        Vec2::new(ui.available_width(), height)
+    };
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         let corner = class.corner.unwrap_or(4.0);
         let painter = ui.painter();
@@ -1841,12 +1934,30 @@ fn themed_progress(
         painter.rect_filled(rect, corner, track);
         if fraction > 0.0 {
             let mut filled = rect;
-            filled.set_width(rect.width() * fraction);
+            if progress.vertical {
+                filled.min.y = rect.bottom() - rect.height() * fraction;
+            } else {
+                filled.set_width(rect.width() * fraction);
+            }
             let fill = class
                 .fill
                 .map(rgba)
                 .unwrap_or(ui.visuals().selection.bg_fill);
             painter.rect_filled(filled, corner, fill);
+        }
+        let mark_color = class
+            .mark
+            .map(rgba)
+            .unwrap_or_else(|| ui.visuals().text_color());
+        for &mark in &progress.marks {
+            let points = if progress.vertical {
+                let y = rect.bottom() - rect.height() * mark;
+                [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)]
+            } else {
+                let x = rect.left() + rect.width() * mark;
+                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())]
+            };
+            painter.line_segment(points, egui::Stroke::new(1.0_f32, mark_color));
         }
         if let Some((frame, tex, size)) = class
             .frame
