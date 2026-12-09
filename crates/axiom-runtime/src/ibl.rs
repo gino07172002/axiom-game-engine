@@ -4241,7 +4241,7 @@ mod tests {
                 crate::shader::PreparedMaterial {
                     shader: "anim_s".into(),
                     tint: [1.0; 4],
-                    values: [0.0; 4],
+                    values: [0.0; crate::shader::PARAMETER_SLOTS],
                     alpha: crate::shader::Alpha::Opaque,
                     cutoff: 0.5,
                     double_sided: None,

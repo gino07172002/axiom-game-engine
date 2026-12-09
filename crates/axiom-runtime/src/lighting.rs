@@ -19,6 +19,7 @@ use glam::{Mat4, Vec3};
 
 pub const SCENE_WGSL: &str = concat!(
     include_str!("lighting.wgsl"),
+    include_str!("toon.wgsl"),
     include_str!("shadow.wgsl"),
     include_str!("shadow_local.wgsl"),
     include_str!("ibl.wgsl"),
@@ -26,6 +27,7 @@ pub const SCENE_WGSL: &str = concat!(
 );
 pub const MESH_WGSL: &str = concat!(
     include_str!("lighting.wgsl"),
+    include_str!("toon.wgsl"),
     include_str!("shadow.wgsl"),
     include_str!("shadow_local.wgsl"),
     include_str!("ibl.wgsl"),
@@ -36,6 +38,7 @@ pub const MESH_WGSL: &str = concat!(
 /// so the lightmap atlas is a stub.
 pub const MESH_SURFACE_WGSL: &str = concat!(
     include_str!("lighting.wgsl"),
+    include_str!("toon.wgsl"),
     include_str!("shadow.wgsl"),
     include_str!("shadow_local.wgsl"),
     include_str!("ibl.wgsl"),

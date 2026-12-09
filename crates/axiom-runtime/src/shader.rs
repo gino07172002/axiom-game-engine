@@ -2,17 +2,31 @@
 use anyhow::{ensure, Context, Result};
 use axiom_core::{local::escape, Components, Diagnostic, MaterialSlots, Registry, World};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{collections::BTreeMap, io::Read, path::Path};
 
 const SOURCE_LIMIT: usize = 16 * 1024;
 const MAX_PROGRAMS: usize = 16;
 pub(crate) const MAX_MATERIALS: usize = 128;
 pub(crate) const MAX_MATERIAL_TEXTURES: usize = 4;
+pub(crate) const PARAMETER_SLOTS: usize = 16;
 const MAX_SHADER_TEXTURE_BYTES: usize = 4 * 1024 * 1024;
 const ABI: &str = include_str!("surface.wgsl");
+const LIGHT_STUB_MARKER: &str = "// Validation-only lighting and toon stubs.";
+const NEW_LIBRARY_FUNCTIONS: [&str; 10] = [
+    "axiom_main_light",
+    "axiom_sun_count",
+    "axiom_sun",
+    "axiom_light_count",
+    "axiom_additional_light",
+    "axiom_local_lights_banded",
+    "axiom_toon_ramp",
+    "axiom_toon_terminator",
+    "axiom_rim",
+    "axiom_face_normal",
+];
 const VERTEX_DEFAULT: &str = "fn vertex_offset(p: vec3<f32>, n: vec3<f32>, uv: vec2<f32>, time: f32, params: vec4<f32>) -> vec3<f32> { return p; }";
-const PROBE: &str = "@fragment fn axiom_validate() -> @location(0) vec4<f32> { let displaced: vec3<f32> = vertex_offset(vec3<f32>(0.),vec3<f32>(0.,1.,0.),vec2<f32>(0.),0.,vec4<f32>(0.)); return surface(SurfaceInput(vec4<f32>(1.), vec3<f32>(0.), vec3<f32>(0.,1.,0.), vec2<f32>(0.), vec3<f32>(0.,0.,1.), 0., 1., 1., vec4<f32>(0.), vec4<f32>(1.,0.,0.,1.), vec2<f32>(0.))); }";
+const PROBE: &str = "@fragment fn axiom_validate() -> @location(0) vec4<f32> { let displaced: vec3<f32> = vertex_offset(vec3<f32>(0.),vec3<f32>(0.,1.,0.),vec2<f32>(0.),0.,vec4<f32>(0.)); return surface(SurfaceInput(vec4<f32>(1.), vec3<f32>(0.), vec3<f32>(0.,1.,0.), vec2<f32>(0.), vec3<f32>(0.,0.,1.), 0., 1., 1., vec4<f32>(0.), vec4<f32>(1.,0.,0.,1.), vec2<f32>(0.), vec4<f32>(0.), vec4<f32>(0.), vec4<f32>(0.))); }";
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -31,13 +45,78 @@ impl Alpha {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Parameter {
-    pub slot: usize,
-    pub default: f32,
-    pub min: f32,
-    pub max: f32,
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Parameter {
+    Float {
+        slot: usize,
+        default: f32,
+        min: f32,
+        max: f32,
+    },
+    Color {
+        slot: usize,
+        #[serde(rename = "kind")]
+        _kind: ColorKind,
+        default: [f64; 4],
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ColorKind {
+    Color,
+}
+
+fn hdr_color(c: [f64; 4]) -> bool {
+    c.into_iter().all(|v| (0.0..=16.0).contains(&v))
+}
+
+impl Parameter {
+    fn slots(&self) -> (usize, usize) {
+        match self {
+            Self::Float { slot, .. } => (*slot, 1),
+            Self::Color { slot, .. } => (*slot, 4),
+        }
+    }
+
+    fn write_default(&self, slots: &mut [f32]) {
+        match self {
+            Self::Float { default, .. } => slots[0] = *default,
+            Self::Color { default, .. } => slots.copy_from_slice(&default.map(|x| x as f32)),
+        }
+    }
+
+    fn write_override(&self, value: Value, slots: &mut [f32], path: &str) -> Result<()> {
+        match self {
+            Self::Float { min, max, .. } => {
+                slots[0] = serde_json::from_value::<f32>(value)
+                    .ok()
+                    .filter(|x| (*min..=*max).contains(x))
+                    .ok_or_else(|| {
+                        Diagnostic::error(
+                            "invalid_shader_parameter",
+                            path,
+                            format!("expected a finite number in {min}..={max}"),
+                        )
+                    })?;
+            }
+            Self::Color { .. } => {
+                let rgba = serde_json::from_value::<[f64; 4]>(value)
+                    .ok()
+                    .filter(|c| hdr_color(*c))
+                    .ok_or_else(|| {
+                        Diagnostic::error(
+                            "invalid_shader_parameter",
+                            path,
+                            "expected four finite RGBA numbers in 0..=16",
+                        )
+                    })?;
+                slots.copy_from_slice(&rgba.map(|x| x as f32));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -48,7 +127,7 @@ pub struct Program {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wgsl: Option<String>,
     #[serde(default)]
-    pub parameters: BTreeMap<String, Parameter>,
+    pub parameters: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -58,7 +137,7 @@ pub struct Material {
     #[serde(default = "white")]
     pub tint: [f32; 4],
     #[serde(default)]
-    pub parameters: BTreeMap<String, f32>,
+    pub parameters: BTreeMap<String, Value>,
     #[serde(default)]
     pub alpha: Alpha,
     #[serde(default = "cutoff")]
@@ -95,7 +174,7 @@ pub struct ShaderTexture {
 #[derive(Clone)]
 pub struct PreparedMaterial {
     pub shader: String,
-    pub values: [f32; 4],
+    pub values: [f32; PARAMETER_SLOTS],
     pub tint: [f32; 4],
     pub alpha: Alpha,
     pub cutoff: f32,
@@ -114,31 +193,59 @@ fn builtins() -> BTreeMap<String, Program> {
         ("lit", "fn surface(s: SurfaceInput) -> vec4<f32> { return vec4<f32>(s.base_color.rgb * (vec3<f32>(0.25 + 0.75 * s.diffuse * s.shadow) + axiom_local_light(s.world_position, s.normal)), s.base_color.a); }", BTreeMap::new()),
         ("unlit", "fn surface(s: SurfaceInput) -> vec4<f32> { return s.base_color; }", BTreeMap::new()),
         ("toon", "fn surface(s: SurfaceInput) -> vec4<f32> { let bands = s.params.x; let level = floor(s.diffuse * bands) / bands; let rim = pow(1.0 - clamp(dot(s.normal, s.view_direction), 0.0, 1.0), 3.0); return vec4<f32>(s.base_color.rgb * (0.25 + 0.75 * level * s.shadow) + vec3<f32>(rim * s.params.y), s.base_color.a); }", BTreeMap::from([
-            ("bands".into(), Parameter {slot:0, default:3.0, min:1.0, max:8.0}),
-            ("rim".into(), Parameter {slot:1, default:0.15, min:0.0, max:1.0}),
+            ("bands".into(), json!({"slot":0, "default":3.0, "min":1.0, "max":8.0})),
+            ("rim".into(), json!({"slot":1, "default":0.15, "min":0.0, "max":1.0})),
         ])),
     ].into_iter().map(|(id,wgsl,parameters)| (id.into(), Program {file:None, wgsl:Some(wgsl.into()), parameters})).collect()
 }
 
-fn valid_params(params: &BTreeMap<String, Parameter>) -> Result<()> {
-    let mut slots = [false; 4];
-    for (name, p) in params {
-        axiom_core::valid_id(name)?;
-        ensure!(
-            p.slot < slots.len() && !slots[p.slot],
-            "parameter {name} needs a unique slot in 0..4"
+fn prepare_parameters(
+    id: &str,
+    raw: BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, Parameter>> {
+    let mut declared = BTreeMap::new();
+    let mut occupied = [false; PARAMETER_SLOTS];
+    for (name, value) in raw {
+        let path = format!(
+            "/resources/render.shaders/shaders/{}/parameters/{}",
+            escape(id),
+            escape(&name)
         );
-        slots[p.slot] = true;
-        ensure!(
-            p.min.is_finite()
-                && p.max.is_finite()
-                && p.default.is_finite()
-                && p.min <= p.default
-                && p.default <= p.max,
-            "invalid default/range for parameter {name}"
-        );
+        let invalid = |message: &str| Diagnostic::error("invalid_shader_parameter", &path, message);
+        axiom_core::local::at(&path, axiom_core::valid_id(&name))?;
+        let p: Parameter = serde_json::from_value(value).map_err(|_| {
+            invalid("expected {slot, default, min, max} or {slot, kind: color, default: [r,g,b,a]}")
+        })?;
+        let (slot, width) = p.slots();
+        if slot > PARAMETER_SLOTS - width {
+            return Err(invalid("parameter must fit in slots 0..16"));
+        }
+        if width == 4 && !slot.is_multiple_of(4) {
+            return Err(invalid("color slot must be aligned to a multiple of 4"));
+        }
+        let slots = &mut occupied[slot..slot + width];
+        if slots.contains(&true) {
+            return Err(invalid("parameter slots overlap another declaration"));
+        }
+        slots.fill(true);
+        match &p {
+            Parameter::Float {
+                default, min, max, ..
+            } if !min.is_finite() || !max.is_finite() || !(min..=max).contains(&default) => {
+                return Err(invalid(
+                    "expected a finite default within a finite min..=max range",
+                ));
+            }
+            Parameter::Color { default, .. } if !hdr_color(*default) => {
+                return Err(invalid(
+                    "expected four finite default RGBA numbers in 0..=16",
+                ));
+            }
+            _ => {}
+        }
+        declared.insert(name, p);
     }
-    Ok(())
+    Ok(declared)
 }
 
 pub(crate) fn shader_path(id: &str) -> String {
@@ -227,11 +334,18 @@ pub fn validate_hook(id: &str, hook: &str) -> Result<()> {
             "expected fn surface(s: SurfaceInput) -> vec4<f32>".into(),
         ));
     }
-    let engine_functions = 5 + usize::from(!has_vertex_hook(hook));
+    // Preserve the original expression budget, including the five original stubs and
+    // optional default vertex hook. New library declarations consume none of it.
+    let engine_functions = 5 + NEW_LIBRARY_FUNCTIONS.len() + usize::from(!vertex.is_empty());
     if module.functions.len().saturating_sub(engine_functions) > 16
         || module
             .functions
             .iter()
+            .filter(|(_, f)| {
+                !f.name
+                    .as_deref()
+                    .is_some_and(|name| NEW_LIBRARY_FUNCTIONS.contains(&name))
+            })
             .map(|(_, f)| f.expressions.len())
             .sum::<usize>()
             > 2048
@@ -264,20 +378,14 @@ impl Prepared {
             library.shaders.len() <= MAX_PROGRAMS && library.materials.len() <= MAX_MATERIALS,
             "shader library exceeds budget"
         );
-        let mut programs = builtins();
-        for (id, program) in library.shaders {
+        let mut programs = BTreeMap::new();
+        for (id, program) in builtins().into_iter().chain(library.shaders) {
             axiom_core::valid_id(&id)?;
             ensure!(
                 !programs.contains_key(&id),
                 "built-in shader {id} cannot be replaced"
             );
-            axiom_core::local::at(
-                &format!(
-                    "/resources/render.shaders/shaders/{}/parameters",
-                    escape(&id)
-                ),
-                valid_params(&program.parameters),
-            )?;
+            let parameters = prepare_parameters(&id, program.parameters)?;
             if program.file.is_some() || program.wgsl.is_none() {
                 return Err(Diagnostic::error(
                     "invalid_shader_source",
@@ -285,14 +393,17 @@ impl Prepared {
                     "use inline wgsl or resolve a package-relative file at pack import",
                 ));
             }
-            validate_hook(&id, program.wgsl.as_deref().unwrap())?;
-            programs.insert(id, program);
+            let source = program.wgsl.unwrap();
+            if !axiom_core::assets::BUILTIN_SHADERS.contains(&id.as_str()) {
+                validate_hook(&id, &source)?;
+            }
+            programs.insert(id, (source, parameters));
         }
         let mut out = Self::default();
         for (id, material) in library.materials {
             axiom_core::valid_id(&id)?;
             let path = format!("/resources/render.shaders/materials/{}", escape(&id));
-            let p = programs.get(&material.shader).ok_or_else(|| {
+            let (source, parameters) = programs.get(&material.shader).ok_or_else(|| {
                 Diagnostic::error("unknown_shader", format!("{path}/shader"), &material.shader)
             })?;
             let unit = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
@@ -308,24 +419,18 @@ impl Prepared {
                     ));
                 }
             }
-            let mut values = [0.; 4];
-            for param in p.parameters.values() {
-                values[param.slot] = param.default;
+            let mut values = [0.; PARAMETER_SLOTS];
+            for param in parameters.values() {
+                let (slot, width) = param.slots();
+                param.write_default(&mut values[slot..slot + width]);
             }
             for (name, value) in material.parameters {
                 let path = format!("{path}/parameters/{}", escape(&name));
-                let param = p
-                    .parameters
+                let param = parameters
                     .get(&name)
                     .ok_or_else(|| Diagnostic::error("unknown_shader_parameter", &path, &name))?;
-                if !value.is_finite() || !(param.min..=param.max).contains(&value) {
-                    return Err(Diagnostic::error(
-                        "invalid_shader_parameter",
-                        path,
-                        format!("expected {}..{}", param.min, param.max),
-                    ));
-                }
-                values[param.slot] = value;
+                let (slot, width) = param.slots();
+                param.write_override(value, &mut values[slot..slot + width], &path)?;
             }
             ensure!(
                 material.textures.len() <= MAX_MATERIAL_TEXTURES,
@@ -352,7 +457,7 @@ impl Prepared {
             }
             out.programs
                 .entry(material.shader.clone())
-                .or_insert_with(|| p.wgsl.clone().unwrap());
+                .or_insert_with(|| source.clone());
             out.materials.insert(
                 id,
                 PreparedMaterial {
@@ -517,7 +622,7 @@ pub fn register(registry: &mut Registry) {
         }),
         |v| serde_json::from_value::<MaterialSlots>(v.clone())?.validate(),
     );
-    registry.resource("render.shaders", "shader", json!({"shaders":"id -> {wgsl or package file, parameters: name -> {slot,default,min,max}}", "materials":"id -> {shader,tint?,parameters?,alpha?,alpha_cutoff?,double_sided?,textures?: [up to 4 image paths or ui.document.images keys]}"}), |v| {
+    registry.resource("render.shaders", "shader", json!({"shaders":"id -> {wgsl or package file, parameters: name -> {slot,default,min,max} or {slot,kind:color,default:[r,g,b,a]}; 16 float slots, RGBA aligned to 4 with finite channels 0..=16}", "materials":"id -> {shader,tint?,parameters?: name -> number or RGBA array,alpha?,alpha_cutoff?,double_sided?,textures?: [up to 4 image paths or ui.document.images keys]}"}), |v| {
         let _: Library = serde_json::from_value(v.clone())?;
         Ok(())
     });
@@ -588,7 +693,9 @@ pub fn register(registry: &mut Registry) {
         },
         "slots": "Exact glTF material names, or zero-based imported primitive indices for unnamed materials. null = built-in shading; primitives without an entry use render.material, else built-in shading. Cube render.mesh parts ignore slots. ACL: materialslot SEL name|index KEY [MATERIAL|native]; omit MATERIAL to clear.",
         "library":"render.shaders", "abi":ABI, "hook":"fn surface(s: SurfaceInput) -> vec4<f32>",
-        "builtins":builtins(), "limits":{"source_bytes":SOURCE_LIMIT,"custom_shaders":MAX_PROGRAMS,"materials":MAX_MATERIALS,"float_parameters":4,"material_slots":MaterialSlots::MAX_SLOTS},
+        "parameters":{"float":{"slot":"0..16 (exclusive)","default":"finite number within min..=max","min":"finite number","max":"finite number"},"color":{"slot":"0, 4, 8, or 12; four consecutive slots","kind":"color","default":"four finite linear RGBA numbers in 0..=16"},"overrides":"number or RGBA array at /materials/ID/parameters/NAME"},
+        "lighting":"Packed sun (up to 4, including the default sun when none authored) and per-view local lights (up to 32). Only sun 0 has a shadow map. Out-of-range light queries return zero.",
+        "builtins":builtins(), "limits":{"source_bytes":SOURCE_LIMIT,"custom_shaders":MAX_PROGRAMS,"materials":MAX_MATERIALS,"float_parameters":PARAMETER_SLOTS, "color_parameter_slots":[0,4,8,12], "color_channel_range":[0,16],"material_slots":MaterialSlots::MAX_SLOTS},
         "alpha":["inherit","opaque","mask","blend","additive","multiply"], "geometry":["cube parts","imported triangle meshes"],
         "reload":"transactional apply/undo, CPU validate and GPU stage before runtime activation"
     }));
@@ -726,15 +833,13 @@ fn has_vertex_hook(hook: &str) -> bool {
     })
 }
 /// The world-position lines of `scene.wgsl` (cube `vs_main`) and `mesh.wgsl` (`vertex_main`)
-/// that a material module routes through `vertex_offset`, and the ABI's local-light stub.
+/// that a material module routes through `vertex_offset`.
 /// Each must occur exactly once in its template (`inject_once`): a reformatted line would
 /// otherwise compile unchanged and silently drop the vertex hook.
 const CUBE_WORLD: &str = "let world = model * vec4<f32>(v.position, 1.0);";
 const CUBE_WORLD_HOOKED: &str = "let world = model * vec4<f32>(vertex_offset(v.position,v.normal,vec2<f32>(0.0),g.eye_time.w,material_surface.params), 1.0);";
 const MESH_WORLD: &str = "let world=d.model*vec4<f32>(position,1.);";
 const MESH_WORLD_HOOKED: &str = "let world=d.model*vec4<f32>(vertex_offset(position,normal,uv,g.eye_time.w,material_surface.params),1.);";
-const ABI_LIGHT_STUB: &str = "return vec3<f32>(0.0);";
-const ABI_LIGHT: &str = "return axiom_lighting(p,n);";
 const ABI_TEX_STUBS: [(&str, &str); 4] = [
     (
         "return vec4<f32>(1.0,1.0,1.0,0.0);",
@@ -778,11 +883,15 @@ fn assemble(template: &str, hook: &str, wrapper: &str) -> (String, u32) {
     } else {
         inject_once(template, MESH_WORLD, MESH_WORLD_HOOKED)
     };
-    let mut abi = inject_once(ABI, ABI_LIGHT_STUB, ABI_LIGHT);
+    let (types_and_textures, _) = ABI
+        .split_once(LIGHT_STUB_MARKER)
+        .expect("surface ABI stub marker");
+    let mut abi = types_and_textures.to_owned();
     for (from, to) in ABI_TEX_STUBS {
         abi = inject_once(&abi, from, to);
     }
-    let prefix = format!("{template}\n{abi}\n");
+    let lighting = include_str!("surface_lighting.wgsl");
+    let prefix = format!("{template}\n{abi}\n{lighting}\n");
     let first = prefix.matches('\n').count() as u32 + 1;
     (format!("{prefix}{hook}\n{vertex}\n{wrapper}"), first)
 }
@@ -880,7 +989,7 @@ mod tests {
     fn material_modules_route_both_vertex_entries_through_vertex_offset() {
         assert_eq!(crate::lighting::SCENE_WGSL.matches(CUBE_WORLD).count(), 1);
         assert_eq!(crate::lighting::MESH_WGSL.matches(MESH_WORLD).count(), 1);
-        assert_eq!(ABI.matches(ABI_LIGHT_STUB).count(), 1);
+        assert_eq!(ABI.matches(LIGHT_STUB_MARKER).count(), 1);
         let hook = "fn surface(s: SurfaceInput) -> vec4<f32> { return s.base_color; }";
         for (mesh, entry) in [(false, "vs_main"), (true, "vertex_main")] {
             let source = material_source(mesh, hook);
@@ -946,6 +1055,145 @@ fn surface(s: SurfaceInput) -> vec4<f32> {
             )
             .validate(&module)
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn material_library_gpu_matches_old_ramp_and_returns_zero_for_invalid_light_indices() {
+        use bytemuck::Zeroable;
+        use wgpu::util::DeviceExt;
+
+        let instance = wgpu::Instance::new(&Default::default());
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
+        else {
+            eprintln!("skipping material lighting readback: no GPU adapter");
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default(), None)).unwrap();
+        let (types, _) = ABI.split_once("fn axiom_sample_tex0").unwrap();
+        // Use the real light queries and ramp. The test has no shadow textures, so supply
+        // deterministic visibilities at the same call sites used by the draw shaders.
+        let source = format!(
+            r#"
+{types}
+{}
+{}
+{}
+fn axiom_local_shadow(l: LocalLight, p: vec3<f32>, n: vec3<f32>) -> f32 {{ return 0.25; }}
+fn sun_shadow(light: vec4<f32>) -> f32 {{ return 0.75; }}
+fn old_ramp(ndl: f32, toon: vec4<f32>) -> f32 {{
+    let bands=toon.x;
+    let x=((ndl+toon.w)/(1.0+toon.w)-toon.z)/(1.0-toon.z);
+    let w=max(toon.y*0.5/bands,0.0005);
+    var level=0.0;
+    for(var k=0u;k<8u;k=k+1u){{
+        if f32(k)>=bands {{break;}}
+        let edge=f32(k)/bands;
+        level+=smoothstep(edge-w,edge+w,x);
+    }}
+    return level/bands;
+}}
+fn zero_light(l: AxiomLight) -> bool {{
+    return all(l.direction == vec3<f32>(0.0)) && all(l.color == vec3<f32>(0.0))
+        && l.attenuation == 0.0 && l.shadow == 0.0;
+}}
+@group(0) @binding(1) var<storage, read_write> results: array<u32, 64>;
+@compute @workgroup_size(64) fn compare(@builtin(global_invocation_id) id: vec3<u32>) {{
+    let n = vec3<f32>(0.0, 1.0, 0.0);
+    let p = vec3<f32>(0.0);
+    let x = f32(id.x) / 31.5 - 1.0;
+    let toon = vec4<f32>(f32(id.x % 8u + 1u), f32(id.x % 3u) * 0.4, 0.25, 0.35);
+    let actual = axiom_toon_ramp(x, toon.x, toon.y, toon.z, toon.w);
+    let key = axiom_main_light(p);
+    let local = axiom_additional_light(0u, p, n);
+    let expected_local = vec3<f32>(0.125, 0.0625, 0.0);
+    let ok = abs(actual - old_ramp(x, toon)) <= 1e-6
+        && axiom_sun_count() == 1u && axiom_light_count() == 1u
+        && zero_light(axiom_sun(axiom_sun_count(), p))
+        && zero_light(axiom_additional_light(axiom_light_count(), p, n))
+        && zero_light(axiom_sun(0xffffffffu, p))
+        && zero_light(axiom_additional_light(0xffffffffu, p, n))
+        && all(key.direction == n) && all(key.color == vec3<f32>(0.5))
+        && key.attenuation == 1.0 && key.shadow == 0.75
+        && all(local.direction == n) && all(local.color == vec3<f32>(2.0, 1.0, 0.0))
+        && local.attenuation == 0.25 && local.shadow == 0.25
+        && all(abs(axiom_local_light(p,n) - expected_local) < vec3<f32>(1e-6))
+        && all(abs(axiom_local_lights_banded(p,n,3.0,0.1) - expected_local) < vec3<f32>(1e-6));
+    results[id.x] = select(0u, 1u, ok);
+}}
+"#,
+            include_str!("lighting.wgsl"),
+            include_str!("toon.wgsl"),
+            include_str!("surface_lighting.wgsl")
+        );
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("material library readback"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some("compare"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let mut globals = crate::render::Globals::zeroed();
+        globals.ambient[0][3] = 1.0;
+        globals.accent[3] = 1.0;
+        globals.suns[0].direction_shadow = [0.0, 1.0, 0.0, 1.0];
+        globals.suns[0].color = [0.5; 4];
+        globals.lights[0].position_range = [0.0, 1.0, 0.0, 2.0];
+        globals.lights[0].color_intensity = [1.0, 0.5, 0.0, 2.0];
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::bytes_of(&globals),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let result = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: result.size(),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: result.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&result, 0, &readback, 0, result.size());
+        queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let bytes = slice.get_mapped_range();
+        for (case, ok) in bytemuck::cast_slice::<u8, u32>(&bytes).iter().enumerate() {
+            assert_eq!(*ok, 1, "GPU material library case {case}");
         }
     }
 }

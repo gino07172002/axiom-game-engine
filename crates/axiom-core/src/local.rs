@@ -218,6 +218,9 @@ impl Target {
                         Diagnostic::error("not_found", &logical, "object ID not found")
                     })?;
                     let (parent, key) = field.rsplit_once('/').context("invalid field pointer")?;
+                    if matches!(self, Self::Resource { id } if id == crate::ops::SHADER_LIBRARY) {
+                        crate::ops::materialize_material_parameter_parent(object, parent);
+                    }
                     let parent = object.pointer_mut(parent).ok_or_else(|| {
                         Diagnostic::error(
                             "invalid_field",

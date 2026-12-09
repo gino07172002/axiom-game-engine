@@ -69,31 +69,11 @@ fn mesh_decal(color:vec4<f32>,uv:vec2<f32>,world:vec3<f32>,n:vec3<f32>)->vec4<f3
  if mode<2.5 {return vec4<f32>(mix(color.rgb,color.rgb*s.rgb,a),color.a);}
  return vec4<f32>(color.rgb+s.rgb*a,color.a);
 }
-// Light level of the toon ramp for a light cosine: 0 on the shadow side, then `bands` steps to 1.
-// The skin wrap lets light reach past the terminator (wrap lighting).
-fn toon_ramp(ndl:f32)->f32{
- let bands=d.toon.x;
- let x=((ndl+d.toon.w)/(1.0+d.toon.w)-d.toon.z)/(1.0-d.toon.z);
- let w=max(d.toon.y*0.5/bands,0.0005);
- var level=0.0;
- for(var k=0u;k<8u;k=k+1u){
-  if f32(k)>=bands {break;}
-  let edge=f32(k)/bands;
-  level+=smoothstep(edge-w,edge+w,x);
- }
- return level/bands;
-}
-// Skin APPROXIMATION (not subsurface scattering): a band around the terminator, tinted.
-fn toon_terminator(ndl:f32)->f32{
- let x=(ndl+d.toon.w)/(1.0+d.toon.w)-d.toon.z;
- return d.toon.w*(1.0-smoothstep(0.0,0.35,abs(x)));
-}
 // render.toon: banded sun light with tinted shadows, rim, optional face direction and skin
 // approximation; the same ambient, local lights, fog and tone curve as the lit path.
 fn toon_fragment(color:vec4<f32>,n:vec3<f32>,world:vec3<f32>,alpha:f32)->vec4<f32>{
  let view=normalize(g.eye_time.xyz-world);
- let bent=mix(n,d.face.xyz,d.style.y);
- let ns=select(n,normalize(bent),length(bent)>1e-4);
+ let ns=axiom_face_normal(n,d.face.xyz,d.style.y);
  let shadow_tint=unpack4x8unorm(d.colors.x).rgb;
  let rim=unpack4x8unorm(d.colors.y);
  let skin=unpack4x8unorm(d.colors.z).rgb;
@@ -106,18 +86,18 @@ fn toon_fragment(color:vec4<f32>,n:vec3<f32>,world:vec3<f32>,alpha:f32)->vec4<f3
   for(var i=0u;i<min(u32(g.ambient_sky.w),4u);i=i+1u){
    let sun=g.suns[i];
    let ndl=dot(ns,sun.direction_shadow.xyz);
-   let r=toon_ramp(ndl)*select(1.0,shadow,i==0u);
+   let r=axiom_toon_ramp(ndl,d.toon.x,d.toon.y,d.toon.z,d.toon.w)*select(1.0,shadow,i==0u);
    key+=sun.color.rgb*r;
-   if i==0u {lit0=r;term=toon_terminator(ndl)*shadow;sun0=sun.color.rgb;}
+   if i==0u {lit0=r;term=axiom_toon_terminator(ndl,d.toon.z,d.toon.w)*shadow;sun0=sun.color.rgb;}
   }
  } else {
   // Legacy look: its fixed key light, banded.
   let ndl=dot(ns,normalize(vec3<f32>(-0.4,0.8,0.5)));
-  lit0=toon_ramp(ndl);term=toon_terminator(ndl);key=vec3<f32>(0.33*lit0);
+  lit0=axiom_toon_ramp(ndl,d.toon.x,d.toon.y,d.toon.z,d.toon.w);term=axiom_toon_terminator(ndl,d.toon.z,d.toon.w);key=vec3<f32>(0.33*lit0);
  }
  let shade=mix(shadow_tint,vec3<f32>(1.0),lit0);
  var lit=color.rgb*(ambient*shade+key+skin*term*sun0+axiom_lighting(world,ns));
- lit+=rim.rgb*rim.a*pow(1.0-clamp(dot(n,view),0.0,1.0),d.style.x);
+ lit+=rim.rgb*rim.a*axiom_rim(n,view,d.style.x);
  if !authored {return vec4<f32>(lit,alpha);}
  lit=axiom_fog(lit,world);
  return vec4<f32>(axiom_tone(lit),alpha);

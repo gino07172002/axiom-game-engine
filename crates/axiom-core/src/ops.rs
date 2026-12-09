@@ -19,8 +19,25 @@ pub use crate::ops_merge::*;
 pub use crate::ops_prefab::*;
 pub use crate::ops_rig::*;
 pub use crate::ops_tuning::*;
+
 pub use crate::ops_ui::*;
 pub use crate::ops_world::*;
+
+/// Material parameters are optional in stored worlds. A leaf edit can create the
+/// override map on an existing material, just as it can insert a new override.
+pub(crate) fn materialize_material_parameter_parent(resource: &mut Value, parent: &str) {
+    if let Some(material) = parent.strip_suffix("/parameters").filter(|p| {
+        p.strip_prefix("/materials/")
+            .is_some_and(|id| !id.contains('/'))
+    }) {
+        if let Some(definition) = resource
+            .pointer_mut(material)
+            .and_then(Value::as_object_mut)
+        {
+            definition.entry("parameters").or_insert_with(|| json!({}));
+        }
+    }
+}
 
 /// Presets offered by the editor's "+ Object" menu. ACL: `create light point` is
 /// shorthand for `create light.point` (and `create trigger box` for `create trigger.box`).

@@ -34,17 +34,15 @@ impl MaterialDraft {
     pub fn dirty(&self) -> bool {
         self.base != self.value
     }
-    /// Whole-subtree writes for changed top-level material fields (parameters may be absent
-    /// in authored JSON, so a leaf pointer could have no parent).
+    pub(super) fn set_parameter(&mut self, name: &str, value: Value) {
+        if !self.value["parameters"].is_object() {
+            self.value["parameters"] = json!({});
+        }
+        self.value["parameters"][name] = value;
+    }
     pub(super) fn edits(&self) -> Vec<Edit> {
         let mut out = vec![];
-        for key in [
-            "tint",
-            "parameters",
-            "alpha",
-            "alpha_cutoff",
-            "double_sided",
-        ] {
+        for key in ["tint", "alpha", "alpha_cutoff", "double_sided"] {
             if self.base.get(key) != self.value.get(key) {
                 if let Some(v) = self.value.get(key) {
                     out.push(Edit::Core(CoreEdit::SetField {
@@ -53,6 +51,23 @@ impl MaterialDraft {
                         },
                         field: format!("/materials/{}/{key}", escape(&self.id)),
                         value: v.clone(),
+                    }));
+                }
+            }
+        }
+        if let Some(parameters) = self.value["parameters"].as_object() {
+            for (name, value) in parameters {
+                if self.base["parameters"].get(name) != Some(value) {
+                    out.push(Edit::Core(CoreEdit::SetField {
+                        target: Target::Resource {
+                            id: "render.shaders".into(),
+                        },
+                        field: format!(
+                            "/materials/{}/parameters/{}",
+                            escape(&self.id),
+                            escape(name)
+                        ),
+                        value: value.clone(),
                     }));
                 }
             }
@@ -200,6 +215,37 @@ impl Editor {
                         }
                     });
                     for (name, p) in &declared {
+                        if p["kind"].as_str() == Some("color") {
+                            let current =
+                                draft.value["parameters"].get(name).unwrap_or(&p["default"]);
+                            if let Ok(mut rgba) =
+                                serde_json::from_value::<[f64; 4]>(current.clone())
+                            {
+                                let mut changed = false;
+                                ui.label(RichText::new(name).small().color(MUTED));
+                                ui.horizontal(|ui| {
+                                    for (channel, value) in
+                                        ["R", "G", "B", "A"].into_iter().zip(&mut rgba)
+                                    {
+                                        changed |= ui
+                                            .add(
+                                                egui::DragValue::new(value)
+                                                    .range(0.0..=16.0)
+                                                    .speed(0.01)
+                                                    .prefix(format!("{channel} ")),
+                                            )
+                                            .changed();
+                                    }
+                                });
+                                if changed {
+                                    draft.set_parameter(
+                                        name,
+                                        json!(rgba.map(|x| (x * 10000.0).round() / 10000.0)),
+                                    );
+                                }
+                            }
+                            continue;
+                        }
                         let (min, max) = (
                             p["min"].as_f64().unwrap_or(0.0),
                             p["max"].as_f64().unwrap_or(1.0),
@@ -213,11 +259,7 @@ impl Editor {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(name).small().color(MUTED));
                             if ui.add(egui::Slider::new(&mut x, min..=max)).changed() {
-                                if !draft.value["parameters"].is_object() {
-                                    draft.value["parameters"] = json!({});
-                                }
-                                draft.value["parameters"][name] =
-                                    json!((x * 10000.0).round() / 10000.0);
+                                draft.set_parameter(name, json!((x * 10000.0).round() / 10000.0));
                             }
                         });
                     }

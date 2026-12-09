@@ -16,7 +16,8 @@
     let t_ortho = normalize(tan_dir - n * dot(n, tan_dir) + vec3<f32>(1e-5, 0.0, 0.0));
     let result = surface(SurfaceInput(v.color * material_surface.tint, v.world, n, uv,
         normalize(g.eye_time.xyz - v.world), g.eye_time.w, max(dot(n, light), 0.0),
-        sun_shadow(v.light), material_surface.params, vec4<f32>(t_ortho, 1.0), uv));
+        sun_shadow(v.light), material_surface.params, vec4<f32>(t_ortho, 1.0), uv,
+        material_surface.params1, material_surface.params2, material_surface.params3));
     return surface_alpha(
         result,
         max(0.0, material_surface.alpha.x),

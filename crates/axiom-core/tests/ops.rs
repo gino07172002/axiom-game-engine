@@ -2314,3 +2314,41 @@ fn lightmap_add_defaults_to_the_first_declared_atlas() {
         "{added}"
     );
 }
+
+#[test]
+fn material_parameter_leaf_matches_acl_with_missing_override_map() {
+    use serde_json::json;
+
+    let mut world = lab();
+    world.resources.insert(
+        "render.shaders".into(),
+        json!({
+            "materials":{"a/b":{"shader":"lit"}}
+        }),
+    );
+    let mut via_field = world.clone();
+    let value = json!([0.5, 1, 16, 1]);
+    let field = "/materials/a~1b/parameters/ink";
+    let edit = Edit::Core(CoreEdit::SetField {
+        target: axiom_core::local::Target::Resource {
+            id: "render.shaders".into(),
+        },
+        field: field.into(),
+        value: value.clone(),
+    });
+    let mut registry = Registry::core();
+    registry.resource("render.shaders", "render", json!({}), |_| Ok(()));
+    edit.apply(&mut via_field, &registry).unwrap();
+
+    let mut via_acl = Store::memory_with(registry, world).unwrap();
+    acl(
+        &mut via_acl,
+        &format!("set resources[id=render.shaders] {field} {value}"),
+    )
+    .unwrap();
+    assert_eq!(via_acl.current().unwrap().1, via_field);
+    assert_eq!(
+        via_field.resources["render.shaders"]["materials"]["a/b"]["parameters"]["ink"],
+        value
+    );
+}

@@ -70,11 +70,15 @@ fn light_lab_extracts_every_kind_in_authored_order() {
 }
 
 #[test]
-fn packs_without_lights_keep_the_legacy_frame() {
+fn packs_without_directional_lights_keep_the_legacy_sun() {
     for name in ["axiom-town", "fps", "shader-lab", "effects-tour"] {
         let runtime = WorldRuntime::new(pack(name), 1, installed_registry()).unwrap();
         let frame = runtime.render_frame();
-        assert!(frame.scene_lights.is_empty(), "{name}");
+        assert_eq!(
+            frame.scene_lights.len(),
+            usize::from(name == "shader-lab"),
+            "{name}"
+        );
         let packed = lighting::pack(&frame);
         assert!(!packed.authored, "{name}");
         assert_eq!(

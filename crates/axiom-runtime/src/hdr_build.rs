@@ -1257,7 +1257,7 @@ mod tests {
                 mid.into(),
                 crate::shader::PreparedMaterial {
                     shader: sid.into(),
-                    values: [0.0; 4],
+                    values: [0.0; crate::shader::PARAMETER_SLOTS],
                     tint: [1.0; 4],
                     alpha: crate::shader::Alpha::Opaque,
                     cutoff: 0.5,

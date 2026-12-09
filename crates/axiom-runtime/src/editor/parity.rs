@@ -3724,3 +3724,25 @@ fn gauge_fields_and_screen_fade_match_headless_authoring() {
         "ui progressclass gauge length=144 mark=EEEEFF80",
     );
 }
+
+#[test]
+fn material_color_inspector_matches_acl_at_the_parameter_leaf() {
+    let mut world = package("shader-lab");
+    world.resources.get_mut("render.shaders").unwrap()["materials"]["library-toon"]
+        .as_object_mut()
+        .unwrap()
+        .remove("parameters");
+    assert_parity(
+        world,
+        |editor| {
+            editor.open_material("library-toon");
+            let draft = editor.material.as_mut().unwrap();
+            draft.set_parameter("lit_color", serde_json::json!([0.25, 1, 4, 1]));
+            vec![vec![Action::Write {
+                request: Request::Apply { expected_rev: Some(draft.rev), edits: draft.edits() },
+                select: None,
+            }]]
+        },
+        "set resources[id=render.shaders] /materials/library-toon/parameters/lit_color [0.25,1,4,1]",
+    );
+}

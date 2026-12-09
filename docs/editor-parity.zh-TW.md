@@ -121,7 +121,7 @@
 | 新增元件(Component ID 欄位 Load + Stage component,手打 JSON) | 物件原本沒有這個元件:`add ID comp.name {…}`(一併補 capability / 系統);已經有:`set ID comp.name {…}`(覆寫) | 見上方 Add component 列 |
 | Inspector ▸ Remove component | `remove SEL COMPONENT`(只移除物件自己編寫的元件;從 prefab 繼承的回 `not_found` 並說明要改 prefab) | ✅ `remove_component_matches_acl`;`remove_verb_matches_the_op_and_reports_inherited_components` |
 | Prefab inspector | `set prefabs[id=P] comp/field V` | 欄位層級 `set_field` |
-| Material inspector | `set resources[id=render.shaders] materials/ID/param V` | 同上 |
+| Material Inspector 的數值參數與線性 HDR RGBA（Apply / Preview） | `set resources[id=render.shaders] /materials/ID/parameters/NAME VALUE` | 同一個參數葉節點的 `set_field`，可在已有材質中建立選填的參數覆寫。✅ `material_color_inspector_matches_acl_at_the_parameter_leaf`、`material_parameter_leaf_matches_acl_with_missing_override_map` |
 | Resource inspector | `set resources[id=R] field V` | 同上 |
 | Undo / Redo(Ctrl+Z / Ctrl+Y)、History 的 Restore | `undo REV`(新增一筆還原 revision) | 機制相同 |
 | Proposals 核准 / 退回 / rebase | `axiom resolve ID --approve\|--reject [--rebase]` | 同一個 `resolve_proposal` 請求 |

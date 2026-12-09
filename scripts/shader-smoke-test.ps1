@@ -49,10 +49,10 @@ function Set-ShaderSource([string]$Op, [long]$Rev, [string]$Source) {
 
 if (-not $SkipEarlier) { & "$PSScriptRoot/m15-smoke-test.ps1" -Port ($Port + 1) }
 $baseline = Invoke-ShaderAxiom @('--db',$db,'--pack','content/shader-lab','play','--start','--port','0','--smoke-frames','12','--screenshot',"$reportDir/before.png")
-if ($baseline.observation.shader.materials -ne 8) { throw 'Shader lab did not activate' }
+if ($baseline.observation.shader.materials -ne 9) { throw 'Shader lab did not activate' }
 $process = Start-Process -FilePath $exe -ArgumentList ('--db "{0}" play --start --port {1} --smoke-frames 480 --screenshot "{2}"' -f $db,$Port,"$reportDir/after.png") -WindowStyle Hidden -PassThru -RedirectStandardOutput "$reportDir/live.log" -RedirectStandardError "$reportDir/live-errors.log"
 try {
-    $initial = Wait-Shader { param($o) $o.gpu -and $o.shader.materials -eq 8 }
+    $initial = Wait-Shader { param($o) $o.gpu -and $o.shader.materials -eq 9 }
     Assert-BridgeOwner $Port $process.Id
     $invalid = Set-ShaderSource preview $initial.rev "fn surface(s: SurfaceInput) -> vec4<f32> {`nreturn not_a_variable;`n}"
     if ($invalid.ok -or $invalid.diagnostics[0].code -ne 'invalid_shader' -or $invalid.diagnostics[0].path -ne '/resources/render.shaders/shaders/scan/wgsl') { throw 'Invalid WGSL did not yield a scoped diagnostic' }

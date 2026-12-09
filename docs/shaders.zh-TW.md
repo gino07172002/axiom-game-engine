@@ -1,6 +1,6 @@
 # Shader 與材質
 
-雙擊 `Play Shader Lab.cmd`。畫面從左至右展示 Lit、Toon、WGSL 掃描線、Alpha Mask 格柵和半透明外殼，前方的吉祥物示範逐 primitive 材質槽。展示資料位於 `content/shader-lab`。
+雙擊 `Play Shader Lab.cmd`。畫面從左至右展示 Lit、Toon、WGSL 掃描線、Alpha Mask 格柵和半透明外殼，前方的吉祥物示範逐 primitive 材質槽。左上方的方塊用 `library-toon.wgsl` 示範主光分段、藍色點光的分段補光、輪廓光與 HDR 調色。展示資料位於 `content/shader-lab`。
 
 ```powershell
 . .\scripts\env.ps1
@@ -54,7 +54,56 @@ fn surface(s: SurfaceInput) -> vec4<f32> {
 }
 ```
 
-`SurfaceInput` 提供 `base_color`、`world_position`、`normal`、`uv`、`view_direction`、`time`、`diffuse`、`shadow` 和 `params`。`time` 以模擬秒為單位。方塊 UV 是依面法線選取的世界座標投影，網格使用來源 UV。`diffuse` 與 `shadow` 來自第一盞啟用的 `render.light` directional(沒有時是預設太陽,見 [lighting.zh-TW.md](lighting.zh-TW.md))。`params` 是四個 float slots，可用 `{slot,default,min,max}` 定義參數名稱和範圍。WGSL hook 可用輔助函式、常數及條件分支。Axiom 管理 entry point、binding、深度與 alpha 處理。
+### Surface ABI
+
+方塊、匯入三角網格與程序化三角網格共用這個介面。WGSL hook 可用輔助函式、常數及條件分支。Axiom 管理 entry point、binding、深度與 alpha 處理。
+
+| `SurfaceInput` 欄位 | WGSL 型別 | 單位、範圍與來源 |
+|---|---|---|
+| `base_color` | `vec4<f32>` | 線性 RGBA。方塊取 part 顏色，網格取材質、貼圖與貼花結果，兩者都乘上材質 `tint`。 |
+| `world_position` | `vec3<f32>` | 受光位置，世界座標（公尺）。 |
+| `normal` | `vec3<f32>` | 世界空間單位法線，背面反向。 |
+| `uv` | `vec2<f32>` | 網格使用 base texture UV 與其變換。方塊依面法線選擇世界座標投影（公尺）。 |
+| `view_direction` | `vec3<f32>` | 從受光位置指向相機的世界空間單位向量。 |
+| `time` | `f32` | 模擬秒數。 |
+| `diffuse` | `f32` | 舊介面。第一盞打包太陽的 `max(dot(normal, direction), 0)`，範圍 0–1。 |
+| `shadow` | `f32` | 舊介面。方塊取太陽 0 的陰影，網格在未編寫方向光或環境時回傳 1。1 表示受光。 |
+| `params` | `vec4<f32>` | 槽 0–3，沿用原有意義。 |
+| `tangent` | `vec4<f32>` | xyz 為世界空間單位切向量，w 為切線座標系手性（±1）。 |
+| `uv1` | `vec2<f32>` | 網格的第二組 UV，方塊沿用 `uv`。 |
+| `params1` | `vec4<f32>` | 槽 4–7。 |
+| `params2` | `vec4<f32>` | 槽 8–11。 |
+| `params3` | `vec4<f32>` | 槽 12–15。 |
+
+| `AxiomLight` 欄位 | WGSL 型別 | 單位與範圍 |
+|---|---|---|
+| `direction` | `vec3<f32>` | 指向光源的世界空間單位向量。取樣點與光源位置重合時使用 +Y。 |
+| `color` | `vec3<f32>` | 線性 RGB × 光源強度，可大於 1。 |
+| `attenuation` | `f32` | 0–1。局部光為距離衰減乘上 spot 錐角或 area 發光面餘弦，太陽為 1。 |
+| `shadow` | `f32` | 0–1 可見度，1 表示受光。 |
+
+| WGSL 函式 | 輸入與輸出 |
+|---|---|
+| `surface(s: SurfaceInput) -> vec4<f32>` | 內容提供的片段 hook，回傳線性 RGBA。材質的 alpha 模式決定遮罩、混合或不透明輸出。 |
+| `vertex_offset(p: vec3<f32>, n: vec3<f32>, uv: vec2<f32>, time: f32, params: vec4<f32>) -> vec3<f32>` | 選填的頂點 hook。輸入本地位置（公尺）、本地法線、UV、模擬秒數與槽 0–3，回傳本地頂點位置。省略時沿用 `p`。 |
+| `axiom_main_light(p: vec3<f32>) -> AxiomLight` | 世界位置 `p` 的太陽 0（含陰影）。沒有方向光時，使用方塊內建路徑與舊 `diffuse` 共用的預設太陽，方向為 `normalize(vec3(-0.45, 0.85, 0.35))`，線性 RGB 為 `(1.12, 1.0, 0.82)`，取樣預設太陽陰影。原生網格與 `render.toon` 的無燈光相容分支使用 `normalize(vec3(-0.4, 0.8, 0.5))` 和白色強度 0.33。 |
+| `axiom_sun_count() -> u32` | 當前視圖打包的太陽數量，最多 4。沒有方向光時含一盞預設太陽。編輯器 Unlit 視圖的數量為 0。 |
+| `axiom_sun(i: u32, p: vec3<f32>) -> AxiomLight` | 以 0 起算的太陽索引，按編寫順序。只有太陽 0 可取樣陰影。索引超界時所有欄位為 0。 |
+| `axiom_light_count() -> u32` | 當前視圖打包的局部光數，0–32。包含選入預算的 point、spot、area 與 VFX 燈光。 |
+| `axiom_additional_light(i: u32, p: vec3<f32>, n: vec3<f32>) -> AxiomLight` | 以 0 起算的局部光索引，`p` 為世界位置，`n` 為用於陰影偏移的單位法線。區域光使用發光面上距離最近的點。支援 point／spot 陰影。索引超界時所有欄位為 0。 |
+| `axiom_local_light(p: vec3<f32>, n: vec3<f32>) -> vec3<f32>` | 加總所有局部光的線性漫射光，沿用內建 Lambert 與光源半徑 wrap。 |
+| `axiom_local_lights_banded(p: vec3<f32>, n: vec3<f32>, bands: f32, softness: f32) -> vec3<f32>` | 對每盞局部光的 N·L 套用同一個 toon ramp（threshold、wrap 均為 0），乘上光色、衰減與陰影後加總。 |
+| `axiom_toon_ramp(ndl: f32, bands: f32, softness: f32, threshold: f32, wrap: f32) -> f32` | N·L 為 −1–1，`bands` 為 1–8 的整數，`softness` 為 0–1，`threshold` 為 −0.9–0.9，`wrap` 為 0–1。回傳 0–1 分段漫射係數。 |
+| `axiom_toon_terminator(ndl: f32, threshold: f32, wrap: f32) -> f32` | 參數同 ramp。回傳 0–`wrap` 的明暗交界色帶權重。 |
+| `axiom_rim(n: vec3<f32>, view: vec3<f32>, power: f32) -> f32` | 法線與視線為單位向量，`power` 為正指數（內建 toon 用 0.5–16）。回傳 0–1 輪廓光權重。 |
+| `axiom_face_normal(n: vec3<f32>, face_direction: vec3<f32>, blend: f32) -> vec3<f32>` | 兩個世界空間單位向量，以 0–1 混合後正規化。混合向量長度 ≤ 0.0001 時回傳 `n`。 |
+| `axiom_sample_tex0`、`axiom_sample_tex1`、`axiom_sample_tex2`、`axiom_sample_tex3(uv: vec2<f32>) -> vec4<f32>` | 取樣對應的材質貼圖，使用正規化 UV，回傳線性 RGBA。未綁貼圖的槽使用白色。 |
+
+### 材質參數
+
+每個 shader 有 16 個 float 槽。數值使用 `{"slot":4,"default":3,"min":1,"max":8}`，槽索引為 0–15，預設值與範圍必須有限。顏色使用 `{"slot":8,"kind":"color","default":[0.5,1,2,1]}`，連續佔用四槽，起點限 0、4、8、12。RGBA 各分量均為有限線性值 0–16，可表達 HDR。材質用相同名稱及四個數字的陣列覆寫。宣告不可佔用重疊的槽。未宣告的槽填 0，未覆寫的參數使用預設值。
+
+Material Inspector 的 RGBA 欄位與 ACL `set resources[id=render.shaders] /materials/library-toon/parameters/lit_color [0.2,0.9,2,1]` 都走同一筆 `set_field`。舊的四槽標量材質可直接載入。`vertex_offset` 的 `params` 引數維持槽 0–3。
 
 ```powershell
 .\target\debug\axiom.exe discover shader
@@ -81,7 +130,7 @@ $request = @{
 $request | ConvertTo-Json -Depth 12 -Compress | & $axiom @connection rpc
 ```
 
-局部調參可以把 `field` 改成 `/materials/scanner/parameters/frequency`，將 `value` 設成數值。`preview` 檢查 WGSL、引用及參數範圍，錯誤回覆包含穩定路徑和可取得的行列。`apply` 成功後，原生視窗會準備 GPU pipeline 再啟用新 revision。相同 WGSL 的材質變更重用 pipeline。管線建立失敗時，`observe` 的 `requested_rev` 顯示新提交，`rev` 仍指向上一版可用狀態，並回報 `activation_failed`。可用 `undo` 追加修復 revision。
+局部調參可以把 `field` 改成 `/materials/scanner/parameters/frequency`，將 `value` 設成數值。顏色範例使用 `/materials/library-toon/parameters/lit_color` 與四分量陣列。`preview` 檢查 WGSL、引用及參數範圍，錯誤回覆包含穩定路徑和可取得的行列。`apply` 成功後，原生視窗會準備 GPU pipeline 再啟用新 revision。相同 WGSL 的材質變更重用 pipeline。管線建立失敗時，`observe` 的 `requested_rev` 顯示新提交，`rev` 仍指向上一版可用狀態，並回報 `activation_failed`。可用 `undo` 追加修復 revision。
 
 ## 驗證與範圍
 
@@ -96,6 +145,6 @@ pwsh -NoProfile -File .\scripts\shader-smoke-test.ps1   # 需要 PowerShell 7;�
 
 原生驗證以 PowerShell 7 執行。測試包含內容包載入、WGSL 診斷、運行中 shader 替換、故意觸發 GPU 管線錯誤後保留舊畫面，以及 GLB 蒙皮網格套用同一材質介面。會對截圖取樣像素驗證顏色，並重跑 FPS、ADV、RTS 與多相機場景。報告與截圖位於 `artifacts/shader-validation.json` 所列的目錄。
 
-新增的 [Effects Atlas](effects-atlas.zh-TW.md) 提供程序化三角網格、可選 `vertex_offset` 函式、additive／multiply 混合、GPU 粒子，以及場景顏色／深度後處理。`vertex_offset(p:vec3<f32>, n:vec3<f32>, uv:vec2<f32>, time:f32, params:vec4<f32>) -> vec3<f32>` 回傳本地頂點位置；未提供時保持原有幾何。`axiom_local_light(position, normal)` 可取得局部光源的貢獻(編寫的 point / spot / area 燈光與 VFX 光源)。
+新增的 [Effects Atlas](effects-atlas.zh-TW.md) 提供程序化三角網格、可選 `vertex_offset` 函式、additive／multiply 混合、GPU 粒子，以及場景顏色／深度後處理。
 
 GPU 粒子使用引擎內建 compute 管線；自訂材質介面仍不開放任意 compute 或資源 binding。材質節點圖與外部引擎 shader 原始碼匯入尚未支援。自訂程式仍有 16 KiB、16 個使用者函式與 2048 個運算式的上限，且禁止迴圈。透明與網格陰影的上述限制仍適用。

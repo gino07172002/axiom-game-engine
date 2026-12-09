@@ -73,30 +73,35 @@ fn axiom_fog(lit:vec3<f32>,p:vec3<f32>)->vec3<f32> {
  let distance=length(g.eye_time.xyz-p);
  return mix(lit,g.fog.rgb,1.0-exp(-distance*distance*g.fog.w));
 }
-// Point, spot and (approximate) area lights. Area lights use the point of the rect/disk
-// closest to the shaded point plus a one-sided emitter cosine; this is not LTC-accurate.
-fn axiom_lighting(p:vec3<f32>,n:vec3<f32>)->vec3<f32> {
- var color=vec3<f32>(0.0);for(var i=0u;i<min(u32(g.accent.w),32u);i=i+1u) {
-  let light=g.lights[i];let kind=light.direction_kind.w;let axis=light.direction_kind.xyz;
-  var at=light.position_range.xyz;
-  if kind>1.5 {
-   let local=p-at;let right=light.axis.xyz;
-   if kind<2.5 {
-    let up=cross(right,axis);
-    at+=right*clamp(dot(local,right),-light.params.z,light.params.z)+up*clamp(dot(local,up),-light.params.w,light.params.w);
-   } else {
-    let planar=local-axis*dot(local,axis);at+=planar*min(1.0,light.params.z/max(length(planar),0.00001));
-   }
+struct LocalLightSample { delta:vec3<f32>, falloff:f32, ndl:f32, cone:f32 }
+// Area lights use the closest point on the rect/disk and a one-sided emitter cosine.
+fn local_light_sample(light:LocalLight,p:vec3<f32>,n:vec3<f32>)->LocalLightSample {
+ let kind=light.direction_kind.w;let axis=light.direction_kind.xyz;
+ var at=light.position_range.xyz;
+ if kind>1.5 {
+  let local=p-at;let right=light.axis.xyz;
+  if kind<2.5 {
+   let up=cross(right,axis);
+   at+=right*clamp(dot(local,right),-light.params.z,light.params.z)+up*clamp(dot(local,up),-light.params.w,light.params.w);
+  } else {
+   let planar=local-axis*dot(local,axis);at+=planar*min(1.0,light.params.z/max(length(planar),0.00001));
   }
-  let d=at-p;let distance=length(d);let falloff=pow(max(1.0-distance/light.position_range.w,0.0),2.0);
-  let l=normalize(d+vec3<f32>(0.00001));
-  let wrap=clamp(light.axis.w/max(distance,0.0001),0.0,1.0)*select(1.0,0.0,kind>1.5);
-  let ndl=max((dot(n,l)+wrap)/(1.0+wrap),0.0);
-  var cone=1.0;
-  if kind>0.5&&kind<1.5 {cone=smoothstep(light.params.y,light.params.x,dot(-l,axis));}
-  if kind>1.5 {cone=max(dot(-l,axis),0.0);}
+ }
+ let d=at-p;let distance=length(d);let falloff=pow(max(1.0-distance/light.position_range.w,0.0),2.0);
+ let l=normalize(d+vec3<f32>(0.00001));
+ let wrap=clamp(light.axis.w/max(distance,0.0001),0.0,1.0)*select(1.0,0.0,kind>1.5);
+ let ndl=max((dot(n,l)+wrap)/(1.0+wrap),0.0);
+ var cone=1.0;
+ if kind>0.5&&kind<1.5 {cone=smoothstep(light.params.y,light.params.x,dot(-l,axis));}
+ if kind>1.5 {cone=max(dot(-l,axis),0.0);}
+ return LocalLightSample(d,falloff,ndl,cone);
+}
+fn axiom_light_count()->u32 {return min(u32(g.accent.w),32u);}
+fn axiom_lighting(p:vec3<f32>,n:vec3<f32>)->vec3<f32> {
+ var color=vec3<f32>(0.0);for(var i=0u;i<axiom_light_count();i=i+1u) {
+  let light=g.lights[i];let sample=local_light_sample(light,p,n);
   var visible=1.0;
-  if falloff*ndl*cone>0.0 {visible=axiom_local_shadow(light,p,n);}
-  color+=light.color_intensity.rgb*light.color_intensity.w*falloff*ndl*cone*visible;
+  if sample.falloff*sample.ndl*sample.cone>0.0 {visible=axiom_local_shadow(light,p,n);}
+  color+=light.color_intensity.rgb*light.color_intensity.w*sample.falloff*sample.ndl*sample.cone*visible;
  }return color;
 }

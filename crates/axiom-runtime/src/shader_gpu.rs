@@ -72,11 +72,11 @@ fn upload_shader_tex(
     tex.create_view(&Default::default())
 }
 
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniform {
     tint: [f32; 4],
-    params: [f32; 4],
+    params: [f32; shader::PARAMETER_SLOTS],
     alpha: [f32; 4],
 }
 
@@ -884,7 +884,7 @@ mod tests {
             crate::shader::PreparedMaterial {
                 shader: "sa".into(),
                 tint: [1.0; 4],
-                values: [0.0; 4],
+                values: [0.0; crate::shader::PARAMETER_SLOTS],
                 alpha: Alpha::Opaque,
                 cutoff: 0.5,
                 double_sided: None,
@@ -896,7 +896,7 @@ mod tests {
             crate::shader::PreparedMaterial {
                 shader: "sb".into(),
                 tint: [1.0; 4],
-                values: [0.0; 4],
+                values: [0.0; crate::shader::PARAMETER_SLOTS],
                 alpha: Alpha::Opaque,
                 cutoff: 0.5,
                 double_sided: None,
@@ -1019,7 +1019,7 @@ mod tests {
             crate::shader::PreparedMaterial {
                 shader: "b_used_alias".into(),
                 tint: [1.0; 4],
-                values: [0.0; 4],
+                values: [0.0; crate::shader::PARAMETER_SLOTS],
                 alpha: Alpha::Opaque,
                 cutoff: 0.5,
                 double_sided: None,
@@ -1065,7 +1065,7 @@ mod tests {
             crate::shader::PreparedMaterial {
                 shader: "s_act".into(),
                 tint: [1.0; 4],
-                values: [0.0; 4],
+                values: [0.0; crate::shader::PARAMETER_SLOTS],
                 alpha: Alpha::Opaque,
                 cutoff: 0.5,
                 double_sided: None,
@@ -1245,7 +1245,7 @@ mod tests {
             crate::shader::PreparedMaterial {
                 shader: "s_probe".into(),
                 tint: [1.0; 4],
-                values: [0.0; 4],
+                values: [0.0; crate::shader::PARAMETER_SLOTS],
                 alpha: Alpha::Opaque,
                 cutoff: 0.5,
                 double_sided: None,
@@ -1396,7 +1396,7 @@ mod tests {
             crate::shader::PreparedMaterial {
                 shader: "s_tex".into(),
                 tint: [1.0; 4],
-                values: [0.0; 4],
+                values: [0.0; crate::shader::PARAMETER_SLOTS],
                 alpha: Alpha::Opaque,
                 cutoff: 0.5,
                 double_sided: None,

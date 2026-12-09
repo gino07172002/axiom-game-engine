@@ -15,7 +15,8 @@
         * material_surface.tint;
     let result = surface(SurfaceInput(color, v.world, n, uv,
         normalize(g.eye_time.xyz - v.world), g.eye_time.w, max(dot(n, light), 0.0),
-        mesh_shadow(v.world), material_surface.params, vec4<f32>(t_dir, v.tangent.w), v.uv1));
+        mesh_shadow(v.world), material_surface.params, vec4<f32>(t_dir, v.tangent.w), v.uv1,
+        material_surface.params1, material_surface.params2, material_surface.params3));
     let inherit = material_surface.alpha.x < 0.0;
     return surface_alpha(
         result,
