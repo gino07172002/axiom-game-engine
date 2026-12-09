@@ -962,6 +962,17 @@ thread_local! {
     static MODEL_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The authored `animation.controllers` definition of controller `id`.
+fn authored_controller<'a>(state: &'a RuntimeState, id: &str) -> Option<&'a Value> {
+    state
+        .compiled
+        .source
+        .resources
+        .get("animation.controllers")?
+        .get("controllers")?
+        .get(id)
+}
+
 fn load_asset(source: &axiom_animation::authoring::Source) -> Result<Arc<Asset>> {
     #[cfg(test)]
     MODEL_LOADS.with(|loads| loads.set(loads.get() + 1));
@@ -1126,6 +1137,8 @@ impl RuntimeSystem for AnimationSystem {
         Some(self)
     }
     fn step(&mut self, state: &mut RuntimeState, _: &ActionMap) {
+        // Before queued plays, as when the successor started at the end of the last step.
+        self.advance_stage(state);
         for cue in std::mem::take(&mut state.animation_cues.pending) {
             if let Some(player) = self.players.get_mut(&cue.entity) {
                 if let Some(a) = &mut player.animator {
@@ -1248,7 +1261,7 @@ impl RuntimeSystem for AnimationSystem {
         let stage_done = self.stage_cycles();
         self.fire_markers(state);
         if stage_done {
-            self.advance_stage(state);
+            self.successor_due();
         }
         self.publish(state);
         if !state.animation_cues.socket_requests.is_empty() {
@@ -1294,6 +1307,16 @@ impl RuntimeSystem for AnimationSystem {
             fired: self.fired,
             emit_fault: self.emit_fault.clone(),
             finished: state.animation_cues.finished.iter().cloned().collect(),
+            sockets: state
+                .animation_cues
+                .sockets
+                .iter()
+                .map(|((entity, bone), matrix)| SavedSocket {
+                    entity: entity.clone(),
+                    bone: bone.clone(),
+                    matrix: *matrix,
+                })
+                .collect(),
             stage: self.choreo.save(),
             picks: self.parts.save(),
             pending: state.animation_cues.pending.clone(),
@@ -1327,6 +1350,25 @@ impl RuntimeSystem for AnimationSystem {
             .into_iter()
             .filter(|id| self.players.contains_key(id))
             .collect();
+        for socket in saved.sockets {
+            ensure!(
+                socket.matrix.is_finite()
+                    && state
+                        .animation_cues
+                        .socket_requests
+                        .get(&socket.entity)
+                        .is_some_and(|bones| bones.contains(&socket.bone)),
+                "invalid checkpoint animation socket"
+            );
+            ensure!(
+                state
+                    .animation_cues
+                    .sockets
+                    .insert((socket.entity, socket.bone), socket.matrix)
+                    .is_none(),
+                "duplicate checkpoint animation socket"
+            );
+        }
         self.choreo.load(saved.stage.as_ref())?;
         self.parts.load(saved.picks.as_ref())?;
         state.animation_cues.pending = saved.pending;
@@ -1353,6 +1395,13 @@ impl RuntimeSystem for AnimationSystem {
         Some((|| {
             if action == "stage" {
                 return self.start_stage(state, choreo::stage_arg(args)?);
+            }
+            if action == "stage_speed" {
+                return Ok(self.set_stage_speed(state, choreo::stage_speed_arg(args)?));
+            }
+            if action == "stage_stop" {
+                choreo::stage_stop_args(args)?;
+                return Ok(self.stop_stage());
             }
             if action == "pick" {
                 return self.pick_command(state, args);
@@ -1398,6 +1447,8 @@ impl RuntimeSystem for AnimationSystem {
         }
         Some(match action {
             "stage" => choreo::stage_arg(args).and_then(|s| self.stage_plan(state, s).map(drop)),
+            "stage_speed" => choreo::stage_speed_arg(args).map(drop),
+            "stage_stop" => choreo::stage_stop_args(args),
             "pick" => Ok(()),
             "inspect" => args
                 .get("entity")
@@ -1502,7 +1553,27 @@ impl RuntimeSystem for AnimationSystem {
                 p.evaluate(0., suppressed)?;
             }
         }
-        self.choreo.transfer(&old.choreo);
+        let (state_before, state_after) = (previous, &*next);
+        self.choreo.transfer(&old.choreo, |id| {
+            let (Some(p), Some(previous)) = (self.players.get(id), old.players.get(id)) else {
+                return false;
+            };
+            p.asset.key == previous.asset.key
+                && p.source.key == previous.source.key
+                && p.config.retarget == previous.config.retarget
+                && p.playhead() == previous.playhead()
+                && p.playing == previous.playing
+                && p.looping == previous.looping
+                && p.speed == previous.speed
+                && p.ramp == previous.ramp
+                && p.animator.as_ref().map(|a| &a.id) == previous.animator.as_ref().map(|a| &a.id)
+                // An edited controller graph (e.g. a motion's authored speed) can change how
+                // fast the stage progresses, so a live stage speed does not carry over it.
+                && p.animator.as_ref().is_none_or(|a| {
+                    authored_controller(state_before, &a.id)
+                        == authored_controller(state_after, &a.id)
+                })
+        });
         self.parts.transfer(&old.parts);
         self.publish(next);
         Ok(())
@@ -1577,7 +1648,7 @@ impl RuntimeSystem for AnimationSystem {
         if let Some(f) = &self.emit_fault {
             out["emit_fault"] = json!(f);
         }
-        if let Some(stage) = self.choreo.metrics() {
+        if let Some(stage) = self.choreo.metrics(&self.players) {
             out["stage"] = stage;
         }
         if let Some(pick) = self.parts.metrics() {
@@ -2138,6 +2209,14 @@ struct SavedController {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SavedSocket {
+    entity: String,
+    bone: String,
+    matrix: Mat4,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SavedAnimation {
     players: BTreeMap<String, SavedPlayer>,
     #[serde(default)]
@@ -2147,6 +2226,9 @@ struct SavedAnimation {
     /// Entities whose one-shot clip had finished (FSM `clip_finished` reads it first).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     finished: Vec<String>,
+    /// Last sampled sockets, which VFX can read before the next animation step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sockets: Vec<SavedSocket>,
     /// `animation.choreography` state (worlds with stages; absent in older checkpoints).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stage: Option<choreo::SavedStage>,
