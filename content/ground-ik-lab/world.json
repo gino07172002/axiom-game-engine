@@ -1,0 +1,48 @@
+{
+  "schema_version": 2,
+  "id": "ground-ik-lab",
+  "title": "Ground IK Lab",
+  "capabilities": {"animation":1,"core":1,"render":1,"save":1},
+  "systems": ["animation.evaluate"],
+  "entities": [
+    {"id":"puppet","label":"Grounded puppet","components":{
+      "core.transform":{"position":[0,0.65,0]},
+      "animation.player":{"asset":"puppet","clip":"sway","ik":{
+        "arm":{"root":"upper.L","middle":"fore.L","end":"hand.L","target":[0.37,1.07,0.19],"pole":[0,0,1],"aim_only":true,"socket":{"entity":"target"}}
+      }},
+      "animation.ground_ik":{
+        "hips":"root","floor_y":0.16,"smoothing":0.12,
+        "contacts":[{"bone":"foot.L","radius":0.04},{"bone":"foot.R","radius":0.04}],
+        "chains":{
+          "left":{"root":"thigh.L","middle":"shin.L","end":"foot.L","foot_height":0.04,"snap_above":0.20},
+          "right":{"root":"thigh.R","middle":"shin.R","end":"foot.R","foot_height":0.04,"snap_above":0.20}
+        }
+      },
+      "animation.spring":{"chains":{"ponytail":{"root":"hair.0","gravity":[0,-1.5,0]}}}
+    }},
+    {"id":"target","label":"Aim socket","components":{
+      "core.transform":{"position":[0.37,1.72,0.19],"scale":[0.105,0.105,0.105]},
+      "render.mesh":{"parts":[{"color":[1,0.77,0.16]}]}
+    }},
+    {"id":"stage/platform","label":"Raised floor at Y = 0.81 m","components":{
+      "core.transform":{"position":[0,0.72,0],"scale":[1.7,0.18,1.35]},
+      "render.mesh":{"parts":[{"color":[0.31,0.58,0.58],"grid":true}]}
+    }},
+    {"id":"stage/support","label":"Platform support","components":{
+      "core.transform":{"position":[0,0.32,0],"scale":[1.45,0.64,1.10]},
+      "render.mesh":{"parts":[{"color":[0.23,0.32,0.36]}]}
+    }},
+    {"id":"stage/floor","label":"Base floor","components":{
+      "core.transform":{"position":[0,-0.05,0],"scale":[6,0.1,6]},
+      "render.mesh":{"parts":[{"color":[0.18,0.22,0.26],"grid":true}]}
+    }},
+    {"id":"camera","label":"Camera","components":{
+      "core.transform":{"position":[2.0,1.9,3.0],"rotation":[-0.0698,0.3016,0.0221,0.9506]},
+      "render.camera":{"projection":{"kind":"perspective","fov_degrees":40},"near":0.05,"far":40,"viewport":[0,0,1,1],"active":true}
+    }}
+  ],
+  "resources":{
+    "animation.library":{"assets":{"puppet":{"path":"puppet.glb"}}},
+    "render.settings":{"accent":[1,0.64,0.22],"shadow_extent":6}
+  }
+}

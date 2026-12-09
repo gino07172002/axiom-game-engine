@@ -161,6 +161,7 @@ pub fn create(model: &Path, source: Option<&Path>, output: &Path) -> Result<serd
         weight: 0.,
         end_rotation: None,
         socket: None,
+        aim_only: false,
     };
     let initial = source_asset
         .as_ref()

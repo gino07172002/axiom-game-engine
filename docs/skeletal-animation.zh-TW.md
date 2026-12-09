@@ -42,6 +42,8 @@ Twist 使用 driver 參考姿勢下的本地單位軸，將 swing 與 twist 分�
 
 IK 使用 `root`／`middle`／`end`、模型空間 `target`、控制彎曲平面的 `pole`、`weight` 及可選的 `end_rotation`。超出長度時會縮至可達範圍，回報 `reachable` 和以公尺表示的 `residual`。雙骨解算要求參與骨骼使用正的均勻縮放。允許肢體鏈中間有 twist 骨。
 
+`animation.player.ik.ID.aim_only: true` 讓兩段沿目標方向伸直，保留各段骨長，即使目標近於鏈的總長也一樣。此模式的方向不受 `pole` 控制，`weight` 仍控制和原姿勢的混合。接近的目標可以已對準，但端點仍有距離，因此 `reachable` 為 false，`residual` 仍回報端點到目標的距離。固定目標和 socket 都能使用這個模式。
+
 ```powershell
 .\target\debug\axiom.exe discover animation
 .\target\debug\axiom.exe schema animation.player
@@ -127,9 +129,9 @@ ACL:`animctl C create|remove`、`animctl C state add|remove|rename|set ..`、`an
 .\target\debug\axiom.exe --db data/character-lab.sqlite --pack content/character-lab play --start
 ```
 
-## 次級運動:彈簧骨、IK socket、look-at(W2b)
+## 次級運動與接地
 
-三者都在 `animation.evaluate` 的 120 Hz 固定步內、IK 之後、蒙皮之前執行,順序:片段 / 控制器 → retarget → 淡入 → 骨骼覆寫 → twist → 雙骨 IK → **look-at** → **彈簧骨** → 蒙皮。純計算在 `axiom-animation/src/rig.rs`,runtime 整合在 `axiom-runtime/src/animation/rig.rs`。
+這些約束在 `animation.evaluate` 的 120 Hz 固定步內求值。片段／控制器 → retarget → 淡入 → 骨骼覆寫 → twist → 雙骨 IK → **接地** → **look-at** → **彈簧骨** → 接地改變姿勢時再解一次 **aim-only IK** → 蒙皮。接地鏈按 ID 排序。肢體著地後，端點的祖先骨骼會受保護，包括肢體根骨以上的骨骼。會轉動受保護骨骼的後續接地鏈、look-at、彈簧鏈和 aim-only 再求解會讓出控制。讓出的彈簧鏈會依當步姿勢重置模擬點，look-at 角度歸零。未受限制的 aim-only 再求解沿用原本的混合起點，部分權重只套用一次。啟用接地時，有效的雙骨 IK 也會保護其驅動骨骼免受彈簧影響。有效的 aim-only IK 在未啟用接地時也享有相同優先權。
 
 - **彈簧骨 `animation.spring`**(元件,需同一實體有 `animation.player`):`chains:{ID:{root, tip?, stiffness, drag, gravity, radius, colliders?, enabled}}`、`colliders:{ID:{bone, offset, tail?, radius}}`(沒有 `tail` = 球,有 = 膠囊,都在骨骼局部座標)、`reset_distance`、`debug`。鏈從 `root` 沿唯一子骨往下(遇到葉骨或分岔停止),或到 `tip`;每根骨(除了尾端)被轉向,讓它的子骨跟著一個模擬點。模擬點在世界座標(實體移動、轉身會甩動),每步:慣性 `(現在 − 上一步) × (1 − drag)`、往動畫方向拉回 `stiffness × dt`、`gravity × dt`(VRM 式單位:每秒位移,不是加速度),再約束回骨長並推出碰撞體(半徑 = 碰撞體 + 鏈的 `radius`)。碰撞體讀「彈簧之前」的姿勢。上限:每實體 8 條鏈、每鏈 32 根骨、合計 64 段、16 個碰撞體;鏈不能共用或巢狀(一條鏈的骨是另一條鏈 root 的祖先)— 建置時明確錯誤並指出 `/entities/@ID/components/animation.spring`。
 - **重置規則**:第一次求值從實體目前位置的動畫姿勢開始(世界座標,沒有速度);模擬點離動畫位置超過 `reset_distance`(預設 1 m,傳送 / 場景切換)時,該點回到動畫位置、速度歸零;熱重載(編輯中修改世界)時 `animation.spring` / `animation.look_at` 內容沒變(只切換 `debug` 也算沒變)就延續模擬,改了就從動畫姿勢重新開始;只有旋轉、移動距離小於 `reset_distance` 的瞬間轉身不會重置(會甩動);暫停播放(`playing:false`)時彈簧照常模擬。
@@ -137,7 +139,7 @@ ACL:`animctl C create|remove`、`animctl C state add|remove|rename|set ..`、`an
 - **look-at `animation.look_at`**:`chains:{ID:{bones:[{bone, weight}], target, forward, up, max_yaw, max_pitch, weight, smoothing, enabled}}`。`bones` 由父到子(例如 neck 0.35、head 0.65,權重合計 ≤ 1,每根必須是前一根的子孫);以最後一根的 `forward`(靜止姿勢的模型座標,預設 +Z)量 yaw(繞它的 up)與 pitch(繞它的 right),相對動畫姿勢的朝向夾住在 `max_yaw` / `max_pitch`(度)內,乘上 `weight`,再以 `smoothing` 秒的指數平滑逼近;整個轉動(先繞 right 抬頭、再繞 up 轉頭,不產生 roll)依累積權重以 slerp 分給每根骨,權重合計 1 時整條鏈的總轉動精確等於目標。ACL `bones=neck:0.4,head:0.6`;全部不寫權重 = 平均分配;只有 `:` 後面是數字才算權重(`mixamorig:Head` 是骨名)。`target`:`{kind:camera}`(第一個啟用的 active 相機)、`{kind:entity, entity, bone?, offset?}`、`{kind:point, position}`(世界座標)。目標消失(實體停用)時平滑回到動畫姿勢。眼睛這種兄弟骨請各自做一條鏈(每實體最多 4 條、每條 4 根骨)。yaw / pitch 從最後一根骨量一次再分給各骨,脖子轉動造成的頭部位移不另外修正(近似);目標跨過正後方時 yaw 會從 +max_yaw 跳到 −max_yaw(平滑後頭會繞遠路轉回)。實體縮放為 0 等退化 transform 時目標視為不存在。
 - **跨實體順序(確定性)**:每個固定步開始時,先對**所有**播放器解析目標(IK socket、look-at 的實體 / 骨骼 / 相機),再依序推進。目標實體的 transform 用這一步的值,骨骼姿勢用**上一步結束時**的姿勢,所以骨骼目標固定落後一步(1/120 s),結果與實體求值順序無關(`tests/rig.rs::the_hand_follows_the_other_puppets_hand_one_step_late` 精確驗證)。
 - **確定性與存檔**:彈簧鏈尾端點、look-at 角度與 socket 解析點在 `metrics.animation.players.ID.rig`(只有用到時才出現,所以既有世界的 `state_hash` 不變),同一 scenario 重播雜湊一致。Checkpoint 的 `systems.animation.evaluate.players.ID.rig` 保存每段模擬點(現在 / 上一步)、look-at 角度與目標、socket 解析點與實體矩陣,讀檔後逐步相同;內容有 rig 但存檔沒有(舊存檔)、或鏈不一致時明確拒絕。
-- **配置**:彈簧與 look-at 用重複使用的緩衝區,穩定步進 0 次配置(`tests/rig.rs::springs_and_look_at_do_not_allocate_while_stepping` 用計數配置器量 240 步);IK 解算本身仍沿用既有會配置的路徑。
+- **配置**:彈簧與 look-at 用重複使用的緩衝區,穩定步進 0 次配置(`tests/rig.rs::springs_and_look_at_do_not_allocate_while_stepping` 用計數配置器量 240 步);一般雙骨 IK 沿用原本的解算路徑。
 - **Debug 繪製**:元件 `debug:true` 時場景畫出彈簧關節(青)、碰撞體(洋紅,球 / 膠囊兩端各一個方塊)、look-at 的面向射線與目標(黃);Play 與遊戲畫面都看得到。
 - **編寫**:ACL `rig SEL spring|collider|look ID key=value..`、`rig SEL spring|collider|look ID remove`、`rig SEL ik ID socket=ENTITY[:BONE] [offset=x,y,z] | socket=none`、`rig SEL debug on|off`(`ops::rig_edit`);編輯器 `rig.edit` 取同樣的參數作用在選取上;Inspector 的 `animation.spring` / `animation.look_at` 表單由登錄的 schema 產生。
 
@@ -147,3 +149,32 @@ ACL:`animctl C create|remove`、`animctl C state add|remove|rename|set ..`、`an
 ```
 
 示範內容包 `content/rig-lab`:`scripts/build-rig-lab.py`(只用 Python 標準函式庫,輸出固定)產生的程序化人偶 `puppet.glb`(馬尾 6 根骨、雙骨手臂、脖子與頭)。A 左右擺動,馬尾甩動並撞到頭與背的碰撞體,頭看著相機;B 的右手 IK 綁在 A 的左手(牽手),頭看著 A 的頭。
+
+### 接地 IK `animation.ground_ik`
+
+在有 `animation.player` 的實體上加入元件。水平接地平面高度是 **實體的世界 Y 加上 `floor_y`**，包含父實體帶來的位移。平面由內容指定，求解時只用這個高度。接觸球半徑、肢端高度與所有垂直距離都用世界公尺。
+
+```json
+{
+  "hips": "root",
+  "floor_y": 0.16,
+  "contacts": [{"bone":"foot.L","radius":0.04}],
+  "chains": {
+    "left": {"root":"thigh.L","middle":"shin.L","end":"foot.L","foot_height":0.04}
+  },
+  "max_pelvis_shift": 0.35,
+  "max_float_snap": 0.45,
+  "smoothing": 0.12
+}
+```
+
+- 以最低的接觸球底端計算地面淨空。穿入時沿世界 Y 抬起 `hips`，懸空距離在 `max_float_snap` 內則降低。位移受 `max_pelvis_shift` 限制，`smoothing` 是指數平滑的時間常數（秒），設 0 會立即調整。每個實體最多 16 個接觸球。
+- 接著用解析雙骨 IK 將肢端移到平面上方 `foot_height`，保留原先的世界 XZ 目標。中間骨離地至少 `min_middle_y` 才會解算。肢端在 `snap_above` 距離內時會逐漸接手，`prevent_penetration` 開啟時也會修正低於目標高度的姿勢。用 `pole_offset` 指定彎曲方向，向量用靜止模型座標表示並跟隨髖骨轉動。每個實體最多 8 條鏈，各鏈支援 `weight` 與 `enabled`。
+- 寫入時用執行期同一個編譯檢查(骨骼名稱與鏈的父子結構)驗證接地設定,只拒絕**這次寫入新造成**的錯誤:前一版(同一世界、同一模型)沒缺的骨骼名稱,或前一版能編譯、這次不能的鏈結構;舊內容原本就有的錯誤不會擋住修正或調參。整個世界匯入成不同的世界 ID 時不沿用舊世界的豁免。只調參數、不改骨骼綁定的寫入不讀模型。模型或匯入選項變更時重新檢查該實體的接地綁定。若已儲存的修訂在執行時無法解析接地綁定，該實體暫停接地，其他動畫照常執行。可在 `observe` 的播放器 `rig.ground_ik.fault` 找到原因，並提交修訂修正。
+- `observe` 的播放器 `rig.ground_ik` 回報 `pelvis_shift`、`active_chains` 及位移前的 `min_clearance`（公尺）。接地阻止 aim-only 再求解時，該 IK 的 `applied_weight` 為零，`residual` 以最後的端點位置計算。暫停片段時仍會接地。Checkpoint 保存平滑位移，缺少對應狀態時拒絕載入。熱重載以延續的即時變換重新求值。元件定義相同會沿用位移，定義變更時重新開始。
+
+`content/ground-ik-lab` 示範高台上的雙腳著地、手臂朝向標記與馬尾彈簧。實體 Y 為 0.65 m，`floor_y` 為 0.16 m，高台表面位於世界 Y = 0.81 m。人偶資產可用 `python scripts/build-rig-lab.py --ground` 重建。
+
+```powershell
+.\target\debug\axiom.exe --db target/ground-ik-lab.sqlite --pack content/ground-ik-lab play --start
+```

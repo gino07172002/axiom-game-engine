@@ -3,7 +3,7 @@ pub mod gltf;
 pub mod pmx;
 use crate::*;
 use std::path::{Path, PathBuf};
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ImportOptions {
     pub coordinates: Option<coordinates::Coordinates>,
