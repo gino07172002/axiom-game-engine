@@ -1,17 +1,27 @@
 //! Runtime services that native systems outside `axiom-runtime` use (plugin SDK):
-//! animation playback through `RuntimeState`, on `content/character-lab`.
-use axiom_core::{gameplay::RuntimeCommand, ContentPackage, World};
+//! real content plus an external command handler that queues more work.
+use anyhow::Result;
+use axiom_core::{gameplay::RuntimeCommand, ContentPackage, SystemDescriptor, World};
 use axiom_runtime::animation::PlayOptions;
-use axiom_runtime::world::{ActionMap, WorldRuntime};
-use serde_json::json;
+use axiom_runtime::world::{
+    ActionMap, Plugin, PointerKind, RuntimeRegistry, RuntimeState, RuntimeSystem, WorldRuntime,
+};
+use serde_json::{json, Value};
+use std::{any::Any, path::Path};
 
-fn world() -> World {
+fn package(name: &str) -> World {
     ContentPackage::load(
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/character-lab"),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../content")
+            .join(name),
         &axiom_runtime::installed_registry().authoring,
     )
     .unwrap()
     .world
+}
+
+fn world() -> World {
+    package("character-lab")
 }
 
 fn lab() -> WorldRuntime {
@@ -134,4 +144,317 @@ fn an_animation_play_command_supersedes_an_older_queued_play() {
     .unwrap();
     r.step(&ActionMap::default());
     assert_eq!(clip(&r, "face"), "pulse");
+}
+
+#[test]
+fn audio_cues_list_and_emit_prepared_sounds_at_the_current_tick() {
+    let mut r = WorldRuntime::new(
+        package("axiom-town"),
+        1,
+        axiom_runtime::installed_registry(),
+    )
+    .unwrap();
+    assert_eq!(r.state.audio_cues().collect::<Vec<_>>(), ["chime", "pop"]);
+    r.step(&ActionMap::default());
+    let before = r.observation().metrics["audio"]["emitted"]
+        .as_u64()
+        .unwrap();
+    assert!(r
+        .state
+        .emit_audio("typo")
+        .unwrap_err()
+        .to_string()
+        .contains("typo"));
+    r.state.emit_audio("chime").unwrap();
+    let observation = r.observation();
+    assert_eq!(observation.metrics["audio"]["emitted"], before + 1);
+    assert_eq!(
+        observation.metrics["audio"]["recent"][0],
+        json!({"cue":"chime","seq":before + 1,"tick":observation.tick})
+    );
+}
+
+fn call(capability: &str, action: &str, args: Value) -> RuntimeCommand {
+    RuntimeCommand::Call {
+        capability: capability.into(),
+        action: action.into(),
+        args,
+    }
+}
+
+fn queue_play(r: &mut WorldRuntime, args: Value) -> Result<()> {
+    r.state.queue_call("animation", "play", args)
+}
+
+#[test]
+fn a_queued_animation_action_dispatches_at_the_end_of_the_step() {
+    let empty = WorldRuntime::new(World::empty("empty"), 1, RuntimeRegistry::core()).unwrap();
+    assert!(empty.state.gameplay.is_none());
+    assert_eq!(
+        empty.observation().metrics["queued_calls"],
+        json!({"run":0,"failed":0,"dropped":0,"fault":null})
+    );
+    let mut r = lab();
+    queue_play(&mut r, json!({"entity":"face","clip":"pulse_cubic"})).unwrap();
+    r.screen_pointer(PointerKind::Move, [0.5, 0.5], 1.6, false)
+        .unwrap();
+    assert_eq!(r.observation().metrics["queued_calls"]["run"], 0);
+    r.step(&ActionMap::default());
+    assert_eq!(r.observation().metrics["queued_calls"]["run"], 1);
+    r.step(&ActionMap::default());
+    assert_eq!(clip(&r, "face"), "pulse_cubic");
+    assert_eq!(r.observation().metrics["queued_calls"]["run"], 1);
+}
+
+#[test]
+fn a_call_queued_before_a_reload_runs_in_the_reloaded_world() {
+    let mut r = lab();
+    queue_play(&mut r, json!({"entity":"face","clip":"pulse_cubic"})).unwrap();
+    let mut w = world();
+    w.title = "Reloaded lab".into();
+    r.reconcile(w, 2).unwrap();
+    r.step(&ActionMap::default());
+    assert_eq!(r.observation().metrics["queued_calls"]["run"], 1);
+    r.step(&ActionMap::default());
+    assert_eq!(clip(&r, "face"), "pulse_cubic");
+}
+
+#[test]
+fn queue_call_rejects_unknown_or_disabled_capabilities_and_unknown_actions() {
+    let mut r = lab();
+    for capability in ["missing", "camera"] {
+        assert!(r
+            .state
+            .queue_call(capability, "override", json!({}))
+            .unwrap_err()
+            .to_string()
+            .contains("not enabled"));
+    }
+    let error = r
+        .state
+        .queue_call("animation", "missing", json!({}))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("animation.missing"));
+    r.step(&ActionMap::default());
+    assert_eq!(r.observation().metrics["queued_calls"]["run"], 0);
+}
+
+#[test]
+fn queue_call_rejects_the_sixty_fifth_request_and_recovers_after_the_step() {
+    let mut r = lab();
+    let play = json!({"entity":"face","clip":"pulse"});
+    for _ in 0..64 {
+        queue_play(&mut r, play.clone()).unwrap();
+    }
+    assert_eq!(
+        queue_play(&mut r, play.clone()).unwrap_err().to_string(),
+        "call queue full"
+    );
+    r.step(&ActionMap::default());
+    assert_eq!(r.observation().metrics["queued_calls"]["run"], 64);
+    queue_play(&mut r, play).unwrap();
+    r.step(&ActionMap::default());
+    assert_eq!(r.observation().metrics["queued_calls"]["run"], 65);
+}
+
+#[test]
+fn a_queued_call_with_invalid_args_is_counted_and_the_batch_and_queue_continue() {
+    let mut r = lab();
+    let invalid = json!({"entity":"face","clip":"pulse","speed":"fast"});
+    let schema_error = r
+        .command(&call("animation", "play", invalid.clone()))
+        .unwrap_err();
+    queue_play(&mut r, invalid).unwrap();
+    queue_play(&mut r, json!({"entity":"face","clip":"pulse_cubic"})).unwrap();
+    r.command(&RuntimeCommand::Batch {
+        commands: vec![
+            call("animation", "play", json!({"entity":"face","clip":"pulse"})),
+            call(
+                "animation",
+                "play",
+                json!({"entity":"face2","clip":"pulse_cubic"}),
+            ),
+        ],
+    })
+    .unwrap();
+    assert_eq!(
+        r.observation().metrics["queued_calls"],
+        json!({"run":1,"failed":1,"dropped":0,"fault":format!("animation.play: {schema_error:#}")})
+    );
+    r.step(&ActionMap::default());
+    assert_eq!(clip(&r, "face"), "pulse_cubic");
+    assert_eq!(clip(&r, "face2"), "pulse_cubic");
+}
+
+#[derive(Default)]
+struct Recorder(Vec<String>);
+
+#[derive(serde::Deserialize)]
+struct Record {
+    label: String,
+    hops: u32,
+}
+
+impl RuntimeSystem for Recorder {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn step(&mut self, _: &mut RuntimeState, _: &ActionMap) {}
+    fn command(
+        &mut self,
+        state: &mut RuntimeState,
+        capability: &str,
+        action: &str,
+        args: &Value,
+    ) -> Option<Result<Value>> {
+        if (capability, action) != ("recorder", "record") {
+            return None;
+        }
+        let mut record = || -> Result<Value> {
+            let Record { label, hops } = serde_json::from_value(args.clone())?;
+            if hops > 0 {
+                state.queue_call(
+                    "recorder",
+                    "record",
+                    json!({"label":format!("{label}."),"hops":hops - 1}),
+                )?;
+            }
+            self.0.push(label);
+            Ok(Value::Null)
+        };
+        Some(record())
+    }
+}
+
+struct RecorderPlugin;
+
+impl Plugin for RecorderPlugin {
+    fn id(&self) -> &str {
+        "test.recorder"
+    }
+    fn register(&self, registry: &mut RuntimeRegistry) {
+        registry.authoring.capabilities.insert("recorder".into(), 1);
+        registry
+            .authoring
+            .action("recorder.record", "recorder", json!({}), |v| {
+                serde_json::from_value::<Record>(v.clone())?;
+                Ok(())
+            });
+        registry.authoring.systems.insert(
+            "recorder.step".into(),
+            SystemDescriptor {
+                id: "recorder.step".into(),
+                capability: "recorder".into(),
+                phase: 10,
+                after: vec![],
+                reads: vec![],
+                writes: vec![],
+            },
+        );
+        registry.factories.insert("recorder.step".into(), |_| {
+            Ok(Box::new(Recorder::default()))
+        });
+    }
+}
+
+#[test]
+fn binding_and_rule_calls_share_the_outer_batches_four_rounds_with_plugin_calls() {
+    let mut w = World::empty("recorder");
+    w.capabilities
+        .extend([("recorder".into(), 1), ("behavior".into(), 1)]);
+    w.systems = vec!["behavior.execute".into(), "recorder.step".into()];
+    w.resources.insert("behavior.program".into(), json!({
+        "events":{"start":{"fields":{}}},
+        "rules":[{"id":"record","event":"start","actions":[
+            {"kind":"call","capability":"recorder","action":"record","args":{"label":"rule","hops":1}}
+        ]}]
+    }));
+    w.resources.insert("runtime.bindings".into(), json!({"events":[{"event":"start","calls":[
+        {"kind":"call","capability":"recorder","action":"record","args":{"label":"bound","hops":5}}
+    ]}]}));
+    let mut r = WorldRuntime::new(w, 1, RuntimeRegistry::core().with(RecorderPlugin)).unwrap();
+    r.command(&RuntimeCommand::Batch {
+        commands: vec![
+            RuntimeCommand::Emit {
+                event: "start".into(),
+                fields: Default::default(),
+            },
+            call("recorder", "record", json!({"label":"marker","hops":0})),
+        ],
+    })
+    .unwrap();
+    let recorded = |r: &WorldRuntime| r.system::<Recorder>().unwrap().0.clone();
+    let expected = [
+        "bound",
+        "marker",
+        "bound.",
+        "rule",
+        "bound..",
+        "rule.",
+        "bound...",
+        "bound....",
+    ];
+    assert_eq!(recorded(&r), expected);
+    let metrics = r.observation().metrics;
+    assert_eq!(metrics["calls"]["run"], 1);
+    let stats = &metrics["queued_calls"];
+    assert_eq!(stats["run"], 5);
+    assert_eq!(stats["failed"], 0);
+    assert_eq!(stats["dropped"], 1);
+    assert!(stats["fault"].as_str().unwrap().contains("4 rounds"));
+    r.step(&ActionMap::default());
+    assert_eq!(recorded(&r), expected, "the excess work was discarded");
+}
+
+#[test]
+fn checkpoint_rejects_pending_calls_and_succeeds_after_the_step() {
+    let mut w = world();
+    w.capabilities.insert("save".into(), 1);
+    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    queue_play(&mut r, json!({"entity":"face","clip":"pulse_cubic"})).unwrap();
+    assert!(r
+        .checkpoint()
+        .unwrap_err()
+        .to_string()
+        .contains("pending plugin calls"));
+    r.step(&ActionMap::default());
+    let checkpoint = r.checkpoint().unwrap();
+    r.restore_checkpoint(&checkpoint).unwrap();
+    r.step(&ActionMap::default());
+    assert_eq!(clip(&r, "face"), "pulse_cubic");
+}
+
+#[test]
+fn entities_tagged_yields_the_matching_entity_ids_from_a_package() {
+    let r = WorldRuntime::new(package("adv"), 1, axiom_runtime::installed_registry()).unwrap();
+    assert_eq!(
+        r.state.entities_tagged("character").collect::<Vec<_>>(),
+        ["character/cen", "character/luo"]
+    );
+    assert_eq!(
+        r.state.entities_tagged("investigate").collect::<Vec<_>>(),
+        ["workbench"]
+    );
+    assert_eq!(r.state.entities_tagged("missing").next(), None);
+}
+
+#[test]
+fn discover_lists_the_plugin_services() {
+    let registry = axiom_runtime::installed_registry().authoring;
+    let help = registry.schema(Some("plugin_services")).unwrap();
+    let services = help["services"].as_object().unwrap();
+    for name in [
+        "play_animation",
+        "animation_clips",
+        "animation_finished",
+        "emit_audio",
+        "audio_cues",
+        "queue_call",
+        "entities_tagged",
+        "tagged_parts",
+        "random_u64",
+        "random_f32",
+    ] {
+        assert!(services.contains_key(name), "missing service {name}");
+    }
 }

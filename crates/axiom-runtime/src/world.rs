@@ -4,15 +4,26 @@ use crate::{
     ui::{Action, UiState},
 };
 use anyhow::{ensure, Context, Result};
+use axiom_core::gameplay::RuntimeCommand;
 use axiom_core::*;
 use glam::{Mat4, Quat, Vec3};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
     any::Any,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
 };
 pub const FIXED_DT: f32 = 1.0 / 120.0;
+const MAX_PLUGIN_CALLS: usize = 64;
+const CALL_ROUNDS: usize = 4;
+
+#[derive(Clone, Default, Serialize)]
+struct QueuedCallStats {
+    run: u64,
+    failed: u64,
+    dropped: u64,
+    fault: Option<String>,
+}
 /// Error context of a `batch` command that failed after its first `applied` items applied
 /// (they stay applied; the error's diagnostic code is `batch_partial`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +157,10 @@ pub struct RuntimeState {
     pub(crate) next_generation: u64,
     pub(crate) animation_cues: crate::animation::AnimationCues,
     pub(crate) audio: crate::audio::Events,
+    queued_calls: VecDeque<RuntimeCommand>,
+    /// Accepted calls since the last scheduling point, including earlier rounds.
+    queued_call_count: usize,
+    queued_call_stats: QueuedCallStats,
     pub events: crate::events::Events,
     pub contexts: Option<crate::input::Contexts>,
     pub combat: Option<crate::combat::Combat>,
@@ -165,6 +180,43 @@ pub struct RngSettings {
     pub seed: u64,
 }
 impl RuntimeState {
+    /// Emits a prepared one-shot cue at the current tick.
+    pub fn emit_audio(&mut self, cue: &str) -> Result<()> {
+        ensure!(
+            self.audio.waves.contains_key(cue),
+            "unknown audio cue {cue}"
+        );
+        self.audio.emit(self.tick, cue);
+        Ok(())
+    }
+    /// The cue IDs prepared by `audio.events` for this world.
+    pub fn audio_cues(&self) -> impl Iterator<Item = &str> {
+        self.audio.waves.keys().map(String::as_str)
+    }
+    /// Enqueues a capability action for the end of the step or top-level command.
+    /// Argument validation runs when the action is dispatched.
+    pub fn queue_call(&mut self, capability: &str, action: &str, args: Value) -> Result<()> {
+        ensure!(
+            self.compiled.source.capabilities.contains_key(capability),
+            "capability {capability} not enabled in this world"
+        );
+        let id = format!("{capability}.{action}");
+        ensure!(
+            self.registry
+                .actions
+                .get(&id)
+                .is_some_and(|descriptor| descriptor.capability == capability),
+            Diagnostic::error("unknown_action", "/command/action", &id)
+        );
+        ensure!(self.queued_call_count < MAX_PLUGIN_CALLS, "call queue full");
+        self.queued_calls.push_back(RuntimeCommand::Call {
+            capability: capability.to_owned(),
+            action: action.to_owned(),
+            args,
+        });
+        self.queued_call_count += 1;
+        Ok(())
+    }
     /// Deterministic per-world random stream. Systems must draw only inside fixed steps.
     pub fn random_u64(&mut self) -> u64 {
         self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -281,6 +333,9 @@ impl RuntimeState {
             next_generation: first_generation + 1,
             animation_cues: Default::default(),
             audio: Default::default(),
+            queued_calls: VecDeque::new(),
+            queued_call_count: 0,
+            queued_call_stats: QueuedCallStats::default(),
             events,
             contexts: None,
             combat: None,
@@ -298,6 +353,17 @@ impl RuntimeState {
             self.transforms[i]
                 .as_ref()
                 .map_or(Mat4::IDENTITY, Transform::matrix)
+        })
+    }
+    /// The IDs of entities carrying this tag, including disabled entities, in slot order.
+    pub fn entities_tagged(&self, tag: &str) -> impl Iterator<Item = &str> {
+        let tags = &self.compiled.tag_index;
+        tags.id(tag).into_iter().flat_map(move |id| {
+            self.compiled
+                .entities
+                .iter()
+                .enumerate()
+                .filter_map(move |(slot, entity)| tags.has(slot, id).then_some(entity.id.as_str()))
         })
     }
     /// Queries enabled `render.mesh` parts by semantic tag using live runtime transforms,
@@ -638,6 +704,24 @@ impl RuntimeRegistry {
                 serde_json::from_value::<RngSettings>(v.clone())?;
                 Ok(())
             },
+        );
+        authoring.topics.insert(
+            "plugin_services".into(),
+            serde_json::json!({
+                "type": "RuntimeState",
+                "services": {
+                    "play_animation": "Queue a clip with PlayOptions for an animation.player.",
+                    "animation_clips": "List the clip durations for an animation.player.",
+                    "animation_finished": "Check whether a player finished its current clip.",
+                    "emit_audio": "Emit an audio.events cue at the current tick.",
+                    "audio_cues": "Iterate the prepared audio cue IDs.",
+                    "queue_call": "Queue an enabled capability action for the end of the step or top-level command.",
+                    "entities_tagged": "Iterate entity IDs matching an entity tag.",
+                    "tagged_parts": "Query tagged mesh parts with live world bounds and anchors.",
+                    "random_u64": "Draw from the deterministic fixed-step random stream.",
+                    "random_f32": "Draw a uniform value in [0, 1) from the same stream."
+                }
+            }),
         );
         authoring.action(
             "core.set_enabled",
@@ -1187,7 +1271,10 @@ impl WorldRuntime {
                 .flat_map(|b| b.calls.clone())
                 .collect();
             for call in calls {
-                match self.command(&call) {
+                match self
+                    .check_event_delivery()
+                    .and_then(|()| self.single(&call))
+                {
                     Ok(_) => self.binding_calls += 1,
                     Err(e) => {
                         self.binding_fault
@@ -1208,20 +1295,22 @@ impl WorldRuntime {
             .find_map(|(_, s)| s.as_any_mut()?.downcast_mut::<T>())
     }
     pub fn command(&mut self, command: &axiom_core::gameplay::RuntimeCommand) -> Result<Value> {
-        use axiom_core::gameplay::RuntimeCommand;
-        ensure!(
-            self.state.events.fault.is_none(),
-            "event delivery failed; repair content before issuing gameplay commands"
-        );
+        self.check_event_delivery()?;
         let out = match command {
             RuntimeCommand::Batch { commands } => self.batch(commands),
             RuntimeCommand::Slide { widget, value } => self.slide(widget, *value),
             other => self.single(other),
         };
-        // Rules that fired may have queued capability calls (`call` actions), also when a
-        // later batch item failed after earlier ones applied.
+        // Earlier commands may have queued calls even if a later batch item failed.
         self.dispatch_calls();
         out
+    }
+    fn check_event_delivery(&self) -> Result<()> {
+        ensure!(
+            self.state.events.fault.is_none(),
+            "event delivery failed; repair content before issuing gameplay commands"
+        );
+        Ok(())
     }
     /// The action exists, its capability is enabled here and `args` fit its schema.
     fn check_call_schema(&self, capability: &str, action: &str, args: &Value) -> Result<()> {
@@ -1402,47 +1491,78 @@ impl WorldRuntime {
             serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"value":v,"result":result}),
         )
     }
-    /// Runs the capability calls rules queued (`call` actions), up to 4 rounds (a call can
-    /// fire events whose rules queue more). Failures are counted and reported in observe
-    /// (`calls`); calls still queued after the last round are dropped and reported.
+    /// The end of a fixed step or top-level command is a scheduling point for both queues.
     fn dispatch_calls(&mut self) {
-        for _ in 0..4 {
-            let calls = match self.state.gameplay.as_mut() {
-                Some(g) if !g.calls.is_empty() => std::mem::take(&mut g.calls),
-                _ => return,
+        self.dispatch_call_rounds(true);
+        self.state.queued_call_count = 0;
+    }
+    fn dispatch_call_rounds(&mut self, include_plugin_calls: bool) {
+        for _ in 0..CALL_ROUNDS {
+            let queued = if include_plugin_calls {
+                self.state.queued_calls.len()
+            } else {
+                0
             };
-            for call in calls {
+            let rules = self
+                .state
+                .gameplay
+                .as_mut()
+                .map(|g| std::mem::take(&mut g.calls))
+                .unwrap_or_default();
+            if queued == 0 && rules.is_empty() {
+                return;
+            }
+            // Only work present at the start of this round can run in it.
+            for _ in 0..queued {
+                if let Some(call) = self.state.queued_calls.pop_front() {
+                    match self.single(&call) {
+                        Ok(_) => self.state.queued_call_stats.run += 1,
+                        Err(e) => {
+                            self.state.queued_call_stats.failed += 1;
+                            self.state.queued_call_stats.fault = Some(Self::call_fault(&call, &e));
+                        }
+                    }
+                }
+            }
+            for call in rules {
                 let result = self.single(&call);
                 let Some(stats) = self.state.gameplay.as_mut().map(|g| &mut g.call_stats) else {
-                    return;
+                    continue;
                 };
                 match result {
                     Ok(_) => stats.run += 1,
                     Err(e) => {
                         stats.failed += 1;
-                        let name = match &call {
-                            axiom_core::gameplay::RuntimeCommand::Call {
-                                capability,
-                                action,
-                                ..
-                            } => format!("{capability}.{action}"),
-                            _ => "call".into(),
-                        };
-                        stats.fault = Some(format!("{name}: {e:#}"));
+                        stats.fault = Some(Self::call_fault(&call, &e));
                     }
                 }
             }
+        }
+        if include_plugin_calls && !self.state.queued_calls.is_empty() {
+            let n = self.state.queued_calls.len();
+            self.state.queued_calls.clear();
+            self.state.queued_call_stats.dropped += n as u64;
+            self.state.queued_call_stats.fault = Some(Self::call_round_fault(n));
         }
         if let Some(g) = self.state.gameplay.as_mut() {
             let n = g.calls.len();
             if n > 0 {
                 g.calls.clear();
                 g.call_stats.failed += n as u64;
-                g.call_stats.fault = Some(format!(
-                    "{n} queued call(s) dropped: calls kept queuing more calls for more than 4 rounds in one step"
-                ));
+                g.call_stats.fault = Some(Self::call_round_fault(n));
             }
         }
+    }
+    fn call_fault(call: &RuntimeCommand, error: &anyhow::Error) -> String {
+        match call {
+            RuntimeCommand::Call {
+                capability, action, ..
+            } => format!("{capability}.{action}: {error:#}"),
+            _ => format!("call: {error:#}"),
+        }
+    }
+    fn call_round_fault(n: usize) -> String {
+        format!("{n} queued call(s) dropped: calls kept queuing more calls for more than {CALL_ROUNDS} rounds")
     }
     /// One non-batch command (the body of `command`).
     /// The player's settings and their change count (the host applies and saves them).
@@ -1813,6 +1933,10 @@ impl WorldRuntime {
     }
     /// Saving needs every system's transient state to be saveable now (`checkpoint_ready`).
     pub(crate) fn checkpoint_ready(&self) -> Result<()> {
+        ensure!(
+            self.state.queued_calls.is_empty(),
+            "cannot checkpoint with pending plugin calls"
+        );
         for (id, s) in &self.systems {
             s.checkpoint_ready()
                 .map_err(|e| anyhow::anyhow!("system {id}: {e:#}"))?;
@@ -2172,6 +2296,11 @@ impl WorldRuntime {
     fn transfer_state(&self, next: &mut Self) -> Result<()> {
         {
             next.state.tick = self.state.tick;
+            next.state.queued_call_stats = self.state.queued_call_stats.clone();
+            // Calls queued between scheduling points (pointer input, host code) run at the next
+            // one; the new world validates them then and counts failures.
+            next.state.queued_calls = self.state.queued_calls.clone();
+            next.state.queued_call_count = self.state.queued_call_count;
             next.camera_override = self.camera_override.clone();
             next.debug_overlay = self.debug_overlay.clone();
             let env_allowed = |env: &axiom_core::RenderEnvironment| match &env.sky {
@@ -2583,8 +2712,8 @@ impl WorldRuntime {
                 system.screen_pointer(&mut self.state, &pointer)?;
             }
         }
-        // A click may have fired rules (`animation.parts` events) that queued calls.
-        self.dispatch_calls();
+        // Pointer-driven rules run immediately; plugin calls wait for the next scheduling point.
+        self.dispatch_call_rounds(false);
         Ok(())
     }
     pub fn pointer_allowed(&self) -> bool {
@@ -3157,6 +3286,10 @@ impl WorldRuntime {
         for (_, s) in &self.systems {
             metrics.extend(s.metrics());
         }
+        metrics.insert(
+            "queued_calls".into(),
+            serde_json::json!(self.state.queued_call_stats),
+        );
         if let Some(g) = &self.state.gameplay {
             metrics.insert("gameplay".into(), g.observation());
         }

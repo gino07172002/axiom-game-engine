@@ -4,6 +4,7 @@ use axiom_runtime::{
     world::{ActionMap, RuntimeRegistry, WorldRuntime},
 };
 use serde_json::json;
+use std::collections::BTreeMap;
 
 #[test]
 fn fps_and_motion_are_scheduled_through_the_same_registry() {
@@ -105,7 +106,13 @@ fn empty_runtime_runs_without_fps_system_or_physics() {
     }
     assert_eq!(r.observation().tick, 120);
     assert_eq!(r.observation().entities, 0);
-    assert!(r.observation().metrics.is_empty());
+    assert_eq!(
+        r.observation().metrics,
+        BTreeMap::from([(
+            "queued_calls".into(),
+            json!({"run":0,"failed":0,"dropped":0,"fault":null}),
+        )])
+    );
     assert!(r.render_frame().instances.is_empty());
     assert!(r.render_frame().views.is_empty());
 }
@@ -154,7 +161,13 @@ fn renderer_extracts_two_views_and_non_fps_meshes() {
     assert_eq!(frame.views.len(), 2);
     assert_eq!(frame.instances.len(), 3);
     assert_eq!(frame.views[0].camera.viewport, [0.0, 0.0, 0.5, 1.0]);
-    assert!(r.observation().metrics.is_empty());
+    assert_eq!(
+        r.observation().metrics,
+        BTreeMap::from([(
+            "queued_calls".into(),
+            json!({"run":0,"failed":0,"dropped":0,"fault":null}),
+        )])
+    );
 }
 #[test]
 fn parent_transform_and_disabled_scenes_affect_extraction() {

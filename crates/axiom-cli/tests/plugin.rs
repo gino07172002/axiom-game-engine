@@ -37,6 +37,20 @@ fn external_plugin_adds_a_system_without_touching_engine_crates() {
 }
 
 #[test]
+fn the_external_plugin_announces_a_tagged_world_on_its_first_step() {
+    let registry = axiom_runtime::installed_registry().with(plugin::SpinPlugin);
+    let mut r = WorldRuntime::new(spin_world(), 1, registry).unwrap();
+    assert_eq!(r.observation().metrics["audio"]["emitted"], 0);
+    r.step(&ActionMap::default());
+    assert_eq!(r.observation().metrics["queued_calls"]["run"], 1);
+    r.step(&ActionMap::default());
+    let metrics = r.observation().metrics;
+    assert_eq!(metrics["audio"]["emitted"], 1);
+    assert_eq!(metrics["audio"]["recent"][0]["cue"], "spin-start");
+    assert_eq!(metrics["audio"]["recent"][0]["tick"], 1);
+}
+
+#[test]
 fn worlds_using_the_plugin_are_rejected_by_a_registry_without_it() {
     let error = ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/spin-pack"),
