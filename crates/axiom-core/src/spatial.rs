@@ -222,15 +222,23 @@ impl WalkableSurfaces {
         active_scene: Option<&str>,
         active_area: Option<&str>,
     ) -> Option<f32> {
-        let scope_ok = |s: &Option<String>, cur: Option<&str>| match (s, cur) {
-            (None, _) => true,
-            (Some(want), Some(c)) => want == c,
-            (Some(_), None) => false,
-        };
+        self.sample_elevation_where(pos_xz, prev_y, |scene, area| {
+            scene.is_none_or(|scene| Some(scene) == active_scene)
+                && area.is_none_or(|area| Some(area) == active_area)
+        })
+    }
+
+    /// Samples with a caller-supplied scene and area filter, including multiple active scenes.
+    pub fn sample_elevation_where(
+        &self,
+        pos_xz: [f32; 2],
+        prev_y: f32,
+        scope_ok: impl Fn(Option<&str>, Option<&str>) -> bool,
+    ) -> Option<f32> {
         // 1. Check ramps/stairs first when actor is within `max_step_delta` of the ramp surface.
         let mut best_ramp: Option<(f32, f32)> = None;
         for r in &self.ramps {
-            if !scope_ok(&r.scene, active_scene) || !scope_ok(&r.area, active_area) {
+            if !scope_ok(r.scene.as_deref(), r.area.as_deref()) {
                 continue;
             }
             if pos_xz[0] < r.min[0]
@@ -260,7 +268,7 @@ impl WalkableSurfaces {
         // 2. Otherwise pick the matching floor deck closest to `prev_y`.
         let mut best_floor: Option<(f32, f32)> = None;
         for f in &self.floors {
-            if !scope_ok(&f.scene, active_scene) || !scope_ok(&f.area, active_area) {
+            if !scope_ok(f.scene.as_deref(), f.area.as_deref()) {
                 continue;
             }
             if pos_xz[0] < f.min[0]

@@ -200,6 +200,33 @@ impl ActorDef {
 pub struct Obstacle {
     pub min: [f32; 2],
     pub max: [f32; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<String>,
+}
+impl Obstacle {
+    pub fn planar(min: [f32; 2], max: [f32; 2]) -> Self {
+        Self {
+            min,
+            max,
+            min_y: None,
+            max_y: None,
+            scene: None,
+        }
+    }
+
+    pub fn is_planar(&self) -> bool {
+        self.min_y.is_none() && self.max_y.is_none() && self.scene.is_none()
+    }
+
+    /// Touching the top or bottom face is allowed. Missing faces are unbounded.
+    pub fn overlaps_y(&self, foot_y: f32, height: f32) -> bool {
+        self.min_y.is_none_or(|min| foot_y + height > min)
+            && self.max_y.is_none_or(|max| foot_y < max)
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -348,7 +375,19 @@ impl Session {
                     && rect.min[1] < rect.max[1],
                 "invalid planar rectangle"
             );
+            ensure!(
+                rect.min_y.into_iter().chain(rect.max_y).all(f32::is_finite)
+                    && rect
+                        .min_y
+                        .zip(rect.max_y)
+                        .is_none_or(|(min, max)| min < max),
+                "invalid obstacle height (finite min_y < max_y)"
+            );
+            if let Some(scene) = &rect.scene {
+                valid_id(scene)?;
+            }
         }
+        ensure!(self.bounds.is_planar(), "action bounds must be planar");
         ensure!(
             [
                 self.lock_range,
@@ -405,6 +444,24 @@ pub fn validate_world(w: &World) -> Result<()> {
     }
     let s: Session = w.resource(SESSION)?;
     let lib: Library = w.resource(ABILITIES)?;
+    let surfaces = w
+        .resources
+        .get(axiom_core::spatial::WALKABLE_SURFACES)
+        .map(|v| serde_json::from_value::<axiom_core::spatial::WalkableSurfaces>(v.clone()))
+        .transpose()?
+        .unwrap_or_default();
+    let spatial = !surfaces.is_empty() || s.obstacles.iter().any(|o| !o.is_planar());
+    let actor_start_error = if spatial {
+        "actors must start alive; only a spatial hero may start above or below the XZ plane"
+    } else {
+        "actors start alive on the xz plane"
+    };
+    for scene in s.obstacles.iter().filter_map(|o| o.scene.as_deref()) {
+        ensure!(
+            w.scenes.iter().any(|s| s.id == scene),
+            "unknown action obstacle scene {scene}"
+        );
+    }
     let mut count = 0;
     let mut hero = false;
     let mut camera = false;
@@ -434,9 +491,10 @@ pub fn validate_world(w: &World) -> Result<()> {
                             .context("actor requires health")?
                             .clone(),
                     )?;
+                    let spatial_hero = spatial && e.id == s.hero;
                     ensure!(
-                        t.position[1].abs() < 0.001 && h.value > 0.0,
-                        "actors start alive on the xz plane"
+                        h.value > 0.0 && (spatial_hero || t.position[1].abs() < 0.001),
+                        "{actor_start_error}"
                     );
                     ensure!(
                         !c.contains_key("fps.actor")
@@ -451,11 +509,13 @@ pub fn validate_world(w: &World) -> Result<()> {
                         "action actor requires a root transform"
                     );
                     ensure!(
-                        simulation::walkable(
-                            &s,
-                            glam::Vec2::new(t.position[0], t.position[2]),
-                            a.radius
-                        ),
+                        spatial_hero
+                            || simulation::walkable_with(
+                                &s.bounds,
+                                s.obstacles.iter().filter(|o| o.is_planar()),
+                                glam::Vec2::new(t.position[0], t.position[2]),
+                                a.radius,
+                            ),
                         "actor starts outside the arena or inside an obstacle"
                     );
                     ensure!(
@@ -527,7 +587,7 @@ pub fn register(r: &mut Registry) {
     r.movers
         .insert("action.actor".into(), "action.simulate".into());
     r.resource(ABILITIES,"action",json!({"abilities":"stable ID -> {kind:attack|dodge,clip,duration,cost,cooldown,active?,invulnerable?,chain?,chain_window?,dodge_window?,damage,range,arc_degrees,travel_speed,events:[{tick,sound}]}","windows":"half-open [start,end), fixed 120 Hz ticks","duration":"1..2400","cost":"0..1000","range":"0..6"}),|v|serde_json::from_value::<Library>(v.clone())?.validate());
-    r.resource(SESSION,"action",json!({"hero":"entity ID","camera":"entity ID","bounds":"{min:[x,z],max:[x,z]}","obstacles":"bounded planar rectangles","input_buffer_ticks":"0..60","lock_range":"meters","camera_distance":"meters","camera_height":"meters","camera_yaw":"radians","enemy_notice_range":"meters","hit_sound":"audio cue ID","hud?":"bool, default true","first_person?":"{eye_height: meters 0.2..3, eye_forward?: meters 0..1 (default 0.25)}: the optional zoom axis (input.bindings, e.g. WheelUp/WheelDown) ends in a first-person view; without it zoom stops at the closest third-person distance","camera_tuning?":"{zoom_step? 0.5..0.95 (default 0.8, distance x per wheel notch), first_person_from? m (1.6), first_person_at? m (0.5), zoom_ease? 0.01..1 per step (0.08), hide_within? m (0.6), orbit_speed? rad/s (1.5)}"}),|v|serde_json::from_value::<Session>(v.clone())?.validate());
+    r.resource(SESSION,"action",json!({"hero":"entity ID","camera":"entity ID","bounds":"{min:[x,z],max:[x,z]}","obstacles":"up to 128 {min:[x,z],max:[x,z],min_y?,max_y?,scene?}; Y faces are finite meters (unbounded when omitted), min_y < max_y, scene?: active scene ID","input_buffer_ticks":"0..60","lock_range":"meters","camera_distance":"meters","camera_height":"meters","camera_yaw":"radians","enemy_notice_range":"meters","hit_sound":"audio cue ID","hud?":"bool, default true","first_person?":"{eye_height: meters 0.2..3, eye_forward?: meters 0..1 (default 0.25)}: the optional zoom axis (input.bindings, e.g. WheelUp/WheelDown) ends in a first-person view; without it zoom stops at the closest third-person distance","camera_tuning?":"{zoom_step? 0.5..0.95 (default 0.8, distance x per wheel notch), first_person_from? m (1.6), first_person_at? m (0.5), zoom_ease? 0.01..1 per step (0.08), hide_within? m (0.6), orbit_speed? rad/s (1.5)}"}),|v|serde_json::from_value::<Session>(v.clone())?.validate());
     r.systems.insert(
         "action.simulate".into(),
         SystemDescriptor {
@@ -575,13 +635,14 @@ pub fn register(r: &mut Registry) {
     );
     r.world_validators.push(validate_world);
     r.topics.insert("action".into(),json!({
-        "resources":[SESSION,ABILITIES],"actions":["attack","dodge","lock","zoom"],
+        "resources":[SESSION,ABILITIES,"nav.walkable_surfaces"],"actions":["attack","dodge","lock","zoom"],
         "inputs":{"axes":["move_x","move_z","orbit","zoom? (wheel: WheelUp / WheelDown)"],"buttons":["attack","dodge","lock"]},
         "inspect":{"op":"select","query":{"from":"resources","ids":[ABILITIES],"fields":["/abilities/slash2"]}},
         "timing":"120 Hz, windows [start,end), input buffer uses simulation ticks",
         "hit_policy":"one attempt per target per activation, invulnerability consumes the attempt, no damage through planar obstacles",
-        "reload":"ability/session/actor changes restart the action simulation; unrelated edits preserve it",
-        "observe":["/action/hero","/action/stats","/action/trace","/action/camera (when zoom is used)","/facing","/audio"],
+        "obstacles":"{min:[x,z],max:[x,z],min_y?,max_y?,scene?}; missing Y faces are unbounded, scene must be active when specified",
+        "reload":"ability/session/actor/navigation changes restart the action simulation; unrelated edits preserve it",
+        "observe":["/action/hero","/action/hero_y (spatial worlds)","/action/stats","/action/trace","/action/camera (when zoom is used)","/facing","/audio"],
         "checkpoint":"action private state is explicitly unsupported"
     }));
 }

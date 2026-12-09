@@ -353,6 +353,28 @@ impl RuntimeState {
             .map(|s| s.active)
             .collect()
     }
+    /// Active scenes as a bit mask (bit i = scene i; worlds have at most 128 scenes), from the
+    /// same flags as [`Self::active_scene_flags`] without allocating: cheap enough for systems
+    /// to poll every fixed step.
+    pub fn scene_mask(&self) -> u128 {
+        let flags = self
+            .scene_active_override
+            .as_deref()
+            .or_else(|| self.gameplay.as_ref().map(|g| g.active.as_slice()));
+        self.compiled
+            .source
+            .scenes
+            .iter()
+            .enumerate()
+            .take(128)
+            .fold(0, |mask, (i, scene)| {
+                let active = flags
+                    .and_then(|flags| flags.get(i))
+                    .copied()
+                    .unwrap_or(scene.active);
+                mask | (u128::from(active) << i)
+            })
+    }
     pub fn sync_scenes(&mut self) {
         let flags = if let Some(ov) = &self.scene_active_override {
             Some(ov.clone())
@@ -2165,7 +2187,17 @@ impl WorldRuntime {
                 .clone()
                 .filter(|b| env_allowed(&b.from) && env_allowed(&b.to));
             next.probe_bake_epoch = self.probe_bake_epoch;
-            next.state.scene_active_override = self.state.scene_active_override.clone();
+            next.state.scene_active_override =
+                self.state.scene_active_override.as_ref().and_then(|flags| {
+                    remap_scene_flags(
+                        &self.state.compiled.source.scenes,
+                        flags,
+                        &next.state.compiled.source.scenes,
+                    )
+                });
+            if next.state.scene_active_override.is_some() {
+                next.state.sync_scenes();
+            }
             // The player's settings stay across content reloads of the same world.
             if next.state.compiled.source.id == self.state.compiled.source.id {
                 next.world_instance_id = self.world_instance_id;
@@ -3229,6 +3261,34 @@ impl WorldRuntime {
         }
         Ok(())
     }
+}
+
+/// Scene flags of `old` scenes mapped onto `new` scenes by ID (scenes can be reordered,
+/// added or removed; absent scenes are inactive). `None` when the edit made the flags violate
+/// an `exclusive_group` (two active scenes in one group): the authored activity applies.
+fn remap_scene_flags(
+    old: &[axiom_core::Scene],
+    flags: &[bool],
+    new: &[axiom_core::Scene],
+) -> Option<Vec<bool>> {
+    let active: BTreeSet<&str> = old
+        .iter()
+        .zip(flags)
+        .filter_map(|(scene, &on)| on.then_some(scene.id.as_str()))
+        .collect();
+    let out: Vec<bool> = new
+        .iter()
+        .map(|scene| active.contains(scene.id.as_str()))
+        .collect();
+    let mut groups = BTreeSet::new();
+    for (scene, &on) in new.iter().zip(&out) {
+        if let Some(group) = scene.exclusive_group.as_deref().filter(|_| on) {
+            if !groups.insert(group) {
+                return None;
+            }
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]

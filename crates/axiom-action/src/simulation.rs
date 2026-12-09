@@ -51,6 +51,8 @@ pub struct Stats {
 #[derive(Clone, Debug)]
 pub struct Simulation {
     pub session: Session,
+    /// Spatial sessions project obstacles separately for actors whose feet stay at Y = 0.
+    pub ground_obstacles: Option<Vec<Obstacle>>,
     pub library: Library,
     pub actors: Vec<Actor>,
     pub hero: usize,
@@ -65,33 +67,30 @@ pub struct Simulation {
     pub external_target: Option<String>,
 }
 pub fn walkable(s: &Session, p: Vec2, radius: f32) -> bool {
-    p.x >= s.bounds.min[0] + radius
-        && p.x <= s.bounds.max[0] - radius
-        && p.y >= s.bounds.min[1] + radius
-        && p.y <= s.bounds.max[1] - radius
-        && s.obstacles.iter().all(|o| {
+    walkable_with(&s.bounds, s.obstacles.iter(), p, radius)
+}
+pub fn walkable_with<'a>(
+    bounds: &Obstacle,
+    mut obstacles: impl Iterator<Item = &'a Obstacle>,
+    p: Vec2,
+    radius: f32,
+) -> bool {
+    p.x >= bounds.min[0] + radius
+        && p.x <= bounds.max[0] - radius
+        && p.y >= bounds.min[1] + radius
+        && p.y <= bounds.max[1] - radius
+        && obstacles.all(|o| {
             let q = p.clamp(Vec2::from_array(o.min), Vec2::from_array(o.max));
             p.distance_squared(q) >= radius * radius
         })
 }
-fn clear_segment(s: &Session, a: Vec2, b: Vec2) -> bool {
-    s.obstacles.iter().all(|o| {
-        let d = b - a;
-        let mut low = 0.0_f32;
-        let mut high = 1.0_f32;
-        for axis in 0..2 {
-            if d[axis].abs() < 1e-8 {
-                if a[axis] < o.min[axis] || a[axis] > o.max[axis] {
-                    return true;
-                }
-            } else {
-                let p = (o.min[axis] - a[axis]) / d[axis];
-                let q = (o.max[axis] - a[axis]) / d[axis];
-                low = low.max(p.min(q));
-                high = high.min(p.max(q));
-            }
+fn clear_segment(obstacles: &[Obstacle], a: Vec2, b: Vec2) -> bool {
+    obstacles.iter().all(|o| {
+        !axiom_combat::Rect {
+            min: o.min,
+            max: o.max,
         }
-        low > high
+        .intersects_segment(a, b)
     })
 }
 pub fn forward(yaw: f32) -> Vec2 {
@@ -106,7 +105,7 @@ impl Simulation {
         let mut session: Session = compiled.source.resource(SESSION)?;
         // Shared static blockers join the session's own obstacle list.
         for (min, max) in axiom_core::blocker::blockers(&compiled.entities)? {
-            session.obstacles.push(crate::Obstacle { min, max });
+            session.obstacles.push(Obstacle::planar(min, max));
         }
         anyhow::ensure!(
             session.obstacles.len() <= 640,
@@ -155,6 +154,7 @@ impl Simulation {
         }
         Ok(Self {
             session,
+            ground_obstacles: None,
             library,
             actors,
             hero,
@@ -168,6 +168,15 @@ impl Simulation {
             hits: vec![],
             external_target: None,
         })
+    }
+    pub fn obstacles_for(&self, actor: usize) -> &[Obstacle] {
+        if actor == self.hero {
+            &self.session.obstacles
+        } else {
+            self.ground_obstacles
+                .as_deref()
+                .unwrap_or(&self.session.obstacles)
+        }
     }
     pub fn victory(&self) -> bool {
         // A scene without opponents is never "won", with or without shared combat.
@@ -221,6 +230,7 @@ impl Simulation {
                         && b.faction != hero.def.faction
                         && b.position.distance(hero.position) <= self.session.lock_range
                         && scene.line_clear(hero.position, b.position)
+                        && clear_segment(self.obstacles_for(self.hero), hero.position, b.position)
                 })
                 .min_by(|a, b| {
                     a.position
@@ -238,7 +248,7 @@ impl Simulation {
                 a.health > 0.0
                     && a.def.faction != hero.def.faction
                     && a.position.distance(hero.position) <= self.session.lock_range
-                    && clear_segment(&self.session, hero.position, a.position)
+                    && clear_segment(self.obstacles_for(self.hero), hero.position, a.position)
             })
             .min_by(|(_, a), (_, b)| {
                 a.position
@@ -354,7 +364,12 @@ impl Simulation {
             self.start(i, id);
         }
     }
-    fn move_actor(&mut self, i: usize, delta: Vec2) {
+    fn move_actor(
+        &mut self,
+        i: usize,
+        delta: Vec2,
+        place_hero: &mut impl FnMut(&mut Session, Vec2, f32) -> bool,
+    ) {
         // Substeps prevent a fast authored roll from tunneling across a thin blocker.
         let steps = (delta.length() / 0.08).ceil().max(1.0) as usize;
         let step = delta / steps as f32;
@@ -366,13 +381,22 @@ impl Simulation {
                     .combat
                     .as_ref()
                     .is_none_or(|scene| scene.clear(&self.actors[i].id, proposed, radius))
-                    && walkable(&self.session, proposed, radius)
                     && self.actors.iter().enumerate().all(|(j, a)| {
                         j == i
                             || a.health <= 0.0
                             || proposed.distance_squared(a.position) + 1e-6
                                 >= (radius + a.def.radius).powi(2)
                     })
+                    && if i == self.hero {
+                        place_hero(&mut self.session, proposed, radius)
+                    } else {
+                        walkable_with(
+                            &self.session.bounds,
+                            self.obstacles_for(i).iter(),
+                            proposed,
+                            radius,
+                        )
+                    }
                 {
                     self.actors[i].position = proposed;
                     if let Some(scene) = &mut self.combat {
@@ -383,6 +407,18 @@ impl Simulation {
         }
     }
     pub fn step(&mut self, movement: Vec2) {
+        self.step_with_hero_movement(movement, |session, position, radius| {
+            walkable(session, position, radius)
+        });
+    }
+
+    /// Tests each proposed hero substep. The caller can update the planar obstacle projection
+    /// when it accepts a position, before the simulation processes hits.
+    pub fn step_with_hero_movement(
+        &mut self,
+        movement: Vec2,
+        mut place_hero: impl FnMut(&mut Session, Vec2, f32) -> bool,
+    ) {
         self.tick += 1;
         if self.external_target.as_ref().is_some_and(|id| {
             self.combat
@@ -466,7 +502,7 @@ impl Simulation {
                         )
                     })
                     && clear_segment(
-                        &self.session,
+                        self.obstacles_for(i),
                         self.actors[i].position,
                         target_position.unwrap_or(self.actors[self.hero].position),
                     )
@@ -478,7 +514,7 @@ impl Simulation {
                     && distance > self.library.abilities[&id].range * 0.80
                 {
                     let delta = direction.normalize_or_zero() * self.actors[i].def.speed * DT;
-                    self.move_actor(i, delta);
+                    self.move_actor(i, delta, &mut place_hero);
                     self.actors[i].moving = true;
                 }
             }
@@ -492,13 +528,13 @@ impl Simulation {
                     .map(|e| e.sound.clone())
                     .collect::<Vec<_>>();
                 let travel = forward(self.actors[i].yaw) * ability.travel_speed * DT;
-                self.move_actor(i, travel);
+                self.move_actor(i, travel, &mut place_hero);
                 for sound in sounds {
                     self.emit(i, "sound", Some(sound));
                 }
             } else if i == self.hero && !self.defeated() {
                 let movement = movement.clamp_length_max(1.0);
-                self.move_actor(i, movement * self.actors[i].def.speed * DT);
+                self.move_actor(i, movement * self.actors[i].def.speed * DT, &mut place_hero);
                 self.actors[i].moving = movement.length_squared() > 1e-6;
                 if self.target.is_none() && self.external_target.is_none() && self.actors[i].moving
                 {
@@ -522,18 +558,22 @@ impl Simulation {
                     .values()
                     .filter(|b| !active.attempted.contains(&b.handle.id))
                     .filter_map(|b| {
-                        scene.attempt(
-                            &a.id,
-                            &b.handle.id,
-                            ability.damage,
-                            ability.range,
-                            Some((
-                                forward(a.yaw),
-                                (ability.arc_degrees.to_radians() * 0.5).cos(),
-                            )),
-                        )
+                        scene
+                            .attempt(
+                                &a.id,
+                                &b.handle.id,
+                                ability.damage,
+                                ability.range,
+                                Some((
+                                    forward(a.yaw),
+                                    (ability.arc_degrees.to_radians() * 0.5).cos(),
+                                )),
+                            )
+                            .filter(|h| {
+                                scene.in_range(h)
+                                    && clear_segment(self.obstacles_for(i), a.position, b.position)
+                            })
                     })
-                    .filter(|h| scene.in_range(h))
                     .collect::<Vec<_>>();
                 for hit in hits {
                     self.actors[i]
@@ -570,7 +610,7 @@ impl Simulation {
                     && (d.length_squared() < 1e-6
                         || forward(a.yaw).dot(d.normalize()) + 1e-6
                             >= (ability.arc_degrees.to_radians() * 0.5).cos())
-                    && clear_segment(&self.session, a.position, b.position)
+                    && clear_segment(self.obstacles_for(i), a.position, b.position)
                 {
                     let invulnerable = b.active.as_ref().is_some_and(|active| {
                         self.library.abilities[&active.ability]

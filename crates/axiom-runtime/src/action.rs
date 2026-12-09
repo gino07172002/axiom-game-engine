@@ -1,4 +1,6 @@
 //! Native Action adapter. Input, HUD and replay use registered capability commands.
+mod navigation;
+
 use crate::{
     animation::AnimationCues,
     presentation::{Instance, RenderFrame},
@@ -7,12 +9,13 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use axiom_action::{
-    simulation::{forward, walkable, Simulation},
+    simulation::{forward, walkable_with, Simulation},
     *,
 };
 use axiom_animation::authoring::PlayArgs;
 use axiom_core::{gameplay::RuntimeCommand, local::escape, *};
 use glam::{Mat4, Quat, Vec2, Vec3};
+use navigation::Navigation;
 use serde_json::{json, Value};
 use std::{
     any::Any,
@@ -21,6 +24,7 @@ use std::{
 
 pub struct ActionSystem {
     pub sim: Simulation,
+    navigation: Option<Navigation>,
     yaw: f32,
     /// Camera distance now and where the `zoom` axis is taking it (meters; 0 = first person).
     zoom: f32,
@@ -110,29 +114,32 @@ pub fn register(registry: &mut RuntimeRegistry) {
                     "audio cue missing {sound}"
                 );
             }
-            let mut system = ActionSystem::new_system(sim, state, bindings.buttons);
+            let mut system = ActionSystem::new_system(sim, state, bindings.buttons)?;
             system.sync(state);
             Ok(Box::new(system))
         });
 }
 impl ActionSystem {
     fn new_system(
-        sim: Simulation,
+        mut sim: Simulation,
         state: &RuntimeState,
         buttons: BTreeMap<String, String>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let navigation = Navigation::new(&mut sim, state)?;
+        let definitions = definitions(state, navigation.is_some());
+        Ok(Self {
             yaw: sim.session.camera_yaw,
             zoom: sim.session.camera_distance,
             zoom_target: sim.session.camera_distance,
             hide_hero: false,
             sim,
+            navigation,
             held: BTreeSet::new(),
             clips: BTreeMap::new(),
-            definitions: definitions(state),
+            definitions,
             buttons,
             victory_sent: false,
-        }
+        })
     }
     fn cue(cues: &mut AnimationCues, entity: &str, clip: &str, duration: Option<u32>) {
         let speed = duration
@@ -204,10 +211,15 @@ impl ActionSystem {
             );
             self.victory_sent = true;
         }
-        for actor in &self.sim.actors {
+        for (i, actor) in self.sim.actors.iter().enumerate() {
             let slot = state.compiled.indices[&actor.id];
             let t = state.transforms[slot].as_mut().unwrap();
-            t.position = [actor.position.x, 0.0, actor.position.y];
+            let y = if i == self.sim.hero {
+                self.hero_y()
+            } else {
+                0.0
+            };
+            t.position = [actor.position.x, y, actor.position.y];
             t.rotation = Quat::from_rotation_y(actor.yaw + actor.def.model_yaw).to_array();
             state.set_health(&actor.id, actor.health);
             if actor.active.is_none() && actor.health > 0.0 {
@@ -226,12 +238,21 @@ impl ActionSystem {
     }
     fn camera(&mut self, state: &mut RuntimeState) {
         let hero = self.sim.actors[self.sim.hero].position;
-        let view = camera_view(&self.sim.session, hero, self.yaw, self.zoom);
+        let mut view = camera_view(&self.sim.session, hero, self.yaw, self.zoom);
+        if let Some(nav) = &self.navigation {
+            view.eye.y += nav.hero_y;
+            view.pivot.y += nav.hero_y;
+            view.eye = nav.clamp_camera(view.pivot, view.eye);
+        }
         self.hide_hero = view.hide_hero;
         let slot = state.compiled.indices[&self.sim.session.camera];
         let transform = state.transforms[slot].as_mut().unwrap();
         transform.position = view.eye.to_array();
         transform.rotation = view.rotation.to_array();
+    }
+
+    fn hero_y(&self) -> f32 {
+        self.navigation.as_ref().map_or(0.0, |nav| nav.hero_y)
     }
     /// Sets the target distance like the wheel does: past the closest third-person distance
     /// it is first person (0) when the session has one, else the closest third-person view.
@@ -320,6 +341,7 @@ fn tuning(session: &Session) -> &axiom_action::CameraTuning {
 /// into a first-person view looking along `yaw` below `FIRST_PERSON_FROM`.
 pub(crate) struct CameraView {
     pub eye: Vec3,
+    pivot: Vec3,
     pub rotation: Quat,
     /// 0 = third person, 1 = first person.
     pub first_person: f32,
@@ -350,7 +372,7 @@ pub(crate) fn camera_view(session: &Session, hero: Vec2, yaw: f32, zoom: f32) ->
         let target = Vec3::new(hero.x, 1.0 + (height - 1.0) * (1.0 - s), hero.y);
         let offset = Vec3::new(yaw.sin() * full, session.camera_height, yaw.cos() * full) * s;
         let eye = target + offset;
-        (eye, look(eye, target))
+        (eye, look(eye, target), target)
     });
     let first = session
         .first_person
@@ -359,10 +381,14 @@ pub(crate) fn camera_view(session: &Session, hero: Vec2, yaw: f32, zoom: f32) ->
         .map(|f| {
             let forward = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
             let eye = Vec3::new(hero.x, f.eye_height, hero.y) + forward * f.eye_forward;
-            (eye, look(eye, eye + forward))
+            (eye, look(eye, eye + forward), eye_point.unwrap())
         });
-    let (eye, rotation) = match (third, first) {
-        (Some((te, tr)), Some((fe, fr))) => (te.lerp(fe, weight), tr.slerp(fr, weight)),
+    let (eye, rotation, pivot) = match (third, first) {
+        (Some((te, tr, tp)), Some((fe, fr, fp))) => (
+            te.lerp(fe, weight),
+            tr.slerp(fr, weight),
+            tp.lerp(fp, weight),
+        ),
         (Some(t), None) => t,
         (None, Some(f)) => f,
         (None, None) => unreachable!("weight is in 0..=1"),
@@ -373,18 +399,28 @@ pub(crate) fn camera_view(session: &Session, hero: Vec2, yaw: f32, zoom: f32) ->
     });
     CameraView {
         eye,
+        pivot,
         rotation,
         first_person: weight,
         hide_hero,
     }
 }
 
-fn definitions(state: &RuntimeState) -> Value {
-    json!({"world":state.compiled.source.id,"session":state.compiled.source.resources[SESSION],
+fn definitions(state: &RuntimeState, spatial: bool) -> Value {
+    let mut definitions = json!({"world":state.compiled.source.id,"session":state.compiled.source.resources[SESSION],
         "abilities":state.compiled.source.resources[ABILITIES],
         "actors":state.compiled.entities.iter().filter(|e|e.components.contains_key("action.actor"))
         .map(|e|(&e.id,json!({"actor":e.components["action.actor"],"animation":e.components["animation.player"],"transform":e.transform,"health":e.health,"enabled":state.compiled.enabled[state.compiled.indices[&e.id]]})))
-        .collect::<BTreeMap<_,_>>()})
+        .collect::<BTreeMap<_,_>>()});
+    if spatial {
+        definitions["navigation"] = json!({
+            "walkable_surfaces":state.compiled.source.resources.get(axiom_core::spatial::WALKABLE_SURFACES),
+            "areas":state.compiled.source.resources.get(axiom_core::spatial::AREAS),
+            "blockers":state.compiled.entities.iter().filter_map(|e| e.components.get("nav.blocker")
+                .map(|b| (&e.id, json!([b, e.transform])))).collect::<BTreeMap<_,_>>(),
+        });
+    }
+    definitions
 }
 impl RuntimeSystem for ActionSystem {
     fn as_any(&self) -> &dyn Any {
@@ -395,12 +431,34 @@ impl RuntimeSystem for ActionSystem {
     }
     fn step(&mut self, state: &mut RuntimeState, input: &ActionMap) {
         self.sim.combat = state.combat.as_ref().map(|c| c.scene.clone());
+        // Scene switches (commands, rules, reloads) reach collision at the next fixed step;
+        // they are never refused. Switches that do not change scoped blockers or floors leave
+        // the hero alone.
+        let scenes = state.scene_mask();
+        if self
+            .navigation
+            .as_mut()
+            .is_some_and(|nav| nav.update_scenes(&mut self.sim, state, scenes))
+        {
+            if let Some(combat) = &mut state.combat {
+                let hero = &self.sim.actors[self.sim.hero];
+                combat.scene.set_position(&hero.id, hero.position);
+            }
+        }
         self.yaw = (self.yaw
             + input.axis("orbit") * FIXED_DT * tuning(&self.sim.session).orbit_speed())
         .rem_euclid(std::f32::consts::TAU);
         self.zoom(input.axis("zoom"));
         self.input(input);
-        self.sim.step(self.direction(input));
+        let direction = self.direction(input);
+        if let Some(nav) = &mut self.navigation {
+            self.sim
+                .step_with_hero_movement(direction, |session, proposed, radius| {
+                    nav.move_hero(session, proposed, radius)
+                });
+        } else {
+            self.sim.step(direction);
+        }
         if state.combat.is_some() {
             crate::combat::snapshot(state, self.sim.combat_bodies());
             crate::combat::submit(state, std::mem::take(&mut self.sim.hits));
@@ -411,10 +469,12 @@ impl RuntimeSystem for ActionSystem {
         self.sim.combat_bodies()
     }
     fn combat_obstacles(&self) -> Vec<axiom_combat::Rect> {
-        self.sim
-            .session
-            .obstacles
+        // Shared combat owns a static planar scene. Scoped obstacles are resolved by Action.
+        self.navigation
+            .as_ref()
+            .map_or(&self.sim.session.obstacles, |nav| &nav.obstacles)
             .iter()
+            .filter(|o| o.is_planar())
             .map(|o| axiom_combat::Rect {
                 min: o.min,
                 max: o.max,
@@ -475,6 +535,9 @@ impl RuntimeSystem for ActionSystem {
         if self.definitions == old.definitions {
             self.victory_sent = old.victory_sent;
             self.sim = old.sim.clone();
+            if let (Some(nav), Some(old)) = (&mut self.navigation, &old.navigation) {
+                nav.carry_placement(old);
+            }
             self.held = old.held.clone();
             self.clips = old.clips.clone();
             self.yaw = old.yaw;
@@ -505,6 +568,13 @@ impl RuntimeSystem for ActionSystem {
     }
     fn metrics(&self) -> BTreeMap<String, Value> {
         let mut observation = self.sim.observation();
+        if let Some(nav) = &self.navigation {
+            observation["hero_y"] = json!(nav.hero_y);
+            if nav.placement_blocked {
+                observation["placement_blocked"] = json!(true);
+                observation["placement_scene_ids"] = json!(nav.active_scene_ids());
+            }
+        }
         // Only for worlds that use the zoom: others keep their observation (and the
         // recordings' state_hash) unchanged.
         let full = self.sim.session.camera_distance;
@@ -528,11 +598,28 @@ impl RuntimeSystem for ActionSystem {
     }
     fn validate(&self, state: &RuntimeState) -> Result<()> {
         ensure!(
-            self.sim.actors.iter().all(|a| a.position.is_finite()
-                && a.health.is_finite()
-                && a.stamina.is_finite()
-                && (0.0..=a.def.stamina).contains(&a.stamina)
-                && walkable(&self.sim.session, a.position, a.def.radius)),
+            self.hero_y().is_finite()
+                && self
+                    .sim
+                    .actors
+                    .iter()
+                    .enumerate()
+                    .all(|(i, a)| a.position.is_finite()
+                        && a.health.is_finite()
+                        && a.stamina.is_finite()
+                        && (0.0..=a.def.stamina).contains(&a.stamina)
+                        && (self.navigation.as_ref().is_some_and(|nav| {
+                            // A newly active wall can leave an actor on the obstructed side.
+                            i != self.sim.hero
+                                || nav.placement_blocked
+                                || a.health <= 0.0
+                                || !state.compiled.enabled[state.compiled.indices[&a.id]]
+                        }) || walkable_with(
+                            &self.sim.session.bounds,
+                            self.sim.obstacles_for(i).iter(),
+                            a.position,
+                            a.def.radius,
+                        ))),
             "invalid action state"
         );
         state.validate()
@@ -555,6 +642,11 @@ impl RuntimeSystem for ActionSystem {
             } else {
                 [1.0, 0.25, 0.10]
             };
+            let y = if i == self.sim.hero {
+                self.hero_y()
+            } else {
+                0.0
+            };
             if let Some(active) = &actor.active {
                 let ability = &self.sim.library.abilities[&active.ability];
                 let elapsed = (self.sim.tick - active.started) as u32;
@@ -569,7 +661,7 @@ impl RuntimeSystem for ActionSystem {
                             Mat4::from_scale_rotation_translation(
                                 Vec3::new(0.07, if active_now { 0.25 } else { 0.025 }, 0.07),
                                 Quat::IDENTITY,
-                                Vec3::new(p.x, if active_now { 0.5 } else { 0.025 }, p.y),
+                                Vec3::new(p.x, y + if active_now { 0.5 } else { 0.025 }, p.y),
                             ),
                             color,
                             if active_now { 1.4 } else { 0.4 },
@@ -586,7 +678,7 @@ impl RuntimeSystem for ActionSystem {
                         Mat4::from_scale_rotation_translation(
                             Vec3::new(0.045, 0.014, 0.045),
                             Quat::IDENTITY,
-                            Vec3::new(p.x, 0.018, p.y),
+                            Vec3::new(p.x, y + 0.018, p.y),
                         ),
                         [1.0, 0.65, 0.15],
                         1.0,
