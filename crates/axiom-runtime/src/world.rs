@@ -514,6 +514,10 @@ pub trait RuntimeSystem: Any + Send {
         None
     }
     fn pointer(&mut self, _dx: f32, _dy: f32) {}
+    /// Use a middle-button drag for relative pointer input in the host.
+    fn pointer_drag(&self) -> bool {
+        false
+    }
     fn pointer_allowed(&self) -> bool {
         true
     }
@@ -2554,6 +2558,12 @@ impl WorldRuntime {
                 .as_ref()
                 .map_or(self.bindings.capture_pointer, |c| c.capture())
             && self.systems.iter().all(|(_, s)| s.pointer_allowed())
+    }
+    pub(crate) fn pointer_drag(&self) -> bool {
+        self.state.events.fault.is_none()
+            && self.systems.iter().any(|(id, system)| {
+                self.state.contexts.as_ref().is_none_or(|c| c.routes(id)) && system.pointer_drag()
+            })
     }
     /// Whether an open `ui.document` page pauses the simulation (plan M6).
     pub fn ui_paused(&self) -> bool {

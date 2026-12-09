@@ -316,24 +316,69 @@ impl Navigation {
         }
         let nearest = self
             .active_obstacles(self.active_scenes)
-            .filter_map(|o| wall_entry(o, target, delta))
+            .filter_map(|o| wall_entry(o, target, delta, 0.0))
             .min_by(f32::total_cmp);
         nearest.map_or(eye, |t| target + delta * (t - 0.08 / len).max(0.0))
     }
+
+    pub(super) fn camera_limit(&self, pivot: Vec3, boom: Vec3, clearance: f32) -> f32 {
+        let active = |id: &str| {
+            self.scene_indices
+                .get(id)
+                .is_some_and(|&i| scene_enabled(self.active_scenes, i))
+        };
+        let padding = Vec3::splat(clearance);
+        let floors = self.surfaces.floors.iter().filter_map(|f| {
+            let area_active = f.area.as_deref().is_none_or(|id| {
+                self.areas
+                    .by_id(id)
+                    .is_some_and(|a| a.scene.as_deref().is_none_or(active))
+            });
+            if !f.scene.as_deref().is_none_or(active) || !area_active {
+                return None;
+            }
+            segment_entry(
+                pivot,
+                boom,
+                Vec3::new(f.min[0], f.y, f.min[1]) - padding,
+                Vec3::new(f.max[0], f.y, f.max[1]) + padding,
+            )
+        });
+        camera_wall_limit(
+            self.active_obstacles(self.active_scenes),
+            pivot,
+            boom,
+            clearance,
+        )
+        .min(floors.fold(1.0, f32::min))
+    }
 }
 
-fn wall_entry(o: &Obstacle, origin: Vec3, delta: Vec3) -> Option<f32> {
+pub(super) fn camera_wall_limit<'a>(
+    obstacles: impl Iterator<Item = &'a Obstacle>,
+    pivot: Vec3,
+    boom: Vec3,
+    clearance: f32,
+) -> f32 {
+    obstacles
+        .filter_map(|o| wall_entry(o, pivot, boom, clearance))
+        .fold(1.0, f32::min)
+}
+
+fn wall_entry(o: &Obstacle, origin: Vec3, delta: Vec3, clearance: f32) -> Option<f32> {
+    let lo = Vec3::new(o.min[0], o.min_y.unwrap_or(f32::NEG_INFINITY), o.min[1]);
+    let hi = Vec3::new(o.max[0], o.max_y.unwrap_or(f32::INFINITY), o.max[1]);
+    let padding = Vec3::splat(clearance);
+    segment_entry(origin, delta, lo - padding, hi + padding)
+}
+
+fn segment_entry(origin: Vec3, delta: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
     let mut enter = 0.0_f32;
     let mut exit = 1.0_f32;
     for (start, d, lo, hi) in [
-        (origin.x, delta.x, o.min[0], o.max[0]),
-        (
-            origin.y,
-            delta.y,
-            o.min_y.unwrap_or(f32::NEG_INFINITY),
-            o.max_y.unwrap_or(f32::INFINITY),
-        ),
-        (origin.z, delta.z, o.min[1], o.max[1]),
+        (origin.x, delta.x, min.x, max.x),
+        (origin.y, delta.y, min.y, max.y),
+        (origin.z, delta.z, min.z, max.z),
     ] {
         if d == 0.0 {
             if start < lo || start > hi {

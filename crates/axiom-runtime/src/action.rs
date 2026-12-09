@@ -26,9 +26,14 @@ pub struct ActionSystem {
     pub sim: Simulation,
     navigation: Option<Navigation>,
     yaw: f32,
+    pitch: f32,
     /// Camera distance now and where the `zoom` axis is taking it (meters; 0 = first person).
     zoom: f32,
     zoom_target: f32,
+    /// Actual boom length while obstructed or recovering. None means it follows zoom directly.
+    shortened_boom: Option<f32>,
+    clamp_distance: f32,
+    effective_pitch: f32,
     /// The camera is inside or next to the hero's head: its mesh is not drawn.
     hide_hero: bool,
     held: BTreeSet<String>,
@@ -115,7 +120,7 @@ pub fn register(registry: &mut RuntimeRegistry) {
                 );
             }
             let mut system = ActionSystem::new_system(sim, state, bindings.buttons)?;
-            system.sync(state);
+            system.sync(state, false);
             Ok(Box::new(system))
         });
 }
@@ -127,10 +132,17 @@ impl ActionSystem {
     ) -> Result<Self> {
         let navigation = Navigation::new(&mut sim, state)?;
         let definitions = definitions(state, navigation.is_some());
+        let session = &sim.session;
         Ok(Self {
-            yaw: sim.session.camera_yaw,
-            zoom: sim.session.camera_distance,
-            zoom_target: sim.session.camera_distance,
+            yaw: session.camera_yaw,
+            pitch: tuning(session).orbit.map_or(0.0, |orbit| {
+                orbit.pitch(session.camera_height, session.camera_distance)
+            }),
+            zoom: session.camera_distance,
+            zoom_target: session.camera_distance,
+            shortened_boom: None,
+            clamp_distance: 0.0,
+            effective_pitch: 0.0,
             hide_hero: false,
             sim,
             navigation,
@@ -156,7 +168,7 @@ impl ActionSystem {
             speed,
         });
     }
-    fn sync(&mut self, state: &mut RuntimeState) {
+    fn sync(&mut self, state: &mut RuntimeState, camera_step: bool) {
         for event in self.sim.drain_events() {
             match event.kind.as_str() {
                 "ability" => {
@@ -234,15 +246,56 @@ impl ActionSystem {
                 }
             }
         }
-        self.camera(state);
+        self.camera(state, camera_step);
     }
-    fn camera(&mut self, state: &mut RuntimeState) {
+    fn camera(&mut self, state: &mut RuntimeState, camera_step: bool) {
         let hero = self.sim.actors[self.sim.hero].position;
-        let mut view = camera_view(&self.sim.session, hero, self.yaw, self.zoom);
+        let session = &self.sim.session;
+        let tune = tuning(session);
+        let mut view = camera_view(session, hero, self.yaw, self.zoom, self.pitch);
         if let Some(nav) = &self.navigation {
             view.eye.y += nav.hero_y;
             view.pivot.y += nav.hero_y;
+        }
+        if let Some(obstruction) = tune.obstruction {
+            let boom = view.eye - view.pivot;
+            let desired = boom.length();
+            let limit = self.navigation.as_ref().map_or_else(
+                || {
+                    navigation::camera_wall_limit(
+                        session.obstacles.iter(),
+                        view.pivot,
+                        boom,
+                        obstruction.clearance,
+                    )
+                },
+                |nav| nav.camera_limit(view.pivot, boom, obstruction.clearance),
+            );
+            let safe = desired * limit;
+            let previous = self.shortened_boom.unwrap_or(desired);
+            let distance = if safe <= previous {
+                safe
+            } else if camera_step {
+                let gap = safe - previous;
+                if gap < 1e-3 {
+                    safe
+                } else {
+                    previous + gap * obstruction.recovery
+                }
+            } else {
+                previous
+            };
+            self.shortened_boom = (distance < desired).then_some(distance);
+            if distance < desired {
+                view.eye = view.pivot + boom * (distance / desired);
+                view.hide_hero |= distance < tune.hide_within();
+            }
+        } else if let Some(nav) = &self.navigation {
             view.eye = nav.clamp_camera(view.pivot, view.eye);
+        }
+        if tune.orbit.is_some() || tune.obstruction.is_some() {
+            self.clamp_distance = view.eye.distance(view.pivot);
+            self.effective_pitch = (view.rotation * Vec3::Z).y.clamp(-1.0, 1.0).asin();
         }
         self.hide_hero = view.hide_hero;
         let slot = state.compiled.indices[&self.sim.session.camera];
@@ -332,6 +385,8 @@ fn tuning(session: &Session) -> &axiom_action::CameraTuning {
         zoom_ease: None,
         hide_within: None,
         orbit_speed: None,
+        orbit: None,
+        obstruction: None,
     };
     session.camera_tuning.as_ref().unwrap_or(&DEFAULT)
 }
@@ -347,7 +402,7 @@ pub(crate) struct CameraView {
     pub first_person: f32,
     pub hide_hero: bool,
 }
-pub(crate) fn camera_view(session: &Session, hero: Vec2, yaw: f32, zoom: f32) -> CameraView {
+fn camera_view(session: &Session, hero: Vec2, yaw: f32, zoom: f32, pitch: f32) -> CameraView {
     let full = session.camera_distance;
     let look = |eye: Vec3, target: Vec3| {
         Quat::from_mat4(&Mat4::look_at_rh(eye, target, Vec3::Y).inverse()).normalize()
@@ -370,7 +425,13 @@ pub(crate) fn camera_view(session: &Session, hero: Vec2, yaw: f32, zoom: f32) ->
         let s = (zoom / full).clamp(0.0, 1.0);
         let height = session.first_person.as_ref().map_or(1.0, |f| f.eye_height);
         let target = Vec3::new(hero.x, 1.0 + (height - 1.0) * (1.0 - s), hero.y);
-        let offset = Vec3::new(yaw.sin() * full, session.camera_height, yaw.cos() * full) * s;
+        let (horizontal, vertical) = if tune.orbit.is_some() {
+            let length = full.hypot(session.camera_height);
+            (length * pitch.cos(), length * pitch.sin())
+        } else {
+            (full, session.camera_height)
+        };
+        let offset = Vec3::new(yaw.sin() * horizontal, vertical, yaw.cos() * horizontal) * s;
         let eye = target + offset;
         (eye, look(eye, target), target)
     });
@@ -381,6 +442,11 @@ pub(crate) fn camera_view(session: &Session, hero: Vec2, yaw: f32, zoom: f32) ->
         .map(|f| {
             let forward = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
             let eye = Vec3::new(hero.x, f.eye_height, hero.y) + forward * f.eye_forward;
+            let forward = if tune.orbit.is_some() {
+                forward * pitch.cos() - Vec3::Y * pitch.sin()
+            } else {
+                forward
+            };
             (eye, look(eye, eye + forward), eye_point.unwrap())
         });
     let (eye, rotation, pivot) = match (third, first) {
@@ -426,8 +492,14 @@ impl RuntimeSystem for ActionSystem {
     fn as_any(&self) -> &dyn Any {
         self
     }
-    fn pointer(&mut self, dx: f32, _dy: f32) {
+    fn pointer_drag(&self) -> bool {
+        tuning(&self.sim.session).orbit.is_some()
+    }
+    fn pointer(&mut self, dx: f32, dy: f32) {
         self.yaw = (self.yaw - dx * 0.0035).rem_euclid(std::f32::consts::TAU);
+        if let Some(orbit) = tuning(&self.sim.session).orbit {
+            self.pitch = (self.pitch + dy * 0.0035).clamp(orbit.min_pitch, orbit.max_pitch);
+        }
     }
     fn step(&mut self, state: &mut RuntimeState, input: &ActionMap) {
         self.sim.combat = state.combat.as_ref().map(|c| c.scene.clone());
@@ -463,7 +535,7 @@ impl RuntimeSystem for ActionSystem {
             crate::combat::snapshot(state, self.sim.combat_bodies());
             crate::combat::submit(state, std::mem::take(&mut self.sim.hits));
         }
-        self.sync(state);
+        self.sync(state, true);
     }
     fn combat_bodies(&self) -> Vec<axiom_combat::Body> {
         self.sim.combat_bodies()
@@ -484,7 +556,7 @@ impl RuntimeSystem for ActionSystem {
     fn combat_commit(&mut self, state: &mut RuntimeState) {
         if let Some(combat) = &state.combat {
             self.sim.commit_combat(&combat.scene, &combat.receipts);
-            self.sync(state);
+            self.sync(state, false);
         }
     }
     fn command(
@@ -518,7 +590,7 @@ impl RuntimeSystem for ActionSystem {
                 "dodge" => self.sim.request(Kind::Dodge, Vec2::ZERO)?,
                 _ => anyhow::bail!("unknown action command {action}"),
             };
-            self.sync(state);
+            self.sync(state, false);
             Ok(json!({"status":result,"hero":self.sim.observation()["hero"]}))
         })())
     }
@@ -541,8 +613,10 @@ impl RuntimeSystem for ActionSystem {
             self.held = old.held.clone();
             self.clips = old.clips.clone();
             self.yaw = old.yaw;
+            self.pitch = old.pitch;
             self.zoom = old.zoom;
             self.zoom_target = old.zoom_target;
+            self.shortened_boom = old.shortened_boom;
             next.animation_cues
                 .pending
                 .retain(|p| !self.clips.contains_key(&p.entity));
@@ -559,7 +633,7 @@ impl RuntimeSystem for ActionSystem {
             self.sim.tick = next.tick;
             self.clips.clear();
         }
-        self.sync(next);
+        self.sync(next, false);
         Ok(())
     }
     fn metrics(&self) -> BTreeMap<String, Value> {
@@ -574,7 +648,12 @@ impl RuntimeSystem for ActionSystem {
         // Only for worlds that use the zoom: others keep their observation (and the
         // recordings' state_hash) unchanged.
         let full = self.sim.session.camera_distance;
-        if self.sim.session.first_person.is_none() && self.zoom == full && self.zoom_target == full
+        let tune = tuning(&self.sim.session);
+        let extended = tune.orbit.is_some() || tune.obstruction.is_some();
+        if !extended
+            && self.sim.session.first_person.is_none()
+            && self.zoom == full
+            && self.zoom_target == full
         {
             return BTreeMap::from([("action".into(), observation)]);
         }
@@ -583,6 +662,7 @@ impl RuntimeSystem for ActionSystem {
             self.sim.actors[self.sim.hero].position,
             self.yaw,
             self.zoom,
+            self.pitch,
         );
         observation["camera"] = json!({
             "distance": self.zoom,
@@ -590,6 +670,10 @@ impl RuntimeSystem for ActionSystem {
             "first_person": view.first_person,
             "hero_hidden": self.hide_hero,
         });
+        if extended {
+            observation["camera"]["pitch"] = json!(self.effective_pitch);
+            observation["camera"]["clamp_distance"] = json!(self.clamp_distance);
+        }
         BTreeMap::from([("action".into(), observation)])
     }
     fn validate(&self, state: &RuntimeState) -> Result<()> {
@@ -799,7 +883,11 @@ impl RuntimeSystem for ActionSystem {
                     .fill(egui::Color32::from_black_alpha(205))
                     .inner_margin(12)
                     .show(ui, |ui| {
-                        ui.label("WASD move  ·  Mouse / Q E orbit  ·  Esc pause");
+                        ui.label(if self.pointer_drag() {
+                            "WASD move  ·  Middle drag / Q E orbit  ·  Esc pause"
+                        } else {
+                            "WASD move  ·  Mouse / Q E orbit  ·  Esc pause"
+                        });
                         ui.horizontal(|ui| {
                             for name in ["attack", "dodge", "lock"] {
                                 let label = format!(

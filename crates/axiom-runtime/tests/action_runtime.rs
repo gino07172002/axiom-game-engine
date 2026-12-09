@@ -2,7 +2,10 @@ use axiom_action::{simulation::Simulation, Session};
 use axiom_core::{
     gameplay::RuntimeCommand, local::Target, ContentPackage, CoreEdit, Edit, Request, Store, World,
 };
-use axiom_runtime::{action::ActionSystem, installed_registry, scenario, ActionMap, WorldRuntime};
+use axiom_runtime::{
+    action::ActionSystem, installed_registry, scenario, world::RuntimeSystem, ActionMap,
+    WorldRuntime,
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -239,6 +242,159 @@ fn walk_x(r: &mut WorldRuntime, ticks: u32) {
     let input = ActionMap([("move_x".into(), 1.0)].into());
     for _ in 0..ticks {
         r.step(&input);
+    }
+}
+
+#[test]
+fn orbit_clamps_on_both_decks_and_recovers_only_on_fixed_steps() {
+    for (height, wall_z) in [(0.0, 2.0), (4.0, 3.5)] {
+        let mut world = exploration([0.0, height, 0.0]);
+        add_decks(&mut world, false);
+        for (id, active) in [("walls", true), ("inactive", false)] {
+            world.scenes.push(
+                serde_json::from_value(json!({
+                    "id":id,"active":active,"entities":[]
+                }))
+                .unwrap(),
+            );
+        }
+        let session = world.resources.get_mut("action.session").unwrap();
+        session["camera_tuning"] = json!({
+            "orbit":{"pitch":0.1,"min_pitch":-0.8,"max_pitch":0.55},
+            "obstruction":{"clearance":0.2,"recovery":0.25}
+        });
+        session["obstacles"] = json!([
+            {"min":[-1,2],"max":[1,2.3],"min_y":0,"max_y":3,"scene":"walls"},
+            {"min":[-1,3.5],"max":[1,3.8],"min_y":4,"max_y":7,"scene":"walls"},
+            {"min":[-1,0.9],"max":[1,1.1],"scene":"inactive"}
+        ]);
+        let mut r = WorldRuntime::new(world, 1, installed_registry()).unwrap();
+        let clamped = position(&r, "camera");
+        assert!((clamped[2] - (wall_z - 0.2)).abs() < 1e-5, "{clamped:?}");
+        assert!((clamped[1] - (height + 1.0 + clamped[2] * 0.1_f32.tan())).abs() < 1e-5);
+        assert!((camera_metric(&r, "clamp_distance") - clamped[2] / 0.1_f32.cos()).abs() < 1e-5);
+        assert_eq!(camera_metric(&r, "distance"), 5.5);
+
+        r.set_active_scenes(Some(&["court".into()]));
+        steps(&mut r, 1);
+        let recovering = position(&r, "camera");
+        let clear_z = 5.5_f32.hypot(2.2) * 0.1_f32.cos();
+        assert!((recovering[2] - (clamped[2] + (clear_z - clamped[2]) * 0.25)).abs() < 1e-5);
+        command(&mut r, "lock");
+        assert_eq!(position(&r, "camera"), recovering);
+
+        let mut edited = r.state.compiled.source.clone();
+        edited.title = "Orbit reload".into();
+        r.reconcile(edited, 2).unwrap();
+        assert_eq!(position(&r, "camera"), recovering);
+        steps(&mut r, 40);
+        assert!((position(&r, "camera")[2] - clear_z).abs() < 1e-5);
+
+        r.set_active_scenes(Some(&["court".into(), "walls".into()]));
+        steps(&mut r, 1);
+        assert_eq!(position(&r, "camera"), clamped);
+
+        // A downward boom crosses the surface on each deck before reaching the wall.
+        r.pointer(0.0, -1000.0);
+        steps(&mut r, 1);
+        assert!((camera_metric(&r, "pitch") + 0.8).abs() < 1e-5);
+        assert!((position(&r, "camera")[1] - height - 0.2).abs() < 1e-5);
+    }
+}
+
+fn camera_metric(r: &WorldRuntime, key: &str) -> f32 {
+    r.observation().metrics["action"]["camera"][key]
+        .as_f64()
+        .unwrap() as f32
+}
+
+#[test]
+fn orbit_pitch_and_zoom_transfer_and_legacy_camera_keeps_its_bits() {
+    let mut planar = idle();
+    planar.resources.get_mut("action.session").unwrap()["obstacles"] =
+        json!([{"min":[-1,4.5],"max":[1,5]}]);
+    let mut legacy = WorldRuntime::new(planar.clone(), 1, installed_registry()).unwrap();
+    legacy.pointer(0.0, 800.0);
+    steps(&mut legacy, 1);
+    assert_eq!(
+        position(&legacy, "camera").map(f32::to_bits),
+        [0.0_f32, 3.2, 7.5].map(f32::to_bits)
+    );
+    let camera = legacy.state.transforms[legacy.state.compiled.indices["camera"]]
+        .as_ref()
+        .unwrap();
+    let eye = glam::Vec3::new(0.0, 3.2, 7.5);
+    let legacy_rotation = glam::Quat::from_mat4(
+        &glam::Mat4::look_at_rh(eye, glam::Vec3::new(0.0, 1.0, 2.0), glam::Vec3::Y).inverse(),
+    )
+    .normalize();
+    assert_eq!(
+        camera.rotation.map(f32::to_bits),
+        legacy_rotation.to_array().map(f32::to_bits)
+    );
+    assert!(legacy.observation().metrics["action"]
+        .get("camera")
+        .is_none());
+
+    planar.resources.get_mut("action.session").unwrap()["camera_tuning"] =
+        json!({"obstruction":{}});
+    let obstructed = WorldRuntime::new(planar, 1, installed_registry()).unwrap();
+    assert!((position(&obstructed, "camera")[2] - 4.32).abs() < 1e-5);
+
+    let mut world = idle();
+    world.capabilities.insert("save".into(), 1);
+    let session = world.resources.get_mut("action.session").unwrap();
+    session["camera_tuning"] = json!({
+        "orbit":{"min_pitch":-0.4,"max_pitch":0.65},"zoom_ease":0.5
+    });
+    let mut runtime = WorldRuntime::new(world, 1, installed_registry()).unwrap();
+    assert!((camera_metric(&runtime, "pitch") - 2.2_f32.atan2(5.5)).abs() < 1e-5);
+    runtime.pointer(-100.0, 1000.0);
+    runtime.step(&ActionMap([("zoom".into(), -1.0)].into()));
+    assert!((camera_metric(&runtime, "pitch") - 0.65).abs() < 1e-5);
+    assert!((camera_metric(&runtime, "distance") - 4.95).abs() < 1e-5);
+    let before = position(&runtime, "camera");
+    let mut edited = runtime.state.compiled.source.clone();
+    edited.title = "Reloaded orbit".into();
+    runtime.reconcile(edited, 2).unwrap();
+    assert_eq!(position(&runtime, "camera"), before);
+    assert!((camera_metric(&runtime, "target_distance") - 4.4).abs() < 1e-5);
+    assert!((camera_metric(&runtime, "pitch") - 0.65).abs() < 1e-5);
+    assert!(!runtime
+        .system::<ActionSystem>()
+        .unwrap()
+        .checkpoint_supported());
+    let error = runtime.checkpoint().err().unwrap();
+    assert!(
+        format!("{error:#}").contains("does not implement checkpoints"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn invalid_orbit_and_obstruction_tuning_is_rejected_at_authoring() {
+    for (tuning, field) in [
+        (
+            json!({"orbit":{"min_pitch":0.5,"max_pitch":0.3}}),
+            "camera_tuning.orbit",
+        ),
+        (json!({"orbit":{"min_pitch":-1.6}}), "camera_tuning.orbit"),
+        (json!({"orbit":{"pitch":1.45}}), "camera_tuning.orbit"),
+        (
+            json!({"obstruction":{"clearance":0}}),
+            "camera_tuning.obstruction",
+        ),
+        (
+            json!({"obstruction":{"recovery":1.01}}),
+            "camera_tuning.obstruction",
+        ),
+    ] {
+        let mut world = idle();
+        world.resources.get_mut("action.session").unwrap()["camera_tuning"] = tuning;
+        let error = Store::memory_with(installed_registry().authoring, world)
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains(field), "{error:#}");
     }
 }
 
