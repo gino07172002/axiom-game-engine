@@ -1,6 +1,6 @@
 # Shader 與材質
 
-雙擊 `Play Shader Lab.cmd`。畫面從左至右展示 Lit、Toon、WGSL 掃描線、Alpha Mask 格柵和半透明外殼，前方的吉祥物示範逐 primitive 材質槽。左上方的方塊用 `library-toon.wgsl` 示範主光分段、藍色點光的分段補光、輪廓光與 HDR 調色。展示資料位於 `content/shader-lab`。
+雙擊 `Play Shader Lab.cmd`。畫面從左至右展示 Lit、Toon、WGSL 掃描線、Alpha Mask 格柵和半透明外殼，前方的吉祥物示範逐 primitive 材質槽。左上方的球體用 `library-toon.wgsl` 示範主光分段、藍色點光的分段補光、輪廓光與 HDR 調色。展示資料位於 `content/shader-lab`。
 
 ```powershell
 . .\scripts\env.ps1
@@ -92,7 +92,7 @@ fn surface(s: SurfaceInput) -> vec4<f32> {
 | `axiom_light_count() -> u32` | 當前視圖打包的局部光數，0–32。包含選入預算的 point、spot、area 與 VFX 燈光。 |
 | `axiom_additional_light(i: u32, p: vec3<f32>, n: vec3<f32>) -> AxiomLight` | 以 0 起算的局部光索引，`p` 為世界位置，`n` 為用於陰影偏移的單位法線。區域光使用發光面上距離最近的點。支援 point／spot 陰影。索引超界時所有欄位為 0。 |
 | `axiom_local_light(p: vec3<f32>, n: vec3<f32>) -> vec3<f32>` | 加總所有局部光的線性漫射光，沿用內建 Lambert 與光源半徑 wrap。 |
-| `axiom_local_lights_banded(p: vec3<f32>, n: vec3<f32>, bands: f32, softness: f32) -> vec3<f32>` | 對每盞局部光的 N·L 套用同一個 toon ramp（threshold、wrap 均為 0），乘上光色、衰減與陰影後加總。 |
+| `axiom_local_lights_banded(p: vec3<f32>, n: vec3<f32>, bands: f32, softness: f32) -> vec3<f32>` | 對每盞局部光收到的總強度 `max(N·L,0) × 衰減 × 陰影` 套用同一個 toon ramp（threshold、wrap 均為 0），乘上光色後加總；距離衰減因此也會分段，光的邊緣呈一圈一圈的色帶。 |
 | `axiom_toon_ramp(ndl: f32, bands: f32, softness: f32, threshold: f32, wrap: f32) -> f32` | N·L 為 −1–1，`bands` 為 1–8 的整數，`softness` 為 0–1，`threshold` 為 −0.9–0.9，`wrap` 為 0–1。回傳 0–1 分段漫射係數。 |
 | `axiom_toon_terminator(ndl: f32, threshold: f32, wrap: f32) -> f32` | 參數同 ramp。回傳 0–`wrap` 的明暗交界色帶權重。 |
 | `axiom_rim(n: vec3<f32>, view: vec3<f32>, power: f32) -> f32` | 法線與視線為單位向量，`power` 為正指數（內建 toon 用 0.5–16）。回傳 0–1 輪廓光權重。 |

@@ -36,8 +36,10 @@ fn axiom_local_lights_banded(p: vec3<f32>, n: vec3<f32>, bands: f32, softness: f
     let count = axiom_light_count();
     for (var i = 0u; i < count; i += 1u) {
         let light = axiom_additional_light(i, p, n);
-        let level = axiom_toon_ramp(dot(n, light.direction), bands, softness, 0.0, 0.0);
-        color += level * light.color * light.attenuation * light.shadow;
+        // Band the whole received intensity, so the falloff edge becomes rings instead of a
+        // smooth blob.
+        let intensity = max(dot(n, light.direction), 0.0) * light.attenuation * light.shadow;
+        color += axiom_toon_ramp(intensity, bands, softness, 0.0, 0.0) * light.color;
     }
     return color;
 }

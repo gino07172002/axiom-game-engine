@@ -26,7 +26,7 @@ fn shader_assets_resolve_to_immutable_sources_and_material_runs() {
     assert!(scan["wgsl"].as_str().unwrap().contains("fn surface"));
     let runtime = WorldRuntime::new(pkg.world, 1, registry).unwrap();
     let frame = runtime.render_frame();
-    assert_eq!(frame.cube_materials.len(), 7);
+    assert_eq!(frame.cube_materials.len(), 6);
     assert_eq!(
         frame.shaders.materials["scanner"].values[..4],
         [8., 1., 0., 0.]

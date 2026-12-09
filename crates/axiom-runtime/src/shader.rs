@@ -1108,6 +1108,8 @@ fn zero_light(l: AxiomLight) -> bool {{
     let key = axiom_main_light(p);
     let local = axiom_additional_light(0u, p, n);
     let expected_local = vec3<f32>(0.125, 0.0625, 0.0);
+    // Received intensity 1 x 0.25 x 0.25 = 0.0625 passes only the first of three band edges.
+    let expected_banded = vec3<f32>(2.0, 1.0, 0.0) / 3.0;
     let ok = abs(actual - old_ramp(x, toon)) <= 1e-6
         && axiom_sun_count() == 1u && axiom_light_count() == 1u
         && zero_light(axiom_sun(axiom_sun_count(), p))
@@ -1119,7 +1121,7 @@ fn zero_light(l: AxiomLight) -> bool {{
         && all(local.direction == n) && all(local.color == vec3<f32>(2.0, 1.0, 0.0))
         && local.attenuation == 0.25 && local.shadow == 0.25
         && all(abs(axiom_local_light(p,n) - expected_local) < vec3<f32>(1e-6))
-        && all(abs(axiom_local_lights_banded(p,n,3.0,0.1) - expected_local) < vec3<f32>(1e-6));
+        && all(abs(axiom_local_lights_banded(p,n,3.0,0.1) - expected_banded) < vec3<f32>(1e-5));
     results[id.x] = select(0u, 1u, ok);
 }}
 "#,

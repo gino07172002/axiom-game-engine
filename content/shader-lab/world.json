@@ -3,7 +3,7 @@
   "id": "shader-lab",
   "title": "Shader Lab / Lit · Toon · Scan · Mask · Blend",
   "capabilities": {"animation": 1, "core": 1, "render": 1, "shader": 1},
-  "systems": ["animation.evaluate"],
+  "systems": ["geometry.prepare", "animation.evaluate"],
   "entities": [
     {"id":"floor","components":{"core.transform":{"position":[0,-0.25,0],"scale":[16,0.35,10]},"render.mesh":{"parts":[{"color":[0.13,0.17,0.22],"grid":true}]}}},
     {"id":"pedestals","components":{"core.transform":{},"render.mesh":{"parts":[
@@ -25,13 +25,13 @@
       "render.material_slots":{"names":{"hair":"slot-scan","white":"slot-toon"}}
     }},
     {"id":"library-toon","label":"Toon lighting library","components":{
-      "core.transform":{"position":[-4.0,2.76,0.6],"rotation":[0,0.21644,0,0.976296],"scale":[1.13,1.02,1.05]},
-      "render.mesh":{"parts":[{"color":[1,1,1]}]},
+      "core.transform":{"position":[-4.0,2.85,0.6],"scale":[0.55,0.55,0.55]},
+      "render.geometry":{"shape":"sphere","segments":48,"rings":32},
       "render.material":{"id":"library-toon"}
     }},
     {"id":"library-toon-fill","components":{
-      "core.transform":{"position":[-3.77,2.93,1.33]},
-      "render.light":{"kind":"point","color":[0.06,0.45,1.0],"intensity":1.7,"range":1.1}
+      "core.transform":{"position":[-3.55,3.05,1.25]},
+      "render.light":{"kind":"point","color":[0.06,0.45,1.0],"intensity":2.5,"range":1.2}
     }},
     {"id":"camera","components":{"core.transform":{"position":[0,4.3,11],"rotation":[-0.151,0,0,0.9885338]},"render.camera":{"projection":{"kind":"orthographic","height":6.5},"near":0.1,"far":100,"viewport":[0,0,1,1],"active":true}}}
   ],
@@ -59,7 +59,7 @@
         "glass":{"shader":"unlit","tint":[1,1,1,0.24],"alpha":"blend"},
         "slot-scan":{"shader":"scan","tint":[1,0.45,0.08,1]},
         "slot-toon":{"shader":"toon","tint":[0.55,0.25,0.95,1],"parameters":{"bands":3,"rim":0.18}},
-        "library-toon":{"shader":"library-toon","alpha":"blend","parameters":{"lit_color":[0.92,0.30,0.12,1]}}
+        "library-toon":{"shader":"library-toon","parameters":{"lit_color":[0.92,0.30,0.12,1]}}
       }
     }
   }
