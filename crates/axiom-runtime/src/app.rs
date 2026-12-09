@@ -127,6 +127,8 @@ pub enum RunMode {
 }
 struct App {
     cursor: [f32; 2],
+    pointer_px: Option<[f64; 2]>,
+    orbit_drag: bool,
     receipts: axiom_core::retry::SessionReceipts,
     history: axiom_core::observe::ObservationHistory,
     commands: std::sync::mpsc::Receiver<crate::bridge::RuntimeRequest>,
@@ -954,6 +956,8 @@ impl App {
             egui_state: None,
             keys: HashSet::new(),
             mouse_down: false,
+            pointer_px: None,
+            orbit_drag: false,
             wheel: 0.0,
             focused: true,
             captured: false,
@@ -1696,6 +1700,7 @@ impl App {
         if !on {
             self.keys.clear();
             self.mouse_down = false;
+            self.clear_camera_pointer();
         } else {
             // Typing in an editor field would otherwise keep receiving keys.
             let focused = self.ctx.memory(|m| m.focused());
@@ -1718,6 +1723,80 @@ impl App {
         } else {
             !consumed
         }
+    }
+
+    fn camera_pointer_available(&self) -> bool {
+        self.ui.playing && !self.ui.console && self.focused && !self.runtime.ui_paused()
+    }
+
+    fn clear_camera_pointer(&mut self) {
+        self.orbit_drag = false;
+        self.pointer_px = None;
+        self.wheel = 0.0;
+    }
+
+    fn camera_pointer_to_game(&self, consumed: bool) -> bool {
+        if !self.camera_pointer_available() || self.captured || !self.pointer_to_game(consumed) {
+            return false;
+        }
+        let Some([x, y]) = self.pointer_px else {
+            return true;
+        };
+        let pos = egui::pos2(x as f32, y as f32) / self.ctx.pixels_per_point();
+        let over_overlay = |ctx: &egui::Context, pos| {
+            ctx.layer_id_at(pos)
+                .is_some_and(|layer| layer.order != egui::Order::Background)
+        };
+        if self.play_in_tab() {
+            let game = &self.editor.as_ref().unwrap().game;
+            let scale = editor::game::hud_scale(game.rect.size(), self.ctx.screen_rect().size());
+            game.camera.is_none()
+                && game.rect.contains(pos)
+                && !over_overlay(&self.ctx, pos)
+                && !self
+                    .game_ctx
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.is_using_pointer() || over_overlay(ctx, pos / scale))
+        } else {
+            !self.ctx.is_using_pointer() && !over_overlay(&self.ctx, pos)
+        }
+    }
+
+    fn camera_pointer_move(&mut self, position: [f64; 2], consumed: bool) {
+        let previous = self.pointer_px.replace(position);
+        if self.orbit_drag {
+            if self.camera_pointer_to_game(consumed) && self.runtime.pointer_drag() {
+                if let Some([x, y]) = previous {
+                    self.mouse_look((position[0] - x) as f32, (position[1] - y) as f32);
+                }
+            } else {
+                self.orbit_drag = false;
+            }
+        }
+    }
+
+    fn camera_pointer_button(&mut self, down: bool, consumed: bool) {
+        self.orbit_drag =
+            down && self.camera_pointer_to_game(consumed) && self.runtime.pointer_drag();
+    }
+
+    fn camera_pointer_wheel(&mut self, notches: f32, consumed: bool) {
+        if self.camera_pointer_to_game(consumed) && notches.is_finite() {
+            self.wheel = (self.wheel + notches).clamp(-8.0, 8.0);
+        }
+    }
+
+    fn window_focus(&mut self, focused: bool) {
+        self.focused = focused;
+        if !focused {
+            self.clear_camera_pointer();
+            if self.play_in_tab() || self.runtime.pointer_drag() {
+                self.set_game_input(false);
+                self.keys.clear();
+                self.mouse_down = false;
+            }
+        }
+        self.capture();
     }
 
     /// The first active camera's view (authored order, input contexts respected), as the
@@ -2253,7 +2332,7 @@ impl App {
         }
     }
 
-    /// Raw mouse motion while the pointer is captured (mouse-look), recorded as it applies.
+    /// Relative pointer motion during mouse-look or a drag, recorded as it applies.
     /// The player's sensitivity and Y inversion (plan S2) apply here, before the simulation
     /// and the recorder, so a replay needs no settings.
     fn mouse_look(&mut self, dx: f32, dy: f32) {
@@ -2460,11 +2539,15 @@ impl App {
         }
     }
     fn capture(&mut self) {
+        if !self.camera_pointer_available() {
+            self.clear_camera_pointer();
+        }
         // In the Game tab the mouse is locked only after a click gave the game the input.
         let should = self.ui.playing
             && !self.ui.console
             && (self.game_input || !self.play_in_tab())
             && self.runtime.pointer_allowed()
+            && !self.runtime.pointer_drag()
             && self.focused
             && !self.is_headless();
         if let Some(window) = &self.window {
@@ -4291,9 +4374,14 @@ impl ApplicationHandler for App {
                         (position.y as f32 / size.height.max(1) as f32).clamp(0.0, 1.0),
                     ];
                 }
+                self.camera_pointer_move([position.x, position.y], consumed);
                 if self.ui.playing && !self.ui.console && !self.captured {
                     self.screen_pointer(crate::world::PointerKind::Move);
                 }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.orbit_drag = false;
+                self.pointer_px = None;
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -4308,36 +4396,25 @@ impl ApplicationHandler for App {
                     self.screen_pointer(crate::world::PointerKind::SecondaryDown);
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => {
-                if self.ui.playing
-                    && !self.ui.console
-                    && !self.captured
-                    && self.pointer_to_game(consumed)
-                {
-                    let notches = match delta {
-                        winit::event::MouseScrollDelta::LineDelta(_, y) => y,
-                        winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 50.0,
-                    };
-                    self.wheel = (self.wheel + notches).clamp(-8.0, 8.0);
-                }
-            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Middle,
+                ..
+            } => self.camera_pointer_button(state == ElementState::Pressed, consumed),
+            WindowEvent::MouseWheel { delta, .. } => self.camera_pointer_wheel(
+                match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 50.0,
+                },
+                consumed,
+            ),
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 if let Some(r) = &mut self.renderer {
                     r.resize(size);
                 }
             }
-            WindowEvent::Focused(value) => {
-                self.focused = value;
-                if !value && self.play_in_tab() {
-                    self.set_game_input(false);
-                    // A button held over the game when the window lost focus may never be
-                    // released here.
-                    self.keys.clear();
-                    self.mouse_down = false;
-                }
-                self.capture();
-            }
+            WindowEvent::Focused(value) => self.window_focus(value),
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     let down = event.state == ElementState::Pressed;
@@ -4514,6 +4591,101 @@ mod tests {
     use super::*;
     use axiom_core::Edit;
     use serde_json::{json, Value};
+
+    #[test]
+    fn camera_drag_and_wheel_yield_to_ui_and_focus_loss() {
+        let registry = crate::installed_registry();
+        let mut world = axiom_core::ContentPackage::load(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/action"),
+            &registry.authoring,
+        )
+        .unwrap()
+        .world;
+        world.resources.get_mut("action.session").unwrap()["camera_tuning"] =
+            json!({"orbit":{"pitch":0.2}});
+        world.resources.get_mut("input.bindings").unwrap()["axes"]["zoom"] =
+            json!({"negative":"WheelUp","positive":"WheelDown"});
+        let mut app = editor_app_with(world);
+        let camera = |app: &App| app.runtime.observation().metrics["action"]["camera"].clone();
+        let pitch = |camera: &Value| camera["pitch"].as_f64().unwrap();
+        let eye = |app: &App| app.runtime.render_frame().views[0].eye;
+        // Play Maximized uses the same window-event routing as the standalone player.
+        app.editor_play(true).unwrap();
+        app.editor.as_mut().unwrap().play.maximized = true;
+        assert!(app.ui.playing);
+        let initial = camera(&app);
+        let initial_eye = eye(&app);
+        app.camera_pointer_move([100.0, 100.0], false);
+        app.camera_pointer_button(true, true);
+        app.camera_pointer_move([130.0, 150.0], false);
+        app.camera_pointer_wheel(1.0, true);
+        app.advance(FIXED_DT);
+        assert_eq!(camera(&app), initial);
+        assert_eq!(eye(&app), initial_eye);
+
+        app.camera_pointer_button(true, false);
+        app.camera_pointer_move([160.0, 170.0], false);
+        app.camera_pointer_wheel(1.0, false);
+        app.advance(FIXED_DT);
+        let moved = camera(&app);
+        assert!(pitch(&moved) > pitch(&initial));
+        assert!(moved["target_distance"].as_f64().unwrap() < 5.5);
+        assert_ne!(eye(&app).x, initial_eye.x);
+
+        app.camera_pointer_move([180.0, 175.0], true);
+        app.camera_pointer_move([200.0, 190.0], false);
+        app.advance(FIXED_DT);
+        assert!((pitch(&camera(&app)) - pitch(&moved)).abs() < 1e-5);
+
+        app.camera_pointer_button(true, false);
+        app.camera_pointer_wheel(-1.0, false);
+        app.window_focus(false);
+        app.camera_pointer_move([1000.0, 1000.0], false);
+        app.camera_pointer_wheel(-1.0, false);
+        app.window_focus(true);
+        app.camera_pointer_move([1100.0, 1100.0], false);
+        app.advance(FIXED_DT);
+        assert!((pitch(&camera(&app)) - pitch(&moved)).abs() < 1e-5);
+        assert_eq!(camera(&app)["target_distance"], moved["target_distance"]);
+
+        app.camera_pointer_button(true, false);
+        app.camera_pointer_move([1100.0, 1105.0], false);
+        app.camera_pointer_button(false, true);
+        app.camera_pointer_move([1150.0, 1200.0], false);
+        app.advance(FIXED_DT);
+        let pitch_delta = pitch(&camera(&app)) - pitch(&moved);
+        assert!((pitch_delta - 5.0 * 0.0035).abs() < 1e-5, "{pitch_delta}");
+
+        // The docked viewport can forward pointer events it consumes, while the game's
+        // separate egui context gets priority over its own controls.
+        let editor = app.editor.as_mut().unwrap();
+        editor.play.maximized = false;
+        editor.game.hovered = true;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        editor.game.rect = rect;
+        let raw = || egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        let _ = app.ctx.run(raw(), |_| {});
+        let game_ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = game_ctx.run(raw(), |ctx| {
+                egui::Area::new(egui::Id::new("wheel_ui"))
+                    .fixed_pos(egui::pos2(20.0, 20.0))
+                    .show(ctx, |ui| {
+                        ui.allocate_exact_size(egui::vec2(100.0, 100.0), egui::Sense::click());
+                    });
+            });
+        }
+        app.game_ctx = Some(game_ctx);
+        app.camera_pointer_move([60.0, 60.0], true);
+        app.camera_pointer_wheel(-1.0, true);
+        assert_eq!(app.wheel, 0.0);
+        app.camera_pointer_move([300.0, 300.0], true);
+        app.camera_pointer_wheel(-1.0, true);
+        assert_eq!(app.wheel, -1.0);
+    }
 
     #[test]
     fn editor_preview_pins_authoring_and_discards_simulation_on_stop() {

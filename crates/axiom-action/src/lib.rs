@@ -261,8 +261,7 @@ fn combat_hud() -> bool {
     true
 }
 
-/// `action.session.camera_tuning` (plan C1). Every field is optional; the defaults are the
-/// values the follow camera always used.
+/// Unset fields preserve the existing follow camera.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CameraTuning {
@@ -284,6 +283,77 @@ pub struct CameraTuning {
     /// Orbit speed at full axis (radians per second, default 1.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orbit_speed: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbit: Option<CameraOrbit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obstruction: Option<CameraObstruction>,
+}
+
+/// Enables drag orbit. Positive pitch raises the camera above its pivot.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraOrbit {
+    /// Defaults to the angle from the authored camera height and distance.
+    pub pitch: Option<f32>,
+    #[serde(default = "min_camera_pitch")]
+    pub min_pitch: f32,
+    #[serde(default = "max_camera_pitch")]
+    pub max_pitch: f32,
+}
+fn min_camera_pitch() -> f32 {
+    -1.3
+}
+fn max_camera_pitch() -> f32 {
+    1.4
+}
+impl CameraOrbit {
+    pub fn pitch(&self, height: f32, distance: f32) -> f32 {
+        self.pitch
+            .unwrap_or_else(|| height.atan2(distance))
+            .clamp(self.min_pitch, self.max_pitch)
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            (-1.5..=1.5).contains(&self.min_pitch)
+                && (-1.5..=1.5).contains(&self.max_pitch)
+                && self.min_pitch < self.max_pitch
+                && self
+                    .pitch
+                    .is_none_or(|p| (self.min_pitch..=self.max_pitch).contains(&p)),
+            "camera_tuning.orbit: require ordered pitch limits within -1.5..1.5 rad and pitch within those limits"
+        );
+        Ok(())
+    }
+}
+
+/// Enables boom clearance and fixed-step extension after an obstruction clears.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraObstruction {
+    #[serde(default = "camera_clearance")]
+    pub clearance: f32,
+    #[serde(default = "camera_recovery")]
+    pub recovery: f32,
+}
+fn camera_clearance() -> f32 {
+    0.18
+}
+fn camera_recovery() -> f32 {
+    0.15
+}
+impl CameraObstruction {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            (0.01..=0.5).contains(&self.clearance),
+            "camera_tuning.obstruction: clearance must be 0.01..0.5 m"
+        );
+        ensure!(
+            (0.01..=1.0).contains(&self.recovery),
+            "camera_tuning.obstruction: recovery must be 0.01..1 per step"
+        );
+        Ok(())
+    }
 }
 impl CameraTuning {
     pub fn zoom_step(&self) -> f32 {
@@ -339,6 +409,12 @@ impl CameraTuning {
             (0.1..=10.0).contains(&self.orbit_speed()),
             "camera_tuning: orbit_speed must be 0.1..10 rad/s"
         );
+        if let Some(orbit) = self.orbit {
+            orbit.validate()?;
+        }
+        if let Some(obstruction) = self.obstruction {
+            obstruction.validate()?;
+        }
         Ok(())
     }
 }
@@ -587,7 +663,7 @@ pub fn register(r: &mut Registry) {
     r.movers
         .insert("action.actor".into(), "action.simulate".into());
     r.resource(ABILITIES,"action",json!({"abilities":"stable ID -> {kind:attack|dodge,clip,duration,cost,cooldown,active?,invulnerable?,chain?,chain_window?,dodge_window?,damage,range,arc_degrees,travel_speed,events:[{tick,sound}]}","windows":"half-open [start,end), fixed 120 Hz ticks","duration":"1..2400","cost":"0..1000","range":"0..6"}),|v|serde_json::from_value::<Library>(v.clone())?.validate());
-    r.resource(SESSION,"action",json!({"hero":"entity ID","camera":"entity ID","bounds":"{min:[x,z],max:[x,z]}","obstacles":"up to 128 {min:[x,z],max:[x,z],min_y?,max_y?,scene?}; Y faces are finite meters (unbounded when omitted), min_y < max_y, scene?: active scene ID","input_buffer_ticks":"0..60","lock_range":"meters","camera_distance":"meters","camera_height":"meters","camera_yaw":"radians","enemy_notice_range":"meters","hit_sound":"audio cue ID","hud?":"bool, default true","first_person?":"{eye_height: meters 0.2..3, eye_forward?: meters 0..1 (default 0.25)}: the optional zoom axis (input.bindings, e.g. WheelUp/WheelDown) ends in a first-person view; without it zoom stops at the closest third-person distance","camera_tuning?":"{zoom_step? 0.5..0.95 (default 0.8, distance x per wheel notch), first_person_from? m (1.6), first_person_at? m (0.5), zoom_ease? 0.01..1 per step (0.08), hide_within? m (0.6), orbit_speed? rad/s (1.5)}"}),|v|serde_json::from_value::<Session>(v.clone())?.validate());
+    r.resource(SESSION,"action",json!({"hero":"entity ID","camera":"entity ID","bounds":"{min:[x,z],max:[x,z]}","obstacles":"up to 128 {min:[x,z],max:[x,z],min_y?,max_y?,scene?}; Y faces are finite meters (unbounded when omitted), min_y < max_y, scene?: active scene ID","input_buffer_ticks":"0..60","lock_range":"meters","camera_distance":"meters","camera_height":"meters","camera_yaw":"radians","enemy_notice_range":"meters","hit_sound":"audio cue ID","hud?":"bool, default true","first_person?":"{eye_height: meters 0.2..3, eye_forward?: meters 0..1 (default 0.25)}: the optional zoom axis (input.bindings, e.g. WheelUp/WheelDown) ends in a first-person view; without it zoom stops at the closest third-person distance","camera_tuning?":"{zoom_step? 0.5..0.95 (default 0.8, distance x per wheel notch), first_person_from? m (1.6), first_person_at? m (0.5), zoom_ease? 0.01..1 per step (0.08), hide_within? m (0.6), orbit_speed? rad/s (1.5), orbit?: {pitch? rad (authored height/distance angle), min_pitch? rad (-1.3), max_pitch? rad (1.4); ordered limits within -1.5..1.5, middle-button drag}, obstruction?: {clearance? 0.01..0.5 m (0.18), recovery? 0.01..1 per step (0.15)}}"}),|v|serde_json::from_value::<Session>(v.clone())?.validate());
     r.systems.insert(
         "action.simulate".into(),
         SystemDescriptor {
