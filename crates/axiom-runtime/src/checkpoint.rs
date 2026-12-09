@@ -1,5 +1,8 @@
 //! Checkpoints contain simulation state, independent of immutable authoring history.
-use crate::{gameplay::Progress, world::WorldRuntime};
+use crate::{
+    gameplay::Progress,
+    world::{ControlFlags, WorldRuntime},
+};
 use anyhow::{ensure, Context, Result};
 use axiom_core::*;
 use serde::{Deserialize, Serialize};
@@ -26,6 +29,8 @@ pub struct Checkpoint {
     /// Random stream position. Absent in pre-0.4.1 saves, which restore the content seed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rng: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub control_suppressed: BTreeMap<String, u8>,
     /// Native system state by system ID (`RuntimeSystem::save_state`, e.g. animation
     /// playback). Absent in older saves; a system that needs it then refuses the load.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -92,6 +97,11 @@ impl WorldRuntime {
             entities,
             gameplay: self.state.gameplay.as_ref().map(|g| g.progress()),
             rng: Some(self.state.rng),
+            control_suppressed: self
+                .state
+                .suppressed_controls()
+                .map(|(id, bits)| (id.to_owned(), bits))
+                .collect(),
             systems: self.save_system_states()?,
         })
     }
@@ -152,6 +162,10 @@ impl WorldRuntime {
         next.state.tick = c.tick;
         if let Some(rng) = c.rng {
             next.state.rng = rng;
+        }
+        for (id, &bits) in &c.control_suppressed {
+            next.state
+                .set_control_suppressed(id, ControlFlags::from_bits(bits)?, true)?;
         }
         ensure!(
             next.state.gameplay.is_some() == c.gameplay.is_some(),

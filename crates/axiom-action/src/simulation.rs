@@ -66,6 +66,14 @@ pub struct Simulation {
     pub hits: Vec<axiom_combat::Hit>,
     pub external_target: Option<String>,
 }
+
+/// Controller overrides supplied by the host for the current fixed step.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ControlSuppression {
+    pub movement: bool,
+    pub targeting: bool,
+    pub facing: bool,
+}
 pub fn walkable(s: &Session, p: Vec2, radius: f32) -> bool {
     walkable_with(&s.bounds, s.obstacles.iter(), p, radius)
 }
@@ -217,6 +225,10 @@ impl Simulation {
         }
     }
     pub fn lock(&mut self) {
+        self.lock_with_filter(|_| true);
+    }
+
+    pub fn lock_with_filter(&mut self, targetable: impl Fn(&str) -> bool) {
         if self.target.take().is_some() || self.external_target.take().is_some() {
             return;
         }
@@ -226,7 +238,8 @@ impl Simulation {
                 .bodies
                 .values()
                 .filter(|b| {
-                    b.alive()
+                    targetable(&b.handle.id)
+                        && b.alive()
                         && b.faction != hero.def.faction
                         && b.position.distance(hero.position) <= self.session.lock_range
                         && scene.line_clear(hero.position, b.position)
@@ -245,7 +258,8 @@ impl Simulation {
             .iter()
             .enumerate()
             .filter(|(_, a)| {
-                a.health > 0.0
+                targetable(&a.id)
+                    && a.health > 0.0
                     && a.def.faction != hero.def.faction
                     && a.position.distance(hero.position) <= self.session.lock_range
                     && clear_segment(self.obstacles_for(self.hero), hero.position, a.position)
@@ -348,7 +362,7 @@ impl Simulation {
             Ok("buffered")
         }
     }
-    fn try_buffer(&mut self, i: usize) {
+    fn try_buffer(&mut self, i: usize, suppress_facing: bool) {
         let Some(buffer) = self.actors[i].buffered.clone() else {
             return;
         };
@@ -358,7 +372,10 @@ impl Simulation {
         }
         let id = self.choice(i, buffer.kind);
         if self.startable(i, &id) && self.funded(i, &id) {
-            if buffer.kind == Kind::Dodge && buffer.direction.length_squared() > 1e-6 {
+            if !suppress_facing
+                && buffer.kind == Kind::Dodge
+                && buffer.direction.length_squared() > 1e-6
+            {
                 self.actors[i].yaw = facing(buffer.direction);
             }
             self.start(i, id);
@@ -417,23 +434,35 @@ impl Simulation {
     pub fn step_with_hero_movement(
         &mut self,
         movement: Vec2,
+        place_hero: impl FnMut(&mut Session, Vec2, f32) -> bool,
+    ) {
+        self.step_with_controls(movement, place_hero, |_| ControlSuppression::default());
+    }
+
+    pub fn step_with_controls(
+        &mut self,
+        movement: Vec2,
         mut place_hero: impl FnMut(&mut Session, Vec2, f32) -> bool,
+        suppression: impl Fn(&str) -> ControlSuppression,
     ) {
         self.tick += 1;
         if self.external_target.as_ref().is_some_and(|id| {
-            self.combat
-                .as_ref()
-                .and_then(|s| s.bodies.get(id))
-                .is_none_or(|b| {
-                    !b.alive()
-                        || b.position.distance(self.actors[self.hero].position)
-                            > self.session.lock_range
-                })
+            suppression(id).targeting
+                || self
+                    .combat
+                    .as_ref()
+                    .and_then(|s| s.bodies.get(id))
+                    .is_none_or(|b| {
+                        !b.alive()
+                            || b.position.distance(self.actors[self.hero].position)
+                                > self.session.lock_range
+                    })
         }) {
             self.external_target = None;
         }
         if self.target.is_some_and(|i| {
-            self.actors[i].health <= 0.0
+            suppression(&self.actors[i].id).targeting
+                || self.actors[i].health <= 0.0
                 || self.actors[i]
                     .position
                     .distance(self.actors[self.hero].position)
@@ -446,13 +475,14 @@ impl Simulation {
             if self.actors[i].health <= 0.0 {
                 continue;
             }
+            let controls = suppression(&self.actors[i].id);
             let finished = self.actors[i].active.as_ref().is_some_and(|a| {
                 self.tick - a.started >= u64::from(self.library.abilities[&a.ability].duration)
             });
             if finished {
                 self.actors[i].active = None;
             }
-            self.try_buffer(i);
+            self.try_buffer(i, controls.facing);
             if self.actors[i].active.is_none() {
                 self.actors[i].stamina = (self.actors[i].stamina + self.actors[i].def.regen * DT)
                     .min(self.actors[i].def.stamina);
@@ -467,7 +497,11 @@ impl Simulation {
                     scene
                         .bodies
                         .values()
-                        .filter(|b| b.alive() && b.faction != self.actors[i].def.faction)
+                        .filter(|b| {
+                            b.alive()
+                                && b.faction != self.actors[i].def.faction
+                                && !suppression(&b.handle.id).targeting
+                        })
                         .min_by(|a, b| {
                             a.position
                                 .distance_squared(self.actors[i].position)
@@ -479,37 +513,35 @@ impl Simulation {
                 let target = if i == self.hero {
                     self.target
                 } else {
-                    Some(self.hero)
+                    (!suppression(&self.actors[self.hero].id).targeting).then_some(self.hero)
                 };
                 target.map(|j| self.actors[j].position)
             };
             let direction = target_position.map_or(Vec2::ZERO, |p| p - self.actors[i].position);
-            if self.actors[i].active.is_none()
+            if !controls.facing
+                && self.actors[i].active.is_none()
                 && direction.length_squared() > 1e-6
                 && (i == self.hero || direction.length() <= self.session.enemy_notice_range)
             {
                 self.actors[i].yaw = facing(direction);
             }
-            if self.actors[i].def.ai && !self.defeated() && !self.victory() {
+            if let Some(target) = target_position
+                .filter(|_| self.actors[i].def.ai && !self.defeated() && !self.victory())
+            {
                 let id = self.actors[i].def.attack.clone();
                 let distance = direction.length();
                 if self.actors[i].active.is_none()
                     && distance <= self.library.abilities[&id].range * 0.90
-                    && self.combat.as_ref().is_none_or(|s| {
-                        s.line_clear(
-                            self.actors[i].position,
-                            target_position.unwrap_or(self.actors[self.hero].position),
-                        )
-                    })
-                    && clear_segment(
-                        self.obstacles_for(i),
-                        self.actors[i].position,
-                        target_position.unwrap_or(self.actors[self.hero].position),
-                    )
+                    && self
+                        .combat
+                        .as_ref()
+                        .is_none_or(|s| s.line_clear(self.actors[i].position, target))
+                    && clear_segment(self.obstacles_for(i), self.actors[i].position, target)
                     && self.funded(i, &id)
                 {
                     self.start(i, id);
-                } else if self.actors[i].active.is_none()
+                } else if !controls.movement
+                    && self.actors[i].active.is_none()
                     && distance <= self.session.enemy_notice_range
                     && distance > self.library.abilities[&id].range * 0.80
                 {
@@ -527,16 +559,21 @@ impl Simulation {
                     .filter(|e| elapsed > 0 && e.tick == elapsed)
                     .map(|e| e.sound.clone())
                     .collect::<Vec<_>>();
-                let travel = forward(self.actors[i].yaw) * ability.travel_speed * DT;
-                self.move_actor(i, travel, &mut place_hero);
+                if !controls.movement {
+                    let travel = forward(self.actors[i].yaw) * ability.travel_speed * DT;
+                    self.move_actor(i, travel, &mut place_hero);
+                }
                 for sound in sounds {
                     self.emit(i, "sound", Some(sound));
                 }
-            } else if i == self.hero && !self.defeated() {
+            } else if i == self.hero && !self.defeated() && !controls.movement {
                 let movement = movement.clamp_length_max(1.0);
                 self.move_actor(i, movement * self.actors[i].def.speed * DT, &mut place_hero);
                 self.actors[i].moving = movement.length_squared() > 1e-6;
-                if self.target.is_none() && self.external_target.is_none() && self.actors[i].moving
+                if !controls.facing
+                    && self.target.is_none()
+                    && self.external_target.is_none()
+                    && self.actors[i].moving
                 {
                     self.actors[i].yaw = facing(movement);
                 }

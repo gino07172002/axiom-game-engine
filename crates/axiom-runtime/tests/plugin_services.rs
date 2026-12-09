@@ -4,7 +4,8 @@ use anyhow::Result;
 use axiom_core::{gameplay::RuntimeCommand, ContentPackage, SystemDescriptor, World};
 use axiom_runtime::animation::PlayOptions;
 use axiom_runtime::world::{
-    ActionMap, Plugin, PointerKind, RuntimeRegistry, RuntimeState, RuntimeSystem, WorldRuntime,
+    ActionMap, ControlFlags, Plugin, PointerKind, RuntimeRegistry, RuntimeState, RuntimeSystem,
+    WorldRuntime,
 };
 use serde_json::{json, Value};
 use std::{any::Any, path::Path};
@@ -439,6 +440,123 @@ fn entities_tagged_yields_the_matching_entity_ids_from_a_package() {
 }
 
 #[test]
+fn scene_service_rejects_an_unknown_id_without_changing_state() {
+    let mut r = lab();
+    let visible = r.state.compiled.enabled.clone();
+    let scenes = r.state.active_scene_flags();
+    assert!(r
+        .state
+        .set_active_scenes(Some(&["missing-scene".into()]))
+        .unwrap_err()
+        .to_string()
+        .contains("missing-scene"));
+    assert!(r.state.scene_active_override.is_none());
+    assert_eq!(r.state.active_scene_flags(), scenes);
+    assert_eq!(r.state.compiled.enabled, visible);
+}
+
+#[test]
+fn entity_services_reject_an_unknown_id_without_changing_state() {
+    let mut r = lab();
+    let visible = r.state.compiled.enabled.clone();
+    assert!(r
+        .state
+        .set_entity_enabled("missing-entity", false)
+        .unwrap_err()
+        .to_string()
+        .contains("missing-entity"));
+    assert!(r
+        .state
+        .set_control_suppressed("missing-entity", ControlFlags::MOVE, true)
+        .unwrap_err()
+        .to_string()
+        .contains("missing-entity"));
+    assert!(!r.set_entity_hidden("missing-entity", true));
+    assert_eq!(
+        r.state.control_suppressed("missing-entity"),
+        ControlFlags::empty()
+    );
+    assert_eq!(r.state.compiled.enabled, visible);
+}
+
+#[test]
+fn set_entity_enabled_hides_and_restores_a_rendered_entity() {
+    let mut r = lab();
+    let visible = r.render_frame().meshes.len();
+    r.state.set_entity_enabled("face", false).unwrap();
+    assert!(!r.state.compiled.enabled[r.state.compiled.indices["face"]]);
+    assert!(r.render_frame().meshes.len() < visible);
+    r.state.set_entity_enabled("face", true).unwrap();
+    assert!(r.state.compiled.enabled[r.state.compiled.indices["face"]]);
+    assert_eq!(r.render_frame().meshes.len(), visible);
+}
+
+#[test]
+fn control_suppression_hot_reload_follows_ids_and_observation_lists_nonzero_bits() {
+    let mut r = lab();
+    let before = r.state.compiled.indices["face"];
+    r.state
+        .set_control_suppressed("face", ControlFlags::MOVE | ControlFlags::LOOK_AT, true)
+        .unwrap();
+    r.state
+        .set_control_suppressed("face", ControlFlags::MOVE, false)
+        .unwrap();
+    r.state
+        .set_control_suppressed("face2", ControlFlags::TARGETABLE, true)
+        .unwrap();
+    let mut edited = world();
+    edited.entities.reverse();
+    r.reconcile(edited, 2).unwrap();
+    let after = r.state.compiled.indices["face"];
+    assert_ne!(before, after);
+    assert_eq!(r.state.control_suppressed("face"), ControlFlags::LOOK_AT);
+    assert_eq!(
+        r.state.control_suppressed("face2"),
+        ControlFlags::TARGETABLE
+    );
+    assert_eq!(
+        r.observation().metrics["control_suppressed"],
+        json!({"face": 4, "face2": 2})
+    );
+}
+
+#[test]
+fn control_suppression_round_trips_through_checkpoint_json() {
+    let mut w = world();
+    w.capabilities.insert("save".into(), 1);
+    let savable = || WorldRuntime::new(w.clone(), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = savable();
+    let flags = ControlFlags::MOVE | ControlFlags::GROUND_IK;
+    r.state.set_control_suppressed("face", flags, true).unwrap();
+    let saved = serde_json::to_value(r.checkpoint().unwrap()).unwrap();
+    let mut restored = savable();
+    restored
+        .restore_checkpoint(&serde_json::from_value(saved).unwrap())
+        .unwrap();
+    assert_eq!(restored.state.control_suppressed("face"), flags);
+}
+
+#[test]
+fn a_legacy_checkpoint_without_control_suppression_clears_it() {
+    let mut w = world();
+    w.capabilities.insert("save".into(), 1);
+    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    r.state
+        .set_control_suppressed("face", ControlFlags::MOVE, true)
+        .unwrap();
+    let mut saved = serde_json::to_value(r.checkpoint().unwrap()).unwrap();
+    saved
+        .as_object_mut()
+        .unwrap()
+        .remove("control_suppressed")
+        .unwrap();
+    r.restore_checkpoint(&serde_json::from_value(saved).unwrap())
+        .unwrap();
+    assert_eq!(r.state.control_suppressed("face"), ControlFlags::empty());
+    assert!(!r.observation().metrics.contains_key("control_suppressed"));
+}
+
+#[test]
 fn discover_lists_the_plugin_services() {
     let registry = axiom_runtime::installed_registry().authoring;
     let help = registry.schema(Some("plugin_services")).unwrap();
@@ -450,6 +568,10 @@ fn discover_lists_the_plugin_services() {
         "emit_audio",
         "audio_cues",
         "queue_call",
+        "set_active_scenes",
+        "set_entity_enabled",
+        "set_control_suppressed",
+        "control_suppressed",
         "entities_tagged",
         "tagged_parts",
         "random_u64",

@@ -1,7 +1,7 @@
 #[path = "../examples/custom_plugin/plugin.rs"]
 mod plugin;
 
-use axiom_core::{ContentPackage, World};
+use axiom_core::{gameplay::RuntimeCommand, ContentPackage, World};
 use axiom_runtime::world::{ActionMap, Plugin, RuntimeRegistry, WorldRuntime};
 use serde_json::json;
 
@@ -48,6 +48,43 @@ fn the_external_plugin_announces_a_tagged_world_on_its_first_step() {
     assert_eq!(metrics["audio"]["emitted"], 1);
     assert_eq!(metrics["audio"]["recent"][0]["cue"], "spin-start");
     assert_eq!(metrics["audio"]["recent"][0]["tick"], 1);
+}
+
+#[test]
+fn the_external_plugin_switches_scenes_visibility_and_rotation() {
+    let mut w = spin_world();
+    w.scenes.push(
+        serde_json::from_value(json!({"id":"showcase","entities":["cube"],"active":false}))
+            .unwrap(),
+    );
+    let registry = axiom_runtime::installed_registry().with(plugin::SpinPlugin);
+    let mut r = WorldRuntime::new(w, 1, registry).unwrap();
+    let slot = r.state.compiled.indices["cube"];
+    let display = |r: &mut WorldRuntime, args| {
+        r.command(&RuntimeCommand::Call {
+            capability: "spin".into(),
+            action: "display".into(),
+            args,
+        })
+        .unwrap();
+    };
+    assert!(!r.state.compiled.enabled[slot]);
+    display(&mut r, json!({"kind":"scenes","ids":["showcase"]}));
+    assert!(r.state.compiled.enabled[slot]);
+    display(&mut r, json!({"kind":"entity","id":"cube","enabled":false}));
+    assert!(!r.state.compiled.enabled[slot]);
+    display(&mut r, json!({"kind":"entity","id":"cube","enabled":true}));
+    assert!(r.state.compiled.enabled[slot]);
+    let before = r.state.transforms[slot].clone();
+    display(&mut r, json!({"kind":"rotation","id":"cube","paused":true}));
+    r.step(&ActionMap::default());
+    assert_eq!(r.state.transforms[slot], before);
+    display(
+        &mut r,
+        json!({"kind":"rotation","id":"cube","paused":false}),
+    );
+    r.step(&ActionMap::default());
+    assert_ne!(r.state.transforms[slot], before);
 }
 
 #[test]

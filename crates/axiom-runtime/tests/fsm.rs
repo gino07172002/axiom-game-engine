@@ -1,5 +1,5 @@
 use axiom_core::{gameplay::RuntimeCommand, ContentPackage, World};
-use axiom_runtime::world::{ActionMap, WorldRuntime};
+use axiom_runtime::world::{ActionMap, ControlFlags, WorldRuntime};
 use serde_json::{json, Value};
 
 fn lab() -> World {
@@ -55,6 +55,29 @@ fn idle_enemy_explains_why_it_is_not_chasing_then_chases_when_in_range() {
     let summary = call(&mut r, "summary", json!({}));
     assert_eq!(summary["agents"], 6);
     assert_eq!(r.observation().metrics["fsm"]["agents"], 6);
+}
+
+#[test]
+fn look_at_suppression_keeps_an_fsm_agents_rotation_while_it_chases() {
+    let mut r = WorldRuntime::new(lab(), 1, axiom_runtime::installed_registry()).unwrap();
+    let id = "enemy/0";
+    let slot = r.state.compiled.indices[id];
+    let before = r.state.transforms[slot].clone().unwrap();
+    r.state
+        .set_control_suppressed(id, ControlFlags::LOOK_AT, true)
+        .unwrap();
+    run(&mut r, 1200);
+    let chased = r.state.transforms[slot].as_ref().unwrap();
+    assert!(chased.position[0] < 9.0);
+    assert_eq!(chased.rotation, before.rotation);
+    r.state
+        .set_control_suppressed(id, ControlFlags::LOOK_AT, false)
+        .unwrap();
+    run(&mut r, 1);
+    assert_ne!(
+        r.state.transforms[slot].as_ref().unwrap().rotation,
+        before.rotation
+    );
 }
 
 #[test]

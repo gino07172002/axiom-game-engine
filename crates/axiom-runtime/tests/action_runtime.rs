@@ -2,7 +2,10 @@ use axiom_action::{simulation::Simulation, Session};
 use axiom_core::{
     gameplay::RuntimeCommand, local::Target, ContentPackage, CoreEdit, Edit, Request, Store, World,
 };
-use axiom_runtime::{action::ActionSystem, installed_registry, scenario, ActionMap, WorldRuntime};
+use axiom_runtime::{
+    action::ActionSystem, installed_registry, scenario, world::ControlFlags, ActionMap,
+    WorldRuntime,
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -240,6 +243,79 @@ fn walk_x(r: &mut WorldRuntime, ticks: u32) {
     for _ in 0..ticks {
         r.step(&input);
     }
+}
+
+#[test]
+fn move_suppression_stops_action_walking_and_dodge_travel_until_cleared() {
+    let mut r = WorldRuntime::new(idle(), 1, installed_registry()).unwrap();
+    let start = position(&r, "hero");
+    r.state
+        .set_control_suppressed("hero", ControlFlags::MOVE, true)
+        .unwrap();
+    walk_x(&mut r, 2);
+    assert_eq!(position(&r, "hero"), start);
+    command(&mut r, "dodge");
+    walk_x(&mut r, 2);
+    assert_eq!(position(&r, "hero"), start);
+    assert_eq!(r.observation().metrics["action"]["stats"]["rolls"], 1);
+    r.state
+        .set_control_suppressed("hero", ControlFlags::MOVE, false)
+        .unwrap();
+    steps(&mut r, 1);
+    assert_ne!(position(&r, "hero"), start);
+}
+
+#[test]
+fn targeting_suppression_prevents_and_drops_action_lock() {
+    let mut w = idle();
+    w.entities
+        .retain(|e| e.id != "enemy/left" && e.id != "enemy/right");
+    w.scenes[0]
+        .entities
+        .retain(|id| id != "enemy/left" && id != "enemy/right");
+    set_position(&mut w, "hero", [0.0, 0.0, 0.0]);
+    set_position(&mut w, "enemy/guard", [0.0, 0.0, 2.0]);
+    let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
+    let lock = |r: &WorldRuntime| r.observation().metrics["action"]["target"].clone();
+    command(&mut r, "lock");
+    assert_eq!(lock(&r)["id"], "enemy/guard");
+    r.state
+        .set_control_suppressed("enemy/guard", ControlFlags::TARGETABLE, true)
+        .unwrap();
+    steps(&mut r, 1);
+    assert!(lock(&r).is_null());
+    command(&mut r, "lock");
+    assert!(lock(&r).is_null());
+    let input = ActionMap([("lock".into(), 1.0)].into());
+    r.step(&input);
+    assert!(lock(&r).is_null());
+    r.state
+        .set_control_suppressed("enemy/guard", ControlFlags::TARGETABLE, false)
+        .unwrap();
+    command(&mut r, "lock");
+    assert_eq!(lock(&r)["id"], "enemy/guard");
+}
+
+#[test]
+fn look_at_suppression_preserves_the_action_heros_facing_while_walking() {
+    let mut r = WorldRuntime::new(idle(), 1, installed_registry()).unwrap();
+    let hero = r.state.compiled.indices["hero"];
+    let start = r.state.transforms[hero].clone().unwrap();
+    r.state
+        .set_control_suppressed("hero", ControlFlags::LOOK_AT, true)
+        .unwrap();
+    walk_x(&mut r, 2);
+    let walking = r.state.transforms[hero].as_ref().unwrap();
+    assert_ne!(walking.position, start.position);
+    assert_eq!(walking.rotation, start.rotation);
+    r.state
+        .set_control_suppressed("hero", ControlFlags::LOOK_AT, false)
+        .unwrap();
+    walk_x(&mut r, 1);
+    assert_ne!(
+        r.state.transforms[hero].as_ref().unwrap().rotation,
+        start.rotation
+    );
 }
 
 #[test]
@@ -491,6 +567,45 @@ fn m3a_scene_switch_moves_hero_to_nearest_safe_point_and_updates_the_frame() {
     assert_eq!(position(&r, "camera")[0], p[0]);
     assert!(r.observation().metrics["action"]["placement_blocked"].is_null());
     r.assert_valid().unwrap();
+}
+
+#[test]
+fn runtime_state_scene_switch_matches_the_host_and_remaps_on_reload() {
+    let mut w = unplaceable_wall_scene();
+    for scene in &mut w.scenes {
+        scene.exclusive_group = Some("variant".into());
+    }
+    let mut service = WorldRuntime::new(w.clone(), 1, installed_registry()).unwrap();
+    let mut host = WorldRuntime::new(w.clone(), 1, installed_registry()).unwrap();
+    let ids = [String::from("court"), String::from("blocked")];
+    let invalid = [
+        ids[0].clone(),
+        String::from("unknown-scene"),
+        ids[1].clone(),
+    ];
+    assert_eq!(service.state.active_scene_flags(), [true, false]);
+
+    service.state.set_active_scenes(Some(&ids)).unwrap();
+    host.set_active_scenes(Some(&invalid));
+    assert_eq!(service.state.active_scene_flags(), [false, true]);
+    assert_eq!(
+        service.state.active_scene_flags(),
+        host.state.active_scene_flags()
+    );
+    assert_eq!(service.state.compiled.enabled, host.state.compiled.enabled);
+    assert!(service.state.compiled.enabled[service.state.compiled.indices["court/walls"]]);
+    assert_eq!(position(&service, "hero"), [0.0; 3]);
+    assert!(service.observation().metrics["action"]["placement_blocked"].is_null());
+    for r in [&mut service, &mut host] {
+        steps(r, 1);
+        assert_eq!(r.observation().metrics["action"]["placement_blocked"], true);
+        assert_eq!(position(r, "hero"), [0.0; 3]);
+    }
+
+    w.scenes.reverse();
+    service.reconcile(w, 2).unwrap();
+    assert_eq!(service.state.active_scene_flags(), [true, false]);
+    assert!(service.state.compiled.enabled[service.state.compiled.indices["court/walls"]]);
 }
 
 fn unplaceable_wall_scene() -> World {

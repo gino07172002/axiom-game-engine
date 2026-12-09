@@ -403,7 +403,7 @@ impl Controller {
             skinned: SkinCache::default(),
             config,
         };
-        out.evaluate(0.)?;
+        out.evaluate(0., ControlFlags::empty())?;
         Ok(out)
     }
     /// One `animation.morph` override.
@@ -492,7 +492,7 @@ impl Controller {
             ignored_cues: 0,
             masks: Arc::new(masks),
         });
-        self.evaluate(0.)
+        self.evaluate(0., ControlFlags::empty())
     }
     /// The source-skeleton pose of the controller's weighted samples, into `self.accum`, then
     /// its layers (morph weights likewise into `self.morph_accum`).
@@ -574,7 +574,7 @@ impl Controller {
         }
         Ok(())
     }
-    fn evaluate(&mut self, dt: f32) -> Result<()> {
+    fn evaluate(&mut self, dt: f32, suppressed: ControlFlags) -> Result<()> {
         self.asset.morphs.defaults_into(&mut self.morph_accum);
         if self.animator.is_some() {
             self.blend_samples()?;
@@ -621,7 +621,10 @@ impl Controller {
             }
         }
         let s = &self.asset.skeleton;
-        let grounding_enabled = self.rig.as_ref().is_some_and(|rig| rig.grounding_enabled());
+        let grounding_enabled = self
+            .rig
+            .as_ref()
+            .is_some_and(|rig| rig.grounding_enabled(suppressed));
         let target = |rig: Option<&rig::Rig>, id: &str, ik: &CompiledIk| {
             rig.and_then(|r| r.ik_target(id))
                 .unwrap_or(ik.source.target)
@@ -638,7 +641,7 @@ impl Controller {
         let mut grounded = false;
         if let Some(rig) = &mut self.rig {
             let mut claims = [false; MAX_BONES];
-            grounded = rig.apply(s, &mut self.accum, &self.ik, &mut claims)?;
+            grounded = rig.apply(s, &mut self.accum, &self.ik, &mut claims, suppressed)?;
             if grounded {
                 // Undo the initial aim blends in reverse order only where the final
                 // aim solve can leave the planted endpoints in place.
@@ -867,7 +870,7 @@ impl AnimationSystem {
                 probe.fade = None;
                 // The timeline previews the clip itself, not the controller's choice.
                 probe.animator = None;
-                probe.evaluate(0.0).ok()?;
+                probe.evaluate(0.0, ControlFlags::empty()).ok()?;
                 (
                     entity.to_owned(),
                     clip.to_owned(),
@@ -1045,7 +1048,10 @@ pub fn register(registry: &mut RuntimeRegistry) {
                         model,
                     )?;
                     if player.rig.is_some() {
-                        at(&component_path(&e.id), player.evaluate(0.))?;
+                        at(
+                            &component_path(&e.id),
+                            player.evaluate(0., ControlFlags::empty()),
+                        )?;
                     }
                     player.style = crate::mesh_style::prepare(state, slot, &player.asset)?;
                     players.insert(e.id.clone(), player);
@@ -1103,7 +1109,10 @@ impl RuntimeSystem for AnimationSystem {
                     continue;
                 }
                 state.animation_cues.finished.remove(&cue.entity);
-                let result = player.play(cue).and_then(|_| player.evaluate(0.0));
+                let suppressed = state.control_suppressed(&cue.entity);
+                let result = player
+                    .play(cue)
+                    .and_then(|_| player.evaluate(0.0, suppressed));
                 if let Err(error) = result {
                     player.fault = Some(format!("{error:#}"));
                 }
@@ -1212,7 +1221,10 @@ impl RuntimeSystem for AnimationSystem {
                 // Rig simulation advances every step, also while paused.
                 rig.dt = FIXED_DT;
             }
-            let evaluated = p.evaluate(if p.playing { FIXED_DT } else { 0. });
+            let evaluated = p.evaluate(
+                if p.playing { FIXED_DT } else { 0. },
+                state.control_suppressed_at(slot),
+            );
             if let Some(rig) = &mut p.rig {
                 rig.dt = 0.0;
             }
@@ -1306,7 +1318,7 @@ impl RuntimeSystem for AnimationSystem {
         }
         for (id, s) in &saved.players {
             let p = self.players.get_mut(id).expect("same keys");
-            at(&component_path(id), p.load(s))?;
+            at(&component_path(id), p.load(s, state.control_suppressed(id)))?;
         }
         self.fired = saved.fired;
         self.emit_fault = saved.emit_fault;
@@ -1385,7 +1397,7 @@ impl RuntimeSystem for AnimationSystem {
             return None;
         }
         Some(match action {
-            "stage" => choreo::stage_arg(args).and_then(|s| self.stage_plan(s).map(drop)),
+            "stage" => choreo::stage_arg(args).and_then(|s| self.stage_plan(state, s).map(drop)),
             "pick" => Ok(()),
             "inspect" => args
                 .get("entity")
@@ -1484,8 +1496,10 @@ impl RuntimeSystem for AnimationSystem {
                     }
                 }
             }
-            if reevaluate {
-                p.evaluate(0.)?;
+            let suppressed =
+                next.control_suppressed(id) & (ControlFlags::LOOK_AT | ControlFlags::GROUND_IK);
+            if reevaluate || !suppressed.is_empty() {
+                p.evaluate(0., suppressed)?;
             }
         }
         self.choreo.transfer(&old.choreo);
@@ -1705,7 +1719,7 @@ impl AnimationSystem {
             }
             _ => anyhow::bail!("unknown animation action {action}"),
         }
-        p.evaluate(0.)?;
+        p.evaluate(0., state.control_suppressed(entity))?;
         Ok((entity.to_owned(), p))
     }
 }
@@ -2248,7 +2262,7 @@ impl Controller {
         }
     }
 
-    fn load(&mut self, s: &SavedPlayer) -> Result<()> {
+    fn load(&mut self, s: &SavedPlayer, suppressed: ControlFlags) -> Result<()> {
         let finite = |x: f32| x.is_finite();
         ensure!(
             finite(s.time) && finite(s.speed) && s.speed.abs() <= 8.0,
@@ -2423,7 +2437,7 @@ impl Controller {
                 mask
             }
         };
-        self.evaluate(0.0)
+        self.evaluate(0.0, suppressed)
     }
     /// The parts `animation.player.hidden` hides (validated when the player was built).
     fn authored_hidden(&self) -> PartMask {
@@ -2648,7 +2662,7 @@ mod review_tests {
         let mut probe = system.players["face"].clone();
         probe.time = at;
         probe.looping = false;
-        probe.evaluate(0.0).unwrap();
+        probe.evaluate(0.0, ControlFlags::empty()).unwrap();
         let expected = probe.morph_weights.clone();
         assert_ne!(expected, live, "the fixture's weights move over the clip");
         let scrub = system.begin_scrub("face", "pulse", at).unwrap();

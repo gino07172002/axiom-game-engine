@@ -1049,10 +1049,16 @@ impl RuntimeSystem for FsmSystem {
                     0
                 };
             }
+            let face = !state
+                .control_suppressed_at(slot)
+                .contains(ControlFlags::LOOK_AT);
             if let Some(t) = state.transforms[slot].as_mut() {
                 t.position = next.to_array();
                 // Agents face where they move (or their target); models look along +Z.
-                if let Some(dir) = facing.or(step).filter(|d| d.length_squared() > 1e-8) {
+                if let Some(dir) = facing
+                    .or(step)
+                    .filter(|d| face && d.length_squared() > 1e-8)
+                {
                     t.rotation = glam::Quat::from_rotation_y(dir.x.atan2(dir.z)).to_array();
                 }
             }

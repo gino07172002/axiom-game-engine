@@ -166,12 +166,61 @@ pub struct RuntimeState {
     pub combat: Option<crate::combat::Combat>,
     /// Entities dynamically disabled via `core.set_enabled` (preserved across `sync_scenes`).
     pub disabled_entities: BTreeSet<String>,
+    control_suppression: Vec<u8>,
     /// Optional explicit scene active flags (used by snapshot/script overrides even without
     /// `behavior.program`). `None` falls back to `gameplay.active` or authored `scene.active`.
     pub scene_active_override: Option<Vec<bool>>,
     pub tick: u64,
     /// SplitMix64 state. Seeded from the `core.rng` resource; checkpointed with the tick.
     pub rng: u64,
+}
+
+/// Per-entity controls that a native runtime system can suppress independently.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ControlFlags(u8);
+
+impl ControlFlags {
+    pub const MOVE: Self = Self(1 << 0);
+    pub const TARGETABLE: Self = Self(1 << 1);
+    pub const LOOK_AT: Self = Self(1 << 2);
+    pub const GROUND_IK: Self = Self(1 << 3);
+
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, flags: Self) -> bool {
+        self.0 & flags.0 == flags.0
+    }
+
+    pub(crate) fn from_bits(bits: u8) -> Result<Self> {
+        let all = Self::MOVE | Self::TARGETABLE | Self::LOOK_AT | Self::GROUND_IK;
+        ensure!(
+            bits & !all.0 == 0,
+            "invalid control suppression bits {bits}"
+        );
+        Ok(Self(bits))
+    }
+}
+
+impl std::ops::BitOr for ControlFlags {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitAnd for ControlFlags {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
 }
 pub const DEFAULT_SEED: u64 = 0x5EED_A110_C0DE_0001;
 #[derive(Clone, Copy, Debug, Serialize, serde::Deserialize)]
@@ -180,6 +229,101 @@ pub struct RngSettings {
     pub seed: u64,
 }
 impl RuntimeState {
+    /// Sets or clears the explicit scene list. The last ID in each exclusive group wins.
+    pub fn set_active_scenes(&mut self, ids: Option<&[String]>) -> Result<()> {
+        self.update_active_scenes(ids, true)
+    }
+
+    fn update_active_scenes(&mut self, ids: Option<&[String]>, strict: bool) -> Result<()> {
+        if let Some(ids) = ids {
+            let scenes = &self.compiled.source.scenes;
+            let mut flags = vec![false; scenes.len()];
+            for id in ids {
+                let Some(pos) = scenes.iter().position(|s| &s.id == id) else {
+                    ensure!(!strict, "unknown scene {id}");
+                    continue;
+                };
+                if let Some(group) = &scenes[pos].exclusive_group {
+                    for (i, other) in scenes.iter().enumerate() {
+                        if other.exclusive_group.as_ref() == Some(group) {
+                            flags[i] = false;
+                        }
+                    }
+                }
+                flags[pos] = true;
+            }
+            if let Some(g) = &mut self.gameplay {
+                g.active = flags.clone();
+            }
+            self.scene_active_override = Some(flags);
+        } else {
+            self.scene_active_override = None;
+        }
+        self.sync_scenes();
+        Ok(())
+    }
+
+    /// Disables an entity or clears its individual disable override.
+    pub fn set_entity_enabled(&mut self, entity: &str, enabled: bool) -> Result<()> {
+        let &slot = self
+            .compiled
+            .indices
+            .get(entity)
+            .with_context(|| format!("unknown entity {entity}"))?;
+        self.compiled.enabled[slot] = enabled;
+        if enabled {
+            self.disabled_entities.remove(entity);
+            self.sync_scenes();
+        } else {
+            self.disabled_entities.insert(entity.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Sets or clears the requested bits without affecting the entity's other controls.
+    pub fn set_control_suppressed(
+        &mut self,
+        entity: &str,
+        flags: ControlFlags,
+        suppressed: bool,
+    ) -> Result<()> {
+        let &slot = self
+            .compiled
+            .indices
+            .get(entity)
+            .with_context(|| format!("unknown entity {entity}"))?;
+        let bits = &mut self.control_suppression[slot];
+        if suppressed {
+            *bits |= flags.0;
+        } else {
+            *bits &= !flags.0;
+        }
+        Ok(())
+    }
+
+    /// Current suppression bits. An unknown entity has no suppressed controls.
+    pub fn control_suppressed(&self, entity: &str) -> ControlFlags {
+        self.compiled
+            .indices
+            .get(entity)
+            .map_or(ControlFlags::empty(), |&slot| {
+                self.control_suppressed_at(slot)
+            })
+    }
+
+    pub(crate) fn control_suppressed_at(&self, slot: usize) -> ControlFlags {
+        ControlFlags(self.control_suppression[slot])
+    }
+
+    pub(crate) fn suppressed_controls(&self) -> impl Iterator<Item = (&str, u8)> {
+        self.compiled
+            .entities
+            .iter()
+            .zip(&self.control_suppression)
+            .filter(|(_, bits)| **bits != 0)
+            .map(|(entity, &bits)| (entity.id.as_str(), bits))
+    }
+
     /// Emits a prepared one-shot cue at the current tick.
     pub fn emit_audio(&mut self, cue: &str) -> Result<()> {
         ensure!(
@@ -302,6 +446,7 @@ impl RuntimeState {
         self.compiled.parents.push(None);
         self.compiled.transform_order.push(slot);
         self.compiled.enabled.push(true);
+        self.control_suppression.push(0);
         self.columns = columns;
         Ok(runtime_id)
     }
@@ -340,6 +485,7 @@ impl RuntimeState {
             contexts: None,
             combat: None,
             disabled_entities: BTreeSet::new(),
+            control_suppression: vec![0; compiled.len()],
             scene_active_override: None,
             compiled,
             tick: 0,
@@ -716,6 +862,10 @@ impl RuntimeRegistry {
                     "emit_audio": "Emit an audio.events cue at the current tick.",
                     "audio_cues": "Iterate the prepared audio cue IDs.",
                     "queue_call": "Queue an enabled capability action for the end of the step or top-level command.",
+                    "set_active_scenes": "Set or clear the explicit scene list; unknown scene IDs return an error.",
+                    "set_entity_enabled": "Disable an entity or clear its disable override by ID.",
+                    "set_control_suppressed": "Set or clear MOVE (1), TARGETABLE (2), LOOK_AT (4), or GROUND_IK (8) for an entity ID.",
+                    "control_suppressed": "Read the current control flags; observe.metrics.control_suppressed lists nonzero bitmasks by entity ID.",
                     "entities_tagged": "Iterate entity IDs matching an entity tag.",
                     "tagged_parts": "Query tagged mesh parts with live world bounds and anchors.",
                     "random_u64": "Draw from the deterministic fixed-step random stream.",
@@ -2379,6 +2529,7 @@ impl WorldRuntime {
                 if let Some(&old) = self.state.compiled.indices.get(&e.id) {
                     let new = next.state.compiled.indices[&e.id];
                     next.state.ids[new] = self.state.ids[old];
+                    next.state.control_suppression[new] = self.state.control_suppression[old];
                     if e.transform == self.state.compiled.entities[old].transform {
                         next.state.transforms[new] = self.state.transforms[old].clone();
                     }
@@ -2448,9 +2599,23 @@ impl WorldRuntime {
                     }
                 }
             }
+            let slots_before_transfer = next.state.compiled.len();
             for (id, system) in &mut next.systems {
                 if let Some((_, old)) = self.systems.iter().find(|(name, _)| name == id) {
                     system.transfer(old.as_ref(), &self.state, &mut next.state)?;
+                }
+            }
+            // Systems may re-create their runtime-produced entities during transfer.
+            for (slot, entity) in next
+                .state
+                .compiled
+                .entities
+                .iter()
+                .enumerate()
+                .skip(slots_before_transfer)
+            {
+                if let Some(&old) = self.state.compiled.indices.get(&entity.id) {
+                    next.state.control_suppression[slot] = self.state.control_suppression[old];
                 }
             }
             // Combat events whose damage already committed wait for bus room; they may only
@@ -2818,34 +2983,8 @@ impl WorldRuntime {
     }
     /// Sets active scenes by scene IDs (for `snapshot --camera-script` or runtime switching).
     pub fn set_active_scenes(&mut self, active_ids: Option<&[String]>) {
-        match active_ids {
-            Some(ids) => {
-                let scenes = &self.state.compiled.source.scenes;
-                let mut flags = vec![false; scenes.len()];
-                // Enforce `Scene.exclusive_group`: when multiple requested scenes share an
-                // exclusive_group, the later requested scene wins and deactivates earlier peers.
-                for req in ids {
-                    if let Some(pos) = scenes.iter().position(|s| &s.id == req) {
-                        if let Some(group) = &scenes[pos].exclusive_group {
-                            for (i, other) in scenes.iter().enumerate() {
-                                if other.exclusive_group.as_deref() == Some(group.as_str()) {
-                                    flags[i] = false;
-                                }
-                            }
-                        }
-                        flags[pos] = true;
-                    }
-                }
-                if let Some(g) = &mut self.state.gameplay {
-                    g.active = flags.clone();
-                }
-                self.state.scene_active_override = Some(flags);
-            }
-            None => {
-                self.state.scene_active_override = None;
-            }
-        }
-        self.state.sync_scenes();
+        // The legacy host API skips unknown IDs, including in a mixed list.
+        let _ = self.state.update_active_scenes(active_ids, false);
     }
 
     /// Returns any lighting budget warnings produced by the currently active combination of scenes.
@@ -2863,18 +3002,7 @@ impl WorldRuntime {
     }
     /// Hides or shows an entity by ID (restored cleanly by clearing `disabled_entities`).
     pub fn set_entity_hidden(&mut self, entity: &str, hidden: bool) -> bool {
-        let Some(&slot) = self.state.compiled.indices.get(entity) else {
-            return false;
-        };
-        if hidden {
-            self.state.disabled_entities.insert(entity.to_owned());
-            self.state.compiled.enabled[slot] = false;
-        } else {
-            self.state.disabled_entities.remove(entity);
-            self.state.compiled.enabled[slot] = true;
-            self.state.sync_scenes();
-        }
-        true
+        self.state.set_entity_enabled(entity, !hidden).is_ok()
     }
     /// Effective render environment: world base -> active scenes' `environment` -> runtime override/blend.
     pub fn effective_environment(&self) -> axiom_core::RenderEnvironment {
@@ -3290,6 +3418,10 @@ impl WorldRuntime {
             "queued_calls".into(),
             serde_json::json!(self.state.queued_call_stats),
         );
+        let suppressed = self.state.suppressed_controls().collect::<BTreeMap<_, _>>();
+        if !suppressed.is_empty() {
+            metrics.insert("control_suppressed".into(), serde_json::json!(suppressed));
+        }
         if let Some(g) = &self.state.gameplay {
             metrics.insert("gameplay".into(), g.observation());
         }
