@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use axiom_action::{
-    simulation::{forward, walkable_with, Simulation},
+    simulation::{forward, walkable, walkable_with, ControlSuppression, Simulation},
     *,
 };
 use axiom_animation::authoring::PlayArgs;
@@ -297,21 +297,35 @@ impl ActionSystem {
             self.zoom + gap * tune.zoom_ease()
         };
     }
-    fn input(&mut self, input: &ActionMap) {
+    fn lock(sim: &mut Simulation, state: &RuntimeState) {
+        sim.lock_with_filter(|id| {
+            !state
+                .control_suppressed(id)
+                .contains(ControlFlags::TARGETABLE)
+        });
+    }
+
+    fn input(&mut self, state: &RuntimeState, input: &ActionMap, direction: Vec2) {
         let pressed = ["attack", "dodge", "lock"]
             .into_iter()
             .filter(|id| input.pressed(id))
             .map(str::to_owned)
             .collect::<BTreeSet<_>>();
-        let direction = self.direction(input);
+        let hero = &self.sim.actors[self.sim.hero];
+        let flags = state.control_suppressed(&hero.id);
+        let dodge_direction = if flags.contains(ControlFlags::LOOK_AT) {
+            Vec2::ZERO
+        } else {
+            direction
+        };
         for id in pressed.difference(&self.held) {
             match id.as_str() {
-                "lock" => self.sim.lock(),
+                "lock" => Self::lock(&mut self.sim, state),
                 "attack" => {
                     let _ = self.sim.request(Kind::Attack, direction);
                 }
                 _ => {
-                    let _ = self.sim.request(Kind::Dodge, direction);
+                    let _ = self.sim.request(Kind::Dodge, dodge_direction);
                 }
             }
         }
@@ -449,16 +463,23 @@ impl RuntimeSystem for ActionSystem {
             + input.axis("orbit") * FIXED_DT * tuning(&self.sim.session).orbit_speed())
         .rem_euclid(std::f32::consts::TAU);
         self.zoom(input.axis("zoom"));
-        self.input(input);
         let direction = self.direction(input);
-        if let Some(nav) = &mut self.navigation {
-            self.sim
-                .step_with_hero_movement(direction, |session, proposed, radius| {
-                    nav.move_hero(session, proposed, radius)
-                });
-        } else {
-            self.sim.step(direction);
-        }
+        self.input(state, input, direction);
+        self.sim.step_with_controls(
+            direction,
+            |session, proposed, radius| match &mut self.navigation {
+                Some(nav) => nav.move_hero(session, proposed, radius),
+                None => walkable(session, proposed, radius),
+            },
+            |id| {
+                let flags = state.control_suppressed(id);
+                ControlSuppression {
+                    movement: flags.contains(ControlFlags::MOVE),
+                    targeting: flags.contains(ControlFlags::TARGETABLE),
+                    facing: flags.contains(ControlFlags::LOOK_AT),
+                }
+            },
+        );
         if state.combat.is_some() {
             crate::combat::snapshot(state, self.sim.combat_bodies());
             crate::combat::submit(state, std::mem::take(&mut self.sim.hits));
@@ -511,7 +532,7 @@ impl RuntimeSystem for ActionSystem {
         Some((|| {
             let result = match action {
                 "lock" => {
-                    self.sim.lock();
+                    Self::lock(&mut self.sim, state);
                     "toggled"
                 }
                 "attack" => self.sim.request(Kind::Attack, Vec2::ZERO)?,

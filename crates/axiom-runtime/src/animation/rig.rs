@@ -7,7 +7,10 @@
 //! therefore lags exactly one fixed step (1/120 s) and the result does not depend on the
 //! order players are evaluated in.
 use super::{AnimationSystem, Controller};
-use crate::{presentation::Instance, world::RuntimeState};
+use crate::{
+    presentation::Instance,
+    world::{ControlFlags, RuntimeState},
+};
 use anyhow::{bail, ensure, Context, Result};
 use axiom_animation::{
     authoring::Source as ModelSource,
@@ -85,8 +88,9 @@ impl Rig {
             || !self.ik_sockets.is_empty()
     }
 
-    pub(super) fn grounding_enabled(&self) -> bool {
-        self.ground.as_ref().is_some_and(|(_, set)| set.enabled)
+    pub(super) fn grounding_enabled(&self, suppressed: ControlFlags) -> bool {
+        !suppressed.contains(ControlFlags::GROUND_IK)
+            && self.ground.as_ref().is_some_and(|(_, set)| set.enabled)
     }
 
     pub(super) fn set_model(&mut self, model: Mat4) -> bool {
@@ -108,8 +112,9 @@ impl Rig {
         pose: &mut Pose,
         ik: &BTreeMap<String, Arc<CompiledIk>>,
         ground_claims: &mut [bool; MAX_BONES],
+        suppressed: ControlFlags,
     ) -> Result<bool> {
-        let grounding_enabled = self.grounding_enabled();
+        let grounding_enabled = self.grounding_enabled(suppressed);
         let Self {
             ground,
             ground_state,
@@ -126,29 +131,35 @@ impl Rig {
             scratch,
             ..
         } = self;
-        if let Some((ground, _)) = ground {
+        *ground_next = GroundIkState::default();
+        if grounding_enabled {
+            let (ground, _) = ground.as_ref().expect("enabled ground rig");
             *ground_next = ground
                 .apply(s, pose, *model, *dt, ground_state.pelvis_shift, scratch)
                 .context(GROUND_IK)?;
             ground.mark_claims(s, *ground_next, ground_claims);
         }
         if let Some((look, _)) = look {
-            // Targets are read through a fixed-size view (no allocation): at most 4 chains.
-            let mut targets = [None; axiom_animation::rig::MAX_LOOK_CHAINS];
-            for (slot, (_, t)) in targets.iter_mut().zip(look_targets.iter()) {
-                *slot = *t;
+            if suppressed.contains(ControlFlags::LOOK_AT) {
+                look_next.angles.fill([0.0; 2]);
+            } else {
+                // Targets are read through a fixed-size view (no allocation): at most 4 chains.
+                let mut targets = [None; axiom_animation::rig::MAX_LOOK_CHAINS];
+                for (slot, (_, t)) in targets.iter_mut().zip(look_targets.iter()) {
+                    *slot = *t;
+                }
+                look.apply_with_claims(
+                    s,
+                    pose,
+                    *dt,
+                    &targets,
+                    look_state,
+                    look_next,
+                    scratch,
+                    |bone| ground_claims[bone],
+                )
+                .context(LOOK_AT)?;
             }
-            look.apply_with_claims(
-                s,
-                pose,
-                *dt,
-                &targets,
-                look_state,
-                look_next,
-                scratch,
-                |bone| ground_claims[bone],
-            )
-            .context(LOOK_AT)?;
         }
         if let Some((spring, _)) = spring {
             let mut claims = *ground_claims;

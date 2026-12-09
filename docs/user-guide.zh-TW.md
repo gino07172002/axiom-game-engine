@@ -76,6 +76,8 @@ fn main() { axiom_player::main_with(axiom_runtime::installed_registry().with(my_
 - `audio_cues()` 列出 `audio.events` 已準備好的 cue。`emit_audio(cue)` 會以目前的模擬 tick 發出音效，未知的 cue 會回傳錯誤。
 - `queue_call(capability, action, args)` 要求世界已啟用該能力且動作已註冊。一次固定步或頂層指令最多接受 64 筆，滿了就回傳 `call queue full`。佇列在固定步的 `finish_step` 後或頂層指令結束時執行，沿用規則 `call` 的引數驗證。每輪先執行已排入的外掛呼叫，再執行規則呼叫。處理中新增的呼叫等到下一輪，合計最多四輪。
 - `observe.metrics.queued_calls` 的 `run`、`failed` 和 `dropped` 分別累計成功、執行失敗和第四輪後丟棄的外掛呼叫。`fault` 記錄最近一次失敗或丟棄的原因。仍有外掛呼叫待執行時，checkpoint 會回傳錯誤。
+- `set_active_scenes(Some(ids))` 設定場景啟用清單，同一排他群組以最後一個 ID 為準。`set_active_scenes(None)` 清除明確覆寫。可見性立即更新，Action 碰撞與放置在下一個固定步更新。`set_entity_enabled(entity, false)` 停用實體，傳入 `true` 清除個別停用。場景或實體 ID 未知時會回傳錯誤。
+- `set_control_suppressed(entity, flags, suppressed)` 設定或清除指定的 `axiom_runtime::world::ControlFlags`，可用 `|` 合併多個旗標。`MOVE`（1）抑制 Action 移動，`TARGETABLE`（2）使 Action 跳過該鎖定或追蹤目標，`LOOK_AT`（4）抑制 Action 與 FSM 轉向以及骨架 look-at，`GROUND_IK`（8）停用地面 IK 腳部調整。`control_suppressed(entity)` 讀取目前旗標，未知實體回傳空值。`observe.metrics.control_suppressed` 依實體 ID 列出非零位元遮罩。熱重載依實體 ID 保留旗標，checkpoint 保存這些旗標，舊檔缺少欄位時恢復為無抑制。
 - `entities_tagged(tag)` 透過既有索引逐一回傳有該實體標籤的 ID，包含停用的實體。`tagged_parts` 查詢有標籤的網格部件。`random_u64` 和 `random_f32` 提供固定步使用的確定性亂數。
 
 ### 打包報告、外部素材與編輯器

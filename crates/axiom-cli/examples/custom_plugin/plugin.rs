@@ -1,9 +1,9 @@
 //! A native extension written outside `axiom-runtime`, using only public APIs.
 //! It adds a `spin` capability: entities with `spin.rate` rotate about Y every fixed step.
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use axiom_core::SystemDescriptor;
 use axiom_runtime::world::{
-    ActionMap, Plugin, RuntimeRegistry, RuntimeState, RuntimeSystem, FIXED_DT,
+    ActionMap, ControlFlags, Plugin, RuntimeRegistry, RuntimeState, RuntimeSystem, FIXED_DT,
 };
 use glam::Quat;
 use serde_json::{json, Value};
@@ -15,6 +15,37 @@ struct Spin {
     /// (entity slot, radians per second): dense, built once per activation.
     spinners: Vec<(usize, f32)>,
     announce: bool,
+}
+
+enum Display {
+    Scenes { ids: Option<Vec<String>> },
+    Entity { id: String, enabled: bool },
+    Rotation { id: String, paused: bool },
+}
+
+impl Display {
+    fn parse(args: &Value) -> Result<Self> {
+        let id = || {
+            args["id"]
+                .as_str()
+                .map(str::to_owned)
+                .context("expected id")
+        };
+        match args["kind"].as_str() {
+            Some("scenes") => Ok(Self::Scenes {
+                ids: serde_json::from_value(args["ids"].clone())?,
+            }),
+            Some("entity") => Ok(Self::Entity {
+                id: id()?,
+                enabled: args["enabled"].as_bool().context("expected enabled bool")?,
+            }),
+            Some("rotation") => Ok(Self::Rotation {
+                id: id()?,
+                paused: args["paused"].as_bool().context("expected paused bool")?,
+            }),
+            _ => anyhow::bail!("expected display kind scenes, entity, or rotation"),
+        }
+    }
 }
 
 fn rate(v: &Value) -> Result<f32> {
@@ -42,10 +73,22 @@ impl RuntimeSystem for Spin {
         state: &mut RuntimeState,
         capability: &str,
         action: &str,
-        _: &Value,
+        args: &Value,
     ) -> Option<Result<Value>> {
         if (capability, action) == ("spin", "announce") {
             return Some(state.emit_audio("spin-start").map(|()| Value::Null));
+        }
+        if (capability, action) == ("spin", "display") {
+            return Some((|| {
+                match Display::parse(args)? {
+                    Display::Scenes { ids } => state.set_active_scenes(ids.as_deref())?,
+                    Display::Entity { id, enabled } => state.set_entity_enabled(&id, enabled)?,
+                    Display::Rotation { id, paused } => {
+                        state.set_control_suppressed(&id, ControlFlags::LOOK_AT, paused)?;
+                    }
+                }
+                Ok(Value::Null)
+            })());
         }
         None
     }
@@ -57,6 +100,12 @@ impl RuntimeSystem for Spin {
         }
         for &(slot, radians) in &self.spinners {
             if !state.compiled.enabled[slot] {
+                continue;
+            }
+            if state
+                .control_suppressed(&state.compiled.entities[slot].id)
+                .contains(ControlFlags::LOOK_AT)
+            {
                 continue;
             }
             if let Some(t) = state.transforms[slot].as_mut() {
@@ -84,6 +133,12 @@ impl Plugin for SpinPlugin {
                 ensure!(args.is_null(), "spin.announce takes no arguments");
                 Ok(())
             });
+        r.authoring.action(
+            "spin.display",
+            "spin",
+            json!({"kind":"scenes {ids} | entity {id, enabled} | rotation {id, paused}"}),
+            |args| Display::parse(args).map(drop),
+        );
         r.authoring.systems.insert(
             "spin.step".into(),
             SystemDescriptor {

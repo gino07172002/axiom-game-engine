@@ -3,7 +3,7 @@
 //! lag, look-at limits, checkpoints, hot reload, typed build errors and allocation-free
 //! stepping.
 use axiom_core::{gameplay::RuntimeCommand, ContentPackage, World};
-use axiom_runtime::world::{ActionMap, WorldRuntime};
+use axiom_runtime::world::{ActionMap, ControlFlags, WorldRuntime};
 use glam::{Mat4, Quat, Vec3};
 use serde_json::{json, Value};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -264,6 +264,27 @@ fn the_head_turns_toward_its_target_within_the_limits() {
     // B (entity bone target) looks toward A, i.e. to its -X: negative yaw.
     let yaw = rig(&r, "puppet/b")["look_at"]["gaze"][0].as_f64().unwrap();
     assert!(yaw < -45.0, "{yaw}");
+}
+
+#[test]
+fn look_at_suppression_leaves_the_head_in_its_animated_pose() {
+    let mut w = lab();
+    component(&mut w, "puppet/a", "animation.player")["clip"] = Value::Null;
+    let gaze = &mut component(&mut w, "puppet/a", "animation.look_at")["chains"]["gaze"];
+    gaze["target"] = json!({"kind":"point","position":[1.8,1.4,1.0]});
+    gaze["smoothing"] = json!(0.0);
+    let mut r = runtime(w);
+    let rest = bone(&mut r, "puppet/a", "head").1;
+    r.state
+        .set_control_suppressed("puppet/a", ControlFlags::LOOK_AT, true)
+        .unwrap();
+    run(&mut r, 1);
+    assert!(rest.angle_between(bone(&mut r, "puppet/a", "head").1) < 1e-4);
+    r.state
+        .set_control_suppressed("puppet/a", ControlFlags::LOOK_AT, false)
+        .unwrap();
+    run(&mut r, 1);
+    assert!(rest.angle_between(bone(&mut r, "puppet/a", "head").1) > 0.2);
 }
 
 #[test]
@@ -727,6 +748,47 @@ fn ground_ik_plants_both_feet_at_the_authored_raised_plane() {
         assert_eq!(ground["active_chains"], json!(2));
         assert!((ground["pelvis_shift"].as_f64().unwrap() - 0.10).abs() < 1e-5);
         assert!((ground["min_clearance"].as_f64().unwrap() + 0.10).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn ground_ik_suppression_leaves_feet_unadjusted_until_cleared() {
+    let mut w = ground_lab();
+    component(&mut w, "puppet", "animation.ground_ik")["smoothing"] = json!(0.0);
+    w.entity_mut("puppet")
+        .unwrap()
+        .components
+        .remove("animation.spring");
+    let mut no_ground = w.clone();
+    no_ground
+        .entity_mut("puppet")
+        .unwrap()
+        .components
+        .remove("animation.ground_ik");
+    let mut baseline = runtime(no_ground);
+    let mut r = runtime(w);
+    r.state
+        .set_control_suppressed("puppet", ControlFlags::GROUND_IK, true)
+        .unwrap();
+    run(&mut r, 1);
+    run(&mut baseline, 1);
+    assert_eq!(ground_metrics(&r)["active_chains"], 0);
+    for id in ["foot.L", "foot.R"] {
+        assert!(
+            bone(&mut r, "puppet", id)
+                .0
+                .distance(bone(&mut baseline, "puppet", id).0)
+                < 1e-4
+        );
+    }
+    r.state
+        .set_control_suppressed("puppet", ControlFlags::GROUND_IK, false)
+        .unwrap();
+    run(&mut r, 1);
+    assert_eq!(ground_metrics(&r)["active_chains"], 2);
+    for id in ["foot.L", "foot.R"] {
+        let foot = bone(&mut r, "puppet", id).0;
+        assert!((foot.y - 0.20).abs() < 1e-4, "{id} at {foot}");
     }
 }
 

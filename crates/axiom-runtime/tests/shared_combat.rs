@@ -1,5 +1,5 @@
 use axiom_core::{gameplay::RuntimeCommand, ContentPackage, Entity, Health, Transform, World};
-use axiom_runtime::{installed_registry, ActionMap, WorldRuntime};
+use axiom_runtime::{installed_registry, world::ControlFlags, ActionMap, WorldRuntime};
 use serde_json::{json, Value};
 
 fn world() -> World {
@@ -305,6 +305,47 @@ fn hero_locks_and_kills_rts_enemy_and_rts_removes_dead_selection_paths() {
         r.observation().metrics["rts"]["summary"]["stats"]["kills"],
         0
     );
+}
+
+#[test]
+fn action_lock_skips_a_suppressed_rts_target_in_shared_combat() {
+    let mut w = stage();
+    position(&mut w, "enemy/guard", [0.0, -2.2]);
+    raider(&mut w, [0.0, -1.2], 10.0);
+    let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
+    let target = |r: &WorldRuntime| r.observation().metrics["action"]["target"]["id"].clone();
+    call(&mut r, "action", "lock", json!({}));
+    assert_eq!(target(&r), "enemy/raider");
+    r.state
+        .set_control_suppressed("enemy/raider", ControlFlags::TARGETABLE, true)
+        .unwrap();
+    step(&mut r, 1);
+    assert!(target(&r).is_null());
+    call(&mut r, "action", "lock", json!({}));
+    assert_eq!(target(&r), "enemy/guard");
+}
+
+#[test]
+fn control_suppression_survives_reload_for_an_rts_produced_entity() {
+    let mut w = stage();
+    let mut r = WorldRuntime::new(w.clone(), 1, installed_registry()).unwrap();
+    call(
+        &mut r,
+        "rts",
+        "train",
+        json!({"building":"squad/base","recipe":"worker","count":1}),
+    );
+    step(&mut r, 500);
+    let id = "produced/0/1";
+    r.state
+        .set_control_suppressed(id, ControlFlags::TARGETABLE, true)
+        .unwrap();
+    w.entities.push(Entity::new("extra"));
+    let old_slot = r.state.compiled.indices[id];
+    r.reconcile(w, 2).unwrap();
+    assert_ne!(r.state.compiled.indices[id], old_slot);
+    assert_eq!(r.state.control_suppressed(id), ControlFlags::TARGETABLE);
+    assert_eq!(r.state.control_suppressed("extra"), ControlFlags::empty());
 }
 
 #[test]

@@ -351,7 +351,11 @@ impl AnimationSystem {
     }
 
     /// Every actor of stage `name` applied to copies of the players; nothing changes here.
-    pub(super) fn stage_plan(&self, name: &str) -> Result<Vec<(String, Controller, bool)>> {
+    pub(super) fn stage_plan(
+        &self,
+        state: &RuntimeState,
+        name: &str,
+    ) -> Result<Vec<(String, Controller, bool)>> {
         let stage = self.choreo.def.stages.get(name).with_context(|| {
             format!(
                 "unknown stage {name} (stages: {})",
@@ -396,7 +400,7 @@ impl AnimationSystem {
                     c.compiled.set_param(&mut c.state, n, *v)?;
                 }
             }
-            p.evaluate(0.0)
+            p.evaluate(0.0, state.control_suppressed(&a.entity))
                 .with_context(|| format!("stage {name}, actor {}", a.entity))?;
             out.push((a.entity.clone(), p, a.clip.is_some()));
         }
@@ -405,7 +409,7 @@ impl AnimationSystem {
 
     /// Starts stage `name`: every actor on this step, or none when one is refused.
     pub(super) fn start_stage(&mut self, state: &mut RuntimeState, name: &str) -> Result<Value> {
-        let plan = self.stage_plan(name)?;
+        let plan = self.stage_plan(state, name)?;
         let actors: Vec<String> = plan.iter().map(|(id, ..)| id.clone()).collect();
         for (id, p, played) in plan {
             if played {
