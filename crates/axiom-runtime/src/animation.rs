@@ -889,7 +889,16 @@ fn asset_signature(source: &axiom_animation::authoring::Source) -> Option<u64> {
     Some(hasher.finish())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Calls of `load_asset` on this thread (cache hits included: each one reads and hashes
+    /// the model file).
+    static MODEL_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn load_asset(source: &axiom_animation::authoring::Source) -> Result<Arc<Asset>> {
+    #[cfg(test)]
+    MODEL_LOADS.with(|loads| loads.set(loads.get() + 1));
     let Some(key) = asset_signature(source) else {
         return Ok(Arc::new(axiom_animation::import::load(
             &source.path,

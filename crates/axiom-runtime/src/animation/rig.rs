@@ -24,11 +24,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc};
 
-#[cfg(test)]
-thread_local! {
-    static GROUND_BINDING_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// Where a look-at chain aims.
 #[derive(Clone)]
 enum Source {
@@ -234,8 +229,12 @@ fn ground_bindings(set: &GroundIkSet) -> impl Iterator<Item = (GroundBinding<'_>
         }))
 }
 
-/// Check new bone names against the imported model. Bindings left over from older
-/// revisions can be repaired independently, and tuning edits need no skeleton import.
+/// Strict on write (`Registry::write_validators`): a written `animation.ground_ik` set must
+/// resolve against its model the way the runtime compiles it (`GroundIkSet::compile`). A write
+/// is refused only when it introduces a failure: a bone name the previous revision of the same
+/// world and model did not already miss, or a hierarchy that no longer compiles while the
+/// previous set did. Older content that already fails stays editable (repairs, tuning). The
+/// model is loaded only when a bone binding or the model itself changed.
 pub(super) fn validate_written_ground_bindings(
     next: &World,
     previous: Option<&World>,
@@ -243,6 +242,8 @@ pub(super) fn validate_written_ground_bindings(
     if !next.capabilities.contains_key("animation") {
         return Ok(());
     }
+    // Another world (e.g. a whole-world import under a new id) is no base for this one.
+    let previous = previous.filter(|p| p.id == next.id);
     let sources = &next.resources["animation.library"]["assets"];
     let mut assets = BTreeMap::new();
     for entity in &next.entities {
@@ -255,6 +256,7 @@ pub(super) fn validate_written_ground_bindings(
         };
         let source: ModelSource = serde_json::from_value(sources[id].clone())?;
         let set: GroundIkSet = serde_json::from_value(ground.clone())?;
+        // The previous set, when it used the same model.
         let previous_set: Option<GroundIkSet> = previous.and_then(|world| {
             let components = world.resolved_components(world.entity(&entity.id)?);
             let previous_id = components.get("animation.player")?["asset"].as_str()?;
@@ -270,34 +272,51 @@ pub(super) fn validate_written_ground_bindings(
             }
             serde_json::from_value(components.get(GROUND_IK)?.clone()).ok()
         });
-        let old_bones: BTreeMap<_, _> = previous_set.iter().flat_map(ground_bindings).collect();
-        let mut changed = ground_bindings(&set)
-            .filter(|(binding, bone)| old_bones.get(binding) != Some(bone))
-            .peekable();
-        if changed.peek().is_none() {
+        if previous_set
+            .as_ref()
+            .is_some_and(|old| ground_bindings(old).eq(ground_bindings(&set)))
+        {
             continue;
         }
         // An unavailable model is diagnosed by the runtime asset load.
-        let Some(asset) = assets.entry(id.to_owned()).or_insert_with(|| {
-            #[cfg(test)]
-            GROUND_BINDING_LOADS.with(|loads| loads.set(loads.get() + 1));
-            super::load_asset(&source).ok()
-        }) else {
+        let Some(asset) = assets
+            .entry(id.to_owned())
+            .or_insert_with(|| super::load_asset(&source).ok())
+        else {
             continue;
         };
+        let skeleton = &asset.skeleton;
         let path = format!(
             "/entities/@{}/components/{GROUND_IK}",
             axiom_core::local::escape(&entity.id)
         );
-        for (binding, bone) in changed {
+        let missed = |set: &GroundIkSet| {
+            ground_bindings(set)
+                .map(|(_, bone)| bone)
+                .filter(|bone| skeleton.bone(bone).is_err())
+                .map(str::to_owned)
+                .collect::<std::collections::BTreeSet<String>>()
+        };
+        let old_missed = previous_set.as_ref().map(missed).unwrap_or_default();
+        let new_missed = missed(&set);
+        if let Some((binding, bone)) = ground_bindings(&set)
+            .find(|(_, bone)| new_missed.contains(*bone) && !old_missed.contains(*bone))
+        {
             at(
                 &path,
-                asset.skeleton.bone(bone).with_context(|| match binding {
+                skeleton.bone(bone).with_context(|| match binding {
                     GroundBinding::Hips => "ground_ik hips".to_owned(),
                     GroundBinding::Contact(i) => format!("ground_ik contact {i}"),
                     GroundBinding::Chain(id, joint) => format!("ground_ik chain {id} {joint}"),
                 }),
             )?;
+        }
+        if new_missed.is_empty() {
+            if let Err(error) = set.compile(skeleton) {
+                if previous_set.is_none_or(|old| old.compile(skeleton).is_ok()) {
+                    return at(&path, Err(error));
+                }
+            }
         }
     }
     Ok(())
@@ -895,15 +914,19 @@ mod tests {
     fn ground_ik_checkpoint_restore_skips_authoring_asset_loads() {
         let registry = installed_registry();
         let world = ground_lab(&registry.authoring);
+        super::super::MODEL_LOADS.with(|loads| loads.set(0));
         let mut runtime = WorldRuntime::new(world, 1, registry).unwrap();
+        let built = super::super::MODEL_LOADS.with(std::cell::Cell::get);
+        assert!(built > 0);
         let saved = runtime.checkpoint().unwrap();
         assert!(
             saved.systems["animation.evaluate"]["players"]["puppet"]["rig"]["ground_shift"]
                 .is_number()
         );
-        GROUND_BINDING_LOADS.with(|loads| loads.set(0));
+        super::super::MODEL_LOADS.with(|loads| loads.set(0));
         runtime.restore_checkpoint(&saved).unwrap();
-        assert_eq!(GROUND_BINDING_LOADS.with(std::cell::Cell::get), 0);
+        // Only the rebuilt runtime's own model loads; no authoring validation reloads.
+        assert_eq!(super::super::MODEL_LOADS.with(std::cell::Cell::get), built);
     }
 
     #[test]
@@ -923,9 +946,9 @@ mod tests {
         ground["smoothing"] = json!(0.2);
         ground["contacts"][0]["radius"] = json!(0.1);
         ground["chains"]["left"]["weight"] = json!(0.5);
-        GROUND_BINDING_LOADS.with(|loads| loads.set(0));
+        super::super::MODEL_LOADS.with(|loads| loads.set(0));
         registry.validate_write(&next, Some(&previous)).unwrap();
-        assert_eq!(GROUND_BINDING_LOADS.with(std::cell::Cell::get), 0);
+        assert_eq!(super::super::MODEL_LOADS.with(std::cell::Cell::get), 0);
 
         let mut rebound = next.clone();
         rebound
@@ -941,7 +964,7 @@ mod tests {
             format!("{error:#}").contains("bone not found: missing-end"),
             "{error:#}"
         );
-        assert_eq!(GROUND_BINDING_LOADS.with(std::cell::Cell::get), 1);
+        assert_eq!(super::super::MODEL_LOADS.with(std::cell::Cell::get), 1);
 
         let library = next.resources.get_mut("animation.library").unwrap();
         library["assets"]["puppet"]["options"]["strict"] = json!(true);
@@ -950,6 +973,69 @@ mod tests {
             format!("{error:#}").contains("bone not found: legacy-hips"),
             "{error:#}"
         );
-        assert_eq!(GROUND_BINDING_LOADS.with(std::cell::Cell::get), 2);
+        assert_eq!(super::super::MODEL_LOADS.with(std::cell::Cell::get), 2);
+    }
+
+    fn ground_mut(world: &mut World) -> &mut Value {
+        world
+            .entity_mut("puppet")
+            .unwrap()
+            .components
+            .get_mut(GROUND_IK)
+            .unwrap()
+    }
+
+    #[test]
+    fn ground_ik_writes_refuse_a_hierarchy_the_runtime_would_reject() {
+        let registry = installed_registry().authoring;
+        let previous = ground_lab(&registry);
+        let mut next = previous.clone();
+        // Every name exists, but shin.R is not between thigh.L and foot.L.
+        ground_mut(&mut next)["chains"]["left"]["middle"] = json!("shin.R");
+        let error = registry.validate_write(&next, Some(&previous)).unwrap_err();
+        assert!(format!("{error:#}").contains(GROUND_IK), "{error:#}");
+        registry.validate_write(&previous, Some(&previous)).unwrap();
+    }
+
+    #[test]
+    fn ground_ik_removing_one_legacy_contact_is_a_repair() {
+        let registry = installed_registry().authoring;
+        let mut previous = ground_lab(&registry);
+        let contacts = &mut ground_mut(&mut previous)["contacts"];
+        let mut list = vec![
+            json!({"bone":"missing_a","radius":0.04}),
+            json!({"bone":"missing_b","radius":0.04}),
+        ];
+        list.extend(contacts.as_array().unwrap().iter().cloned());
+        *contacts = json!(list);
+        let mut next = previous.clone();
+        ground_mut(&mut next)["contacts"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        registry.validate_write(&next, Some(&previous)).unwrap();
+        // Adding a new missing name is still refused.
+        ground_mut(&mut next)["contacts"][0]["bone"] = json!("missing_c");
+        let error = registry.validate_write(&next, Some(&previous)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("bone not found: missing_c"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn ground_ik_another_worlds_revision_is_no_base() {
+        let registry = installed_registry().authoring;
+        let mut previous = ground_lab(&registry);
+        ground_mut(&mut previous)["hips"] = json!("legacy-hips");
+        let mut imported = previous.clone();
+        imported.id = format!("{}-imported", previous.id);
+        let error = registry
+            .validate_write(&imported, Some(&previous))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("bone not found: legacy-hips"),
+            "{error:#}"
+        );
     }
 }
