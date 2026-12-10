@@ -326,11 +326,18 @@ impl RuntimeState {
 
     /// Emits a prepared one-shot cue at the current tick.
     pub fn emit_audio(&mut self, cue: &str) -> Result<()> {
+        self.emit_audio_at(cue, self.tick)
+    }
+
+    /// Emits a cue with the source event's fixed tick. Use the current tick for events that
+    /// are not stamped by their producer. The source tick may be at or before the current tick.
+    pub fn emit_audio_at(&mut self, cue: &str, tick: u64) -> Result<()> {
+        ensure!(tick <= self.tick, "audio event tick is in the future");
         ensure!(
             self.audio.waves.contains_key(cue),
             "unknown audio cue {cue}"
         );
-        self.audio.emit(self.tick, cue);
+        self.audio.emit(tick, cue);
         Ok(())
     }
     /// The cue IDs prepared by `audio.events` for this world.
@@ -861,9 +868,12 @@ impl RuntimeRegistry {
                 "type": "RuntimeState",
                 "services": {
                     "play_animation": "Queue a clip with PlayOptions for an animation.player.",
+                    "cancel_animation_play": "Remove a pending play for one entity without stopping the current clip.",
+                    "pending_animation_plays": "Read pending plays in application order.",
                     "animation_clips": "List the clip durations for an animation.player.",
                     "animation_finished": "Check whether a player finished its current clip.",
                     "emit_audio": "Emit an audio.events cue at the current tick.",
+                    "emit_audio_at": "Emit a cue stamped with a producer event tick at or before the current tick.",
                     "audio_cues": "Iterate the prepared audio cue IDs.",
                     "queue_call": "Queue an enabled capability action for the end of the step or top-level command.",
                     "set_active_scenes": "Set or clear the explicit scene list; unknown scene IDs return an error.",

@@ -110,7 +110,11 @@ pub fn facing(d: Vec2) -> f32 {
 
 impl Simulation {
     pub fn new(compiled: &CompiledWorld) -> Result<Self> {
-        let mut session: Session = compiled.source.resource(SESSION)?;
+        Self::with_session(compiled, compiled.source.resource(SESSION)?)
+    }
+
+    /// Builds the simulation from a host-provided session and the shared actor and ability data.
+    pub fn with_session(compiled: &CompiledWorld, mut session: Session) -> Result<Self> {
         // Shared static blockers join the session's own obstacle list.
         for (min, max) in axiom_core::blocker::blockers(&compiled.entities)? {
             session.obstacles.push(Obstacle::planar(min, max));

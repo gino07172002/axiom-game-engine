@@ -58,6 +58,45 @@ fn idle_enemy_explains_why_it_is_not_chasing_then_chases_when_in_range() {
 }
 
 #[test]
+fn fsm_obeys_independent_movement_and_targetability_suppression() {
+    let mut r = WorldRuntime::new(lab(), 1, axiom_runtime::installed_registry()).unwrap();
+    let target = r.state.entities_tagged("player").next().unwrap().to_owned();
+    let agent = "enemy/0";
+    let inspect = |r: &mut WorldRuntime| call(r, "inspect", json!({"id":agent}));
+
+    r.state
+        .set_control_suppressed(&target, ControlFlags::TARGETABLE, true)
+        .unwrap();
+    run(&mut r, 1200);
+    assert_eq!(inspect(&mut r)["state"], "idle");
+
+    r.state
+        .set_control_suppressed(&target, ControlFlags::TARGETABLE, false)
+        .unwrap();
+    r.state
+        .set_control_suppressed(agent, ControlFlags::MOVE, true)
+        .unwrap();
+    let before = inspect(&mut r)["position"].clone();
+    run(&mut r, 1);
+    let held = inspect(&mut r);
+    assert_eq!(held["state"], "idle");
+    assert_eq!(held["position"], before);
+    assert!(held["transitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["to"] == "chase" && t["pass"] == true));
+
+    r.state
+        .set_control_suppressed(agent, ControlFlags::MOVE, false)
+        .unwrap();
+    run(&mut r, 1);
+    let resumed = inspect(&mut r);
+    assert_eq!(resumed["state"], "chase");
+    assert_ne!(resumed["position"], before);
+}
+
+#[test]
 fn look_at_suppression_keeps_an_fsm_agents_rotation_while_it_chases() {
     let mut r = WorldRuntime::new(lab(), 1, axiom_runtime::installed_registry()).unwrap();
     let id = "enemy/0";
