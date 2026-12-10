@@ -339,6 +339,37 @@ pub fn set_ui_widget_fields(
         .collect())
 }
 
+/// Sets the presentation pulse on an authored progress widget.
+pub fn set_ui_progress_flash(
+    world: &World,
+    widget: &str,
+    flash: Option<crate::gameplay::ProgressFlash>,
+) -> Result<Vec<Edit>> {
+    let (mut raw, doc) = document(world)?;
+    let target = Target::Widget {
+        id: widget.to_owned(),
+    };
+    let path = format!("{}/flash", target.path());
+    let (at, widget) = find_widget(&doc, widget)?;
+    let Widget::Progress {
+        flash: previous, ..
+    } = widget
+    else {
+        return Err(invalid(path, "flash requires a progress widget"));
+    };
+    if *previous == flash {
+        return Ok(vec![]);
+    }
+    let fields = raw["widgets"][at].as_object_mut().expect("parsed widget");
+    if let Some(flash) = flash {
+        flash.validate(&path)?;
+        fields.insert("flash".into(), json!(flash));
+    } else {
+        fields.remove("flash");
+    }
+    Ok(put(raw))
+}
+
 /// `{widget}.{kind}`, then `/2`, `/3`.. until unused.
 pub fn free_ui_effect_id(world: &World, widget: &str, kind: UiEffectKind) -> String {
     let taken: Vec<String> = document(world)

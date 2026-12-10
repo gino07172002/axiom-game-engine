@@ -386,6 +386,7 @@ impl Editor {
             "ui.screen" => format!("screen {arg}"),
             "ui.nameplate" => format!("nameplate {arg}"),
             "ui.progress_class" => format!("progressclass {arg}"),
+            "ui.flash" => format!("flash {arg}"),
             "ui.fade" => format!("fade {arg}"),
             "ui.prompt" => format!("prompt {arg}"),
             "ui.font" => format!("font {arg}"),

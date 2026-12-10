@@ -148,6 +148,7 @@ EDIT (any number, atomic):
   ui textclass CLASS [size=N] [font=ID] [color=RRGGBB[AA]] [shadow=RRGGBB[AA]] | ui textclass CLASS none
   ui buttonclass CLASS [size=N] [font=ID] [padding=N] [STATE.frame=ID] [STATE.fill=..] [STATE.text=..] | none
                                   STATE: normal|hover|pressed|disabled (unset fields use normal)
+  ui flash WIDGET JSON|none
   ui progressclass CLASS [fill=RRGGBB[AA]] [track=..] [frame=ID] [height=N] [length=N] [mark=..] [corner=N] [value=on|off] | none
                                   progress bar look (assign with ui class PROGRESS_WIDGET CLASS)
   ui fade JSON|none               fullscreen fade bound to a gameplay variable
@@ -839,6 +840,7 @@ enum UiStatement {
     TextClass(String, Option<crate::ui_theme::TextClass>),
     ProgressClass(String, Option<crate::ui_theme::ProgressClass>),
     Fade(Option<crate::gameplay::ScreenFade>),
+    Flash(String, Option<crate::gameplay::ProgressFlash>),
     Prompt(Option<crate::ui_theme::PromptTheme>),
     ButtonClass(String, Option<crate::ui_theme::ButtonClass>),
     Class(String, Option<String>),
@@ -981,6 +983,17 @@ fn ui_statement(tokens: &[String]) -> Result<UiStatement> {
                     )?)?),
                 )
             }
+        }
+        "flash" => {
+            ensure!(tokens.len() == 4, "use: ui flash WIDGET JSON|none");
+            UiStatement::Flash(
+                tokens[2].clone(),
+                if tokens[3] == "none" {
+                    None
+                } else {
+                    Some(serde_json::from_str(&tokens[3])?)
+                },
+            )
         }
         "progressclass" => {
             let usage = "use: ui progressclass CLASS [fill=RRGGBB[AA]] [track=RRGGBB[AA]] [frame=ID] [height=N] [length=N] [mark=RRGGBB[AA]] [corner=N] [value=on|off] | ui progressclass CLASS none";
@@ -1249,6 +1262,7 @@ fn ui_edits(w: &World, r: &Registry, stmt: &UiStatement) -> Result<Vec<Edit>> {
             crate::ops::set_ui_progress_class(w, class, progress.clone())
         }
         UiStatement::Fade(fade) => crate::ops::set_ui_fade(w, fade.clone()),
+        UiStatement::Flash(widget, flash) => crate::ops::set_ui_progress_flash(w, widget, *flash),
         UiStatement::Prompt(p) => crate::ops::set_ui_prompt(w, p.clone()),
         UiStatement::ButtonClass(class, button) => {
             crate::ops::set_ui_button_class(w, class, button.clone())

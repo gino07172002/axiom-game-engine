@@ -56,7 +56,7 @@ ui button resume close pause
 | 同一組元件用很多次 | `templates` + `uses`(`{參數}`、`{i}`、`count`) | `ui template`、`ui use` |
 | 選單、彈窗、暫停 | `pages`(modal / pause / escape)、指令 `open` / `close` | `ui page`、`ui button W open|close` |
 | 檢查排版 | `observe` 的 `ui_layout`(視窗像素、重疊、超出畫面) | — |
-| 條件式進度條和直式量表 | `progress` 元件的 `when`、`vertical`、`marks`、`label`，以及 `theme.progress` 的外觀 | `set widgets[id=ID]`、`ui progressclass`、`ui class` |
+| 條件式進度條和直式量表 | `progress` 元件的 `when`、`vertical`、`marks`、`flash`、`label`，以及 `theme.progress` 的外觀 | `set widgets[id=ID]`、`ui progressclass`、`ui class`、`ui flash` |
 | 全畫面淡入淡出 | `ui.document.fade` 的數值綁定、顏色、固定步長和字幕 | `ui fade JSON\|none` |
 | 對話選項按鈕 | `classes` 裡給 choices 元件一個按鈕類別,每個選項都套用 | `ui class choices 按鈕類別` |
 | 引擎的互動提示 | `theme.prompt`(文字類別、面板樣式);文件自己有 `prompt` 綁定的文字元件時不畫 | `ui prompt` |
@@ -80,6 +80,17 @@ ui class stage_meter stage_meter
 ```
 
 UI Editor 的 Fields 可調整已存在的元件欄位。新增選填欄位或調整刻度數量時可用 `ui.document` 的 Inspector JSON 模式，或使用上面的 ACL。
+
+設定 `flash: {"at":0.8}` 後，顯示比例達到 0.8 時，橫式進度條與直式量表的填色和標籤會向白色脈動，框外會顯示光暈。`at` 為 0–1（含端點），`hz` 為每秒 0.1–10 次，預設 5 Hz。脈動使用 UI 時間，時間為零時最亮。暫停時仍會閃爍，存檔與狀態雜湊不包含相位。
+
+閃爍門檻屬於個別元件，和 `max`、`when`、`marks` 一起定義。共用進度類別提供填色等外觀，因此套用同一類別的元件仍可各自設定門檻。
+
+```text
+ui flash stage_meter {"at":0.8,"hz":5}
+ui flash stage_meter none
+```
+
+編輯器命令為 `ui.flash WIDGET JSON|none`。
 
 ## 全畫面淡入淡出
 

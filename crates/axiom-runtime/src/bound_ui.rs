@@ -988,14 +988,37 @@ fn draw_progress(
     let value = visual
         .number
         .unwrap_or_else(|| crate::ui_effects::number(&g.values[p.variable]));
-    let fraction = p.fraction(value) as f32;
+    let fraction = p.fraction(value);
     let style = g.compiled.ui.as_ref().and_then(|d| d.styles.get(&p.id));
     let class = progress_class(g, &p.id);
     ui.push_id(&p.id, |ui| {
         with_effects(ui, visual, |ui| {
             let mut add = |ui: &mut egui::Ui| {
+                let flash = p.flash.filter(|flash| fraction >= flash.at).map(|flash| {
+                    ui.ctx().request_repaint();
+                    let time = ui.input(|input| input.time);
+                    let pulse =
+                        ((time * flash.hz * std::f64::consts::TAU).cos() * 0.5 + 0.5) as f32;
+                    let base = class
+                        .and_then(|class| class.fill)
+                        .map(rgba)
+                        .unwrap_or(ui.visuals().selection.bg_fill);
+                    let [r, g, b, a] = base.to_srgba_unmultiplied();
+                    let mix = |channel: u8| {
+                        (f32::from(channel) + (255.0 - f32::from(channel)) * (0.25 + 0.60 * pulse))
+                            .round() as u8
+                    };
+                    (
+                        Color32::from_rgba_unmultiplied(mix(r), mix(g), mix(b), a),
+                        pulse,
+                    )
+                });
                 if let Some(label) = &p.label {
-                    ui.label(g.text(label));
+                    if let Some((fill, _)) = flash {
+                        ui.colored_label(fill, g.text(label));
+                    } else {
+                        ui.label(g.text(label));
+                    }
                 }
                 // A legacy styled progress also shows its number in that style.
                 if let Some(style) = style {
@@ -1009,7 +1032,8 @@ fn draw_progress(
                         strong,
                     ));
                 }
-                if class.is_some() || p.vertical || !p.marks.is_empty() {
+                let fraction = fraction as f32;
+                if class.is_some() || p.vertical || !p.marks.is_empty() || p.flash.is_some() {
                     themed_progress(
                         ui,
                         g,
@@ -1017,6 +1041,7 @@ fn draw_progress(
                         fraction,
                         class.unwrap_or(&Default::default()),
                         p,
+                        flash,
                     );
                 } else {
                     ui.add(egui::ProgressBar::new(fraction).show_percentage());
@@ -1916,6 +1941,7 @@ fn themed_progress(
     fraction: f32,
     class: &axiom_core::ui_theme::ProgressClass,
     progress: &BoundProgress,
+    flash: Option<(Color32, f32)>,
 ) -> egui::Response {
     let height = class.height.unwrap_or(18.0);
     let size = if progress.vertical {
@@ -1931,6 +1957,18 @@ fn themed_progress(
             .track
             .map(rgba)
             .unwrap_or(ui.visuals().extreme_bg_color);
+        if let Some((fill, pulse)) = flash {
+            let [r, g, b, _] = fill.to_srgba_unmultiplied();
+            painter.rect_stroke(
+                rect.expand(2.5 + 1.8 * pulse),
+                corner + 2.0,
+                egui::Stroke::new(
+                    2.2 + 1.4 * pulse,
+                    Color32::from_rgba_unmultiplied(r, g, b, (110.0 + 145.0 * pulse).round() as u8),
+                ),
+                egui::StrokeKind::Outside,
+            );
+        }
         painter.rect_filled(rect, corner, track);
         if fraction > 0.0 {
             let mut filled = rect;
@@ -1939,10 +1977,12 @@ fn themed_progress(
             } else {
                 filled.set_width(rect.width() * fraction);
             }
-            let fill = class
-                .fill
-                .map(rgba)
-                .unwrap_or(ui.visuals().selection.bg_fill);
+            let fill = flash.map(|(fill, _)| fill).unwrap_or_else(|| {
+                class
+                    .fill
+                    .map(rgba)
+                    .unwrap_or(ui.visuals().selection.bg_fill)
+            });
             painter.rect_filled(filled, corner, fill);
         }
         let mark_color = class

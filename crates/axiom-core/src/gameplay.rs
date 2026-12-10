@@ -663,6 +663,8 @@ pub enum Widget {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         marks: Vec<f32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        flash: Option<ProgressFlash>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
     /// A value the player drags or steps with the keyboard. Its value is a number variable
@@ -804,6 +806,51 @@ pub enum BoundText {
     Ending,
     Prompt,
 }
+/// A presentation pulse triggered by the displayed progress fraction.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressFlash {
+    pub at: f64,
+    #[serde(
+        default = "default_flash_hz",
+        skip_serializing_if = "is_default_flash_hz"
+    )]
+    pub hz: f64,
+}
+
+fn default_flash_hz() -> f64 {
+    5.0
+}
+
+fn is_default_flash_hz(hz: &f64) -> bool {
+    *hz == default_flash_hz()
+}
+
+impl ProgressFlash {
+    pub(crate) fn validate(self, path: &str) -> Result<()> {
+        crate::local::at(
+            &format!("{path}/at"),
+            (|| {
+                ensure!(
+                    (0.0..=1.0).contains(&self.at),
+                    "flash threshold must be in 0..=1"
+                );
+                Ok(())
+            })(),
+        )?;
+        crate::local::at(
+            &format!("{path}/hz"),
+            (|| {
+                ensure!(
+                    (0.1..=10.0).contains(&self.hz),
+                    "flash frequency must be in 0.1..=10 Hz"
+                );
+                Ok(())
+            })(),
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BoundProgress {
     pub id: String,
@@ -812,6 +859,7 @@ pub struct BoundProgress {
     pub when: Test,
     pub vertical: bool,
     pub marks: Vec<f32>,
+    pub flash: Option<ProgressFlash>,
     pub label: Option<String>,
 }
 
@@ -1394,6 +1442,7 @@ impl CompiledGameplay {
                         when,
                         vertical,
                         marks,
+                        flash,
                         label,
                     } => {
                         let path = crate::local::Target::Widget { id: id.clone() }.path();
@@ -1433,6 +1482,9 @@ impl CompiledGameplay {
                                 Ok(())
                             })(),
                         )?;
+                        if let Some(flash) = flash {
+                            flash.validate(&format!("{path}/flash"))?;
+                        }
                         if let Some(label) = label {
                             crate::local::at(&format!("{path}/label"), key(label))?;
                         }
@@ -1446,6 +1498,7 @@ impl CompiledGameplay {
                                 when,
                                 vertical: *vertical,
                                 marks: marks.clone(),
+                                flash: *flash,
                                 label: label.clone(),
                             })),
                         )
@@ -2129,7 +2182,7 @@ pub fn register(r: &mut Registry) {
     }
     r.resource("behavior.program","behavior",json!({"variables":"id -> bool/i64/f64/string defaults","events":"id -> typed payload fields","max_events":MAX_PROGRAM_EVENTS,"rules":"event + condition + actions","max_rules":MAX_PROGRAM_RULES,"inputs":"rising-edge action -> event"}),|v|{let _:Program=serde_json::from_value(v.clone())?;Ok(())});
     r.resource("narrative.graph","narrative",json!({"start":"node ID","nodes":"id,speaker/text localization keys,on_enter,conditional choices,next,ending"}),|v|{let _:Narrative=serde_json::from_value(v.clone())?;Ok(())});
-    r.resource("ui.document","ui",json!({"locale":"default catalog","catalogs":"locale -> key -> text","widgets":"text binding (key|variable|localized_variable|speaker|line|ending|prompt) / button command (call|emit|choose|locale|batch|open|close|setting) / choices / image / progress {variable, max, when?, vertical?, marks? (<=16 ascending fractions in (0,1)), label? (localized key)} / slider {text, min, max, step?, variable?, value?, command? (call, or {kind: setting, key} for a number setting), arg?, when?}","images":"asset ID -> PNG path","regions":"widget ID -> screen region (top_left, top, top_right, left, center, right, bottom_left, bottom, bottom_right)","styles":"widget ID -> text style (title, heading, banner, value, label, muted) for text and progress widgets","effects":"[{id, widget, kind: fade_in|fade_out|slide_in|slide_out|scale_in|scale_out|pulse|shake|number_roll, on?: show|hide|change|event|when, event?, when?, ticks? 1..1200 steps, ease?, direction?: left|right|up|down, amount?, from?}] run by system ui.effects","fade?":"{variable (numeric), color [r,g,b,a], ticks? 0..1200 fixed steps, direction? to_color|from_color, caption? key, caption_variable? text variable holding a key, caption_class? text CLASS} (ACL ui fade JSON|none)", "theme?":"{frames: ID -> {image: images ID, slice: [l,t,r,b] px, center?: stretch|tile|hidden}, panel: CLASS -> {fill?: [r,g,b,a], corner? 0..64, padding? 0..128, frame? ID}, fonts: ID -> {path: .ttf|.otf, license: OFL-1.1|Apache-2.0|MIT|CC0-1.0} (<= 4), text: CLASS -> {size? 8..96, font? ID, color?, shadow?}, button: CLASS -> {size?, font? ID, padding? 0..64, normal|hover|pressed|disabled: {frame?, fill?, text?} (unset = normal)}, reference?: [w,h] px, scale?: fit_height|fit_width|fit|none, progress?: CLASS -> {fill?, track?, frame? ID, height? 4..64, length? 16..512 (vertical), mark? RGBA, corner? 0..32, value? bool}, prompt?: {class? text CLASS, style? panel CLASS} (default interaction prompt), nameplate?: {fade_from? m, hide_beyond? m (default 40), class?, style?} (ui.nameplate defaults)} (ACL ui frame / panelstyle / textclass / buttonclass / progressclass / prompt / nameplate / screen); catalog keys axiom.save / axiom.load / axiom.paused override the engine strings","classes?":"widget ID -> text class (text), button class (buttons and choices) or progress class (progress); not together with styles (ACL ui class)","templates?":"ID -> {params?: [NAME], widgets: [widget with {NAME} / {i} in strings], panel?: panel without children, classes?: {widget ID: class}} (ACL ui template; <= 16, <= 16 widgets each)","uses?":"[{id, template, instances: [{NAME: value}] 1..32, into?: panel ID, count?: number variable (instance i shown while > i)}] expanded at compile time after the authored widgets (ACL ui use)","max_widgets_after_expansion":crate::ui_template::MAX_EXPANDED_WIDGETS,"pages?":"ID -> {panels: [root panel IDs], modal? (default true: dims and disables the HUD, takes keyboard/gamepad focus), pause? (stops the fixed step while open), escape? (Esc / pad Start toggles it; at most one)} opened by commands {kind: open, page} / {kind: close, page?}; the open stack is saved in checkpoints (ACL ui page)","panels?":"[{id, anchor: REGION, offset?: [x,y] px, width?/height?: 16..4096 px | \"N%\", layout?: column|row|grid|stack, columns? 1..16 (grid), gap? 0..128, z? -100..100, style? CLASS, children: [widget or panel IDs]}] (ACL ui panel); a widget sits in one panel or one region; child panels nest <= 4 deep; root panels are anchored over the view in reference pixels (theme.reference), scaled to the window; live layout: observe ui_layout"}),|v|{let _:UiDocument=serde_json::from_value(v.clone())?;Ok(())});
+    r.resource("ui.document","ui",json!({"locale":"default catalog","catalogs":"locale -> key -> text","widgets":"text binding (key|variable|localized_variable|speaker|line|ending|prompt) / button command (call|emit|choose|locale|batch|open|close|setting) / choices / image / progress {variable, max, when?, vertical?, marks? (<=16 ascending fractions in (0,1)), flash? {at: 0..1, hz?: 0.1..10 (default 5), wall-clock} (ACL ui flash WIDGET JSON|none), label? (localized key)} / slider {text, min, max, step?, variable?, value?, command? (call, or {kind: setting, key} for a number setting), arg?, when?}","images":"asset ID -> PNG path","regions":"widget ID -> screen region (top_left, top, top_right, left, center, right, bottom_left, bottom, bottom_right)","styles":"widget ID -> text style (title, heading, banner, value, label, muted) for text and progress widgets","effects":"[{id, widget, kind: fade_in|fade_out|slide_in|slide_out|scale_in|scale_out|pulse|shake|number_roll, on?: show|hide|change|event|when, event?, when?, ticks? 1..1200 steps, ease?, direction?: left|right|up|down, amount?, from?}] run by system ui.effects","fade?":"{variable (numeric), color [r,g,b,a], ticks? 0..1200 fixed steps, direction? to_color|from_color, caption? key, caption_variable? text variable holding a key, caption_class? text CLASS} (ACL ui fade JSON|none)", "theme?":"{frames: ID -> {image: images ID, slice: [l,t,r,b] px, center?: stretch|tile|hidden}, panel: CLASS -> {fill?: [r,g,b,a], corner? 0..64, padding? 0..128, frame? ID}, fonts: ID -> {path: .ttf|.otf, license: OFL-1.1|Apache-2.0|MIT|CC0-1.0} (<= 4), text: CLASS -> {size? 8..96, font? ID, color?, shadow?}, button: CLASS -> {size?, font? ID, padding? 0..64, normal|hover|pressed|disabled: {frame?, fill?, text?} (unset = normal)}, reference?: [w,h] px, scale?: fit_height|fit_width|fit|none, progress?: CLASS -> {fill?, track?, frame? ID, height? 4..64, length? 16..512 (vertical), mark? RGBA, corner? 0..32, value? bool}, prompt?: {class? text CLASS, style? panel CLASS} (default interaction prompt), nameplate?: {fade_from? m, hide_beyond? m (default 40), class?, style?} (ui.nameplate defaults)} (ACL ui frame / panelstyle / textclass / buttonclass / progressclass / prompt / nameplate / screen); catalog keys axiom.save / axiom.load / axiom.paused override the engine strings","classes?":"widget ID -> text class (text), button class (buttons and choices) or progress class (progress); not together with styles (ACL ui class)","templates?":"ID -> {params?: [NAME], widgets: [widget with {NAME} / {i} in strings], panel?: panel without children, classes?: {widget ID: class}} (ACL ui template; <= 16, <= 16 widgets each)","uses?":"[{id, template, instances: [{NAME: value}] 1..32, into?: panel ID, count?: number variable (instance i shown while > i)}] expanded at compile time after the authored widgets (ACL ui use)","max_widgets_after_expansion":crate::ui_template::MAX_EXPANDED_WIDGETS,"pages?":"ID -> {panels: [root panel IDs], modal? (default true: dims and disables the HUD, takes keyboard/gamepad focus), pause? (stops the fixed step while open), escape? (Esc / pad Start toggles it; at most one)} opened by commands {kind: open, page} / {kind: close, page?}; the open stack is saved in checkpoints (ACL ui page)","panels?":"[{id, anchor: REGION, offset?: [x,y] px, width?/height?: 16..4096 px | \"N%\", layout?: column|row|grid|stack, columns? 1..16 (grid), gap? 0..128, z? -100..100, style? CLASS, children: [widget or panel IDs]}] (ACL ui panel); a widget sits in one panel or one region; child panels nest <= 4 deep; root panels are anchored over the view in reference pixels (theme.reference), scaled to the window; live layout: observe ui_layout"}),|v|{let _:UiDocument=serde_json::from_value(v.clone())?;Ok(())});
     r.resource("game.settings","core",json!({"defaults?":"player setting KEY -> default value; keys: audio.master|audio.music|audio.sfx (0..1), mouse.sensitivity (0.1..5), mouse.invert_y, display.mode (window|borderless|fullscreen), display.vsync, quality.shadows (low|medium|high), quality.fxaa. Players change settings with the command {kind: setting, key, value}; the host keeps them in its own settings file (not revisions, not checkpoints); observe settings (ACL settings default)"}),|v|{crate::settings::defaults(Some(v))?;Ok(())});
     r.systems.insert(
         "behavior.execute".into(),

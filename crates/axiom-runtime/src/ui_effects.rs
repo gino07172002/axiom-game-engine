@@ -600,7 +600,7 @@ pub fn register(r: &mut RuntimeRegistry) {
         "ui_styling".into(),
         json!({"resource":"ui.document (theme, panels, classes, templates, uses, pages, fade)",
             "theme":{"frames":"ID -> {image, slice [l,t,r,b] px, center stretch|tile|hidden} (ui frame)","panel":"CLASS -> {fill, corner, padding, frame} (ui panelstyle)","text":"CLASS -> {size, font, color, shadow} (ui textclass)","button":"CLASS -> {size, font, padding, normal|hover|pressed|disabled {frame, fill, text}} (ui buttonclass)","fonts":"ID -> {path .ttf|.otf, license OFL-1.1|Apache-2.0|MIT|CC0-1.0} <= 4, <= 24 MiB (ui font)","reference":"[w,h] + scale fit_height|fit_width|fit|none: panels lay out in reference px, the panel layer scales (ui screen)"},
-            "progress":"widget {variable, max, when?, vertical?, marks?, label?}; theme.progress class {fill, track, frame, height, length, mark, corner, value} (ui progressclass / ui class)",
+            "progress":"widget {variable, max, when?, vertical?, marks?, flash?: {at 0..1, hz? 0.1..10, default 5} (ui flash WIDGET JSON|none), label?}; theme.progress class {fill, track, frame, height, length, mark, corner, value} (ui progressclass / ui class)",
             "fade":"{variable, color, ticks?, direction?, caption?, caption_variable?, caption_class?} (ui fade JSON|none); gameplay.screen_fade {amount, caption}",
             "panels":"[{id, anchor REGION, offset, width/height px|N%, layout column|row|grid|stack, columns, gap, z, style, children: widget or panel IDs}] nested <= 4 (ui panel)",
             "classes":"widget -> text class (text) / button class (button and choices) / progress class (progress) (ui class)",

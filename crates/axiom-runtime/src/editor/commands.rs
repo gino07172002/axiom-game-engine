@@ -581,6 +581,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         "World",
         "CLASS [fill=RRGGBB[AA]] [track=RRGGBB[AA]] [frame=ID] [height=N] [length=N] [mark=RRGGBB[AA]] [corner=N] [value=on|off] | CLASS none",
     ),
+    a("ui.flash", "UI: Progress Flash…", "World", "WIDGET JSON | none"),
     a("ui.fade", "UI: Screen Fade…", "World", "JSON | none"),
     a(
         "ui.prompt",
@@ -824,6 +825,7 @@ pub(crate) const CONTENT_COMMANDS: &[&str] = &[
     "ui.screen",
     "ui.nameplate",
     "ui.progress_class",
+    "ui.flash",
     "ui.fade",
     "ui.prompt",
     "ui.font",
@@ -1401,8 +1403,8 @@ impl Editor {
             }
             "ui.place" | "ui.style" | "ui.button" | "ui.slider" | "ui.effect_add"
             | "ui.effect_set" | "ui.effect_remove" | "ui.frame" | "ui.panel_style" | "ui.panel"
-            | "ui.screen" | "ui.nameplate" | "ui.progress_class" | "ui.fade" | "ui.prompt"
-            | "ui.font" | "ui.page" | "ui.template" | "ui.use" | "ui.text_class"
+            | "ui.screen" | "ui.nameplate" | "ui.progress_class" | "ui.flash" | "ui.fade"
+            | "ui.prompt" | "ui.font" | "ui.page" | "ui.template" | "ui.use" | "ui.text_class"
             | "ui.button_class" | "ui.class"
                 if busy =>
             {

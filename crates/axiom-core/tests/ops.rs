@@ -67,6 +67,19 @@ fn gauge_and_fade_ops_match_acl_and_reject_invalid_edits_atomically() {
         )
         .unwrap();
     acl(&mut via_acl, &set_fade).unwrap();
+    let at = via_ops.current().unwrap().1;
+    via_ops
+        .apply(
+            None,
+            ops::set_ui_progress_flash(
+                &at,
+                "bar",
+                Some(axiom_core::gameplay::ProgressFlash { at: 0.8, hz: 5.0 }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    acl(&mut via_acl, r#"ui flash bar {"at":0.8}"#).unwrap();
     let committed = via_acl.current().unwrap();
     assert_eq!(via_ops.current().unwrap().1, committed.1);
     for (line, path) in [
@@ -84,6 +97,15 @@ fn gauge_and_fade_ops_match_acl_and_reject_invalid_edits_atomically() {
             "/widgets/@bar/label",
         ),
         ("ui progressclass bar length=513", "/progress/bar/length"),
+        (r#"ui flash bar {"at":1.1}"#, "/widgets/@bar/flash/at"),
+        (
+            r#"ui flash bar {"at":0.8,"hz":0}"#,
+            "/widgets/@bar/flash/hz",
+        ),
+        (
+            r#"set widgets[id=bar] /flash {"at":0.8,"hz":11}"#,
+            "/widgets/@bar/flash/hz",
+        ),
         (
             r#"ui fade {"variable":"label","color":[0,0,0,255]}"#,
             "/fade/variable",
@@ -110,6 +132,7 @@ fn gauge_and_fade_ops_match_acl_and_reject_invalid_edits_atomically() {
         assert_eq!(via_acl.current().unwrap(), committed);
     }
     for line in [
+        r#"ui flash bar {"at":0.8,"unknown":1}"#,
         r#"ui fade {"variable":"level","color":[0,0,0,256]}"#,
         r#"ui fade {"variable":"level","color":[0,0,0,255],"direction":"left"}"#,
     ] {

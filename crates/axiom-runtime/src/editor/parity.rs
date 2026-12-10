@@ -3698,6 +3698,21 @@ fn gauge_fields_and_screen_fade_match_headless_authoring() {
             "set widgets[id=affection] /vertical true\nset widgets[id=affection] /marks [0.25,0.75]\nset widgets[id=affection] /when {condition}\nset widgets[id=affection] /label \"title\""
         ),
     );
+    let flash = r#"affection {"at":0.8,"hz":3}"#;
+    assert_parity(
+        start.clone(),
+        |e| vec![e.run_command_with("ui.flash", Some(flash)).unwrap()],
+        &format!("ui flash {flash}"),
+    );
+    assert_parity(
+        headless(&start, &format!("ui flash {flash}")),
+        |e| {
+            vec![e
+                .run_command_with("ui.flash", Some("affection none"))
+                .unwrap()]
+        },
+        "ui flash affection none",
+    );
     let fade = json!({"variable":"coins","color":[12,32,44,255],"ticks":25,
         "direction":"from_color","caption":"title"});
     assert_parity(
