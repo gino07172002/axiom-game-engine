@@ -398,15 +398,19 @@ fn public_schema_lists_the_editor_kinds_and_state_fields() {
 }
 
 #[test]
-fn checkpoints_fail_explicitly_for_fsm_worlds() {
+fn checkpoint_restores_fsm_transition_and_wander_state() {
     let mut w = lab();
     w.capabilities.insert("save".into(), 1);
-    let r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
-    let error = format!("{:#}", r.checkpoint().err().unwrap());
-    assert!(
-        error.contains("fsm.step does not implement checkpoints"),
-        "{error}"
-    );
+    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    run(&mut r, 1200);
+    let saved = r.checkpoint().unwrap();
+    let before = axiom_runtime::scenario::state_hash(&r).unwrap();
+    run(&mut r, 120);
+    let later = axiom_runtime::scenario::state_hash(&r).unwrap();
+    r.restore_checkpoint(&saved).unwrap();
+    assert_eq!(axiom_runtime::scenario::state_hash(&r).unwrap(), before);
+    run(&mut r, 120);
+    assert_eq!(axiom_runtime::scenario::state_hash(&r).unwrap(), later);
 }
 
 #[test]

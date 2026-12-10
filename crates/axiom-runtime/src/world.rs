@@ -7,18 +7,19 @@ use anyhow::{ensure, Context, Result};
 use axiom_core::gameplay::RuntimeCommand;
 use axiom_core::*;
 use glam::{Mat4, Quat, Vec3};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet, VecDeque},
 };
 pub const FIXED_DT: f32 = 1.0 / 120.0;
-const MAX_PLUGIN_CALLS: usize = 64;
+pub(crate) const MAX_PLUGIN_CALLS: usize = 64;
 const CALL_ROUNDS: usize = 4;
 
-#[derive(Clone, Default, Serialize)]
-struct QueuedCallStats {
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct QueuedCallStats {
     run: u64,
     failed: u64,
     dropped: u64,
@@ -159,8 +160,8 @@ pub struct RuntimeState {
     pub(crate) audio: crate::audio::Events,
     queued_calls: VecDeque<RuntimeCommand>,
     /// Accepted calls since the last scheduling point, including earlier rounds.
-    queued_call_count: usize,
-    queued_call_stats: QueuedCallStats,
+    pub(crate) queued_call_count: usize,
+    pub(crate) queued_call_stats: QueuedCallStats,
     pub events: crate::events::Events,
     pub contexts: Option<crate::input::Contexts>,
     pub combat: Option<crate::combat::Combat>,
@@ -1377,9 +1378,9 @@ pub struct WorldRuntime {
     shaders: std::sync::Arc<crate::shader::Prepared>,
     event_bindings: EventBindings,
     /// Last gameplay trace sequence already scanned for bindings.
-    bound_seq: u64,
-    binding_fault: Option<String>,
-    binding_calls: u64,
+    pub(crate) bound_seq: u64,
+    pub(crate) binding_fault: Option<String>,
+    pub(crate) binding_calls: u64,
     /// The program has `call` actions (rules / narrative): observe shows `calls`.
     has_calls: bool,
     /// Opt-in wall time of each system's `step` (ms, summed since the last `take_system_profile`;
@@ -2101,6 +2102,13 @@ impl WorldRuntime {
             self.state.queued_calls.is_empty(),
             "cannot checkpoint with pending plugin calls"
         );
+        ensure!(
+            self.state
+                .gameplay
+                .as_ref()
+                .is_none_or(|g| g.calls.is_empty()),
+            "cannot checkpoint with pending gameplay calls"
+        );
         for (id, s) in &self.systems {
             s.checkpoint_ready()
                 .map_err(|e| anyhow::anyhow!("system {id}: {e:#}"))?;
@@ -2130,14 +2138,14 @@ impl WorldRuntime {
             );
         }
         for (id, s) in &mut self.systems {
-            match (saved.get(id.as_str()), s.save_state(&self.state).is_some()) {
-                (Some(v), _) => s
+            match saved.get(id.as_str()) {
+                Some(v) => s
                     .load_state(&mut self.state, v)
                     .map_err(|e| anyhow::anyhow!("system {id}: {e:#}"))?,
-                (None, true) => anyhow::bail!(
+                None if s.save_state(&self.state).is_some() => anyhow::bail!(
                     "checkpoint lacks the state of system {id} (saved before it supported checkpoints)"
                 ),
-                (None, false) => {}
+                None => {}
             }
         }
         Ok(())

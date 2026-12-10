@@ -82,13 +82,22 @@ impl CallStats {
         *self == Self::default()
     }
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Trace {
     pub seq: u64,
     pub tick: u64,
     pub kind: String,
     pub id: String,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SavedDiagnostics {
+    sequence: u64,
+    trace: VecDeque<Trace>,
+    fault: Option<Value>,
+}
+
 /// The focused interactable's prompt, published by `interact.focus` for the `prompt` text
 /// binding. Shared strings: publishing never copies text.
 #[derive(Clone, Debug, PartialEq)]
@@ -100,7 +109,7 @@ pub struct Prompt {
 }
 #[derive(Clone)]
 pub struct Gameplay {
-    trace_sequence: u64,
+    pub(crate) trace_sequence: u64,
     entry_depth: usize,
     pub images: BTreeMap<String, std::sync::Arc<crate::bound_ui::PreparedImage>>,
     /// Content fonts read and checked off the main thread (plan M4), by theme font ID.
@@ -816,6 +825,36 @@ impl Gameplay {
         *self = next;
         Ok(())
     }
+    pub(crate) fn save_diagnostics(&self) -> SavedDiagnostics {
+        SavedDiagnostics {
+            sequence: self.trace_sequence,
+            trace: self.trace.clone(),
+            fault: self.fault.clone(),
+        }
+    }
+
+    pub(crate) fn restore_diagnostics(&mut self, p: &SavedDiagnostics, tick: u64) -> Result<()> {
+        ensure!(
+            p.trace.len() <= 128
+                && p.trace
+                    .iter()
+                    .all(|entry| entry.tick <= tick && entry.seq > 0)
+                && p.trace
+                    .iter()
+                    .zip(p.trace.iter().skip(1))
+                    .all(|(a, b)| a.seq.checked_add(1) == Some(b.seq)),
+            "invalid checkpoint gameplay trace"
+        );
+        self.fault.clone_from(&p.fault);
+        self.trace.clone_from(&p.trace);
+        self.trace_sequence = p.sequence;
+        ensure!(
+            p.trace.back().is_none_or(|entry| entry.seq == p.sequence),
+            "invalid checkpoint gameplay sequence"
+        );
+        Ok(())
+    }
+
     pub fn transfer(&mut self, old: &Self, tick: u64) -> Result<()> {
         // Compatible value edits retain progress; schema/default changes take their new defaults.
         for (i, id) in self.compiled.variables.iter().enumerate() {

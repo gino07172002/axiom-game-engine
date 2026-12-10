@@ -3,12 +3,12 @@
 //! I/O only runs in the native host; headless runs never open a device.
 use crate::audio_mix::{ClipTable, Mixer, SharedVoices, VoiceParams, MAX_VOICES};
 use crate::world::{ActionMap, RuntimeRegistry, RuntimeState, RuntimeSystem};
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use axiom_core::{
     audio::{AudioLibrary, Tone, SAMPLE_RATE},
     SystemDescriptor,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     any::Any,
@@ -19,7 +19,8 @@ use std::{
     },
 };
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Event {
     pub seq: u64,
     tick: u64,
@@ -34,6 +35,7 @@ pub(crate) struct Events {
     /// Identity of this cue stream: a new `audio.events` system (another world, or the system
     /// scheduled again) restarts `sequence`, so the output resets its cursor when this changes.
     stream: u64,
+    restored_through: u64,
 }
 /// A process-unique stream identity (never 0) for cue and one-shot serials.
 pub(crate) fn next_stream() -> u64 {
@@ -85,7 +87,48 @@ pub(crate) fn register(registry: &mut RuntimeRegistry) {
     });
 }
 struct AudioSystem;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedCues {
+    sequence: u64,
+    recent: VecDeque<Event>,
+}
+
 impl RuntimeSystem for AudioSystem {
+    fn checkpoint_supported(&self) -> bool {
+        true
+    }
+    fn save_state(&self, state: &RuntimeState) -> Option<Result<Value>> {
+        Some(
+            serde_json::to_value(SavedCues {
+                sequence: state.audio.sequence,
+                recent: state.audio.recent.clone(),
+            })
+            .map_err(Into::into),
+        )
+    }
+    fn load_state(&mut self, state: &mut RuntimeState, value: &Value) -> Result<()> {
+        let saved: SavedCues = serde_json::from_value(value.clone())?;
+        ensure!(
+            saved.recent.len() as u64 == saved.sequence.min(64),
+            "invalid checkpoint audio cue count"
+        );
+        let first = saved.sequence - saved.recent.len() as u64;
+        for (i, event) in saved.recent.iter().enumerate() {
+            ensure!(
+                event.seq == first + i as u64 + 1
+                    && event.tick <= state.tick
+                    && state.audio.waves.contains_key(&event.cue),
+                "invalid checkpoint audio cue {}",
+                event.cue
+            );
+        }
+        state.audio.sequence = saved.sequence;
+        state.audio.recent = saved.recent;
+        state.audio.restored_through = saved.sequence;
+        Ok(())
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -100,6 +143,7 @@ impl RuntimeSystem for AudioSystem {
             next.audio.recent = previous.audio.recent.clone();
             next.audio.sequence = previous.audio.sequence;
             next.audio.stream = previous.audio.stream;
+            next.audio.restored_through = previous.audio.restored_through;
         }
         Ok(())
     }
@@ -240,7 +284,7 @@ impl Output {
         if self.session != session || self.stream != events.stream {
             self.session = session.into();
             self.stream = events.stream;
-            self.last = 0;
+            self.last = events.restored_through;
         }
         let fresh: Vec<Arc<[i16]>> = events
             .recent
@@ -264,7 +308,7 @@ impl Output {
         if let Some(s) = spatial {
             if self.shot_stream != s.stream() {
                 self.shot_stream = s.stream();
-                self.shot_last = 0;
+                self.shot_last = s.restored_shots_through();
             }
             for (serial, shot) in s.shots(self.shot_last) {
                 self.shot_last = serial;

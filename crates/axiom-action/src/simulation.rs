@@ -1,22 +1,25 @@
 use crate::*;
 use glam::Vec2;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 const DT: f32 = 1.0 / 120.0;
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Active {
     pub ability: String,
     pub started: u64,
     attempted: BTreeSet<String>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Buffered {
     kind: Kind,
     direction: Vec2,
     expires: u64,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Actor {
     pub id: String,
     pub def: ActorDef,
@@ -30,7 +33,8 @@ pub struct Actor {
     buffered: Option<Buffered>,
     pub moving: bool,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Event {
     pub seq: u64,
     pub tick: u64,
@@ -39,7 +43,8 @@ pub struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
 }
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Stats {
     pub hits: u64,
     pub dodged: u64,
@@ -48,7 +53,8 @@ pub struct Stats {
     pub chains: u64,
     pub denied: u64,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Simulation {
     pub session: Session,
     /// Spatial sessions project obstacles separately for actors whose feet stay at Y = 0.
@@ -62,7 +68,9 @@ pub struct Simulation {
     pub trace: VecDeque<Event>,
     pub events: Vec<Event>,
     sequence: u64,
+    #[serde(skip)]
     pub combat: Option<axiom_combat::Scene>,
+    #[serde(skip)]
     pub hits: Vec<axiom_combat::Hit>,
     pub external_target: Option<String>,
 }
@@ -109,6 +117,112 @@ pub fn facing(d: Vec2) -> f32 {
 }
 
 impl Simulation {
+    /// Shared combat holds host-owned handles and uses a separate system without checkpoints.
+    pub fn checkpoint_ready(&self) -> Result<()> {
+        ensure!(
+            self.combat.is_none() && self.hits.is_empty() && self.external_target.is_none(),
+            "action checkpoints require standalone combat with no pending shared hits"
+        );
+        Ok(())
+    }
+
+    /// Validate serialized standalone state against a fresh simulation of the same content.
+    pub fn validate_checkpoint(
+        &self,
+        authored: &Self,
+        host_tick: u64,
+        entity_exists: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        self.checkpoint_ready()?;
+        let mut session = self.session.clone();
+        session.bounds.clone_from(&authored.session.bounds);
+        session.obstacles.clone_from(&authored.session.obstacles);
+        ensure!(
+            session == authored.session
+                && self.library == authored.library
+                && self.hero == authored.hero
+                && self.tick <= host_tick
+                && self
+                    .target
+                    .is_none_or(|i| i < self.actors.len() && i != self.hero)
+                && self.actors.len() == authored.actors.len(),
+            "checkpoint action timeline or definitions mismatch"
+        );
+        for (actor, expected) in self.actors.iter().zip(&authored.actors) {
+            ensure!(
+                actor.id == expected.id
+                    && actor.def == expected.def
+                    && actor.max_health == expected.max_health
+                    && (0.0..=actor.max_health).contains(&actor.health)
+                    && (0.0..=actor.def.stamina).contains(&actor.stamina)
+                    && actor.position.is_finite()
+                    && actor.yaw.is_finite()
+                    && actor
+                        .cooldowns
+                        .keys()
+                        .all(|id| self.library.abilities.contains_key(id))
+                    && actor
+                        .buffered
+                        .as_ref()
+                        .is_none_or(|buffer| buffer.direction.is_finite()),
+                "invalid checkpoint controller actor {}",
+                actor.id
+            );
+            if let Some(active) = &actor.active {
+                let ability = self
+                    .library
+                    .abilities
+                    .get(&active.ability)
+                    .with_context(|| format!("unknown checkpoint ability {}", active.ability))?;
+                ensure!(
+                    self.tick
+                        .checked_sub(active.started)
+                        .is_some_and(|age| age <= u64::from(ability.duration))
+                        && active.attempted.iter().all(|id| entity_exists(id)),
+                    "invalid active checkpoint ability for {}",
+                    actor.id
+                );
+            }
+        }
+        ensure!(
+            self.trace.len() <= 64 && self.events.len() <= 512,
+            "checkpoint action event budget exceeded"
+        );
+        for event in self.trace.iter().chain(&self.events) {
+            let actor = self
+                .actors
+                .iter()
+                .find(|a| a.id == event.actor)
+                .with_context(|| {
+                    format!("unknown checkpoint action event actor {}", event.actor)
+                })?;
+            let value = event
+                .value
+                .as_deref()
+                .context("checkpoint action event lacks value")?;
+            let valid = match event.kind.as_str() {
+                "ability" => self.library.abilities.contains_key(value),
+                "death" => value == actor.def.death_clip,
+                "hit" | "evade" => entity_exists(value),
+                "sound" => {
+                    value == self.session.hit_sound
+                        || self
+                            .library
+                            .abilities
+                            .values()
+                            .any(|ability| ability.events.iter().any(|e| e.sound == value))
+                }
+                _ => false,
+            };
+            ensure!(
+                valid && event.tick <= self.tick && (1..=self.sequence).contains(&event.seq),
+                "invalid checkpoint action event {}",
+                event.kind
+            );
+        }
+        Ok(())
+    }
+
     pub fn new(compiled: &CompiledWorld) -> Result<Self> {
         Self::with_session(compiled, compiled.source.resource(SESSION)?)
     }

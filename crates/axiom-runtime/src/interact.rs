@@ -25,6 +25,7 @@ use axiom_core::{
     InputBindings,
 };
 use glam::{Vec2, Vec3};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     any::Any,
@@ -38,7 +39,8 @@ const RECENT: usize = 32;
 const OBSERVED: usize = 32;
 const NONE: u32 = u32::MAX;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Use {
     tick: u64,
     /// Interactor entity slot and target index.
@@ -492,7 +494,11 @@ impl InteractSystem {
             return;
         }
         self.published = focus;
-        g.prompt = focus.map(|t| {
+        g.prompt = self.prompt();
+    }
+
+    fn prompt(&self) -> Option<Prompt> {
+        self.published.map(|t| {
             let target = &self.targets[t as usize];
             Prompt {
                 key: target
@@ -500,7 +506,7 @@ impl InteractSystem {
                     .map_or_else(|| Arc::from(""), |a| self.actions[a].key.clone()),
                 text: target.prompt.clone(),
             }
-        });
+        })
     }
 
     /// Uses target `t` on behalf of union member `u`: event first, then counters, cooldown
@@ -770,7 +776,83 @@ impl InteractSystem {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedInteract {
+    targets: Vec<(u32, u64)>,
+    focus: Vec<Option<u16>>,
+    held: Vec<bool>,
+    published: Option<u16>,
+    local_cached: Option<usize>,
+    lost: bool,
+    recent: VecDeque<Use>,
+    used: u64,
+    halted: Option<String>,
+    fault: Option<String>,
+}
+
 impl RuntimeSystem for InteractSystem {
+    fn checkpoint_supported(&self) -> bool {
+        true
+    }
+    fn save_state(&self, state: &RuntimeState) -> Option<Result<Value>> {
+        Some((|| {
+            ensure!(
+                state.compiled.len() == self.scanned,
+                "interaction scan is pending"
+            );
+            Ok(serde_json::to_value(SavedInteract {
+                targets: self.targets.iter().map(|t| (t.uses, t.ready_at)).collect(),
+                focus: self.focus.clone(),
+                held: self.actions.iter().map(|a| a.held).collect(),
+                published: self.published,
+                local_cached: self.local_cached,
+                lost: self.lost,
+                recent: self.recent.clone(),
+                used: self.used,
+                halted: self.halted.clone(),
+                fault: self.fault.clone(),
+            })?)
+        })())
+    }
+    fn load_state(&mut self, state: &mut RuntimeState, value: &Value) -> Result<()> {
+        let saved: SavedInteract = serde_json::from_value(value.clone())?;
+        let valid_target = |index| usize::from(index) < self.targets.len();
+        ensure!(
+            saved.targets.len() == self.targets.len()
+                && saved.focus.len() == self.union.len()
+                && saved.held.len() == self.actions.len()
+                && saved.focus.iter().flatten().copied().all(valid_target)
+                && saved.published.is_none_or(valid_target)
+                && saved.local_cached.is_none_or(|i| i < self.union.len())
+                && saved.recent.len() <= RECENT
+                && saved.recent.iter().all(|r| {
+                    r.tick <= state.tick
+                        && valid_target(r.target)
+                        && self.union.binary_search(&r.interactor).is_ok()
+                }),
+            "invalid checkpoint interaction state"
+        );
+        for (target, (uses, ready_at)) in self.targets.iter_mut().zip(saved.targets) {
+            target.uses = uses;
+            target.ready_at = ready_at;
+        }
+        for (action, held) in self.actions.iter_mut().zip(saved.held) {
+            action.held = held;
+        }
+        self.focus = saved.focus;
+        self.published = saved.published;
+        self.local_cached = saved.local_cached;
+        self.lost = saved.lost;
+        self.recent = saved.recent;
+        self.used = saved.used;
+        self.halted = saved.halted;
+        self.fault = saved.fault;
+        if let Some(g) = &mut state.gameplay {
+            g.prompt = self.prompt();
+        }
+        Ok(())
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }

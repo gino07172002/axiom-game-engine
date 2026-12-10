@@ -1,7 +1,7 @@
 //! Checkpoints contain simulation state, independent of immutable authoring history.
 use crate::{
     gameplay::Progress,
-    world::{ControlFlags, WorldRuntime},
+    world::{ControlFlags, QueuedCallStats, WorldRuntime},
 };
 use anyhow::{ensure, Context, Result};
 use axiom_core::*;
@@ -26,6 +26,8 @@ pub struct Checkpoint {
     pub tick: u64,
     pub entities: BTreeMap<String, EntityState>,
     pub gameplay: Option<Progress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) gameplay_diagnostics: Option<crate::gameplay::SavedDiagnostics>,
     /// Random stream position. Absent in pre-0.4.1 saves, which restore the content seed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rng: Option<u64>,
@@ -35,7 +37,30 @@ pub struct Checkpoint {
     /// playback). Absent in older saves; a system that needs it then refuses the load.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub systems: BTreeMap<String, Value>,
+    /// Effective scene/entity state may include transient visibility writes made this tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<Vec<bool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_active_override: Option<Vec<bool>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_entities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dispatch: Option<DispatchState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) events: Option<crate::events::SavedEvents>,
 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DispatchState {
+    queued_stats: QueuedCallStats,
+    queued_count: usize,
+    binding_calls: u64,
+    binding_fault: Option<String>,
+    /// Last gameplay trace sequence dispatched through runtime.bindings.
+    #[serde(default)]
+    bound_seq: u64,
+}
+
 pub(crate) fn column_value(
     column: &Column,
     row: usize,
@@ -54,6 +79,10 @@ impl WorldRuntime {
     pub fn checkpoint(&self) -> Result<Checkpoint> {
         self.checkpoint_supported()?;
         self.checkpoint_ready()?;
+        ensure!(
+            self.state.compiled.len() == self.state.compiled.source.entities.len(),
+            "cannot checkpoint with runtime-spawned entities"
+        );
         self.assert_valid()?;
         let mut entities = self
             .state
@@ -96,6 +125,7 @@ impl WorldRuntime {
             tick: self.state.tick,
             entities,
             gameplay: self.state.gameplay.as_ref().map(|g| g.progress()),
+            gameplay_diagnostics: self.state.gameplay.as_ref().map(|g| g.save_diagnostics()),
             rng: Some(self.state.rng),
             control_suppressed: self
                 .state
@@ -103,6 +133,17 @@ impl WorldRuntime {
                 .map(|(id, bits)| (id.to_owned(), bits))
                 .collect(),
             systems: self.save_system_states()?,
+            enabled: Some(self.state.compiled.enabled.clone()),
+            scene_active_override: self.state.scene_active_override.clone(),
+            disabled_entities: self.state.disabled_entities.iter().cloned().collect(),
+            dispatch: Some(DispatchState {
+                queued_stats: self.state.queued_call_stats.clone(),
+                queued_count: self.state.queued_call_count,
+                binding_calls: self.binding_calls,
+                binding_fault: self.binding_fault.clone(),
+                bound_seq: self.bound_seq,
+            }),
+            events: Some(self.state.events.save()),
         })
     }
     pub fn restore_checkpoint(&mut self, c: &Checkpoint) -> Result<()> {
@@ -173,6 +214,9 @@ impl WorldRuntime {
         );
         if let (Some(g), Some(p)) = (&mut next.state.gameplay, &c.gameplay) {
             g.restore(p, c.tick)?;
+            if let Some(diagnostics) = &c.gameplay_diagnostics {
+                g.restore_diagnostics(diagnostics, c.tick)?;
+            }
         }
         // Keep entity handles valid when loading state into the same content.
         next.state.ids = self.state.ids.clone();
@@ -181,7 +225,49 @@ impl WorldRuntime {
         // The player's settings are not part of a save: loading keeps the current ones.
         self.carry_player_settings(&mut next);
         next.state.next_generation = self.state.next_generation;
+        if let Some(flags) = &c.scene_active_override {
+            ensure!(
+                flags.len() == c.content.scenes.len(),
+                "checkpoint scene override count mismatch"
+            );
+            next.state.scene_active_override = Some(flags.clone());
+        }
+        for id in &c.disabled_entities {
+            ensure!(
+                next.state.compiled.indices.contains_key(id),
+                "checkpoint disables missing entity {id}"
+            );
+            ensure!(
+                next.state.disabled_entities.insert(id.clone()),
+                "duplicate checkpoint disabled entity {id}"
+            );
+        }
         next.state.sync_scenes();
+        if let Some(enabled) = &c.enabled {
+            ensure!(
+                enabled.len() == next.state.compiled.len(),
+                "checkpoint effective entity count mismatch"
+            );
+            next.state.compiled.enabled.clone_from(enabled);
+        }
+        if let Some(dispatch) = &c.dispatch {
+            ensure!(
+                dispatch.queued_count <= crate::world::MAX_PLUGIN_CALLS,
+                "invalid checkpoint call budget"
+            );
+            next.state.queued_call_stats = dispatch.queued_stats.clone();
+            next.state.queued_call_count = dispatch.queued_count;
+            next.binding_calls = dispatch.binding_calls;
+            next.binding_fault = dispatch.binding_fault.clone();
+            ensure!(
+                dispatch.bound_seq <= next.state.gameplay.as_ref().map_or(0, |g| g.trace_sequence),
+                "checkpoint binding cursor exceeds the gameplay trace"
+            );
+            next.bound_seq = dispatch.bound_seq;
+        }
+        if let Some(events) = &c.events {
+            next.state.events.load(events, c.tick)?;
+        }
         next.load_system_states(&c.systems)?;
         // A diagnostic, not saved: a new window starting at the restored transforms.
         next.facing = crate::facing::Monitor::new(&next.state);

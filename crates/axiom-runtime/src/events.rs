@@ -1,11 +1,12 @@
 //! Typed cross-package events, delivered at a fixed-step boundary.
 use anyhow::{ensure, Result};
 use axiom_core::{gameplay::Scalar, local::escape, Diagnostic, NativeEvent, World};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Envelope {
     pub seq: u64,
     pub tick: u64,
@@ -26,7 +27,65 @@ pub struct Events {
     delivered: u64,
     pub fault: Option<Value>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SavedEvents {
+    pending: Vec<Envelope>,
+    recent: VecDeque<Envelope>,
+    sequence: u64,
+    delivered: u64,
+    fault: Option<Value>,
+}
+
 impl Events {
+    pub(crate) fn save(&self) -> SavedEvents {
+        SavedEvents {
+            pending: self.pending.clone(),
+            recent: self.recent.clone(),
+            sequence: self.sequence,
+            delivered: self.delivered,
+            fault: self.fault.clone(),
+        }
+    }
+
+    pub(crate) fn load(&mut self, saved: &SavedEvents, tick: u64) -> Result<()> {
+        ensure!(
+            saved.pending.len() <= MAX_PENDING
+                && saved.recent.len() <= 64
+                && saved.delivered.checked_add(saved.pending.len() as u64) == Some(saved.sequence)
+                && saved.recent.len() as u64 == saved.delivered.min(64),
+            "invalid checkpoint native event counts"
+        );
+        let mut sequence = saved.delivered - saved.recent.len() as u64;
+        for envelope in saved.recent.iter().chain(&saved.pending) {
+            sequence += 1;
+            let spec = self.specs.get(&envelope.event).ok_or_else(|| {
+                anyhow::anyhow!("unknown checkpoint native event {}", envelope.event)
+            })?;
+            ensure!(
+                envelope.seq == sequence
+                    && envelope.tick <= tick
+                    && envelope.publisher == spec.publisher
+                    && envelope.version == spec.version
+                    && envelope.fields.len() == spec.fields.len(),
+                "invalid checkpoint native event envelope"
+            );
+            for (id, value) in &envelope.fields {
+                value.validate()?;
+                ensure!(
+                    spec.fields.get(id) == Some(&value.ty()),
+                    "invalid checkpoint native event field {id}"
+                );
+            }
+        }
+        self.pending.clone_from(&saved.pending);
+        self.recent.clone_from(&saved.recent);
+        self.sequence = saved.sequence;
+        self.delivered = saved.delivered;
+        self.fault.clone_from(&saved.fault);
+        Ok(())
+    }
+
     pub fn new(world: &World) -> Self {
         let mut events = Self::default();
         if let Some(lock) = &world.packages {

@@ -1354,7 +1354,15 @@ impl RuntimeSystem for AnimationSystem {
             saved.players.keys().eq(self.players.keys()),
             "checkpoint animation players do not match the content"
         );
+        let mut queued = std::collections::BTreeSet::new();
         for cue in &saved.pending {
+            ensure!(
+                queued.insert(&cue.entity)
+                    && (0.0..=10.0).contains(&cue.fade_seconds)
+                    && (-8.0..=8.0).contains(&cue.speed),
+                "invalid checkpoint pending animation play for {}",
+                cue.entity
+            );
             ensure!(
                 self.players
                     .get(&cue.entity)

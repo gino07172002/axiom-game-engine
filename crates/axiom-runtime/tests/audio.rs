@@ -540,9 +540,19 @@ fn hot_reload_keeps_playback_unless_the_clip_changes() {
 }
 
 #[test]
-fn spawned_audio_halts_and_checkpoints_refuse_explicitly() {
-    let mut r = runtime(world(json!([source("s", [1.0, 0.0, 0.0], json!({}))])));
-    steps(&mut r, 1);
+fn checkpoint_restores_audio_and_refuses_runtime_spawns() {
+    let mut w = world(json!([source("s", [1.0, 0.0, 0.0], json!({}))]));
+    w.capabilities.insert("save".into(), 1);
+    let mut r = runtime(w);
+    steps(&mut r, 8);
+    let saved = r.checkpoint().unwrap();
+    let before = inspect(&mut r, "s");
+    steps(&mut r, 12);
+    let later = inspect(&mut r, "s");
+    r.restore_checkpoint(&saved).unwrap();
+    assert_eq!(inspect(&mut r, "s"), before);
+    steps(&mut r, 12);
+    assert_eq!(inspect(&mut r, "s"), later);
     let template = r.state.compiled.entities[r.state.compiled.indices["s"]].clone();
     r.state.spawn(&template, "s/2".into(), [0.0; 3]).unwrap();
     steps(&mut r, 1);
@@ -550,12 +560,9 @@ fn spawned_audio_halts_and_checkpoints_refuse_explicitly() {
     assert!(s["halted"].as_str().unwrap().contains("s/2"), "{s}");
     assert_eq!(s["voiced"], 0);
     assert!(call(&mut r, "play", json!({"id":"s"})).is_err());
-    let mut w = world(json!([]));
-    w.capabilities.insert("save".into(), 1);
-    w.systems.retain(|s| s != "motion.integrate");
-    let error = format!("{:#}", runtime(w).checkpoint().unwrap_err());
+    let error = format!("{:#}", r.checkpoint().unwrap_err());
     assert!(
-        error.contains("audio.spatial does not implement checkpoints"),
+        error.contains("cannot checkpoint with runtime-spawned entities"),
         "{error}"
     );
 }

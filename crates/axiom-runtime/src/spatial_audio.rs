@@ -18,6 +18,7 @@ use axiom_core::audio::{
     ListenerForward, MAX_FILE_BYTES, MAX_LIBRARY_SAMPLES, SAMPLE_RATE,
 };
 use glam::Vec3;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -382,6 +383,7 @@ pub struct AudioSpatialSystem {
     shots_dropped: u64,
     /// Identity of the shot serials (new system = new stream, kept by hot reload).
     stream: u64,
+    restored_shots_through: u64,
 }
 
 fn round(v: f32) -> f64 {
@@ -423,6 +425,7 @@ impl AudioSpatialSystem {
             shot_serial: 0,
             shots_dropped: 0,
             stream: crate::audio::next_stream(),
+            restored_shots_through: 0,
         };
         let mut pcm = vec![];
         for (slot, e) in compiled.entities.iter().enumerate() {
@@ -628,7 +631,183 @@ impl AudioSpatialSystem {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedSource {
+    id: String,
+    playing: bool,
+    time: f32,
+    from: f32,
+    fresh: bool,
+    voice: Option<u8>,
+    selected: bool,
+    gain: f32,
+    pan: f32,
+    left: f32,
+    right: f32,
+    distance: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedSpatialAudio {
+    sources: Vec<SavedSource>,
+    heard: Option<(usize, bool, Vec3)>,
+    audible: usize,
+    culled: usize,
+    steals: u64,
+    finished: u64,
+    starts: u64,
+    halted: Option<String>,
+    shots: std::collections::VecDeque<(u64, VoiceParams)>,
+    shot_serial: u64,
+    shots_dropped: u64,
+}
+
+impl AudioSpatialSystem {
+    pub(crate) fn restored_shots_through(&self) -> u64 {
+        self.restored_shots_through
+    }
+}
+
 impl RuntimeSystem for AudioSpatialSystem {
+    fn checkpoint_supported(&self) -> bool {
+        true
+    }
+    fn save_state(&self, state: &RuntimeState) -> Option<Result<Value>> {
+        Some((|| {
+            ensure!(
+                state.compiled.len() == self.scanned,
+                "spatial audio scan is pending"
+            );
+            let sources = self
+                .sources
+                .iter()
+                .zip(&self.ids)
+                .map(|(s, id)| SavedSource {
+                    id: id.clone(),
+                    playing: s.playing,
+                    time: s.time,
+                    from: s.from,
+                    fresh: s.fresh,
+                    voice: s.voice,
+                    selected: s.selected,
+                    gain: s.gain,
+                    pan: s.pan,
+                    left: s.left,
+                    right: s.right,
+                    distance: s.distance,
+                })
+                .collect();
+            Ok(serde_json::to_value(SavedSpatialAudio {
+                sources,
+                heard: self.heard,
+                audible: self.audible,
+                culled: self.culled,
+                steals: self.steals,
+                finished: self.finished,
+                starts: self.starts,
+                halted: self.halted.clone(),
+                shots: self.shots.clone(),
+                shot_serial: self.shot_serial,
+                shots_dropped: self.shots_dropped,
+            })?)
+        })())
+    }
+    fn load_state(&mut self, _: &mut RuntimeState, value: &Value) -> Result<()> {
+        let saved: SavedSpatialAudio = serde_json::from_value(value.clone())?;
+        ensure!(
+            saved.sources.iter().map(|s| &s.id).eq(&self.ids)
+                && saved.audible <= self.sources.len()
+                && saved.culled <= self.sources.len()
+                && saved.heard.is_none_or(|(slot, camera, at)| at.is_finite()
+                    && if camera {
+                        self.cameras.contains(&slot)
+                    } else {
+                        self.listener == Some(slot)
+                    }),
+            "invalid checkpoint spatial audio layout"
+        );
+        ensure!(
+            saved.shots.len() <= SHOTS
+                && saved.shots.iter().all(|(serial, voice)| {
+                    *serial > 0
+                        && *serial <= saved.shot_serial
+                        && self.clips.iter().any(|c| c.hash == voice.clip)
+                        && [voice.offset, voice.pitch, voice.left, voice.right]
+                            .into_iter()
+                            .all(f32::is_finite)
+                })
+                && saved
+                    .shots
+                    .iter()
+                    .zip(saved.shots.iter().skip(1))
+                    .all(|(a, b)| a.0.checked_add(1) == Some(b.0)),
+            "invalid checkpoint spatial audio shots"
+        );
+        for (i, (s, playback)) in self.sources.iter_mut().zip(saved.sources).enumerate() {
+            let clip = &self.clips[s.clip];
+            ensure!(
+                (0.0..=clip.seconds).contains(&playback.time)
+                    && (0.0..=clip.seconds).contains(&playback.from)
+                    && [
+                        playback.gain,
+                        playback.pan,
+                        playback.left,
+                        playback.right,
+                        playback.distance
+                    ]
+                    .into_iter()
+                    .all(f32::is_finite),
+                "invalid checkpoint audio source {}",
+                playback.id
+            );
+            s.playing = playback.playing;
+            s.time = playback.time;
+            s.from = playback.from;
+            s.fresh = playback.fresh;
+            s.voice = playback.voice;
+            s.selected = playback.selected;
+            s.gain = playback.gain;
+            s.pan = playback.pan;
+            s.left = playback.left;
+            s.right = playback.right;
+            s.distance = playback.distance;
+            // The audio thread starts restored voices at the current cursor with new tokens.
+            s.token = next_token();
+            s.from = s.time;
+            if let Some(voice) = s.voice {
+                let voice = usize::from(voice);
+                ensure!(
+                    voice < MAX_VOICES && self.voices[voice].is_none(),
+                    "invalid checkpoint audio voice {voice}"
+                );
+                self.voices[voice] = Some(i as u32);
+                self.params[voice] = VoiceParams {
+                    clip: clip.hash,
+                    token: s.token,
+                    offset: s.time,
+                    pitch: s.def.pitch,
+                    left: s.left,
+                    right: s.right,
+                    looping: s.def.looping,
+                    music: s.def.bus == axiom_core::audio::AudioBus::Music,
+                };
+            }
+        }
+        self.heard = saved.heard;
+        self.audible = saved.audible;
+        self.culled = saved.culled;
+        self.steals = saved.steals;
+        self.finished = saved.finished;
+        self.starts = saved.starts;
+        self.halted = saved.halted;
+        self.shots = saved.shots;
+        self.shot_serial = saved.shot_serial;
+        self.shots_dropped = saved.shots_dropped;
+        self.restored_shots_through = saved.shot_serial;
+        Ok(())
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -862,6 +1041,7 @@ impl RuntimeSystem for AudioSpatialSystem {
         self.shot_serial = old.shot_serial;
         self.shots_dropped = old.shots_dropped;
         self.stream = old.stream;
+        self.restored_shots_through = old.restored_shots_through;
         Ok(())
     }
     fn command(

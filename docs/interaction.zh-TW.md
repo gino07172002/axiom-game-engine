@@ -71,7 +71,7 @@
 
 - 熱重載(新 revision):依目標 ID 保留使用次數與 cooldown;依互動者 ID 保留焦點;依按鈕名稱保留「按住中」狀態(按住的鍵不會因為重載再觸發一次);接著用新內容重新計算一次焦點(例如目標被停用、range 改小就立刻放開),再發布提示。
 - 執行期 spawn 出來的實體若符合 filter,會成為互動者候選。spawn 出來的實體若**帶有** `interact.target`,系統停止(焦點清空、提示消失)並在 `observe` 的 `interact.halted` 寫明原因(不支援執行期新增目標)。
-- **存檔(checkpoint)不支援**:使用次數、cooldown、焦點是模擬狀態,存檔格式沒有欄位,`checkpoint` 會明確失敗(`system interact.focus does not implement checkpoints`),不會默默丟掉。
+- **存檔(checkpoint)**:保存使用次數、冷卻、焦點及已按住的操作鍵。讀檔後恢復提示及其對應的互動目標。
 - 輸入情境(input contexts)把系統的輸入切走時,所有按鈕視為按住,切回來時要先放開再按才算。
 
 ## 預算(超過就明確失敗)

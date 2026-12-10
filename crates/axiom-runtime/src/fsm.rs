@@ -433,7 +433,8 @@ impl Compiled {
     }
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Last {
     from: usize,
     to: usize,
@@ -856,7 +857,94 @@ impl FsmSystem {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedAgent {
+    id: String,
+    state: usize,
+    ticks: u32,
+    last: Option<Last>,
+    cooldown: u32,
+    home: Vec3,
+    goal: Option<Vec3>,
+    clip_cued: bool,
+    stuck: u16,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedFsm {
+    agents: Vec<SavedAgent>,
+    hits: u64,
+    emitted: u64,
+    fault: Option<String>,
+}
+
 impl RuntimeSystem for FsmSystem {
+    fn checkpoint_supported(&self) -> bool {
+        true
+    }
+    fn save_state(&self, _: &RuntimeState) -> Option<Result<Value>> {
+        let a = &self.agents;
+        let agents = a
+            .ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| SavedAgent {
+                id: id.clone(),
+                state: a.state[i],
+                ticks: a.ticks[i],
+                last: a.last[i],
+                cooldown: a.cooldown[i],
+                home: a.home[i],
+                goal: a.goal[i],
+                clip_cued: a.clip_cued[i],
+                stuck: a.stuck[i],
+            })
+            .collect();
+        Some(
+            serde_json::to_value(SavedFsm {
+                agents,
+                hits: self.hits,
+                emitted: self.emitted,
+                fault: self.fault.clone(),
+            })
+            .map_err(Into::into),
+        )
+    }
+    fn load_state(&mut self, state: &mut RuntimeState, value: &Value) -> Result<()> {
+        let saved: SavedFsm = serde_json::from_value(value.clone())?;
+        let a = &mut self.agents;
+        ensure!(
+            saved.agents.iter().map(|agent| &agent.id).eq(&a.ids),
+            "checkpoint FSM agents do not match content"
+        );
+        for (i, agent) in saved.agents.into_iter().enumerate() {
+            let count = self.machines[a.machine[i]].states.len();
+            ensure!(
+                agent.state < count
+                    && agent.last.is_none_or(|last| last.from < count
+                        && last.to == agent.state
+                        && last.tick <= state.tick)
+                    && agent.home.is_finite()
+                    && agent.goal.is_none_or(Vec3::is_finite),
+                "invalid checkpoint FSM state for {}",
+                agent.id
+            );
+            a.state[i] = agent.state;
+            a.ticks[i] = agent.ticks;
+            a.last[i] = agent.last;
+            a.cooldown[i] = agent.cooldown;
+            a.home[i] = agent.home;
+            a.goal[i] = agent.goal;
+            a.clip_cued[i] = agent.clip_cued;
+            a.stuck[i] = agent.stuck;
+        }
+        self.hits = saved.hits;
+        self.emitted = saved.emitted;
+        self.fault = saved.fault;
+        Ok(())
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }

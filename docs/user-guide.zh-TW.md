@@ -141,7 +141,7 @@ RTS 操作（`content/rts`，邊境之戰）：左鍵拖曳框選藍方單位，
 
 存檔位於資料庫同層的 `saves/`，使用世界 ID 命名空間及受限 slot 名稱；最多 8 MiB。包含獨立 `save_version`、來源 authoring revision、內容定義、模擬時鐘、穩定 entity／node IDs、型別欄位、旗標、待處理事件及語系。讀檔不執行節點進入動作、不新增 SQLite revision；寫入先 flush 暫存檔並保留上一份 `.bak`，若主檔遺失可讀取備份。毀損或不相容存檔不會取代目前狀態。
 
-Checkpoint 採嚴格內容相容檢查；v0.4 亦接受已知的 v0.3.0／v0.3.1 checkpoint v1。編輯後可 undo 到相同定義，再讀舊進度，revision 編號可以不同。尚未提供任意內容版本之間的存檔遷移。原生系統必須明確支援 checkpoint；目前支援通用欄位、motion 和 shared gameplay，FPS 的 Rapier／戰鬥與 RTS 私有狀態會明確拒絕存檔。
+Checkpoint 採嚴格內容相容檢查；v0.4 亦接受已知的 v0.3.0／v0.3.1 checkpoint v1。編輯後可 undo 到相同定義，再讀舊進度，revision 編號可以不同。尚未提供任意內容版本之間的存檔遷移。原生系統必須明確支援 checkpoint；通用欄位、motion、shared gameplay、音訊、互動與 FSM 支援存檔。Checkpoint 另保存當下的場景與實體啟用狀態。若仍有未分派的外掛呼叫或有執行期新增的實體，存檔會明確拒絕。FPS 的 Rapier／戰鬥與 RTS 私有狀態也會明確拒絕存檔。
 
 ## AI 修改流程
 
@@ -171,7 +171,7 @@ Checkpoint 採嚴格內容相容檢查；v0.4 亦接受已知的 v0.3.0／v0.3.1
 .\target\debug\axiom.exe --connect 127.0.0.1:4242 call fps.inspect '{"id":"enemy/0"}'   # 即時 FPS 哨兵
 ```
 
-FSM 狀態目前不進 checkpoint,存檔會明確拒絕。
+Checkpoint 保存每個 FSM 代理目前的狀態、經過時間、冷卻、漫遊目標與上次轉移。
 
 其他 agent 也可使用 `discover` 按需探索、`select` 取得局部欄位及 `set_field` 依 ID 修改；完整 `query world` 保留給匯出與除錯。
 

@@ -179,7 +179,7 @@
 
 - **熱重載**:依實體 ID 對應;片段內容(hash)、`loop`、`enabled` 都沒變時保留播放狀態、時間、voice token 與 **voice 槽**(音訊執行緒繼續播同一個聲音,不重新開始);改了其中之一就照編寫值重新開始(`autoplay` 從 0 播放,否則停止)。改 volume、距離、rolloff、priority 立即生效而不中斷。
 - **執行期生成**帶有 `audio.source` / `audio.listener` 的實體:系統停止(`halted` 說明原因),所有 voice 靜音,`audio.play` 回錯誤。請改用編寫的實體。
-- **存檔(checkpoint)**:不支援,明確失敗(`system audio.spatial does not implement checkpoints`)。播放狀態屬於執行期,不寫進 revision。
+- **存檔(checkpoint)**:保存播放位置、聲道分配和音訊事件歷史。讀檔會從保存的播放位置恢復聲音，先前的短音效不重播。播放狀態不寫進 revision。
 
 ## 編輯器與無頭等價
 

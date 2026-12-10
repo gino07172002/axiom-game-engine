@@ -49,7 +49,8 @@ impl Tokens {
 const RATE: f64 = axiom_core::audio::SAMPLE_RATE as f64;
 
 /// What one voice should play, computed by the simulation each fixed step.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VoiceParams {
     /// Content hash of the clip (`ClipTable` key); 0 = silent voice.
     pub clip: u64,

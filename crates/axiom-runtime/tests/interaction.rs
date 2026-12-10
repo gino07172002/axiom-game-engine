@@ -564,17 +564,28 @@ fn hot_reload_keeps_uses_cooldown_focus_and_held_keys() {
 }
 
 #[test]
-fn checkpoints_refuse_and_spawned_targets_halt_explicitly() {
+fn checkpoints_restore_focus_and_spawned_targets_halt_explicitly() {
     let mut w = world(json!([
         target("npc", [0.0; 3], talk()),
         mover("hero", [0.5, 0.0, 0.0], &["player"])
     ]));
     w.capabilities.insert("save".into(), 1);
     let mut r = runtime(w);
-    let error = format!("{:#}", r.checkpoint().unwrap_err());
-    assert!(
-        error.contains("interact.focus does not implement checkpoints"),
-        "{error}"
+    step(&mut r);
+    press(&mut r, "interact");
+    let before = summary(&r);
+    let saved = r.checkpoint().unwrap();
+    step(&mut r);
+    press(&mut r, "interact");
+    assert_eq!(var(&r, "talks"), 2);
+    r.restore_checkpoint(&saved).unwrap();
+    assert_eq!(summary(&r), before);
+    assert_eq!(prompt(&r), "[E] Interact");
+    press(&mut r, "interact");
+    assert_eq!(
+        var(&r, "talks"),
+        1,
+        "held button does not trigger another use"
     );
     // A spawned interactor becomes a candidate; a spawned target halts.
     step(&mut r);
