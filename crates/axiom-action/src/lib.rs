@@ -514,11 +514,26 @@ pub fn resolved(world: &World, e: &Entity) -> Components {
     }
     values
 }
+/// Validates the built-in controller when its resource or system is selected.
 pub fn validate_world(w: &World) -> Result<()> {
-    if !w.capabilities.contains_key("action") {
+    if !w.capabilities.contains_key("action")
+        || (!w.resources.contains_key(SESSION)
+            && !w.systems.iter().any(|id| id == "action.simulate"))
+    {
         return Ok(());
     }
-    let s: Session = w.resource(SESSION)?;
+    let session = w.resource(SESSION)?;
+    validate_session_world(w, &session)?;
+    ensure!(
+        w.systems.iter().any(|s| s == "action.simulate"),
+        "action.simulate is required"
+    );
+    Ok(())
+}
+
+/// Validates a session against its world and the shared actor and ability schemas.
+/// A host using a custom session resource checks its own system registration separately.
+pub fn validate_session_world(w: &World, s: &Session) -> Result<()> {
     let lib: Library = w.resource(ABILITIES)?;
     let surfaces = w
         .resources
@@ -626,10 +641,6 @@ pub fn validate_world(w: &World) -> Result<()> {
             .iter()
             .any(|r| r.kind == "parent" && r.source == s.camera),
         "action camera requires a root transform"
-    );
-    ensure!(
-        w.systems.iter().any(|s| s == "action.simulate"),
-        "action.simulate is required"
     );
     Ok(())
 }

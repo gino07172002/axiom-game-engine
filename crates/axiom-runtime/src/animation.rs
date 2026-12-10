@@ -79,7 +79,7 @@ impl RuntimeState {
             .get(entity)
             .with_context(|| format!("{entity} is not an active animation.player"))?;
         ensure!(clips.contains_key(clip), "{entity} has no clip {clip}");
-        self.animation_cues.pending.retain(|p| p.entity != entity);
+        self.cancel_animation_play(entity);
         self.animation_cues.pending.push(PlayArgs {
             entity: entity.into(),
             clip: clip.into(),
@@ -89,6 +89,31 @@ impl RuntimeState {
         });
         Ok(())
     }
+    /// Removes a queued play for this entity without affecting its current playback.
+    /// Returns whether a request was removed.
+    pub fn cancel_animation_play(&mut self, entity: &str) -> bool {
+        let pending = &mut self.animation_cues.pending;
+        let before = pending.len();
+        pending.retain(|play| play.entity != entity);
+        pending.len() != before
+    }
+
+    /// Queued plays in their application order. Transfer hooks can use this to selectively
+    /// carry plays when their own state decides which requests survive a reload.
+    pub fn pending_animation_plays(&self) -> impl Iterator<Item = (&str, &str, PlayOptions)> {
+        self.animation_cues.pending.iter().map(|play| {
+            (
+                play.entity.as_str(),
+                play.clip.as_str(),
+                PlayOptions {
+                    looping: play.looping,
+                    fade_seconds: play.fade_seconds,
+                    speed: play.speed,
+                },
+            )
+        })
+    }
+
     /// Clip durations (seconds at speed 1) of an active `animation.player` entity.
     pub fn animation_clips(&self, entity: &str) -> Option<&BTreeMap<String, f32>> {
         self.animation_cues.catalog.get(entity)

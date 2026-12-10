@@ -72,6 +72,42 @@ fn a_later_request_for_the_same_entity_replaces_the_pending_one() {
 }
 
 #[test]
+fn cancel_animation_play_leaves_other_requests_and_active_playback_intact() {
+    let mut r = lab();
+    let first = PlayOptions {
+        looping: false,
+        ..PlayOptions::default()
+    };
+    let second = PlayOptions {
+        speed: 0.5,
+        fade_seconds: 0.25,
+        ..PlayOptions::default()
+    };
+    r.state
+        .play_animation("face", "pulse_cubic", first)
+        .unwrap();
+    r.state
+        .play_animation("face2", "pulse_cubic", second)
+        .unwrap();
+    assert_eq!(
+        r.state.pending_animation_plays().collect::<Vec<_>>(),
+        [
+            ("face", "pulse_cubic", first),
+            ("face2", "pulse_cubic", second)
+        ]
+    );
+    assert!(r.state.cancel_animation_play("face"));
+    assert!(!r.state.cancel_animation_play("face"));
+    assert_eq!(
+        r.state.pending_animation_plays().collect::<Vec<_>>(),
+        [("face2", "pulse_cubic", second)]
+    );
+    r.step(&ActionMap::default());
+    assert_eq!(clip(&r, "face"), "pulse");
+    assert_eq!(clip(&r, "face2"), "pulse_cubic");
+}
+
+#[test]
 fn play_animation_rejects_unknown_targets_and_invalid_options() {
     let mut r = lab();
     let error = |r: &mut WorldRuntime, entity: &str, clip: &str, o: PlayOptions| {
@@ -173,6 +209,22 @@ fn audio_cues_list_and_emit_prepared_sounds_at_the_current_tick() {
         observation.metrics["audio"]["recent"][0],
         json!({"cue":"chime","seq":before + 1,"tick":observation.tick})
     );
+}
+
+#[test]
+fn audio_cues_can_keep_the_producers_event_tick() {
+    let mut r = WorldRuntime::new(
+        package("axiom-town"),
+        1,
+        axiom_runtime::installed_registry(),
+    )
+    .unwrap();
+    r.step(&ActionMap::default());
+    assert!(r.state.emit_audio_at("chime", r.state.tick + 1).is_err());
+    r.state.emit_audio_at("chime", 0).unwrap();
+    let audio = &r.observation().metrics["audio"];
+    assert_eq!(audio["recent"][0]["cue"], "chime");
+    assert_eq!(audio["recent"][0]["tick"], 0);
 }
 
 fn call(capability: &str, action: &str, args: Value) -> RuntimeCommand {
@@ -563,9 +615,12 @@ fn discover_lists_the_plugin_services() {
     let services = help["services"].as_object().unwrap();
     for name in [
         "play_animation",
+        "cancel_animation_play",
+        "pending_animation_plays",
         "animation_clips",
         "animation_finished",
         "emit_audio",
+        "emit_audio_at",
         "audio_cues",
         "queue_call",
         "set_active_scenes",

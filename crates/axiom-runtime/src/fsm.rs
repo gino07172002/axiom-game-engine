@@ -483,6 +483,9 @@ fn nearest_slot(state: &RuntimeState, me: usize, tag: &str) -> Option<(f32, Vec3
             i != me
                 && state.compiled.tag_index.has(i, id)
                 && state.compiled.enabled[i]
+                && !state
+                    .control_suppressed_at(i)
+                    .contains(ControlFlags::TARGETABLE)
                 && state.health[i].as_ref().is_none_or(|h| h.value > 0.0)
         })
         .filter_map(|i| {
@@ -860,7 +863,11 @@ impl RuntimeSystem for FsmSystem {
     fn step(&mut self, state: &mut RuntimeState, _input: &ActionMap) {
         for a in 0..self.agents.ids.len() {
             let slot = self.agents.slots[a];
-            if !state.compiled.enabled[slot] {
+            if !state.compiled.enabled[slot]
+                || state
+                    .control_suppressed_at(slot)
+                    .contains(ControlFlags::MOVE)
+            {
                 continue;
             }
             let m = &self.machines[self.agents.machine[a]];

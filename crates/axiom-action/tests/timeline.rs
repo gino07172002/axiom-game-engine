@@ -3,7 +3,7 @@ use axiom_core::{Entity, Health, Registry, Transform, World};
 use glam::Vec2;
 use serde_json::json;
 
-fn sim() -> Simulation {
+fn fixture() -> (World, Registry) {
     let mut world: World =
         serde_json::from_str(include_str!("../../../content/action/world.json")).unwrap();
     // Pure simulation tests keep authoring definitions and omit visual systems.
@@ -72,7 +72,39 @@ fn sim() -> Simulation {
     let mut registry = Registry::core();
     register(&mut registry);
     registry.component("animation.player", "action", json!({}), |_| Ok(()));
+    (world, registry)
+}
+
+fn sim() -> Simulation {
+    let (world, registry) = fixture();
     Simulation::new(&world.compile(&registry).unwrap()).unwrap()
+}
+
+#[test]
+fn external_controller_reuses_the_action_schema_and_simulation() {
+    let (mut world, mut registry) = fixture();
+    let default = Simulation::new(&world.compile(&registry).unwrap()).unwrap();
+    let session: Session = world.resource(SESSION).unwrap();
+    let mut descriptor = registry.systems["action.simulate"].clone();
+    descriptor.id = "test.simulate".into();
+    descriptor.reads[0] = "test.session".into();
+    registry.systems.insert(descriptor.id.clone(), descriptor);
+    registry.resource("test.session", "action", json!({}), |value| {
+        serde_json::from_value::<Session>(value.clone())?.validate()
+    });
+    let resource = world.resources.remove(SESSION).unwrap();
+    assert!(world.compile(&registry).is_err());
+    world.resources.insert("test.session".into(), resource);
+    world.systems[0] = "test.simulate".into();
+
+    validate_session_world(&world, &session).unwrap();
+    let compiled = world.compile(&registry).unwrap();
+    let external = Simulation::with_session(&compiled, session).unwrap();
+    assert_eq!(external.observation(), default.observation());
+
+    let mut missing_hero = external.session.clone();
+    missing_hero.hero = "missing".into();
+    assert!(validate_session_world(&world, &missing_hero).is_err());
 }
 fn advance(sim: &mut Simulation, ticks: u32) {
     for _ in 0..ticks {
