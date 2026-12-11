@@ -22,6 +22,22 @@ struct AxiomLight {
     shadow: f32,
 }
 
+struct AxiomToonLights {
+    ramp: vec3<f32>,
+    wrap: vec3<f32>,
+    terminator: vec3<f32>,
+    specular: vec3<f32>,
+}
+
+struct AxiomToonStyle {
+    toon: vec4<f32>,
+    shadow_color: vec3<f32>,
+    rim_color: vec4<f32>,
+    rim_power: f32,
+    skin_tint: vec3<f32>,
+    face: vec4<f32>,
+}
+
 fn axiom_sample_tex0(uv:vec2<f32>)->vec4<f32> {return vec4<f32>(1.0,1.0,1.0,0.0);}
 fn axiom_sample_tex1(uv:vec2<f32>)->vec4<f32> {return vec4<f32>(1.0,1.0,1.0,1.0);}
 fn axiom_sample_tex2(uv:vec2<f32>)->vec4<f32> {return vec4<f32>(1.0,1.0,1.0,2.0);}
@@ -39,3 +55,7 @@ fn axiom_toon_ramp(ndl:f32,bands:f32,softness:f32,threshold:f32,wrap:f32)->f32 {
 fn axiom_toon_terminator(ndl:f32,threshold:f32,wrap:f32)->f32 {return 0.0;}
 fn axiom_rim(n:vec3<f32>,view:vec3<f32>,power:f32)->f32 {return 0.0;}
 fn axiom_face_normal(n:vec3<f32>,face_direction:vec3<f32>,blend:f32)->vec3<f32> {return n;}
+fn axiom_ambient_light(n:vec3<f32>)->vec3<f32> {return vec3<f32>(0.0);}
+fn axiom_finish(lit:vec3<f32>,p:vec3<f32>)->vec3<f32> {return lit;}
+fn axiom_toon_style()->AxiomToonStyle {return AxiomToonStyle();}
+fn axiom_local_lights_toon(p:vec3<f32>,n:vec3<f32>,view:vec3<f32>,toon:vec4<f32>,specular:vec4<f32>)->AxiomToonLights {return AxiomToonLights();}

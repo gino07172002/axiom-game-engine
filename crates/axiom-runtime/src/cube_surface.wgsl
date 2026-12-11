@@ -5,6 +5,10 @@
 @group(1) @binding(4) var axiom_tex3: texture_2d<f32>;
 @group(1) @binding(5) var axiom_tex_sampler: sampler;
 
+fn axiom_toon_style() -> AxiomToonStyle {
+    return AxiomToonStyle();
+}
+
 @fragment fn fs_surface(v: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let n = normalize(v.normal) * select(-1.0, 1.0, front);
     let light = g.suns[0].direction_shadow.xyz;

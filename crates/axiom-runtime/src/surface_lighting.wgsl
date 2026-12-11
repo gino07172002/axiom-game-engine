@@ -43,3 +43,35 @@ fn axiom_local_lights_banded(p: vec3<f32>, n: vec3<f32>, bands: f32, softness: f
     }
     return color;
 }
+
+fn axiom_ambient_light(n: vec3<f32>) -> vec3<f32> {
+    // Without authored lighting the built-in toon path uses a flat 0.67 ambient.
+    if g.ambient_equator.w < 0.5 { return vec3<f32>(0.67); }
+    return axiom_ambient(n);
+}
+
+fn axiom_finish(lit: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
+    if g.ambient_equator.w < 0.5 { return lit; }
+    return axiom_tone(axiom_fog(lit, p));
+}
+
+fn axiom_local_lights_toon(p: vec3<f32>, n: vec3<f32>, view: vec3<f32>, toon: vec4<f32>,
+    specular: vec4<f32>) -> AxiomToonLights {
+    var out = AxiomToonLights();
+    let count = axiom_light_count();
+    for (var i = 0u; i < count; i += 1u) {
+        let light = axiom_additional_light(i, p, n);
+        if light.attenuation <= 0.0 { continue; }
+        let radiance = light.color * (light.attenuation * light.shadow);
+        let ndl = dot(n, light.direction);
+        out.ramp += radiance * axiom_toon_ramp(ndl, toon.x, toon.y, toon.z, toon.w);
+        out.wrap += radiance * max((ndl + toon.w) / (1.0 + toon.w), 0.0);
+        out.terminator += radiance * axiom_toon_terminator(ndl, toon.z, toon.w);
+        let half_vector = light.direction + view;
+        if specular.x > 0.0 && dot(half_vector, half_vector) > 1e-8 {
+            let ndh = max(dot(n, normalize(half_vector)), 0.0);
+            out.specular += radiance * smoothstep(specular.y, specular.z, pow(ndh, specular.x));
+        }
+    }
+    return out;
+}

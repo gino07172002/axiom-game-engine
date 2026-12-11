@@ -82,6 +82,22 @@ fn surface(s: SurfaceInput) -> vec4<f32> {
 | `attenuation` | `f32` | 0–1。局部光為距離衰減乘上 spot 錐角或 area 發光面餘弦，太陽為 1。 |
 | `shadow` | `f32` | 0–1 可見度，1 表示受光。 |
 
+| `AxiomToonStyle` 欄位 | WGSL 型別 | 來源（這個 primitive 的 `render.toon`；方塊與沒有 `render.toon` 的物件全為 0） |
+|---|---|---|
+| `toon` | `vec4<f32>` | `bands`（1–8，0 表示沒有 toon）、`softness`、`threshold`、皮膚 `wrap`（不屬於 `skin.materials` 的 primitive 為 0）。可直接傳給 `axiom_toon_ramp` 等函式。 |
+| `shadow_color` | `vec3<f32>` | `shadow_color`，0–1。 |
+| `rim_color` | `vec4<f32>` | RGB 為 `rim_color`，A 為 `rim_strength`，0–1。 |
+| `rim_power` | `f32` | `rim_power`。 |
+| `skin_tint` | `vec3<f32>` | `skin.tint`，0–1。 |
+| `face` | `vec4<f32>` | xyz 為骨骼驅動的世界空間臉部方向（單位向量或 0），w 為這個 primitive 的 `face.blend`（不屬於 `face.materials` 時為 0）。 |
+
+| `AxiomToonLights` 欄位 | WGSL 型別 | 每盞局部光的輻射 `光色 × 衰減 × 陰影` 乘上下列權重後加總 |
+|---|---|---|
+| `ramp` | `vec3<f32>` | `axiom_toon_ramp(N·L, toon.x, toon.y, toon.z, toon.w)` |
+| `wrap` | `vec3<f32>` | `max((N·L + toon.w) / (1 + toon.w), 0)`（wrap 漫射） |
+| `terminator` | `vec3<f32>` | `axiom_toon_terminator(N·L, toon.z, toon.w)` |
+| `specular` | `vec3<f32>` | `smoothstep(specular.y, specular.z, pow(max(N·H, 0), specular.x))`；`specular.x ≤ 0` 時為 0 |
+
 | WGSL 函式 | 輸入與輸出 |
 |---|---|
 | `surface(s: SurfaceInput) -> vec4<f32>` | 內容提供的片段 hook，回傳線性 RGBA。材質的 alpha 模式決定遮罩、混合或不透明輸出。 |
@@ -97,6 +113,10 @@ fn surface(s: SurfaceInput) -> vec4<f32> {
 | `axiom_toon_terminator(ndl: f32, threshold: f32, wrap: f32) -> f32` | 參數同 ramp。回傳 0–`wrap` 的明暗交界色帶權重。 |
 | `axiom_rim(n: vec3<f32>, view: vec3<f32>, power: f32) -> f32` | 法線與視線為單位向量，`power` 為正指數（內建 toon 用 0.5–16）。回傳 0–1 輪廓光權重。 |
 | `axiom_face_normal(n: vec3<f32>, face_direction: vec3<f32>, blend: f32) -> vec3<f32>` | 兩個世界空間單位向量，以 0–1 混合後正規化。混合向量長度 ≤ 0.0001 時回傳 `n`。 |
+| `axiom_toon_style() -> AxiomToonStyle` | 這個 primitive 的 `render.toon` 設定，讓自訂材質重寫 toon 外觀時仍以 `render.toon` 為唯一編寫來源。 |
+| `axiom_local_lights_toon(p: vec3<f32>, n: vec3<f32>, view: vec3<f32>, toon: vec4<f32>, specular: vec4<f32>) -> AxiomToonLights` | 對所有局部光做 toon 加總（見上表）。`toon` 的格式同 `AxiomToonStyle.toon`，`specular` 為（指數、smoothstep 下緣、上緣、未用）。自訂程式不可寫迴圈，逐盞光源的組合要由這類引擎函式提供。 |
+| `axiom_ambient_light(n: vec3<f32>) -> vec3<f32>` | 編寫了光照的世界回傳半球環境光（赤道、天空、地面三色依 `n.y` 混合）；沒有編寫光照時回傳內建 toon 使用的 0.67 灰。 |
+| `axiom_finish(lit: vec3<f32>, p: vec3<f32>) -> vec3<f32>` | 與內建光照路徑相同的結尾：編寫了光照的世界依世界位置 `p` 套用距離霧與色調曲線，否則原樣回傳。自訂材質的輸出不會自動經過這一步。 |
 | `axiom_sample_tex0`、`axiom_sample_tex1`、`axiom_sample_tex2`、`axiom_sample_tex3(uv: vec2<f32>) -> vec4<f32>` | 取樣對應的材質貼圖，使用正規化 UV，回傳線性 RGBA。未綁貼圖的槽使用白色。 |
 
 ### 材質參數

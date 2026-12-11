@@ -5,6 +5,13 @@
 @group(2) @binding(4) var axiom_tex3: texture_2d<f32>;
 @group(2) @binding(5) var axiom_tex_sampler: sampler;
 
+// This primitive's `render.toon` settings (all zero without `render.toon`).
+fn axiom_toon_style() -> AxiomToonStyle {
+    let rim = unpack4x8unorm(d.colors.y);
+    return AxiomToonStyle(d.toon, unpack4x8unorm(d.colors.x).rgb, rim, d.style.x,
+        unpack4x8unorm(d.colors.z).rgb, vec4<f32>(d.face.xyz, d.style.y));
+}
+
 @fragment fn fs_surface(v: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let uv = mesh_uv_slot(v.uv, v.uv1, d.uv_base, d.uv_rot0.x, 0u);
     let n = normalize(v.normal) * select(-1.0, 1.0, front);
