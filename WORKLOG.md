@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-11 — Claude (Opus 5.5) — plugin SDK M5: public history, tags, upgrade rehearsal (plan complete)
+
+**Done:** `plugin-sdk` rewritten to `plugin-sdk-public` (plan doc removed from history, private names neutralised, empty commits pruned) + `CHANGELOG.md`; `main` fast-forwarded to `93502d8` and pushed with tags `plugin-sdk-m5` (`d35ebb6`) and `plugin-sdk-m5.1` (`93502d8`). Private branches archived as git bundles outside the repo and deleted; stage branches and worktrees removed. The private game plugin now depends on the GitHub tag.
+
+**Verification (release):** plugin built from the local tag (15.6 min), packaged player ran 600 frames (screenshot inspected), plugin scenarios pass with the same state hashes; tag bump m5 → m5.1 changed only the tag (rebuild 13.1 min, checkpoint scenario 17/17, same hash); rebuild from the GitHub URL 31.4 min at `-j2`, same result. Bundles pass `git bundle verify`.
+
+**Not verified / open:** nothing re-run on `main` after the rewrite beyond the plugin build (tree equals the gated `plugin-sdk` except docs and one test comment). Engine-side P2s from M3a/M4b are recorded in the private plan; move them to `docs/reviews/engine-gaps-backlog.md` when picked up. Local branch `plugin-sdk` kept until the owner approves deletion (bundle exists).
+
+**Gotchas:** `git filter-branch --tree-filter` needs `-c core.autocrlf=false` or every file shows as changed; run a second `--prune-empty` pass. Every engine crate recompiles on a tag bump (~13 min release).
+
 ## 2026-12-07 — Claude (Opus 5.5) — plugin SDK (plan kept in the private game repo): M1 walking skeleton on branch `plugin-m1-skeleton`
 
 **Done:** registry records plugin ids; `RuntimeState::play_animation` / `animation_clips` / `animation_finished` service; `axiom-player` is a lib with `main_with`; `game.json` `plugins` + player refuses a game whose plugins it lacks; `package --player` and the default `<exe>-player.exe` lookup, also used by the editor Build Game. Private `game-plugin` crate (outside this repo) builds against the engine by path, runs its `patrol.step` system in `play` and in the packaged exe. M0 triage and M3a items are run by Codex in separate worktrees/branches (`plugin-m3a-*`).
