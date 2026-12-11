@@ -1,0 +1,31 @@
+# 外掛 SDK 變更紀錄
+
+外掛 crate 以 git tag 依賴引擎(`axiom`、`axiom-player`、`axiom-runtime`、`axiom-core`,需要時加 `axiom-action`、`axiom-combat`)。升級時只改 `Cargo.toml` 裡的 tag。這份紀錄列出每個 tag 對外掛可見的介面變更;標成 **破壞性** 的項目需要修改外掛程式碼或內容。用法說明見 `docs/user-guide.zh-TW.md`「原生外掛」與 `docs/shaders.zh-TW.md`。
+
+```toml
+[dependencies]
+axiom = { git = "https://github.com/gino07172002/axiom-game-engine.git", tag = "plugin-sdk-m5.1" }
+axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git", tag = "plugin-sdk-m5.1" }
+# axiom-player、axiom-core… 使用同一個 tag
+```
+
+## plugin-sdk-m5.1
+
+- 新增這份變更紀錄。介面與 `plugin-sdk-m5` 相同。
+
+## plugin-sdk-m5
+
+第一個供外掛依賴的 tag。
+
+- **註冊與打包**:`Plugin` trait 與外掛 id、`RuntimeRegistry::with`、`axiom::main_with`、`axiom_player::main_with`。`package --player` 會把外掛 id 寫進 `game.json`,玩家程式缺少外掛時拒絕啟動。
+- **runtime 服務**(`RuntimeState`,`axiom discover plugin_services`):
+  - 動畫:`play_animation`、`animation_clips`、`animation_finished`、`cancel_animation_play`、`pending_animation_plays`。
+  - 音效:`audio_cues`、`emit_audio`、`emit_audio_at`。
+  - 呼叫與狀態:`queue_call`、`set_active_scenes`、`set_entity_enabled`、`set_control_suppressed`/`control_suppressed`(`ControlFlags`)、`entities_tagged`、`tagged_parts`、`random_u64`、`random_f32`。
+- **自訂控制器**:`axiom_action::validate_session_world`、`Simulation::with_session`。外掛可以用自己的 session 資源,並共用 Action 的 actor/ability schema。
+- **checkpoint**:`RuntimeSystem::checkpoint_supported`、`checkpoint_ready`、`save_state`、`load_state`。宿主會保存場景/實體啟用狀態、控制抑制、待套用的動畫播放、binding 游標、跨包事件與 gameplay trace。以下情況存檔會明確失敗:有待處理的外掛呼叫或 gameplay 呼叫、有執行期產生的實體。
+- **材質 ABI**(`render.shaders`):
+  - 光照函式庫:`axiom_main_light`、`axiom_sun`、`axiom_additional_light`、`axiom_local_lights_banded`、`axiom_local_lights_toon`、`axiom_ambient_light`、`axiom_finish`。
+  - toon 函式:`axiom_toon_ramp`、`axiom_toon_terminator`、`axiom_rim`、`axiom_face_normal`、`axiom_toon_style`。
+  - 16 個參數槽與 HDR 顏色參數;逐 primitive 材質槽 `render.material_slots`。
+- **內容功能**:條件式量條、量條 `flash`、畫面淡入淡出、choreography 舞台控制、可暫停的 emitter、高度感知的 Action 障礙物與樓層、aim-only IK、地面 IK、環繞鏡頭。容量上限:事件 256、規則 512、widget 96、舞台 128。
