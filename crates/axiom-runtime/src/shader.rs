@@ -13,7 +13,7 @@ pub(crate) const PARAMETER_SLOTS: usize = 16;
 const MAX_SHADER_TEXTURE_BYTES: usize = 4 * 1024 * 1024;
 const ABI: &str = include_str!("surface.wgsl");
 const LIGHT_STUB_MARKER: &str = "// Validation-only lighting and toon stubs.";
-const NEW_LIBRARY_FUNCTIONS: [&str; 10] = [
+const NEW_LIBRARY_FUNCTIONS: [&str; 14] = [
     "axiom_main_light",
     "axiom_sun_count",
     "axiom_sun",
@@ -24,6 +24,10 @@ const NEW_LIBRARY_FUNCTIONS: [&str; 10] = [
     "axiom_toon_terminator",
     "axiom_rim",
     "axiom_face_normal",
+    "axiom_ambient_light",
+    "axiom_finish",
+    "axiom_toon_style",
+    "axiom_local_lights_toon",
 ];
 const VERTEX_DEFAULT: &str = "fn vertex_offset(p: vec3<f32>, n: vec3<f32>, uv: vec2<f32>, time: f32, params: vec4<f32>) -> vec3<f32> { return p; }";
 const PROBE: &str = "@fragment fn axiom_validate() -> @location(0) vec4<f32> { let displaced: vec3<f32> = vertex_offset(vec3<f32>(0.),vec3<f32>(0.,1.,0.),vec2<f32>(0.),0.,vec4<f32>(0.)); return surface(SurfaceInput(vec4<f32>(1.), vec3<f32>(0.), vec3<f32>(0.,1.,0.), vec2<f32>(0.), vec3<f32>(0.,0.,1.), 0., 1., 1., vec4<f32>(0.), vec4<f32>(1.,0.,0.,1.), vec2<f32>(0.), vec4<f32>(0.), vec4<f32>(0.), vec4<f32>(0.))); }";
@@ -1059,6 +1063,26 @@ fn surface(s: SurfaceInput) -> vec4<f32> {
     }
 
     #[test]
+    fn toon_library_functions_validate_in_cube_and_mesh_modules() {
+        let hook = r#"
+fn surface(s: SurfaceInput) -> vec4<f32> {
+    let style = axiom_toon_style();
+    let n = axiom_face_normal(s.normal, style.face.xyz, style.face.w);
+    let lights = axiom_local_lights_toon(s.world_position, n, s.view_direction,
+        style.toon, vec4<f32>(18.0, 0.55, 0.95, 0.0));
+    let lit = s.base_color.rgb * (axiom_ambient_light(n) * style.shadow_color + lights.ramp
+        + lights.wrap + lights.terminator * style.skin_tint) + lights.specular
+        + style.rim_color.rgb * style.rim_color.a * axiom_rim(n, s.view_direction, style.rim_power);
+    return vec4<f32>(axiom_finish(lit, s.world_position), s.base_color.a);
+}
+"#;
+        validate_hook("toon_fx", hook).unwrap();
+        // Engine lighting internals stay private: only the ABI wrappers are callable.
+        let private = "fn surface(s: SurfaceInput) -> vec4<f32> { return vec4<f32>(axiom_tone(s.base_color.rgb), 1.0); }";
+        assert!(validate_hook("private", private).is_err());
+    }
+
+    #[test]
     fn material_library_gpu_matches_old_ramp_and_returns_zero_for_invalid_light_indices() {
         use bytemuck::Zeroable;
         use wgpu::util::DeviceExt;
@@ -1110,7 +1134,23 @@ fn zero_light(l: AxiomLight) -> bool {{
     let expected_local = vec3<f32>(0.125, 0.0625, 0.0);
     // Received intensity 1 x 0.25 x 0.25 = 0.0625 passes only the first of three band edges.
     let expected_banded = vec3<f32>(2.0, 1.0, 0.0) / 3.0;
-    let ok = abs(actual - old_ramp(x, toon)) <= 1e-6
+    // The light is straight above `p`: N·L = 1, received radiance (2,1,0) x 0.25 x 0.25.
+    let radiance = vec3<f32>(0.125, 0.0625, 0.0);
+    let lights_toon = vec4<f32>(3.0, 0.1, 0.9, 0.5);
+    let toon_lights = axiom_local_lights_toon(p, n, n, lights_toon, vec4<f32>(1.0, 0.5, 0.9, 0.0));
+    let unlit_spec = axiom_local_lights_toon(p, n, n, lights_toon, vec4<f32>(0.0, 0.5, 0.9, 0.0));
+    let toon_ok = all(abs(toon_lights.ramp
+            - radiance * axiom_toon_ramp(1.0, 3.0, 0.1, 0.9, 0.5)) < vec3<f32>(1e-6))
+        && all(abs(toon_lights.wrap - radiance) < vec3<f32>(1e-6))
+        && all(abs(toon_lights.terminator
+            - radiance * axiom_toon_terminator(1.0, 0.9, 0.5)) < vec3<f32>(1e-6))
+        && toon_lights.terminator.x > 0.01
+        && all(abs(toon_lights.specular - radiance) < vec3<f32>(1e-6))
+        && all(unlit_spec.specular == vec3<f32>(0.0))
+        // No authored lighting in these globals: flat ambient and an untouched finish.
+        && all(axiom_ambient_light(n) == vec3<f32>(0.67))
+        && all(axiom_finish(vec3<f32>(2.0), p) == vec3<f32>(2.0));
+    let ok = toon_ok && abs(actual - old_ramp(x, toon)) <= 1e-6
         && axiom_sun_count() == 1u && axiom_light_count() == 1u
         && zero_light(axiom_sun(axiom_sun_count(), p))
         && zero_light(axiom_additional_light(axiom_light_count(), p, n))
