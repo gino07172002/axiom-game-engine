@@ -1,0 +1,9 @@
+axiom: 390 crates; workspace: [axiom-action, axiom-animation, axiom-combat, axiom-core, axiom-fps, axiom-rts, axiom-runtime]  FORBIDDEN: axiom-action, axiom-combat, axiom-fps, axiom-rts
+axiom-action: 41 crates; workspace: [axiom-combat, axiom-core]  FORBIDDEN: axiom-combat
+axiom-animation: 72 crates; workspace: [axiom-core]
+axiom-combat: 13 crates; workspace: []
+axiom-core: 39 crates; workspace: []
+axiom-fps: 40 crates; workspace: [axiom-core]
+axiom-player: 376 crates; workspace: [axiom-action, axiom-animation, axiom-combat, axiom-core, axiom-fps, axiom-rts, axiom-runtime]  FORBIDDEN: axiom-action, axiom-combat, axiom-fps, axiom-rts
+axiom-rts: 41 crates; workspace: [axiom-combat, axiom-core]  FORBIDDEN: axiom-combat
+axiom-runtime: 375 crates; workspace: [axiom-action, axiom-animation, axiom-combat, axiom-core, axiom-fps, axiom-rts]  FORBIDDEN: axiom-action, axiom-combat, axiom-fps, axiom-rts

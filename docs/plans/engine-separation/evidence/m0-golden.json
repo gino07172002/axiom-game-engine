@@ -1,0 +1,194 @@
+{
+    "exe_sha256":  "8ECBE0BA781CEBECA06683DB21AE68558CFA63633688D9648F258453F4705C37",
+    "cases":  {
+                  "action-functional":  {
+                                            "pack":  "content/action",
+                                            "exit":  0,
+                                            "wall_ms":  1147,
+                                            "ok":  true,
+                                            "ticks":  360,
+                                            "state_hash":  "62776aad0793549b",
+                                            "failures":  1
+                                        },
+                  "action-gamepad":  {
+                                         "pack":  "content/action",
+                                         "exit":  0,
+                                         "wall_ms":  1243,
+                                         "ok":  true,
+                                         "ticks":  120,
+                                         "state_hash":  "07093a34a3609298",
+                                         "failures":  1
+                                     },
+                  "adv-departure":  {
+                                        "pack":  "content/adv",
+                                        "exit":  0,
+                                        "wall_ms":  1353,
+                                        "ok":  true,
+                                        "ticks":  1,
+                                        "state_hash":  "90f642176d9732ee",
+                                        "failures":  1
+                                    },
+                  "adv-english":  {
+                                      "pack":  "content/adv",
+                                      "exit":  0,
+                                      "wall_ms":  1291,
+                                      "ok":  true,
+                                      "ticks":  1,
+                                      "state_hash":  "a7de65c8d31ceab8",
+                                      "failures":  1
+                                  },
+                  "adv-rescue":  {
+                                     "pack":  "content/adv",
+                                     "exit":  0,
+                                     "wall_ms":  1308,
+                                     "ok":  true,
+                                     "ticks":  12,
+                                     "state_hash":  "64cfcf7836192057",
+                                     "failures":  1
+                                 },
+                  "adv-stranded":  {
+                                       "pack":  "content/adv",
+                                       "exit":  0,
+                                       "wall_ms":  1010,
+                                       "ok":  true,
+                                       "ticks":  2,
+                                       "state_hash":  "f2b4ff31cd1b24ee",
+                                       "failures":  1
+                                   },
+                  "behavior-chase":  {
+                                         "pack":  "content/behavior-lab",
+                                         "exit":  0,
+                                         "wall_ms":  1643,
+                                         "ok":  true,
+                                         "ticks":  1200,
+                                         "state_hash":  "86354b1e1fb69df5",
+                                         "failures":  1
+                                     },
+                  "duet-lab":  {
+                                   "pack":  "content/duet-lab",
+                                   "exit":  0,
+                                   "wall_ms":  1618,
+                                   "ok":  true,
+                                   "ticks":  900,
+                                   "state_hash":  "13fc405da6b1ac55",
+                                   "failures":  1
+                               },
+                  "fps-gamepad":  {
+                                      "pack":  "content/fps",
+                                      "exit":  0,
+                                      "wall_ms":  1181,
+                                      "ok":  true,
+                                      "ticks":  240,
+                                      "state_hash":  "543c7cc69c606195",
+                                      "failures":  1
+                                  },
+                  "fps-regression":  {
+                                         "pack":  "content/fps",
+                                         "exit":  0,
+                                         "wall_ms":  1451,
+                                         "ok":  true,
+                                         "ticks":  240,
+                                         "state_hash":  "543c7cc69c606195",
+                                         "failures":  1
+                                     },
+                  "joint-lab":  {
+                                    "pack":  "content/joint-lab",
+                                    "exit":  0,
+                                    "wall_ms":  1218,
+                                    "ok":  true,
+                                    "ticks":  1440,
+                                    "state_hash":  "2bbde2c508aebbc8",
+                                    "failures":  1
+                                },
+                  "love-no-war":  {
+                                      "pack":  "content/love-no-war",
+                                      "exit":  0,
+                                      "wall_ms":  1480,
+                                      "ok":  true,
+                                      "ticks":  1000,
+                                      "state_hash":  "8f8c2efb29b03d30",
+                                      "failures":  1
+                                  },
+                  "m4-joint":  {
+                                   "pack":  "content/m4",
+                                   "exit":  0,
+                                   "wall_ms":  2080,
+                                   "ok":  true,
+                                   "ticks":  900,
+                                   "state_hash":  "fe7e82ec375984cc",
+                                   "failures":  1
+                               },
+                  "m4-support":  {
+                                     "pack":  "content/m4",
+                                     "exit":  0,
+                                     "wall_ms":  2172,
+                                     "ok":  true,
+                                     "ticks":  2000,
+                                     "state_hash":  "7858059e80f1036c",
+                                     "failures":  1
+                                 },
+                  "physics-lab":  {
+                                      "pack":  "content/physics-lab",
+                                      "exit":  0,
+                                      "wall_ms":  1913,
+                                      "ok":  true,
+                                      "ticks":  1440,
+                                      "state_hash":  "dabb09843aa37952",
+                                      "failures":  1
+                                  },
+                  "rig-lab":  {
+                                  "pack":  "content/rig-lab",
+                                  "exit":  0,
+                                  "wall_ms":  1264,
+                                  "ok":  true,
+                                  "ticks":  720,
+                                  "state_hash":  "dc25856995ad07e7",
+                                  "failures":  1
+                              },
+                  "rts-functional":  {
+                                         "pack":  "content/rts-bench",
+                                         "exit":  0,
+                                         "wall_ms":  4316,
+                                         "ok":  true,
+                                         "ticks":  7200,
+                                         "state_hash":  "f0d5bc4e98e24e0a",
+                                         "failures":  1
+                                     },
+                  "skirmish-victory":  {
+                                           "pack":  "content/skirmish",
+                                           "exit":  0,
+                                           "wall_ms":  806,
+                                           "ok":  true,
+                                           "ticks":  2400,
+                                           "state_hash":  "fc24d7826b1ce0eb",
+                                           "failures":  1
+                                       },
+                  "street":  {
+                                 "pack":  "content/street",
+                                 "exit":  0,
+                                 "wall_ms":  2865,
+                                 "ok":  true,
+                                 "ticks":  3000,
+                                 "state_hash":  "61ca45d2669c1f39",
+                                 "failures":  1
+                             },
+                  "town-dance":  {
+                                     "pack":  "content/axiom-town",
+                                     "exit":  0,
+                                     "wall_ms":  1474,
+                                     "ok":  true,
+                                     "ticks":  420,
+                                     "state_hash":  "17ad529feacc6ad6",
+                                     "failures":  1
+                                 },
+                  "town-ui-effects":  {
+                                          "pack":  "content/axiom-town",
+                                          "exit":  0,
+                                          "wall_ms":  1862,
+                                          "ok":  true,
+                                          "ticks":  600,
+                                          "state_hash":  "915baf13b3fa9473",
+                                          "failures":  1
+                                      }
+              }
+}
