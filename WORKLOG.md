@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-16 — Claude (Opus 5.5) — engine/gameplay separation M0–M2 (branch `engine-separation`, local only)
+
+**Done:** spec copied to `docs/plans/engine-separation/` (SPECIFICATION, CONFORMANCE.csv, AGENT_TASK, README); per-milestone record in `PROGRESS.md`; M0 inventory and ADRs in `M0-BASELINE.md`. Commits: M0 `02988a4` (baseline, tools: `scripts/dep-closure.cjs`, `engine-sep-golden.ps1` + `-diff.cjs`, `conformance-set.cjs`; AGENTS.md boundary section), M1 `484da98` (base/standard registries, `Plugin::version/requires`, atomic `try_add`, `discover plugins`, external fixture `fixtures/external-plugin`), M2 `7acb0cd` (rhythm/showcase → `crates/plugins/*`, `axiom-official` composition crate replaces `axiom_runtime::installed_registry`, `axiom-devtools` for animation_demo/benchmark/rts_stress, neutral CLI default, `game.json` content-resolved plugins + `plugin_versions`).
+
+**Verification (debug):** M2: fmt, clippy `-D warnings` clean; `cargo test --workspace` 100 binaries 1349/0/7; fixture 7/7 (29 min build, own target 1.9 GB under `fixtures/external-plugin/target`, gitignored); golden 21/21 identical to M0 (`target/engine-sep/m0/golden` vs `m2/golden`); CLI smoke on isolated DBs; effects smoke PASS.
+
+**Not verified / open:** effects smoke failed twice on the first M2 runs (final `play --smoke-frames 900` helper did not exit in 60 s, empty logs), then 7 M2 + 4 M0 interleaved runs passed — cause unknown, see PROGRESS M2. Private `game-plugin` will break on the next tag (uses `installed_registry`, combat hooks) — CHANGELOG must carry the migration; do not edit that repo. **Next:** M3 — generic tick hooks + extension slot (ADR-SEP-03) replacing `combat_*` hooks, move combat/fps/rts/action into plugin crates, Health decoupling (ADR-SEP-04) with golden equivalence; Action also reads private `RuntimeState.animation_cues` (use the public animation services as rhythm now does). Then M4–M7 per SPECIFICATION.
+
+**Gotchas:** genre modules are not all public-API-only (rhythm used `animation_cues`; found only when the crate split failed to compile). Runtime unit tests use official content: `#[cfg(test)] test_support` in `axiom-runtime/src/lib.rs` compiles plugin sources via `#[path]` (keep the `use` above the test module or clippy fails `items_after_test_module`). PowerShell 5.1 `Set-Content -Encoding utf8`/`Tee-Object` add a BOM; no `python` on PATH — use node. Batch launchers: keep `rem` lines with parentheses out of `( … )` blocks; dry-run them with echo stubs.
+
 ## 2026-12-11 — Claude (Opus 5.5) — plugin SDK M5: public history, tags, upgrade rehearsal (plan complete)
 
 **Done:** `plugin-sdk` rewritten to `plugin-sdk-public` (plan doc removed from history, private names neutralised, empty commits pruned) + `CHANGELOG.md`; `main` fast-forwarded to `93502d8` and pushed with tags `plugin-sdk-m5` (`d35ebb6`) and `plugin-sdk-m5.1` (`93502d8`). Private branches archived as git bundles outside the repo and deleted; stage branches and worktrees removed. The private game plugin now depends on the GitHub tag.
