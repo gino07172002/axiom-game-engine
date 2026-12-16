@@ -1,19 +1,19 @@
 //! Native Action adapter. Input, HUD and replay use registered capability commands.
+mod combat;
 mod navigation;
 
-use crate::{
-    animation::AnimationCues,
-    presentation::{Instance, RenderFrame},
-    ui::{self, Action, UiState},
-    world::*,
-};
 use anyhow::{ensure, Context, Result};
 use axiom_action::{
     simulation::{forward, walkable, walkable_with, ControlSuppression, Simulation},
     *,
 };
-use axiom_animation::authoring::PlayArgs;
 use axiom_core::{gameplay::RuntimeCommand, local::escape, *};
+use axiom_runtime::{
+    animation::PlayOptions,
+    presentation::{Instance, RenderFrame},
+    ui::{self, Action, UiState},
+    world::*,
+};
 use glam::{Mat4, Quat, Vec2, Vec3};
 use navigation::Navigation;
 use serde_json::{json, Value};
@@ -43,6 +43,20 @@ pub struct ActionSystem {
     victory_sent: bool,
 }
 
+/// The Action (capability `action`, system `action.simulate`) plugin. Worlds that share combat also need the combat plugin
+/// (`axiom.combat`); without it this controller runs alone.
+pub struct ActionPlugin;
+impl axiom_runtime::world::Plugin for ActionPlugin {
+    fn id(&self) -> &str {
+        "axiom.action"
+    }
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+    fn register(&self, registry: &mut RuntimeRegistry) {
+        register(registry);
+    }
+}
 pub fn register(registry: &mut RuntimeRegistry) {
     axiom_action::register(&mut registry.authoring);
     let descriptor = registry
@@ -67,9 +81,7 @@ pub fn register(registry: &mut RuntimeRegistry) {
             );
             let check = |entity: &str, clip: &str| -> Result<()> {
                 if !state
-                    .animation_cues
-                    .catalog
-                    .get(entity)
+                    .animation_clips(entity)
                     .is_some_and(|c| c.contains_key(clip))
                 {
                     return Err(Diagnostic::error(
@@ -100,7 +112,11 @@ pub fn register(registry: &mut RuntimeRegistry) {
                 for id in reachable {
                     check(&actor.id, &sim.library.abilities[id].clip)?;
                     let a = &sim.library.abilities[id];
-                    let duration = state.animation_cues.catalog[&actor.id][&a.clip];
+                    let duration = state
+                        .animation_clips(&actor.id)
+                        .and_then(|clips| clips.get(&a.clip))
+                        .copied()
+                        .unwrap_or(0.0);
                     ensure!(
                         duration > 0.0 && duration / (a.duration as f32 * FIXED_DT) <= 8.0,
                         "ability {id} duration is too short for the prepared clip"
@@ -115,7 +131,7 @@ pub fn register(registry: &mut RuntimeRegistry) {
                 .chain([sim.session.hit_sound.as_str()])
             {
                 ensure!(
-                    state.audio.waves.contains_key(sound),
+                    state.audio_cues().any(|cue| cue == sound),
                     "audio cue missing {sound}"
                 );
             }
@@ -153,32 +169,33 @@ impl ActionSystem {
             victory_sent: false,
         })
     }
-    fn cue(cues: &mut AnimationCues, entity: &str, clip: &str, duration: Option<u32>) {
-        let speed = duration
-            .map_or(1.0, |ticks| {
-                cues.catalog[entity][clip] / (ticks as f32 * FIXED_DT)
-            })
-            .clamp(0.01, 8.0);
-        cues.pending.retain(|p| p.entity != entity);
-        cues.pending.push(PlayArgs {
-            entity: entity.into(),
-            clip: clip.into(),
+    /// Queues `clip` on `entity` (replacing a queued one), timed to `duration` fixed ticks or
+    /// looping. Construction checked every clip an actor plays, so a refusal means the entity
+    /// no longer has it and there is nothing to animate.
+    fn cue(state: &mut RuntimeState, entity: &str, clip: &str, duration: Option<u32>) {
+        let speed = match duration {
+            None => 1.0f32,
+            Some(ticks) => {
+                let Some(&seconds) = state.animation_clips(entity).and_then(|c| c.get(clip)) else {
+                    return;
+                };
+                seconds / (ticks as f32 * FIXED_DT)
+            }
+        }
+        .clamp(0.01, 8.0);
+        let options = PlayOptions {
             fade_seconds: 0.07,
             looping: duration.is_none(),
             speed,
-        });
+        };
+        let _ = state.play_animation(entity, clip, options);
     }
     fn sync(&mut self, state: &mut RuntimeState, camera_step: bool) {
         for event in self.sim.drain_events() {
             match event.kind.as_str() {
                 "ability" => {
                     let a = &self.sim.library.abilities[event.value.as_ref().unwrap()];
-                    Self::cue(
-                        &mut state.animation_cues,
-                        &event.actor,
-                        &a.clip,
-                        Some(a.duration),
-                    );
+                    Self::cue(state, &event.actor, &a.clip, Some(a.duration));
                     self.clips.insert(event.actor, a.clip.clone());
                 }
                 "death" => {
@@ -207,10 +224,14 @@ impl ActionSystem {
                         .into(),
                     );
                     let clip = event.value.unwrap();
-                    Self::cue(&mut state.animation_cues, &event.actor, &clip, Some(70));
+                    Self::cue(state, &event.actor, &clip, Some(70));
                     self.clips.insert(event.actor, clip);
                 }
-                "sound" => state.audio.emit(event.tick, event.value.as_ref().unwrap()),
+                // Cues were checked at construction and the timeline never runs ahead of the
+                // host tick, so the stamped emit cannot be refused.
+                "sound" => {
+                    let _ = state.emit_audio_at(event.value.as_ref().unwrap(), event.tick);
+                }
                 _ => {}
             }
         }
@@ -241,7 +262,7 @@ impl ActionSystem {
                     &actor.def.idle_clip
                 };
                 if self.clips.get(&actor.id) != Some(clip) {
-                    Self::cue(&mut state.animation_cues, &actor.id, clip, None);
+                    Self::cue(state, &actor.id, clip, None);
                     self.clips.insert(actor.id.clone(), clip.clone());
                 }
             }
@@ -516,7 +537,7 @@ impl RuntimeSystem for ActionSystem {
         }
     }
     fn step(&mut self, state: &mut RuntimeState, input: &ActionMap) {
-        self.sim.combat = crate::combat::combat(state).map(|c| c.scene.clone());
+        self.sim.combat = combat::combat(state).map(|c| c.scene.clone());
         // Scene switches (commands, rules, reloads) reach collision at the next fixed step;
         // they are never refused. Switches that do not change scoped blockers or floors leave
         // the hero alone.
@@ -526,7 +547,7 @@ impl RuntimeSystem for ActionSystem {
             .as_mut()
             .is_some_and(|nav| nav.update_scenes(&mut self.sim, state, scenes))
         {
-            if let Some(combat) = crate::combat::combat_mut(state) {
+            if let Some(combat) = combat::combat_mut(state) {
                 let hero = &self.sim.actors[self.sim.hero];
                 combat.scene.set_position(&hero.id, hero.position);
             }
@@ -552,20 +573,20 @@ impl RuntimeSystem for ActionSystem {
                 }
             },
         );
-        if state.has_extension(crate::combat::KEY) {
-            crate::combat::snapshot(state, self.sim.combat_bodies());
-            crate::combat::submit(state, std::mem::take(&mut self.sim.hits));
+        if combat::active(state) {
+            combat::snapshot(state, self.sim.combat_bodies());
+            combat::submit(state, std::mem::take(&mut self.sim.hits));
         }
         self.sync(state, true);
     }
     fn begin_tick(&mut self, state: &mut RuntimeState) {
-        if state.has_extension(crate::combat::KEY) {
-            crate::combat::snapshot(state, self.sim.combat_bodies());
+        if combat::active(state) {
+            combat::snapshot(state, self.sim.combat_bodies());
         }
     }
     fn world_ready(&mut self, state: &mut RuntimeState) -> Result<()> {
         // Shared combat owns a static planar scene. Scoped obstacles are resolved by Action.
-        if let Some(combat) = crate::combat::combat_mut(state) {
+        if let Some(combat) = combat::combat_mut(state) {
             let obstacles = self
                 .navigation
                 .as_ref()
@@ -581,7 +602,7 @@ impl RuntimeSystem for ActionSystem {
         Ok(())
     }
     fn commit_tick(&mut self, state: &mut RuntimeState) {
-        if let Some(combat) = crate::combat::combat(state) {
+        if let Some(combat) = combat::combat(state) {
             self.sim.commit_combat(&combat.scene, &combat.receipts);
             self.sync(state, false);
         }
@@ -606,7 +627,7 @@ impl RuntimeSystem for ActionSystem {
                 Ok(json!({"status":"zooming","target_distance":self.zoom_target}))
             })());
         }
-        self.sim.combat = crate::combat::combat(state).map(|c| c.scene.clone());
+        self.sim.combat = combat::combat(state).map(|c| c.scene.clone());
         Some((|| {
             let result = match action {
                 "lock" => {
@@ -644,24 +665,21 @@ impl RuntimeSystem for ActionSystem {
             self.zoom = old.zoom;
             self.zoom_target = old.zoom_target;
             self.shortened_boom = old.shortened_boom;
-            next.animation_cues
-                .pending
-                .retain(|p| !self.clips.contains_key(&p.entity));
-            next.animation_cues.pending.extend(
-                previous
-                    .animation_cues
-                    .pending
-                    .iter()
-                    .filter(|p| self.clips.contains_key(&p.entity))
-                    .cloned(),
-            );
+            for entity in self.clips.keys() {
+                next.cancel_animation_play(entity);
+            }
+            for (entity, clip, options) in previous.pending_animation_plays() {
+                if self.clips.contains_key(entity) {
+                    let _ = next.play_animation(entity, clip, options);
+                }
+            }
         } else {
             // Timeline changes start a new round at the host's current fixed tick; the old
             // round's queued clips do not apply to it.
             self.sim.tick = next.tick;
-            next.animation_cues
-                .pending
-                .retain(|p| !old.clips.contains_key(&p.entity));
+            for entity in old.clips.keys() {
+                next.cancel_animation_play(entity);
+            }
             self.clips.clear();
         }
         self.sync(next, false);

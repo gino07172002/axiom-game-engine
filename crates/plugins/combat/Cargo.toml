@@ -1,0 +1,14 @@
+[package]
+name = "axiom-plugin-combat"
+description = "Optional shared combat plugin for Axiom (collision snapshots, one damage commit per tick)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axiom-core.workspace = true
+axiom-runtime.workspace = true
+axiom-combat.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

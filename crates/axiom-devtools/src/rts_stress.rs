@@ -1,9 +1,9 @@
 //! Measured headless engine workload; renderer/GPU work is deliberately reported separately.
 use anyhow::{ensure, Result};
 use axiom_core::gameplay::RuntimeCommand;
+use axiom_plugin_rts::RtsSystem;
 use axiom_runtime::{
     measure::process_memory,
-    rts::RtsSystem,
     world::{ActionMap, RuntimeRegistry, WorldRuntime},
 };
 use serde_json::{json, Value};

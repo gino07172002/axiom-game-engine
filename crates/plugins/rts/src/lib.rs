@@ -1,14 +1,16 @@
 //! Native RTS capability. The renderer and app only receive generic snapshots and pointer rays.
-use crate::{
-    presentation::{Instance, RenderFrame},
-    ui::{Action, UiState},
-    world::*,
-};
+mod combat;
+
 use anyhow::{ensure, Context, Result};
 use axiom_core::*;
 use axiom_rts::{
     simulation::{dist, Simulation},
     *,
+};
+use axiom_runtime::{
+    presentation::{Instance, RenderFrame},
+    ui::{Action, UiState},
+    world::*,
 };
 use glam::{Mat4, Quat, Vec3};
 use serde_json::{json, Value};
@@ -72,6 +74,20 @@ fn compile_templates(
         .map(|templates| prefabs.into_iter().zip(templates).collect()))
 }
 
+/// The RTS (capability `rts`, system `rts.simulate`) plugin. Worlds that share combat also need the combat plugin
+/// (`axiom.combat`); without it this controller runs alone.
+pub struct RtsPlugin;
+impl axiom_runtime::world::Plugin for RtsPlugin {
+    fn id(&self) -> &str {
+        "axiom.rts"
+    }
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+    fn register(&self, registry: &mut RuntimeRegistry) {
+        register(registry);
+    }
+}
 pub fn register(registry: &mut RuntimeRegistry) {
     axiom_rts::register(&mut registry.authoring);
     registry.factories.insert("rts.simulate".into(), |state| {
@@ -327,7 +343,7 @@ impl RtsSystem {
     /// Health bars over damaged/selected units and every structure, plus production progress.
     fn draw_bars(&self, ctx: &egui::Context, state: &RuntimeState) {
         use egui::{pos2, vec2, Color32, Rect};
-        let Some(view) = crate::nameplate::active_view(state) else {
+        let Some(view) = axiom_runtime::nameplate::active_view(state) else {
             return;
         };
         let screen = ctx.screen_rect();
@@ -579,7 +595,7 @@ impl RuntimeSystem for RtsSystem {
             );
         }
         self.sim
-            .set_combat(crate::combat::combat(state).map(|c| c.scene.clone()));
+            .set_combat(combat::combat(state).map(|c| c.scene.clone()));
         let result = self.call(action, args);
         if result.is_ok() {
             self.sync(state);
@@ -588,7 +604,7 @@ impl RuntimeSystem for RtsSystem {
     }
     fn step(&mut self, state: &mut RuntimeState, input: &ActionMap) {
         self.sim
-            .set_combat(crate::combat::combat(state).map(|c| c.scene.clone()));
+            .set_combat(combat::combat(state).map(|c| c.scene.clone()));
         let delivered = self.sim.stats.delivered;
         let production_backup = self
             .sim
@@ -671,19 +687,19 @@ impl RuntimeSystem for RtsSystem {
                 }
             }
         }
-        if state.has_extension(crate::combat::KEY) {
-            crate::combat::snapshot(state, self.sim.combat_bodies());
-            crate::combat::submit(state, std::mem::take(&mut self.sim.hits));
+        if combat::active(state) {
+            combat::snapshot(state, self.sim.combat_bodies());
+            combat::submit(state, std::mem::take(&mut self.sim.hits));
         }
         self.sync(state);
     }
     fn begin_tick(&mut self, state: &mut RuntimeState) {
-        if state.has_extension(crate::combat::KEY) {
-            crate::combat::snapshot(state, self.sim.combat_bodies());
+        if combat::active(state) {
+            combat::snapshot(state, self.sim.combat_bodies());
         }
     }
     fn world_ready(&mut self, state: &mut RuntimeState) -> Result<()> {
-        if let Some(combat) = crate::combat::combat_mut(state) {
+        if let Some(combat) = combat::combat_mut(state) {
             let grid = &self.sim.session.grid;
             let obstacles = grid.blocked.iter().map(|c| {
                 let min = [
@@ -700,7 +716,7 @@ impl RuntimeSystem for RtsSystem {
         Ok(())
     }
     fn commit_tick(&mut self, state: &mut RuntimeState) {
-        if let Some(combat) = crate::combat::combat(state) {
+        if let Some(combat) = combat::combat(state) {
             self.sim.commit_combat(&combat.scene, &combat.receipts);
             self.sync(state);
         }
@@ -736,7 +752,7 @@ impl RuntimeSystem for RtsSystem {
     }
     fn screen_pointer(&mut self, state: &mut RuntimeState, pointer: &ScreenPointer) -> Result<()> {
         self.sim
-            .set_combat(crate::combat::combat(state).map(|c| c.scene.clone()));
+            .set_combat(combat::combat(state).map(|c| c.scene.clone()));
         if pointer.kind == PointerKind::Move {
             // Off the terrain too: a run of moves must end where the last one is.
             if let Some(drag) = &mut self.drag {
@@ -1031,7 +1047,7 @@ impl RuntimeSystem for RtsSystem {
         state: &RuntimeState,
         ui: &mut UiState,
     ) -> Option<Vec<Action>> {
-        let mut actions = crate::ui::draw_generic(ctx, state, ui);
+        let mut actions = axiom_runtime::ui::draw_generic(ctx, state, ui);
         self.draw_bars(ctx, state);
         if self.sim.session.minimap {
             self.draw_minimap(ctx, state, &mut actions);
@@ -1073,14 +1089,19 @@ mod template_tests {
 
     #[test]
     fn batched_templates_equal_templates_compiled_one_by_one() {
-        let registry = crate::installed_registry();
+        // Only RTS registered: both packs need no other genre. The content directory is
+        // found by walking up, so the test runs from this crate and from the runtime's.
+        let mut registry = axiom_runtime::standard_registry();
+        register(&mut registry);
+        let content = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .map(|dir| dir.join("content"))
+            .find(|dir| dir.join("rts-bench").is_dir())
+            .expect("content directory");
         for pack in ["rts", "rts-bench"] {
-            let world = axiom_core::ContentPackage::load(
-                format!("{}/../../content/{pack}", env!("CARGO_MANIFEST_DIR")),
-                &registry.authoring,
-            )
-            .unwrap()
-            .world;
+            let world = axiom_core::ContentPackage::load(content.join(pack), &registry.authoring)
+                .unwrap()
+                .world;
             let runtime = WorldRuntime::new(world, 1, registry.clone()).unwrap();
             let state = &runtime.state;
             let sim = &runtime.system::<RtsSystem>().unwrap().sim;

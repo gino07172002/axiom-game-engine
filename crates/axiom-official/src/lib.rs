@@ -9,6 +9,10 @@ use axiom_runtime::world::RuntimeRegistry;
 
 /// Every official plugin, in a fixed order.
 pub fn add_official_plugins(registry: &mut RuntimeRegistry) -> anyhow::Result<()> {
+    registry.try_add(axiom_plugin_fps::FpsPlugin)?;
+    registry.try_add(axiom_plugin_rts::RtsPlugin)?;
+    registry.try_add(axiom_plugin_action::ActionPlugin)?;
+    registry.try_add(axiom_plugin_combat::CombatPlugin)?;
     registry.try_add(axiom_plugin_rhythm::RhythmPlugin)?;
     registry.try_add(axiom_plugin_showcase::ShowcasePlugin)?;
     Ok(())
@@ -17,7 +21,6 @@ pub fn add_official_plugins(registry: &mut RuntimeRegistry) -> anyhow::Result<()
 /// The standard engine plus every official gameplay plugin.
 pub fn official_registry() -> RuntimeRegistry {
     let mut registry = axiom_runtime::standard_registry();
-    axiom_runtime::register_transitional_gameplay(&mut registry);
     add_official_plugins(&mut registry).expect("official plugins compose without conflicts");
     registry
 }

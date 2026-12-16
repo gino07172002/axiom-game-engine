@@ -12,15 +12,18 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 ## 未發行(引擎／玩法解耦 M3)
 
 - **破壞性**:`RuntimeSystem::combat_bodies`、`combat_obstacles`、`combat_commit` 與 `RuntimeState::combat` 已移除,改用通用 hook 與具名 extension。遷移方式:
-  - body snapshot:`combat_bodies` 改為在 `begin_tick(&mut self, state)` 呼叫 `combat::snapshot(state, bodies)`。
-  - 靜態障礙物:`combat_obstacles` 改為在 `world_ready(&mut self, state)` 寫入 `combat::combat_mut(state)` 的 `scene.config.obstacles`。
-  - 結果:`combat_commit` 改為 `commit_tick(&mut self, state)`,用 `combat::combat(state)` 讀取 receipts。
-  - `state.combat` 改為 `combat::combat(state)`、`combat::combat_mut(state)`。
+  - body snapshot:`combat_bodies` 改為在 `begin_tick(&mut self, state)` 呼叫 `axiom_plugin_combat::snapshot(state, bodies)`。
+  - 靜態障礙物:`combat_obstacles` 改為在 `world_ready(&mut self, state)` 寫入 `axiom_plugin_combat::combat_mut(state)` 的 `scene.config.obstacles`。
+  - 結果:`combat_commit` 改為 `commit_tick(&mut self, state)`,用 `axiom_plugin_combat::combat(state)` 讀取 receipts。
+  - `state.combat` 改為 `axiom_plugin_combat::combat(state)`、`combat_mut(state)`。不想依賴外掛 crate 的外掛,可直接用 `state.extension::<axiom_combat::session::Combat>(axiom_combat::session::KEY)`。
+- **破壞性**:`axiom_runtime::{fps, rts, action, combat}` 模組已搬出 runtime,改為外掛 crate `axiom-plugin-fps`(`FpsPlugin`,id `axiom.fps`)、`axiom-plugin-rts`(`RtsPlugin`,`axiom.rts`)、`axiom-plugin-action`(`ActionPlugin`,`axiom.action`)、`axiom-plugin-combat`(`CombatPlugin`,`axiom.combat`)。系統型別(`FpsSystem`、`RtsSystem`、`ActionSystem`、`CombatSystem`)改從這些 crate 匯入。`axiom-runtime` 不再依賴 `axiom-fps`/`axiom-rts`/`axiom-action`/`axiom-combat`。`register_transitional_gameplay` 已移除;`axiom_official::official_registry()` 依序登錄 fps、rts、action、combat、rhythm、showcase,內容與輸出和 M2 相同。
+- **新增**:`axiom_combat::session`(`Combat`、`KEY`、`EventBus`、`BodySlot`、`MAX_OUTBOX`),是 combat extension 的共享狀態型別,放在純 crate 裡,讓 Action、RTS 等外掛不必依賴另一個外掛 crate。
+- **變更**:`axiom_runtime::nameplate::active_view` 改為 `pub`(nameplate 與 RTS HUD 兩個用途)。
 - **新增**:`axiom_runtime::extension`。外掛以 `RuntimeRegistry::extension(key, ExtensionSpec)` 宣告自己的共享模擬狀態,包含建構、checkpoint 政策,以及 `begin_tick`、`ready`、`transfer`、`observe` hook。系統以 `RuntimeState::extension`、`extension_mut`、`with_extension` 依 key 存取。`RuntimeSystem` 新增 `world_ready`、`begin_tick`、`resolve_tick`、`commit_tick`,都有預設實作。執行順序見 `extension` 模組文件。
 
 ## 未發行(引擎／玩法解耦 M2)
 
-- **破壞性**:`axiom_runtime::installed_registry()` 已移除,改用新 crate `axiom-official` 的 `official_registry()`(或同義的 `installed_registry()`)。這個組合是 `standard_registry()` 加上過渡期仍留在 runtime 的 FPS/RTS/Action/Combat(M3 搬出),再加上官方外掛。只需要通用引擎的外掛與工具改用 `axiom_runtime::standard_registry()`。
+- **破壞性**:`axiom_runtime::installed_registry()` 已移除,改用新 crate `axiom-official` 的 `official_registry()`(或同義的 `installed_registry()`)。這個組合是 `standard_registry()` 加上官方外掛(M3 起 FPS/RTS/Action/Combat 也是外掛)。只需要通用引擎的外掛與工具改用 `axiom_runtime::standard_registry()`。
 - **破壞性**:Rhythm 與 Showcase 已搬出 runtime,改成外掛 crate `axiom-plugin-rhythm`(`RhythmPlugin`,id `axiom.rhythm`)與 `axiom-plugin-showcase`(`ShowcasePlugin`,id `axiom.showcase`)。`axiom_runtime::showcase` 與 `axiom_runtime::rhythm` 模組不再存在。
 - **破壞性**:`axiom_runtime::{animation_demo, benchmark, rts_stress}` 搬到新 crate `axiom-devtools`。`process_memory` 改放在 `axiom_runtime::measure::process_memory`。
 - **中性 CLI**:沒給 `--pack` 時,新資料庫一律從中性空世界(`content/empty`)開始,不再隱含載入 FPS。要玩 FPS 請明確傳 `--pack content/fps`。`Play Axiom.cmd`、`Edit Axiom.cmd` 和 `scripts/play.ps1` 只在資料庫還不存在時才傳入這個參數。

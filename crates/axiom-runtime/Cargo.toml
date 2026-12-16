@@ -5,11 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-axiom-combat.workspace = true
 axiom-core.workspace = true
-axiom-fps.workspace = true
-axiom-rts.workspace = true
-axiom-action.workspace = true
 axiom-animation.workspace = true
 anyhow.workspace = true
 serde.workspace = true
@@ -44,6 +40,15 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # (a dev-dependency only: the library itself never depends on gameplay).
 axiom-official.workspace = true
 axiom-devtools.workspace = true
+# The unit-test composition (`test_support` in lib.rs) compiles the official plugin sources,
+# which use these pure genre crates; the library itself depends on no gameplay.
+axiom-combat.workspace = true
+axiom-fps.workspace = true
+axiom-rts.workspace = true
+axiom-action.workspace = true
+axiom-plugin-combat.workspace = true
+axiom-plugin-rts.workspace = true
+axiom-plugin-action.workspace = true
 
 
 # Per-process video memory for the editor status bar (vram.rs; the crate is already built for

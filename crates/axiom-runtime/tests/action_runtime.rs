@@ -3,8 +3,8 @@ use axiom_core::{
     gameplay::RuntimeCommand, local::Target, ContentPackage, CoreEdit, Edit, Request, Store, World,
 };
 use axiom_official::installed_registry;
+use axiom_plugin_action::ActionSystem;
 use axiom_runtime::{
-    action::ActionSystem,
     scenario,
     world::{ControlFlags, RuntimeSystem},
     ActionMap, WorldRuntime,

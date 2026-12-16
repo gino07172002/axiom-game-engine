@@ -3,7 +3,6 @@
 // Lets sources written against the public crate path (`axiom_runtime::...`) compile inside
 // this crate's own unit tests (see `test_support`).
 extern crate self as axiom_runtime;
-pub mod action;
 pub mod animation;
 pub mod app;
 mod asset_reload;
@@ -15,12 +14,10 @@ pub mod branding;
 pub mod bridge;
 pub mod camera_rig;
 pub mod checkpoint;
-pub mod combat;
 mod editor;
 pub mod events;
 pub mod extension;
 pub mod facing;
-pub mod fps;
 pub mod fsm;
 pub mod gamepad;
 pub mod gameplay;
@@ -48,7 +45,6 @@ pub mod postfx;
 mod postfx_gpu;
 pub mod presentation;
 pub mod render;
-pub mod rts;
 pub mod scenario;
 mod screenshot;
 pub mod shader;
@@ -107,16 +103,6 @@ fn register_standard_modules(r: &mut world::RuntimeRegistry) {
     editor::register_topics(&mut r.authoring);
     r.authoring.verify_warnings.push(ui::verify_font_glyphs);
 }
-/// Gameplay that still lives in this crate while the separation plan moves it out (FPS,
-/// RTS, Action, Combat; M3). Hosts get it through `axiom_official::official_registry()`;
-/// it is public only so that crate can compose it, and it will be removed.
-#[doc(hidden)]
-pub fn register_transitional_gameplay(r: &mut world::RuntimeRegistry) {
-    fps::register(r);
-    rts::register(r);
-    action::register(r);
-    combat::register(r);
-}
 #[cfg(test)]
 pub(crate) use test_support::official_registry as installed_registry;
 /// Test-only composition for this crate's unit tests, which exercise the editor and runtime
@@ -125,15 +111,30 @@ pub(crate) use test_support::official_registry as installed_registry;
 /// on it). Never part of a build that ships.
 #[cfg(test)]
 pub(crate) mod test_support {
-    #[allow(dead_code)]
+    #[allow(dead_code, unused_imports)]
+    #[path = "../../../plugins/action/src/lib.rs"]
+    mod action;
+    #[allow(dead_code, unused_imports)]
+    #[path = "../../../plugins/combat/src/lib.rs"]
+    mod combat;
+    #[allow(dead_code, unused_imports)]
+    #[path = "../../../plugins/fps/src/lib.rs"]
+    mod fps;
+    #[allow(dead_code, unused_imports)]
     #[path = "../../../plugins/rhythm/src/lib.rs"]
     mod rhythm;
-    #[allow(dead_code)]
+    #[allow(dead_code, unused_imports)]
+    #[path = "../../../plugins/rts/src/lib.rs"]
+    mod rts;
+    #[allow(dead_code, unused_imports)]
     #[path = "../../../plugins/showcase/src/lib.rs"]
     mod showcase;
     pub(crate) fn official_registry() -> crate::world::RuntimeRegistry {
         let mut r = crate::standard_registry();
-        crate::register_transitional_gameplay(&mut r);
+        r.try_add(fps::FpsPlugin).unwrap();
+        r.try_add(rts::RtsPlugin).unwrap();
+        r.try_add(action::ActionPlugin).unwrap();
+        r.try_add(combat::CombatPlugin).unwrap();
         r.try_add(rhythm::RhythmPlugin).unwrap();
         r.try_add(showcase::ShowcasePlugin).unwrap();
         r

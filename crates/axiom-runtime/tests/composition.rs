@@ -138,12 +138,28 @@ fn neutral_packs_run_identically_and_gameplay_packs_are_refused() {
     eprintln!("neutral: {neutral:?}\nneeds gameplay: {refused:?}");
 }
 
-/// Separation M2: rhythm and showcase are no longer part of `axiom-runtime`; the official
-/// host adds them as versioned plugins.
+/// Separation M2/M3: no gameplay is part of `axiom-runtime`; the official host adds every
+/// official genre as a versioned plugin.
 #[test]
-fn official_host_adds_rhythm_and_showcase_as_plugins() {
+fn official_host_adds_every_genre_as_a_plugin() {
     let official = axiom_official::official_registry();
-    assert_eq!(official.plugins, ["axiom.rhythm", "axiom.showcase"]);
+    // M3: the former built-in genres are plugins too, registered in their old order.
+    assert_eq!(
+        official.plugins,
+        [
+            "axiom.fps",
+            "axiom.rts",
+            "axiom.action",
+            "axiom.combat",
+            "axiom.rhythm",
+            "axiom.showcase"
+        ]
+    );
+    let installed = &official.authoring.topics["plugins"]["installed"];
+    assert_eq!(
+        installed["axiom.combat"]["provides"]["extensions"],
+        serde_json::json!(["combat"])
+    );
     let topic = &official.authoring.topics["plugins"]["installed"];
     assert_eq!(
         topic["axiom.rhythm"]["provides"]["capabilities"],

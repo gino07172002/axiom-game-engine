@@ -101,5 +101,32 @@
 
 **未完成**
 
-- combat、fps、rts、action 的程式碼仍在 `axiom-runtime`(下一步搬到外掛 crate,DEP-04)。
+- combat、fps、rts、action 的程式碼仍在 `axiom-runtime`(M3b 已搬出,見下節)。
 - COM-03(跨外掛事件回滾)尚未補專門證據;SDK-04 的事件發佈與服務缺失行為仍待補。
+
+## M3b FPS/RTS/Action/Combat 搬到外掛 crate(DEP-04)
+
+**做了什麼**
+
+- 新 crate:`crates/plugins/{fps,rts,action,combat}`(`axiom-plugin-*`),各自有 `Plugin`(`axiom.fps`/`axiom.rts`/`axiom.action`/`axiom.combat`)。原始碼用 `git mv` 搬移,保留歷史。`axiom-official` 依序登錄 fps、rts、action、combat、rhythm、showcase。
+- combat extension 的共享狀態 `Combat` 移到純 crate `axiom_combat::session`(加上 `EventBus` trait,事件發佈由外掛以 runtime 的 `publish_event` 實作)。Action 與 RTS 各有一個小 `combat` 連結模組,只透過 `axiom_runtime` 的 extension API 加 `axiom_combat` 存取,不依賴 `axiom-plugin-combat`。
+- Action 原本直接用 runtime 私有的 `animation_cues`/`audio`,改用公開的 `play_animation`、`cancel_animation_play`、`pending_animation_plays`、`audio_cues`、`emit_audio_at`(和 M2 的 Rhythm 同一套)。
+- `nameplate::active_view` 改為 `pub`:RTS HUD 需要它,nameplate 本身是另一個用途。
+- runtime 的單元測試仍用 `#[cfg(test)] test_support`,以 `#[path]` 編譯外掛原始碼組出官方 registry,所以外掛原始碼不能用 `crate::` 指向 runtime(已寫進 AGENTS.md)。
+
+**驗證**
+
+| 指令 | 結果 |
+|---|---|
+| `cargo metadata` → `node scripts/dep-closure.cjs target/engine-sep/m3/metadata.json axiom-runtime --forbid <全部玩法/外掛/official/devtools crate>` | exit 0。runtime closure 371 個 crate,workspace 成員只有 axiom-core、axiom-animation |
+| golden(`target/engine-sep/m3/axiom-m3b.exe` → `golden-b`)對照 M0 | 21 個 case,0 差異。schema 只差 M1 已加的 `plugins` topic |
+| `discover plugins` | fps、rts、action、combat、rhythm、showcase,皆 0.4.0 |
+| fmt、clippy `-D warnings` | __CLIPPY__ |
+| `cargo test --workspace --no-fail-fast` | __TEST__ |
+| `scripts/combat-smoke-test.ps1` | __COMBAT__ |
+| `scripts/m1-smoke-test.ps1` | __M1__ |
+
+**未完成**
+
+- Editor 仍在 `axiom-runtime`(M5),所以 DEP-01/DEP-02 的完整條件還沒達成。
+- Health 仍是 runtime 內建狀態(M3c,ADR-SEP-04)。

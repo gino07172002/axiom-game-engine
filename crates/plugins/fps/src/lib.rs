@@ -1,18 +1,31 @@
 pub mod simulation;
 mod ui;
-use crate::{
+use anyhow::Result;
+use axiom_core::Transform;
+use axiom_fps::{ModelPart, Session, Visuals};
+use axiom_runtime::{
     presentation::{Instance, RenderFrame},
     ui::{Action, UiState},
     world::{ActionMap, RuntimeRegistry, RuntimeState, RuntimeSystem, FIXED_DT},
 };
-use anyhow::Result;
-use axiom_core::Transform;
-use axiom_fps::{ModelPart, Session, Visuals};
 use glam::{Mat4, Quat, Vec3};
 use serde_json::Value;
 use std::{any::Any, collections::BTreeMap};
 /// Bound look axes at full deflection turn this fast (radians per second).
 const LOOK_RATE: f32 = 3.0;
+/// The FPS plugin (capability `fps`, system `fps.simulate`).
+pub struct FpsPlugin;
+impl axiom_runtime::world::Plugin for FpsPlugin {
+    fn id(&self) -> &str {
+        "axiom.fps"
+    }
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+    fn register(&self, registry: &mut RuntimeRegistry) {
+        register(registry);
+    }
+}
 pub fn register(registry: &mut RuntimeRegistry) {
     axiom_fps::register(&mut registry.authoring);
     registry.authoring.action(

@@ -1,8 +1,9 @@
 //! The playable Frontier skirmish: opponent director, towers, combat feedback data and the
 //! depot-based outcome. Headless; uses only typed commands and observations.
 use axiom_core::gameplay::RuntimeCommand;
+use axiom_plugin_rts::RtsSystem;
 use axiom_rts::{simulation::Order, Role};
-use axiom_runtime::{rts::RtsSystem, world::WorldRuntime, ActionMap};
+use axiom_runtime::{world::WorldRuntime, ActionMap};
 use serde_json::{json, Value};
 
 fn frontier() -> WorldRuntime {

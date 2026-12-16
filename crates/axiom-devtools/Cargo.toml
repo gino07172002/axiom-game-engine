@@ -10,6 +10,7 @@ axiom-core.workspace = true
 axiom-runtime.workspace = true
 axiom-animation.workspace = true
 axiom-rts.workspace = true
+axiom-plugin-rts.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1,5 +1,7 @@
 //! Deterministic XZ collision and damage shared by independent gameplay controllers.
 use anyhow::{ensure, Result};
+
+pub mod session;
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

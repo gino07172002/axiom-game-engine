@@ -1,4 +1,3 @@
-use crate::world::RuntimeState;
 use anyhow::Result;
 use axiom_action::{
     simulation::{walkable_with, Simulation},
@@ -8,6 +7,7 @@ use axiom_core::{
     blocker::push_out,
     spatial::{NavAreas, WalkableSurfaces, AREAS, WALKABLE_SURFACES},
 };
+use axiom_runtime::world::RuntimeState;
 use glam::{Vec2, Vec3};
 use std::collections::BTreeMap;
 
@@ -213,7 +213,7 @@ impl Navigation {
 
     fn placement(&self, sim: &Simulation, state: &RuntimeState) -> Option<(Vec2, f32)> {
         let scenes = self.active_scenes;
-        let combat = crate::combat::combat(state).map(|combat| &combat.scene);
+        let combat = super::combat::combat(state).map(|combat| &combat.scene);
         let hero = &sim.actors[sim.hero];
         let current = hero.position;
         let radius = hero.def.radius;

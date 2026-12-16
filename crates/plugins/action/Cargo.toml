@@ -1,0 +1,18 @@
+[package]
+name = "axiom-plugin-action"
+description = "Optional Action gameplay plugin for Axiom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axiom-core.workspace = true
+axiom-runtime.workspace = true
+axiom-action.workspace = true
+axiom-combat.workspace = true
+axiom-animation.workspace = true
+glam.workspace = true
+egui = "0.31"
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

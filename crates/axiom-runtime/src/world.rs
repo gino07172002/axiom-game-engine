@@ -1052,6 +1052,7 @@ impl RuntimeRegistry {
                     "resource_merger" => "resource_mergers",
                     "migration" => "migrations",
                     "extension" => "extensions",
+                    "mover" => "movers",
                     other => other,
                 };
                 provides.entry(kind).or_default().push(key);

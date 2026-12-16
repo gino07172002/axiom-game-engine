@@ -86,8 +86,9 @@ impl NameplateSystem {
         active_view(state)
     }
 }
-/// The first active camera, reconstructed from its live transform (for screen-space overlays).
-pub(crate) fn active_view(state: &RuntimeState) -> Option<RenderView> {
+/// The first active camera, reconstructed from its live transform (for screen-space overlays:
+/// nameplates here, and plugins that draw their own HUD over world positions).
+pub fn active_view(state: &RuntimeState) -> Option<RenderView> {
     {
         let matrices = state.matrices();
         state

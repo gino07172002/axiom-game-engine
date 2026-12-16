@@ -7,7 +7,7 @@ const WHITE: Color32 = Color32::from_rgb(231, 241, 240);
 const MUTED: Color32 = Color32::from_rgb(135, 158, 163);
 const AMBER: Color32 = Color32::from_rgb(255, 178, 91);
 
-use crate::ui::{Action, UiState};
+use axiom_runtime::ui::{Action, UiState};
 pub fn draw(ctx: &egui::Context, sim: &Simulation, state: &mut UiState) -> Vec<Action> {
     let mut actions = vec![];
     let rect = ctx.screen_rect();
