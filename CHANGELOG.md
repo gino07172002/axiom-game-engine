@@ -9,6 +9,15 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 # axiom-player、axiom-core… 使用同一個 tag
 ```
 
+## 未發行(引擎／玩法解耦 M3)
+
+- **破壞性**:`RuntimeSystem::combat_bodies`、`combat_obstacles`、`combat_commit` 與 `RuntimeState::combat` 已移除,改用通用 hook 與具名 extension。遷移方式:
+  - body snapshot:`combat_bodies` 改為在 `begin_tick(&mut self, state)` 呼叫 `combat::snapshot(state, bodies)`。
+  - 靜態障礙物:`combat_obstacles` 改為在 `world_ready(&mut self, state)` 寫入 `combat::combat_mut(state)` 的 `scene.config.obstacles`。
+  - 結果:`combat_commit` 改為 `commit_tick(&mut self, state)`,用 `combat::combat(state)` 讀取 receipts。
+  - `state.combat` 改為 `combat::combat(state)`、`combat::combat_mut(state)`。
+- **新增**:`axiom_runtime::extension`。外掛以 `RuntimeRegistry::extension(key, ExtensionSpec)` 宣告自己的共享模擬狀態,包含建構、checkpoint 政策,以及 `begin_tick`、`ready`、`transfer`、`observe` hook。系統以 `RuntimeState::extension`、`extension_mut`、`with_extension` 依 key 存取。`RuntimeSystem` 新增 `world_ready`、`begin_tick`、`resolve_tick`、`commit_tick`,都有預設實作。執行順序見 `extension` 模組文件。
+
 ## 未發行(引擎／玩法解耦 M2)
 
 - **破壞性**:`axiom_runtime::installed_registry()` 已移除,改用新 crate `axiom-official` 的 `official_registry()`(或同義的 `installed_registry()`)。這個組合是 `standard_registry()` 加上過渡期仍留在 runtime 的 FPS/RTS/Action/Combat(M3 搬出),再加上官方外掛。只需要通用引擎的外掛與工具改用 `axiom_runtime::standard_registry()`。

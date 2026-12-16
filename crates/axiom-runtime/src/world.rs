@@ -164,7 +164,8 @@ pub struct RuntimeState {
     pub(crate) queued_call_stats: QueuedCallStats,
     pub events: crate::events::Events,
     pub contexts: Option<crate::input::Contexts>,
-    pub combat: Option<crate::combat::Combat>,
+    /// Plugin-owned simulation state by extension key (`RuntimeRegistry::extension`).
+    pub(crate) extensions: crate::extension::Extensions,
     /// Entities dynamically disabled via `core.set_enabled` (preserved across `sync_scenes`).
     pub disabled_entities: BTreeSet<String>,
     control_suppression: Vec<u8>,
@@ -230,6 +231,32 @@ pub struct RngSettings {
     pub seed: u64,
 }
 impl RuntimeState {
+    /// The state of extension `key` if this world has it and it is a `T`.
+    pub fn extension<T: 'static>(&self, key: &str) -> Option<&T> {
+        self.extensions.get(key)
+    }
+    pub fn extension_mut<T: 'static>(&mut self, key: &str) -> Option<&mut T> {
+        self.extensions.get_mut(key)
+    }
+    /// Runs `f` with extension `key`'s state and the rest of the runtime state (the slot
+    /// is empty while `f` runs). `None` if the world has no such extension of type `T`.
+    pub fn with_extension<T: 'static, R>(
+        &mut self,
+        key: &str,
+        f: impl FnOnce(&mut T, &mut RuntimeState) -> R,
+    ) -> Option<R> {
+        let (key, mut slot) = self.extensions.remove(key)?;
+        let result = (*slot)
+            .as_any_mut()
+            .downcast_mut::<T>()
+            .map(|value| f(value, self));
+        self.extensions.restore(key, slot);
+        result
+    }
+    /// Whether this world has extension `key` (whatever its type).
+    pub fn has_extension(&self, key: &str) -> bool {
+        self.extensions.contains(key)
+    }
     /// Sets or clears the explicit scene list. The last ID in each exclusive group wins.
     pub fn set_active_scenes(&mut self, ids: Option<&[String]>) -> Result<()> {
         self.update_active_scenes(ids, true)
@@ -491,7 +518,7 @@ impl RuntimeState {
             queued_call_stats: QueuedCallStats::default(),
             events,
             contexts: None,
-            combat: None,
+            extensions: Default::default(),
             disabled_entities: BTreeSet::new(),
             control_suppression: vec![0; compiled.len()],
             scene_active_override: None,
@@ -691,13 +718,18 @@ pub trait RuntimeSystem: Any + Send {
     }
     fn step(&mut self, state: &mut RuntimeState, input: &ActionMap);
     fn finish_step(&mut self, _state: &mut RuntimeState) {}
-    fn combat_bodies(&self) -> Vec<axiom_combat::Body> {
-        vec![]
+    /// Once, after every system of a built world exists (before its first tick), in
+    /// schedule order. Contribute static data to extensions here.
+    fn world_ready(&mut self, _state: &mut RuntimeState) -> Result<()> {
+        Ok(())
     }
-    fn combat_obstacles(&self) -> Vec<axiom_combat::Rect> {
-        vec![]
-    }
-    fn combat_commit(&mut self, _state: &mut RuntimeState) {}
+    /// Every tick before any `step` (after the extensions' own begin hooks), in schedule
+    /// order; also when a world is built or adopted. Contribute per-tick snapshots here.
+    fn begin_tick(&mut self, _state: &mut RuntimeState) {}
+    /// Every tick after every system's `step`.
+    fn resolve_tick(&mut self, _state: &mut RuntimeState) {}
+    /// Every tick after every system's `resolve_tick` (and before event delivery).
+    fn commit_tick(&mut self, _state: &mut RuntimeState) {}
     fn input_lost(&mut self) {}
     /// Delivers this system's share of a pending cross-package event batch. Delivery is a
     /// transaction over `state` only: every consumer works on one staging copy, which is
@@ -801,6 +833,8 @@ pub struct RuntimeRegistry {
     pub plugins: Vec<String>,
     /// Installed plugin versions by id (requirements are checked against these).
     pub plugin_versions: BTreeMap<String, String>,
+    /// Declared runtime extensions by key (`crate::extension`).
+    pub extensions: BTreeMap<String, crate::extension::ExtensionSpec>,
 }
 fn plugins_topic() -> Value {
     serde_json::json!({
@@ -903,6 +937,9 @@ fn registry_entries(r: &RuntimeRegistry) -> BTreeMap<(&'static str, String), Str
     }
     for (id, system) in &a.movers {
         put("mover", id, system.clone());
+    }
+    for (id, spec) in &r.extensions {
+        put("extension", id, spec.fingerprint());
     }
     out
 }
@@ -1014,6 +1051,7 @@ impl RuntimeRegistry {
                     "event_consumer" => "event_consumers",
                     "resource_merger" => "resource_mergers",
                     "migration" => "migrations",
+                    "extension" => "extensions",
                     other => other,
                 };
                 provides.entry(kind).or_default().push(key);
@@ -1277,7 +1315,13 @@ impl RuntimeRegistry {
             ]),
             plugins: Vec::new(),
             plugin_versions: BTreeMap::new(),
+            extensions: BTreeMap::new(),
         }
+    }
+    /// Declares extension `key` (see `crate::extension`). Installing a plugin that
+    /// replaces an installed extension is refused.
+    pub fn extension(&mut self, key: impl Into<String>, spec: crate::extension::ExtensionSpec) {
+        self.extensions.insert(key.into(), spec);
     }
 }
 /// Plugin ids follow the same rule as packaged game ids (they appear in `game.json`).
@@ -1363,7 +1407,7 @@ pub struct BuildTimings {
     pub compile_ms: f64,
     /// CPU shader library validation (`shader::Prepared::from_world`); no GPU work.
     pub shader_library_ms: f64,
-    /// Native system factories, combat/binding setup.
+    /// Native system factories, runtime extensions and binding setup.
     pub systems_ms: f64,
     pub total_ms: f64,
 }
@@ -2313,6 +2357,17 @@ impl WorldRuntime {
                 "system {id} does not implement checkpoints"
             );
         }
+        for key in self.state.extensions.keys() {
+            let policy = self
+                .registry
+                .extensions
+                .get(key)
+                .map(|spec| spec.checkpoint);
+            ensure!(
+                policy != Some(crate::extension::ExtensionCheckpoint::Refused),
+                "runtime extension {key} does not implement checkpoints"
+            );
+        }
         Ok(())
     }
     /// Saving needs every system's transient state to be saveable now (`checkpoint_ready`).
@@ -2450,7 +2505,11 @@ impl WorldRuntime {
         };
         let mut state = RuntimeState::new(compiled, registry.authoring.clone(), first_generation);
         state.contexts = crate::input::Contexts::new(world)?;
-        state.combat = crate::combat::Combat::new(world)?;
+        for (key, spec) in &registry.extensions {
+            if let Some(extension) = (spec.create)(world)? {
+                state.extensions.insert(key, extension);
+            }
+        }
         state.revision = rev;
         if let Some(previous) = replacing.filter(|r| r.world == state.compiled.source.id) {
             // Same world: the handles `transfer_state` carries over, set before the factories.
@@ -2477,24 +2536,11 @@ impl WorldRuntime {
             systems.push((d.id, system));
         }
         crate::bound_ui::prepare_assets(state.gameplay.as_mut())?;
-        if let Some(combat) = &mut state.combat {
-            for (_, system) in &systems {
-                combat
-                    .scene
-                    .config
-                    .obstacles
-                    .extend(system.combat_obstacles());
-            }
-            combat.scene.config.validate()?;
+        for (_, system) in &mut systems {
+            system.world_ready(&mut state)?;
         }
-        if state.combat.is_some() {
-            for (_, system) in &systems {
-                crate::combat::snapshot(&mut state, system.combat_bodies());
-            }
-        }
-        if let Some(combat) = &state.combat {
-            combat.scene.validate()?;
-        }
+        begin_tick(&registry.extensions, &mut state, &mut systems);
+        extensions_ready(&registry.extensions, &mut state)?;
         let event_bindings: EventBindings = if world_has_bindings(&state) {
             state.compiled.source.resource("runtime.bindings")?
         } else {
@@ -2649,17 +2695,12 @@ impl WorldRuntime {
             } else {
                 self.transfer_state(&mut next)?;
             }
-            if let Some(combat) = &mut next.state.combat {
-                combat.scene.bodies.clear();
-            }
-            if next.state.combat.is_some() {
-                for (_, system) in &next.systems {
-                    crate::combat::snapshot(&mut next.state, system.combat_bodies());
-                }
-            }
-            if let Some(combat) = &next.state.combat {
-                combat.scene.validate()?;
-            }
+            begin_tick(
+                &next.registry.extensions,
+                &mut next.state,
+                &mut next.systems,
+            );
+            extensions_ready(&next.registry.extensions, &mut next.state)?;
             next.state.validate()?;
             let transfer_ms = ms(transfer);
             let phase = std::time::Instant::now();
@@ -2682,7 +2723,7 @@ impl WorldRuntime {
     }
     /// Carries simulation state from this runtime into `next`, a replacement for a new
     /// revision of the same world: tick, random stream, pending events, entity handles and
-    /// live values (matched by entity ID), custom columns, native system state, combat,
+    /// live values (matched by entity ID), custom columns, native system state, runtime extensions (by their transfer hooks),
     /// event batches and input contexts.
     fn transfer_state(&self, next: &mut Self) -> Result<()> {
         {
@@ -2859,20 +2900,12 @@ impl WorldRuntime {
                     next.state.control_suppression[slot] = self.state.control_suppression[old];
                 }
             }
-            // Combat events whose damage already committed wait for bus room; they may only
-            // move into the same contract graph (as `Events::transfer` requires of a pending
-            // batch), never be dropped by a reload.
-            if let Some(old) = &self.state.combat {
-                let queued = old.queued_events();
-                ensure!(
-                    queued == 0
-                        || (next.state.combat.is_some()
-                            && next.state.events.same_contract(&self.state.events)),
-                    "{queued} queued combat events require the same contract graph and combat.session; repair the consumer before changing contracts"
-                );
-            }
-            if let (Some(old), Some(new)) = (&self.state.combat, &mut next.state.combat) {
-                new.inherit(old);
+            // Extension state the old world had (e.g. committed combat events waiting for bus
+            // room) moves by its owner's rules, before the event bus itself.
+            for (key, spec) in &self.registry.extensions {
+                if let Some(transfer) = spec.transfer.filter(|_| self.state.has_extension(key)) {
+                    transfer(&self.state, &mut next.state)?;
+                }
             }
             next.state.events.transfer(&self.state.events)?;
             if let (Some(previous), Some(contexts)) =
@@ -2896,14 +2929,11 @@ impl WorldRuntime {
             return;
         }
         self.state.tick += 1;
-        if let Some(combat) = &mut self.state.combat {
-            combat.scene.bodies.clear();
-        }
-        if self.state.combat.is_some() {
-            for (_, system) in &self.systems {
-                crate::combat::snapshot(&mut self.state, system.combat_bodies());
-            }
-        }
+        begin_tick(
+            &self.registry.extensions,
+            &mut self.state,
+            &mut self.systems,
+        );
         if let Some(contexts) = &mut self.state.contexts {
             contexts.step(input.pressed("context.next"));
         }
@@ -2928,9 +2958,11 @@ impl WorldRuntime {
                 None => system.step(&mut self.state, input),
             }
         }
-        crate::combat::resolve(&mut self.state);
         for (_, system) in &mut self.systems {
-            system.combat_commit(&mut self.state);
+            system.resolve_tick(&mut self.state);
+        }
+        for (_, system) in &mut self.systems {
+            system.commit_tick(&mut self.state);
         }
         let routed = |state: &RuntimeState, systems: &[(String, Box<dyn RuntimeSystem>)]| {
             systems
@@ -3651,8 +3683,10 @@ impl WorldRuntime {
     }
     pub fn observation(&self) -> Observation {
         let mut metrics = BTreeMap::new();
-        if let Some(combat) = &self.state.combat {
-            metrics.insert("combat".into(), combat.observation());
+        for (key, spec) in &self.registry.extensions {
+            if let Some(value) = spec.observe.and_then(|observe| observe(&self.state)) {
+                metrics.insert(key.clone(), value);
+            }
         }
         if let Some(contexts) = &self.state.contexts {
             metrics.insert("input".into(), contexts.observation());
@@ -3806,6 +3840,33 @@ fn remap_scene_flags(
     Some(out)
 }
 
+/// The begin hooks of every present extension, then every system's `begin_tick`.
+fn begin_tick(
+    specs: &BTreeMap<String, crate::extension::ExtensionSpec>,
+    state: &mut RuntimeState,
+    systems: &mut [(String, Box<dyn RuntimeSystem>)],
+) {
+    for (key, spec) in specs {
+        if let Some(hook) = spec.begin_tick.filter(|_| state.has_extension(key)) {
+            hook(state);
+        }
+    }
+    for (_, system) in systems {
+        system.begin_tick(state);
+    }
+}
+/// The `ready` checks of every present extension.
+fn extensions_ready(
+    specs: &BTreeMap<String, crate::extension::ExtensionSpec>,
+    state: &mut RuntimeState,
+) -> Result<()> {
+    for (key, spec) in specs {
+        if let Some(ready) = spec.ready.filter(|_| state.has_extension(key)) {
+            ready(state)?;
+        }
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod generation_tests {
     use super::*;

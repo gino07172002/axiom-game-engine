@@ -18,6 +18,7 @@ pub mod checkpoint;
 pub mod combat;
 mod editor;
 pub mod events;
+pub mod extension;
 pub mod facing;
 pub mod fps;
 pub mod fsm;

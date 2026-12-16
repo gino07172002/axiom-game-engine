@@ -75,3 +75,31 @@
 - FPS/RTS/Action/Combat 仍在 runtime(M3)。
 - `axiom_runtime::register_transitional_gameplay` 是公開函式(doc hidden),M3 結束後移除。
 - **effects smoke 的間歇性失敗,原因不明**:M2 前兩次完整執行都卡在最後的 live helper(`play --smoke-frames 900` 在 60 秒內沒有結束,stdout/stderr 都是空的)。第一次執行時外部 fixture 正在同時建置,第二次執行時機器沒有其他建置。之後 M2 再跑 7 次都通過(包括與 M0 交錯的 3 次;沒有加輪詢、等待條件與原腳本相同),M0 跑 4 次都通過;程序結束時間 M2 16–18 秒、M0 16–19 秒。沒能重現,所以無法認定是 M2 回歸,也無法排除。若再發生,`effects-smoke-test.ps1` 應在逾時時先 observe 一次,記下 tick/fps/activation 再結束程序。失敗的那次留在 `artifacts/effects-20261216-220654-623`。
+
+## M3a 通用 tick hook 與 extension 槽(ADR-SEP-03)
+
+**做了什麼**
+
+- 新模組 `axiom_runtime::extension`:外掛以 `RuntimeRegistry::extension(key, ExtensionSpec)` 宣告具名 extension。`ExtensionSpec` 包含 `create(&World)`(world 需要時才建立)、checkpoint 政策(目前只有 `Refused`:存在時拒絕 checkpoint,不會默默丟掉),以及可選的 `begin_tick`/`ready`/`transfer`/`observe` hook。狀態放在 `RuntimeState` 的 extension 槽,只能以 key 加型別取得(`extension`、`extension_mut`、`with_extension`、`has_extension`),沒有只靠型別的查找。`with_extension` 會把槽暫時移出,讓 hook 同時拿到自己的狀態與其餘 state,不配置記憶體。
+- `RuntimeSystem` 移除 `combat_bodies`/`combat_obstacles`/`combat_commit`,新增通用的 `world_ready`、`begin_tick`、`resolve_tick`、`commit_tick`。`RuntimeState.combat` 欄位移除。build、adopt、step、observe、checkpoint 只呼叫通用 hook。
+- Combat 改用這套機制:extension `combat`(`combat::KEY`,存取用 `combat::combat`/`combat_mut`),`begin_tick` 清空 bodies,`ready` 驗證 config 與 scene,`transfer` 負責 hot reload 時的事件 backlog 檢查與計數繼承,`observe` 提供 `/metrics/combat`。`CombatSystem::resolve_tick` 結算傷害。Action、RTS 在 `world_ready` 提供靜態障礙物,在 `begin_tick` 提供 body snapshot,在 `commit_tick` 套用結果。
+- 新測試 `tests/extensions.rs`:用一個與戰鬥無關的外掛驗證 hook 順序、沒有 capability 時不建立槽、checkpoint 拒絕、hot reload 經由 owner 的 transfer 搬移狀態、外掛不能取代已安裝的 extension。
+
+**驗證**
+
+| 指令 | 結果 |
+|---|---|
+| fmt、clippy `-D warnings` | 乾淨 |
+| `cargo test --workspace --no-fail-fast` | 101 個 binary,**1354 / 0 / 7**(多出 5 個 extension 測試) |
+| golden(`target/engine-sep/m3/axiom-m3a.exe`)對照 M0 | 21 個 case,0 差異 |
+| `scripts/combat-smoke-test.ps1` | PASS(`artifacts/combat-20261216-235655-995`),support.png 已檢查:聯合結局,英雄 HP 264/300 |
+
+**決策**
+
+- 錯誤訊息與排序保持原樣:combat 的 config 驗證原本在 snapshot 之前,現在在 snapshot 之後的 `ready` 執行。只有 config 與 scene 同時無效時,先報哪一個才會不同。
+- extension 的 `transfer` 只在同一個 world 的 reload 執行,和原本 combat 的行為相同。
+
+**未完成**
+
+- combat、fps、rts、action 的程式碼仍在 `axiom-runtime`(下一步搬到外掛 crate,DEP-04)。
+- COM-03(跨外掛事件回滾)尚未補專門證據;SDK-04 的事件發佈與服務缺失行為仍待補。

@@ -579,7 +579,7 @@ impl RuntimeSystem for RtsSystem {
             );
         }
         self.sim
-            .set_combat(state.combat.as_ref().map(|c| c.scene.clone()));
+            .set_combat(crate::combat::combat(state).map(|c| c.scene.clone()));
         let result = self.call(action, args);
         if result.is_ok() {
             self.sync(state);
@@ -588,7 +588,7 @@ impl RuntimeSystem for RtsSystem {
     }
     fn step(&mut self, state: &mut RuntimeState, input: &ActionMap) {
         self.sim
-            .set_combat(state.combat.as_ref().map(|c| c.scene.clone()));
+            .set_combat(crate::combat::combat(state).map(|c| c.scene.clone()));
         let delivered = self.sim.stats.delivered;
         let production_backup = self
             .sim
@@ -671,20 +671,21 @@ impl RuntimeSystem for RtsSystem {
                 }
             }
         }
-        if state.combat.is_some() {
+        if state.has_extension(crate::combat::KEY) {
             crate::combat::snapshot(state, self.sim.combat_bodies());
             crate::combat::submit(state, std::mem::take(&mut self.sim.hits));
         }
         self.sync(state);
     }
-    fn combat_bodies(&self) -> Vec<axiom_combat::Body> {
-        self.sim.combat_bodies()
+    fn begin_tick(&mut self, state: &mut RuntimeState) {
+        if state.has_extension(crate::combat::KEY) {
+            crate::combat::snapshot(state, self.sim.combat_bodies());
+        }
     }
-    fn combat_obstacles(&self) -> Vec<axiom_combat::Rect> {
-        let grid = &self.sim.session.grid;
-        grid.blocked
-            .iter()
-            .map(|c| {
+    fn world_ready(&mut self, state: &mut RuntimeState) -> Result<()> {
+        if let Some(combat) = crate::combat::combat_mut(state) {
+            let grid = &self.sim.session.grid;
+            let obstacles = grid.blocked.iter().map(|c| {
                 let min = [
                     grid.origin[0] + c[0] as f32 * grid.cell_size,
                     grid.origin[1] + c[1] as f32 * grid.cell_size,
@@ -693,11 +694,13 @@ impl RuntimeSystem for RtsSystem {
                     min,
                     max: [min[0] + grid.cell_size, min[1] + grid.cell_size],
                 }
-            })
-            .collect()
+            });
+            combat.scene.config.obstacles.extend(obstacles);
+        }
+        Ok(())
     }
-    fn combat_commit(&mut self, state: &mut RuntimeState) {
-        if let Some(combat) = &state.combat {
+    fn commit_tick(&mut self, state: &mut RuntimeState) {
+        if let Some(combat) = crate::combat::combat(state) {
             self.sim.commit_combat(&combat.scene, &combat.receipts);
             self.sync(state);
         }
@@ -733,7 +736,7 @@ impl RuntimeSystem for RtsSystem {
     }
     fn screen_pointer(&mut self, state: &mut RuntimeState, pointer: &ScreenPointer) -> Result<()> {
         self.sim
-            .set_combat(state.combat.as_ref().map(|c| c.scene.clone()));
+            .set_combat(crate::combat::combat(state).map(|c| c.scene.clone()));
         if pointer.kind == PointerKind::Move {
             // Off the terrain too: a run of moves must end where the last one is.
             if let Some(drag) = &mut self.drag {

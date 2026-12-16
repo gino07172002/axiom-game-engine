@@ -1,0 +1,161 @@
+//! Named runtime extension slots and their tick hooks (engine separation ADR-SEP-03).
+//!
+//! A plugin that owns simulation state shared by several systems (combat's collision scene,
+//! for example) declares an extension with [`RuntimeRegistry::extension`]: a key, a
+//! constructor from the world, a checkpoint policy and optional hooks. The runtime creates
+//! the state when a world is built, keeps it in [`RuntimeState`] under that key, clones it
+//! with the state, and calls the hooks at fixed points of the tick:
+//!
+//! 1. `begin_tick` of every present extension, then [`RuntimeSystem::begin_tick`] of every
+//!    system in schedule order (systems contribute to the extension here);
+//! 2. every system's `step`;
+//! 3. every system's [`RuntimeSystem::resolve_tick`], then every system's
+//!    [`RuntimeSystem::commit_tick`];
+//! 4. event delivery and `finish_step`.
+//!
+//! Building a world runs [`RuntimeSystem::world_ready`] once, then the begin hooks, then the
+//! extension's `ready` check; adopting a hot-reloaded world runs `transfer` for every
+//! extension the old state had, then the begin hooks and `ready` again.
+//!
+//! Systems reach the state only by key and type ([`RuntimeState::extension`]); there is no
+//! lookup by type alone.
+//!
+//! [`RuntimeRegistry::extension`]: crate::world::RuntimeRegistry::extension
+//! [`RuntimeSystem::begin_tick`]: crate::world::RuntimeSystem::begin_tick
+//! [`RuntimeSystem::resolve_tick`]: crate::world::RuntimeSystem::resolve_tick
+//! [`RuntimeSystem::commit_tick`]: crate::world::RuntimeSystem::commit_tick
+//! [`RuntimeSystem::world_ready`]: crate::world::RuntimeSystem::world_ready
+//! [`RuntimeState::extension`]: crate::world::RuntimeState::extension
+use crate::world::RuntimeState;
+use anyhow::Result;
+use axiom_core::World;
+use serde_json::Value;
+use std::{any::Any, collections::BTreeMap};
+
+/// State kept in an extension slot: any `Clone + Send + Sync` type.
+pub trait ExtensionState: Any + Send + Sync {
+    fn clone_state(&self) -> Box<dyn ExtensionState>;
+    fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+}
+impl<T: Any + Clone + Send + Sync> ExtensionState for T {
+    fn clone_state(&self) -> Box<dyn ExtensionState> {
+        Box::new(self.clone())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// What a checkpoint does with an extension's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionCheckpoint {
+    /// The state is not saved: a checkpoint is refused while the extension is present, so
+    /// its state is never dropped silently.
+    Refused,
+}
+
+/// Hooks receive the whole runtime state; the extension's own state is in its slot.
+pub type ExtensionCreate = fn(&World) -> Result<Option<Box<dyn ExtensionState>>>;
+pub type ExtensionHook = fn(&mut RuntimeState);
+pub type ExtensionCheck = fn(&mut RuntimeState) -> Result<()>;
+/// `(old state, next state)` on hot reload; `next` may not have the extension.
+pub type ExtensionTransfer = fn(&RuntimeState, &mut RuntimeState) -> Result<()>;
+pub type ExtensionObserve = fn(&RuntimeState) -> Option<Value>;
+
+/// A declared extension (see the module documentation for when each hook runs).
+#[derive(Clone, Copy)]
+pub struct ExtensionSpec {
+    pub create: ExtensionCreate,
+    pub checkpoint: ExtensionCheckpoint,
+    /// Before the systems' `begin_tick`, every tick and when a world becomes ready.
+    pub begin_tick: Option<ExtensionHook>,
+    /// After `world_ready` and the begin hooks of a built or adopted world.
+    pub ready: Option<ExtensionCheck>,
+    /// When a world replaces one that had this extension (hot reload).
+    pub transfer: Option<ExtensionTransfer>,
+    /// Shown in `observe` under `metrics.<key>`.
+    pub observe: Option<ExtensionObserve>,
+}
+impl ExtensionSpec {
+    pub fn new(create: ExtensionCreate, checkpoint: ExtensionCheckpoint) -> Self {
+        Self {
+            create,
+            checkpoint,
+            begin_tick: None,
+            ready: None,
+            transfer: None,
+            observe: None,
+        }
+    }
+    pub fn begin_tick(mut self, hook: ExtensionHook) -> Self {
+        self.begin_tick = Some(hook);
+        self
+    }
+    pub fn ready(mut self, hook: ExtensionCheck) -> Self {
+        self.ready = Some(hook);
+        self
+    }
+    pub fn transfer(mut self, hook: ExtensionTransfer) -> Self {
+        self.transfer = Some(hook);
+        self
+    }
+    pub fn observe(mut self, hook: ExtensionObserve) -> Self {
+        self.observe = Some(hook);
+        self
+    }
+    /// Function addresses, compared when a plugin is added (an installed extension may not
+    /// be replaced).
+    pub(crate) fn fingerprint(&self) -> String {
+        format!(
+            "{:x}|{:?}|{:x}|{:x}|{:x}|{:x}",
+            self.create as usize,
+            self.checkpoint,
+            self.begin_tick.map_or(0, |f| f as usize),
+            self.ready.map_or(0, |f| f as usize),
+            self.transfer.map_or(0, |f| f as usize),
+            self.observe.map_or(0, |f| f as usize),
+        )
+    }
+}
+
+/// The extension slots of one runtime state.
+#[derive(Default)]
+pub struct Extensions(BTreeMap<String, Box<dyn ExtensionState>>);
+impl Clone for Extensions {
+    fn clone(&self) -> Self {
+        Self(
+            self.0
+                .iter()
+                .map(|(k, v)| (k.clone(), (**v).clone_state()))
+                .collect(),
+        )
+    }
+}
+impl Extensions {
+    pub(crate) fn insert(&mut self, key: &str, state: Box<dyn ExtensionState>) {
+        self.0.insert(key.to_owned(), state);
+    }
+    pub fn contains(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+    /// Takes a slot out (with its key, so putting it back does not allocate).
+    pub(crate) fn remove(&mut self, key: &str) -> Option<(String, Box<dyn ExtensionState>)> {
+        self.0.remove_entry(key)
+    }
+    pub(crate) fn restore(&mut self, key: String, state: Box<dyn ExtensionState>) {
+        self.0.insert(key, state);
+    }
+    pub(crate) fn get<T: 'static>(&self, key: &str) -> Option<&T> {
+        (**self.0.get(key)?).as_any().downcast_ref()
+    }
+    pub(crate) fn get_mut<T: 'static>(&mut self, key: &str) -> Option<&mut T> {
+        (**self.0.get_mut(key)?).as_any_mut().downcast_mut()
+    }
+}

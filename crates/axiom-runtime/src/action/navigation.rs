@@ -213,7 +213,7 @@ impl Navigation {
 
     fn placement(&self, sim: &Simulation, state: &RuntimeState) -> Option<(Vec2, f32)> {
         let scenes = self.active_scenes;
-        let combat = state.combat.as_ref().map(|combat| &combat.scene);
+        let combat = crate::combat::combat(state).map(|combat| &combat.scene);
         let hero = &sim.actors[sim.hero];
         let current = hero.position;
         let radius = hero.def.radius;

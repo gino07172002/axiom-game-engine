@@ -102,7 +102,7 @@ fn hero_and_squad_share_guard_health_and_death_without_duplicate_events() {
     call(&mut r, "action", "lock", json!({}));
     call(&mut r, "action", "attack", json!({}));
     step(&mut r, 40);
-    let scene = &r.state.combat.as_ref().unwrap().scene;
+    let scene = &axiom_runtime::combat::combat(&r.state).unwrap().scene;
     assert_eq!(scene.bodies["enemy/guard"].health, hp(&r, "enemy/guard"));
     assert!(hp(&r, "enemy/guard") < 52.0);
     let recent = r.observation().metrics["combat"]["recent"]
@@ -141,7 +141,7 @@ fn hit_burst_beyond_the_event_queue_defers_events_instead_of_freezing() {
     };
     let start = published(&r);
     let burst_tick = r.state.tick + 1;
-    let combat = r.state.combat.as_mut().unwrap();
+    let combat = axiom_runtime::combat::combat_mut(&mut r.state).unwrap();
     let hit = combat
         .scene
         .attempt("hero", "enemy/guard", 0.1, 5.0, None)
@@ -184,7 +184,7 @@ fn a_reload_that_changes_the_combat_contract_waits_for_the_event_backlog() {
                 .unwrap()
         };
         let start = published(&r);
-        let combat = r.state.combat.as_mut().unwrap();
+        let combat = axiom_runtime::combat::combat_mut(&mut r.state).unwrap();
         let hit = combat
             .scene
             .attempt("hero", "enemy/guard", 0.1, 5.0, None)
@@ -238,7 +238,7 @@ fn moving_controllers_cannot_cross_each_others_live_bodies() {
         r.step(&ActionMap([("move_z".into(), 1.0)].into()));
         r.assert_valid().unwrap();
     }
-    let scene = &r.state.combat.as_ref().unwrap().scene;
+    let scene = &axiom_runtime::combat::combat(&r.state).unwrap().scene;
     assert!(scene.bodies["hero"].position.y > -0.5);
     call(
         &mut r,
@@ -249,7 +249,7 @@ fn moving_controllers_cannot_cross_each_others_live_bodies() {
     for _ in 0..240 {
         r.step(&ActionMap::default());
         r.assert_valid().unwrap();
-        let scene = &r.state.combat.as_ref().unwrap().scene;
+        let scene = &axiom_runtime::combat::combat(&r.state).unwrap().scene;
         let (a, b) = (&scene.bodies["hero"], &scene.bodies["squad/soldier/4"]);
         assert!(a.position.distance(b.position) + 0.001 >= a.radius + b.radius);
     }
@@ -271,7 +271,7 @@ fn production_avoids_foreign_bodies_and_keeps_generated_handles_on_reload() {
         r.observation().metrics["rts"]["summary"]["stats"]["produced"],
         2
     );
-    let scene = &r.state.combat.as_ref().unwrap().scene;
+    let scene = &axiom_runtime::combat::combat(&r.state).unwrap().scene;
     scene.validate().unwrap();
     assert_ne!(
         scene.bodies["produced/0/1"].position,
@@ -281,7 +281,11 @@ fn production_avoids_foreign_bodies_and_keeps_generated_handles_on_reload() {
     w.title = "Keep combat handles".into();
     r.reconcile(w, 2).unwrap();
     assert_eq!(
-        r.state.combat.as_ref().unwrap().scene.bodies["produced/0/1"].handle,
+        axiom_runtime::combat::combat(&r.state)
+            .unwrap()
+            .scene
+            .bodies["produced/0/1"]
+            .handle,
         handle
     );
 }
@@ -413,7 +417,11 @@ fn m3a_p2_decorative_switch_leaves_a_defeated_hero_under_an_rts_unit() {
         step(&mut r, 1);
     }
     assert_eq!(hp(&r, "hero"), 0.0);
-    let hero = r.state.combat.as_ref().unwrap().scene.bodies["hero"].position;
+    let hero = axiom_runtime::combat::combat(&r.state)
+        .unwrap()
+        .scene
+        .bodies["hero"]
+        .position;
     call(
         &mut r,
         "rts",
@@ -421,7 +429,7 @@ fn m3a_p2_decorative_switch_leaves_a_defeated_hero_under_an_rts_unit() {
         json!({"units":["squad/soldier/4"], "destination":hero.to_array()}),
     );
     step(&mut r, 240);
-    let combat = &r.state.combat.as_ref().unwrap().scene;
+    let combat = &axiom_runtime::combat::combat(&r.state).unwrap().scene;
     let soldier = &combat.bodies["squad/soldier/4"];
     assert!(soldier.alive());
     assert!(
@@ -439,7 +447,11 @@ fn m3a_p2_decorative_switch_leaves_a_defeated_hero_under_an_rts_unit() {
 
     assert!(r.state.compiled.enabled[slot]);
     assert_eq!(
-        r.state.combat.as_ref().unwrap().scene.bodies["hero"].position,
+        axiom_runtime::combat::combat(&r.state)
+            .unwrap()
+            .scene
+            .bodies["hero"]
+            .position,
         hero
     );
     assert_eq!(

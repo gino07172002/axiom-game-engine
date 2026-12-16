@@ -15,6 +15,8 @@ use std::{
 /// Combat events waiting for room on the cross-package event bus (bounded FIFO).
 /// Two full 4096-hit batches' worth: one batch always fits once the backlog drains.
 pub const MAX_OUTBOX: usize = 8192;
+/// Extension key of the shared combat state (`RuntimeState::extension::<Combat>(KEY)`).
+pub const KEY: &str = "combat";
 type Queued = (&'static str, u64, BTreeMap<String, Scalar>);
 #[derive(Clone)]
 pub struct Combat {
@@ -92,8 +94,19 @@ impl Combat {
         self.rejected = old.rejected;
     }
 }
+/// The combat state of this world (`None` without `combat.session`).
+pub fn combat(state: &RuntimeState) -> Option<&Combat> {
+    state.extension(KEY)
+}
+pub fn combat_mut(state: &mut RuntimeState) -> Option<&mut Combat> {
+    state.extension_mut(KEY)
+}
 pub fn snapshot(state: &mut RuntimeState, bodies: Vec<Body>) {
-    if let Some(combat) = &mut state.combat {
+    if !state.has_extension(KEY) {
+        return;
+    }
+    {
+        let mut kept = Vec::with_capacity(bodies.len());
         for mut b in bodies {
             if let Some(&slot) = state.compiled.indices.get(&b.handle.id) {
                 if !state.compiled.enabled[slot] && b.alive() {
@@ -103,8 +116,13 @@ pub fn snapshot(state: &mut RuntimeState, bodies: Vec<Body>) {
                     b.max_health = h.max;
                 }
             }
-            combat.snapshot(b, &state.ids, &state.compiled.indices);
+            kept.push(b);
         }
+        state.with_extension(KEY, |combat: &mut Combat, state| {
+            for b in kept {
+                combat.snapshot(b, &state.ids, &state.compiled.indices);
+            }
+        });
     }
 }
 /// Delivers queued combat events in FIFO order, as many as the event bus accepts this tick.
@@ -123,9 +141,9 @@ fn flush(combat: &mut Combat, events: &mut crate::events::Events) {
     }
 }
 pub fn resolve(state: &mut RuntimeState) {
-    let Some(combat) = &mut state.combat else {
-        return;
-    };
+    state.with_extension(KEY, resolve_into);
+}
+fn resolve_into(combat: &mut Combat, state: &mut RuntimeState) {
     // Events left from an earlier burst go first, keeping their tick and order.
     flush(combat, &mut state.events);
     let hits = std::mem::take(&mut combat.pending);
@@ -193,7 +211,7 @@ pub fn resolve(state: &mut RuntimeState) {
     flush(combat, &mut state.events);
 }
 pub fn submit(state: &mut RuntimeState, hits: Vec<Hit>) {
-    if let Some(combat) = &mut state.combat {
+    if let Some(combat) = combat_mut(state) {
         if let Err(error) = combat.submit(hits) {
             state.events.fault = Some(error_response(&error));
         }
@@ -205,6 +223,10 @@ impl RuntimeSystem for CombatSystem {
         self
     }
     fn step(&mut self, _state: &mut RuntimeState, _input: &ActionMap) {}
+    /// Damage commits once, after every controller moved and submitted its hits.
+    fn resolve_tick(&mut self, state: &mut RuntimeState) {
+        resolve(state);
+    }
     fn command(
         &mut self,
         state: &mut RuntimeState,
@@ -219,7 +241,7 @@ impl RuntimeSystem for CombatSystem {
             ensure!(action == "inspect", "unknown combat action");
             let ids: Vec<String> = serde_json::from_value(args["ids"].clone())?;
             ensure!(ids.len() <= 128, "combat inspection budget exceeded");
-            let combat = state.combat.as_ref().context("combat not active")?;
+            let combat = combat(state).context("combat not active")?;
             let bodies = ids
                 .iter()
                 .map(|id| {
@@ -234,7 +256,53 @@ impl RuntimeSystem for CombatSystem {
         })())
     }
 }
+fn create(world: &World) -> Result<Option<Box<dyn crate::extension::ExtensionState>>> {
+    Ok(Combat::new(world)?.map(|c| Box::new(c) as Box<dyn crate::extension::ExtensionState>))
+}
+/// Bodies are snapshotted afresh every tick by the controllers' `begin_tick`.
+fn clear_bodies(state: &mut RuntimeState) {
+    if let Some(combat) = combat_mut(state) {
+        combat.scene.bodies.clear();
+    }
+}
+/// After the controllers' `world_ready` (static obstacles) and first snapshot.
+fn ready(state: &mut RuntimeState) -> Result<()> {
+    let combat = combat(state).context("combat not active")?;
+    combat.scene.config.validate()?;
+    combat.scene.validate()
+}
+/// Combat events whose damage already committed wait for bus room; they may only move into
+/// the same contract graph (as `Events::transfer` requires of a pending batch), never be
+/// dropped by a reload.
+fn transfer(old: &RuntimeState, next: &mut RuntimeState) -> Result<()> {
+    let Some(previous) = combat(old) else {
+        return Ok(());
+    };
+    let queued = previous.queued_events();
+    ensure!(
+        queued == 0 || (next.has_extension(KEY) && next.events.same_contract(&old.events)),
+        "{queued} queued combat events require the same contract graph and combat.session; repair the consumer before changing contracts"
+    );
+    if let Some(new) = combat_mut(next) {
+        new.inherit(previous);
+    }
+    Ok(())
+}
+fn observe(state: &RuntimeState) -> Option<Value> {
+    combat(state).map(Combat::observation)
+}
 pub fn register(r: &mut RuntimeRegistry) {
+    r.extension(
+        KEY,
+        crate::extension::ExtensionSpec::new(
+            create,
+            crate::extension::ExtensionCheckpoint::Refused,
+        )
+        .begin_tick(clear_bodies)
+        .ready(ready)
+        .transfer(transfer)
+        .observe(observe),
+    );
     r.authoring.capabilities.insert("combat".into(), 1);
     r.authoring.resource("combat.session","combat",json!({"bounds":"{min:[x,z],max:[x,z]}","obstacles":"up to 2048 axis-aligned rectangles", "policy":"solid discs; hostile factions only; shared XZ world space"}),|v|serde_json::from_value::<Config>(v.clone())?.validate());
     r.authoring.systems.insert(

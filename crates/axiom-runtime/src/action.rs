@@ -516,7 +516,7 @@ impl RuntimeSystem for ActionSystem {
         }
     }
     fn step(&mut self, state: &mut RuntimeState, input: &ActionMap) {
-        self.sim.combat = state.combat.as_ref().map(|c| c.scene.clone());
+        self.sim.combat = crate::combat::combat(state).map(|c| c.scene.clone());
         // Scene switches (commands, rules, reloads) reach collision at the next fixed step;
         // they are never refused. Switches that do not change scoped blockers or floors leave
         // the hero alone.
@@ -526,7 +526,7 @@ impl RuntimeSystem for ActionSystem {
             .as_mut()
             .is_some_and(|nav| nav.update_scenes(&mut self.sim, state, scenes))
         {
-            if let Some(combat) = &mut state.combat {
+            if let Some(combat) = crate::combat::combat_mut(state) {
                 let hero = &self.sim.actors[self.sim.hero];
                 combat.scene.set_position(&hero.id, hero.position);
             }
@@ -552,30 +552,36 @@ impl RuntimeSystem for ActionSystem {
                 }
             },
         );
-        if state.combat.is_some() {
+        if state.has_extension(crate::combat::KEY) {
             crate::combat::snapshot(state, self.sim.combat_bodies());
             crate::combat::submit(state, std::mem::take(&mut self.sim.hits));
         }
         self.sync(state, true);
     }
-    fn combat_bodies(&self) -> Vec<axiom_combat::Body> {
-        self.sim.combat_bodies()
+    fn begin_tick(&mut self, state: &mut RuntimeState) {
+        if state.has_extension(crate::combat::KEY) {
+            crate::combat::snapshot(state, self.sim.combat_bodies());
+        }
     }
-    fn combat_obstacles(&self) -> Vec<axiom_combat::Rect> {
+    fn world_ready(&mut self, state: &mut RuntimeState) -> Result<()> {
         // Shared combat owns a static planar scene. Scoped obstacles are resolved by Action.
-        self.navigation
-            .as_ref()
-            .map_or(&self.sim.session.obstacles, |nav| &nav.obstacles)
-            .iter()
-            .filter(|o| o.is_planar())
-            .map(|o| axiom_combat::Rect {
-                min: o.min,
-                max: o.max,
-            })
-            .collect()
+        if let Some(combat) = crate::combat::combat_mut(state) {
+            let obstacles = self
+                .navigation
+                .as_ref()
+                .map_or(&self.sim.session.obstacles, |nav| &nav.obstacles)
+                .iter()
+                .filter(|o| o.is_planar())
+                .map(|o| axiom_combat::Rect {
+                    min: o.min,
+                    max: o.max,
+                });
+            combat.scene.config.obstacles.extend(obstacles);
+        }
+        Ok(())
     }
-    fn combat_commit(&mut self, state: &mut RuntimeState) {
-        if let Some(combat) = &state.combat {
+    fn commit_tick(&mut self, state: &mut RuntimeState) {
+        if let Some(combat) = crate::combat::combat(state) {
             self.sim.commit_combat(&combat.scene, &combat.receipts);
             self.sync(state, false);
         }
@@ -600,7 +606,7 @@ impl RuntimeSystem for ActionSystem {
                 Ok(json!({"status":"zooming","target_distance":self.zoom_target}))
             })());
         }
-        self.sim.combat = state.combat.as_ref().map(|c| c.scene.clone());
+        self.sim.combat = crate::combat::combat(state).map(|c| c.scene.clone());
         Some((|| {
             let result = match action {
                 "lock" => {
