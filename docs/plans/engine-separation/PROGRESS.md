@@ -176,7 +176,14 @@
 
 **驗證**
 
-(gate 結果待填)
+| 指令 | 結果 |
+|---|---|
+| `cargo test -p axiom-runtime --test lifecycle`(新) | 7/7:stale/偽造 handle 被拒,且不影響重用該 slot 的新 entity;authored entity 被拒;批次失敗時完全不變(重複 ID、NaN、重複 despawn、人口預算 +1);200 次 spawn/despawn 循環後無殘留;重用的 slot 會被重新掃描;hot reload;預算邊界與 free slot 計算 |
+| `cargo test -p axiom-runtime --test save_contract`(新) | 5/5:envelope 與舊版(無 `system_versions`)reader;11 種壞存檔被拒且 runtime 不變;外掛未安裝被拒;還原時丟掉 runtime spawn 的 entity;checkpoint → 還原 → 120 tick 每 10 tick 的 hash 與 FSM 摘要,和不中斷的執行一致(同一 runtime、新 runtime、JSON 往返三種情況都一樣) |
+| fmt、clippy(`-D warnings`)、`cargo test --workspace --no-fail-fast` | fmt、clippy 乾淨;**1375 passed / 1 failed / 7 ignored**(115 個 test result)。唯一的失敗是 `animator` 測試的假舊存檔只清了 `systems`、沒清新的 `system_versions`,被新的一致性檢查擋下。已把 fixture 改成真實的舊存檔(兩個都清掉);`physics` 與 `vfx` 的同類 fixture 也一併修正,讓它們回到原本要測的路徑。修正後這些 target 重跑通過(`target/engine-sep/m4/m4-tests.log`) |
+| golden(`target/engine-sep/m4/axiom-m4.exe` → `golden`)對照 M0 | 21 個 case,0 差異 |
+| `scripts/m1-smoke-test.ps1` | PASS(M0、QA、M1 的 checkpoint、live command 等) |
+| `fixtures/external-plugin` `cargo test`(獨立 workspace,用 path 依賴) | 7/7(`target/engine-sep/m4/fixture.log`) |
 
 **決策與偏離**
 
