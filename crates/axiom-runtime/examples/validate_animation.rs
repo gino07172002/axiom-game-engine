@@ -36,7 +36,7 @@ fn main() -> Result<()> {
         .map(PathBuf::from)
         .collect::<Vec<_>>();
     ensure!(args.len() == 2, "usage: validate_animation PACK REPORT");
-    let registry = axiom_runtime::installed_registry();
+    let registry = axiom_official::installed_registry();
     let package = ContentPackage::load(&args[0], &registry.authoring)?;
     let library: &Value = &package.world.resources["animation.library"];
     let target_path = PathBuf::from(

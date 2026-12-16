@@ -2,7 +2,8 @@
 //! and a template compiled in another world (other tag ids) is re-interned by name when it
 //! is spawned, so FSM conditions and trigger filters see tags that no authored entity had.
 use axiom_core::{gameplay::RuntimeCommand, World};
-use axiom_runtime::{installed_registry, trigger::TriggerSystem, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{trigger::TriggerSystem, ActionMap, WorldRuntime};
 use serde_json::{json, Value};
 
 fn world() -> World {

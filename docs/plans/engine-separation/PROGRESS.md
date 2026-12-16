@@ -38,3 +38,40 @@
 
 - SDK-04:外部外掛的跨 package 事件,以及服務缺失時的宣告與行為,預計 M3 與通用 tick 階段一起做。
 - DEP-01/02 的 Cargo 部分:要到 M3(genre)與 M5(editor/app)才會解除。
+
+## M2 低風險拆出
+
+**做了什麼**
+
+- Rhythm 與 Showcase 搬出 `axiom-runtime`,改成外掛 crate `crates/plugins/rhythm`(`axiom-plugin-rhythm`,`RhythmPlugin`,id `axiom.rhythm`)與 `crates/plugins/showcase`(`axiom-plugin-showcase`,`ShowcasePlugin`,id `axiom.showcase`)。版本取自 crate 版本。
+- 新增官方組合 crate `axiom-official`:`official_registry()` 是 `standard_registry()` 加上過渡期 genre(FPS/RTS/Action/Combat 仍在 runtime,透過 `#[doc(hidden)] register_transitional_gameplay` 註冊,M3 搬出),再 `try_add` 官方外掛。`axiom_runtime::installed_registry()` 已移除。runtime 自己的單元測試用 `#[cfg(test)] test_support`,以 `#[path]` 編譯外掛原始碼組出同一個 registry,所以 runtime 的正式依賴沒有反向依賴外掛。
+- 開發工具 `animation_demo`、`benchmark`、`rts_stress` 搬到 `axiom-devtools`。`process_memory` 是通用量測,移到 `axiom_runtime::measure`。`animation_demo` 改用 `standard_registry()`,不需要任何玩法。
+- 中性 CLI:沒給 `--pack` 時,新資料庫從中性空世界開始(與 `content/empty` 相同)。`Play Axiom.cmd`、`Edit Axiom.cmd`、`scripts/play.ps1` 只在資料庫不存在時才明確傳 `--pack content\fps`,所以既有使用者的存檔與世界不受影響。
+- `game.json`:`package` 用 `required_plugins` 依內容解析必要外掛,依據是 `plugins` topic 的 `provides` 與 world 的 capability/system/component/resource,包含遞移的 `requires`;沒有在 topic 描述的外掛則保守地保留。新增 `plugin_versions` 欄位。player 要求 major 相同且版本不低於打包時的版本。舊 `game.json` 沒有 `plugin_versions` 時只比對 id,內容 capability 在載入時以 `missing_capability` 把關(PKG-02 的相容策略)。
+- **更正 M0 的判斷**:M0 寫「genre 模組只用 public API」,這對 rhythm 不成立。它直接讀寫 `RuntimeState` 的私有欄位 `animation_cues`(檢查 clip、排入播放、hot reload 時轉移待播放的 cue),搬出後編譯失敗才發現。已改用既有的公開服務 `animation_clips`、`play_animation`、`cancel_animation_play`、`pending_animation_plays`,沒有開放新的 runtime 介面。行為等價:`play_animation` 同樣保留每個 actor 最新的 cue;`transfer` 執行時新狀態的 clip catalog 已經建好,而建構階段已檢查過 clip。golden 的 duet-lab 與 town-dance hash 不變。Action(`action.rs`)也直接使用 `animation_cues`,M3 搬 Action 時要用同樣的方式處理。
+
+**驗證**
+
+| 指令 | 結果 |
+|---|---|
+| `cargo fmt --all -- --check` | 乾淨 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 乾淨 |
+| `cargo test --workspace --no-fail-fast` | 100 個 binary,**1349 / 0 / 7**(比 M1 多 4 個測試:官方組合、舊 `game.json`、內容決定外掛清單、中性 CLI) |
+| `scripts/engine-sep-golden.ps1 -Exe target\engine-sep\m2-axiom.exe` 加 `-diff.cjs` | 21 個 case,0 差異(`evidence/m2-golden.json`) |
+| CLI(隔離 DB,`target/engine-sep/m2/cli`) | 沒給 pack:`{"id":"empty","capabilities":{"core":1},"entities":0}`;`--pack content\fps`:`proving-ground`,有 fps capability;`discover plugins` 列出 `axiom.rhythm` 與 `axiom.showcase`,版本 0.4.0 |
+| `schema` 與 M0 對照 | 唯一差異是 `package_topics` 多了 M1 的 `plugins`;capability、component、action 都相同 |
+| `node scripts/dep-closure.cjs … axiom-runtime --forbid axiom-plugin-rhythm,axiom-plugin-showcase,axiom-devtools,axiom-official` | exit 0(`evidence/m2-closure.txt`) |
+| `cargo test --manifest-path fixtures/external-plugin/Cargo.toml` | 7/7 |
+| `scripts/effects-smoke-test.ps1` | PASS(`artifacts/effects-20261216-224025-452/report.json`):36 站截圖、即時編輯、重試、emitter 狀態、頂點階段拒絕。截圖已人工檢查(overview、P02),外掛提供的 showcase 面板正常。前兩次 M2 執行失敗,見下方「未完成」 |
+
+**決策**
+
+- 官方玩法登記成有 id 的外掛;通用 engine modules 仍不登記(見 M1 的決策)。
+- `axiom`(CLI)與 `axiom-player` 這兩個 exe 目前依賴 `axiom-official`,因為 stock exe 要能跑所有官方內容。把它們拆成中性 host library 加官方 exe 是 M5 的工作(DEP-02/03 的 Cargo 部分)。
+- `game.json` 的外掛清單依內容解析,不再列出 host 所有外掛。玩家程式要裝齊 `plugins` 列出的外掛,版本也要相容,才會啟動。
+
+**未完成**
+
+- FPS/RTS/Action/Combat 仍在 runtime(M3)。
+- `axiom_runtime::register_transitional_gameplay` 是公開函式(doc hidden),M3 結束後移除。
+- **effects smoke 的間歇性失敗,原因不明**:M2 前兩次完整執行都卡在最後的 live helper(`play --smoke-frames 900` 在 60 秒內沒有結束,stdout/stderr 都是空的)。第一次執行時外部 fixture 正在同時建置,第二次執行時機器沒有其他建置。之後 M2 再跑 7 次都通過(包括與 M0 交錯的 3 次;沒有加輪詢、等待條件與原腳本相同),M0 跑 4 次都通過;程序結束時間 M2 16–18 秒、M0 16–19 秒。沒能重現,所以無法認定是 M2 回歸,也無法排除。若再發生,`effects-smoke-test.ps1` 應在逾時時先 observe 一次,記下 tick/fps/activation 再結束程序。失敗的那次留在 `artifacts/effects-20261216-220654-623`。

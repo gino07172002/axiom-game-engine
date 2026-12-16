@@ -1,11 +1,16 @@
+//! Effects-atlas exhibition host (stations, tour camera, controls). This is demo/example
+//! navigation, not an engine feature: moved out of `axiom-runtime` by the engine separation
+//! plan (M2); behaviour is unchanged. Compose it explicitly with
+//! `axiom_runtime::standard_registry().with(axiom_plugin_showcase::ShowcasePlugin)`.
+//!
 //! Data-authored exhibition navigation; independent of effect implementations.
-use crate::{
+use anyhow::{ensure, Context, Result};
+use axiom_core::{gameplay::RuntimeCommand, *};
+use axiom_runtime::{
     presentation::RenderFrame,
     ui::{Action, UiState},
     world::*,
 };
-use anyhow::{ensure, Context, Result};
-use axiom_core::{gameplay::RuntimeCommand, *};
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -834,4 +839,18 @@ pub fn register(r: &mut RuntimeRegistry) {
         Ok(Box::new(system))
     });
     r.authoring.topics.insert("showcase".into(),json!({"resource":"showcase.tour","navigation":["showcase.focus {station}","showcase.overview {}","showcase.next {direction:-1|1}","showcase.orbit {enabled}"],"observe":"/showcase","authoring":"select resources + projected JSON pointers; set_field with expected_rev; GUI sliders use the same apply path","catalog":"content/effects-tour/inventory.json records the pinned upstream scene and native/equivalent/approximate implementation"}));
+}
+
+/// The plugin: `axiom.showcase`, versioned with the engine workspace.
+pub struct ShowcasePlugin;
+impl axiom_runtime::world::Plugin for ShowcasePlugin {
+    fn id(&self) -> &str {
+        "axiom.showcase"
+    }
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+    fn register(&self, registry: &mut axiom_runtime::world::RuntimeRegistry) {
+        register(registry);
+    }
 }

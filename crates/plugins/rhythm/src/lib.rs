@@ -1,14 +1,18 @@
+//! Optional rhythm gameplay plugin (duet timing: beats, input windows, hits, invitation flow).
+//! Moved out of `axiom-runtime` by the engine separation plan (M2); behaviour is unchanged.
+//! Compose it explicitly: `axiom_runtime::standard_registry().with(axiom_plugin_rhythm::RhythmPlugin)`.
+//!
 //! Data-authored duet timing. The stage, actors and clips are content.
-use crate::{
-    ui::{self, Action, UiState},
-    world::{ActionMap, RuntimeRegistry, RuntimeState, RuntimeSystem, FIXED_DT},
-};
 use anyhow::{ensure, Context, Result};
-use axiom_animation::authoring::PlayArgs;
 use axiom_core::{
     gameplay::RuntimeCommand,
     local::{at, escape},
     valid_id, Diagnostic, InputBindings, SystemDescriptor,
+};
+use axiom_runtime::{
+    animation::PlayOptions,
+    ui::{self, Action, UiState},
+    world::{ActionMap, RuntimeRegistry, RuntimeState, RuntimeSystem, FIXED_DT},
 };
 use egui::{Color32, RichText};
 use serde::{Deserialize, Serialize};
@@ -159,7 +163,7 @@ struct Duet {
     tick: u64,
 }
 
-pub(crate) fn register(registry: &mut RuntimeRegistry) {
+pub fn register(registry: &mut RuntimeRegistry) {
     let r = &mut registry.authoring;
     r.capabilities.insert("rhythm".into(), 1);
     r.resource(
@@ -272,9 +276,7 @@ impl Duet {
                     "performer must belong to an active scene: {entity}"
                 );
                 if !state
-                    .animation_cues
-                    .catalog
-                    .get(entity)
+                    .animation_clips(entity)
                     .is_some_and(|clips| clips.contains_key(clip))
                 {
                     return Err(Diagnostic::error(
@@ -319,22 +321,24 @@ impl Duet {
 
     fn play(&self, state: &mut RuntimeState, pair: &[String; 2], looping: bool) {
         for (entity, clip) in self.sequence.performers.iter().zip(pair) {
-            let pending = &mut state.animation_cues.pending;
-            // Several commands may arrive before a simulation tick. Keep the latest cue per actor.
-            pending.retain(|c| c.entity != *entity);
-            pending.push(PlayArgs {
-                entity: entity.clone(),
-                clip: clip.clone(),
+            // Several commands may arrive before a simulation tick: `play_animation` keeps the
+            // latest cue per actor. Construction checked every performer clip, so a refusal
+            // here means the performer left the scene and there is nothing to animate.
+            let speed = if looping {
+                0.75
+            } else {
+                let Some(&duration) = state.animation_clips(entity).and_then(|c| c.get(clip))
+                else {
+                    continue;
+                };
+                (duration / (self.sequence.beat_ticks as f32 * FIXED_DT)).clamp(0.1, 8.0)
+            };
+            let options = PlayOptions {
                 fade_seconds: 0.10,
                 looping,
-                speed: if looping {
-                    0.75
-                } else {
-                    (state.animation_cues.catalog[entity][clip]
-                        / (self.sequence.beat_ticks as f32 * FIXED_DT))
-                        .clamp(0.1, 8.0)
-                },
-            });
+                speed,
+            };
+            let _ = state.play_animation(entity, clip, options);
         }
     }
 
@@ -520,17 +524,15 @@ impl RuntimeSystem for Duet {
         }) {
             self.progress = old.progress.clone();
             self.held = old.held.clone();
-            next.animation_cues
-                .pending
-                .retain(|cue| !self.sequence.performers.contains(&cue.entity));
-            next.animation_cues.pending.extend(
-                previous
-                    .animation_cues
-                    .pending
-                    .iter()
-                    .filter(|cue| self.sequence.performers.contains(&cue.entity))
-                    .cloned(),
-            );
+            for performer in &self.sequence.performers {
+                next.cancel_animation_play(performer);
+            }
+            for (entity, clip, options) in previous.pending_animation_plays() {
+                if self.sequence.performers.iter().any(|p| p == entity) {
+                    // Same world and sequence: the clip still exists unless the reload removed it.
+                    let _ = next.play_animation(entity, clip, options);
+                }
+            }
         } else {
             self.play(next, &self.sequence.idle, true);
         }
@@ -738,4 +740,18 @@ impl Duet {
 
 fn short_key(key: &str) -> &str {
     key.strip_prefix("Key").unwrap_or(key)
+}
+
+/// The plugin: `axiom.rhythm`, versioned with the engine workspace.
+pub struct RhythmPlugin;
+impl axiom_runtime::world::Plugin for RhythmPlugin {
+    fn id(&self) -> &str {
+        "axiom.rhythm"
+    }
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+    fn register(&self, registry: &mut axiom_runtime::world::RuntimeRegistry) {
+        register(registry);
+    }
 }

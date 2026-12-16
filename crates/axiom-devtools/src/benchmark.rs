@@ -1,12 +1,12 @@
 //! Provider-neutral agent benchmark. Acceptance is independent of the agent's completion claim.
-use crate::{
-    scenario,
-    world::{RuntimeRegistry, WorldRuntime},
-};
 use anyhow::{ensure, Context, Result};
 use axiom_core::{
     local::{pointer, Target},
     *,
+};
+use axiom_runtime::{
+    scenario,
+    world::{RuntimeRegistry, WorldRuntime},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -163,7 +163,7 @@ struct Harness {
     runtime: WorldRuntime,
     history: observe::ObservationHistory,
     receipts: retry::SessionReceipts,
-    saves: BTreeMap<String, crate::checkpoint::Checkpoint>,
+    saves: BTreeMap<String, axiom_runtime::checkpoint::Checkpoint>,
 }
 impl Harness {
     fn new(world: World, registry: RuntimeRegistry) -> Result<Self> {
@@ -233,7 +233,7 @@ impl Harness {
                 );
                 let mut value = match self.dispatch(*request.clone()) {
                     Ok(value) => value,
-                    Err(error) => match crate::world::PartialBatch::of(&error) {
+                    Err(error) => match axiom_runtime::world::PartialBatch::of(&error) {
                         Some(partial) => partial.response(&error),
                         None => return Err(error),
                     },
@@ -338,7 +338,7 @@ fn exchange(
     // The same failure reply as the live bridge (`batch_partial` keeps its counts).
     let response = h
         .dispatch(request.clone())
-        .unwrap_or_else(|e| crate::world::request_error_response(&e));
+        .unwrap_or_else(|e| axiom_runtime::world::request_error_response(&e));
     let response_bytes = serde_json::to_vec(&response).unwrap().len();
     cost.tool_calls += 1;
     cost.request_bytes += bytes as u64;
@@ -531,7 +531,7 @@ mod tests {
 
     #[test]
     fn transcripts_share_one_byte_budget_and_say_when_truncated() {
-        let registry = crate::installed_registry();
+        let registry = axiom_official::installed_registry();
         let full =
             run_budgeted(suite(), &root(), registry.clone(), None, TRANSCRIPT_BUDGET).unwrap();
         let small = run_budgeted(suite(), &root(), registry, None, 2048).unwrap();
@@ -572,7 +572,7 @@ mod tests {
                 .plans
                 .insert(format!("copy{i}"), plan.clone());
         }
-        let error = run(suite, &root(), crate::installed_registry(), None).unwrap_err();
+        let error = run(suite, &root(), axiom_official::installed_registry(), None).unwrap_err();
         assert!(format!("{error:#}").contains("replay plans"), "{error:#}");
     }
 }
@@ -586,7 +586,7 @@ mod retry_tests {
     /// is the receipt, so retrying the same `request_id` never applies the prefix again.
     #[test]
     fn a_partly_applied_batch_gets_a_receipt_with_its_applied_count() {
-        let registry = crate::installed_registry();
+        let registry = axiom_official::installed_registry();
         let world = axiom_core::ContentPackage::load(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/m4"),
             &registry.authoring,
@@ -635,7 +635,12 @@ mod retry_tests {
         assert_eq!(spent(&h), 60, "a retry never applies the prefix twice");
         // A plain command reports the same typed failure (no receipt without execute)...
         let plain = h.dispatch(batch.clone()).unwrap_err();
-        assert_eq!(crate::world::PartialBatch::of(&plain).unwrap().applied, 1);
+        assert_eq!(
+            axiom_runtime::world::PartialBatch::of(&plain)
+                .unwrap()
+                .applied,
+            1
+        );
         assert_eq!(spent(&h), 120);
         // ...and the benchmark's exchange answers it as the live bridge does.
         let mut budget = TRANSCRIPT_BUDGET;

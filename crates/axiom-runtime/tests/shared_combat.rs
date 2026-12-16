@@ -1,5 +1,6 @@
 use axiom_core::{gameplay::RuntimeCommand, ContentPackage, Entity, Health, Transform, World};
-use axiom_runtime::{installed_registry, world::ControlFlags, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{world::ControlFlags, ActionMap, WorldRuntime};
 use serde_json::{json, Value};
 
 fn world() -> World {

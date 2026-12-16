@@ -1,7 +1,7 @@
 use axiom_core::{gameplay::RuntimeCommand, ContentPackage, World};
+use axiom_official::installed_registry;
 use axiom_runtime::{
     geometry::Geometry,
-    installed_registry,
     ui::{Action, UiState},
     vfx::{self, Emitter},
     ActionMap, WorldRuntime,

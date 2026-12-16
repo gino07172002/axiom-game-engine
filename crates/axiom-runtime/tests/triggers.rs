@@ -1,7 +1,8 @@
 //! Trigger zones (`trigger.zone` + `trigger.detect`): enter/exit order, filters, once,
 //! hysteresis, parent transforms, budgets, hot reload, checkpoints and the axiom-town port.
 use axiom_core::{gameplay::RuntimeCommand, ContentPackage, World};
-use axiom_runtime::{installed_registry, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{ActionMap, WorldRuntime};
 use serde_json::{json, Value};
 
 /// Zones and movers on an empty plane. Events `in` (payload trigger + entity) and `out`

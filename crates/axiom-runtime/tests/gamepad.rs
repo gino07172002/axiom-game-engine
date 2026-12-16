@@ -2,9 +2,10 @@
 //! headless pad injection driving the FPS and action packs exactly like the keyboard, and pad
 //! look. No controller hardware is read (`Gamepads` stays disabled outside the native host).
 use axiom_core::{ContentPackage, InputBindings, World};
+use axiom_official::installed_registry;
 use axiom_runtime::{
     gamepad::{PadInput, Pads},
-    installed_registry, scenario, ActionMap, WorldRuntime,
+    scenario, ActionMap, WorldRuntime,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;

@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 fn lab() -> World {
     ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/behavior-lab"),
-        &axiom_runtime::installed_registry().authoring,
+        &axiom_official::installed_registry().authoring,
     )
     .unwrap()
     .world
@@ -29,7 +29,7 @@ fn run(r: &mut WorldRuntime, ticks: u32) {
 
 #[test]
 fn idle_enemy_explains_why_it_is_not_chasing_then_chases_when_in_range() {
-    let mut r = WorldRuntime::new(lab(), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(lab(), 1, axiom_official::installed_registry()).unwrap();
     let before = call(&mut r, "inspect", json!({"id":"enemy/0"}));
     assert_eq!(before["state"], "idle");
     let chase = before["transitions"]
@@ -59,7 +59,7 @@ fn idle_enemy_explains_why_it_is_not_chasing_then_chases_when_in_range() {
 
 #[test]
 fn fsm_obeys_independent_movement_and_targetability_suppression() {
-    let mut r = WorldRuntime::new(lab(), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(lab(), 1, axiom_official::installed_registry()).unwrap();
     let target = r.state.entities_tagged("player").next().unwrap().to_owned();
     let agent = "enemy/0";
     let inspect = |r: &mut WorldRuntime| call(r, "inspect", json!({"id":agent}));
@@ -98,7 +98,7 @@ fn fsm_obeys_independent_movement_and_targetability_suppression() {
 
 #[test]
 fn look_at_suppression_keeps_an_fsm_agents_rotation_while_it_chases() {
-    let mut r = WorldRuntime::new(lab(), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(lab(), 1, axiom_official::installed_registry()).unwrap();
     let id = "enemy/0";
     let slot = r.state.compiled.indices[id];
     let before = r.state.transforms[slot].clone().unwrap();
@@ -121,7 +121,7 @@ fn look_at_suppression_keeps_an_fsm_agents_rotation_while_it_chases() {
 
 #[test]
 fn overlay_labels_follow_agents_and_project_into_the_game_view() {
-    let mut r = WorldRuntime::new(lab(), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(lab(), 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 1200);
     let fsm = r.system::<axiom_runtime::fsm::FsmSystem>().unwrap();
     let labels = fsm.labels(&r.state);
@@ -150,7 +150,7 @@ fn overlay_labels_follow_agents_and_project_into_the_game_view() {
 fn skirmish() -> World {
     ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/skirmish"),
-        &axiom_runtime::installed_registry().authoring,
+        &axiom_official::installed_registry().authoring,
     )
     .unwrap()
     .world
@@ -158,7 +158,7 @@ fn skirmish() -> World {
 
 #[test]
 fn data_only_combat_reaches_victory_through_events_and_rules() {
-    let mut r = WorldRuntime::new(skirmish(), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(skirmish(), 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 2400);
     let summary = call(&mut r, "summary", json!({}));
     assert_eq!(summary["states"]["dead"], 6, "{summary}");
@@ -187,7 +187,7 @@ fn stronger_grunts_defeat_the_hero_by_data_edit_alone() {
     let mut w = skirmish();
     w.resources.get_mut("fsm.machines").unwrap()["machines"]["grunt"]["states"]["attack"]
         ["action"]["damage"] = json!(40);
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 3000);
     let obs = json!(r.observation());
     assert_eq!(obs["gameplay"]["ending"], "defeat", "{}", obs["gameplay"]);
@@ -196,7 +196,7 @@ fn stronger_grunts_defeat_the_hero_by_data_edit_alone() {
 
 #[test]
 fn emits_and_attacks_are_validated_before_the_world_runs() {
-    let registry = axiom_runtime::installed_registry();
+    let registry = axiom_official::installed_registry();
     let mut undeclared = skirmish();
     undeclared.resources.get_mut("fsm.machines").unwrap()["machines"]["grunt"]["states"]["dead"]
         ["emit"] = json!("ghost_event");
@@ -217,7 +217,7 @@ fn emits_and_attacks_are_validated_before_the_world_runs() {
 #[test]
 fn identical_runs_are_deterministic() {
     let snapshot = || {
-        let mut r = WorldRuntime::new(lab(), 1, axiom_runtime::installed_registry()).unwrap();
+        let mut r = WorldRuntime::new(lab(), 1, axiom_official::installed_registry()).unwrap();
         run(&mut r, 2000);
         (0..6)
             .map(|i| call(&mut r, "inspect", json!({"id":format!("enemy/{i}")})))
@@ -229,7 +229,7 @@ fn identical_runs_are_deterministic() {
 #[test]
 fn hot_reload_keeps_agent_state_when_the_machine_survives() {
     let world = lab();
-    let mut r = WorldRuntime::new(world.clone(), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(world.clone(), 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 1200);
     assert_eq!(
         call(&mut r, "inspect", json!({"id":"enemy/0"}))["state"],
@@ -246,7 +246,7 @@ fn hot_reload_keeps_agent_state_when_the_machine_survives() {
 
 #[test]
 fn invalid_machines_and_unknown_agents_fail_validation() {
-    let registry = axiom_runtime::installed_registry();
+    let registry = axiom_official::installed_registry();
     let mut bad = lab();
     bad.resources.get_mut("fsm.machines").unwrap()["machines"]["enemy.basic"]["transitions"][0]
         ["to"] = json!("ghost");
@@ -268,7 +268,7 @@ fn invalid_agent_references_fail_preview_and_apply_before_a_revision_is_written(
     // R5 F2: the CLI and the editor both submit requests to the store, which compiles the
     // edited world; the fsm world validator must reject what fsm.step could not start.
     use axiom_core::{Edit, Request, Store};
-    let registry = axiom_runtime::installed_registry();
+    let registry = axiom_official::installed_registry();
     let mut store = Store::memory_with(registry.authoring.clone(), lab()).unwrap();
     let rev = store.revision().unwrap();
     let bad = Edit::set(
@@ -336,7 +336,7 @@ fn defeated_attacker_deals_no_damage() {
         .insert("core.health".into(), json!({"value":0.0,"max":60.0}));
     e.components
         .insert("core.transform".into(), json!({"position":[-11.0,0.5,0.0]}));
-    let mut r = WorldRuntime::new(w.clone(), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w.clone(), 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 300);
     let hero_hp = |r: &WorldRuntime| {
         r.state.health[r.state.compiled.indices["hero"]]
@@ -353,7 +353,7 @@ fn defeated_attacker_deals_no_damage() {
         .unwrap()
         .components
         .insert("core.health".into(), json!({"value":60.0,"max":60.0}));
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 300);
     assert!(hero_hp(&r) < 100.0);
 }
@@ -361,7 +361,7 @@ fn defeated_attacker_deals_no_damage() {
 #[test]
 fn public_schema_lists_the_editor_kinds_and_state_fields() {
     // R5 F15: one source for the editor forms and `schema fsm.machines`.
-    let registry = axiom_runtime::installed_registry();
+    let registry = axiom_official::installed_registry();
     let schema = registry.authoring.resources["fsm.machines"].schema["machines"]
         .as_str()
         .unwrap()
@@ -401,7 +401,7 @@ fn public_schema_lists_the_editor_kinds_and_state_fields() {
 fn checkpoint_restores_fsm_transition_and_wander_state() {
     let mut w = lab();
     w.capabilities.insert("save".into(), 1);
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 1200);
     let saved = r.checkpoint().unwrap();
     let before = axiom_runtime::scenario::state_hash(&r).unwrap();
@@ -416,7 +416,7 @@ fn checkpoint_restores_fsm_transition_and_wander_state() {
 #[test]
 fn fps_inspect_reports_sentinel_state_and_transition_verdicts() {
     let w = axiom_fps::demo_world().unwrap();
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     let id = r.state.compiled.entities[1].id.clone();
     let out = r
         .command(&RuntimeCommand::Call {
@@ -494,7 +494,7 @@ fn legacy_cases() -> Vec<Legacy> {
 #[test]
 fn fsm_worlds_stored_before_the_fsm_rules_open_repair_and_undo() {
     use axiom_core::{Edit, Request, Store};
-    let registry = axiom_runtime::installed_registry().authoring;
+    let registry = axiom_official::installed_registry().authoring;
     for case in legacy_cases() {
         let dir = std::env::temp_dir().join(format!(
             "axiom-fsm-legacy-{}-{}",
@@ -552,7 +552,7 @@ fn fsm_worlds_stored_before_the_fsm_rules_open_repair_and_undo() {
 #[test]
 fn an_uninstantiated_prefab_with_an_out_of_range_radius_is_refused_on_write() {
     use axiom_core::{CoreEdit, Edit, Request, Store};
-    let registry = axiom_runtime::installed_registry();
+    let registry = axiom_official::installed_registry();
     let mut store = Store::memory_with(registry.authoring.clone(), lab()).unwrap();
     let rev = store.revision().unwrap();
     let prefab = |radius: f64| {

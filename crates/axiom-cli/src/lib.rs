@@ -392,23 +392,27 @@ enum Command {
 }
 /// Runs the full `axiom` command line with the given runtime registry. Game crates that add
 /// native plugins ship their own executable with
-/// `fn main() { axiom::main_with(axiom_runtime::installed_registry().with(MyPlugin)) }`.
+/// `fn main() { axiom::main_with(axiom_official::official_registry().with(MyPlugin)) }`.
 pub fn main_with(registry: axiom_runtime::world::RuntimeRegistry) {
     if let Err(error) = execute(registry) {
         eprintln!("{}", error_response(&error));
         std::process::exit(1);
     }
 }
+/// The world a new database starts from: `--pack DIR`, or else the neutral empty world
+/// (`content/empty`, built in so the result never depends on the working directory or on
+/// which gameplay plugins this host has). Games pass their pack explicitly.
 fn initial(pack: Option<&std::path::Path>, registry: &axiom_core::Registry) -> Result<World> {
     if let Some(path) = pack {
         return Ok(ContentPackage::load(path, registry)?.world);
     }
-    let default = std::path::Path::new("content/fps");
-    if default.join("world.json").exists() {
-        Ok(ContentPackage::load(default, registry)?.world)
-    } else {
-        axiom_fps::demo_world()
-    }
+    Ok(neutral_world())
+}
+/// `content/empty`: id `empty`, capability `core` 1, no entities.
+pub fn neutral_world() -> World {
+    let mut world = World::empty("empty");
+    world.title = "Empty World".into();
+    world
 }
 fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
     let cli = Cli::parse();
@@ -466,7 +470,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             output,
         } => {
             print(
-                &axiom_runtime::animation_demo::create(model, source.as_deref(), output)?,
+                &axiom_devtools::animation_demo::create(model, source.as_deref(), output)?,
                 cli.pretty,
             )?;
             return Ok(());
@@ -481,7 +485,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             output,
         } => {
             print(
-                &axiom_runtime::animation_demo::retarget(
+                &axiom_devtools::animation_demo::retarget(
                     source,
                     target,
                     clip,
@@ -506,7 +510,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             cli.connect.is_none() && cli.request_id.is_none(),
             "stress uses an isolated runtime"
         );
-        let result = axiom_runtime::rts_stress::run(units, ticks, registry)?;
+        let result = axiom_devtools::rts_stress::run(units, ticks, registry)?;
         if let Some(path) = output {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
@@ -534,13 +538,13 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             "agent timeout must be 1..60 seconds"
         );
         let raw = axiom_core::read_bounded_string(&suite, 1_048_576, "benchmark suite")?;
-        let agent = agent_executable.map(|executable| axiom_runtime::benchmark::AgentOptions {
+        let agent = agent_executable.map(|executable| axiom_devtools::benchmark::AgentOptions {
             executable,
             args: agent_arg,
             timeout: std::time::Duration::from_secs(timeout_seconds),
         });
         let result =
-            axiom_runtime::benchmark::run(serde_json::from_str(&raw)?, &root, registry, agent)?;
+            axiom_devtools::benchmark::run(serde_json::from_str(&raw)?, &root, registry, agent)?;
         if let Some(path) = output {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
@@ -1216,8 +1220,8 @@ struct CliClient {
 impl CliClient {
     fn store(&mut self) -> Result<&mut Store> {
         if self.store.is_none() {
-            // The initial world (default: the content/fps package) is only loaded for a new
-            // database, so `schema`/`query` on an existing one never depend on that package.
+            // The initial world (`--pack`, else the neutral empty world) is only loaded for a new
+            // database, so `schema`/`query` on an existing one never depend on it.
             let mut opened = Store::open_lazy(&self.db, self.registry.clone(), || {
                 initial(self.pack.as_deref(), &self.registry)
             })?;
@@ -1359,6 +1363,29 @@ fn print(value: &serde_json::Value, pretty: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MIG-03: with no `--pack`, a new database starts from the neutral empty world (the same
+    /// world `content/empty` loads), whatever plugins the host has; an explicit pack still wins.
+    #[test]
+    fn a_new_database_without_a_pack_starts_neutral() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let base = axiom_runtime::base_registry().authoring;
+        let world = initial(None, &base).unwrap();
+        let empty = ContentPackage::load(root.join("content/empty"), &base)
+            .unwrap()
+            .world;
+        assert_eq!(
+            serde_json::to_value(&world).unwrap(),
+            serde_json::to_value(&empty).unwrap()
+        );
+        let official = axiom_official::official_registry().authoring;
+        assert_eq!(
+            serde_json::to_value(initial(None, &official).unwrap()).unwrap(),
+            serde_json::to_value(&empty).unwrap()
+        );
+        let fps = initial(Some(&root.join("content/fps")), &official).unwrap();
+        assert!(fps.capabilities.contains_key("fps"));
+    }
 
     #[test]
     fn registry_topics_are_answered_without_a_store_and_world_topics_are_not() {

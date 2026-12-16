@@ -2,7 +2,8 @@
 //! closed paths, parents, orientation, lateral offsets, runtime commands and bindings,
 //! budgets, authoring errors, hot reload and checkpoints.
 use axiom_core::{gameplay::RuntimeCommand, World};
-use axiom_runtime::{installed_registry, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{ActionMap, WorldRuntime};
 use glam::{Quat, Vec3};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;

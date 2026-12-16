@@ -2,7 +2,8 @@
 //! scenery, shapes and contact materials, sleeping, kinematic bodies and followers pushing
 //! dynamic bodies, determinism, checkpoints, hot reload and authoring errors.
 use axiom_core::{gameplay::RuntimeCommand, World};
-use axiom_runtime::{installed_registry, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{ActionMap, WorldRuntime};
 use glam::Vec3;
 use serde_json::{json, Value};
 

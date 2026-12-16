@@ -15,7 +15,7 @@ fn package(name: &str) -> World {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../content")
             .join(name),
-        &axiom_runtime::installed_registry().authoring,
+        &axiom_official::installed_registry().authoring,
     )
     .unwrap()
     .world
@@ -26,7 +26,7 @@ fn world() -> World {
 }
 
 fn lab() -> WorldRuntime {
-    WorldRuntime::new(world(), 1, axiom_runtime::installed_registry()).unwrap()
+    WorldRuntime::new(world(), 1, axiom_official::installed_registry()).unwrap()
 }
 
 fn queue(r: &mut WorldRuntime, entity: &str, clip: &str) {
@@ -145,7 +145,7 @@ fn play_animation_rejects_unknown_targets_and_invalid_options() {
 fn a_checkpoint_keeps_plays_that_were_queued_but_not_applied() {
     let mut w = world();
     w.capabilities.insert("save".into(), 1);
-    let savable = || WorldRuntime::new(w.clone(), 1, axiom_runtime::installed_registry()).unwrap();
+    let savable = || WorldRuntime::new(w.clone(), 1, axiom_official::installed_registry()).unwrap();
     let mut r = savable();
     queue(&mut r, "face", "pulse_cubic");
     let saved = r.checkpoint().unwrap();
@@ -188,7 +188,7 @@ fn audio_cues_list_and_emit_prepared_sounds_at_the_current_tick() {
     let mut r = WorldRuntime::new(
         package("axiom-town"),
         1,
-        axiom_runtime::installed_registry(),
+        axiom_official::installed_registry(),
     )
     .unwrap();
     assert_eq!(r.state.audio_cues().collect::<Vec<_>>(), ["chime", "pop"]);
@@ -216,7 +216,7 @@ fn audio_cues_can_keep_the_producers_event_tick() {
     let mut r = WorldRuntime::new(
         package("axiom-town"),
         1,
-        axiom_runtime::installed_registry(),
+        axiom_official::installed_registry(),
     )
     .unwrap();
     r.step(&ActionMap::default());
@@ -463,7 +463,7 @@ fn binding_and_rule_calls_share_the_outer_batches_four_rounds_with_plugin_calls(
 fn checkpoint_rejects_pending_calls_and_succeeds_after_the_step() {
     let mut w = world();
     w.capabilities.insert("save".into(), 1);
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     queue_play(&mut r, json!({"entity":"face","clip":"pulse_cubic"})).unwrap();
     assert!(r
         .checkpoint()
@@ -479,7 +479,7 @@ fn checkpoint_rejects_pending_calls_and_succeeds_after_the_step() {
 
 #[test]
 fn entities_tagged_yields_the_matching_entity_ids_from_a_package() {
-    let r = WorldRuntime::new(package("adv"), 1, axiom_runtime::installed_registry()).unwrap();
+    let r = WorldRuntime::new(package("adv"), 1, axiom_official::installed_registry()).unwrap();
     assert_eq!(
         r.state.entities_tagged("character").collect::<Vec<_>>(),
         ["character/cen", "character/luo"]
@@ -576,7 +576,7 @@ fn control_suppression_hot_reload_follows_ids_and_observation_lists_nonzero_bits
 fn control_suppression_round_trips_through_checkpoint_json() {
     let mut w = world();
     w.capabilities.insert("save".into(), 1);
-    let savable = || WorldRuntime::new(w.clone(), 1, axiom_runtime::installed_registry()).unwrap();
+    let savable = || WorldRuntime::new(w.clone(), 1, axiom_official::installed_registry()).unwrap();
     let mut r = savable();
     let flags = ControlFlags::MOVE | ControlFlags::GROUND_IK;
     r.state.set_control_suppressed("face", flags, true).unwrap();
@@ -592,7 +592,7 @@ fn control_suppression_round_trips_through_checkpoint_json() {
 fn a_legacy_checkpoint_without_control_suppression_clears_it() {
     let mut w = world();
     w.capabilities.insert("save".into(), 1);
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     r.state
         .set_control_suppressed("face", ControlFlags::MOVE, true)
         .unwrap();
@@ -610,7 +610,7 @@ fn a_legacy_checkpoint_without_control_suppression_clears_it() {
 
 #[test]
 fn discover_lists_the_plugin_services() {
-    let registry = axiom_runtime::installed_registry().authoring;
+    let registry = axiom_official::installed_registry().authoring;
     let help = registry.schema(Some("plugin_services")).unwrap();
     let services = help["services"].as_object().unwrap();
     for name in [

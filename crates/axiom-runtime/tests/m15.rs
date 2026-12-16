@@ -63,7 +63,7 @@ fn stable_choice_edit_survives_reordering_and_returns_precise_diff() {
 #[test]
 fn selectors_are_small_resolve_prefabs_and_report_missing_ids() {
     let mut store = Store::memory_with(
-        axiom_runtime::installed_registry().authoring,
+        axiom_official::installed_registry().authoring,
         axiom_fps::demo_world().unwrap(),
     )
     .unwrap();
@@ -477,7 +477,7 @@ fn protocol_benchmark_measures_transport_and_never_fabricates_tokens() {
         serde_json::from_str(&std::fs::read_to_string(root().join("benchmarks/m15.json")).unwrap())
             .unwrap();
     let report =
-        axiom_runtime::benchmark::run(suite, &root(), axiom_runtime::installed_registry(), None)
+        axiom_devtools::benchmark::run(suite, &root(), axiom_official::installed_registry(), None)
             .unwrap();
     assert_eq!(report["ok"], true);
     assert_eq!(report["measurement"], "protocol_replay");
@@ -497,7 +497,7 @@ fn protocol_benchmark_measures_transport_and_never_fabricates_tokens() {
 fn agent_adapter_runs_isolated_tasks_and_fixture_usage_is_not_model_usage() {
     let suite_path = root().join("benchmarks/m15.json");
     let suite = serde_json::from_str(&std::fs::read_to_string(&suite_path).unwrap()).unwrap();
-    let options = axiom_runtime::benchmark::AgentOptions {
+    let options = axiom_devtools::benchmark::AgentOptions {
         executable: std::path::PathBuf::from("powershell.exe"),
         args: vec![
             "-NoProfile".into(),
@@ -511,10 +511,10 @@ fn agent_adapter_runs_isolated_tasks_and_fixture_usage_is_not_model_usage() {
         ],
         timeout: std::time::Duration::from_secs(15),
     };
-    let report = axiom_runtime::benchmark::run(
+    let report = axiom_devtools::benchmark::run(
         suite,
         &root(),
-        axiom_runtime::installed_registry(),
+        axiom_official::installed_registry(),
         Some(options),
     )
     .unwrap();
@@ -532,11 +532,11 @@ fn agent_adapter_runs_isolated_tasks_and_fixture_usage_is_not_model_usage() {
 #[test]
 #[cfg(windows)]
 fn agent_timeout_is_a_failed_task_and_never_a_zero_token_success() {
-    let mut suite: axiom_runtime::benchmark::Suite =
+    let mut suite: axiom_devtools::benchmark::Suite =
         serde_json::from_str(&std::fs::read_to_string(root().join("benchmarks/m15.json")).unwrap())
             .unwrap();
     suite.tasks.truncate(1);
-    let options = axiom_runtime::benchmark::AgentOptions {
+    let options = axiom_devtools::benchmark::AgentOptions {
         executable: std::path::PathBuf::from("powershell.exe"),
         args: vec![
             "-NoProfile".into(),
@@ -549,10 +549,10 @@ fn agent_timeout_is_a_failed_task_and_never_a_zero_token_success() {
         timeout: std::time::Duration::from_secs(1),
     };
     let started = std::time::Instant::now();
-    let result = axiom_runtime::benchmark::run(
+    let result = axiom_devtools::benchmark::run(
         suite,
         &root(),
-        axiom_runtime::installed_registry(),
+        axiom_official::installed_registry(),
         Some(options),
     )
     .unwrap();

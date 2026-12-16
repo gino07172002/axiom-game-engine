@@ -8,7 +8,7 @@ use serde_json::json;
 fn lab() -> World {
     ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/behavior-lab"),
-        &axiom_runtime::installed_registry().authoring,
+        &axiom_official::installed_registry().authoring,
     )
     .unwrap()
     .world
@@ -28,7 +28,7 @@ fn random_lab(seed: u64) -> World {
 }
 
 fn hash_after(world: World, ticks: u32) -> String {
-    let mut r = WorldRuntime::new(world, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(world, 1, axiom_official::installed_registry()).unwrap();
     for _ in 0..ticks {
         r.step(&ActionMap::default());
     }
@@ -43,7 +43,7 @@ fn seeded_stream_is_reproducible_and_seed_sensitive() {
             w.resources
                 .insert("core.rng".into(), json!({ "seed": seed }));
         }
-        let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+        let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
         (0..8).map(|_| r.state.random_u64()).collect::<Vec<_>>()
     };
     assert_eq!(draw(Some(7)), draw(Some(7)));
@@ -54,7 +54,7 @@ fn seeded_stream_is_reproducible_and_seed_sensitive() {
         "the default seed is fixed, not time-based"
     );
     let mut r =
-        WorldRuntime::new(World::empty("f"), 1, axiom_runtime::installed_registry()).unwrap();
+        WorldRuntime::new(World::empty("f"), 1, axiom_official::installed_registry()).unwrap();
     for _ in 0..1000 {
         let x = r.state.random_f32();
         assert!((0.0..1.0).contains(&x));
@@ -66,7 +66,7 @@ fn checkpoint_restores_the_random_stream_position() {
     let mut w = World::empty("rng-save");
     w.capabilities.insert("save".into(), 1);
     w.resources.insert("core.rng".into(), json!({"seed": 42}));
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     r.state.random_u64();
     let saved = r.checkpoint().unwrap();
     assert!(saved.rng.is_some());
@@ -92,7 +92,7 @@ fn chance_transitions_follow_the_seed() {
 fn field_and_call_assertions_check_live_entities_and_behavior_state() {
     let run = |assertions: serde_json::Value| -> anyhow::Result<serde_json::Value> {
         let s: Scenario = serde_json::from_value(json!({"ticks":1200,"assertions":assertions}))?;
-        scenario::run(lab(), 1, axiom_runtime::installed_registry(), s)
+        scenario::run(lab(), 1, axiom_official::installed_registry(), s)
     };
     let out = run(json!([
         {"kind":"call","action":"fsm.inspect","args":{"id":"enemy/0"},"pointer":"/state","op":"eq","value":"chase"},

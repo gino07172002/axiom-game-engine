@@ -2,7 +2,8 @@
 //! `interact.use`, cooldown / once / enabled / filters, prompt bindings, hot reload,
 //! checkpoints, authoring errors and the axiom-town port.
 use axiom_core::{gameplay::RuntimeCommand, ContentPackage, World};
-use axiom_runtime::{installed_registry, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{ActionMap, WorldRuntime};
 use serde_json::{json, Value};
 
 /// Targets and interactors on an empty plane. Event `talk` (payload interactor + target)

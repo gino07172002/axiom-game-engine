@@ -8,7 +8,7 @@ use serde_json::json;
 fn spin_world() -> World {
     ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/spin-pack"),
-        &axiom_runtime::installed_registry()
+        &axiom_runtime::standard_registry()
             .with(plugin::SpinPlugin)
             .authoring,
     )
@@ -18,7 +18,7 @@ fn spin_world() -> World {
 
 #[test]
 fn external_plugin_adds_a_system_without_touching_engine_crates() {
-    let registry = axiom_runtime::installed_registry().with(plugin::SpinPlugin);
+    let registry = axiom_runtime::standard_registry().with(plugin::SpinPlugin);
     let mut r = WorldRuntime::new(spin_world(), 1, registry).unwrap();
     assert!(r.observation().systems.contains(&"spin.step".to_string()));
     for _ in 0..60 {
@@ -38,7 +38,7 @@ fn external_plugin_adds_a_system_without_touching_engine_crates() {
 
 #[test]
 fn the_external_plugin_announces_a_tagged_world_on_its_first_step() {
-    let registry = axiom_runtime::installed_registry().with(plugin::SpinPlugin);
+    let registry = axiom_runtime::standard_registry().with(plugin::SpinPlugin);
     let mut r = WorldRuntime::new(spin_world(), 1, registry).unwrap();
     assert_eq!(r.observation().metrics["audio"]["emitted"], 0);
     r.step(&ActionMap::default());
@@ -57,7 +57,7 @@ fn the_external_plugin_switches_scenes_visibility_and_rotation() {
         serde_json::from_value(json!({"id":"showcase","entities":["cube"],"active":false}))
             .unwrap(),
     );
-    let registry = axiom_runtime::installed_registry().with(plugin::SpinPlugin);
+    let registry = axiom_runtime::standard_registry().with(plugin::SpinPlugin);
     let mut r = WorldRuntime::new(w, 1, registry).unwrap();
     let slot = r.state.compiled.indices["cube"];
     let display = |r: &mut WorldRuntime, args| {
@@ -91,7 +91,7 @@ fn the_external_plugin_switches_scenes_visibility_and_rotation() {
 fn worlds_using_the_plugin_are_rejected_by_a_registry_without_it() {
     let error = ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/spin-pack"),
-        &axiom_runtime::installed_registry().authoring,
+        &axiom_runtime::standard_registry().authoring,
     )
     .err()
     .unwrap();
@@ -100,7 +100,7 @@ fn worlds_using_the_plugin_are_rejected_by_a_registry_without_it() {
 
 #[test]
 fn plugin_schema_validation_applies_to_edits() {
-    let registry = axiom_runtime::installed_registry().with(plugin::SpinPlugin);
+    let registry = axiom_runtime::standard_registry().with(plugin::SpinPlugin);
     let mut store = axiom_core::Store::memory_with(registry.authoring, spin_world()).unwrap();
     let error = store
         .execute(axiom_core::Request::Acl {
@@ -127,7 +127,7 @@ impl Plugin for Shadowing {
 
 #[test]
 fn plugins_cannot_silently_replace_installed_systems_or_actions() {
-    let error = axiom_runtime::installed_registry()
+    let error = axiom_runtime::standard_registry()
         .try_with(Shadowing)
         .err()
         .unwrap();
@@ -147,9 +147,9 @@ impl Plugin for Named {
 
 #[test]
 fn the_registry_records_plugin_ids_and_refuses_duplicates_and_bad_ids() {
-    let registry = axiom_runtime::installed_registry().with(plugin::SpinPlugin);
+    let registry = axiom_runtime::standard_registry().with(plugin::SpinPlugin);
     assert_eq!(registry.plugins, ["example.spin"]);
-    assert!(axiom_runtime::installed_registry().plugins.is_empty());
+    assert!(axiom_runtime::standard_registry().plugins.is_empty());
     let error = registry.clone().try_with(plugin::SpinPlugin).err().unwrap();
     assert!(
         format!("{error:#}").contains("already installed"),

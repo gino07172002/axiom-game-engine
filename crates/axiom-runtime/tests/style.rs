@@ -9,14 +9,14 @@ use serde_json::json;
 fn lab() -> World {
     ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/style-lab"),
-        &axiom_runtime::installed_registry().authoring,
+        &axiom_official::installed_registry().authoring,
     )
     .unwrap()
     .world
 }
 
 fn runtime(world: World) -> anyhow::Result<WorldRuntime> {
-    WorldRuntime::new(world, 1, axiom_runtime::installed_registry())
+    WorldRuntime::new(world, 1, axiom_official::installed_registry())
 }
 
 #[test]
@@ -116,7 +116,7 @@ fn unknown_materials_bones_and_images_are_reported_at_their_field() {
         .unwrap()
         .components
         .insert("render.decal".into(), json!({"image":"nope"}));
-    let error = axiom_runtime::installed_registry()
+    let error = axiom_official::installed_registry()
         .authoring
         .validate_world(&world)
         .unwrap_err();

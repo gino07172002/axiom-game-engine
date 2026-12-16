@@ -38,7 +38,7 @@ static GLOBAL: Counting = Counting;
 fn lab() -> World {
     ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/animator-lab"),
-        &axiom_runtime::installed_registry().authoring,
+        &axiom_official::installed_registry().authoring,
     )
     .unwrap()
     .world
@@ -74,7 +74,7 @@ fn set_speed(r: &mut WorldRuntime, speed: f32) {
 
 #[test]
 fn measured_speed_drives_idle_walk_run_and_a_trigger_waves() {
-    let mut r = WorldRuntime::new(lab(), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(lab(), 1, axiom_official::installed_registry()).unwrap();
     // The pack starts walking (1.2 m/s); stand still first.
     set_speed(&mut r, 0.0);
     run(&mut r, 10);
@@ -127,7 +127,7 @@ fn measured_speed_drives_idle_walk_run_and_a_trigger_waves() {
 
 #[test]
 fn commands_on_the_wrong_kind_of_player_fail_with_reasons() {
-    let mut r = WorldRuntime::new(lab(), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(lab(), 1, axiom_official::installed_registry()).unwrap();
     let play = call(
         &mut r,
         "animation",
@@ -178,7 +178,7 @@ fn commands_on_the_wrong_kind_of_player_fail_with_reasons() {
         .unwrap()
         .components
         .remove("animation.controller");
-    let mut plain = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut plain = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     let e = call(
         &mut plain,
         "animation",
@@ -194,7 +194,7 @@ fn a_missing_clip_or_controller_is_an_explicit_error() {
     let mut w = lab();
     w.resources.get_mut("animation.controllers").unwrap()["controllers"]["locomotion"]["states"]
         ["idle"]["motion"]["clip"] = json!("nope");
-    let e = WorldRuntime::new(w, 1, axiom_runtime::installed_registry())
+    let e = WorldRuntime::new(w, 1, axiom_official::installed_registry())
         .err()
         .map(|e| format!("{e:#}"))
         .unwrap();
@@ -206,7 +206,7 @@ fn a_missing_clip_or_controller_is_an_explicit_error() {
         .unwrap()
         .components
         .insert("animation.controller".into(), json!({"controller":"ghost"}));
-    let e = axiom_runtime::installed_registry()
+    let e = axiom_official::installed_registry()
         .authoring
         .validate_world(&w)
         .err()
@@ -234,17 +234,19 @@ fn scenario() -> axiom_runtime::scenario::Scenario {
 
 #[test]
 fn scenario_replay_has_the_same_state_hash() {
-    let a = axiom_runtime::scenario::run(lab(), 1, axiom_runtime::installed_registry(), scenario())
-        .unwrap();
-    let b = axiom_runtime::scenario::run(lab(), 1, axiom_runtime::installed_registry(), scenario())
-        .unwrap();
+    let a =
+        axiom_runtime::scenario::run(lab(), 1, axiom_official::installed_registry(), scenario())
+            .unwrap();
+    let b =
+        axiom_runtime::scenario::run(lab(), 1, axiom_official::installed_registry(), scenario())
+            .unwrap();
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(a["state_hash"], b["state_hash"]);
     // The controller state is part of the hash: a different trigger tick changes it.
     let mut later = scenario();
     later.commands[3].tick = 810;
-    let c =
-        axiom_runtime::scenario::run(lab(), 1, axiom_runtime::installed_registry(), later).unwrap();
+    let c = axiom_runtime::scenario::run(lab(), 1, axiom_official::installed_registry(), later)
+        .unwrap();
     assert_ne!(a["state_hash"], c["state_hash"]);
 }
 
@@ -271,7 +273,7 @@ fn round_trip(w: World, r: &mut WorldRuntime, ticks: u32) -> axiom_runtime::chec
     let saved = r.checkpoint().unwrap();
     let text = serde_json::to_string(&saved).unwrap();
     let saved: axiom_runtime::checkpoint::Checkpoint = serde_json::from_str(&text).unwrap();
-    let mut restored = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut restored = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     restored.restore_checkpoint(&saved).unwrap();
     assert_eq!(hash(&restored), hash(r), "restored state differs");
     run(r, ticks);
@@ -287,7 +289,7 @@ fn round_trip(w: World, r: &mut WorldRuntime, ticks: u32) -> axiom_runtime::chec
 #[test]
 fn checkpoints_round_trip_controller_and_clip_playback() {
     // Controller: saved half way through the cross-fade into the wave one-shot.
-    let mut r = WorldRuntime::new(savable(true), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(savable(true), 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 20);
     call(
         &mut r,
@@ -302,7 +304,7 @@ fn checkpoints_round_trip_controller_and_clip_playback() {
     assert!(saved.systems.contains_key("animation.evaluate"));
     assert_eq!(controller(&r)["state"], "idle");
     // Plain player: saved during a clip fade and a speed ramp, with a bone override.
-    let mut r = WorldRuntime::new(savable(false), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(savable(false), 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 20);
     call(
         &mut r,
@@ -329,7 +331,7 @@ fn checkpoints_round_trip_controller_and_clip_playback() {
     let mut old = saved.clone();
     old.systems.clear();
     let mut fresh =
-        WorldRuntime::new(savable(false), 1, axiom_runtime::installed_registry()).unwrap();
+        WorldRuntime::new(savable(false), 1, axiom_official::installed_registry()).unwrap();
     let e = format!("{:#}", fresh.restore_checkpoint(&old).unwrap_err());
     assert!(
         e.contains("lacks the state of system animation.evaluate"),
@@ -339,7 +341,7 @@ fn checkpoints_round_trip_controller_and_clip_playback() {
 
 #[test]
 fn hot_reload_keeps_the_current_state_and_parameters() {
-    let mut r = WorldRuntime::new(lab(), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(lab(), 1, axiom_official::installed_registry()).unwrap();
     set_speed(&mut r, 2.0);
     run(&mut r, 90);
     assert_eq!(controller(&r)["state"], "move");
@@ -356,7 +358,7 @@ fn hot_reload_keeps_the_current_state_and_parameters() {
 
 /// Allocations made by 240 steady steps of `w` (after a 30-step warm-up; `poke` runs first).
 fn step_allocations(w: World, poke: bool) -> u64 {
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     if poke {
         call(
             &mut r,
@@ -428,7 +430,7 @@ fn speed_changes_the_rate_without_resetting_time_and_ramps() {
         "animation.player".into(),
         json!({"asset":"axiom-short","clip":"sit"}),
     );
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 24);
     let t0 = inspect(&mut r, "walker")["time"].as_f64().unwrap();
     assert!((t0 - 0.2).abs() < 0.01, "{t0}");
@@ -488,7 +490,7 @@ fn a_controller_state_rate_follows_its_speed_parameter() {
         .unwrap()
         .components
         .remove("path.follow");
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 60);
     let a = controller(&r)["time"].as_f64().unwrap();
     call(
@@ -554,7 +556,8 @@ fn variable(r: &WorldRuntime, name: &str) -> Value {
 
 #[test]
 fn clip_markers_emit_events_and_cues_once_per_loop_and_on_end_counts_cycles() {
-    let mut r = WorldRuntime::new(eventful(false), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r =
+        WorldRuntime::new(eventful(false), 1, axiom_official::installed_registry()).unwrap();
     // walk is one second long: markers at 0.1, 1.1, 2.1; three completed cycles by 3.04 s.
     run(&mut r, 365);
     assert_eq!(variable(&r, "beats"), 3);
@@ -577,7 +580,7 @@ fn clip_markers_emit_events_and_cues_once_per_loop_and_on_end_counts_cycles() {
 
 #[test]
 fn markers_follow_the_controller_state_and_undeclared_events_are_refused() {
-    let mut r = WorldRuntime::new(eventful(true), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(eventful(true), 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 10);
     call(
         &mut r,
@@ -597,7 +600,7 @@ fn markers_follow_the_controller_state_and_undeclared_events_are_refused() {
     let mut w = eventful(false);
     w.resources.get_mut("animation.library").unwrap()["markers"]["walk"][0]["event"] =
         json!("nope");
-    let e = WorldRuntime::new(w, 1, axiom_runtime::installed_registry())
+    let e = WorldRuntime::new(w, 1, axiom_official::installed_registry())
         .err()
         .map(|e| format!("{e:#}"))
         .unwrap();
@@ -607,7 +610,7 @@ fn markers_follow_the_controller_state_and_undeclared_events_are_refused() {
     );
     let mut w = eventful(false);
     w.resources.get_mut("animation.library").unwrap()["markers"]["walk"][0]["cue"] = json!("boom");
-    let e = WorldRuntime::new(w, 1, axiom_runtime::installed_registry())
+    let e = WorldRuntime::new(w, 1, axiom_official::installed_registry())
         .err()
         .map(|e| format!("{e:#}"))
         .unwrap();
@@ -632,7 +635,7 @@ fn an_fsm_continues_after_a_one_shot_clip_with_clip_finished() {
         .unwrap()
         .components
         .insert("fsm.agent".into(), json!({"machine":"show"}));
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     let state = |r: &mut WorldRuntime| {
         call(r, "fsm", "inspect", json!({"id":"walker"})).unwrap()["result"]["state"].clone()
     };
@@ -661,7 +664,7 @@ fn a_transition_finishes_the_left_state_and_edits_or_seeks_do_not_refire_markers
         .components
         .get_mut("animation.player")
         .unwrap()["on_end"] = json!("looped");
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 10);
     call(
         &mut r,
@@ -674,7 +677,8 @@ fn a_transition_finishes_the_left_state_and_edits_or_seeks_do_not_refire_markers
     assert_eq!(controller(&r)["state"], "idle");
     assert_eq!(variable(&r, "loops"), 1, "the wave completion fired on_end");
     // Plain player: a content edit during play keeps the markers already passed.
-    let mut r = WorldRuntime::new(eventful(false), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r =
+        WorldRuntime::new(eventful(false), 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 60);
     assert_eq!(variable(&r, "beats"), 1);
     let mut edited = eventful(false);
@@ -709,7 +713,7 @@ fn a_transition_finishes_the_left_state_and_edits_or_seeks_do_not_refire_markers
     // A marker past the end of a clip is refused.
     let mut w = eventful(false);
     w.resources.get_mut("animation.library").unwrap()["markers"]["walk"][0]["at"] = json!(5.0);
-    let e = WorldRuntime::new(w, 1, axiom_runtime::installed_registry())
+    let e = WorldRuntime::new(w, 1, axiom_official::installed_registry())
         .err()
         .map(|e| format!("{e:#}"))
         .unwrap();
@@ -760,7 +764,7 @@ fn steer(r: &mut WorldRuntime, x: f32, y: f32) {
 
 #[test]
 fn an_eight_direction_2d_blend_weighs_the_mascot_clips() {
-    let mut r = WorldRuntime::new(directional(), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(directional(), 1, axiom_official::installed_registry()).unwrap();
     let s = std::f32::consts::FRAC_1_SQRT_2;
     for (x, y, clip) in [
         (0.0, 1.0, "walk"),
@@ -808,14 +812,14 @@ fn an_eight_direction_blend_replays_identically_and_steps_without_allocating() {
     let a = axiom_runtime::scenario::run(
         directional(),
         1,
-        axiom_runtime::installed_registry(),
+        axiom_official::installed_registry(),
         scenario(),
     )
     .unwrap();
     let b = axiom_runtime::scenario::run(
         directional(),
         1,
-        axiom_runtime::installed_registry(),
+        axiom_official::installed_registry(),
         scenario(),
     )
     .unwrap();
@@ -827,7 +831,7 @@ fn an_eight_direction_blend_replays_identically_and_steps_without_allocating() {
     walker.components.remove("animation.controller");
     walker.components.remove("animation.player");
     let count = |w: World| {
-        let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+        let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
         if r.state
             .compiled
             .entities

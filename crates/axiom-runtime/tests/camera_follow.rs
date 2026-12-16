@@ -3,7 +3,8 @@
 //! `camera.activate` / `camera.follow.set` / `camera.inspect`, authoring errors and mover
 //! conflicts, budgets, hot reload, checkpoints and spawns.
 use axiom_core::{gameplay::RuntimeCommand, raycast::Shape, World};
-use axiom_runtime::{camera_rig::CameraRigSystem, installed_registry, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{camera_rig::CameraRigSystem, ActionMap, WorldRuntime};
 use glam::{Quat, Vec3};
 use serde_json::{json, Value};
 

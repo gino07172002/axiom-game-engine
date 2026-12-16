@@ -9,9 +9,17 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 # axiom-player、axiom-core… 使用同一個 tag
 ```
 
+## 未發行(引擎／玩法解耦 M2)
+
+- **破壞性**:`axiom_runtime::installed_registry()` 已移除,改用新 crate `axiom-official` 的 `official_registry()`(或同義的 `installed_registry()`)。這個組合是 `standard_registry()` 加上過渡期仍留在 runtime 的 FPS/RTS/Action/Combat(M3 搬出),再加上官方外掛。只需要通用引擎的外掛與工具改用 `axiom_runtime::standard_registry()`。
+- **破壞性**:Rhythm 與 Showcase 已搬出 runtime,改成外掛 crate `axiom-plugin-rhythm`(`RhythmPlugin`,id `axiom.rhythm`)與 `axiom-plugin-showcase`(`ShowcasePlugin`,id `axiom.showcase`)。`axiom_runtime::showcase` 與 `axiom_runtime::rhythm` 模組不再存在。
+- **破壞性**:`axiom_runtime::{animation_demo, benchmark, rts_stress}` 搬到新 crate `axiom-devtools`。`process_memory` 改放在 `axiom_runtime::measure::process_memory`。
+- **中性 CLI**:沒給 `--pack` 時,新資料庫一律從中性空世界(`content/empty`)開始,不再隱含載入 FPS。要玩 FPS 請明確傳 `--pack content/fps`。`Play Axiom.cmd`、`Edit Axiom.cmd` 和 `scripts/play.ps1` 只在資料庫還不存在時才傳入這個參數。
+- **`game.json`**:`package` 只列出內容實際用到的外掛,包括它們遞移依賴的外掛;沒有在 `plugins` topic 描述的外掛則保守地全部列入。另外新增 `plugin_versions` 欄位。玩家程式要求每個外掛 major 版本相同,且版本不低於打包時的版本。舊的 `game.json` 沒有這個欄位,仍然可以開啟:這時只比對外掛 id,內容的 capability 則在載入時檢查,缺少時回報 `missing_capability`。
+
 ## 未發行(引擎／玩法解耦 M1,`docs/plans/engine-separation/`)
 
-- **組合根**:`axiom_runtime::base_registry()`(只有核心)、`standard_registry()`(核心 + 所有通用 engine module,不含 FPS/RTS/Action/Combat/Rhythm/Showcase)。`installed_registry()` 照舊可用,是過渡期的 legacy 組合。新的遊戲應從 `standard_registry()` 開始,只加自己需要的外掛。
+- **組合根**:`axiom_runtime::base_registry()`(只有核心)、`standard_registry()`(核心 + 所有通用 engine module,不含 FPS/RTS/Action/Combat/Rhythm/Showcase)。`installed_registry()` 是過渡期的 legacy 組合(M2 已移到 `axiom-official`)。新的遊戲應從 `standard_registry()` 開始,只加自己需要的外掛。
 - **外掛描述**:`Plugin::version()`(`MAJOR.MINOR.PATCH`,預設 `0.0.0`)、`Plugin::requires()`(`PluginRequirement { plugin, min_version }`,要求 major 相同且版本不低於 `min_version`)。兩者都有預設實作,既有外掛不需修改。
 - **原子註冊**:新增 `RuntimeRegistry::try_add(&mut self, plugin)`,失敗時 registry 完全不變。`try_with` 與 `with` 改為建立在它之上。**行為變更**:以前只檢查 system factory 和 action schema 的覆寫,現在外掛只能「新增」,任何修改或刪除已安裝項目的動作都會被拒絕,包括 capability 版本、component/resource/action descriptor(含 validator 與 normalizer)、system descriptor、topic、native event、migration、mover,以及移除或重排 validator 等 hook。如果外掛原本會覆寫既有的 topic 或 descriptor,升級後會在啟動時收到明確錯誤。
 - **探索**:`axiom discover plugins` 列出已安裝外掛的 version、requires,以及它新增的 capability/component/resource/action/system/topic/event/hook。

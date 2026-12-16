@@ -3,7 +3,8 @@
 //! child / light / mesh / variable tracks, authoring errors (conflicts, budgets), hot reload,
 //! spawns and checkpoints.
 use axiom_core::{gameplay::RuntimeCommand, Diagnostic, World};
-use axiom_runtime::{installed_registry, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{ActionMap, WorldRuntime};
 use glam::{Quat, Vec3};
 use serde_json::{json, Value};
 

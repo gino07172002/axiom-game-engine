@@ -9,7 +9,7 @@
 //! Automation flags: `--smoke-frames N --screenshot PATH --db PATH --port P`.
 //!
 //! A game with native plugins builds its own player from this library:
-//! `fn main() { axiom_player::main_with(axiom_runtime::installed_registry().with(MyPlugin)) }`
+//! `fn main() { axiom_player::main_with(axiom_official::official_registry().with(MyPlugin)) }`
 //! (with `#![windows_subsystem = "windows"]` in that binary), and ships it with
 //! `package --player`. The player refuses `game.json` plugins it was not built with.
 
@@ -37,11 +37,12 @@ struct Game {
     id: String,
     title: String,
     plugins: Vec<String>,
+    plugin_versions: std::collections::BTreeMap<String, String>,
     /// Canonical shipped pack directory, inside the canonical game folder.
     pack: PathBuf,
 }
 
-/// Runs the player with `registry` (the built-in one is `axiom_runtime::installed_registry()`).
+/// Runs the player with `registry` (the built-in one is `axiom_official::official_registry()`).
 pub fn main_with(registry: RuntimeRegistry) {
     std::panic::set_hook(Box::new(|info| report(&format!("panic: {info}"))));
     if let Err(error) = run(registry) {
@@ -61,7 +62,7 @@ fn run(registry: RuntimeRegistry) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create database directory {}", parent.display()))?;
     }
-    ensure_plugins(&game.plugins, &registry.plugins)?;
+    ensure_plugins(&game.plugins, &game.plugin_versions, &registry)?;
     let world = axiom_core::ContentPackage::load(&game.pack, &registry.authoring)
         .with_context(|| format!("load game content {}", game.pack.display()))?
         .world;
@@ -135,15 +136,23 @@ fn read_game(dir: &Path) -> Result<Game> {
         id: game.id,
         title: game.title,
         plugins: game.plugins,
+        plugin_versions: game.plugin_versions,
         pack,
     })
 }
 
-/// Every plugin the game needs must be compiled into this player.
-fn ensure_plugins(needed: &[String], installed: &[String]) -> Result<()> {
+/// Every plugin the game needs must be compiled into this player, with the same major
+/// version and at least the version the game was packaged with (`plugin_versions`; games
+/// packaged before plugin versions list ids only, and their content's capabilities are
+/// checked when it loads). Refused before the database is opened or written.
+fn ensure_plugins(
+    needed: &[String],
+    versions: &std::collections::BTreeMap<String, String>,
+    registry: &RuntimeRegistry,
+) -> Result<()> {
     let missing: Vec<&str> = needed
         .iter()
-        .filter(|id| !installed.contains(id))
+        .filter(|id| !registry.plugins.contains(id))
         .map(String::as_str)
         .collect();
     ensure!(
@@ -151,6 +160,20 @@ fn ensure_plugins(needed: &[String], installed: &[String]) -> Result<()> {
         "this player was built without the plugins the game needs: {} (package the game with --player set to the player built with them)",
         missing.join(", ")
     );
+    for (id, wanted) in versions {
+        let installed = registry
+            .plugin_versions
+            .get(id)
+            .map_or("0.0.0", String::as_str);
+        let parse = axiom_runtime::world::parse_plugin_version;
+        let (Some(have), Some(want)) = (parse(installed), parse(wanted)) else {
+            anyhow::bail!("plugin {id}: unreadable version (player {installed}, game {wanted})");
+        };
+        ensure!(
+            have[0] == want[0] && have >= want,
+            "this player has plugin {id} {installed}, the game needs {wanted}-compatible (same major, at least that version)"
+        );
+    }
     Ok(())
 }
 
@@ -368,14 +391,46 @@ mod tests {
                 "{bad}"
             );
         }
-        let installed = vec!["example.spin".to_string()];
-        assert!(ensure_plugins(&[], &installed).is_ok());
-        assert!(ensure_plugins(&listed[..1], &installed).is_ok());
-        let error = format!("{:#}", ensure_plugins(&listed, &installed).unwrap_err());
+        struct Named;
+        impl axiom_runtime::world::Plugin for Named {
+            fn id(&self) -> &str {
+                "example.spin"
+            }
+            fn version(&self) -> &str {
+                "1.2.0"
+            }
+            fn register(&self, _: &mut RuntimeRegistry) {}
+        }
+        let mut installed = axiom_runtime::base_registry();
+        installed.try_add(Named).unwrap();
+        let none = std::collections::BTreeMap::new();
+        assert!(ensure_plugins(&[], &none, &installed).is_ok());
+        assert!(ensure_plugins(&listed[..1], &none, &installed).is_ok());
+        let error = format!(
+            "{:#}",
+            ensure_plugins(&listed, &none, &installed).unwrap_err()
+        );
         assert!(
             error.contains("game.a") && !error.contains("example.spin"),
             "{error}"
         );
+        // Same major and at least the packaged version.
+        let packaged = |v: &str| {
+            std::collections::BTreeMap::from([("example.spin".to_string(), v.to_string())])
+        };
+        for ok in ["1.0.0", "1.2.0"] {
+            assert!(
+                ensure_plugins(&listed[..1], &packaged(ok), &installed).is_ok(),
+                "{ok}"
+            );
+        }
+        for bad in ["1.3.0", "2.0.0", "0.9.0"] {
+            let error = format!(
+                "{:#}",
+                ensure_plugins(&listed[..1], &packaged(bad), &installed).unwrap_err()
+            );
+            assert!(error.contains("example.spin 1.2.0"), "{bad}: {error}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

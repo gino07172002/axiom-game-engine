@@ -1,0 +1,15 @@
+[package]
+name = "axiom-plugin-rhythm"
+description = "Optional rhythm (duet timing) gameplay plugin for Axiom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axiom-core.workspace = true
+axiom-runtime.workspace = true
+axiom-animation.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+egui = "0.31"

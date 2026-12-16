@@ -1,5 +1,6 @@
 use axiom_core::{ContentPackage, Request, Store};
-use axiom_runtime::{installed_registry, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::WorldRuntime;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 

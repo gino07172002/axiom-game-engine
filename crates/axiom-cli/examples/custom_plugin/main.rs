@@ -5,5 +5,5 @@
 mod plugin;
 
 fn main() {
-    axiom::main_with(axiom_runtime::installed_registry().with(plugin::SpinPlugin));
+    axiom::main_with(axiom_runtime::standard_registry().with(plugin::SpinPlugin));
 }

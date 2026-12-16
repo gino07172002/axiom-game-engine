@@ -2,7 +2,8 @@
 //! (`examples/town-ui-effects.acl`) runs `examples/town-ui-effects.scenario.json`, which checks
 //! the effects through `observe` (`ui_effects`) at given ticks.
 use axiom_core::{ContentPackage, Request, Store};
-use axiom_runtime::{installed_registry, scenario};
+use axiom_official::installed_registry;
+use axiom_runtime::scenario;
 
 fn example(name: &str) -> String {
     std::fs::read_to_string(format!(

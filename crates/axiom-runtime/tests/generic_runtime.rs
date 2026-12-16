@@ -23,7 +23,7 @@ fn fps_and_motion_are_scheduled_through_the_same_registry() {
         )
         .unwrap();
     w.entities.push(marker);
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     for _ in 0..120 {
         r.step(&ActionMap::default());
     }
@@ -75,7 +75,7 @@ fn custom_columns_survive_reload_and_entity_refs_are_relinked() {
 #[test]
 fn fps_hud_and_presets_use_the_applied_revision() {
     let w = axiom_fps::demo_world().unwrap();
-    let mut r = WorldRuntime::new(w.clone(), 7, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w.clone(), 7, axiom_official::installed_registry()).unwrap();
     assert_eq!(r.observation().metrics["fps_revision"], 7);
     r.reconcile(w, 8).unwrap();
     assert_eq!(r.observation().metrics["fps_revision"], 8);
@@ -228,7 +228,7 @@ fn fps_content_runs_through_generic_actions_and_scenario() {
         "../../../examples/fps-regression.scenario.json"
     ))
     .unwrap();
-    let report = scenario::run(w, 1, axiom_runtime::installed_registry(), scenario).unwrap();
+    let report = scenario::run(w, 1, axiom_official::installed_registry(), scenario).unwrap();
     assert_eq!(report["ok"], true);
     assert_eq!(report["observation"]["tick"], 240);
     assert!(report["observation"]["shots"].as_u64().unwrap() >= 5);
@@ -286,7 +286,7 @@ fn replacing_the_world_with_another_world_id_starts_fresh_simulation_state() {
 #[test]
 fn switching_to_another_fps_world_starts_a_fresh_round() {
     let w = axiom_fps::demo_world().unwrap();
-    let mut r = WorldRuntime::new(w.clone(), 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w.clone(), 1, axiom_official::installed_registry()).unwrap();
     let mut fire = ActionMap::default();
     fire.0.insert("fire".into(), 1.0);
     for _ in 0..4 {

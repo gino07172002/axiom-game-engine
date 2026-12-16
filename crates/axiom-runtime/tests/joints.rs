@@ -2,7 +2,8 @@
 //! contact events (`physics.collider` `sensor`, `on_enter` / `on_exit` into `behavior.program`):
 //! behaviour, ordering, checkpoints, hot reload, replay and authoring errors.
 use axiom_core::{gameplay::RuntimeCommand, World};
-use axiom_runtime::{installed_registry, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{ActionMap, WorldRuntime};
 use glam::Vec3;
 use serde_json::{json, Value};
 

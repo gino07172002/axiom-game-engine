@@ -448,7 +448,7 @@ fn invalid_world_references_types_and_bindings_fail_before_commit() {
 #[test]
 fn fps_still_uses_its_registered_system_and_rejects_unsupported_save() {
     let w = axiom_fps::demo_world().unwrap();
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     for _ in 0..120 {
         r.step(&ActionMap::default());
     }
@@ -533,7 +533,7 @@ fn gameplay_and_fps_compose_without_genre_branch() {
     w.capabilities.insert("behavior".into(), 1);
     w.systems.push("behavior.execute".into());
     w.resources.insert("behavior.program".into(),json!({"variables":{"quest_done":false},"events":{"quest":{"fields":{}}},"rules":[{"id":"quest","event":"quest","actions":[{"kind":"set","variable":"quest_done","value":{"kind":"literal","value":true}}]}]}));
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     r.command(&RuntimeCommand::Emit {
         event: "quest".into(),
         fields: BTreeMap::new(),

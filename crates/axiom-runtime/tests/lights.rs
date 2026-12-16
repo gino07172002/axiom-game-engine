@@ -1,6 +1,7 @@
 //! Authored lights end to end: pack load, compile, render-frame extraction and GPU packing.
 use axiom_core::{ContentPackage, LightKind, World};
-use axiom_runtime::{installed_registry, lighting, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{lighting, ActionMap, WorldRuntime};
 use glam::Vec3;
 
 fn pack(name: &str) -> World {

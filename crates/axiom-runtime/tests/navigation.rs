@@ -2,7 +2,8 @@
 //! unreachable targets, moving entity targets, separation, the per-step search budget,
 //! authoring errors, hot reload, checkpoints, runtime commands, bindings and the pointer.
 use axiom_core::{gameplay::RuntimeCommand, World};
-use axiom_runtime::{installed_registry, world::PointerKind, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{world::PointerKind, ActionMap, WorldRuntime};
 use glam::{Vec2, Vec3};
 use serde_json::{json, Value};
 

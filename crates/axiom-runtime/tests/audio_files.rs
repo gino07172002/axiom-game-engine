@@ -3,7 +3,8 @@
 //! clips, `observe` file metadata, hot reload when the file content changes, and
 //! recoverable errors (missing, corrupt, over budget, outside the pack) that name the path.
 use axiom_core::{ContentPackage, Diagnostic, World};
-use axiom_runtime::{audio_file::encode_wav, installed_registry, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{audio_file::encode_wav, ActionMap, WorldRuntime};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 

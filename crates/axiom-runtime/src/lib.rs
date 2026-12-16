@@ -1,14 +1,15 @@
 // The editor discovery topic (editor/commands.rs) is one large serde_json::json! literal.
 #![recursion_limit = "512"]
+// Lets sources written against the public crate path (`axiom_runtime::...`) compile inside
+// this crate's own unit tests (see `test_support`).
+extern crate self as axiom_runtime;
 pub mod action;
 pub mod animation;
-pub mod animation_demo;
 pub mod app;
 mod asset_reload;
 mod audio;
 pub mod audio_file;
 pub mod audio_mix;
-pub mod benchmark;
 pub mod bound_ui;
 pub mod branding;
 pub mod bridge;
@@ -46,15 +47,12 @@ pub mod postfx;
 mod postfx_gpu;
 pub mod presentation;
 pub mod render;
-mod rhythm;
 pub mod rts;
-pub mod rts_stress;
 pub mod scenario;
 mod screenshot;
 pub mod shader;
 mod shader_gpu;
 pub mod shadow_local;
-pub mod showcase;
 pub mod snapshot;
 pub mod spatial_audio;
 pub mod ssao;
@@ -108,40 +106,35 @@ fn register_standard_modules(r: &mut world::RuntimeRegistry) {
     editor::register_topics(&mut r.authoring);
     r.authoring.verify_warnings.push(ui::verify_font_glyphs);
 }
-/// Legacy composition (transitional, see `docs/plans/engine-separation`): the standard
-/// engine plus the official FPS, RTS, Action, Combat, Rhythm and Showcase modules that still
-/// live in this crate. Registration order is the historical one, so content validated by
-/// earlier builds sees the same validator order. New hosts should start from
-/// [`standard_registry`] and add only the gameplay they need.
-pub fn installed_registry() -> world::RuntimeRegistry {
-    let mut r = world::RuntimeRegistry::core();
-    fps::register(&mut r);
-    rts::register(&mut r);
-    animation::register(&mut r);
-    audio::register(&mut r);
-    spatial_audio::register(&mut r);
-    input::register(&mut r);
-    action::register(&mut r);
-    combat::register(&mut r);
-    rhythm::register(&mut r);
-    geometry::register(&mut r);
-    static_mesh::register(&mut r);
-    fsm::register(&mut r);
-    trigger::register(&mut r);
-    interact::register(&mut r);
-    path_follow::register(&mut r);
-    tween::register(&mut r);
-    nav_agent::register(&mut r);
-    physics::register(&mut r);
-    camera_rig::register(&mut r);
-    nameplate::register(&mut r);
-    ui_effects::register(&mut r);
-    vfx::register(&mut r);
-    postfx::register(&mut r);
-    showcase::register(&mut r);
-    shader::register(&mut r.authoring);
-    r.authoring.package_resolvers.push(ibl::resolve_package);
-    editor::register_topics(&mut r.authoring);
-    r.authoring.verify_warnings.push(ui::verify_font_glyphs);
-    r
+/// Gameplay that still lives in this crate while the separation plan moves it out (FPS,
+/// RTS, Action, Combat; M3). Hosts get it through `axiom_official::official_registry()`;
+/// it is public only so that crate can compose it, and it will be removed.
+#[doc(hidden)]
+pub fn register_transitional_gameplay(r: &mut world::RuntimeRegistry) {
+    fps::register(r);
+    rts::register(r);
+    action::register(r);
+    combat::register(r);
+}
+#[cfg(test)]
+pub(crate) use test_support::official_registry as installed_registry;
+/// Test-only composition for this crate's unit tests, which exercise the editor and runtime
+/// on the official content: the same plugins as `axiom_official::official_registry()`,
+/// compiled from the plugin crates' sources (a library cannot depend on a crate that depends
+/// on it). Never part of a build that ships.
+#[cfg(test)]
+pub(crate) mod test_support {
+    #[allow(dead_code)]
+    #[path = "../../../plugins/rhythm/src/lib.rs"]
+    mod rhythm;
+    #[allow(dead_code)]
+    #[path = "../../../plugins/showcase/src/lib.rs"]
+    mod showcase;
+    pub(crate) fn official_registry() -> crate::world::RuntimeRegistry {
+        let mut r = crate::standard_registry();
+        crate::register_transitional_gameplay(&mut r);
+        r.try_add(rhythm::RhythmPlugin).unwrap();
+        r.try_add(showcase::ShowcasePlugin).unwrap();
+        r
+    }
 }

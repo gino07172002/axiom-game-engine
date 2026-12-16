@@ -2,7 +2,7 @@ use axiom_core::Store;
 
 #[test]
 fn load_profile_reports_each_stage_with_scope() {
-    let registry = axiom_runtime::installed_registry();
+    let registry = axiom_official::installed_registry();
     let world = axiom_fps::demo_world().unwrap();
     let store = Store::memory_with(registry.authoring.clone(), world).unwrap();
     let p = axiom_runtime::measure::load_profile(&store, &registry, 3).unwrap();

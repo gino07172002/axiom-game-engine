@@ -2,7 +2,8 @@
 //! its headless scenario passes. The script is replayed in-process through the same protocol the
 //! CLI uses (one ACL revision per stage, the seed included); see `scripts/build-street.ps1`.
 use axiom_core::{ContentPackage, Request, Store, World};
-use axiom_runtime::{installed_registry, scenario};
+use axiom_official::installed_registry;
+use axiom_runtime::scenario;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 

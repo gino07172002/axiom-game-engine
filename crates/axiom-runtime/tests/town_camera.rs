@@ -1,7 +1,8 @@
 //! Axiom Town hero: faces where it runs, and the mouse-wheel `zoom` axis moves the follow
 //! camera in to a first-person view at the hero's eyes and back out.
 use axiom_core::{ContentPackage, World};
-use axiom_runtime::{installed_registry, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{ActionMap, WorldRuntime};
 use glam::{Quat, Vec3};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;

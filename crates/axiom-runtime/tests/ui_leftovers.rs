@@ -1,7 +1,8 @@
 //! UI leftovers (docs/plan-player-settings.zh-TW.md U1) in the town: dialogue choices take a
 //! button class (not another kind), and engine strings come from the catalogs.
 use axiom_core::{ContentPackage, World};
-use axiom_runtime::{installed_registry, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::WorldRuntime;
 
 fn town() -> World {
     ContentPackage::load(

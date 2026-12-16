@@ -20,7 +20,7 @@ fn load(pack: &Path, registry: &RuntimeRegistry) -> World {
 #[test]
 fn standard_registry_has_no_gameplay_and_is_a_subset_of_the_legacy_one() {
     let standard = axiom_runtime::standard_registry();
-    let legacy = axiom_runtime::installed_registry();
+    let legacy = axiom_official::installed_registry();
     let a = &standard.authoring;
     for id in GAMEPLAY {
         assert!(!a.capabilities.contains_key(id), "capability {id}");
@@ -86,7 +86,7 @@ fn base_registry_is_the_core_alone() {
 #[test]
 fn neutral_packs_run_identically_and_gameplay_packs_are_refused() {
     let standard = axiom_runtime::standard_registry();
-    let legacy = axiom_runtime::installed_registry();
+    let legacy = axiom_official::installed_registry();
     let mut neutral = vec![];
     let mut refused = vec![];
     let mut packs: Vec<_> = std::fs::read_dir(root().join("content"))
@@ -136,4 +136,22 @@ fn neutral_packs_run_identically_and_gameplay_packs_are_refused() {
     assert!(neutral.contains(&"empty".to_owned()), "{neutral:?}");
     assert!(refused.contains(&"fps".to_owned()), "{refused:?}");
     eprintln!("neutral: {neutral:?}\nneeds gameplay: {refused:?}");
+}
+
+/// Separation M2: rhythm and showcase are no longer part of `axiom-runtime`; the official
+/// host adds them as versioned plugins.
+#[test]
+fn official_host_adds_rhythm_and_showcase_as_plugins() {
+    let official = axiom_official::official_registry();
+    assert_eq!(official.plugins, ["axiom.rhythm", "axiom.showcase"]);
+    let topic = &official.authoring.topics["plugins"]["installed"];
+    assert_eq!(
+        topic["axiom.rhythm"]["provides"]["capabilities"],
+        serde_json::json!(["rhythm"])
+    );
+    assert_eq!(
+        topic["axiom.showcase"]["provides"]["capabilities"],
+        serde_json::json!(["showcase"])
+    );
+    assert_eq!(topic["axiom.rhythm"]["version"], env!("CARGO_PKG_VERSION"));
 }

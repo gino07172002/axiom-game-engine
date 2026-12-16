@@ -208,7 +208,8 @@ dependencies = [
  "anyhow",
  "axiom-animation",
  "axiom-core",
- "axiom-fps",
+ "axiom-devtools",
+ "axiom-official",
  "axiom-runtime",
  "clap",
  "glam",
@@ -264,6 +265,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "axiom-devtools"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "axiom-animation",
+ "axiom-core",
+ "axiom-official",
+ "axiom-rts",
+ "axiom-runtime",
+ "glam",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "axiom-fps"
 version = "0.4.0"
 dependencies = [
@@ -276,14 +292,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "axiom-official"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "axiom-plugin-rhythm",
+ "axiom-plugin-showcase",
+ "axiom-runtime",
+]
+
+[[package]]
 name = "axiom-player"
 version = "0.4.0"
 dependencies = [
  "anyhow",
  "axiom-core",
+ "axiom-official",
  "axiom-runtime",
  "serde_json",
  "windows",
+]
+
+[[package]]
+name = "axiom-plugin-rhythm"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "axiom-animation",
+ "axiom-core",
+ "axiom-runtime",
+ "egui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "axiom-plugin-showcase"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "axiom-core",
+ "axiom-runtime",
+ "egui",
+ "glam",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -308,7 +361,9 @@ dependencies = [
  "axiom-animation",
  "axiom-combat",
  "axiom-core",
+ "axiom-devtools",
  "axiom-fps",
+ "axiom-official",
  "axiom-rts",
  "bytemuck",
  "egui",

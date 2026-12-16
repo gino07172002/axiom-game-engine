@@ -10,7 +10,7 @@ use std::sync::Arc;
 fn load(name: &str) -> World {
     ContentPackage::load(
         format!("{}/../../content/{name}", env!("CARGO_MANIFEST_DIR")),
-        &axiom_runtime::installed_registry().authoring,
+        &axiom_official::installed_registry().authoring,
     )
     .unwrap()
     .world
@@ -38,7 +38,7 @@ fn player_mut<'a>(w: &'a mut World, id: &str) -> &'a mut Value {
 }
 
 fn runtime(w: World) -> WorldRuntime {
-    WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap()
+    WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap()
 }
 
 fn run(r: &mut WorldRuntime, ticks: u32) {
@@ -172,7 +172,7 @@ fn inspect_and_observe_report_the_controller_clip_and_time() {
 
 #[test]
 fn a_misspelled_player_clip_fails_validation_not_activation() {
-    let registry = axiom_runtime::installed_registry();
+    let registry = axiom_official::installed_registry();
     let mut w = plain();
     player_mut(&mut w, "walker")["clip"] = json!("idel");
     // Strict on write (C0): a stored world with the typo still compiles, so it opens and
@@ -333,7 +333,7 @@ fn inspect_returns_a_part_count_unless_parts_are_asked_for() {
 
 #[test]
 fn discover_animation_lists_every_registered_action_and_format() {
-    let registry = axiom_runtime::installed_registry();
+    let registry = axiom_official::installed_registry();
     let topic = &registry.authoring.topics["animation"];
     let listed: Vec<&str> = topic["actions"]
         .as_array()

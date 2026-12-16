@@ -9,7 +9,7 @@ fn frontier() -> WorldRuntime {
     WorldRuntime::new(
         axiom_rts::content::frontier_world().unwrap(),
         1,
-        axiom_runtime::installed_registry(),
+        axiom_official::installed_registry(),
     )
     .unwrap()
 }
@@ -302,7 +302,7 @@ fn an_active_player_defends_and_wins() {
 
 #[test]
 fn opponent_and_tower_contracts_are_validated() {
-    let registry = axiom_runtime::installed_registry();
+    let registry = axiom_official::installed_registry();
     let base = axiom_rts::content::frontier_world().unwrap();
     let mut player_ai = base.clone();
     player_ai.resources.get_mut("rts.session").unwrap()["opponent"]["faction"] = json!(0);

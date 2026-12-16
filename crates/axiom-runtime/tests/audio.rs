@@ -4,9 +4,10 @@
 //! errors and budgets, hot reload, spawns and checkpoints, and allocation-free steady steps and
 //! mixing. Everything runs headless: no audio device is opened.
 use axiom_core::{audio, gameplay::RuntimeCommand, Diagnostic, World};
+use axiom_official::installed_registry;
 use axiom_runtime::{
     audio_mix::{ClipTable, Mixer, VoiceParams, MAX_VOICES},
-    installed_registry, ActionMap, WorldRuntime,
+    ActionMap, WorldRuntime,
 };
 use serde_json::{json, Value};
 use std::{

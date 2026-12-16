@@ -6,8 +6,11 @@ license.workspace = true
 
 [dependencies]
 axiom-core.workspace = true
-axiom-fps.workspace = true
 axiom-runtime.workspace = true
+# The stock `axiom` executable composes every official plugin (main.rs); the library
+# (`axiom::main_with`) takes any registry. Splitting a neutral host library: separation M5.
+axiom-official.workspace = true
+axiom-devtools.workspace = true
 axiom-animation.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true

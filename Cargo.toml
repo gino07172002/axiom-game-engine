@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/axiom-combat", "crates/axiom-core", "crates/axiom-fps", "crates/axiom-rts", "crates/axiom-action", "crates/axiom-animation", "crates/axiom-runtime", "crates/axiom-cli", "crates/axiom-player"]
+members = ["crates/axiom-combat", "crates/axiom-core", "crates/axiom-fps", "crates/axiom-rts", "crates/axiom-action", "crates/axiom-animation", "crates/axiom-runtime", "crates/axiom-cli", "crates/axiom-player", "crates/axiom-official", "crates/plugins/rhythm", "crates/plugins/showcase", "crates/axiom-devtools"]
 resolver = "2"
 
 [workspace.package]
@@ -19,6 +19,10 @@ axiom-rts = { path = "crates/axiom-rts" }
 axiom-action = { path = "crates/axiom-action" }
 axiom-animation = { path = "crates/axiom-animation" }
 axiom-runtime = { path = "crates/axiom-runtime" }
+axiom-official = { path = "crates/axiom-official" }
+axiom-devtools = { path = "crates/axiom-devtools" }
+axiom-plugin-rhythm = { path = "crates/plugins/rhythm" }
+axiom-plugin-showcase = { path = "crates/plugins/showcase" }
 
 [profile.dev.package."*"]
 opt-level = 2

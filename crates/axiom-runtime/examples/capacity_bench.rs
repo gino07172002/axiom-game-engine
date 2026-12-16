@@ -4,9 +4,9 @@ use axiom_core::{
     gameplay::{RuntimeCommand, Scalar, MAX_EVENTS, MAX_OPS},
     Diagnostic, Entity, World,
 };
+use axiom_official::installed_registry;
 use axiom_runtime::{
     gameplay::{Gameplay, PendingEvent},
-    installed_registry,
     ui::UiState,
     ActionMap, WorldRuntime,
 };

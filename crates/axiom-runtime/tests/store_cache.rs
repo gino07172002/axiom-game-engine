@@ -15,7 +15,7 @@ fn moved(id: &str, p: [f64; 3]) -> Vec<Edit> {
 
 #[test]
 fn cached_revision_equals_a_fresh_decode_for_every_content_pack() {
-    let registry = axiom_runtime::installed_registry();
+    let registry = axiom_official::installed_registry();
     for pack in [
         "fps",
         "rts-bench",
@@ -78,7 +78,7 @@ fn cached_revision_equals_a_fresh_decode_for_every_content_pack() {
 
 #[test]
 fn cache_sees_revisions_committed_by_another_connection() {
-    let registry = axiom_runtime::installed_registry();
+    let registry = axiom_official::installed_registry();
     let world: axiom_core::World =
         serde_json::from_str(include_str!("../../../content/two-cameras/world.json")).unwrap();
     let dir = std::env::temp_dir().join(format!("axiom-store-cache-{}", std::process::id()));
@@ -110,7 +110,7 @@ fn cache_sees_revisions_committed_by_another_connection() {
 
 #[test]
 fn connections_sharing_the_cache_reuse_the_committed_world() {
-    let registry = axiom_runtime::installed_registry();
+    let registry = axiom_official::installed_registry();
     let world: axiom_core::World =
         serde_json::from_str(include_str!("../../../content/two-cameras/world.json")).unwrap();
     let dir = std::env::temp_dir().join(format!("axiom-store-share-{}", std::process::id()));

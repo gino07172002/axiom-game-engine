@@ -5,8 +5,6 @@ use axiom_core::Store;
 use serde_json::{json, Value};
 use std::time::Instant;
 
-pub use crate::rts_stress::process_memory;
-
 fn stats(mut samples: Vec<f64>) -> Value {
     samples.sort_by(f64::total_cmp);
     json!({"min":samples[0],"median":samples[samples.len()/2],"max":samples[samples.len()-1]})
@@ -56,4 +54,53 @@ pub fn gpu_memory(device: &wgpu::Device) -> Value {
         }),
         None => json!({"available":false,"scope":"backend does not expose an allocator report"}),
     }
+}
+
+/// Whole-process memory counters (Windows); `null` elsewhere.
+#[cfg(windows)]
+pub fn process_memory() -> Value {
+    #[repr(C)]
+    struct Counters {
+        cb: u32,
+        faults: u32,
+        peak_working: usize,
+        working: usize,
+        peak_paged: usize,
+        paged: usize,
+        peak_nonpaged: usize,
+        nonpaged: usize,
+        pagefile: usize,
+        peak_pagefile: usize,
+        private: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    }
+    #[link(name = "psapi")]
+    unsafe extern "system" {
+        fn GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            counters: *mut Counters,
+            size: u32,
+        ) -> i32;
+    }
+    let mut counters: Counters = unsafe { std::mem::zeroed() };
+    counters.cb = std::mem::size_of::<Counters>() as u32;
+    if unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut counters,
+            std::mem::size_of::<Counters>() as u32,
+        )
+    } != 0
+    {
+        json!({"working_set_bytes":counters.working,"peak_working_set_bytes":counters.peak_working,"private_bytes":counters.private,"scope":"whole process, fresh process required for independent peak comparison"})
+    } else {
+        Value::Null
+    }
+}
+#[cfg(not(windows))]
+pub fn process_memory() -> Value {
+    Value::Null
 }

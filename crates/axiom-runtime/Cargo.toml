@@ -40,6 +40,10 @@ lewton = "0.10"
 # Writer tests hold the SQLite write lock from a second connection. The same version and
 # features axiom-core already builds: no new crate in the build.
 rusqlite = { version = "0.32", features = ["bundled"] }
+# Integration tests and examples run the official content through the all-official host
+# (a dev-dependency only: the library itself never depends on gameplay).
+axiom-official.workspace = true
+axiom-devtools.workspace = true
 
 
 # Per-process video memory for the editor status bar (vram.rs; the crate is already built for

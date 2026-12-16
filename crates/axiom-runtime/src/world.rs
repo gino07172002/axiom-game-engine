@@ -839,7 +839,7 @@ impl PluginRequirement {
     }
 }
 /// `MAJOR.MINOR.PATCH` of decimal numbers (no pre-release or build suffix).
-fn plugin_version(text: &str) -> Option<[u64; 3]> {
+pub fn parse_plugin_version(text: &str) -> Option<[u64; 3]> {
     let mut parts = text.split('.').map(|p| {
         (!p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit()))
             .then(|| p.parse().ok())
@@ -963,12 +963,12 @@ impl RuntimeRegistry {
         );
         let version = plugin.version();
         ensure!(
-            plugin_version(version).is_some(),
+            parse_plugin_version(version).is_some(),
             "plugin {id} version {version:?} must be MAJOR.MINOR.PATCH"
         );
         let requires = plugin.requires();
         for need in &requires {
-            let want = plugin_version(&need.min_version).with_context(|| {
+            let want = parse_plugin_version(&need.min_version).with_context(|| {
                 format!(
                     "plugin {id} requires {} with invalid version {:?}",
                     need.plugin, need.min_version
@@ -980,7 +980,7 @@ impl RuntimeRegistry {
                     need.plugin, need.min_version
                 )
             })?;
-            let have = plugin_version(installed).expect("validated when installed");
+            let have = parse_plugin_version(installed).expect("validated when installed");
             ensure!(
                 have[0] == want[0] && have >= want,
                 "plugin {id} requires plugin {} {}-compatible, installed {installed}",

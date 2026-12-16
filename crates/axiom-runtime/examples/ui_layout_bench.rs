@@ -6,7 +6,8 @@
 //! `cargo run -p axiom-runtime --example ui_layout_bench [--release]`; prints one JSON line.
 //! Label results debug / release: the two differ by an order of magnitude.
 use axiom_core::{ContentPackage, World};
-use axiom_runtime::{installed_registry, ui::UiState, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{ui::UiState, ActionMap, WorldRuntime};
 use egui::{Pos2, Rect, Vec2};
 use serde_json::json;
 use std::time::Instant;

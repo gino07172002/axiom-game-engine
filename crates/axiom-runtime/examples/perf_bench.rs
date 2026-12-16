@@ -480,7 +480,7 @@ fn main() -> Result<()> {
     let edits: usize = arg("--edits").map_or(Ok(15), |v| v.parse())?;
     let scratch = PathBuf::from(arg("--scratch").unwrap_or("artifacts/perf-scratch".into()));
     std::fs::create_dir_all(&scratch)?;
-    let registry: RuntimeRegistry = axiom_runtime::installed_registry();
+    let registry: RuntimeRegistry = axiom_official::installed_registry();
     let load = Instant::now();
     let (name, world) = if let Some(n) = arg("--generated") {
         let n: usize = n.parse()?;

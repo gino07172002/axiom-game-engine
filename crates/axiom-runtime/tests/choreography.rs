@@ -12,14 +12,14 @@ use serde_json::{json, Value};
 fn lab() -> World {
     ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/duet-lab"),
-        &axiom_runtime::installed_registry().authoring,
+        &axiom_official::installed_registry().authoring,
     )
     .unwrap()
     .world
 }
 
 fn runtime(w: World) -> WorldRuntime {
-    WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap()
+    WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap()
 }
 
 fn run(r: &mut WorldRuntime, ticks: u32) {
@@ -207,7 +207,7 @@ fn stages_are_checked_against_the_players_when_built() {
         json!("nope");
     let e = format!(
         "{:#}",
-        WorldRuntime::new(w, 1, axiom_runtime::installed_registry())
+        WorldRuntime::new(w, 1, axiom_official::installed_registry())
             .err()
             .unwrap()
     );
@@ -217,7 +217,7 @@ fn stages_are_checked_against_the_players_when_built() {
         ["entity"] = json!("stage/floor");
     let e = format!(
         "{:#}",
-        WorldRuntime::new(w, 1, axiom_runtime::installed_registry())
+        WorldRuntime::new(w, 1, axiom_official::installed_registry())
             .err()
             .unwrap()
     );
@@ -235,7 +235,7 @@ fn choreography_stage_capacity() {
             )
         })
         .collect();
-    let registry = axiom_runtime::installed_registry();
+    let registry = axiom_official::installed_registry();
     world.resources.get_mut("animation.choreography").unwrap()["stages"] = json!(stages);
     let mut rt = WorldRuntime::new(&world, 1, registry.clone()).unwrap();
     let result = call(&mut rt, "animation", "stage", json!({"stage":"stage_127"})).unwrap();
@@ -297,7 +297,7 @@ fn a_rule_calls_a_capability_when_the_gauge_fills() {
         json!("explode");
     let e = format!(
         "{:#}",
-        axiom_runtime::installed_registry()
+        axiom_official::installed_registry()
             .authoring
             .validate_world(&w)
             .unwrap_err()
@@ -328,7 +328,7 @@ fn a_button_hides_while_an_animation_plays() {
     w.resources.get_mut("ui.document").unwrap()["widgets"][6]["when"] = json!({"kind":"eq","left":{"kind":"animation","entity":"axi","field":"state"},"right":{"kind":"literal","value":"x"}});
     let e = format!(
         "{:#}",
-        WorldRuntime::new(w, 1, axiom_runtime::installed_registry())
+        WorldRuntime::new(w, 1, axiom_official::installed_registry())
             .err()
             .unwrap()
     );
@@ -336,7 +336,7 @@ fn a_button_hides_while_an_animation_plays() {
     // Type checks: clip is text.
     let mut w = lab();
     w.resources.get_mut("ui.document").unwrap()["widgets"][6]["when"] = json!({"kind":"ge","left":{"kind":"animation","entity":"axi","field":"clip"},"right":{"kind":"literal","value":1.0}});
-    assert!(axiom_runtime::installed_registry()
+    assert!(axiom_official::installed_registry()
         .authoring
         .validate_world(&w)
         .is_err());
@@ -762,11 +762,13 @@ fn scenario_replay_is_deterministic() {
         )
         .unwrap()
     };
-    let a = axiom_runtime::scenario::run(lab(), 1, axiom_runtime::installed_registry(), scenario())
-        .unwrap();
+    let a =
+        axiom_runtime::scenario::run(lab(), 1, axiom_official::installed_registry(), scenario())
+            .unwrap();
     assert_eq!(a["ok"], true, "{a}");
-    let b = axiom_runtime::scenario::run(lab(), 1, axiom_runtime::installed_registry(), scenario())
-        .unwrap();
+    let b =
+        axiom_runtime::scenario::run(lab(), 1, axiom_official::installed_registry(), scenario())
+            .unwrap();
     assert_eq!(a["state_hash"], b["state_hash"]);
 }
 
@@ -810,7 +812,7 @@ fn review_fixes_camera_dry_run_integer_sliders_and_unreachable_cycles() {
     );
     let e = format!(
         "{:#}",
-        axiom_runtime::installed_registry()
+        axiom_official::installed_registry()
             .authoring
             .validate_world(&w)
             .unwrap_err()
@@ -822,7 +824,7 @@ fn review_fixes_camera_dry_run_integer_sliders_and_unreachable_cycles() {
         json!(2);
     let e = format!(
         "{:#}",
-        WorldRuntime::new(w, 1, axiom_runtime::installed_registry())
+        WorldRuntime::new(w, 1, axiom_official::installed_registry())
             .err()
             .unwrap()
     );

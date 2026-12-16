@@ -59,8 +59,8 @@ pub struct PackageOptions {
     pub player_exe: PathBuf,
     /// Refuse to publish unless the shipped pack files hash to this `pack_digest`.
     pub expected_pack_digest: Option<String>,
-    /// Plugin ids the player must provide (`RuntimeRegistry::plugins` of the packaging
-    /// build), recorded in `game.json`.
+    /// Plugin ids installed in the packaging build (`RuntimeRegistry::plugins`).
+    /// `game.json` records only the ones the content needs ([`required_plugins`]).
     pub plugins: Vec<String>,
 }
 
@@ -95,6 +95,11 @@ pub struct GameManifest {
     /// Plugins the content needs; a player built without one of them refuses to start.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<String>,
+    /// Version each listed plugin had when the game was packaged; the player needs the same
+    /// major version and at least this one. Absent in games packaged before plugin versions
+    /// (then only the ids are checked, and the content's capabilities when it loads).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_versions: BTreeMap<String, String>,
 }
 
 impl GameManifest {
@@ -139,6 +144,16 @@ impl GameManifest {
             self.plugins.len() <= MAX_PLUGINS,
             "{GAME_FILE}: at most {MAX_PLUGINS} plugins"
         );
+        for (id, version) in &self.plugin_versions {
+            ensure!(
+                self.plugins.contains(id),
+                "{GAME_FILE}: plugin_versions names {id}, which is not in plugins"
+            );
+            ensure!(
+                crate::world::parse_plugin_version(version).is_some(),
+                "{GAME_FILE}: plugin {id} version {version:?} must be MAJOR.MINOR.PATCH"
+            );
+        }
         for (i, id) in self.plugins.iter().enumerate() {
             ensure!(
                 crate::world::valid_plugin_id(id),
@@ -234,6 +249,75 @@ fn plugin_player_beside(exe: &Path) -> Result<PathBuf> {
     Ok(exe.with_file_name(format!("{stem}-player{}", std::env::consts::EXE_SUFFIX)))
 }
 
+/// The plugins of `installed` (the packaging build's `RuntimeRegistry::plugins`) that
+/// `world` needs, with the version installed now, in install order: every plugin that
+/// provides one of the world's capabilities, systems, components or resources (from the
+/// `plugins` discovery topic), plus whatever those plugins require, transitively. A plugin
+/// the topic does not describe is kept (it cannot be shown to be unneeded) with no version.
+pub fn required_plugins(
+    registry: &axiom_core::Registry,
+    installed: &[String],
+    world: &axiom_core::World,
+) -> Result<Vec<(String, Option<String>)>> {
+    let topic = registry.topics.get(crate::world::PLUGINS_TOPIC);
+    let described = |id: &str| topic.and_then(|t| t["installed"].get(id));
+    let mut components = BTreeSet::new();
+    for entity in &world.entities {
+        components.extend(entity.components.keys().map(String::as_str));
+    }
+    for prefab in world.prefabs.values() {
+        components.extend(prefab.components.keys().map(String::as_str));
+    }
+    let uses = |plugin: &Value| {
+        let provides = &plugin["provides"];
+        let any = |kind: &str, used: &dyn Fn(&str) -> bool| {
+            provides[kind]
+                .as_array()
+                .is_some_and(|ids| ids.iter().filter_map(Value::as_str).any(used))
+        };
+        any("capabilities", &|id| world.capabilities.contains_key(id))
+            || any("systems", &|id| world.systems.iter().any(|s| s == id))
+            || any("components", &|id| components.contains(id))
+            || any("resources", &|id| world.resources.contains_key(id))
+    };
+    let mut needed: BTreeSet<&str> = installed
+        .iter()
+        .map(String::as_str)
+        .filter(|id| described(id).is_none_or(uses))
+        .collect();
+    // Requirements of needed plugins are needed too (requirements are installed first, so
+    // a fixed point is reached in at most `installed.len()` rounds).
+    loop {
+        let more: Vec<&str> = needed
+            .iter()
+            .filter_map(|id| described(id))
+            .flat_map(|p| p["requires"].as_array().into_iter().flatten())
+            .filter_map(|r| r["plugin"].as_str())
+            .filter(|id| !needed.contains(id))
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        for id in more {
+            ensure!(
+                installed.iter().any(|i| i == id),
+                "plugin requirement {id} is not installed in this build"
+            );
+            needed.insert(installed.iter().find(|i| *i == id).unwrap());
+        }
+    }
+    Ok(installed
+        .iter()
+        .filter(|id| needed.contains(id.as_str()))
+        .map(|id| {
+            let version = described(id)
+                .and_then(|p| p["version"].as_str())
+                .map(str::to_owned);
+            (id.clone(), version)
+        })
+        .collect())
+}
+
 /// Builds the game folder and returns the compact report (file list with SHA-256).
 pub fn package(
     registry: &axiom_core::Registry,
@@ -262,15 +346,22 @@ pub fn package(
         "executable name has no usable characters"
     );
     // The same contract the player enforces, checked before anything is written.
-    let game = GameManifest {
+    let mut game = GameManifest {
         format: FORMAT,
         id: loaded.manifest.id.clone(),
         title,
         pack: CONTENT_DIR.into(),
         exe: format!("{exe_name}.exe"),
         engine: env!("CARGO_PKG_VERSION").into(),
-        plugins: options.plugins.clone(),
+        plugins: vec![],
+        plugin_versions: BTreeMap::new(),
     };
+    for (id, version) in required_plugins(registry, &options.plugins, &loaded.world)? {
+        if let Some(version) = version {
+            game.plugin_versions.insert(id.clone(), version);
+        }
+        game.plugins.push(id);
+    }
     let game_bytes = game.to_bytes()?;
     if let Some(expected) = &options.expected_pack_digest {
         ensure!(
@@ -1446,6 +1537,23 @@ pub fn inside_repo(out: &Path) -> bool {
 mod tests {
     use super::*;
 
+    /// PKG-02: a game.json written before plugin versions (separation M2) still reads, keeps
+    /// its plugin ids and carries no version requirement; it round-trips without gaining one.
+    #[test]
+    fn game_files_from_before_plugin_versions_still_open() {
+        let legacy = r#"{"format":1,"id":"old-game","title":"Old Game","pack":"pack","exe":"Old Game.exe","engine":"0.1.0","plugins":["example.spin"]}"#;
+        let game: GameManifest = serde_json::from_str(legacy).unwrap();
+        game.validate().unwrap();
+        assert_eq!(game.plugins, ["example.spin"]);
+        assert!(game.plugin_versions.is_empty());
+        let written = serde_json::to_value(&game).unwrap();
+        assert!(written.get("plugin_versions").is_none());
+        // A version for a plugin the game does not list is a broken file, not a silent extra.
+        let mut stray = game.clone();
+        stray.plugin_versions.insert("other".into(), "1.0.0".into());
+        assert!(stray.validate().is_err());
+    }
+
     /// Lightmap atlases are files the game reads: listed as referenced, checked to be inside.
     #[test]
     fn resolved_files_include_lightmap_atlases() {
@@ -1641,6 +1749,67 @@ mod tests {
         opts.plugins = (0..=MAX_PLUGINS).map(|i| format!("p{i}")).collect();
         assert!(package(&registry, &opts, &Progress::default()).is_err());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// game.json lists only the installed plugins the content uses (and what they require),
+    /// with their versions: the all-official host packaging a neutral pack needs none.
+    #[test]
+    fn game_file_lists_only_the_plugins_the_content_uses() {
+        use crate::world::{Plugin, PluginRequirement, RuntimeRegistry};
+        struct Base;
+        impl Plugin for Base {
+            fn id(&self) -> &str {
+                "test.base"
+            }
+            fn version(&self) -> &str {
+                "2.1.0"
+            }
+            fn register(&self, r: &mut RuntimeRegistry) {
+                r.authoring.capabilities.insert("base_cap".into(), 1);
+            }
+        }
+        struct Leaf;
+        impl Plugin for Leaf {
+            fn id(&self) -> &str {
+                "test.leaf"
+            }
+            fn version(&self) -> &str {
+                "0.3.0"
+            }
+            fn requires(&self) -> Vec<PluginRequirement> {
+                vec![PluginRequirement::new("test.base", "2.0.0")]
+            }
+            fn register(&self, r: &mut RuntimeRegistry) {
+                r.authoring.capabilities.insert("leaf_cap".into(), 1);
+            }
+        }
+        let mut host = crate::installed_registry();
+        host.try_add(Base).unwrap();
+        host.try_add(Leaf).unwrap();
+        let mut world = axiom_core::World::empty("w");
+        let required = |world: &axiom_core::World| {
+            required_plugins(&host.authoring, &host.plugins, world).unwrap()
+        };
+        assert_eq!(required(&world), vec![]);
+        world.capabilities.insert("leaf_cap".into(), 1);
+        assert_eq!(
+            required(&world),
+            vec![
+                ("test.base".to_string(), Some("2.1.0".to_string())),
+                ("test.leaf".to_string(), Some("0.3.0".to_string())),
+            ]
+        );
+        world.capabilities.insert("showcase".into(), 1);
+        let ids: Vec<_> = required(&world).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, ["axiom.showcase", "test.base", "test.leaf"]);
+        // A plugin id the discovery topic does not describe cannot be shown unneeded.
+        let mut opaque = host.plugins.clone();
+        opaque.push("game.opaque".into());
+        assert!(
+            required_plugins(&host.authoring, &opaque, &axiom_core::World::empty("w"))
+                .unwrap()
+                .contains(&("game.opaque".to_string(), None))
+        );
     }
 
     fn scratch(tag: &str) -> (PathBuf, PathBuf) {
@@ -1885,6 +2054,7 @@ mod tests {
             exe: "Game.exe".into(),
             engine: String::new(),
             plugins: vec![],
+            plugin_versions: BTreeMap::new(),
         }
         .to_bytes()
         .unwrap();

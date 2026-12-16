@@ -1,7 +1,8 @@
 //! ui.document v2 panels (plan M1b), drawn headless: the Axiom Town dialog sits in a framed
 //! bottom panel (nine-slice `ui/dialog-frame.png`) instead of the old bottom region.
 use axiom_core::{ContentPackage, World};
-use axiom_runtime::{installed_registry, ui::UiState, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{ui::UiState, ActionMap, WorldRuntime};
 use egui::{epaint::Mesh, Pos2, Rect, Shape, Vec2};
 use std::collections::BTreeMap;
 

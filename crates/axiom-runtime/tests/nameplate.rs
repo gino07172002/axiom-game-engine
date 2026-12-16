@@ -3,7 +3,8 @@
 //! names the entity).
 use axiom_core::gameplay::RuntimeCommand;
 use axiom_core::{ContentPackage, World};
-use axiom_runtime::{installed_registry, nameplate, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{nameplate, ActionMap, WorldRuntime};
 use serde_json::json;
 
 fn town() -> World {

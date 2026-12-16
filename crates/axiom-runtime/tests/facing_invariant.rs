@@ -4,7 +4,8 @@
 //! so NPC controllers (fsm, nav, path, tween) move on their own; `observe facing` must not
 //! report a `facing_mismatch`.
 use axiom_core::{ContentPackage, World};
-use axiom_runtime::{installed_registry, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{ActionMap, WorldRuntime};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 

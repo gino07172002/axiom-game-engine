@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 fn mascot() -> World {
     ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/mascot"),
-        &axiom_runtime::installed_registry().authoring,
+        &axiom_official::installed_registry().authoring,
     )
     .unwrap()
     .world
@@ -42,7 +42,7 @@ fn gameplay_events_trigger_bound_native_actions() {
         "runtime.bindings".into(),
         json!({"events":[{"event":"ping","calls":[{"kind":"call","capability":"animation","action":"play","args":{"entity":"mascot/short","clip":"sway","looping":true}}]}]}),
     );
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 5);
     assert!(!clip_of(&r, "mascot/short").to_string().contains("sway"));
     r.command(&RuntimeCommand::Emit {
@@ -63,7 +63,7 @@ fn gameplay_events_trigger_bound_native_actions() {
 
 #[test]
 fn bindings_reject_non_call_commands_and_report_runtime_failures() {
-    let registry = axiom_runtime::installed_registry();
+    let registry = axiom_official::installed_registry();
     let mut looped = mascot();
     looped.resources.insert(
         "runtime.bindings".into(),
@@ -117,7 +117,7 @@ fn fsm_entry_clips_and_wander_stay_near_home() {
     let w = with_machine(json!({"initial":"stroll","states":{
         "stroll":{"action":{"kind":"wander","radius":2.0,"speed":1.0},"clip":"sway"}
     }}));
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     let home = position(&r, "mascot/long");
     let mut farthest: f32 = 0.0;
     for _ in 0..12 {
@@ -166,7 +166,7 @@ fn wanderers_never_enter_blockers_and_agents_keep_apart() {
         json!({"position":[hx - 0.2, 0.0, hz]}),
     );
     w.entities.push(twin);
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     // Wall rectangle (x 1.0..2.0 from home, z ±3); bodies have radius 0.3.
     let (min, max) = ([hx + 1.0, hz - 3.0], [hx + 2.0, hz + 3.0]);
     let mut closest: f32 = f32::MAX;
@@ -191,7 +191,7 @@ fn wanderers_never_enter_blockers_and_agents_keep_apart() {
 
 #[test]
 fn hud_regions_must_reference_real_widgets() {
-    let registry = axiom_runtime::installed_registry();
+    let registry = axiom_official::installed_registry();
     let mut town = ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/axiom-town"),
         &registry.authoring,
@@ -211,11 +211,11 @@ fn hud_regions_must_reference_real_widgets() {
 fn the_action_hero_is_stopped_by_nav_blockers() {
     let world = ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/axiom-town"),
-        &axiom_runtime::installed_registry().authoring,
+        &axiom_official::installed_registry().authoring,
     )
     .unwrap()
     .world;
-    let mut r = WorldRuntime::new(world, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(world, 1, axiom_official::installed_registry()).unwrap();
     let mut forward = ActionMap::default();
     forward.0.insert("move_z".into(), 1.0);
     for _ in 0..600 {
@@ -238,7 +238,7 @@ fn face_turns_toward_the_target_and_unknown_clips_are_reported() {
     let w = with_machine(json!({"initial":"look","states":{
         "look":{"action":{"kind":"face","tag":"player"},"clip":"no-such-clip"}
     }}));
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 2);
     let me = position(&r, "mascot/long");
     let target = position(&r, "mascot/short");

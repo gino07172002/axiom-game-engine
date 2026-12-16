@@ -3,7 +3,8 @@
 //! settings are not simulation state (not in checkpoints or state_hash, never batched).
 use axiom_core::gameplay::RuntimeCommand;
 use axiom_core::{ContentPackage, World};
-use axiom_runtime::{installed_registry, ui::Action, ui::UiState, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{ui::Action, ui::UiState, ActionMap, WorldRuntime};
 use egui::{Pos2, Rect, Vec2};
 use serde_json::json;
 

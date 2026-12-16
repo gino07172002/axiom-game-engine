@@ -37,14 +37,14 @@ static GLOBAL: Counting = Counting;
 fn lab() -> World {
     ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/character-lab"),
-        &axiom_runtime::installed_registry().authoring,
+        &axiom_official::installed_registry().authoring,
     )
     .unwrap()
     .world
 }
 
 fn runtime(w: World) -> WorldRuntime {
-    WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap()
+    WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap()
 }
 
 fn run(r: &mut WorldRuntime, ticks: u32) {
@@ -260,7 +260,7 @@ fn authored_and_runtime_visibility_reach_the_render_frame() {
         .unwrap()["hidden"] = json!(["cape"]);
     let e = format!(
         "{:#}",
-        WorldRuntime::new(w, 1, axiom_runtime::installed_registry())
+        WorldRuntime::new(w, 1, axiom_official::installed_registry())
             .err()
             .unwrap()
     );

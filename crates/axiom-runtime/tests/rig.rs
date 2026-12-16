@@ -37,14 +37,14 @@ static GLOBAL: Counting = Counting;
 fn lab() -> World {
     ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/rig-lab"),
-        &axiom_runtime::installed_registry().authoring,
+        &axiom_official::installed_registry().authoring,
     )
     .unwrap()
     .world
 }
 
 fn runtime(w: World) -> WorldRuntime {
-    WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap()
+    WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap()
 }
 
 fn run(r: &mut WorldRuntime, ticks: u32) {
@@ -159,7 +159,7 @@ fn scenario_replay_is_deterministic() {
         .unwrap()
     };
     let run = || {
-        axiom_runtime::scenario::run(lab(), 1, axiom_runtime::installed_registry(), scenario())
+        axiom_runtime::scenario::run(lab(), 1, axiom_official::installed_registry(), scenario())
             .unwrap()
     };
     let (a, b) = (run(), run());
@@ -383,7 +383,7 @@ fn bad_rigs_fail_at_build_with_the_component_path() {
     let build = |edit: &dyn Fn(&mut World)| {
         let mut w = lab();
         edit(&mut w);
-        match WorldRuntime::new(w, 1, axiom_runtime::installed_registry()) {
+        match WorldRuntime::new(w, 1, axiom_official::installed_registry()) {
             Ok(_) => String::new(),
             Err(e) => format!("{e:#}"),
         }
@@ -480,7 +480,7 @@ fn springs_start_at_rest_where_the_entity_stands() {
 fn ground_lab() -> World {
     ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/ground-ik-lab"),
-        &axiom_runtime::installed_registry().authoring,
+        &axiom_official::installed_registry().authoring,
     )
     .unwrap()
     .world
@@ -619,7 +619,7 @@ fn ground_ik_reloads_with_the_transferred_live_scale() {
 
 #[test]
 fn ground_ik_missing_bones_are_rejected_by_authoring() {
-    let registry = &axiom_runtime::installed_registry().authoring;
+    let registry = &axiom_official::installed_registry().authoring;
     let world = ground_lab();
     let mut store = axiom_core::Store::memory_with(registry.clone(), world.clone()).unwrap();
     let rev = store.revision().unwrap();
@@ -677,7 +677,7 @@ fn ground_ik_legacy_revision_opens_and_accepts_a_repair() {
 
     let mut store = axiom_core::Store::open_with(
         &database,
-        axiom_runtime::installed_registry().authoring,
+        axiom_official::installed_registry().authoring,
         world,
     )
     .expect("open the stored revision with a missing hips bone");
@@ -925,7 +925,7 @@ fn ground_ik_validates_budgets_and_reports_skeleton_faults() {
     ] {
         let mut world = ground_lab();
         component(&mut world, "puppet", "animation.ground_ik")[field] = value;
-        let Err(error) = WorldRuntime::new(world, 1, axiom_runtime::installed_registry()) else {
+        let Err(error) = WorldRuntime::new(world, 1, axiom_official::installed_registry()) else {
             panic!("invalid ground_ik {field} accepted");
         };
         let error = format!("{error:#}");

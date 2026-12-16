@@ -8,7 +8,7 @@ fn runtime() -> WorldRuntime {
     WorldRuntime::new(
         axiom_rts::content::demo_world(64).unwrap(),
         1,
-        axiom_runtime::installed_registry(),
+        axiom_official::installed_registry(),
     )
     .unwrap()
 }
@@ -51,7 +51,7 @@ fn native_capability_dispatch_is_typed_and_scoped() {
     let mut fps = WorldRuntime::new(
         axiom_fps::demo_world().unwrap(),
         1,
-        axiom_runtime::installed_registry(),
+        axiom_official::installed_registry(),
     )
     .unwrap();
     assert!(fps
@@ -168,7 +168,7 @@ fn attack_and_victory_follow_data_and_normal_group_command() {
         .components
         .get_mut("rts.unit")
         .unwrap()["damage"] = json!(200);
-    let mut r = WorldRuntime::new(w, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
     call(
         &mut r,
         "attack",
@@ -186,7 +186,7 @@ fn attack_and_victory_follow_data_and_normal_group_command() {
 #[test]
 fn stress_reports_real_samples_with_all_units_active() {
     let report =
-        axiom_runtime::rts_stress::run(128, 240, axiom_runtime::installed_registry()).unwrap();
+        axiom_devtools::rts_stress::run(128, 240, axiom_official::installed_registry()).unwrap();
     assert_eq!(report["ok"], true);
     assert_eq!(report["initial_units"], 128);
     assert_eq!(report["state"]["units_alive"], 128);
@@ -208,7 +208,7 @@ fn runtime_spawns_preserve_custom_columns_and_reject_duplicate_ids() {
         .unwrap()
         .set("test.flag", json!({"enabled":false}))
         .unwrap();
-    let mut r = WorldRuntime::new(world, 1, axiom_runtime::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(world, 1, axiom_official::installed_registry()).unwrap();
     let mut template = r.state.compiled.entities[r.state.compiled.indices["unit/0/0"]].clone();
     template.id = "template".into();
     template.components.get_mut("test.flag").unwrap()["enabled"] = json!(true);
@@ -313,7 +313,7 @@ fn full_64_unit_functional_scenario_passes() {
     let result = axiom_runtime::scenario::run(
         axiom_rts::content::demo_world(64).unwrap(),
         1,
-        axiom_runtime::installed_registry(),
+        axiom_official::installed_registry(),
         scenario,
     )
     .unwrap();

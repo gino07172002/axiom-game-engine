@@ -3,7 +3,8 @@
 //! focus, and is saved in checkpoints.
 use axiom_core::gameplay::RuntimeCommand;
 use axiom_core::{ContentPackage, World};
-use axiom_runtime::{installed_registry, ui::Action, ui::UiState, ActionMap, WorldRuntime};
+use axiom_official::installed_registry;
+use axiom_runtime::{ui::Action, ui::UiState, ActionMap, WorldRuntime};
 use egui::{Pos2, Rect, Vec2};
 
 fn town() -> World {

@@ -2,9 +2,10 @@ use axiom_action::{simulation::Simulation, Session};
 use axiom_core::{
     gameplay::RuntimeCommand, local::Target, ContentPackage, CoreEdit, Edit, Request, Store, World,
 };
+use axiom_official::installed_registry;
 use axiom_runtime::{
     action::ActionSystem,
-    installed_registry, scenario,
+    scenario,
     world::{ControlFlags, RuntimeSystem},
     ActionMap, WorldRuntime,
 };

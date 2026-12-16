@@ -1,0 +1,12 @@
+[package]
+name = "axiom-official"
+description = "Official composition host: the neutral Axiom engine plus every official gameplay plugin (legacy all-official profile for the CLI, editor, player and examples)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axiom-runtime.workspace = true
+anyhow.workspace = true
+axiom-plugin-rhythm.workspace = true
+axiom-plugin-showcase.workspace = true

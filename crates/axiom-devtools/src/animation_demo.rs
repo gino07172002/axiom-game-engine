@@ -345,9 +345,9 @@ pub fn create(model: &Path, source: Option<&Path>, output: &Path) -> Result<serd
     }
     widgets.push(json!({"kind":"text","id":"hint","binding":{"kind":"key","id":"hint"}}));
     w.resources.insert("ui.document".into(),json!({"flow":true,"session_controls":false,"locale":"zh-TW","catalogs":{"zh-TW":catalog},"images":{},"widgets":widgets}));
-    let registry = crate::installed_registry();
+    let registry = axiom_runtime::standard_registry();
     w.compile(&registry.authoring)?;
-    crate::WorldRuntime::new(w.clone(), 1, registry)?;
+    axiom_runtime::WorldRuntime::new(w.clone(), 1, registry)?;
     std::fs::create_dir_all(output)?;
     std::fs::write(output.join("world.json"), serde_json::to_vec_pretty(&w)?)?;
     std::fs::write(

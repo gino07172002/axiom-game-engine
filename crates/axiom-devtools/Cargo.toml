@@ -1,0 +1,19 @@
+[package]
+name = "axiom-devtools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Developer tools kept out of the generic runtime: animation demo authoring, the agent benchmark harness and the RTS headless stress workload."
+
+[dependencies]
+axiom-core.workspace = true
+axiom-runtime.workspace = true
+axiom-animation.workspace = true
+axiom-rts.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+glam.workspace = true
+
+[dev-dependencies]
+axiom-official.workspace = true
