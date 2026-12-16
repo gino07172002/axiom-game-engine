@@ -153,18 +153,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
-name = "axiom-action"
-version = "0.4.0"
-dependencies = [
- "anyhow",
- "axiom-combat",
- "axiom-core",
- "glam",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "axiom-animation"
 version = "0.4.0"
 dependencies = [
@@ -174,16 +162,6 @@ dependencies = [
  "glam",
  "gltf",
  "image",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "axiom-combat"
-version = "0.4.0"
-dependencies = [
- "anyhow",
- "glam",
  "serde",
  "serde_json",
 ]
@@ -212,39 +190,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "axiom-fps"
-version = "0.4.0"
-dependencies = [
- "anyhow",
- "axiom-core",
- "glam",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "axiom-rts"
-version = "0.4.0"
-dependencies = [
- "anyhow",
- "axiom-combat",
- "axiom-core",
- "glam",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "axiom-runtime"
 version = "0.4.0"
 dependencies = [
  "anyhow",
- "axiom-action",
  "axiom-animation",
- "axiom-combat",
  "axiom-core",
- "axiom-fps",
- "axiom-rts",
  "bytemuck",
  "egui",
  "egui-wgpu",
