@@ -121,10 +121,10 @@
 | `cargo metadata` → `node scripts/dep-closure.cjs target/engine-sep/m3/metadata.json axiom-runtime --forbid <全部玩法/外掛/official/devtools crate>` | exit 0。runtime closure 371 個 crate,workspace 成員只有 axiom-core、axiom-animation |
 | golden(`target/engine-sep/m3/axiom-m3b.exe` → `golden-b`)對照 M0 | 21 個 case,0 差異。schema 只差 M1 已加的 `plugins` topic |
 | `discover plugins` | fps、rts、action、combat、rhythm、showcase,皆 0.4.0 |
-| fmt、clippy `-D warnings` | __CLIPPY__ |
-| `cargo test --workspace --no-fail-fast` | __TEST__ |
-| `scripts/combat-smoke-test.ps1` | __COMBAT__ |
-| `scripts/m1-smoke-test.ps1` | __M1__ |
+| fmt、clippy `-D warnings` | 乾淨(`fmt-b.log`、`clippy-b.log`) |
+| `cargo test --workspace --no-fail-fast` | **1359 / 0 / 7**(107 個 test result)。doctest 第一次編譯到同時在改的 M3c 原始碼而失敗;把 M3c stash 掉後重跑 `cargo test --workspace --doc`,exit 0(`doc-b.log`) |
+| `scripts/combat-smoke-test.ps1` | 功能斷言全過(headless 聯合結局、跨 controller 重試、hot reload authoring 重試、單次死亡)。最後 1200 幀的 live capture 沒在 60 秒內結束:這個 session 的 m4 場景只有約 6 幀/秒,M3a 的 exe 在同樣條件下也失敗(3 次),判定為環境問題,不是回歸。M3a 時的 PASS 見 `artifacts/combat-20261216-235655-995` |
+| `scripts/m1-smoke-test.ps1` | PASS(含 M0 與 FPS live bridge)。先修了 `scripts/smoke-test.ps1`:M2 起 CLI 沒給 pack 會開中性空 world,這支腳本卻沒帶 `--pack content/fps` 就套 FPS 編輯(1ac34be) |
 
 **未完成**
 
