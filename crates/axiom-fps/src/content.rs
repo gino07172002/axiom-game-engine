@@ -358,7 +358,11 @@ pub fn actor_definitions(w: &axiom_core::CompiledWorld) -> Result<(Vec<EntityDef
             .as_ref()
             .context("missing player transform")?
             .position,
-        health: Some(p.health.as_ref().context("missing player health")?.max),
+        health: Some(
+            axiom_core::health::Health::of(&p.components)?
+                .context("missing player health")?
+                .max,
+        ),
     }];
     let mut settings = vec![];
     for e in &w.entities {
@@ -371,7 +375,11 @@ pub fn actor_definitions(w: &axiom_core::CompiledWorld) -> Result<(Vec<EntityDef
                     .as_ref()
                     .context("missing sentinel transform")?
                     .position,
-                health: Some(e.health.as_ref().context("missing sentinel health")?.max),
+                health: Some(
+                    axiom_core::health::Health::of(&e.components)?
+                        .context("missing sentinel health")?
+                        .max,
+                ),
             });
             settings.push(serde_json::from_value(v.clone())?);
         }

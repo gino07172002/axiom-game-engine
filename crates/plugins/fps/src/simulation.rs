@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axiom_fps::{EntityDef, LegacyWorld as World, Sentinel, State};
 use glam::Vec3;
 use rapier3d::{control::KinematicCharacterController, prelude::*};
@@ -107,10 +107,10 @@ impl Simulation {
         sim.yaw = -yaw;
         sim.pitch = pitch;
         let player = compiled.indices[&sim.compiled[0].id];
-        sim.health = compiled.entities[player].health.as_ref().unwrap().value;
+        sim.health = health_of(&compiled.entities[player])?;
         for i in 0..sim.actors.health.len() {
             let slot = compiled.indices[&sim.compiled[i + 1].id];
-            sim.actors.health[i] = compiled.entities[slot].health.as_ref().unwrap().value;
+            sim.actors.health[i] = health_of(&compiled.entities[slot])?;
             if sim.actors.health[i] <= 0.0 {
                 sim.actors.states[i] = State::Dead;
             }
@@ -577,6 +577,13 @@ impl Simulation {
     }
 }
 use glam::Vec3Swizzles;
+
+/// Authored health of an FPS actor (required by the FPS content validator).
+fn health_of(entity: &axiom_core::CompiledEntity) -> Result<f32> {
+    Ok(axiom_core::health::Health::of(&entity.components)?
+        .with_context(|| format!("FPS actor {} needs core.health", entity.id))?
+        .value)
+}
 
 #[cfg(test)]
 mod tests {

@@ -61,10 +61,11 @@ fn step(r: &mut WorldRuntime, n: u32) {
     }
 }
 fn hp(r: &WorldRuntime, id: &str) -> f32 {
-    r.state.health[r.state.compiled.indices[id]]
-        .as_ref()
+    r.state
+        .extension::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
         .unwrap()
-        .value
+        .value(r.state.compiled.indices[id])
+        .unwrap()
 }
 fn raider(w: &mut World, p: [f32; 2], health: f32) {
     let mut e = Entity::new("enemy/raider");

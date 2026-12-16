@@ -1,0 +1,185 @@
+//! Health owned by an optional plugin (engine separation ADR-SEP-04): who owns `core.health`,
+//! what happens without the owner, checkpoints in the new and the legacy form, hot reload and
+//! the scenario hash.
+use axiom_core::{
+    health::{self, HealthColumn},
+    Entity, World,
+};
+use axiom_runtime::{
+    checkpoint::Checkpoint,
+    scenario::state_hash,
+    world::{ActionMap, RuntimeRegistry, WorldRuntime},
+};
+use serde_json::{json, Value};
+
+fn with_stats() -> RuntimeRegistry {
+    let mut r = axiom_runtime::standard_registry();
+    r.try_add(axiom_plugin_stats::StatsPlugin).unwrap();
+    r
+}
+fn entity(id: &str, hp: Option<f32>) -> Entity {
+    let mut e = Entity::new(id);
+    e.tags = vec![id.into()];
+    e.set("core.transform", json!({"position":[0.0, 0.0, 0.0]}))
+        .unwrap();
+    if let Some(hp) = hp {
+        e.set("core.health", json!({"value":hp,"max":100.0}))
+            .unwrap();
+    }
+    e
+}
+/// `hero` has health; `crate` does not.
+fn arena(hp: f32) -> World {
+    let mut w = World::empty("arena");
+    w.capabilities.insert("save".into(), 1);
+    w.entities = vec![entity("hero", Some(hp)), entity("crate", None)];
+    w
+}
+fn hp(r: &WorldRuntime, id: &str) -> Option<f32> {
+    health::value(
+        r.state.extension::<HealthColumn>(health::KEY),
+        r.state.compiled.indices[id],
+    )
+}
+fn set_hp(r: &mut WorldRuntime, id: &str, value: f32) {
+    let slot = r.state.compiled.indices[id];
+    r.state
+        .extension_mut::<HealthColumn>(health::KEY)
+        .unwrap()
+        .set(slot, value);
+}
+
+#[test]
+fn only_the_stats_plugin_owns_core_health() {
+    for registry in [
+        axiom_runtime::base_registry(),
+        axiom_runtime::standard_registry(),
+    ] {
+        assert!(!registry.authoring.components.contains_key("core.health"));
+        assert!(!registry.extensions.contains_key(health::KEY));
+    }
+    let official = axiom_official::official_registry();
+    assert!(official.authoring.components.contains_key("core.health"));
+    assert!(official.extensions.contains_key(health::KEY));
+    assert_eq!(official.plugins[0], "axiom.stats");
+    // Without the owner, content that uses the component does not load.
+    let error = WorldRuntime::new(arena(80.0), 1, axiom_runtime::standard_registry())
+        .err()
+        .map(|e| format!("{e:#}"))
+        .unwrap();
+    assert!(error.contains("core.health"), "{error}");
+    // With it, every slot is covered and entities without the component have none.
+    let r = WorldRuntime::new(arena(80.0), 1, with_stats()).unwrap();
+    assert_eq!(hp(&r, "hero"), Some(80.0));
+    assert_eq!(hp(&r, "crate"), None);
+}
+
+#[test]
+fn fsm_health_features_are_refused_without_the_owner() {
+    let mut w = World::empty("fsm");
+    w.capabilities.insert("fsm".into(), 1);
+    w.systems.push("fsm.step".into());
+    w.resources.insert(
+        "fsm.machines".into(),
+        json!({"machines":{"brute":{"initial":"hit","states":{
+            "hit":{"action":{"kind":"attack","tag":"crate","range":2.0,"damage":5.0,"interval_ticks":10}}}}}}),
+    );
+    let mut brute = entity("brute", None);
+    brute
+        .components
+        .insert("fsm.agent".into(), json!({"machine":"brute"}));
+    w.entities = vec![brute, entity("crate", None)];
+    let error = WorldRuntime::new(w.clone(), 1, axiom_runtime::standard_registry())
+        .err()
+        .map(|e| format!("{e:#}"))
+        .unwrap();
+    assert!(
+        error.contains("install the plugin that owns core.health"),
+        "{error}"
+    );
+    // With the owner the same world loads; a target without health takes no damage.
+    let mut r = WorldRuntime::new(w, 1, with_stats()).unwrap();
+    for _ in 0..30 {
+        r.step(&ActionMap::default());
+    }
+    assert_eq!(hp(&r, "crate"), None);
+}
+
+#[test]
+fn checkpoints_save_health_in_the_extension_and_read_the_legacy_form() {
+    let mut r = WorldRuntime::new(arena(80.0), 1, with_stats()).unwrap();
+    set_hp(&mut r, "hero", 30.0);
+    let saved = r.checkpoint().unwrap();
+    let raw = serde_json::to_value(&saved).unwrap();
+    assert_eq!(
+        raw["extensions"]["health"],
+        json!([{"value":30.0,"max":100.0}, null])
+    );
+    assert!(raw["entities"]["hero"].get("health").is_none(), "{raw}");
+    assert_eq!(raw["save_version"], 1);
+
+    let mut fresh = WorldRuntime::new(arena(80.0), 1, with_stats()).unwrap();
+    fresh.restore_checkpoint(&saved).unwrap();
+    assert_eq!(hp(&fresh, "hero"), Some(30.0));
+    assert_eq!(hp(&fresh, "crate"), None);
+
+    // A save written before health moved into the plugin: per-entity `health`, no
+    // `extensions`.
+    let mut legacy = raw.clone();
+    legacy.as_object_mut().unwrap().remove("extensions");
+    legacy["entities"]["hero"]["health"] = json!({"value":42.0,"max":100.0});
+    legacy["entities"]["crate"]["health"] = Value::Null;
+    let legacy: Checkpoint = serde_json::from_value(legacy).unwrap();
+    let mut fresh = WorldRuntime::new(arena(80.0), 1, with_stats()).unwrap();
+    fresh.restore_checkpoint(&legacy).unwrap();
+    assert_eq!(hp(&fresh, "hero"), Some(42.0));
+    assert_eq!(hp(&fresh, "crate"), None);
+
+    // The legacy reader keeps the layout check: health on an entity without the component.
+    let mut wrong = raw.clone();
+    wrong.as_object_mut().unwrap().remove("extensions");
+    wrong["entities"]["hero"]["health"] = json!({"value":42.0,"max":100.0});
+    wrong["entities"]["crate"]["health"] = json!({"value":1.0,"max":100.0});
+    let wrong: Checkpoint = serde_json::from_value(wrong).unwrap();
+    let error = format!("{:#}", fresh.restore_checkpoint(&wrong).unwrap_err());
+    assert!(error.contains("layout mismatch"), "{error}");
+    // A failed restore leaves the runtime as it was.
+    assert_eq!(hp(&fresh, "hero"), Some(42.0));
+
+    // A save holding health cannot be restored where nothing owns it.
+    let mut other = raw;
+    other["extensions"]["unknown.thing"] = json!(1);
+    let other: Checkpoint = serde_json::from_value(other).unwrap();
+    let error = format!("{:#}", fresh.restore_checkpoint(&other).unwrap_err());
+    assert!(error.contains("unknown.thing"), "{error}");
+}
+
+#[test]
+fn hot_reload_keeps_damage_and_applies_the_authored_change() {
+    let mut r = WorldRuntime::new(arena(80.0), 1, with_stats()).unwrap();
+    set_hp(&mut r, "hero", 50.0);
+    // Authored 80 -> 90 while the hero has taken 30 damage: 50 + 90 - 80.
+    r.reconcile(arena(90.0), 2).unwrap();
+    assert_eq!(hp(&r, "hero"), Some(60.0));
+    // Clamped to the new maximum and to zero.
+    set_hp(&mut r, "hero", 95.0);
+    r.reconcile(arena(100.0), 3).unwrap();
+    assert_eq!(hp(&r, "hero"), Some(100.0));
+}
+
+#[test]
+fn the_scenario_hash_does_not_depend_on_who_owns_health() {
+    // A world without health: the column (all empty) hashes like no column at all, so
+    // recordings made before the move keep their hash.
+    let mut w = World::empty("plain");
+    w.entities = vec![entity("crate", None), entity("box", None)];
+    let mut hashes = vec![];
+    for registry in [axiom_runtime::standard_registry(), with_stats()] {
+        let mut r = WorldRuntime::new(w.clone(), 1, registry).unwrap();
+        for _ in 0..3 {
+            r.step(&ActionMap::default());
+        }
+        hashes.push(state_hash(&r).unwrap());
+    }
+    assert_eq!(hashes[0], hashes[1]);
+}

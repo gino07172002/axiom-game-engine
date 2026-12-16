@@ -423,6 +423,7 @@ pub fn demo_world(population: usize) -> Result<World> {
     widgets.push(json!({"kind":"text","id":"hint","binding":{"kind":"key","id":"hint"}}));
     w.resources.insert("ui.document".into(),json!({"flow":true,"session_controls":false,"locale":"zh-TW","catalogs":{"zh-TW":{"brand":"FRONTIER","minerals":"礦物","units":"單位","selected":"已選","queued":"佇列","delivered":"已交付","produced":"已生產","workers":"選擇工人","soldiers":"選擇士兵","stop":"停止","train_worker":"生產工人 [40]","train_soldier":"生產士兵 [60]","gather":"採集礦物","attack":"攻擊敵方基地","victory":"VICTORY / 敵方基地已摧毀","defeated":"DEFEAT / 我方基地已摧毀","hint":"拖曳框選 / Shift 加選 / 右鍵移動、採集、攻擊 / WASD 平移 / Q E 縮放"}},"images":{},"widgets":widgets}));
     let mut registry = Registry::core();
+    axiom_core::health::register(&mut registry);
     register(&mut registry);
     w.compile(&registry)?;
     Ok(w)

@@ -129,8 +129,12 @@ pub(crate) mod test_support {
     #[allow(dead_code, unused_imports)]
     #[path = "../../../plugins/showcase/src/lib.rs"]
     mod showcase;
+    #[allow(dead_code, unused_imports)]
+    #[path = "../../../plugins/stats/src/lib.rs"]
+    mod stats;
     pub(crate) fn official_registry() -> crate::world::RuntimeRegistry {
         let mut r = crate::standard_registry();
+        r.try_add(stats::StatsPlugin).unwrap();
         r.try_add(fps::FpsPlugin).unwrap();
         r.try_add(rts::RtsPlugin).unwrap();
         r.try_add(action::ActionPlugin).unwrap();

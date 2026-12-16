@@ -1,10 +1,11 @@
 //! Checkpoints contain simulation state, independent of immutable authoring history.
+use crate::extension::ExtensionCheckpoint;
 use crate::{
     gameplay::Progress,
     world::{ControlFlags, QueuedCallStats, WorldRuntime},
 };
 use anyhow::{ensure, Context, Result};
-use axiom_core::*;
+use axiom_core::{health, *};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path};
@@ -13,6 +14,10 @@ pub const MAX_SAVE_BYTES: u64 = 8_388_608;
 #[serde(deny_unknown_fields)]
 pub struct EntityState {
     pub transform: Option<Transform>,
+    /// Read from saves written before health moved into a plugin, never written: current
+    /// `core.health`. Health now lives in the extension of the plugin that owns it and is
+    /// saved under `Checkpoint.extensions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<Health>,
     pub components: Components,
 }
@@ -37,6 +42,11 @@ pub struct Checkpoint {
     /// playback). Absent in older saves; a system that needs it then refuses the load.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub systems: BTreeMap<String, Value>,
+    /// Runtime extension state by key (`ExtensionCheckpoint::Saved`). Absent in older saves:
+    /// a restored extension then keeps the state its plugin creates from the content, except
+    /// health, which the legacy per-entity `health` records restore.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, Value>,
     /// Effective scene/entity state may include transient visibility writes made this tick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<Vec<bool>>,
@@ -95,7 +105,7 @@ impl WorldRuntime {
                     e.id.clone(),
                     EntityState {
                         transform: self.state.transforms[i].clone(),
-                        health: self.state.health[i].clone(),
+                        health: None,
                         components: BTreeMap::new(),
                     },
                 )
@@ -133,6 +143,7 @@ impl WorldRuntime {
                 .map(|(id, bits)| (id.to_owned(), bits))
                 .collect(),
             systems: self.save_system_states()?,
+            extensions: self.save_extension_states()?,
             enabled: Some(self.state.compiled.enabled.clone()),
             scene_active_override: self.state.scene_active_override.clone(),
             disabled_entities: self.state.disabled_entities.iter().cloned().collect(),
@@ -161,14 +172,21 @@ impl WorldRuntime {
             c.tick < 1_000_000_000_000 && c.entities.len() == self.state.compiled.len(),
             "invalid checkpoint tick/entity budget"
         );
+        // Saves from before health moved into a plugin carry it per entity.
+        let legacy_health = !c.extensions.contains_key(health::KEY);
         let mut snapshot = c.content.clone();
         for e in &mut snapshot.entities {
             let saved = c.entities.get(&e.id).context("checkpoint entity missing")?;
             let i = self.state.compiled.indices[&e.id];
             let original = &self.state.compiled.entities[i];
+            let has_health = original.components.contains_key(health::COMPONENT);
             ensure!(
                 saved.transform.is_some() == original.transform.is_some()
-                    && saved.health.is_some() == original.health.is_some(),
+                    && if legacy_health {
+                        saved.health.is_some() == has_health
+                    } else {
+                        saved.health.is_none()
+                    },
                 "checkpoint component layout mismatch"
             );
             if let Some(t) = &saved.transform {
@@ -197,9 +215,21 @@ impl WorldRuntime {
         let mut next = Self::new(c.content.clone(), self.rev, self.registry_clone())?;
         for (i, e) in storage.entities.iter().enumerate() {
             next.state.transforms[i] = e.transform.clone();
-            next.state.health[i] = e.health.clone();
         }
         next.state.columns = storage.columns;
+        let mut extensions = c.extensions.clone();
+        if legacy_health && c.entities.values().any(|e| e.health.is_some()) {
+            // The column's saved form: current health per slot, in slot order.
+            let slots = self
+                .state
+                .compiled
+                .entities
+                .iter()
+                .map(|e| c.entities[&e.id].health.clone())
+                .collect::<Vec<_>>();
+            extensions.insert(health::KEY.into(), serde_json::to_value(slots)?);
+        }
+        next.load_extension_states(&extensions)?;
         next.state.tick = c.tick;
         if let Some(rng) = c.rng {
             next.state.rng = rng;
@@ -274,6 +304,38 @@ impl WorldRuntime {
         next.restored();
         next.assert_valid()?;
         *self = next;
+        Ok(())
+    }
+    fn save_extension_states(&self) -> Result<BTreeMap<String, Value>> {
+        let mut saved = BTreeMap::new();
+        for key in self.state.extensions.keys() {
+            match self.extension_spec(key).map(|spec| spec.checkpoint) {
+                Some(ExtensionCheckpoint::Saved { save, .. }) => {
+                    let value = save(&self.state)
+                        .with_context(|| format!("save runtime extension {key}"))?;
+                    saved.insert(key.to_owned(), value);
+                }
+                _ => anyhow::bail!("runtime extension {key} does not implement checkpoints"),
+            }
+        }
+        Ok(saved)
+    }
+    /// Loads saved extension state into this freshly built runtime. Every saved key must be
+    /// an extension this runtime has and can load.
+    fn load_extension_states(&mut self, saved: &BTreeMap<String, Value>) -> Result<()> {
+        for (key, value) in saved {
+            let Some(ExtensionCheckpoint::Saved { load, .. }) =
+                self.extension_spec(key).map(|spec| spec.checkpoint)
+            else {
+                anyhow::bail!("checkpoint holds state of runtime extension {key}, which is not installed or not saved");
+            };
+            ensure!(
+                self.state.has_extension(key),
+                "checkpoint holds state of runtime extension {key}, which this content does not use"
+            );
+            load(&mut self.state, value)
+                .with_context(|| format!("load runtime extension {key}"))?;
+        }
         Ok(())
     }
     pub fn save_slot(&self, root: &Path, slot: &str) -> Result<Value> {

@@ -47,6 +47,7 @@ axiom-fps.workspace = true
 axiom-rts.workspace = true
 axiom-action.workspace = true
 axiom-plugin-combat.workspace = true
+axiom-plugin-stats.workspace = true
 axiom-plugin-rts.workspace = true
 axiom-plugin-action.workspace = true
 

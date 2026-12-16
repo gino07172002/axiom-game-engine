@@ -18,7 +18,7 @@ fn fixture() -> Store {
         .set("core.health", json!({"value":80,"max":100}))
         .unwrap();
     world.entities.push(player);
-    Store::memory_with(Registry::core(), world).unwrap()
+    Store::memory_with(health_registry(), world).unwrap()
 }
 
 fn acl(store: &mut Store, text: &str) -> Result<String, Value> {
@@ -176,4 +176,12 @@ fn errors_name_the_line_and_keep_structured_codes() {
         error_response(&err)["diagnostics"][0]["code"],
         "revision_conflict"
     );
+}
+
+/// The base registry plus `core.health`, which these tests use as an example component
+/// (since ADR-SEP-04 the plugin that owns health registers it).
+fn health_registry() -> Registry {
+    let mut r = Registry::core();
+    axiom_core::health::register(&mut r);
+    r
 }

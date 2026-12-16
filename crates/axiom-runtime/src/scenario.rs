@@ -134,11 +134,24 @@ pub fn state_hash(runtime: &WorldRuntime) -> Result<String> {
         grid.remove("build_ms");
         grid.remove("cached");
     }
+    // Health per slot, serialized as it was when it was a runtime state field (no column:
+    // no entity has health), so recordings keep their hash.
+    let column = runtime
+        .state
+        .extension::<axiom_core::health::HealthColumn>(axiom_core::health::KEY);
+    let none;
+    let health: &[Option<axiom_core::health::Health>] = match column {
+        Some(c) => c.slots(),
+        None => {
+            none = vec![None; runtime.state.compiled.len()];
+            &none
+        }
+    };
     axiom_core::local::fingerprint(&(
         runtime.state.tick,
         runtime.state.rng,
         &runtime.state.transforms,
-        &runtime.state.health,
+        health,
         &metrics,
     ))
 }
@@ -416,7 +429,7 @@ fn check(runtime: &mut WorldRuntime, a: &Assertion) -> Result<Value> {
             "position":runtime.state.transforms[i].as_ref().map(|t|t.position),
             "rotation":runtime.state.transforms[i].as_ref().map(|t|t.rotation),
             "scale":runtime.state.transforms[i].as_ref().map(|t|t.scale),
-            "health":runtime.state.health[i].as_ref().map(|h|h.value),
+            "health":axiom_core::health::value(runtime.state.extension::<axiom_core::health::HealthColumn>(axiom_core::health::KEY), i),
             "enabled":runtime.state.compiled.enabled[i],
             "components":components,
         });

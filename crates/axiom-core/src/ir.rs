@@ -206,7 +206,6 @@ impl World {
             let camera_follow = decode::<crate::camera::CameraFollow>(&c, "camera.follow")?;
             let collider = decode::<Collider>(&c, "physics.collider")?;
             let body = decode::<crate::physics::RigidBody>(&c, crate::physics::BODY)?;
-            let health = decode::<Health>(&c, "core.health")?;
             let motion = decode::<Motion>(&c, "core.motion")?;
             ensure!(
                 (mesh.is_none()
@@ -259,7 +258,6 @@ impl World {
                 camera_follow,
                 collider,
                 body,
-                health,
                 motion,
             });
         }
@@ -748,25 +746,8 @@ impl Collider {
         Ok(())
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Health {
-    pub value: f32,
-    pub max: f32,
-}
-impl Health {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.max.is_finite()
-                && self.value.is_finite()
-                && self.max > 0.0
-                && self.value >= 0.0
-                && self.value <= self.max,
-            "health requires 0 <= value <= max, max > 0"
-        );
-        Ok(())
-    }
-}
+/// Moved to [`crate::health`] (owned by an optional plugin); re-exported for old paths.
+pub use crate::health::Health;
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Motion {
@@ -1198,7 +1179,6 @@ pub struct CompiledEntity {
     pub collider: Option<Collider>,
     /// `physics.body` (dynamic / kinematic rigid body; needs `physics.collider`).
     pub body: Option<crate::physics::RigidBody>,
-    pub health: Option<Health>,
     pub motion: Option<Motion>,
 }
 

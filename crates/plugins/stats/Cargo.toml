@@ -1,0 +1,12 @@
+[package]
+name = "axiom-plugin-stats"
+description = "Optional health plugin for Axiom: owns core.health and its runtime column"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axiom-core.workspace = true
+axiom-runtime.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true

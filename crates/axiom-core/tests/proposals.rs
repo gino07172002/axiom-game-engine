@@ -7,7 +7,7 @@ fn store() -> Store {
     e.set("core.health", json!({"value":100,"max":100}))
         .unwrap();
     w.entities.push(e);
-    Store::memory_with(Registry::core(), w).unwrap()
+    Store::memory_with(health_registry(), w).unwrap()
 }
 
 fn acl(store: &mut Store, text: &str, propose: bool) -> Result<Value, Value> {
@@ -315,7 +315,7 @@ fn file_store(name: &str, world: World) -> (std::path::PathBuf, Store, rusqlite:
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("world.sqlite");
-    let store = Store::open_with(&path, Registry::core(), world).unwrap();
+    let store = Store::open_with(&path, health_registry(), world).unwrap();
     let raw = rusqlite::Connection::open(&path).unwrap();
     (path, store, raw)
 }
@@ -688,4 +688,12 @@ fn an_old_replace_world_proposal_keeps_its_compatible_decoding() {
     );
     drop((s, raw));
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// The base registry plus `core.health`, which these tests use as an example component
+/// (since ADR-SEP-04 the plugin that owns health registers it).
+fn health_registry() -> Registry {
+    let mut r = Registry::core();
+    axiom_core::health::register(&mut r);
+    r
 }

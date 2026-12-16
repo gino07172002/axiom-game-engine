@@ -28,8 +28,10 @@ fn log(state: &mut RuntimeState, entry: String) {
     }
 }
 
-fn create(world: &World) -> Result<Option<Box<dyn ExtensionState>>> {
-    Ok(world
+fn create(state: &RuntimeState) -> Result<Option<Box<dyn ExtensionState>>> {
+    Ok(state
+        .compiled
+        .source
         .capabilities
         .contains_key("tally")
         .then(|| Box::new(Tally::default()) as Box<dyn ExtensionState>))

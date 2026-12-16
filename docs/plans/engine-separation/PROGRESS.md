@@ -130,3 +130,30 @@
 
 - Editor 仍在 `axiom-runtime`(M5),所以 DEP-01/DEP-02 的完整條件還沒達成。
 - Health 仍是 runtime 內建狀態(M3c,ADR-SEP-04)。
+
+## M3c Health 改由可選外掛擁有(ADR-SEP-04,DEP-06、MIG-04)
+
+**做了什麼**
+
+- `axiom_core::health`(新):`Health`(原本在 `ir.rs`,保留 re-export)、`HealthColumn`(每個 slot 的目前血量加 authored 值)、`register(&mut Registry)`,以及 `alive`/`defeated`/`value` 查詢函式。`Registry::core()` 不再註冊 `core.health`;`CompiledEntity::health`、`RuntimeState::health`、`RuntimeState::set_health` 都移除了。
+- 新外掛 `axiom-plugin-stats`(`StatsPlugin`,id `axiom.stats`):註冊 schema,並以 extension `health` 擁有執行期血量:`create` 從編譯後(含 prefab 合併)的 components 建立、spawn 時擴充、`transfer` 處理 hot reload(目前值 + 新 authored − 舊 authored,clamp 到新 max,只處理 authored entity,規則和原本相同)、`ready` 驗證、checkpoint `Saved { save, load }`。`axiom-official` 第一個加入它;FPS、RTS、Action 外掛 `requires` 它。
+- 通用引擎模組(FSM、interact、scenario、editor 檢視)改用 extension 查詢,沒有 column 時等同「沒有 entity 有血量」。FSM 的 machine 用到 `health_below` 或 `attack`、卻沒有任何外掛擁有 `core.health` 時,world 載入會被拒絕。
+- Extension SDK:`ExtensionCreate` 改收 `&RuntimeState`(需要合併後的 components 與 slot 順序);`ExtensionCheckpoint::Saved`;checkpoint 新增 `extensions` 欄位。hot reload 時 extension 的 `transfer` 改在各 system 的 `transfer` **之前**執行。原本的血量邏輯就在 system transfer 之前;放在後面時,RTS/Action 先寫回的血量會被再加一次差值(`shared_combat` 測試抓到:42 變 14)。
+- Checkpoint 相容:沿用這個 codebase 加選用欄位不升版的慣例(`rng`、`systems`、`events` 都是這樣加的),`save_version` 仍是 1。新存檔把血量寫在 `extensions.health`;舊存檔的 entity `health` 由 v1 reader 轉進 extension,layout 檢查不變。
+- `state_hash`:沒有 column 時以全空陣列序列化,和原本 `Vec<Option<Health>>` 的 bytes 相同。
+
+**驗證**
+
+| 指令 | 結果 |
+|---|---|
+| `cargo test -p axiom-runtime --test health_plugin`(新) | 5/5:只有 stats 擁有 `core.health`;沒有 owner 時內容與 FSM 攻擊被拒;checkpoint 新格式、舊格式、layout 不符與未安裝 extension;hot reload 差值與 clamp;有無 owner 的 hash 相同 |
+| `cargo test -p axiom-core` | 247/0 |
+| fmt、clippy、`cargo test --workspace` | fmt、clippy 乾淨;**1364 / 0 / 7**(112 個 test result,含 doctest)。第一次全量跑出 31 個失敗,都是測試自己用 base registry 搭配 `core.health`,外加上面那個 transfer 順序 bug 與一個 editor dock 測試(單獨重跑 504/0/6 通過,全量重跑也過,視為偶發) |
+| golden(`target/engine-sep/m3/axiom-m3c.exe` → `golden-c`)對照 M0 | 21 個 case,0 差異(scenario state hash 全部相同) |
+| `scripts/m1-smoke-test.ps1` | PASS |
+| `scripts/combat-smoke-test.ps1` | 同 M3b:headless 聯合結局與各功能斷言通過,最後 live capture 在這台機器目前的幀率下逾時(M3a exe 同樣失敗),環境問題 |
+
+**決策與偏離**
+
+- ADR-SEP-04 原本寫「`save_version` 2 reader 與 v1 並存」。實作改成不升版、加選用欄位,理由是 codebase 既有慣例,而且舊 reader 讀不到新欄位時本來就會拒絕(`deny_unknown_fields`),不會默默丟資料。
+- `Health` 型別和 `HealthColumn` 放在 `axiom-core`(純資料),讓 runtime 的 FSM/interact 與各外掛不必依賴 stats 外掛 crate 就能讀寫;擁有權(schema 註冊、生命週期、checkpoint)在外掛。

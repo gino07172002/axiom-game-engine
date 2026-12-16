@@ -50,7 +50,10 @@ pub fn body_slot(state: &RuntimeState, id: &str) -> Option<BodySlot> {
     Some(BodySlot {
         enabled: state.compiled.enabled[slot],
         generation: state.ids[slot].generation,
-        max_health: state.health[slot].as_ref().map(|h| h.max),
+        max_health: state
+            .extension::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
+            .and_then(|c| c.get(slot))
+            .map(|h| h.max),
     })
 }
 /// Snapshots a controller's bodies into this tick's scene (no-op without combat).
@@ -126,8 +129,10 @@ impl RuntimeSystem for CombatSystem {
         })())
     }
 }
-fn create(world: &World) -> Result<Option<Box<dyn axiom_runtime::extension::ExtensionState>>> {
-    Ok(Combat::new(world)?
+fn create(
+    state: &RuntimeState,
+) -> Result<Option<Box<dyn axiom_runtime::extension::ExtensionState>>> {
+    Ok(Combat::new(&state.compiled.source)?
         .map(|c| Box::new(c) as Box<dyn axiom_runtime::extension::ExtensionState>))
 }
 /// Bodies are snapshotted afresh every tick by the controllers' `begin_tick`.

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 fn setup() -> (Simulation, BTreeMap<String, (UnitDef, f32)>) {
     let w = content::demo_world(64).unwrap();
     let mut registry = Registry::core();
+    axiom_core::health::register(&mut registry);
     register(&mut registry);
     let mut templates = BTreeMap::new();
     for (id, p) in &w.prefabs {
@@ -239,6 +240,7 @@ fn unit_inspection_is_paged_and_projected() {
 }
 fn compiled(w: &World) -> CompiledWorld {
     let mut registry = Registry::core();
+    axiom_core::health::register(&mut registry);
     register(&mut registry);
     w.compile(&registry).unwrap()
 }
@@ -282,6 +284,7 @@ fn shared_obstacles_merge_with_duplicate_authored_cells_without_exceeding_the_ce
 fn starting_balance_plus_world_minerals_must_fit_and_delivery_never_wraps() {
     let mut w = content::demo_world(64).unwrap();
     let mut registry = Registry::core();
+    axiom_core::health::register(&mut registry);
     register(&mut registry);
     w.resources.get_mut("rts.session").unwrap()["initial_balance"] = json!([u32::MAX, 0]);
     // Strict on write: checked for new content, not when a stored revision is read.
@@ -348,6 +351,7 @@ fn hot_reload_adjusts_the_conservation_baseline_for_added_and_removed_nodes() {
 #[test]
 fn a_stored_world_over_the_balance_limit_opens_repairs_and_undoes() {
     let mut registry = Registry::core();
+    axiom_core::health::register(&mut registry);
     register(&mut registry);
     let world = content::demo_world(64).unwrap();
     let dir = std::env::temp_dir().join(format!("axiom-rts-balance-{}", std::process::id()));

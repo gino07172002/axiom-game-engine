@@ -28,6 +28,23 @@ impl std::fmt::Display for Diagnostic {
     }
 }
 impl std::error::Error for Diagnostic {}
+/// Validator for a built-in struct type `T`.
+pub(crate) fn typed_value<T: serde::de::DeserializeOwned + serde::Serialize>(
+    v: &Value,
+    f: fn(&T) -> Result<()>,
+) -> Result<()> {
+    let t: T = serde_json::from_value(v.clone())?;
+    // Serde also decodes a struct from a JSON array (its fields in order). Authoring ops edit
+    // the stored JSON in place and expect the object form, so the sequence form of an object
+    // type is refused here instead of being stored. Stored revisions from before this rule are
+    // rewritten to the object form by `decode` (`object_form`), so only new writes can reach
+    // this refusal.
+    anyhow::ensure!(
+        !v.is_array() || !serde_json::to_value(&t)?.is_object(),
+        "must be a JSON object, not an array"
+    );
+    f(&t)
+}
 pub fn error_response(e: &anyhow::Error) -> Value {
     let d = e
         .downcast_ref::<Diagnostic>()
@@ -205,6 +222,8 @@ pub struct Registry {
     pub movers: BTreeMap<String, String>,
 }
 impl Registry {
+    /// The base authoring registry. `core.health` is not part of it: the plugin that owns
+    /// health registers it with [`crate::health::register`].
     pub fn core() -> Self {
         let mut r = Self::default();
         for id in [
@@ -213,22 +232,7 @@ impl Registry {
         ] {
             r.capabilities.insert(id.into(), 1);
         }
-        fn typed<T: serde::de::DeserializeOwned + serde::Serialize>(
-            v: &Value,
-            f: fn(&T) -> Result<()>,
-        ) -> Result<()> {
-            let t: T = serde_json::from_value(v.clone())?;
-            // Serde also decodes a struct from a JSON array (its fields in order). Authoring
-            // ops edit the stored JSON in place and expect the object form, so the sequence
-            // form of an object type is refused here instead of being stored. Stored
-            // revisions from before this rule are rewritten to the object form by `decode`
-            // (`object_form`), so only new writes can reach this refusal.
-            anyhow::ensure!(
-                !v.is_array() || !serde_json::to_value(&t)?.is_object(),
-                "must be a JSON object, not an array"
-            );
-            f(&t)
-        }
+        use typed_value as typed;
         // A built-in struct type: validated through `typed`, and its legacy array form read
         // back as the object form.
         macro_rules! typed {
@@ -249,12 +253,6 @@ impl Registry {
             "nav.blocker",
             "core",
             json!({"half":"[hx,hz] meters 0.01..500","offset":"optional [ox,oz] from the entity position"}), crate::blocker::NavBlocker));
-        typed!(r.component(
-            "core.health",
-            "core",
-            json!({"value":"number >= 0","max":"number > 0"}),
-            Health
-        ));
         typed!(r.component(
             "core.motion",
             "motion",
@@ -703,7 +701,7 @@ impl Registry {
         );
     }
     /// `component` for a struct type `T` whose legacy array form `decode` rewrites.
-    fn typed_component<T: serde::de::DeserializeOwned + Serialize>(
+    pub(crate) fn typed_component<T: serde::de::DeserializeOwned + Serialize>(
         &mut self,
         id: &str,
         capability: &str,

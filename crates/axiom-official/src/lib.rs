@@ -9,6 +9,7 @@ use axiom_runtime::world::RuntimeRegistry;
 
 /// Every official plugin, in a fixed order.
 pub fn add_official_plugins(registry: &mut RuntimeRegistry) -> anyhow::Result<()> {
+    registry.try_add(axiom_plugin_stats::StatsPlugin)?;
     registry.try_add(axiom_plugin_fps::FpsPlugin)?;
     registry.try_add(axiom_plugin_rts::RtsPlugin)?;
     registry.try_add(axiom_plugin_action::ActionPlugin)?;

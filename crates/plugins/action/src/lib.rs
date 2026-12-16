@@ -53,6 +53,12 @@ impl axiom_runtime::world::Plugin for ActionPlugin {
     fn version(&self) -> &str {
         env!("CARGO_PKG_VERSION")
     }
+    fn requires(&self) -> Vec<axiom_runtime::world::PluginRequirement> {
+        vec![axiom_runtime::world::PluginRequirement::new(
+            "axiom.stats",
+            env!("CARGO_PKG_VERSION"),
+        )]
+    }
     fn register(&self, registry: &mut RuntimeRegistry) {
         register(registry);
     }
@@ -254,7 +260,7 @@ impl ActionSystem {
             };
             t.position = [actor.position.x, y, actor.position.y];
             t.rotation = Quat::from_rotation_y(actor.yaw + actor.def.model_yaw).to_array();
-            state.set_health(&actor.id, actor.health);
+            set_health(state, &actor.id, actor.health);
             if actor.active.is_none() && actor.health > 0.0 {
                 let clip = if actor.moving {
                     &actor.def.run_clip
@@ -511,7 +517,7 @@ fn definitions(state: &RuntimeState, spatial: bool) -> Value {
     let mut definitions = json!({"world":state.compiled.source.id,"session":state.compiled.source.resources[SESSION],
         "abilities":state.compiled.source.resources[ABILITIES],
         "actors":state.compiled.entities.iter().filter(|e|e.components.contains_key("action.actor"))
-        .map(|e|(&e.id,json!({"actor":e.components["action.actor"],"animation":e.components["animation.player"],"transform":e.transform,"health":e.health,"enabled":state.compiled.enabled[state.compiled.indices[&e.id]]})))
+        .map(|e|(&e.id,json!({"actor":e.components["action.actor"],"animation":e.components["animation.player"],"transform":e.transform,"health":axiom_core::health::Health::of(&e.components).ok().flatten(),"enabled":state.compiled.enabled[state.compiled.indices[&e.id]]})))
         .collect::<BTreeMap<_,_>>()});
     if spatial {
         definitions["navigation"] = json!({
@@ -958,5 +964,16 @@ impl RuntimeSystem for ActionSystem {
                     });
             });
         Some(actions)
+    }
+}
+
+/// Writes a controller's health into the column of the plugin that owns `core.health`.
+fn set_health(state: &mut RuntimeState, id: &str, hp: f32) {
+    if let Some(&slot) = state.compiled.indices.get(id) {
+        if let Some(column) =
+            state.extension_mut::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
+        {
+            column.set(slot, hp);
+        }
     }
 }

@@ -26,7 +26,7 @@ fn fixture() -> Store {
         e.set("core.health", json!({"value": 1, "max": 1})).unwrap();
         world.entities.push(e);
     }
-    Store::memory_with(Registry::core(), world).unwrap()
+    Store::memory_with(health_registry(), world).unwrap()
 }
 
 fn run(store: &mut Store, request: Value) -> Value {
@@ -141,7 +141,7 @@ fn set_where_edits_of_one_batch_share_one_expansion_budget() {
         "game.note".into(),
         serde_json::from_value(json!({"fields":{"text":{"ty":"string"}}})).unwrap(),
     );
-    let mut store = Store::memory_with(Registry::core(), world).unwrap();
+    let mut store = Store::memory_with(health_registry(), world).unwrap();
     let edit = json!({"kind":"set_where","select":{"from":"entities","id_glob":"enemy/*"},
         "field":"/components/game.note","value":{"text":"x".repeat(4000)}});
     let batch = |op: &str, n: usize| {
@@ -178,7 +178,7 @@ fn integer_predicates_compare_exactly_beyond_two_to_the_53() {
         e.set("game.counter", json!({ "n": n })).unwrap();
         world.entities.push(e);
     }
-    let mut store = Store::memory_with(Registry::core(), world).unwrap();
+    let mut store = Store::memory_with(health_registry(), world).unwrap();
     let find = |store: &mut Store, op: &str| {
         run(
             store,
@@ -261,4 +261,12 @@ fn glob_supports_star_and_question_mark() {
     assert!(glob_match("*/boss", "level2/boss"));
     assert!(glob_match("*", ""));
     assert!(!glob_match("prop/*", "enemy/1"));
+}
+
+/// The base registry plus `core.health`, which these tests use as an example component
+/// (since ADR-SEP-04 the plugin that owns health registers it).
+fn health_registry() -> Registry {
+    let mut r = Registry::core();
+    axiom_core::health::register(&mut r);
+    r
 }

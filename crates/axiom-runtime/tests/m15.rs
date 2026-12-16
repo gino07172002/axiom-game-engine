@@ -31,7 +31,7 @@ fn stable_choice_edit_survives_reordering_and_returns_precise_diff() {
         .as_array_mut()
         .unwrap()
         .reverse();
-    let mut store = Store::memory_with(Registry::core(), w).unwrap();
+    let mut store = Store::memory_with(health_registry(), w).unwrap();
     let request = vec![edit(
         Target::Choice {
             node: "workshop".into(),
@@ -129,7 +129,7 @@ fn local_edits_can_create_remove_and_override_inherited_values() {
     let mut e = Entity::new("inherited");
     e.prefab = Some("flag".into());
     w.entities.push(e);
-    let mut store = Store::memory_with(Registry::core(), w).unwrap();
+    let mut store = Store::memory_with(health_registry(), w).unwrap();
     store
         .apply(
             Some(1),
@@ -160,10 +160,7 @@ fn local_edits_can_create_remove_and_override_inherited_values() {
             .entities
             .last()
             .unwrap()
-            .health
-            .as_ref()
-            .unwrap()
-            .max,
+            .components["core.health"]["max"],
         100.0
     );
     store
@@ -347,7 +344,7 @@ fn local_field_override_keeps_unmodified_prefab_fields_inherited() {
     e.prefab = Some("unit".into());
     e.set("core.transform", json!({"scale":[1,1,1]})).unwrap();
     world.entities.push(e);
-    let mut store = Store::memory_with(Registry::core(), world).unwrap();
+    let mut store = Store::memory_with(health_registry(), world).unwrap();
     store
         .apply(
             Some(1),
@@ -389,11 +386,7 @@ fn local_field_override_keeps_unmodified_prefab_fields_inherited() {
         json!([2, 1, 1])
     );
     assert_eq!(
-        world.compile(&store.registry).unwrap().entities[0]
-            .health
-            .as_ref()
-            .unwrap()
-            .max,
+        world.compile(&store.registry).unwrap().entities[0].components["core.health"]["max"],
         200.0
     );
 }
@@ -559,4 +552,12 @@ fn agent_timeout_is_a_failed_task_and_never_a_zero_token_success() {
     assert!(started.elapsed().as_secs() < 10);
     assert_eq!(result["ok"], false);
     assert!(result["summary"]["agent"]["total_model_tokens"].is_null());
+}
+
+/// The base registry plus `core.health`, which these tests use as an example component
+/// (since ADR-SEP-04 the plugin that owns health registers it).
+fn health_registry() -> Registry {
+    let mut r = Registry::core();
+    axiom_core::health::register(&mut r);
+    r
 }

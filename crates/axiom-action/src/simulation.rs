@@ -243,7 +243,8 @@ impl Simulation {
             if let Some(value) = e.components.get("action.actor") {
                 let def: ActorDef = serde_json::from_value(value.clone())?;
                 let t = e.transform.as_ref().context("action transform missing")?;
-                let h = e.health.as_ref().context("action health missing")?;
+                let h = axiom_core::health::Health::of(&e.components)?
+                    .context("action health missing")?;
                 let position = Vec2::new(t.position[0], t.position[2]);
                 ensure!(
                     compiled.enabled[compiled.indices[&e.id]],

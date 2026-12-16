@@ -22,12 +22,19 @@ fn native_optional_components_and_prefab_overrides() {
         json!([{"id":"box","prefab":"crate","components":{"core.transform":{"position":[2,0,0]}}}]),
     );
     w.prefabs.insert("crate".into(),Prefab{components:serde_json::from_value(json!({"core.transform":{"position":[0,0,0]},"core.health":{"value":100,"max":100}})).unwrap()});
-    let c = w.compile(&Registry::core()).unwrap();
+    // The base registry does not know core.health (ADR-SEP-04): the plugin that owns health
+    // registers it.
+    let base = w.compile(&Registry::core()).unwrap_err();
+    assert!(format!("{base:#}").contains("core.health"), "{base:#}");
+    let mut registry = Registry::core();
+    axiom_core::health::register(&mut registry);
+    let c = w.compile(&registry).unwrap();
     assert_eq!(
         c.entities[0].transform.as_ref().unwrap().position,
         [2.0, 0.0, 0.0]
     );
-    assert_eq!(c.entities[0].health.as_ref().unwrap().max, 100.0);
+    let health = axiom_core::health::Health::of(&c.entities[0].components).unwrap();
+    assert_eq!(health.unwrap().max, 100.0);
 }
 #[test]
 fn custom_schema_compiles_typed_columns_and_entity_refs() {
@@ -204,9 +211,17 @@ fn unknown_edit_fields_cannot_fall_through_to_extension() {
 #[test]
 fn schema_cannot_shadow_native_types() {
     let mut w = World::empty("test");
-    let schema = serde_json::from_value(json!({"fields":{"enabled":{"ty":"bool"}}})).unwrap();
-    w.component_schemas.insert("core.health".into(), schema);
+    let schema: axiom_core::RecordSchema =
+        serde_json::from_value(json!({"fields":{"enabled":{"ty":"bool"}}})).unwrap();
+    w.component_schemas
+        .insert("core.transform".into(), schema.clone());
     assert!(w.compile(&Registry::core()).is_err());
+    // A type a plugin registers is native once that plugin is installed.
+    let mut w = World::empty("test");
+    w.component_schemas.insert("core.health".into(), schema);
+    let mut registry = Registry::core();
+    axiom_core::health::register(&mut registry);
+    assert!(w.compile(&registry).is_err());
 }
 #[test]
 fn multiple_cameras_require_valid_viewports() {

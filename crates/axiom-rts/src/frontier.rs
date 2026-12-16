@@ -644,6 +644,7 @@ pub fn frontier_world() -> Result<World> {
         .insert("behavior.program".into(), json!({"variables": variables}));
     w.resources.insert("ui.document".into(), ui_document());
     let mut registry = Registry::core();
+    axiom_core::health::register(&mut registry);
     register(&mut registry);
     w.compile(&registry)?;
     Ok(w)

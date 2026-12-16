@@ -107,6 +107,28 @@ fn neutral_packs_run_identically_and_gameplay_packs_are_refused() {
             .capabilities
             .keys()
             .any(|c| !standard.authoring.capabilities.contains_key(c));
+        // Components a plugin owns (core.health since ADR-SEP-04) also need that plugin.
+        let owned = world
+            .entities
+            .iter()
+            .flat_map(|e| e.components.keys())
+            .chain(world.prefabs.values().flat_map(|p| p.components.keys()))
+            .find(|c| {
+                !standard.authoring.components.contains_key(*c)
+                    && !world.component_schemas.contains_key(*c)
+            })
+            .cloned();
+        if let (false, Some(component)) = (gameplay, &owned) {
+            let error = WorldRuntime::new(world, 1, standard.clone())
+                .err()
+                .unwrap_or_else(|| panic!("{name} uses {component} but built"));
+            assert!(
+                format!("{error:#}").contains(component.as_str()),
+                "{name}: {error:#}"
+            );
+            refused.push(name);
+            continue;
+        }
         if gameplay {
             let error = WorldRuntime::new(world, 1, standard.clone())
                 .err()
@@ -147,6 +169,7 @@ fn official_host_adds_every_genre_as_a_plugin() {
     assert_eq!(
         official.plugins,
         [
+            "axiom.stats",
             "axiom.fps",
             "axiom.rts",
             "axiom.action",

@@ -21,7 +21,10 @@ fn body_slot(state: &RuntimeState, id: &str) -> Option<BodySlot> {
     Some(BodySlot {
         enabled: state.compiled.enabled[slot],
         generation: state.ids[slot].generation,
-        max_health: state.health[slot].as_ref().map(|h| h.max),
+        max_health: state
+            .extension::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
+            .and_then(|c| c.get(slot))
+            .map(|h| h.max),
     })
 }
 /// Puts this controller's bodies into the tick's scene.

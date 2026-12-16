@@ -132,7 +132,10 @@ fn production_creates_real_generation_ids_and_survives_data_reload() {
     let new_slot = r.state.compiled.indices["produced/0/1"];
     assert_eq!(r.state.ids[new_slot], handle);
     assert!(r.state.resolve(handle).is_some());
-    assert_eq!(r.state.health[new_slot].as_ref().unwrap().value, 60.0);
+    assert_eq!(
+        axiom_core::health::value(r.state.extension(axiom_core::health::KEY), new_slot).unwrap(),
+        60.0
+    );
     assert_eq!(stats(&r)["balance"], json!([260, 300]));
 }
 #[test]
@@ -180,7 +183,10 @@ fn attack_and_victory_follow_data_and_normal_group_command() {
     r.assert_valid().unwrap();
     assert_eq!(stats(&r)["victory"], true);
     let slot = r.state.compiled.indices["base/1"];
-    assert_eq!(r.state.health[slot].as_ref().unwrap().value, 0.0);
+    assert_eq!(
+        axiom_core::health::value(r.state.extension(axiom_core::health::KEY), slot).unwrap(),
+        0.0
+    );
     assert!(!r.state.compiled.enabled[slot]);
 }
 #[test]

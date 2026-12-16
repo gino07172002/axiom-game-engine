@@ -16,6 +16,8 @@ use serde_json::{json, Value};
 
 pub fn registry() -> Registry {
     let mut r = Registry::core();
+    // FPS content uses core.health, which the base registry no longer has.
+    axiom_core::health::register(&mut r);
     register(&mut r);
     r
 }

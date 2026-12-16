@@ -22,6 +22,12 @@ impl axiom_runtime::world::Plugin for FpsPlugin {
     fn version(&self) -> &str {
         env!("CARGO_PKG_VERSION")
     }
+    fn requires(&self) -> Vec<axiom_runtime::world::PluginRequirement> {
+        vec![axiom_runtime::world::PluginRequirement::new(
+            "axiom.stats",
+            env!("CARGO_PKG_VERSION"),
+        )]
+    }
     fn register(&self, registry: &mut RuntimeRegistry) {
         register(registry);
     }
@@ -112,11 +118,11 @@ impl FpsSystem {
     }
     fn sync(&mut self, state: &mut RuntimeState) {
         state.set_position(&self.session.player, self.sim.position.to_array());
-        state.set_health(&self.session.player, self.sim.health);
+        set_health(state, &self.session.player, self.sim.health);
         for i in 0..self.sim.actors.positions.len() {
             let id = &self.sim.compiled[i + 1].id;
             state.set_position(id, self.sim.actors.positions[i].to_array());
-            state.set_health(id, self.sim.actors.health[i]);
+            set_health(state, id, self.sim.actors.health[i]);
         }
         if let Some(&i) = state.compiled.indices.get(&self.session.camera) {
             state.transforms[i] = Some(Transform {
@@ -308,6 +314,17 @@ impl RuntimeSystem for FpsSystem {
                     false,
                 ));
             }
+        }
+    }
+}
+
+/// Writes a controller's health into the column of the plugin that owns `core.health`.
+fn set_health(state: &mut RuntimeState, id: &str, hp: f32) {
+    if let Some(&slot) = state.compiled.indices.get(id) {
+        if let Some(column) =
+            state.extension_mut::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
+        {
+            column.set(slot, hp);
         }
     }
 }

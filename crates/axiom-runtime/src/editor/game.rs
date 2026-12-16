@@ -915,7 +915,11 @@ pub(super) fn live_panel(ui: &mut Ui, live: &LiveInspect, runtime: &WorldRuntime
                             }
                         });
                 }
-                if let Some(h) = runtime.state.health.get(slot).and_then(Option::as_ref) {
+                if let Some(h) = runtime
+                    .state
+                    .extension::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
+                    .and_then(|c| c.get(slot))
+                {
                     ui.label(
                         RichText::new(format!("Health  {:.1}", h.value))
                             .monospace()

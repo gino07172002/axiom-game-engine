@@ -176,7 +176,10 @@ fn key_label(code: &str) -> String {
 }
 
 fn alive(state: &RuntimeState, slot: usize) -> bool {
-    state.health[slot].as_ref().is_none_or(|h| h.value > 0.0)
+    axiom_core::health::alive(
+        state.extension::<axiom_core::health::HealthColumn>(axiom_core::health::KEY),
+        slot,
+    )
 }
 
 impl InteractSystem {

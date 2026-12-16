@@ -84,6 +84,12 @@ impl axiom_runtime::world::Plugin for RtsPlugin {
     fn version(&self) -> &str {
         env!("CARGO_PKG_VERSION")
     }
+    fn requires(&self) -> Vec<axiom_runtime::world::PluginRequirement> {
+        vec![axiom_runtime::world::PluginRequirement::new(
+            "axiom.stats",
+            env!("CARGO_PKG_VERSION"),
+        )]
+    }
     fn register(&self, registry: &mut RuntimeRegistry) {
         register(registry);
     }
@@ -103,7 +109,7 @@ pub fn register(registry: &mut RuntimeRegistry) {
                     prefab.clone(),
                     (
                         serde_json::from_value(template.components["rts.unit"].clone())?,
-                        template.health.as_ref().unwrap().value,
+                        health_of(&template)?,
                     ),
                 );
                 templates.insert(prefab, template);
@@ -118,7 +124,7 @@ pub fn register(registry: &mut RuntimeRegistry) {
                 recipe.prefab.clone(),
                 (
                     serde_json::from_value(template.components["rts.unit"].clone())?,
-                    template.health.as_ref().unwrap().value,
+                    health_of(&template)?,
                 ),
             );
             templates.insert(recipe.prefab.clone(), template);
@@ -238,7 +244,7 @@ impl RtsSystem {
         }
         for u in &self.sim.units {
             state.set_position(&u.id, [u.position[0], 0.0, u.position[1]]);
-            state.set_health(&u.id, u.health);
+            set_health(state, &u.id, u.health);
             if let Some(&slot) = state.compiled.indices.get(&u.id) {
                 state.compiled.enabled[slot] = u.health > 0.0;
                 if let Some(t) = &mut state.transforms[slot] {
@@ -247,7 +253,7 @@ impl RtsSystem {
             }
         }
         for b in &self.sim.buildings {
-            state.set_health(&b.id, b.health);
+            set_health(state, &b.id, b.health);
             if let Some(&slot) = state.compiled.indices.get(&b.id) {
                 state.compiled.enabled[slot] = b.health > 0.0;
             }
@@ -1083,6 +1089,23 @@ impl RuntimeSystem for RtsSystem {
     }
 }
 
+/// Writes a controller's health into the column of the plugin that owns `core.health`.
+fn set_health(state: &mut RuntimeState, id: &str, hp: f32) {
+    if let Some(&slot) = state.compiled.indices.get(id) {
+        if let Some(column) =
+            state.extension_mut::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
+        {
+            column.set(slot, hp);
+        }
+    }
+}
+/// Authored health of a unit template (required by the RTS content validator).
+fn health_of(template: &CompiledEntity) -> Result<f32> {
+    Ok(axiom_core::health::Health::of(&template.components)?
+        .with_context(|| format!("RTS template {} needs core.health", template.id))?
+        .value)
+}
+
 #[cfg(test)]
 mod template_tests {
     use super::*;
@@ -1092,6 +1115,9 @@ mod template_tests {
         // Only RTS registered: both packs need no other genre. The content directory is
         // found by walking up, so the test runs from this crate and from the runtime's.
         let mut registry = axiom_runtime::standard_registry();
+        // The RTS packs use core.health; its owner (axiom.stats) is another plugin crate, so
+        // only the schema is added here (templates are compared, nothing spawns).
+        axiom_core::health::register(&mut registry.authoring);
         register(&mut registry);
         let content = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()

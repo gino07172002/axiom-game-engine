@@ -1,0 +1,122 @@
+//! Health as an optional plugin (engine separation ADR-SEP-04).
+//!
+//! `axiom.stats` registers the `core.health` component (the content name is unchanged) and
+//! owns its runtime state: an [`HealthColumn`] in the extension slot [`KEY`], created for
+//! every world, grown when entities spawn, carried across hot reloads and saved in
+//! checkpoints. The generic runtime has no health field; engine modules that read health
+//! (FSM `health_below`/`attack`, interaction, scenarios) look the column up by key, and a
+//! world that uses them without this plugin is refused when it loads.
+//!
+//! Gameplay plugins read and write health through `axiom_core::health` and the key; they do
+//! not depend on this crate.
+use anyhow::{ensure, Context, Result};
+pub use axiom_core::health::{Health, HealthColumn, COMPONENT, KEY};
+use axiom_runtime::{
+    extension::{ExtensionCheckpoint, ExtensionSpec, ExtensionState},
+    world::{Plugin, RuntimeRegistry, RuntimeState},
+};
+use serde_json::Value;
+
+/// The health plugin (`axiom.stats`): component `core.health`, extension `health`.
+pub struct StatsPlugin;
+impl Plugin for StatsPlugin {
+    fn id(&self) -> &str {
+        "axiom.stats"
+    }
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+    fn register(&self, registry: &mut RuntimeRegistry) {
+        register(registry);
+    }
+}
+
+/// Registers health on a registry (what `StatsPlugin` does).
+pub fn register(r: &mut RuntimeRegistry) {
+    axiom_core::health::register(&mut r.authoring);
+    r.extension(
+        KEY,
+        ExtensionSpec::new(create, ExtensionCheckpoint::Saved { save, load })
+            .ready(ready)
+            .transfer(transfer),
+    );
+}
+
+/// The authored `core.health` of every compiled entity (merged with its prefab).
+fn create(state: &RuntimeState) -> Result<Option<Box<dyn ExtensionState>>> {
+    let slots = state
+        .compiled
+        .entities
+        .iter()
+        .map(|e| Health::of(&e.components).with_context(|| format!("{} {COMPONENT}", e.id)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(Box::new(HealthColumn::from_slots(slots))))
+}
+fn ready(state: &mut RuntimeState) -> Result<()> {
+    let column = state
+        .extension::<HealthColumn>(KEY)
+        .context("health not active")?;
+    ensure!(
+        column.len() == state.compiled.len(),
+        "health column covers {} of {} entities",
+        column.len(),
+        state.compiled.len()
+    );
+    column.validate()
+}
+/// Hot reload: an entity that keeps its ID keeps its damage, and an authored change of its
+/// health applies on top (`current + new authored - old authored`, clamped to the new max).
+fn transfer(old: &RuntimeState, next: &mut RuntimeState) -> Result<()> {
+    let Some(previous) = old.extension::<HealthColumn>(KEY) else {
+        return Ok(());
+    };
+    // Authored entities only: entities a system respawned during the transfer start fresh.
+    let pairs = next
+        .compiled
+        .entities
+        .iter()
+        .take(next.compiled.source.entities.len())
+        .enumerate()
+        .filter_map(|(new, e)| Some((new, *old.compiled.indices.get(&e.id)?)))
+        .collect::<Vec<_>>();
+    let Some(column) = next.extension_mut::<HealthColumn>(KEY) else {
+        return Ok(());
+    };
+    for (new, was) in pairs {
+        if let (Some(h), Some(current)) = (column.get_mut(new), previous.get(was)) {
+            h.value =
+                (current.value + h.value - previous.authored(was).unwrap_or(0.0)).clamp(0.0, h.max);
+        }
+    }
+    Ok(())
+}
+/// Current health per slot, the form checkpoints and scenario hashes use.
+fn save(state: &RuntimeState) -> Result<Value> {
+    let column = state
+        .extension::<HealthColumn>(KEY)
+        .context("health not active")?;
+    Ok(serde_json::to_value(column.slots())?)
+}
+/// Into a runtime freshly built from the checkpoint's content: same entities, same layout.
+fn load(state: &mut RuntimeState, value: &Value) -> Result<()> {
+    let saved: Vec<Option<Health>> = serde_json::from_value(value.clone())?;
+    let column = state
+        .extension_mut::<HealthColumn>(KEY)
+        .context("health not active")?;
+    ensure!(
+        saved.len() == column.len()
+            && saved
+                .iter()
+                .enumerate()
+                .all(|(slot, h)| h.is_some() == column.get(slot).is_some()),
+        "checkpoint health layout mismatch"
+    );
+    for (slot, h) in saved.into_iter().enumerate() {
+        if let Some(h) = h {
+            h.validate()?;
+            let current = column.get_mut(slot).expect("layout checked");
+            *current = h;
+        }
+    }
+    Ok(())
+}

@@ -7,7 +7,10 @@
 //! with its measured value, so "why is this enemy not chasing?" is one bounded query.
 use crate::world::*;
 use anyhow::{ensure, Context, Result};
-use axiom_core::*;
+use axiom_core::{
+    health::{self, HealthColumn},
+    *,
+};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -398,6 +401,17 @@ struct Compiled {
     outgoing: Vec<Vec<(Cond, usize)>>,
 }
 impl Compiled {
+    /// Whether the machine reads or changes health (`health_below`, `attack`).
+    fn uses_health(&self) -> bool {
+        self.states
+            .iter()
+            .any(|(_, a)| matches!(a, ActionDef::Attack { .. }))
+            || self
+                .outgoing
+                .iter()
+                .flatten()
+                .any(|(c, _)| matches!(c, Cond::HealthBelow { .. }))
+    }
     fn new(id: &str, m: &Machine) -> Self {
         let states: Vec<(String, ActionDef)> = m
             .states
@@ -476,6 +490,7 @@ pub struct FsmSystem {
 /// Nearest enabled, living entity carrying `tag`: (XZ distance, XZ direction, slot).
 /// Entities whose health reached 0 are no longer targets; entities without health are.
 fn nearest_slot(state: &RuntimeState, me: usize, tag: &str) -> Option<(f32, Vec3, usize)> {
+    let hp = state.extension::<HealthColumn>(health::KEY);
     let here = Vec3::from_array(state.transforms[me].as_ref()?.position);
     // An uninterned tag is carried by no entity.
     let id = state.compiled.tag_index.id(tag)?;
@@ -487,7 +502,7 @@ fn nearest_slot(state: &RuntimeState, me: usize, tag: &str) -> Option<(f32, Vec3
                 && !state
                     .control_suppressed_at(i)
                     .contains(ControlFlags::TARGETABLE)
-                && state.health[i].as_ref().is_none_or(|h| h.value > 0.0)
+                && health::alive(hp, i)
         })
         .filter_map(|i| {
             state.transforms[i]
@@ -676,6 +691,14 @@ impl FsmSystem {
                 "fsm agent {} needs core.transform",
                 e.id
             );
+            // `health_below` and `attack` need the plugin that owns health; without it the
+            // world is refused instead of the conditions silently never holding.
+            ensure!(
+                !machines[m].uses_health()
+                    || state.registry.components.contains_key(health::COMPONENT),
+                "fsm machine {} uses health (health_below or attack); install the plugin that owns core.health (axiom.stats)",
+                agent.machine
+            );
             agents.ids.push(e.id.clone());
             agents.slots.push(slot);
             agents.machine.push(m);
@@ -765,7 +788,7 @@ impl FsmSystem {
                 (d, d.is_none_or(|d| d > *beyond))
             }
             Cond::HealthBelow { value } => {
-                let h = state.health[slot].as_ref().map(|h| h.value);
+                let h = health::value(state.extension::<HealthColumn>(health::KEY), slot);
                 (h, h.is_some_and(|h| h < *value))
             }
             Cond::InStateTicks { ticks } => {
@@ -810,7 +833,7 @@ impl FsmSystem {
             "cooldown":self.agents.cooldown[a],
             "last":self.agents.last[a].map(|l|json!({"from":m.states[l.from].0,"to":m.states[l.to].0,"tick":l.tick})),
             "position":state.transforms[slot].as_ref().map(|t|t.position),
-            "health":state.health[slot].as_ref().map(|h|h.value),
+            "health":health::value(state.extension::<HealthColumn>(health::KEY), slot),
             "transitions":transitions,
             "enabled":state.compiled.enabled[slot]
         }))
@@ -990,7 +1013,7 @@ impl RuntimeSystem for FsmSystem {
             let s = self.agents.state[a];
             // A defeated agent (health 0) still transitions, emits and cues clips, but
             // deals no damage. Agents without core.health are never defeated.
-            let alive = state.health[slot].as_ref().is_none_or(|h| h.value > 0.0);
+            let alive = health::alive(state.extension::<HealthColumn>(health::KEY), slot);
             if let (
                 true,
                 ActionDef::Attack {
@@ -1004,8 +1027,12 @@ impl RuntimeSystem for FsmSystem {
                 self.agents.cooldown[a] = self.agents.cooldown[a].saturating_sub(1);
                 if self.agents.cooldown[a] == 0 {
                     let target = nearest_slot(state, slot, tag).filter(|(d, _, _)| *d <= *range);
-                    if let Some(h) = target.and_then(|(_, _, t)| state.health[t].as_mut()) {
-                        h.value = (h.value - damage).max(0.0);
+                    let hit = target.is_some_and(|(_, _, t)| {
+                        state
+                            .extension_mut::<HealthColumn>(health::KEY)
+                            .is_some_and(|c| c.damage(t, *damage))
+                    });
+                    if hit {
                         self.hits += 1;
                         self.agents.cooldown[a] = *interval_ticks;
                     }
@@ -1115,7 +1142,7 @@ impl RuntimeSystem for FsmSystem {
             for &(other, other_r) in &self.bodies {
                 if other == slot
                     || !state.compiled.enabled[other]
-                    || state.health[other].as_ref().is_some_and(|h| h.value <= 0.0)
+                    || health::defeated(state.extension::<HealthColumn>(health::KEY), other)
                 {
                     continue;
                 }

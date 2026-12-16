@@ -168,7 +168,12 @@ fn data_only_combat_reaches_victory_through_events_and_rules() {
     assert_eq!(obs["gameplay"]["ending"], "victory", "{}", obs["gameplay"]);
     assert_eq!(obs["gameplay"]["variables"]["kills"], 6);
     let hero = r.state.compiled.indices["hero"];
-    let hp = r.state.health[hero].as_ref().unwrap().value;
+    let hp = r
+        .state
+        .extension::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
+        .unwrap()
+        .value(hero)
+        .unwrap();
     assert!(
         hp < 100.0 && hp > 0.0,
         "grunts fight back but lose: hp={hp}"
@@ -339,10 +344,11 @@ fn defeated_attacker_deals_no_damage() {
     let mut r = WorldRuntime::new(w.clone(), 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 300);
     let hero_hp = |r: &WorldRuntime| {
-        r.state.health[r.state.compiled.indices["hero"]]
-            .as_ref()
+        r.state
+            .extension::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
             .unwrap()
-            .value
+            .value(r.state.compiled.indices["hero"])
+            .unwrap()
     };
     assert_eq!(hero_hp(&r), 100.0);
     assert_eq!(call(&mut r, "summary", json!({}))["hits"], 0);

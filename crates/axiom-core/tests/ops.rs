@@ -146,7 +146,7 @@ fn lab() -> World {
 }
 
 fn store() -> Store {
-    Store::memory_with(Registry::core(), lab()).unwrap()
+    Store::memory_with(health_registry(), lab()).unwrap()
 }
 
 fn acl_mode(store: &mut Store, text: &str, preview: bool, propose: bool) -> Result<Value, Value> {
@@ -1661,7 +1661,8 @@ fn a_resource_in_array_form_is_refused_and_never_panics_an_op() {
 #[test]
 fn world_tag_component_and_rotation_verbs_compile_to_the_shared_ops() {
     let start = lab();
-    let r = Registry::core();
+    let mut r = Registry::core();
+    axiom_core::health::register(&mut r);
     let ids = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let cases: Vec<(&str, Vec<Edit>)> = vec![
         (
@@ -2374,4 +2375,12 @@ fn material_parameter_leaf_matches_acl_with_missing_override_map() {
         via_field.resources["render.shaders"]["materials"]["a/b"]["parameters"]["ink"],
         value
     );
+}
+
+/// The base registry plus `core.health`, which these tests use as an example component
+/// (since ADR-SEP-04 the plugin that owns health registers it).
+fn health_registry() -> Registry {
+    let mut r = Registry::core();
+    axiom_core::health::register(&mut r);
+    r
 }

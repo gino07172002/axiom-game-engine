@@ -19,6 +19,13 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - **破壞性**:`axiom_runtime::{fps, rts, action, combat}` 模組已搬出 runtime,改為外掛 crate `axiom-plugin-fps`(`FpsPlugin`,id `axiom.fps`)、`axiom-plugin-rts`(`RtsPlugin`,`axiom.rts`)、`axiom-plugin-action`(`ActionPlugin`,`axiom.action`)、`axiom-plugin-combat`(`CombatPlugin`,`axiom.combat`)。系統型別(`FpsSystem`、`RtsSystem`、`ActionSystem`、`CombatSystem`)改從這些 crate 匯入。`axiom-runtime` 不再依賴 `axiom-fps`/`axiom-rts`/`axiom-action`/`axiom-combat`。`register_transitional_gameplay` 已移除;`axiom_official::official_registry()` 依序登錄 fps、rts、action、combat、rhythm、showcase,內容與輸出和 M2 相同。
 - **新增**:`axiom_combat::session`(`Combat`、`KEY`、`EventBus`、`BodySlot`、`MAX_OUTBOX`),是 combat extension 的共享狀態型別,放在純 crate 裡,讓 Action、RTS 等外掛不必依賴另一個外掛 crate。
 - **變更**:`axiom_runtime::nameplate::active_view` 改為 `pub`(nameplate 與 RTS HUD 兩個用途)。
+- **破壞性**:Health 改由可選外掛擁有(ADR-SEP-04)。`core.health` 這個內容名稱不變,但 `Registry::core()` 不再註冊它,改由新外掛 `axiom-plugin-stats`(`StatsPlugin`,id `axiom.stats`)以 `axiom_core::health::register` 註冊;`axiom_official::official_registry()` 第一個加入它。`RuntimeState::health` 欄位、`RuntimeState::set_health` 與 `CompiledEntity::health` 已移除。遷移:
+  - 讀寫目前血量:`state.extension::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)`(`get`、`value`、`set`、`damage`),或用 `axiom_core::health::{alive, defeated, value}`。
+  - 讀內容裡的血量:`axiom_core::health::Health::of(&entity.components)`。
+  - 只用 `standard_registry()` 又需要 `core.health` 的 host,加上 `StatsPlugin`。FPS、RTS、Action 外掛現在 `requires` `axiom.stats`。
+  - FSM 用到 `health_below` 或 `attack`,而沒有任何外掛擁有 `core.health` 時,world 會被拒絕載入(以前是條件永遠不成立)。
+- **破壞性**:`ExtensionCreate` 改收 `&RuntimeState`(已編譯的 world,含 prefab 合併後的 components),不再收 `&World`;需要原本 world 的用 `state.compiled.source`。`ExtensionCheckpoint` 新增 `Saved { save, load }`,狀態存在 checkpoint 的 `extensions.<key>`。
+- **相容**:checkpoint 仍是 `save_version` 1。新存檔把血量寫在 `extensions.health`,不再寫在各 entity 的 `health`;舊存檔的 entity `health` 照樣讀得回來。scenario 的 `state_hash` 對血量用同樣的序列化,舊 recording 的 hash 不變。
 - **新增**:`axiom_runtime::extension`。外掛以 `RuntimeRegistry::extension(key, ExtensionSpec)` 宣告自己的共享模擬狀態,包含建構、checkpoint 政策,以及 `begin_tick`、`ready`、`transfer`、`observe` hook。系統以 `RuntimeState::extension`、`extension_mut`、`with_extension` 依 key 存取。`RuntimeSystem` 新增 `world_ready`、`begin_tick`、`resolve_tick`、`commit_tick`,都有預設實作。執行順序見 `extension` 模組文件。
 
 ## 未發行(引擎／玩法解耦 M2)

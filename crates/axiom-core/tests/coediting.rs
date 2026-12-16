@@ -30,7 +30,7 @@ fn acl(store: &mut Store, text: &str, propose: bool) -> Result<Value, Value> {
 }
 
 fn apply(w: &World, script: &str) -> World {
-    let mut s = Store::memory_with(Registry::core(), w.clone()).unwrap();
+    let mut s = Store::memory_with(health_registry(), w.clone()).unwrap();
     acl(&mut s, script, false).unwrap();
     s.current().unwrap().1
 }
@@ -99,7 +99,7 @@ fn merge_handles_added_removed_objects_and_relative_order() {
     let merged = ops::merge_worlds(&base, &mine, &theirs, &[]).unwrap();
     let ids: Vec<&str> = merged.entities.iter().map(|e| e.id.as_str()).collect();
     assert!(ids.contains(&"box") && ids.contains(&"marker") && !ids.contains(&"lamp"));
-    merged.compile(&Registry::core()).unwrap();
+    merged.compile(&health_registry()).unwrap();
 
     // Both reorder the same objects differently: one order conflict.
     let base = apply(&world(), "create empty id=c");
@@ -115,7 +115,7 @@ fn merge_handles_added_removed_objects_and_relative_order() {
 
 #[test]
 fn stale_proposal_merges_per_field_into_one_revision() {
-    let mut s = Store::memory_with(Registry::core(), world()).unwrap();
+    let mut s = Store::memory_with(health_registry(), world()).unwrap();
     acl(
         &mut s,
         "set crate core.transform/position [1,0,0]; set crate core.health/value 50",
@@ -201,7 +201,7 @@ fn stale_proposal_merges_per_field_into_one_revision() {
 
 #[test]
 fn revisions_record_their_author_and_history_shows_it() {
-    let mut s = Store::memory_with(Registry::core(), world()).unwrap();
+    let mut s = Store::memory_with(health_registry(), world()).unwrap();
     s.set_author(Some(Author::Human));
     acl(&mut s, "rename crate Human", false).unwrap();
     s.set_author(Some(Author::Agent));
@@ -270,7 +270,7 @@ fn databases_from_before_the_author_column_open_and_keep_their_history() {
             .unwrap();
         }
     }
-    let mut s = Store::open_with(&path, Registry::core(), World::empty("x")).unwrap();
+    let mut s = Store::open_with(&path, health_registry(), World::empty("x")).unwrap();
     s.set_author(Some(Author::Human));
     acl(&mut s, "rename lamp L", false).unwrap();
     let rows = s.execute(Request::History { limit: Some(8) }).unwrap()["revisions"].clone();
@@ -280,7 +280,7 @@ fn databases_from_before_the_author_column_open_and_keep_their_history() {
     // A second connection opening the migrated file does not add the column again; an
     // older build's insert (no author) still works.
     drop(s);
-    let again = Store::open_with(&path, Registry::core(), World::empty("x")).unwrap();
+    let again = Store::open_with(&path, health_registry(), World::empty("x")).unwrap();
     assert_eq!(again.revision().unwrap(), 3);
     drop(again);
     let c = rusqlite::Connection::open(&path).unwrap();
@@ -305,7 +305,7 @@ fn measure_history_query() {
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }
-    let mut s = Store::open_with(&path, Registry::core(), world()).unwrap();
+    let mut s = Store::open_with(&path, health_registry(), world()).unwrap();
     s.set_author(Some(Author::Agent));
     // 200 approved proposals and 200 plain revisions.
     for i in 0..200 {
@@ -370,7 +370,7 @@ fn measure_history_query() {
 
 #[test]
 fn an_approval_that_changes_nothing_credits_no_revision_to_the_proposal() {
-    let mut s = Store::memory_with(Registry::core(), world()).unwrap();
+    let mut s = Store::memory_with(health_registry(), world()).unwrap();
     acl(&mut s, "rename crate Same", true).unwrap();
     acl(&mut s, "rename crate Same", false).unwrap();
     // Approved on the current revision: nothing changes, so no revision is the proposal's.
@@ -395,4 +395,12 @@ fn an_approval_that_changes_nothing_credits_no_revision_to_the_proposal() {
             .all(|r| r.get("proposal").is_none()),
         "{rows}"
     );
+}
+
+/// The base registry plus `core.health`, which these tests use as an example component
+/// (since ADR-SEP-04 the plugin that owns health registers it).
+fn health_registry() -> Registry {
+    let mut r = Registry::core();
+    axiom_core::health::register(&mut r);
+    r
 }

@@ -27,7 +27,7 @@ fn legacy_database_with(name: &str, world: Value) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("world.sqlite");
-    drop(Store::open(&path).unwrap());
+    drop(Store::open_with(&path, health_registry(), World::empty("world")).unwrap());
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
         .execute(
@@ -57,7 +57,7 @@ fn legacy_light_world() -> Value {
 
 /// The `render.light` an entity of `world` compiles to.
 fn compiled_light(world: &World, id: &str) -> RenderLight {
-    let c = world.compile(&Registry::core()).unwrap();
+    let c = world.compile(&health_registry()).unwrap();
     let e = &c.entities[c.indices[id]];
     serde_json::from_value(e.components["render.light"].clone()).unwrap()
 }
@@ -65,7 +65,8 @@ fn compiled_light(world: &World, id: &str) -> RenderLight {
 #[test]
 fn a_legacy_array_override_still_replaces_its_prefab_value_whole() {
     let path = legacy_database_with("override", legacy_light_world());
-    let mut store = Store::open(&path).expect("a legacy override must not block opening");
+    let mut store = Store::open_with(&path, health_registry(), World::empty("world"))
+        .expect("a legacy override must not block opening");
     let (_, world) = store.current().unwrap();
     let sun = RenderLight::directional([1.0; 3], 1.0, false);
     assert_eq!(
@@ -104,7 +105,7 @@ fn a_legacy_array_override_still_replaces_its_prefab_value_whole() {
         .unwrap();
     assert_eq!(undone["rev"], 4, "{undone}");
     drop(store);
-    let reopened = Store::open(&path).unwrap();
+    let reopened = Store::open_with(&path, health_registry(), World::empty("world")).unwrap();
     let (rev, restored) = reopened.current().unwrap();
     assert_eq!(rev, 4);
     assert_eq!(compiled_light(&restored, "sun"), sun);
@@ -115,7 +116,7 @@ fn a_legacy_array_override_still_replaces_its_prefab_value_whole() {
 
 #[test]
 fn replace_world_refuses_array_forms_like_set_component() {
-    let mut store = Store::memory_with(Registry::core(), World::empty("clean")).unwrap();
+    let mut store = Store::memory_with(health_registry(), World::empty("clean")).unwrap();
     for world in [legacy_light_world(), legacy_world()] {
         let error = store
             .execute(Request::Apply {
@@ -128,7 +129,11 @@ fn replace_world_refuses_array_forms_like_set_component() {
     assert_eq!(store.revision().unwrap(), 1);
     // The object form of the same world is accepted.
     let path = legacy_database_with("replace", legacy_light_world());
-    let current = Store::open(&path).unwrap().current().unwrap().1;
+    let current = Store::open_with(&path, health_registry(), World::empty("world"))
+        .unwrap()
+        .current()
+        .unwrap()
+        .1;
     let applied = store
         .execute(Request::Apply {
             expected_rev: Some(1),
@@ -142,7 +147,8 @@ fn replace_world_refuses_array_forms_like_set_component() {
 #[test]
 fn a_database_holding_legacy_array_forms_opens_edits_and_undoes() {
     let path = legacy_database("open");
-    let mut store = Store::open(&path).expect("a legacy revision must not block opening");
+    let mut store = Store::open_with(&path, health_registry(), World::empty("world"))
+        .expect("a legacy revision must not block opening");
     assert_eq!(store.revision().unwrap(), 2, "opening writes no revision");
     // Reading normalizes to the object form the ops edit in place.
     let (_, world) = store.current().unwrap();
@@ -213,7 +219,7 @@ fn a_database_holding_legacy_array_forms_opens_edits_and_undoes() {
     );
     // A fresh connection to the same file (e.g. the next CLI call) opens it too.
     drop(store);
-    let reopened = Store::open(&path).unwrap();
+    let reopened = Store::open_with(&path, health_registry(), World::empty("world")).unwrap();
     assert_eq!(reopened.revision().unwrap(), 5);
     // The stored legacy revision itself is history and stays as written.
     assert!(reopened
@@ -226,7 +232,7 @@ fn a_database_holding_legacy_array_forms_opens_edits_and_undoes() {
 #[test]
 fn new_writes_of_the_array_form_are_still_refused() {
     let path = legacy_database("write");
-    let mut store = Store::open(&path).unwrap();
+    let mut store = Store::open_with(&path, health_registry(), World::empty("world")).unwrap();
     for (edit, what) in [
         (
             CoreEdit::SetResource {
@@ -261,7 +267,7 @@ fn new_writes_of_the_array_form_are_still_refused() {
 
 #[test]
 fn decoding_rewrites_only_registered_object_types() {
-    let registry = Registry::core();
+    let registry = health_registry();
     let mut raw = legacy_world();
     // A world-defined resource keeps whatever its own schema says; an unregistered value is
     // left for validation to report.
@@ -294,7 +300,7 @@ fn a_legacy_override_keeps_an_explicit_value_serialization_skips() {
         // Array override of an object prefab value.
         {"id": "b", "prefab": "cam", "components": {"camera.follow": array(360.0)}}
     ]);
-    let world = Registry::core().decode(raw).unwrap();
+    let world = health_registry().decode(raw).unwrap();
     for id in ["a", "b"] {
         let resolved = world.resolved_components(world.entity(id).unwrap());
         let follow: axiom_core::camera::CameraFollow =
@@ -302,4 +308,12 @@ fn a_legacy_override_keeps_an_explicit_value_serialization_skips() {
         assert_eq!(follow.input.drag_yaw, 360.0, "{id}: {follow:?}");
         assert!(follow.input.drag, "{id}");
     }
+}
+
+/// The base registry plus `core.health`, which these tests use as an example component
+/// (since ADR-SEP-04 the plugin that owns health registers it).
+fn health_registry() -> Registry {
+    let mut r = Registry::core();
+    axiom_core::health::register(&mut r);
+    r
 }

@@ -215,7 +215,8 @@ impl Simulation {
                 .as_ref()
                 .map_or([0.0; 2], |t| [t.position[0], t.position[2]]);
             if let Some(v) = e.components.get("rts.unit") {
-                let h = e.health.as_ref().unwrap();
+                let h = axiom_core::health::Health::of(&e.components)?
+                    .context("RTS entity needs core.health")?;
                 s.units.push(new_unit(
                     e.id.clone(),
                     serde_json::from_value(v.clone())?,
@@ -225,7 +226,8 @@ impl Simulation {
                 ));
             }
             if let Some(v) = e.components.get("rts.building") {
-                let h = e.health.as_ref().unwrap();
+                let h = axiom_core::health::Health::of(&e.components)?
+                    .context("RTS entity needs core.health")?;
                 s.buildings.push(Building {
                     id: e.id.clone(),
                     def: serde_json::from_value(v.clone())?,

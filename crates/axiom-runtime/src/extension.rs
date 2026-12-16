@@ -2,7 +2,8 @@
 //!
 //! A plugin that owns simulation state shared by several systems (combat's collision scene,
 //! for example) declares an extension with [`RuntimeRegistry::extension`]: a key, a
-//! constructor from the world, a checkpoint policy and optional hooks. The runtime creates
+//! constructor from the freshly built state (compiled world, before any system exists), a
+//! checkpoint policy and optional hooks. The runtime creates
 //! the state when a world is built, keeps it in [`RuntimeState`] under that key, clones it
 //! with the state, and calls the hooks at fixed points of the tick:
 //!
@@ -15,7 +16,8 @@
 //!
 //! Building a world runs [`RuntimeSystem::world_ready`] once, then the begin hooks, then the
 //! extension's `ready` check; adopting a hot-reloaded world runs `transfer` for every
-//! extension the old state had, then the begin hooks and `ready` again.
+//! extension the old state had (before the systems' own `transfer`), then the begin hooks and
+//! `ready` again.
 //!
 //! Systems reach the state only by key and type ([`RuntimeState::extension`]); there is no
 //! lookup by type alone.
@@ -28,7 +30,6 @@
 //! [`RuntimeState::extension`]: crate::world::RuntimeState::extension
 use crate::world::RuntimeState;
 use anyhow::Result;
-use axiom_core::World;
 use serde_json::Value;
 use std::{any::Any, collections::BTreeMap};
 
@@ -51,15 +52,39 @@ impl<T: Any + Clone + Send + Sync> ExtensionState for T {
 }
 
 /// What a checkpoint does with an extension's state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub enum ExtensionCheckpoint {
     /// The state is not saved: a checkpoint is refused while the extension is present, so
     /// its state is never dropped silently.
     Refused,
+    /// The state is saved under `Checkpoint.extensions.<key>` by `save` and restored by
+    /// `load` into a runtime freshly built from the checkpoint's content (the slot holds
+    /// what `create` made; `load` replaces what the checkpoint carries).
+    Saved {
+        save: ExtensionSave,
+        load: ExtensionLoad,
+    },
+}
+impl ExtensionCheckpoint {
+    pub fn is_refused(&self) -> bool {
+        matches!(self, Self::Refused)
+    }
+}
+impl std::fmt::Debug for ExtensionCheckpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused => f.write_str("Refused"),
+            Self::Saved { save, load } => {
+                write!(f, "Saved({:x},{:x})", *save as usize, *load as usize)
+            }
+        }
+    }
 }
 
 /// Hooks receive the whole runtime state; the extension's own state is in its slot.
-pub type ExtensionCreate = fn(&World) -> Result<Option<Box<dyn ExtensionState>>>;
+pub type ExtensionCreate = fn(&RuntimeState) -> Result<Option<Box<dyn ExtensionState>>>;
+pub type ExtensionSave = fn(&RuntimeState) -> Result<Value>;
+pub type ExtensionLoad = fn(&mut RuntimeState, &Value) -> Result<()>;
 pub type ExtensionHook = fn(&mut RuntimeState);
 pub type ExtensionCheck = fn(&mut RuntimeState) -> Result<()>;
 /// `(old state, next state)` on hot reload; `next` may not have the extension.

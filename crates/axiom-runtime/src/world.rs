@@ -152,7 +152,6 @@ pub struct RuntimeState {
     pub revision: i64,
     pub compiled: CompiledWorld,
     pub transforms: Vec<Option<Transform>>,
-    pub health: Vec<Option<Health>>,
     pub columns: BTreeMap<String, ComponentTable>,
     pub ids: Vec<RuntimeEntityId>,
     pub(crate) next_generation: u64,
@@ -423,6 +422,12 @@ impl RuntimeState {
             position.iter().all(|p| p.is_finite()),
             "non-finite spawn position"
         );
+        // Health belongs to the plugin that owns `core.health` (its extension column).
+        let health = axiom_core::health::Health::of(&template.components)?;
+        ensure!(
+            health.is_none() || self.has_extension(axiom_core::health::KEY),
+            "spawned entity {id} has core.health but no installed plugin owns health"
+        );
         let instances = self
             .compiled
             .entities
@@ -472,7 +477,11 @@ impl RuntimeState {
         };
         self.next_generation += 1;
         self.transforms.push(entity.transform.clone());
-        self.health.push(entity.health.clone());
+        if let Some(column) =
+            self.extension_mut::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
+        {
+            column.push(health);
+        }
         self.ids.push(runtime_id);
         // By name: the template may come from another compilation with other tag ids.
         self.compiled.tag_index.push(&entity.tags);
@@ -502,7 +511,6 @@ impl RuntimeState {
                 .iter()
                 .map(|e| e.transform.clone())
                 .collect(),
-            health: compiled.entities.iter().map(|e| e.health.clone()).collect(),
             columns: compiled.columns.clone(),
             ids: (0..compiled.len())
                 .map(|i| RuntimeEntityId {
@@ -561,22 +569,12 @@ impl RuntimeState {
             }
         }
     }
-    pub fn set_health(&mut self, id: &str, hp: f32) {
-        if let Some(&i) = self.compiled.indices.get(id) {
-            if let Some(h) = &mut self.health[i] {
-                h.value = hp.clamp(0.0, h.max);
-            }
-        }
-    }
     pub fn validate(&self) -> Result<()> {
         if let Some(g) = &self.gameplay {
             ensure!(g.fault.is_none(), "gameplay fault: {:?}", g.fault);
         }
         for t in self.transforms.iter().flatten() {
             t.validate()?;
-        }
-        for h in self.health.iter().flatten() {
-            h.validate()?;
         }
         ensure!(
             self.compiled.tag_index.slots() == self.compiled.len(),
@@ -2365,7 +2363,7 @@ impl WorldRuntime {
                 .get(key)
                 .map(|spec| spec.checkpoint);
             ensure!(
-                policy != Some(crate::extension::ExtensionCheckpoint::Refused),
+                !policy.is_some_and(|p| p.is_refused()),
                 "runtime extension {key} does not implement checkpoints"
             );
         }
@@ -2433,6 +2431,10 @@ impl WorldRuntime {
     }
     pub fn registry_clone(&self) -> RuntimeRegistry {
         self.registry.clone()
+    }
+    /// The declaration of the runtime extension `key`, if a plugin installed one.
+    pub(crate) fn extension_spec(&self, key: &str) -> Option<&crate::extension::ExtensionSpec> {
+        self.registry.extensions.get(key)
     }
     pub fn new(
         world: impl std::borrow::Borrow<World>,
@@ -2507,7 +2509,7 @@ impl WorldRuntime {
         let mut state = RuntimeState::new(compiled, registry.authoring.clone(), first_generation);
         state.contexts = crate::input::Contexts::new(world)?;
         for (key, spec) in &registry.extensions {
-            if let Some(extension) = (spec.create)(world)? {
+            if let Some(extension) = (spec.create)(&state)? {
                 state.extensions.insert(key, extension);
             }
         }
@@ -2816,16 +2818,6 @@ impl WorldRuntime {
                     if e.transform == self.state.compiled.entities[old].transform {
                         next.state.transforms[new] = self.state.transforms[old].clone();
                     }
-                    if let (Some(h), Some(previous)) =
-                        (&mut next.state.health[new], &self.state.health[old])
-                    {
-                        h.value = (previous.value + h.value
-                            - self.state.compiled.entities[old]
-                                .health
-                                .as_ref()
-                                .map_or(0.0, |v| v.value))
-                        .clamp(0.0, h.max);
-                    }
                 } else {
                     let new = next.state.compiled.indices[&e.id];
                     // A new entity keeps the fresh handle `new_replacing` gave it; one that
@@ -2882,6 +2874,14 @@ impl WorldRuntime {
                     }
                 }
             }
+            // Extension state the old world had (e.g. health, committed combat events waiting for
+            // bus room) moves by its owner's rules first: the systems' own transfer below and the
+            // event bus see it already carried over.
+            for (key, spec) in &self.registry.extensions {
+                if let Some(transfer) = spec.transfer.filter(|_| self.state.has_extension(key)) {
+                    transfer(&self.state, &mut next.state)?;
+                }
+            }
             let slots_before_transfer = next.state.compiled.len();
             for (id, system) in &mut next.systems {
                 if let Some((_, old)) = self.systems.iter().find(|(name, _)| name == id) {
@@ -2899,13 +2899,6 @@ impl WorldRuntime {
             {
                 if let Some(&old) = self.state.compiled.indices.get(&entity.id) {
                     next.state.control_suppression[slot] = self.state.control_suppression[old];
-                }
-            }
-            // Extension state the old world had (e.g. committed combat events waiting for bus
-            // room) moves by its owner's rules, before the event bus itself.
-            for (key, spec) in &self.registry.extensions {
-                if let Some(transfer) = spec.transfer.filter(|_| self.state.has_extension(key)) {
-                    transfer(&self.state, &mut next.state)?;
                 }
             }
             next.state.events.transfer(&self.state.events)?;

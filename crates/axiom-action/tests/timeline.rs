@@ -70,6 +70,7 @@ fn fixture() -> (World, Registry) {
     world.entities.push(camera);
     world.capabilities.insert("render".into(), 1);
     let mut registry = Registry::core();
+    axiom_core::health::register(&mut registry);
     register(&mut registry);
     registry.component("animation.player", "action", json!({}), |_| Ok(()));
     (world, registry)
