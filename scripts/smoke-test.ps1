@@ -14,7 +14,7 @@ function Invoke-Axiom([string[]]$AxiomArgs) {
     return ($axiomRaw | ConvertFrom-Json)
 }
 
-$axiomHeadless = Invoke-Axiom @('--db', $axiomDb, 'verify', '--ticks', '1200')
+$axiomHeadless = Invoke-Axiom @('--db', $axiomDb, '--pack', 'content/fps', 'verify', '--ticks', '1200')
 $axiomMenu = Invoke-Axiom @('--db', $axiomDb, 'play', '--port', '0', '--smoke-frames', '8', '--screenshot', "$axiomArtifacts/menu.png")
 $axiomGame = Invoke-Axiom @('--db', $axiomDb, 'play', '--port', '0', '--start', '--smoke-frames', '120', '--screenshot', "$axiomArtifacts/gameplay.png")
 if ($axiomMenu.frames -ne 8 -or $axiomGame.frames -ne 120) { throw 'Incorrect smoke frame count' }
