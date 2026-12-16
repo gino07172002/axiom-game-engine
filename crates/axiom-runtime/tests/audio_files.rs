@@ -8,6 +8,16 @@ use axiom_runtime::{audio_file::encode_wav, ActionMap, WorldRuntime};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+/// The decoded-clip cache is process-wide and these tests run in parallel threads of one
+/// binary: a test that reads `cache_bytes` would see another test's decodes land between
+/// two reads. Every test that decodes files holds this lock.
+static CLIP_CACHE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    CLIP_CACHE_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn sine(frequency: f32, rate: u32, seconds: f32, channels: u16) -> Vec<f32> {
     let n = (rate as f32 * seconds) as usize;
     (0..n)
@@ -61,6 +71,7 @@ fn message(e: &anyhow::Error) -> String {
 
 #[test]
 fn pack_file_clips_resolve_decode_and_play_like_procedural_ones() {
+    let _serial = serial();
     let root = pack(
         "play",
         json!({"hum":{"file":{"path":"sounds/hum.wav"}},
@@ -134,6 +145,7 @@ fn pack_file_clips_resolve_decode_and_play_like_procedural_ones() {
 
 #[test]
 fn changed_file_content_restarts_and_old_paths_still_work_after_reload() {
+    let _serial = serial();
     let root = pack("reload", json!({"hum":{"file":{"path":"sounds/hum.wav"}}}));
     let wav = root.join("sounds/hum.wav");
     std::fs::write(
@@ -184,6 +196,7 @@ fn changed_file_content_restarts_and_old_paths_still_work_after_reload() {
 /// returned the old PCM.
 #[test]
 fn a_replaced_file_with_the_same_size_and_time_is_decoded_again() {
+    let _serial = serial();
     let root = pack(
         "replaced",
         json!({"hum":{"file":{"path":"sounds/hum.wav"}}}),
@@ -226,6 +239,7 @@ fn a_replaced_file_with_the_same_size_and_time_is_decoded_again() {
 
 #[test]
 fn an_over_budget_clip_count_fails_before_any_file_is_read() {
+    let _serial = serial();
     // Every clip names a missing file: reading any of them would fail with "not found", so
     // a budget error proves the count was checked first.
     let clips: serde_json::Map<String, Value> = (0..=axiom_core::audio::MAX_LIBRARY_CLIPS)
@@ -241,6 +255,7 @@ fn an_over_budget_clip_count_fails_before_any_file_is_read() {
 
 #[test]
 fn bad_files_are_recoverable_errors_that_name_the_path() {
+    let _serial = serial();
     let wav = encode_wav(&sine(110.0, 22_050, 0.2, 1), 1, 22_050, 16, false);
     let case = |name: &str, path: &str, bytes: Option<&[u8]>| -> String {
         let root = pack(name, json!({"hum":{"file":{"path":path}}}));
@@ -304,6 +319,7 @@ fn bad_files_are_recoverable_errors_that_name_the_path() {
 
 #[test]
 fn file_clips_take_no_synthesis_fields_and_schema_reports_files() {
+    let _serial = serial();
     let registry = installed_registry().authoring;
     let mut world: World = serde_json::from_value(json!({"schema_version":2,"id":"w","title":"w",
         "capabilities":{"core":1,"audio":1},"systems":["audio.spatial"],"entities":[],

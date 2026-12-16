@@ -2,11 +2,11 @@
 # real %APPDATA%: every run uses an isolated APPDATA under artifacts\player-composition-<stamp>.
 #   1. content/adv packaged with the neutral player (axiom-player-neutral.exe): starts, renders
 #      a screenshot, creates its database.
-#   2. content/rts packaged with a single-genre player (example rts_player: standard + stats +
+#   2. content/rts packaged with a single-genre player (axiom-player-rts: standard + stats +
 #      combat + rts): starts the same way.
 #   3. The neutral player swapped into the RTS package, over the saves case 2 left: refused
 #      before loading (crash.log names the missing plugins), database and saves unchanged.
-# Build first: cargo build -p axiom -p axiom-player-neutral; cargo build -p axiom-player-official --example rts_player
+# Build first: cargo build -p axiom -p axiom-player-neutral; cargo build -p axiom-player-rts
 param([int]$Frames = 90, [int]$TimeoutSeconds = 300)
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -14,7 +14,7 @@ Set-Location (Join-Path $PSScriptRoot '..')
 $repo = (Get-Location).Path
 $cli = Join-Path $repo 'target\debug\axiom.exe'
 $neutral = Join-Path $repo 'target\debug\axiom-player-neutral.exe'
-$rtsPlayer = Join-Path $repo 'target\debug\examples\rts_player.exe'
+$rtsPlayer = Join-Path $repo 'target\debug\axiom-player-rts.exe'
 foreach ($exe in $cli, $neutral, $rtsPlayer) { if (-not (Test-Path $exe)) { throw "$exe missing; see the build line at the top" } }
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $root = (New-Item -ItemType Directory -Force (Join-Path $repo "artifacts\player-composition-$stamp")).FullName

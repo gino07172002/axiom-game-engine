@@ -45,6 +45,11 @@ fn ready(state: &mut RuntimeState) -> Result<()> {
     Ok(())
 }
 fn transfer(old: &RuntimeState, next: &mut RuntimeState) -> Result<()> {
+    // The owner refuses a reload it cannot migrate (here: a world that dropped tally.a).
+    ensure!(
+        next.compiled.source.systems.iter().any(|s| s == "tally.a"),
+        "tally cannot migrate without tally.a"
+    );
     let previous = tally(old).clone();
     if let Some(t) = next.extension_mut::<Tally>(KEY) {
         t.resolved = previous.resolved;
@@ -232,6 +237,32 @@ fn hot_reload_moves_the_state_by_the_owner_transfer_hook() {
     // again when it was adopted (begin hooks re-run after the transfer); nothing resolved yet.
     assert_eq!(after.resolved, before);
     assert_eq!(after.contributed, 4);
+}
+
+#[test]
+fn a_refused_extension_transfer_keeps_the_old_world_with_an_explicit_error() {
+    let mut r = WorldRuntime::new(world(true), 1, registry()).unwrap();
+    for _ in 0..3 {
+        r.step(&ActionMap::default());
+    }
+    let (tick, resolved) = (r.state.tick, tally(&r.state).resolved);
+    let mut edited = world(true);
+    edited.systems.retain(|s| s != "tally.a");
+    let error = r.reconcile(edited, 2).unwrap_err();
+    assert!(format!("{error:#}").contains("cannot migrate"), "{error:#}");
+    assert_eq!((r.rev, r.state.tick), (1, tick));
+    assert_eq!(tally(&r.state).resolved, resolved);
+    assert_eq!(tally(&r.state).reloads, 0);
+    let reported = r
+        .observation()
+        .activation_error
+        .expect("reported in observe");
+    assert!(
+        reported.to_string().contains("cannot migrate"),
+        "{reported}"
+    );
+    r.step(&ActionMap::default());
+    assert_eq!(r.state.tick, tick + 1);
 }
 
 #[test]

@@ -14,9 +14,3 @@ path = "src/main.rs"
 [dependencies]
 axiom-player = { path = "../axiom-player" }
 axiom-official.workspace = true
-
-[dev-dependencies]
-axiom-runtime.workspace = true
-axiom-plugin-stats.workspace = true
-axiom-plugin-combat.workspace = true
-axiom-plugin-rts.workspace = true

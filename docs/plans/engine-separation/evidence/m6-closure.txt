@@ -1,0 +1,10 @@
+axiom-core: 39 crates; workspace: []
+axiom-runtime: 371 crates; workspace: [axiom-animation, axiom-core]
+exit=0
+axiom-player: 372 crates; workspace: [axiom-animation, axiom-core, axiom-runtime]
+axiom-player-neutral: 373 crates; workspace: [axiom-animation, axiom-core, axiom-player, axiom-runtime]
+exit=0
+axiom-player-rts: 378 crates; workspace: [axiom-animation, axiom-combat, axiom-core, axiom-player, axiom-plugin-combat, axiom-plugin-rts, axiom-plugin-stats, axiom-rts, axiom-runtime]
+exit=0
+axiom-player-official: 385 crates; workspace: [axiom-action, axiom-animation, axiom-combat, axiom-core, axiom-fps, axiom-official, axiom-player, axiom-plugin-action, axiom-plugin-combat, axiom-plugin-fps, axiom-plugin-rhythm, axiom-plugin-rts, axiom-plugin-showcase, axiom-plugin-stats, axiom-rts, axiom-runtime]  FORBIDDEN: axiom-plugin-action, axiom-plugin-combat, axiom-plugin-fps, axiom-plugin-rhythm, axiom-plugin-rts, axiom-plugin-showcase, axiom-plugin-stats
+negative control exit=1 (expected 1)

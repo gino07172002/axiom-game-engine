@@ -22,7 +22,7 @@ Prefab 採單層組件繼承、物件欄位遞迴覆寫，陣列整體替換。�
 
 `WorldRuntime` 依 RuntimeRegistry 建立系統物件；shared gameplay、core motion、FPS 與 RTS 都走相同的 factory／step／transfer／extract 介面。執行順序固定，尚未平行排程；reads／writes metadata 目前提供探索與契約說明。
 
-引擎維持 120 Hz 固定步進。輸入由內容中的 input.bindings 映射成 ActionMap，情境 runner 使用相同的 action 名稱。RuntimeState 保存位置、生命、自訂 columns、runtime IDs 與時鐘，原生系統直接使用具型別資料。
+引擎維持 120 Hz 固定步進。輸入由內容中的 input.bindings 映射成 ActionMap，情境 runner 使用相同的 action 名稱。RuntimeState 保存位置、自訂 columns、runtime IDs、extension 槽與時鐘，原生系統直接使用具型別資料。生命值不是引擎狀態：由可選外掛 `axiom-plugin-stats` 擁有（extension `health`）。
 
 `RuntimeCommand::Call` 包含 capability、action 和 typed args；Registry 提供 schema／驗證，啟用的 RuntimeSystem 接受命令。UI／scenario／loopback 共用此介面。原生視窗將游標依相機投影轉成 ScreenPointer 射線，能力模組自行定義互動語意。核心不判斷 genre。RuntimeState.spawn 使用預編譯 template 建立穩定邏輯 ID、generation handle 與各型別欄位；執行期生產不新增 authoring revision。
 
@@ -36,9 +36,30 @@ RenderFrame 包含共享 cube instances、獨立 camera views、view-local insta
 
 RTS 的資源／人口／選取／佇列 HUD 使用同一 ui.document，flow 版面與可選 session_controls 擴充均保留 ADV 預設行為。RTS 在建構時把 UI metric 對應到 typed variable handles，步進不解析 JSON 路徑；選取外框及拖曳框由能力抽取呈現。
 
+## 引擎與玩法邊界
+
+引擎提供機制，不提供遊戲規則（規格與驗收：`docs/plans/engine-separation/`）。分層如下，箭頭只往下：
+
+| 層 | crate | 內容 |
+|---|---|---|
+| 組合根 | `axiom`（CLI）、`axiom-player-official`、`axiom-player-neutral`、`axiom-player-rts`、遊戲自己的執行檔 | 選擇要裝哪些外掛；`axiom_official::official_registry()` 是「全部官方外掛」的可選組合 |
+| 玩法外掛 | `crates/plugins/{fps,rts,action,combat,rhythm,showcase,stats}` | 能力、schema、系統、extension；只依賴 runtime 與純玩法 crate |
+| 純玩法 | `axiom-fps`、`axiom-rts`、`axiom-action`、`axiom-combat` | schema、遷移、純模擬；外掛之間經由這些 crate 共用型別 |
+| 通用 runtime | `axiom-runtime` | 固定步進、渲染、物理、動畫、UI、敘事、checkpoint、hot reload；不依賴任何玩法 crate |
+| authoring | `axiom-core` | World IR、交易、revision、Registry |
+
+- **共用狀態**：外掛之間經由 runtime extension（`RuntimeRegistry::extension`，`ExtensionSpec` 的 create／begin_tick／ready／transfer／observe／spawned／despawned 與 checkpoint 政策）與通用 tick hook（`world_ready`、`begin_tick`、`resolve_tick`、`commit_tick`）共用，不在 `RuntimeSystem` 加玩法專用方法。
+- **生命週期**：runtime 實體只能用 `RuntimeState::despawn`／`apply_structure` 整批移除；authored 實體不能 despawn；空出的 slot 以新 generation 重用。保留 per-slot 狀態的系統用 `world::SlotTracker`。
+- **存檔**：外掛狀態帶版本（`ExtensionCheckpoint::Saved { version, .. }`、`RuntimeSystem::state_version`／`migrate_state`）；比目前新、或擁有者不在的狀態一律拒絕，不做部分載入。
+- **UI**：通用模擬 trait 不出現 UI 後端型別；egui HUD 經 `axiom_runtime::legacy_hud::LegacyHud` adapter 提供。
+- **防止回退**：CI 的「Dependency boundary」步驟（`scripts/dep-closure.cjs`）檢查 runtime、中性 player 與單玩法 player 的閉包；外部外掛 fixture（`fixtures/external-plugin`）只用公開 SDK 建置。
+- **尚未分離**：editor 仍是 `axiom-runtime` 的模組（見 CONFORMANCE DEP-07）。
+
+外掛的升級步驟記在 `CHANGELOG.md`（標 **破壞性** 的項目附遷移方式）。
+
 ## FPS 邊界與遷移
 
-`axiom-fps` 包含舊 schema 的強型別模型、v1→v2 轉換器、FPS 組件／資源與相容指令。`axiom-runtime/fps` 保留原 Rapier 膠囊控制、射擊、裝填、有限狀態機與 HUD。能力註冊決定是否建立 FPS 系統，通用核心不依遊戲類型分支。
+`axiom-fps` 包含舊 schema 的強型別模型、v1→v2 轉換器、FPS 組件／資源與相容指令。原生 FPS 整合（Rapier 膠囊控制、射擊、裝填、有限狀態機與 HUD）在可選外掛 `axiom-plugin-fps`（`crates/plugins/fps`）。能力註冊決定是否建立 FPS 系統，通用核心不依遊戲類型分支。
 
 v1 資料庫開啟時，轉換後的世界追加為新 revision，歷史原文保留；讀取舊 revision 或 import v1 也使用同一個 adapter。資料定義 undo 與遊玩存檔為不同功能。M1 checkpoint 不存入 revision 表；native FPS 的物理／戰鬥進度尚未加入 checkpoint 合約，會明確拒絕儲存。
 
@@ -66,7 +87,7 @@ ObserveDelta 保存有界的投影快照，以 cursor 回傳精確 set／remove 
 
 ## RTS 能力
 
-axiom-rts 保存 schema、內容配方與純模擬；axiom-runtime/rts.rs 透過同一系統註冊連接 typed storage、ScreenPointer、動態生產與呈現。平面格網使用四方向 A*；導航有每次展開預算、每決策步解決數、有限快取、每 actor 最多一個有效工作。路徑替換取消舊工作，動態阻塞以格子預留及重排處理。預設導航 30 Hz、移動 120 Hz。
+axiom-rts 保存 schema、內容配方與純模擬；可選外掛 `axiom-plugin-rts`（`crates/plugins/rts`）透過同一系統註冊連接 typed storage、ScreenPointer、動態生產與呈現。平面格網使用四方向 A*；導航有每次展開預算、每決策步解決數、有限快取、每 actor 最多一個有效工作。路徑替換取消舊工作，動態阻塞以格子預留及重排處理。預設導航 30 Hz、移動 120 Hz。
 
 採集、攜帶、交付與生產扣款具有資源守恆檢查。生產先扣款排隊，完成時建立真實 runtime entity；storage 準備失敗會回復該步模擬，避免只存在模擬內的單位。熱更新按穩定 ID 保存既有與已生產單位、經濟和佇列，格網更動或失去排隊配方會拒絕啟用。細節與驗收見 [M2](m2-implementation.md)。
 

@@ -48,9 +48,9 @@ axiom-rts.workspace = true
 axiom-action.workspace = true
 axiom-plugin-combat.workspace = true
 axiom-plugin-stats.workspace = true
+# Partial compositions (single-genre and mixed hosts) in integration tests.
 axiom-plugin-rts.workspace = true
 axiom-plugin-action.workspace = true
-
 
 # Per-process video memory for the editor status bar (vram.rs; the crate is already built for
 # wgpu-hal's D3D12 backend) and XInput gamepads (gamepad.rs).

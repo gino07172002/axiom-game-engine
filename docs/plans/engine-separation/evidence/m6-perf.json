@@ -1,0 +1,74 @@
+{
+  "scope": "release, fresh process per case, headless CPU rts-stress; median over all runs",
+  "populations": {
+    "64": {
+      "base": {
+        "runs": 10,
+        "p50_ms": 0.0574,
+        "p95_ms": 0.1037,
+        "peak_working_set_mb": 22.083984375,
+        "private_mb": 7.814453125
+      },
+      "head": {
+        "runs": 10,
+        "p50_ms": 0.0583,
+        "p95_ms": 0.10025,
+        "peak_working_set_mb": 23.138671875,
+        "private_mb": 9.11328125
+      },
+      "ratio": {
+        "p50_ms": 1.0156794425087108,
+        "p95_ms": 0.9667309546769528,
+        "peak_working_set_mb": 1.047758026001592,
+        "private_mb": 1.166208447888028
+      }
+    },
+    "128": {
+      "base": {
+        "runs": 10,
+        "p50_ms": 0.12505,
+        "p95_ms": 0.1979,
+        "peak_working_set_mb": 24.5859375,
+        "private_mb": 8.75
+      },
+      "head": {
+        "runs": 10,
+        "p50_ms": 0.12714999999999999,
+        "p95_ms": 0.20615,
+        "peak_working_set_mb": 25.6796875,
+        "private_mb": 9.8984375
+      },
+      "ratio": {
+        "p50_ms": 1.0167932826869253,
+        "p95_ms": 1.041687721071248,
+        "peak_working_set_mb": 1.0444868128376232,
+        "private_mb": 1.13125
+      }
+    },
+    "256": {
+      "base": {
+        "runs": 10,
+        "p50_ms": 0.23570000000000002,
+        "p95_ms": 0.40900000000000003,
+        "peak_working_set_mb": 29.392578125,
+        "private_mb": 11.4609375
+      },
+      "head": {
+        "runs": 10,
+        "p50_ms": 0.24405000000000002,
+        "p95_ms": 0.41955,
+        "peak_working_set_mb": 30.736328125,
+        "private_mb": 13.02734375
+      },
+      "ratio": {
+        "p50_ms": 1.0354263894781501,
+        "p95_ms": 1.0257946210268947,
+        "peak_working_set_mb": 1.0457173234101933,
+        "private_mb": 1.1366734832992502
+      }
+    }
+  },
+  "worst_step_ratio": 1.041687721071248,
+  "threshold": 1.1,
+  "ok": true
+}

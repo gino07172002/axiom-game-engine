@@ -216,3 +216,32 @@
 **沒做完(誠實列出)**
 
 - **DEP-07 的 editor 部分**:中性 player 的閉包已經不含玩法、demo(showcase)、benchmark(devtools)與 CLI,但 **editor 仍在 `axiom-runtime` 裡**(`src/editor` 約 5.3 萬行,`egui_dock` 在閉包內)。視窗宿主 `app.rs` 有 682 處引用 editor,而且 play 模式本身也會用到 editor 的子模組(`editor::game` 的 HUD 縮放、`editor::record`、`editor::Action`)。要拆開需要先把 `app.rs` 分成通用的 play 宿主與 editor 宿主,再把 editor 搬成獨立 crate;這是好幾個 session 的工作,這次沒做,所以 DEP-07 標 FAIL(部分)。開發橋接的政策是明確的:玩家程式預設不開 loopback 埠,只有自動化參數 `--port P` 才會開。
+
+## M6 外部 SDK、遊戲組合與回歸(EXT-01..03、REG-01..03、PERF-01)
+
+**做了什麼**
+
+- **EXT-01**:外部外掛 fixture(獨立 `[workspace]` 與 lockfile,不屬於引擎 workspace)新增熱更新:`beacon.blink` 實作 `transfer`,同一個 world 換 revision 時保留燈的亮暗與計數,週期改用新內容。SDK 依賴加上版本需求(`path` + `version = "0.4"`),引擎 SDK 版本不符時 Cargo 會拒絕。CI 新增 fixture 測試步驟。
+- **EXT-02**:`physics-lab`(沙盒)與 `joint-lab`(關節謎題)兩個純資料包,在 `standard_registry()`(沒有外掛、沒有 `core.health`、沒有任何 extension、沒有玩法 capability)上跑完既有 scenario,state hash 與 assertion 和 official 組合完全相同(`tests/neutral_games.rs`)。
+- **EXT-03**:單玩法玩家程式從範例改成獨立套件 `axiom-player-rts`(standard + stats + combat + rts)。它的依賴閉包不含 FPS、Action、Rhythm、Showcase、official、devtools 與 CLI。`tests/partial_compositions.rs` 驗證三件事:RTS 遊戲在只有 RTS 的組合上結束狀態與 official 相同;RTS/Action 混合包 `content/m4` 的兩個 scenario 在「RTS + Action + 共用」組合上與 official 相同;同一個混合包放到缺 Action 的組合會被拒絕。
+- **REG-03**:hot reload 失敗路徑補上兩種:外掛 system 的 `transfer` 拒絕(fixture 的 `fixture.fragile`)與 extension owner 的 transfer hook 拒絕(`tests/extensions.rs`)。兩種情況都保留舊世界(rev、tick、狀態不變,之後繼續跑),錯誤寫在 `observe` 的 `activation_error`。
+- **工具**:新增 `scripts/visual-diff.ps1`(同名截圖逐像素比較,容差 16、平均差 ≤ 2.0、超出比例 ≤ 1%)。`scripts/dep-closure.cjs` 的 `--forbid` 支援 `prefix-*`。**之前的 M5 指令寫了 `axiom-plugin-*`,但腳本當時不支援萬用字元,這一項其實沒有檢查到**;M5 的結論沒有錯(印出的閉包清單裡沒有任何外掛),但檢查本身比指令看起來弱。現在已修正,並附上反向對照(official player 用 `axiom-plugin-*` 會 exit 1)。CI 新增依賴邊界步驟。
+
+**驗證**
+
+| 指令 | 結果 |
+|---|---|
+| `cargo test -p axiom-runtime --test neutral_games --test partial_compositions --test extensions` | 2/2、4/4、6/6 |
+| `cargo test --manifest-path fixtures/external-plugin/Cargo.toml` | 10/10(新增熱更新、無效編輯保留舊世界、外掛 transfer 失敗三個測試) |
+| `node scripts/dep-closure.cjs …`(`evidence/m6-closure.txt`) | runtime/core、neutral player、RTS player 三組 exit 0;`axiom-player-rts` 378 crates,workspace 閉包只有 animation、combat、core、player、plugin-combat、plugin-rts、plugin-stats、rts、runtime;反向對照 exit 1 |
+| `scripts/m1-smoke-test.ps1`(目前 HEAD 的 debug exe) | PASS:M0、QA、M1 三份報告(`artifacts/{m0,qa,m1}-20261217-0425*`) |
+| `scripts/combat-smoke-test.ps1` | 功能全部通過,但最後一步等 live player 結束的 60 秒上限沒過:這台機器 debug 跑 1200 frame 要 138 秒。**同一台機器、同一份腳本用 M0 基線 exe 也要 140 秒**,所以不是這次重構造成的退步,是環境。把等待上限放寬的診斷版本兩個 exe 都 PASS;腳本本身沒改(記入 backlog) |
+| `scripts/visual-diff.ps1`,M0 基線截圖對 HEAD(`evidence/m6-visual.json`) | 13 張全部在容差內;9 張逐像素相同(empty、gameplay、menu 的平均差 ≤ 0.05)。`support.png`(combat live 截圖)平均差 0.14:那是 bridge 依牆鐘送指令的 live 畫面,M0 exe 自己跑兩次也差 0.18–0.19;兩張已人工比對,HUD、血量、tick、結局相同,只差一個單位的位置。確定性的 scenario state hash 三次都是 `7858059e80f1036c` |
+| `scripts/player-composition-smoke.ps1`(改用 `axiom-player-rts.exe`) | PASS(`artifacts/player-composition-20261217-043622`),RTS 截圖已人工檢視 |
+| PERF-01:release A/B,M0 `d372853`(D: 上的 worktree)對 HEAD,`m2-stress-test.ps1 -Runs 5` 交錯跑兩輪(每邊每種人口 10 次,fresh process) | 最差 step 比例 ×1.042(128 單位 p95),門檻 ×1.10 內,PASS。p50:64 單位 ×1.016、128 ×1.017、256 ×1.035;p95:×0.967、×1.042、×1.026。記憶體:peak working set 多 1.0–1.3 MB,private bytes 多 1.1–1.5 MB;exe 43.0 → 45.5 MB(`evidence/m6-perf.json`)。只是 headless CPU 量測,不是 GPU 或 FPS 數字 |
+| fmt、clippy、`cargo test --workspace --no-fail-fast`、fixture | fmt、clippy(`-D warnings`)乾淨;**1391 / 1 / 7**(123 個 test result,`target/engine-sep/m6/test.log`);fixture 10/10。唯一的失敗是 `audio_files::pack_file_clips_resolve_decode_and_play_like_procedural_ones`:它比較全行程共用的 PCM 快取大小,同一個測試執行檔裡平行執行的其他測試會在兩次讀取之間解碼檔案。單獨跑與 `--test-threads=1` 都通過,平行跑 6 次失敗 1 次;測試與快取在 M6 之前就存在,M6 沒有改音訊程式碼。修法:這個檔案裡會解碼的測試共用一把鎖依序執行;修好後連跑 12 次 12 次通過 |
+
+**沒做完(誠實列出)**
+
+- **EXT-01 的 CI**:CI 步驟已寫進 `.github/workflows/ci.yml`,本機用同樣指令跑過,但分支沒有 push,所以 GitHub 上還沒有實際跑過。fixture 是 repo 內的獨立 workspace,不是獨立 repo。
+- **記憶體**:每個 fresh process 多出 1–1.5 MB,原因沒有追到(可能是外掛註冊表、extension 規格與較大的執行檔);沒有洩漏測試,只有 fresh process 的上限量測與 M4 的 slot 重用測試。

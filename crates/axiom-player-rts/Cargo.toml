@@ -1,0 +1,19 @@
+[package]
+name = "axiom-player-rts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Single-genre player: axiom-player-rts.exe with the generic engine plus health, combat and RTS only"
+build = "build.rs"
+publish = false
+
+[[bin]]
+name = "axiom-player-rts"
+path = "src/main.rs"
+
+[dependencies]
+axiom-player = { path = "../axiom-player" }
+axiom-runtime.workspace = true
+axiom-plugin-stats.workspace = true
+axiom-plugin-combat.workspace = true
+axiom-plugin-rts.workspace = true

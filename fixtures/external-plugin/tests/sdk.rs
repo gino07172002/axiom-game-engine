@@ -89,6 +89,120 @@ fn same_seed_same_run() {
 }
 
 #[test]
+fn hot_reload_keeps_live_state_and_applies_the_edit() {
+    let mut r = WorldRuntime::new(world(json!({"period": 3})), 1, registry()).unwrap();
+    for _ in 0..4 {
+        r.step(&ActionMap::default());
+    }
+    let (tick, before) = (r.state.tick, metric(&r));
+    assert_eq!(before["flashes"], 2, "{before}");
+    r.reconcile(world(json!({"period": 2})), 2).unwrap();
+    // Same world, new revision: tick, live on/off state and counters carry over.
+    assert_eq!((r.rev, r.state.tick), (2, tick));
+    assert_eq!(metric(&r), before);
+    // The new period applies: six ticks toggle each beacon three times (period 3: twice).
+    let lit_before = before["lit"].as_array().unwrap().len();
+    for _ in 0..6 {
+        r.step(&ActionMap::default());
+    }
+    let after = metric(&r);
+    assert_ne!(
+        after["lit"].as_array().unwrap().len(),
+        lit_before,
+        "{after}"
+    );
+    let observed = r.observation();
+    assert_eq!(observed.activation_error, None);
+    assert_eq!(observed.metrics["beacon"], after);
+}
+
+#[test]
+fn an_invalid_reload_keeps_the_running_world() {
+    let mut r = WorldRuntime::new(world(json!({"period": 2})), 1, registry()).unwrap();
+    for _ in 0..3 {
+        r.step(&ActionMap::default());
+    }
+    let (tick, before) = (r.state.tick, metric(&r));
+    let error = r.reconcile(world(json!({"period": 0})), 2).unwrap_err();
+    assert!(format!("{error:#}").contains("period"), "{error:#}");
+    assert_eq!((r.rev, r.state.tick), (1, tick));
+    assert_eq!(metric(&r), before);
+    let observed = r.observation();
+    assert!(
+        observed.activation_error.is_some(),
+        "explicit error in observe"
+    );
+    // The kept world keeps running.
+    r.step(&ActionMap::default());
+    assert_eq!(r.state.tick, tick + 1);
+}
+
+/// A plugin whose system refuses to take over from the previous revision (REG-03).
+struct Fragile;
+struct Refuses;
+impl axiom_runtime::world::RuntimeSystem for Refuses {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn step(&mut self, _: &mut axiom_runtime::world::RuntimeState, _: &ActionMap) {}
+    fn transfer(
+        &mut self,
+        _: &dyn axiom_runtime::world::RuntimeSystem,
+        _: &axiom_runtime::world::RuntimeState,
+        _: &mut axiom_runtime::world::RuntimeState,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("fixture.fragile cannot migrate its state")
+    }
+}
+impl Plugin for Fragile {
+    fn id(&self) -> &str {
+        "fixture.fragile"
+    }
+    fn register(&self, r: &mut RuntimeRegistry) {
+        r.authoring.capabilities.insert("fragile".into(), 1);
+        r.authoring.systems.insert(
+            "fragile.hold".into(),
+            axiom_core::SystemDescriptor {
+                id: "fragile.hold".into(),
+                capability: "fragile".into(),
+                phase: 60,
+                reads: vec![],
+                writes: vec![],
+                after: vec![],
+            },
+        );
+        r.factories
+            .insert("fragile.hold".into(), |_| Ok(Box::new(Refuses) as Box<_>));
+    }
+}
+
+#[test]
+fn a_plugin_transfer_failure_keeps_the_old_world_with_an_explicit_error() {
+    let mut registry = registry();
+    registry.try_add(Fragile).unwrap();
+    let fragile = |period| {
+        let mut w = world(json!({ "period": period }));
+        w.capabilities.insert("fragile".into(), 1);
+        w.systems.push("fragile.hold".into());
+        w
+    };
+    let mut r = WorldRuntime::new(fragile(2), 1, registry).unwrap();
+    for _ in 0..3 {
+        r.step(&ActionMap::default());
+    }
+    let (tick, before) = (r.state.tick, metric(&r));
+    let error = r.reconcile(fragile(5), 2).unwrap_err();
+    assert!(format!("{error:#}").contains("cannot migrate"), "{error:#}");
+    assert_eq!((r.rev, r.state.tick), (1, tick));
+    assert_eq!(metric(&r), before);
+    let reported = r.observation().activation_error.expect("reported");
+    assert!(
+        reported.to_string().contains("cannot migrate"),
+        "{reported}"
+    );
+}
+
+#[test]
 fn discover_lists_the_plugin_with_owner_version_and_what_it_provides() {
     let mut r = registry();
     r.try_add(BeaconExtrasPlugin).unwrap();

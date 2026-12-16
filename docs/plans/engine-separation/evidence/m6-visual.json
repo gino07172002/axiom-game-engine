@@ -1,0 +1,138 @@
+{
+    "ok":  true,
+    "tolerance":  16,
+    "max_mean":  2,
+    "max_share":  0.01,
+    "images":  [
+                   {
+                       "image":  "initial.png",
+                       "base":  "artifacts\\combat-20261216-192659-454\\initial.png",
+                       "new":  "artifacts\\combat-20261217-042837-619\\initial.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "support.png",
+                       "base":  "artifacts\\combat-20261216-192659-454\\support.png",
+                       "new":  "artifacts\\combat-20261217-042837-619\\support.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0.1423,
+                       "share_over_tolerance":  0.004126
+                   },
+                   {
+                       "image":  "empty.png",
+                       "base":  "artifacts\\m0-20261216-192616-805\\empty.png",
+                       "new":  "artifacts\\m0-20261217-042510-529\\empty.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0.0489,
+                       "share_over_tolerance":  2.4E-05
+                   },
+                   {
+                       "image":  "two-cameras.png",
+                       "base":  "artifacts\\m0-20261216-192616-805\\two-cameras.png",
+                       "new":  "artifacts\\m0-20261217-042510-529\\two-cameras.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "arrival.png",
+                       "base":  "artifacts\\m1-20261216-192616-226\\arrival.png",
+                       "new":  "artifacts\\m1-20261217-042510-073\\arrival.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "before-key.png",
+                       "base":  "artifacts\\m1-20261216-192616-226\\before-key.png",
+                       "new":  "artifacts\\m1-20261217-042510-073\\before-key.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "ending-departure.png",
+                       "base":  "artifacts\\m1-20261216-192616-226\\ending-departure.png",
+                       "new":  "artifacts\\m1-20261217-042510-073\\ending-departure.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "ending-rescue.png",
+                       "base":  "artifacts\\m1-20261216-192616-226\\ending-rescue.png",
+                       "new":  "artifacts\\m1-20261217-042510-073\\ending-rescue.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "ending-stranded.png",
+                       "base":  "artifacts\\m1-20261216-192616-226\\ending-stranded.png",
+                       "new":  "artifacts\\m1-20261217-042510-073\\ending-stranded.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "english.png",
+                       "base":  "artifacts\\m1-20261216-192616-226\\english.png",
+                       "new":  "artifacts\\m1-20261217-042510-073\\english.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "key.png",
+                       "base":  "artifacts\\m1-20261216-192616-226\\key.png",
+                       "new":  "artifacts\\m1-20261217-042510-073\\key.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "gameplay.png",
+                       "base":  "artifacts\\qa-20261216-192616-857\\gameplay.png",
+                       "new":  "artifacts\\qa-20261217-042510-558\\gameplay.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0.0051,
+                       "share_over_tolerance":  7.5E-05
+                   },
+                   {
+                       "image":  "menu.png",
+                       "base":  "artifacts\\qa-20261216-192616-857\\menu.png",
+                       "new":  "artifacts\\qa-20261217-042510-558\\menu.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0.0019,
+                       "share_over_tolerance":  5.1E-05
+                   }
+               ]
+}

@@ -1,6 +1,7 @@
 //! A single-genre player (engine separation M5, PKG-03): the generic engine modules plus
 //! only what an RTS game needs (health, shared combat, RTS). `game.json` plugins outside this
-//! composition are refused at launch. Built by `scripts/player-composition-smoke.ps1`.
+//! composition are refused at launch; its dependency closure holds no other genre (engine
+//! separation M6, EXT-03). Used by `scripts/player-composition-smoke.ps1`.
 #![windows_subsystem = "windows"]
 
 fn main() {

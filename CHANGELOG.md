@@ -9,6 +9,12 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 # axiom-player、axiom-core… 使用同一個 tag
 ```
 
+## 未發行(引擎／玩法解耦 M6)
+
+- **建置變更**:單玩法玩家程式從範例 `axiom-player-official --example rts_player` 改為獨立套件 `axiom-player-rts`(`cargo build -p axiom-player-rts`,執行檔 `axiom-player-rts.exe`)。它的依賴閉包只有通用引擎加 stats、combat、rts,不含其他玩法;`axiom-player-official` 不再有 dev-dependencies。
+- **工具**:`scripts/dep-closure.cjs` 的 `--forbid` 支援結尾 `*` 的前綴(`axiom-plugin-*`);之前這種寫法不會比對到任何套件。CI 新增依賴邊界檢查與外部外掛 fixture 測試。
+- 外掛 API 沒有變更。
+
 ## 未發行(引擎／玩法解耦 M5)
 
 - **破壞性**:`RuntimeSystem::draw_ui` 已移除,改為 `RuntimeSystem::legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud>`,通用模擬 trait 不再出現 egui 型別。遷移:把原本的 `fn draw_ui(&self, ctx, state, ui)` 原封不動搬進 `impl axiom_runtime::legacy_hud::LegacyHud for MySystem { … }`,再在 `impl RuntimeSystem` 裡加上 `fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> { Some(self) }`。宿主的 `WorldRuntime::draw_ui` 不變。

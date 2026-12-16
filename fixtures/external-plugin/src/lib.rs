@@ -196,6 +196,27 @@ impl RuntimeSystem for Blink {
             let _ = self.apply(state, &id);
         }
     }
+    /// Hot reload of the same world: live on/off state and counters carry over for beacons
+    /// that still exist, while each beacon takes its newly authored period.
+    fn transfer(
+        &mut self,
+        old: &dyn RuntimeSystem,
+        _previous: &RuntimeState,
+        _next: &mut RuntimeState,
+    ) -> Result<()> {
+        let old = old
+            .as_any()
+            .downcast_ref::<Blink>()
+            .context("beacon.blink can only take over from beacon.blink")?;
+        for (id, light) in &mut self.lights {
+            if let Some(previous) = old.lights.get(id) {
+                light.lit = previous.lit;
+            }
+        }
+        self.flashes = old.flashes;
+        self.draws = old.draws;
+        Ok(())
+    }
     fn command(
         &mut self,
         state: &mut RuntimeState,
