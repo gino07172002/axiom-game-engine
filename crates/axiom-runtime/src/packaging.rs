@@ -212,7 +212,7 @@ pub fn default_player_exe() -> Result<PathBuf> {
         .with_extension(std::env::consts::EXE_EXTENSION);
     ensure!(
         player.is_file(),
-        "player executable {} not found; build it first with `cargo build -p axiom-player` \
+        "player executable {} not found; build it first with `cargo build -p axiom-player-official` \
          (same profile as {})",
         player.display(),
         exe.display()

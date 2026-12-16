@@ -25,7 +25,7 @@ $player = Join-Path $repo "target\$build\axiom-player.exe"
 foreach ($exe in $cli, $player) {
     if (-not (Test-Path $exe)) {
         $flag = if ($Release) { '--release ' } else { '' }
-        throw "$exe missing; build first: cargo build ${flag}-p axiom -p axiom-player"
+        throw "$exe missing; build first: cargo build ${flag}-p axiom -p axiom-player-official"
     }
 }
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'

@@ -3,14 +3,14 @@ name = "axiom-player"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Windowed player for packaged Axiom games (reads game.json beside the executable)"
-build = "build.rs"
+description = "Windowed player library for packaged Axiom games (reads game.json beside the executable)"
+# Library only (engine separation M5, PKG-03): an executable picks its composition root.
+# The stock `axiom-player.exe` (every official plugin) is `crates/axiom-player-official`;
+# `axiom-player-neutral.exe` (no gameplay) is `crates/axiom-player-neutral`.
 
 [dependencies]
 axiom-core.workspace = true
 axiom-runtime.workspace = true
-# The stock player composes every official plugin (main.rs); see axiom-cli.
-axiom-official.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 

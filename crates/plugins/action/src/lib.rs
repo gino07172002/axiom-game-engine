@@ -823,6 +823,23 @@ impl RuntimeSystem for ActionSystem {
             }
         }
     }
+    fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> {
+        Some(self)
+    }
+}
+
+/// Writes a controller's health into the column of the plugin that owns `core.health`.
+fn set_health(state: &mut RuntimeState, id: &str, hp: f32) {
+    if let Some(&slot) = state.compiled.indices.get(id) {
+        if let Some(column) =
+            state.extension_mut::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
+        {
+            column.set(slot, hp);
+        }
+    }
+}
+
+impl axiom_runtime::legacy_hud::LegacyHud for ActionSystem {
     fn draw_ui(
         &self,
         ctx: &egui::Context,
@@ -964,16 +981,5 @@ impl RuntimeSystem for ActionSystem {
                     });
             });
         Some(actions)
-    }
-}
-
-/// Writes a controller's health into the column of the plugin that owns `core.health`.
-fn set_health(state: &mut RuntimeState, id: &str, hp: f32) {
-    if let Some(&slot) = state.compiled.indices.get(id) {
-        if let Some(column) =
-            state.extension_mut::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
-        {
-            column.set(slot, hp);
-        }
     }
 }

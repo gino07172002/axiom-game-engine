@@ -42,7 +42,8 @@ struct Game {
     pack: PathBuf,
 }
 
-/// Runs the player with `registry` (the built-in one is `axiom_official::official_registry()`).
+/// Runs the player with `registry`: `axiom_official::official_registry()` in the stock
+/// `axiom-player.exe`, `axiom_runtime::standard_registry()` in `axiom-player-neutral.exe`.
 pub fn main_with(registry: RuntimeRegistry) {
     std::panic::set_hook(Box::new(|info| report(&format!("panic: {info}"))));
     if let Err(error) = run(registry) {

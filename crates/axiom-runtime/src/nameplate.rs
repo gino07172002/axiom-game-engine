@@ -121,47 +121,8 @@ impl RuntimeSystem for NameplateSystem {
         true
     }
     fn step(&mut self, _state: &mut RuntimeState, _input: &ActionMap) {}
-    fn draw_ui(
-        &self,
-        ctx: &egui::Context,
-        state: &RuntimeState,
-        ui: &mut UiState,
-    ) -> Option<Vec<Action>> {
-        let view = Self::view(state)?;
-        let screen = ctx.screen_rect();
-        let bounds = [screen.min.x, screen.min.y, screen.width(), screen.height()];
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Background,
-            egui::Id::new("nameplates"),
-        ));
-        let g = state.gameplay.as_ref();
-        let default_theme = axiom_core::ui_theme::NameplateTheme::default();
-        let theme = g
-            .and_then(|g| g.compiled.ui.as_ref())
-            .and_then(|d| d.theme.as_ref())
-            .and_then(|t| t.nameplate.as_ref())
-            .unwrap_or(&default_theme);
-        let fonts_ready = g.is_none_or(|g| crate::bound_ui::ensure_fonts(ctx, g));
-        for (slot, plate) in &self.plates {
-            if !state.compiled.enabled[*slot] {
-                continue;
-            }
-            let Some(t) = state.transforms[*slot].as_ref() else {
-                continue;
-            };
-            let p = Vec3::from_array(t.position) + Vec3::Y * plate.height;
-            // Fade and skip far labels so crowds stay readable.
-            let opacity = theme.opacity((p - view.eye).length());
-            if opacity <= 0.0 {
-                continue;
-            }
-            if let Some([x, y]) = view.project(p, bounds) {
-                let look = look(ctx, g, ui, fonts_ready, plate);
-                paint(&painter, egui::pos2(x, y), &label(g, plate), &look, opacity);
-            }
-        }
-        // Painting only: the generic bar and bound ui.document still draw.
-        None
+    fn legacy_hud(&self) -> Option<&dyn crate::legacy_hud::LegacyHud> {
+        Some(self)
     }
 }
 
@@ -353,4 +314,49 @@ pub fn register(r: &mut RuntimeRegistry) {
         }
         Ok(Box::new(NameplateSystem { plates }) as Box<dyn RuntimeSystem>)
     });
+}
+
+impl crate::legacy_hud::LegacyHud for NameplateSystem {
+    fn draw_ui(
+        &self,
+        ctx: &egui::Context,
+        state: &RuntimeState,
+        ui: &mut UiState,
+    ) -> Option<Vec<Action>> {
+        let view = Self::view(state)?;
+        let screen = ctx.screen_rect();
+        let bounds = [screen.min.x, screen.min.y, screen.width(), screen.height()];
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::new("nameplates"),
+        ));
+        let g = state.gameplay.as_ref();
+        let default_theme = axiom_core::ui_theme::NameplateTheme::default();
+        let theme = g
+            .and_then(|g| g.compiled.ui.as_ref())
+            .and_then(|d| d.theme.as_ref())
+            .and_then(|t| t.nameplate.as_ref())
+            .unwrap_or(&default_theme);
+        let fonts_ready = g.is_none_or(|g| crate::bound_ui::ensure_fonts(ctx, g));
+        for (slot, plate) in &self.plates {
+            if !state.compiled.enabled[*slot] {
+                continue;
+            }
+            let Some(t) = state.transforms[*slot].as_ref() else {
+                continue;
+            };
+            let p = Vec3::from_array(t.position) + Vec3::Y * plate.height;
+            // Fade and skip far labels so crowds stay readable.
+            let opacity = theme.opacity((p - view.eye).length());
+            if opacity <= 0.0 {
+                continue;
+            }
+            if let Some([x, y]) = view.project(p, bounds) {
+                let look = look(ctx, g, ui, fonts_ready, plate);
+                paint(&painter, egui::pos2(x, y), &label(g, plate), &look, opacity);
+            }
+        }
+        // Painting only: the generic bar and bound ui.document still draw.
+        None
+    }
 }

@@ -40,10 +40,10 @@ cd D:\rust_learn
 
 ### 玩家執行檔
 
-`axiom package` 把內容包做成可交給別人的資料夾(計畫見 [打包發佈計畫](plan-packaging.zh-TW.md))。輸出裡的 `<作品名>.exe` 是 `crates/axiom-player`,所以打包前要先用相同 profile 建置它:
+`axiom package` 把內容包做成可交給別人的資料夾(計畫見 [打包發佈計畫](plan-packaging.zh-TW.md))。輸出裡的 `<作品名>.exe` 是內建玩家程式 `axiom-player.exe`(套件 `crates/axiom-player-official`,含全部官方外掛),所以打包前要先用相同 profile 建置它。不用任何玩法外掛的遊戲(敘事、行為、FSM、物理、UI 等)也可以改用中性玩家程式 `axiom-player-neutral.exe`(套件 `crates/axiom-player-neutral`,以 `--player` 指定),遇到 `game.json` 列出它沒有的外掛時,會在載入任何內容前拒絕並寫入 crash log:
 
 ```powershell
-cargo build -p axiom -p axiom-player
+cargo build -p axiom -p axiom-player-official
 .\target\debug\axiom.exe package --pack content\adv --out D:\dist\adv
 ```
 

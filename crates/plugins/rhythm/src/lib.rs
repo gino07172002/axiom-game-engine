@@ -544,15 +544,8 @@ impl RuntimeSystem for Duet {
         BTreeMap::from([("rhythm".into(), self.observation())])
     }
 
-    fn draw_ui(
-        &self,
-        ctx: &egui::Context,
-        state: &RuntimeState,
-        ui_state: &mut UiState,
-    ) -> Option<Vec<Action>> {
-        let mut actions = ui::draw_generic(ctx, state, ui_state);
-        self.hud(ctx, ui_state.playing && !ui_state.console, &mut actions);
-        Some(actions)
+    fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> {
+        Some(self)
     }
 }
 
@@ -753,5 +746,18 @@ impl axiom_runtime::world::Plugin for RhythmPlugin {
     }
     fn register(&self, registry: &mut axiom_runtime::world::RuntimeRegistry) {
         register(registry);
+    }
+}
+
+impl axiom_runtime::legacy_hud::LegacyHud for Duet {
+    fn draw_ui(
+        &self,
+        ctx: &egui::Context,
+        state: &RuntimeState,
+        ui_state: &mut UiState,
+    ) -> Option<Vec<Action>> {
+        let mut actions = ui::draw_generic(ctx, state, ui_state);
+        self.hud(ctx, ui_state.playing && !ui_state.console, &mut actions);
+        Some(actions)
     }
 }

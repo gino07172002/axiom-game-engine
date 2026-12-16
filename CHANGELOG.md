@@ -9,6 +9,12 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 # axiom-player、axiom-core… 使用同一個 tag
 ```
 
+## 未發行(引擎／玩法解耦 M5)
+
+- **破壞性**:`RuntimeSystem::draw_ui` 已移除,改為 `RuntimeSystem::legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud>`,通用模擬 trait 不再出現 egui 型別。遷移:把原本的 `fn draw_ui(&self, ctx, state, ui)` 原封不動搬進 `impl axiom_runtime::legacy_hud::LegacyHud for MySystem { … }`,再在 `impl RuntimeSystem` 裡加上 `fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> { Some(self) }`。宿主的 `WorldRuntime::draw_ui` 不變。
+- **建置變更**:`axiom-player` 現在只有 lib(`main_with` 不變),不再依賴 `axiom-official`。內建的 `axiom-player.exe` 改由套件 `axiom-player-official` 產生:`cargo build -p axiom -p axiom-player-official`。用 `axiom-player` lib 自組玩家程式的遊戲不受影響。
+- **新增**:`axiom-player-neutral.exe`(`standard_registry()`,不含玩法外掛),供純資料遊戲使用(`package --player`)。範例 `cargo build -p axiom-player-official --example rts_player` 示範只裝 RTS 所需外掛的單玩法玩家程式。
+
 ## 未發行(引擎／玩法解耦 M4)
 
 - **新增**:`RuntimeState::despawn(handle)`、`apply_structure(&[StructuralOp])`(spawn/despawn 原子批次:整批驗證通過才套用,先 despawn 後 spawn)、`live_entities`、`is_retired`、`structure`。只能 despawn runtime spawn 的 entity;authored entity 請停用,有子節點的不會 cascade。被釋放的 slot 會被下一次 spawn 重用並配新的 generation,舊 handle 解析不到新 entity。`resolve` 改為 O(1)。

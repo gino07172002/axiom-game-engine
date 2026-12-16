@@ -211,13 +211,8 @@ impl RuntimeSystem for FpsSystem {
     fn pointer_allowed(&self) -> bool {
         self.sim.health > 0.0 && !self.sim.victory()
     }
-    fn draw_ui(
-        &self,
-        ctx: &egui::Context,
-        _state: &RuntimeState,
-        ui: &mut UiState,
-    ) -> Option<Vec<Action>> {
-        Some(ui::draw(ctx, &self.sim, ui))
+    fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> {
+        Some(self)
     }
     fn metrics(&self) -> BTreeMap<String, Value> {
         let mut map = serde_json::to_value(self.sim.observation())
@@ -326,5 +321,16 @@ fn set_health(state: &mut RuntimeState, id: &str, hp: f32) {
         {
             column.set(slot, hp);
         }
+    }
+}
+
+impl axiom_runtime::legacy_hud::LegacyHud for FpsSystem {
+    fn draw_ui(
+        &self,
+        ctx: &egui::Context,
+        _state: &RuntimeState,
+        ui: &mut UiState,
+    ) -> Option<Vec<Action>> {
+        Some(ui::draw(ctx, &self.sim, ui))
     }
 }

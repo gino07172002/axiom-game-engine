@@ -409,6 +409,121 @@ impl RuntimeSystem for Showcase {
             json!({"active":self.active,"stations":self.tour.stations.len(),"materials":self.tour.stations.values().filter(|s|s.category=="materials").count(),"particles":self.tour.stations.values().filter(|s|s.category=="particles").count(),"orbit":self.orbit}),
         )])
     }
+    fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> {
+        Some(self)
+    }
+}
+pub fn register(r: &mut RuntimeRegistry) {
+    r.authoring.capabilities.insert("showcase".into(), 1);
+    r.authoring.resource("showcase.tour","showcase",json!({"camera":"entity ID","stations":"stable ID -> {title,source_title,category,origin,implementation,description,controls,emitter}"}),|v|serde_json::from_value::<Tour>(v.clone())?.validate());
+    r.authoring.systems.insert(
+        "showcase.navigate".into(),
+        SystemDescriptor {
+            id: "showcase.navigate".into(),
+            capability: "showcase".into(),
+            phase: 98,
+            reads: vec!["showcase.tour".into()],
+            writes: vec!["core.transform".into()],
+            after: vec![],
+        },
+    );
+    for action in [
+        "focus",
+        "overview",
+        "next",
+        "orbit",
+        "viewport",
+        "view",
+        "reset_view",
+    ] {
+        r.authoring.action(&format!("showcase.{action}"),"showcase",json!({"station":"stable station ID for focus","direction":"-1|1 for next","enabled":"bool for orbit","view":"{orbit?,pitch? radians, zoom? factor, pan?:[x,y] viewport fraction, aspect?, auto?: true when a GUI applies auto-orbit itself}"}),|v|{ensure!(v.is_object(),"showcase arguments must be an object");Ok(())});
+    }
+    r.factories.insert("showcase.navigate".into(), |state| {
+        let tour: Tour = state.compiled.source.resource("showcase.tour")?;
+        tour.validate()?;
+        for station in tour.stations.values() {
+            if let Some(volumes) = &station.postfx {
+                for id in volumes {
+                    ensure!(
+                        state
+                            .compiled
+                            .source
+                            .systems
+                            .iter()
+                            .any(|s| s == "postfx.prepare")
+                            && state
+                                .compiled
+                                .source
+                                .resources
+                                .get("postfx.settings")
+                                .and_then(|v| v["volumes"].as_array())
+                                .is_some_and(|v| v
+                                    .iter()
+                                    .any(|v| v["id"].as_str() == Some(id.as_str()))),
+                        "showcase post effect volume missing: {id}"
+                    );
+                }
+            }
+            for control in &station.controls {
+                ensure!(
+                    state
+                        .compiled
+                        .source
+                        .resources
+                        .get(&control.resource)
+                        .and_then(|v| v.pointer(&control.field))
+                        .and_then(Value::as_f64)
+                        .is_some(),
+                    "showcase control target must reference a numeric resource field: {}{}",
+                    control.resource,
+                    control.field
+                );
+            }
+        }
+        let slot = *state
+            .compiled
+            .indices
+            .get(&tour.camera)
+            .context("showcase camera missing")?;
+        ensure!(
+            state.compiled.entities[slot].camera.is_some(),
+            "showcase camera component missing"
+        );
+        let system = Showcase {
+            active: tour.initial.clone(),
+            tour,
+            yaw: 0.0,
+            pitch: 0.28,
+            distance: 7.8,
+            pan: Vec3::ZERO,
+            overview_target: OVERVIEW_TARGET,
+            overview_height: OVERVIEW_HEIGHT,
+            orbit: false,
+            gui_orbit: false,
+            held: BTreeSet::new(),
+            scrolled: std::sync::Mutex::new(None),
+        };
+        system.sync(state);
+        Ok(Box::new(system))
+    });
+    r.authoring.topics.insert("showcase".into(),json!({"resource":"showcase.tour","navigation":["showcase.focus {station}","showcase.overview {}","showcase.next {direction:-1|1}","showcase.orbit {enabled}"],"observe":"/showcase","authoring":"select resources + projected JSON pointers; set_field with expected_rev; GUI sliders use the same apply path","catalog":"content/effects-tour/inventory.json records the pinned upstream scene and native/equivalent/approximate implementation"}));
+}
+
+/// The plugin: `axiom.showcase`, versioned with the engine workspace.
+pub struct ShowcasePlugin;
+impl axiom_runtime::world::Plugin for ShowcasePlugin {
+    fn id(&self) -> &str {
+        "axiom.showcase"
+    }
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+    fn register(&self, registry: &mut axiom_runtime::world::RuntimeRegistry) {
+        register(registry);
+    }
+}
+
+impl axiom_runtime::legacy_hud::LegacyHud for Showcase {
     fn draw_ui(
         &self,
         ctx: &egui::Context,
@@ -743,114 +858,5 @@ impl RuntimeSystem for Showcase {
             }
         }
         Some(actions)
-    }
-}
-pub fn register(r: &mut RuntimeRegistry) {
-    r.authoring.capabilities.insert("showcase".into(), 1);
-    r.authoring.resource("showcase.tour","showcase",json!({"camera":"entity ID","stations":"stable ID -> {title,source_title,category,origin,implementation,description,controls,emitter}"}),|v|serde_json::from_value::<Tour>(v.clone())?.validate());
-    r.authoring.systems.insert(
-        "showcase.navigate".into(),
-        SystemDescriptor {
-            id: "showcase.navigate".into(),
-            capability: "showcase".into(),
-            phase: 98,
-            reads: vec!["showcase.tour".into()],
-            writes: vec!["core.transform".into()],
-            after: vec![],
-        },
-    );
-    for action in [
-        "focus",
-        "overview",
-        "next",
-        "orbit",
-        "viewport",
-        "view",
-        "reset_view",
-    ] {
-        r.authoring.action(&format!("showcase.{action}"),"showcase",json!({"station":"stable station ID for focus","direction":"-1|1 for next","enabled":"bool for orbit","view":"{orbit?,pitch? radians, zoom? factor, pan?:[x,y] viewport fraction, aspect?, auto?: true when a GUI applies auto-orbit itself}"}),|v|{ensure!(v.is_object(),"showcase arguments must be an object");Ok(())});
-    }
-    r.factories.insert("showcase.navigate".into(), |state| {
-        let tour: Tour = state.compiled.source.resource("showcase.tour")?;
-        tour.validate()?;
-        for station in tour.stations.values() {
-            if let Some(volumes) = &station.postfx {
-                for id in volumes {
-                    ensure!(
-                        state
-                            .compiled
-                            .source
-                            .systems
-                            .iter()
-                            .any(|s| s == "postfx.prepare")
-                            && state
-                                .compiled
-                                .source
-                                .resources
-                                .get("postfx.settings")
-                                .and_then(|v| v["volumes"].as_array())
-                                .is_some_and(|v| v
-                                    .iter()
-                                    .any(|v| v["id"].as_str() == Some(id.as_str()))),
-                        "showcase post effect volume missing: {id}"
-                    );
-                }
-            }
-            for control in &station.controls {
-                ensure!(
-                    state
-                        .compiled
-                        .source
-                        .resources
-                        .get(&control.resource)
-                        .and_then(|v| v.pointer(&control.field))
-                        .and_then(Value::as_f64)
-                        .is_some(),
-                    "showcase control target must reference a numeric resource field: {}{}",
-                    control.resource,
-                    control.field
-                );
-            }
-        }
-        let slot = *state
-            .compiled
-            .indices
-            .get(&tour.camera)
-            .context("showcase camera missing")?;
-        ensure!(
-            state.compiled.entities[slot].camera.is_some(),
-            "showcase camera component missing"
-        );
-        let system = Showcase {
-            active: tour.initial.clone(),
-            tour,
-            yaw: 0.0,
-            pitch: 0.28,
-            distance: 7.8,
-            pan: Vec3::ZERO,
-            overview_target: OVERVIEW_TARGET,
-            overview_height: OVERVIEW_HEIGHT,
-            orbit: false,
-            gui_orbit: false,
-            held: BTreeSet::new(),
-            scrolled: std::sync::Mutex::new(None),
-        };
-        system.sync(state);
-        Ok(Box::new(system))
-    });
-    r.authoring.topics.insert("showcase".into(),json!({"resource":"showcase.tour","navigation":["showcase.focus {station}","showcase.overview {}","showcase.next {direction:-1|1}","showcase.orbit {enabled}"],"observe":"/showcase","authoring":"select resources + projected JSON pointers; set_field with expected_rev; GUI sliders use the same apply path","catalog":"content/effects-tour/inventory.json records the pinned upstream scene and native/equivalent/approximate implementation"}));
-}
-
-/// The plugin: `axiom.showcase`, versioned with the engine workspace.
-pub struct ShowcasePlugin;
-impl axiom_runtime::world::Plugin for ShowcasePlugin {
-    fn id(&self) -> &str {
-        "axiom.showcase"
-    }
-    fn version(&self) -> &str {
-        env!("CARGO_PKG_VERSION")
-    }
-    fn register(&self, registry: &mut axiom_runtime::world::RuntimeRegistry) {
-        register(registry);
     }
 }

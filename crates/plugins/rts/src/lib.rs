@@ -1047,6 +1047,35 @@ impl RuntimeSystem for RtsSystem {
             }
         }
     }
+    fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> {
+        Some(self)
+    }
+    fn metrics(&self) -> BTreeMap<String, Value> {
+        BTreeMap::from([(
+            "rts".into(),
+            json!({"summary":self.sim.summary(),"selected":self.sim.selected_ids(),"resources":self.sim.resources.iter().map(|r|json!({"id":r.id,"remaining":r.remaining})).collect::<Vec<_>>(),"buildings":self.sim.buildings.iter().map(|b|json!({"id":b.id,"health":b.health,"queue":b.queue.iter().map(|j|json!({"recipe":j.recipe,"remaining_ticks":j.remaining})).collect::<Vec<_>>()})).collect::<Vec<_>>() }),
+        )])
+    }
+}
+
+/// Writes a controller's health into the column of the plugin that owns `core.health`.
+fn set_health(state: &mut RuntimeState, id: &str, hp: f32) {
+    if let Some(&slot) = state.compiled.indices.get(id) {
+        if let Some(column) =
+            state.extension_mut::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
+        {
+            column.set(slot, hp);
+        }
+    }
+}
+/// Authored health of a unit template (required by the RTS content validator).
+fn health_of(template: &CompiledEntity) -> Result<f32> {
+    Ok(axiom_core::health::Health::of(&template.components)?
+        .with_context(|| format!("RTS template {} needs core.health", template.id))?
+        .value)
+}
+
+impl axiom_runtime::legacy_hud::LegacyHud for RtsSystem {
     fn draw_ui(
         &self,
         ctx: &egui::Context,
@@ -1081,29 +1110,6 @@ impl RuntimeSystem for RtsSystem {
         }
         Some(actions)
     }
-    fn metrics(&self) -> BTreeMap<String, Value> {
-        BTreeMap::from([(
-            "rts".into(),
-            json!({"summary":self.sim.summary(),"selected":self.sim.selected_ids(),"resources":self.sim.resources.iter().map(|r|json!({"id":r.id,"remaining":r.remaining})).collect::<Vec<_>>(),"buildings":self.sim.buildings.iter().map(|b|json!({"id":b.id,"health":b.health,"queue":b.queue.iter().map(|j|json!({"recipe":j.recipe,"remaining_ticks":j.remaining})).collect::<Vec<_>>()})).collect::<Vec<_>>() }),
-        )])
-    }
-}
-
-/// Writes a controller's health into the column of the plugin that owns `core.health`.
-fn set_health(state: &mut RuntimeState, id: &str, hp: f32) {
-    if let Some(&slot) = state.compiled.indices.get(id) {
-        if let Some(column) =
-            state.extension_mut::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
-        {
-            column.set(slot, hp);
-        }
-    }
-}
-/// Authored health of a unit template (required by the RTS content validator).
-fn health_of(template: &CompiledEntity) -> Result<f32> {
-    Ok(axiom_core::health::Health::of(&template.components)?
-        .with_context(|| format!("RTS template {} needs core.health", template.id))?
-        .value)
 }
 
 #[cfg(test)]

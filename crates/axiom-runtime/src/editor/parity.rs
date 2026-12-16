@@ -3761,3 +3761,72 @@ fn material_color_inspector_matches_acl_at_the_parameter_leaf() {
         "set resources[id=render.shaders] /materials/library-toon/parameters/lit_color [0.25,1,4,1]",
     );
 }
+
+/// Engine separation M5 (AI-02): a component owned by an optional plugin (`core.health`,
+/// registered by `axiom.stats`, ADR-SEP-04) is edited the same way through the editor
+/// (Add component + Inspector form), ACL and the JSON protocol, and the plugin owning it is
+/// what makes it editable at all.
+#[test]
+fn plugin_owned_component_edits_match_acl_and_the_json_api() {
+    let start = headless(&World::empty("blank"), "create empty id=hero");
+    // Add component (the schema default) = ACL `add`.
+    assert_parity(
+        start.clone(),
+        |e| {
+            e.select(Some("hero".into()));
+            vec![e.add_component("core.health").into_iter().collect()]
+        },
+        "add hero core.health",
+    );
+    let healthy = headless(&start, "add hero core.health");
+    assert!(healthy.entity("hero").unwrap().components["core.health"].is_object());
+    // Inspector form edit = ACL `set` of the same leaves.
+    let script = "set hero core.health/value 40.0\nset hero core.health/max 80.0";
+    assert_parity(
+        healthy.clone(),
+        |e| {
+            e.select(Some("hero".into()));
+            let entity = e.world.entity("hero").unwrap().clone();
+            let world = e.world.clone();
+            let draft = e.draft.as_mut().unwrap();
+            draft.open_component(&world, &entity, "core.health");
+            let form = draft.form.as_mut().unwrap();
+            form["value"] = serde_json::json!(40.0);
+            form["max"] = serde_json::json!(80.0);
+            draft.form_dirty = true;
+            let edits = draft.edits().unwrap();
+            assert_eq!(edits.len(), 2);
+            vec![vec![e.write(edits, None)]]
+        },
+        script,
+    );
+    // The JSON protocol (`apply` with typed `set_field` edits, as an agent sends it).
+    let mut json = store(&healthy);
+    json.execute(
+        axiom_core::protocol::parse_request(
+            r#"{"op":"apply","expected_rev":1,"edits":[
+                {"kind":"set_field","target":{"kind":"entity","id":"hero"},"field":"/components/core.health/value","value":40.0},
+                {"kind":"set_field","target":{"kind":"entity","id":"hero"},"field":"/components/core.health/max","value":80.0}]}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(json.current().unwrap().1, headless(&healthy, script));
+    // Without the owning plugin the component is unknown to every path alike.
+    let bare = Store::memory_with(crate::standard_registry().authoring, start.clone()).unwrap();
+    let mut bare = bare;
+    let error = format!(
+        "{:#}",
+        bare.execute(Request::Acl {
+            text: "add hero core.health".into(),
+            preview: false,
+            expected_rev: None,
+            propose: false,
+        })
+        .unwrap_err()
+    );
+    assert!(error.contains("core.health"), "{error}");
+    let mut e = Editor::new(start, 1, Some("hero".into()));
+    e.set_component_hints(&crate::standard_registry().authoring);
+    assert!(e.add_component("core.health").is_none());
+}

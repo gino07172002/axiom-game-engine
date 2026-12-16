@@ -191,3 +191,28 @@
 - SAVE-02 的完整目標(authored 加 persistent runtime entity、prefab identity、relations)**沒有做**。runtime spawn 的 entity 是 transient,存檔時明確拒絕,所以標 PARTIAL。之前已經能存的案例都沒有退步(既有 checkpoint 測試全過)。
 - Hot reload 不保留 runtime spawn 的 entity,這是原有行為;RTS 這類外掛由自己的 `transfer` 重建單位。測試已鎖住這個行為。
 - `extensions` 的格式從 M3c 的「直接放值」改成 envelope。M3c 只存在這條分支上、沒有發行,所以不另寫 reader;正式發行版的舊格式(entity `health`)仍由 v1 reader 讀取。
+
+## M5 工具與呈現(DEP-07、AI-02..04、UI-01/02、PKG-03)
+
+**做了什麼**
+
+- **UI-01 HUD adapter**:`RuntimeSystem::draw_ui(&egui::Context, …)` 移除,改為 `RuntimeSystem::legacy_hud() -> Option<&dyn legacy_hud::LegacyHud>`。egui 的 `draw_ui` 搬到明確的 adapter trait `axiom_runtime::legacy_hud::LegacyHud`。通用模擬 trait、`Plugin` 與 extension SDK 不再出現任何 UI 後端型別。FPS、RTS、Action、Rhythm、Showcase 與 nameplate 的 HUD 改實作這個 adapter,程式碼本身沒有改動。宿主入口 `WorldRuntime::draw_ui` 不變。
+- **PKG-03 玩家程式組合**:`axiom-player` 改成只有 lib,不再依賴 `axiom-official`。內建的 `axiom-player.exe` 移到新套件 `axiom-player-official`,執行檔名稱不變;新增 `axiom-player-neutral`(`standard_registry()`,不含任何玩法外掛);新增範例 `rts_player`(standard 加 stats、combat、rts)作為單玩法玩家程式。圖示建置腳本由兩個執行檔共用(`axiom-player/icon_build.rs`)。外部遊戲依賴的 lib API(`main_with`)不變。
+- **AI-02**:parity 測試新增外掛擁有元件(`core.health`)的編輯,GUI(Add component + Inspector 表單)、ACL、JSON `apply` 三條路徑結果相同;沒有擁有它的外掛時,三條路徑一樣拒絕。parity 表也加了這一列。
+- **AI-03**:外掛元件也通過交易測試:preview 不寫入、超出 max 被拒、CAS、undo 以新增 revision 還原且受 CAS 檢查、durable receipt 重試只套用一次、同 id 不同 payload 視為衝突、失敗的 request 不會用掉 id;live runtime 經 hot reload 跟上每個 revision。
+- **AI-04**:中性 world 在 base、standard、official 三種 registry 下都沒有玩法欄位;外掛指標可用 `observe_delta` 的 fields 投影,超過 `max_bytes` 會明確拒絕,delta 只回報投影範圍內的變化。Scenario 使用 typed command 由 golden 證明(21 個 case,含 RTS、FPS、Action 外掛場景)。
+- **UI-02**:ADV(敘事、事件、behavior、UI document、locale)不需要玩法外掛。四個 ADV scenario 在 `standard_registry()` 與 official 組合下的 state hash 與 assertion 完全相同。引擎原始碼裡沒有 ADV 專用的特例。
+
+**驗證**
+
+| 指令 | 結果 |
+|---|---|
+| `cargo test -p axiom-runtime --lib plugin_owned_component` | 1/1 |
+| `cargo test -p axiom-runtime --test plugin_transactions --test plugin_observation --test ui_boundary --test narrative_boundary` | 2/2、2/2、2/2、1/1 |
+| `scripts/player-composition-smoke.ps1` | PASS(`artifacts/player-composition-20261217-034711/report.json`):中性 ADV 與單玩法 RTS 都正常啟動並截圖(兩張圖已人工檢視:ADV 的 UI 與 RTS 的 HUD 都由 adapter 畫出);把中性 player 換進 RTS 包後,啟動在載入前被拒,crash.log 列出 `axiom.stats, axiom.rts`,資料庫與既有存檔的 SHA-256 不變 |
+| `node scripts/dep-closure.cjs target/engine-sep/m5/metadata.json axiom-player-neutral axiom-player axiom-runtime --forbid <玩法/官方/devtools/cli>` | exit 0;`axiom-player-neutral` 的 workspace 閉包只有 `axiom-animation`、`axiom-core`、`axiom-player`、`axiom-runtime`(373 crates);`axiom-player-official` 為 385 crates,含全部官方外掛(`target/engine-sep/m5/closure.txt`) |
+| fmt、clippy(`-D warnings`)、`cargo test --workspace --no-fail-fast`、`fixtures/external-plugin` | fmt、clippy 乾淨(第一次 clippy 抓到 RTS 的 adapter impl 被放在測試模組之後,`items_after_test_module`;已移到前面,重跑通過);**1385 / 0 / 7**(120 個 test result);fixture 7/7(`target/engine-sep/m5/`) |
+
+**沒做完(誠實列出)**
+
+- **DEP-07 的 editor 部分**:中性 player 的閉包已經不含玩法、demo(showcase)、benchmark(devtools)與 CLI,但 **editor 仍在 `axiom-runtime` 裡**(`src/editor` 約 5.3 萬行,`egui_dock` 在閉包內)。視窗宿主 `app.rs` 有 682 處引用 editor,而且 play 模式本身也會用到 editor 的子模組(`editor::game` 的 HUD 縮放、`editor::record`、`editor::Action`)。要拆開需要先把 `app.rs` 分成通用的 play 宿主與 editor 宿主,再把 editor 搬成獨立 crate;這是好幾個 session 的工作,這次沒做,所以 DEP-07 標 FAIL(部分)。開發橋接的政策是明確的:玩家程式預設不開 loopback 埠,只有自動化參數 `--port P` 才會開。

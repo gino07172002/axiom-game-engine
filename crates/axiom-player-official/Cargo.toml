@@ -1,0 +1,22 @@
+[package]
+name = "axiom-player-official"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The stock player: axiom-player.exe with the engine and every official plugin"
+build = "build.rs"
+publish = false
+
+[[bin]]
+name = "axiom-player"
+path = "src/main.rs"
+
+[dependencies]
+axiom-player = { path = "../axiom-player" }
+axiom-official.workspace = true
+
+[dev-dependencies]
+axiom-runtime.workspace = true
+axiom-plugin-stats.workspace = true
+axiom-plugin-combat.workspace = true
+axiom-plugin-rts.workspace = true

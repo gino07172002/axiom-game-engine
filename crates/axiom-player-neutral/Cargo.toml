@@ -1,0 +1,16 @@
+[package]
+name = "axiom-player-neutral"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Neutral player: axiom-player-neutral.exe with the generic engine modules and no gameplay plugin"
+build = "build.rs"
+publish = false
+
+[[bin]]
+name = "axiom-player-neutral"
+path = "src/main.rs"
+
+[dependencies]
+axiom-player = { path = "../axiom-player" }
+axiom-runtime.workspace = true

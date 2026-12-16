@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/axiom-combat", "crates/axiom-core", "crates/axiom-fps", "crates/axiom-rts", "crates/axiom-action", "crates/axiom-animation", "crates/axiom-runtime", "crates/axiom-cli", "crates/axiom-player", "crates/axiom-official", "crates/plugins/rhythm", "crates/plugins/showcase", "crates/axiom-devtools", "crates/plugins/fps", "crates/plugins/rts", "crates/plugins/action", "crates/plugins/combat", "crates/plugins/stats"]
+members = ["crates/axiom-combat", "crates/axiom-core", "crates/axiom-fps", "crates/axiom-rts", "crates/axiom-action", "crates/axiom-animation", "crates/axiom-runtime", "crates/axiom-cli", "crates/axiom-player", "crates/axiom-player-official", "crates/axiom-player-neutral", "crates/axiom-official", "crates/plugins/rhythm", "crates/plugins/showcase", "crates/axiom-devtools", "crates/plugins/fps", "crates/plugins/rts", "crates/plugins/action", "crates/plugins/combat", "crates/plugins/stats"]
 resolver = "2"
 
 [workspace.package]

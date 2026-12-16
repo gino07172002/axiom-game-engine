@@ -314,10 +314,29 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "axiom-core",
- "axiom-official",
  "axiom-runtime",
  "serde_json",
  "windows",
+]
+
+[[package]]
+name = "axiom-player-neutral"
+version = "0.4.0"
+dependencies = [
+ "axiom-player",
+ "axiom-runtime",
+]
+
+[[package]]
+name = "axiom-player-official"
+version = "0.4.0"
+dependencies = [
+ "axiom-official",
+ "axiom-player",
+ "axiom-plugin-combat",
+ "axiom-plugin-rts",
+ "axiom-plugin-stats",
+ "axiom-runtime",
 ]
 
 [[package]]

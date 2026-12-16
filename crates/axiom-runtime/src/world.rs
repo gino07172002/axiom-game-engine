@@ -930,12 +930,10 @@ pub trait RuntimeSystem: Any + Send {
         Ok(())
     }
     fn extract(&self, _state: &RuntimeState, _frame: &mut RenderFrame) {}
-    fn draw_ui(
-        &self,
-        _ctx: &egui::Context,
-        _state: &RuntimeState,
-        _ui: &mut UiState,
-    ) -> Option<Vec<Action>> {
+    /// The system's immediate-mode HUD, if it draws one: the legacy egui adapter
+    /// (`legacy_hud::LegacyHud`, engine separation UI-01). The simulation trait itself names
+    /// no UI backend; a host without egui ignores this.
+    fn legacy_hud(&self) -> Option<&dyn crate::legacy_hud::LegacyHud> {
         None
     }
     fn pointer(&mut self, _dx: f32, _dy: f32) {}
@@ -3507,7 +3505,10 @@ impl WorldRuntime {
             if self.state.contexts.as_ref().is_some_and(|c| !c.routes(id)) {
                 continue;
             }
-            if let Some(a) = system.draw_ui(ctx, &self.state, ui) {
+            if let Some(a) = system
+                .legacy_hud()
+                .and_then(|hud| hud.draw_ui(ctx, &self.state, ui))
+            {
                 actions.extend(a);
                 drawn = true;
             }

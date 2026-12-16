@@ -1,8 +1,9 @@
-//! Embeds the Axiom icon into `axiom-player.exe` on Windows (GNU toolchain).
-//!
-//! The .ico is assembled by hand from the branding PNGs (ICO entries may carry PNG payloads
-//! directly), compiled with `windres` from the workspace's portable MinGW, and linked as a
-//! plain COFF object so the linker cannot drop it. Without `windres` the build only warns.
+// Embeds the Axiom icon into a player executable on Windows (GNU toolchain). Shared by the
+// player binaries (`include!`d by their `build.rs`); `CARGO_MANIFEST_DIR` is theirs.
+//
+// The .ico is assembled by hand from the branding PNGs (ICO entries may carry PNG payloads
+// directly), compiled with `windres` from the workspace's portable MinGW, and linked as a
+// plain COFF object so the linker cannot drop it. Without `windres` the build only warns.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
