@@ -281,7 +281,7 @@ pub struct NavSystem {
     searches: u64,
     emitted: u64,
     pointer_agent: Option<usize>,
-    scanned: usize,
+    slots: crate::world::SlotTracker,
     halted: Option<String>,
     fault: Option<String>,
     preview: Mutex<Preview>,
@@ -348,7 +348,7 @@ impl NavSystem {
             searches: 0,
             emitted: 0,
             pointer_agent: None,
-            scanned: compiled.len(),
+            slots: crate::world::SlotTracker::new(state),
             halted: None,
             fault: None,
             preview: Mutex::new(Preview::default()),
@@ -1243,19 +1243,16 @@ impl RuntimeSystem for NavSystem {
         if self.halted.is_some() {
             return;
         }
-        let len = state.compiled.len();
-        if len > self.scanned {
-            if let Some(e) = state.compiled.entities[self.scanned..]
-                .iter()
-                .find(|e| e.nav_agent.is_some())
-            {
-                self.halted = Some(format!(
-                    "runtime-spawned entity {} has nav.agent; spawned agents are not supported (author them instead)",
-                    e.id
-                ));
-                return;
-            }
-            self.scanned = len;
+        if let Some(e) = self
+            .slots
+            .first_spawned(state, |e| e.nav_agent.is_some())
+            .map(|slot| &state.compiled.entities[slot])
+        {
+            self.halted = Some(format!(
+                "runtime-spawned entity {} has nav.agent; spawned agents are not supported (author them instead)",
+                e.id
+            ));
+            return;
         }
         if self.agents.is_empty() {
             return;

@@ -888,6 +888,7 @@ mod tests {
         assert!(restored.render_frame().vfx.ribbons.is_empty());
         let mut missing_state = saved.clone();
         missing_state.systems.remove("vfx.simulate");
+        missing_state.system_versions.remove("vfx.simulate");
         assert!(restored.restore_checkpoint(&missing_state).is_err());
         let mut wrong_state = saved;
         wrong_state.systems.get_mut("vfx.simulate").unwrap()["ribbon"]["time"] = json!(-1);

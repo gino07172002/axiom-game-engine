@@ -105,6 +105,14 @@ impl TagIndex {
             .collect::<Option<Vec<_>>>()
             .map(TagSet::from_ids)
     }
+    /// Replaces the set of an existing slot (a spawn reusing a despawned entity's slot).
+    pub fn assign(&mut self, slot: usize, tags: &[String]) {
+        self.sets[slot] = TagSet::from_ids(tags.iter().map(|t| self.intern(t)));
+    }
+    /// Empties the set of `slot` (a despawned entity carries no tags).
+    pub fn clear(&mut self, slot: usize) {
+        self.sets[slot] = TagSet::default();
+    }
     pub fn set(&self, slot: usize) -> &TagSet {
         &self.sets[slot]
     }

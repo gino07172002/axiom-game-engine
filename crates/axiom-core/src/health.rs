@@ -94,6 +94,15 @@ impl HealthColumn {
         self.authored.push(health.as_ref().map(|h| h.value));
         self.values.push(health);
     }
+    /// Sets `slot` (one past the end appends): a spawned or despawned entity.
+    pub fn put(&mut self, slot: usize, health: Option<Health>) {
+        if slot == self.values.len() {
+            self.push(health);
+        } else if slot < self.values.len() {
+            self.authored[slot] = health.as_ref().map(|h| h.value);
+            self.values[slot] = health;
+        }
+    }
     /// Sets `slot`'s current value, clamped to `0..=max`. No effect without health.
     pub fn set(&mut self, slot: usize, value: f32) {
         if let Some(h) = self.get_mut(slot) {

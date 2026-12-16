@@ -57,10 +57,14 @@ pub enum ExtensionCheckpoint {
     /// The state is not saved: a checkpoint is refused while the extension is present, so
     /// its state is never dropped silently.
     Refused,
-    /// The state is saved under `Checkpoint.extensions.<key>` by `save` and restored by
-    /// `load` into a runtime freshly built from the checkpoint's content (the slot holds
-    /// what `create` made; `load` replaces what the checkpoint carries).
+    /// Derived or scratch state that checkpoints do not carry: a restored runtime keeps the
+    /// state the plugin creates from the content (declared, never assumed).
+    Transient,
+    /// Saved in `Checkpoint.extensions` as a versioned envelope (owner plugin, `version`,
+    /// state). `load` receives the version the save was written with (at most `version`;
+    /// a newer one is refused before `load` runs) and converts older forms itself.
     Saved {
+        version: u32,
         save: ExtensionSave,
         load: ExtensionLoad,
     },
@@ -74,26 +78,39 @@ impl std::fmt::Debug for ExtensionCheckpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused => f.write_str("Refused"),
-            Self::Saved { save, load } => {
-                write!(f, "Saved({:x},{:x})", *save as usize, *load as usize)
-            }
+            Self::Transient => f.write_str("Transient"),
+            Self::Saved {
+                version,
+                save,
+                load,
+            } => write!(
+                f,
+                "Saved(v{version}, {:x}, {:x})",
+                *save as usize, *load as usize
+            ),
         }
     }
 }
-
 /// Hooks receive the whole runtime state; the extension's own state is in its slot.
 pub type ExtensionCreate = fn(&RuntimeState) -> Result<Option<Box<dyn ExtensionState>>>;
 pub type ExtensionSave = fn(&RuntimeState) -> Result<Value>;
-pub type ExtensionLoad = fn(&mut RuntimeState, &Value) -> Result<()>;
+/// `(state, saved version, saved state)`.
+pub type ExtensionLoad = fn(&mut RuntimeState, u32, &Value) -> Result<()>;
 pub type ExtensionHook = fn(&mut RuntimeState);
 pub type ExtensionCheck = fn(&mut RuntimeState) -> Result<()>;
 /// `(old state, next state)` on hot reload; `next` may not have the extension.
 pub type ExtensionTransfer = fn(&RuntimeState, &mut RuntimeState) -> Result<()>;
 pub type ExtensionObserve = fn(&RuntimeState) -> Option<Value>;
+/// `(state, slot)` after an entity was spawned into `slot` or despawned from it. Infallible:
+/// the entity was validated when its template was compiled.
+pub type ExtensionSlotHook = fn(&mut RuntimeState, usize);
 
 /// A declared extension (see the module documentation for when each hook runs).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ExtensionSpec {
+    /// The plugin that registered the extension (`RuntimeRegistry::try_add` sets it; empty
+    /// for one a host registered directly). Recorded in saved state envelopes.
+    pub owner: String,
     pub create: ExtensionCreate,
     pub checkpoint: ExtensionCheckpoint,
     /// Before the systems' `begin_tick`, every tick and when a world becomes ready.
@@ -104,17 +121,32 @@ pub struct ExtensionSpec {
     pub transfer: Option<ExtensionTransfer>,
     /// Shown in `observe` under `metrics.<key>`.
     pub observe: Option<ExtensionObserve>,
+    /// After `RuntimeState::spawn` filled a slot (per-slot state grows with the world).
+    pub spawned: Option<ExtensionSlotHook>,
+    /// After `RuntimeState::despawn` retired a slot (drop what the slot held).
+    pub despawned: Option<ExtensionSlotHook>,
 }
 impl ExtensionSpec {
     pub fn new(create: ExtensionCreate, checkpoint: ExtensionCheckpoint) -> Self {
         Self {
+            owner: String::new(),
             create,
             checkpoint,
             begin_tick: None,
             ready: None,
             transfer: None,
             observe: None,
+            spawned: None,
+            despawned: None,
         }
+    }
+    pub fn spawned(mut self, hook: ExtensionSlotHook) -> Self {
+        self.spawned = Some(hook);
+        self
+    }
+    pub fn despawned(mut self, hook: ExtensionSlotHook) -> Self {
+        self.despawned = Some(hook);
+        self
     }
     pub fn begin_tick(mut self, hook: ExtensionHook) -> Self {
         self.begin_tick = Some(hook);
@@ -136,13 +168,15 @@ impl ExtensionSpec {
     /// be replaced).
     pub(crate) fn fingerprint(&self) -> String {
         format!(
-            "{:x}|{:?}|{:x}|{:x}|{:x}|{:x}",
+            "{:x}|{:?}|{:x}|{:x}|{:x}|{:x}|{:x}|{:x}",
             self.create as usize,
             self.checkpoint,
             self.begin_tick.map_or(0, |f| f as usize),
             self.ready.map_or(0, |f| f as usize),
             self.transfer.map_or(0, |f| f as usize),
             self.observe.map_or(0, |f| f as usize),
+            self.spawned.map_or(0, |f| f as usize),
+            self.despawned.map_or(0, |f| f as usize),
         )
     }
 }

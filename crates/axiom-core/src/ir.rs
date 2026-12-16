@@ -1126,6 +1126,31 @@ impl ComponentTable {
                 .collect(),
         }
     }
+    /// Drops the row of entity slot `slot`, if it has one (despawn).
+    pub fn remove_slot(&mut self, slot: usize) {
+        let Some(row) = self.entities.iter().position(|&e| e == slot) else {
+            return;
+        };
+        self.entities.remove(row);
+        for column in self.fields.values_mut() {
+            match column {
+                Column::Bool(c) => drop(c.remove(row)),
+                Column::Int(c) => drop(c.remove(row)),
+                Column::Float(c) => drop(c.remove(row)),
+                Column::String(c) => drop(c.remove(row)),
+                Column::Vec3(c) => drop(c.remove(row)),
+                Column::Entity(c) => drop(c.remove(row)),
+            }
+        }
+        // References to the removed entity no longer resolve.
+        for column in self.fields.values_mut() {
+            if let Column::Entity(c) = column {
+                for v in c.iter_mut().filter(|v| **v == Some(slot)) {
+                    *v = None;
+                }
+            }
+        }
+    }
     pub fn push(
         &mut self,
         e: usize,
@@ -1133,26 +1158,37 @@ impl ComponentTable {
         v: &Value,
         ids: &BTreeMap<String, usize>,
     ) -> Result<()> {
-        self.entities.push(e);
+        // Rows stay in slot order (a runtime spawn may reuse a lower slot). Parsed before any
+        // column changes, so a refused value leaves the table as it was.
+        let row = self.entities.partition_point(|&x| x < e);
+        let mut vec3 = BTreeMap::new();
+        for (id, f) in &s.fields {
+            if let (Column::Vec3(_), Some(v)) = (&self.fields[id], v.get(id).or(f.default.as_ref()))
+            {
+                vec3.insert(id, serde_json::from_value::<[f32; 3]>(v.clone())?);
+            }
+        }
+        self.entities.insert(row, e);
         for (id, f) in &s.fields {
             let v = v.get(id).or(f.default.as_ref());
             match self.fields.get_mut(id).unwrap() {
-                Column::Bool(c) => c.push(v.and_then(Value::as_bool)),
-                Column::Int(c) => c.push(v.and_then(Value::as_i64)),
-                Column::Float(c) => c.push(v.and_then(Value::as_f64).map(|n| n as f32)),
-                Column::String(c) => c.push(v.and_then(Value::as_str).map(str::to_owned)),
-                Column::Vec3(c) => {
-                    c.push(v.map(|v| serde_json::from_value(v.clone())).transpose()?)
-                }
-                Column::Entity(c) => {
-                    c.push(v.and_then(Value::as_str).and_then(|s| ids.get(s)).copied())
-                }
+                Column::Bool(c) => c.insert(row, v.and_then(Value::as_bool)),
+                Column::Int(c) => c.insert(row, v.and_then(Value::as_i64)),
+                Column::Float(c) => c.insert(row, v.and_then(Value::as_f64).map(|n| n as f32)),
+                Column::String(c) => c.insert(row, v.and_then(Value::as_str).map(str::to_owned)),
+                Column::Vec3(c) => c.insert(row, vec3.get(id).copied()),
+                Column::Entity(c) => c.insert(
+                    row,
+                    v.and_then(Value::as_str).and_then(|s| ids.get(s)).copied(),
+                ),
             }
         }
         Ok(())
     }
 }
-#[derive(Clone, Debug)]
+/// A compiled entity. A runtime-despawned slot holds the empty default (`id` empty, no
+/// components) until the runtime reuses or drops it.
+#[derive(Clone, Debug, Default)]
 pub struct CompiledEntity {
     pub id: String,
     pub tags: Vec<String>,

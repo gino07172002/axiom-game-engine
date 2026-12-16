@@ -330,6 +330,7 @@ fn checkpoints_round_trip_controller_and_clip_playback() {
     // A checkpoint without the animation state (an older save) is refused, not half loaded.
     let mut old = saved.clone();
     old.systems.clear();
+    old.system_versions.clear();
     let mut fresh =
         WorldRuntime::new(savable(false), 1, axiom_official::installed_registry()).unwrap();
     let e = format!("{:#}", fresh.restore_checkpoint(&old).unwrap_err());

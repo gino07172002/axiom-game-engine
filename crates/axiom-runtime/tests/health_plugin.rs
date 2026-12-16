@@ -113,7 +113,7 @@ fn checkpoints_save_health_in_the_extension_and_read_the_legacy_form() {
     let raw = serde_json::to_value(&saved).unwrap();
     assert_eq!(
         raw["extensions"]["health"],
-        json!([{"value":30.0,"max":100.0}, null])
+        json!({"owner":"axiom.stats","version":1,"state":[{"value":30.0,"max":100.0}, null]})
     );
     assert!(raw["entities"]["hero"].get("health").is_none(), "{raw}");
     assert_eq!(raw["save_version"], 1);
@@ -148,7 +148,7 @@ fn checkpoints_save_health_in_the_extension_and_read_the_legacy_form() {
 
     // A save holding health cannot be restored where nothing owns it.
     let mut other = raw;
-    other["extensions"]["unknown.thing"] = json!(1);
+    other["extensions"]["unknown.thing"] = json!({"owner":"","version":1,"state":1});
     let other: Checkpoint = serde_json::from_value(other).unwrap();
     let error = format!("{:#}", fresh.restore_checkpoint(&other).unwrap_err());
     assert!(error.contains("unknown.thing"), "{error}");

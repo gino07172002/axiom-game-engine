@@ -1,0 +1,338 @@
+//! Runtime entity lifecycle (engine separation M4, LIFE-01..03): despawn, slot reuse with a
+//! new generation, stale handles, refusal policies, atomic structural batches, and repeated
+//! spawn/despawn leaving no references behind in tags, typed columns, plugin state or the
+//! trigger and interaction systems. None of it creates an authoring revision.
+use axiom_core::{
+    health::{self, HealthColumn},
+    CompiledEntity, World,
+};
+use axiom_official::installed_registry;
+use axiom_runtime::world::{ActionMap, RuntimeEntityId, StructuralOp, WorldRuntime};
+use serde_json::{json, Value};
+
+/// A zone and an interactable at the origin, an authored player, and a `minion` prefab
+/// (tag `player`, health, a typed component pointing at the player).
+fn world() -> World {
+    let mut w: World = serde_json::from_value(json!({
+        "schema_version":2,"id":"lifecycle","title":"Lifecycle",
+        "capabilities":{"core":1,"trigger":1,"interact":1,"behavior":1,"save":1},
+        "systems":["trigger.detect","interact.focus","behavior.execute"],
+        "entities":[
+            {"id":"zone","components":{"core.transform":{"position":[0.0,0.0,0.0]},
+                "trigger.zone":{"shape":"sphere","radius":2.0,"filter":{"tags":["player"]},"on_enter":"in","on_exit":"out"}}},
+            {"id":"npc","components":{"core.transform":{"position":[0.0,0.0,0.0]},
+                "interact.target":{"range":3.0,"event":"talk","interactor":{"tags":["player"]}}}},
+            {"id":"hero","tags":["player"],"components":{"core.transform":{"position":[0.0,0.0,1.0]},
+                "core.health":{"value":100.0,"max":100.0}}},
+            {"id":"minion","tags":["player","minion"],"components":{"core.transform":{"position":[50.0,0.0,0.0]},
+                "core.health":{"value":30.0,"max":30.0},"game.link":{"target":"hero","rank":1}}}
+        ],
+        "resources":{"input.bindings":{"buttons":{"interact":"KeyE"}},"behavior.program":{
+            "variables":{"ins":0,"outs":0},
+            "events":{"in":{"fields":{"trigger":"text","entity":"text"}},"out":{"fields":{"entity":"text"}},
+                "talk":{"fields":{"interactor":"text","target":"text"}}},
+            "rules":[
+                {"id":"in","event":"in","actions":[{"kind":"add","variable":"ins","value":{"kind":"literal","value":1}}]},
+                {"id":"out","event":"out","actions":[{"kind":"add","variable":"outs","value":{"kind":"literal","value":1}}]}
+            ]}}
+    }))
+    .unwrap();
+    w.component_schemas.insert(
+        "game.link".into(),
+        serde_json::from_value(json!({"fields":{"target":{"ty":"entity"},"rank":{"ty":"int"}}}))
+            .unwrap(),
+    );
+    w
+}
+
+fn runtime() -> WorldRuntime {
+    WorldRuntime::new(world(), 1, installed_registry()).unwrap()
+}
+fn minion(r: &WorldRuntime) -> CompiledEntity {
+    r.state.compiled.entities[r.state.compiled.indices["minion"]].clone()
+}
+fn step(r: &mut WorldRuntime) {
+    r.step(&ActionMap::default());
+}
+fn metrics(r: &WorldRuntime, key: &str) -> Value {
+    r.observation().metrics[key].clone()
+}
+fn var(r: &WorldRuntime, name: &str) -> Value {
+    metrics(r, "gameplay")["variables"][name].clone()
+}
+fn hp(r: &WorldRuntime, slot: usize) -> Option<f32> {
+    health::value(r.state.extension::<HealthColumn>(health::KEY), slot)
+}
+fn link_rows(r: &WorldRuntime) -> Vec<usize> {
+    r.state.columns["game.link"].entities.clone()
+}
+
+#[test]
+fn a_stale_handle_never_reaches_the_entity_that_reuses_its_slot() {
+    let mut r = runtime();
+    let rev = r.state.revision;
+    let template = minion(&r);
+    let a = r.state.spawn(&template, "m/a".into(), [0.0; 3]).unwrap();
+    let slot = a.slot as usize;
+    assert_eq!(r.state.resolve(a), Some(slot));
+    assert_eq!(hp(&r, slot), Some(30.0));
+    r.state.despawn(a).unwrap();
+    // Gone at once: handle, ID, tags, health, typed row; the slot is disabled.
+    assert_eq!(r.state.resolve(a), None);
+    assert!(!r.state.compiled.indices.contains_key("m/a"));
+    assert!(r.state.is_retired(slot));
+    assert!(!r.state.compiled.enabled[slot]);
+    assert_eq!(
+        r.state.entities_tagged("minion").count(),
+        1,
+        "only the prefab"
+    );
+    assert_eq!(hp(&r, slot), None);
+    assert!(!link_rows(&r).contains(&slot));
+    // A despawned handle is refused again, and does not touch anything.
+    let error = format!("{:#}", r.state.despawn(a).unwrap_err());
+    assert!(error.contains("stale"), "{error}");
+    // The next spawn reuses the slot under a new generation; the old handle stays dead.
+    let b = r.state.spawn(&template, "m/b".into(), [0.0; 3]).unwrap();
+    assert_eq!(b.slot, a.slot);
+    assert_ne!(b.generation, a.generation);
+    assert_eq!(r.state.resolve(a), None);
+    assert_eq!(r.state.resolve(b), Some(slot));
+    assert!(r.state.despawn(a).is_err());
+    assert_eq!(
+        r.state.resolve(b),
+        Some(slot),
+        "the stale despawn left b alone"
+    );
+    assert_eq!(r.state.compiled.entities[slot].id, "m/b");
+    assert_eq!(hp(&r, slot), Some(30.0));
+    // A reused lower slot keeps typed rows in slot order, with references resolved.
+    let rows = link_rows(&r);
+    assert!(rows.windows(2).all(|w| w[0] < w[1]), "{rows:?}");
+    // No authoring revision for runtime lifecycle.
+    assert_eq!(r.state.revision, rev);
+    // A forged handle (right slot, wrong generation) is refused too.
+    let forged = RuntimeEntityId {
+        slot: b.slot,
+        generation: b.generation + 1000,
+    };
+    assert!(r.state.despawn(forged).is_err());
+}
+
+#[test]
+fn authored_entities_are_refused() {
+    let mut r = runtime();
+    let hero = r.state.ids[r.state.compiled.indices["hero"]];
+    let error = format!("{:#}", r.state.despawn(hero).unwrap_err());
+    assert!(error.contains("authored content"), "{error}");
+    assert!(r.state.compiled.indices.contains_key("hero"));
+}
+
+#[test]
+fn a_refused_batch_changes_nothing() {
+    let mut r = runtime();
+    let template = minion(&r);
+    let a = r.state.spawn(&template, "m/a".into(), [0.0; 3]).unwrap();
+    let before = (
+        r.state.compiled.len(),
+        r.state.live_entities(),
+        r.state.structure(),
+        link_rows(&r),
+    );
+    // The last operation is invalid (duplicate ID): the despawn and first spawn do not apply.
+    let ops = [
+        StructuralOp::Despawn(a),
+        StructuralOp::Spawn {
+            template: &template,
+            id: "m/x".into(),
+            position: [0.0; 3],
+        },
+        StructuralOp::Spawn {
+            template: &template,
+            id: "hero".into(),
+            position: [0.0; 3],
+        },
+    ];
+    let error = format!("{:#}", r.state.apply_structure(&ops).unwrap_err());
+    assert!(error.contains("already in use"), "{error}");
+    assert_eq!(r.state.resolve(a), Some(a.slot as usize));
+    assert!(!r.state.compiled.indices.contains_key("m/x"));
+    let after = (
+        r.state.compiled.len(),
+        r.state.live_entities(),
+        r.state.structure(),
+        link_rows(&r),
+    );
+    assert_eq!(before, after);
+    // Non-finite position, double despawn: refused the same way.
+    for ops in [
+        vec![StructuralOp::Spawn {
+            template: &template,
+            id: "m/nan".into(),
+            position: [f32::NAN, 0.0, 0.0],
+        }],
+        vec![StructuralOp::Despawn(a), StructuralOp::Despawn(a)],
+    ] {
+        assert!(r.state.apply_structure(&ops).is_err());
+        assert_eq!(r.state.resolve(a), Some(a.slot as usize));
+    }
+    // A valid batch may free an ID and reuse it at once.
+    let out = r
+        .state
+        .apply_structure(&[
+            StructuralOp::Despawn(a),
+            StructuralOp::Spawn {
+                template: &template,
+                id: "m/a".into(),
+                position: [1.0, 0.0, 0.0],
+            },
+        ])
+        .unwrap();
+    let again = out[1].unwrap();
+    assert_eq!(out[0], None);
+    assert_eq!(again.slot, a.slot);
+    assert_eq!(r.state.resolve(a), None);
+    assert_eq!(r.state.compiled.indices["m/a"], again.slot as usize);
+}
+
+#[test]
+fn spawn_despawn_cycles_leave_no_references_or_slot_leaks() {
+    let mut r = runtime();
+    let template = minion(&r);
+    let authored = r.state.compiled.len();
+    step(&mut r);
+    let mut live: Vec<RuntimeEntityId> = vec![];
+    for cycle in 0..200u32 {
+        // Grow to 8, inside the zone and in interaction range, then shrink to 0.
+        let id = format!("m/{cycle}");
+        let pos = [0.0, 0.0, (cycle % 3) as f32 * 0.5];
+        live.push(r.state.spawn(&template, id, pos).unwrap());
+        step(&mut r);
+        if live.len() == 8 || cycle == 199 {
+            let ops: Vec<_> = live.drain(..).map(StructuralOp::Despawn).collect();
+            r.state.apply_structure(&ops).unwrap();
+            step(&mut r);
+        }
+    }
+    // Bounded: at most 8 runtime slots ever existed, all free again.
+    assert!(
+        r.state.compiled.len() <= authored + 8,
+        "{}",
+        r.state.compiled.len()
+    );
+    assert_eq!(r.state.live_entities(), authored);
+    assert_eq!(r.state.compiled.indices.len(), authored);
+    let tagged: Vec<_> = r.state.entities_tagged("player").collect();
+    assert_eq!(tagged, ["hero", "minion"]);
+    for slot in authored..r.state.compiled.len() {
+        assert!(r.state.is_retired(slot));
+        assert_eq!(hp(&r, slot), None);
+        assert!(r.state.transforms[slot].is_none());
+    }
+    assert_eq!(link_rows(&r), vec![r.state.compiled.indices["minion"]]);
+    assert_eq!(
+        r.state
+            .extension::<HealthColumn>(health::KEY)
+            .unwrap()
+            .len(),
+        r.state.compiled.len()
+    );
+    // Trigger and interaction systems hold only the authored candidates now.
+    let trigger = metrics(&r, "trigger");
+    assert!(trigger["halted"].is_null(), "{trigger}");
+    assert_eq!(trigger["inside"]["zone"], json!(["hero"]), "{trigger}");
+    let interact = metrics(&r, "interact");
+    assert!(interact["halted"].is_null(), "{interact}");
+    let focus = interact["focus"].as_object().unwrap();
+    assert!(focus.keys().all(|k| !k.starts_with("m/")), "{interact}");
+    // Spawned minions entered the zone (events) and left it silently when despawned.
+    assert!(var(&r, "ins").as_i64().unwrap() > 1);
+    step(&mut r);
+}
+
+#[test]
+fn reused_slots_are_rescanned_by_systems_that_refuse_spawned_components() {
+    let mut r = runtime();
+    let template = minion(&r);
+    let a = r.state.spawn(&template, "m/a".into(), [9.0; 3]).unwrap();
+    step(&mut r);
+    r.state.despawn(a).unwrap();
+    // The interactable prefab spawned into the reused slot: interaction halts explicitly
+    // (an append-only scan would have missed the reused slot).
+    let npc = r.state.compiled.entities[r.state.compiled.indices["npc"]].clone();
+    let b = r.state.spawn(&npc, "npc/2".into(), [9.0; 3]).unwrap();
+    assert_eq!(b.slot, a.slot);
+    step(&mut r);
+    let halted = metrics(&r, "interact")["halted"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(halted.contains("npc/2"), "{halted}");
+}
+
+#[test]
+fn hot_reload_after_despawns_keeps_authored_state_and_drops_free_slots() {
+    let mut r = runtime();
+    let template = minion(&r);
+    let a = r.state.spawn(&template, "m/a".into(), [0.0; 3]).unwrap();
+    let b = r.state.spawn(&template, "m/b".into(), [0.0; 3]).unwrap();
+    step(&mut r);
+    r.state.despawn(a).unwrap();
+    step(&mut r);
+    let hero = r.state.compiled.indices["hero"];
+    r.state
+        .extension_mut::<HealthColumn>(health::KEY)
+        .unwrap()
+        .set(hero, 60.0);
+    let mut edited = world();
+    edited.title = "Lifecycle (edited)".into();
+    r.reconcile(edited, 2).unwrap();
+    // Runtime-spawned entities do not survive a reload of authored content; authored
+    // simulation state does.
+    assert_eq!(
+        r.state.compiled.len(),
+        r.state.compiled.source.entities.len()
+    );
+    assert_eq!(r.state.resolve(a), None);
+    assert_eq!(r.state.resolve(b), None);
+    assert_eq!(hp(&r, r.state.compiled.indices["hero"]), Some(60.0));
+    step(&mut r);
+    let trigger = metrics(&r, "trigger");
+    assert!(trigger["halted"].is_null(), "{trigger}");
+}
+
+#[test]
+fn the_population_budget_refuses_whole_batches_and_counts_free_slots() {
+    let mut r = runtime();
+    let template = minion(&r);
+    let authored = r.state.compiled.len();
+    let spawn = |n: usize, from: usize| -> Vec<StructuralOp<'_>> {
+        (from..from + n)
+            .map(|i| StructuralOp::Spawn {
+                template: &template,
+                id: format!("m/{i}"),
+                position: [0.0; 3],
+            })
+            .collect()
+    };
+    let room = axiom_core::MAX_ENTITIES - authored;
+    // One over the budget: nothing is spawned.
+    let error = format!(
+        "{:#}",
+        r.state.apply_structure(&spawn(room + 1, 0)).unwrap_err()
+    );
+    assert!(error.contains("population budget"), "{error}");
+    assert_eq!(r.state.compiled.len(), authored);
+    assert_eq!(r.state.compiled.indices.len(), authored);
+    // Exactly the budget fits; then even one more is refused.
+    let handles = r.state.apply_structure(&spawn(room, 0)).unwrap();
+    assert_eq!(r.state.live_entities(), axiom_core::MAX_ENTITIES);
+    assert!(r.state.spawn(&template, "late".into(), [0.0; 3]).is_err());
+    // A despawn frees room for exactly one spawn, in the same slot.
+    let first = handles[0].unwrap();
+    r.state.despawn(first).unwrap();
+    let late = r.state.spawn(&template, "late".into(), [0.0; 3]).unwrap();
+    assert_eq!(late.slot, first.slot);
+    assert_eq!(r.state.compiled.len(), axiom_core::MAX_ENTITIES);
+    step(&mut r);
+}

@@ -103,7 +103,7 @@ pub struct TweenSystem {
     /// per player).
     queue: VecDeque<(usize, usize)>,
     emitted: u64,
-    scanned: usize,
+    slots: crate::world::SlotTracker,
     /// Set when an unsupported runtime spawn appears; the system stops and observe says why.
     halted: Option<String>,
     fault: Option<String>,
@@ -220,7 +220,7 @@ impl TweenSystem {
             events: vec![],
             queue: VecDeque::new(),
             emitted: 0,
-            scanned: compiled.len(),
+            slots: crate::world::SlotTracker::new(state),
             halted: None,
             fault: None,
         };
@@ -604,19 +604,16 @@ impl RuntimeSystem for TweenSystem {
         if self.halted.is_some() {
             return;
         }
-        let len = state.compiled.len();
-        if len > self.scanned {
-            if let Some(e) = state.compiled.entities[self.scanned..]
-                .iter()
-                .find(|e| e.tween.is_some())
-            {
-                self.halted = Some(format!(
-                    "runtime-spawned entity {} has tween.clips; spawned tweens are not supported (author them instead)",
-                    e.id
-                ));
-                return;
-            }
-            self.scanned = len;
+        if let Some(e) = self
+            .slots
+            .first_spawned(state, |e| e.tween.is_some())
+            .map(|slot| &state.compiled.entities[slot])
+        {
+            self.halted = Some(format!(
+                "runtime-spawned entity {} has tween.clips; spawned tweens are not supported (author them instead)",
+                e.id
+            ));
+            return;
         }
         for p in 0..self.players.len() {
             let player = &mut self.players[p];

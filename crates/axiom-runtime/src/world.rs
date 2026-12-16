@@ -165,6 +165,12 @@ pub struct RuntimeState {
     pub contexts: Option<crate::input::Contexts>,
     /// Plugin-owned simulation state by extension key (`RuntimeRegistry::extension`).
     pub(crate) extensions: crate::extension::Extensions,
+    /// Extension spawn/despawn hooks (copied from the registry when the world is built).
+    pub(crate) slot_hooks: Vec<SlotHooks>,
+    /// Slots of despawned entities, reused by the next spawns (last freed first).
+    free_slots: Vec<usize>,
+    /// Bumped by every spawn and despawn.
+    structure: u64,
     /// Entities dynamically disabled via `core.set_enabled` (preserved across `sync_scenes`).
     pub disabled_entities: BTreeSet<String>,
     control_suppression: Vec<u8>,
@@ -407,66 +413,170 @@ impl RuntimeState {
     pub fn random_f32(&mut self) -> f32 {
         (self.random_u64() >> 40) as f32 / (1u64 << 24) as f32
     }
+    /// Spawns a copy of `template` as `id` at `position` (a one-operation structural batch).
     pub fn spawn(
         &mut self,
         template: &CompiledEntity,
         id: String,
         position: [f32; 3],
     ) -> Result<RuntimeEntityId> {
-        valid_id(&id)?;
+        let [spawned] = self.apply_structure(&[StructuralOp::Spawn {
+            template,
+            id,
+            position,
+        }])?[..] else {
+            unreachable!("one operation, one result")
+        };
+        Ok(spawned.expect("a spawn returns its handle"))
+    }
+    /// Removes a runtime-spawned entity (a one-operation structural batch). Its handle and ID
+    /// stop resolving at once; the slot keeps no ID, tags, components, typed-column rows or
+    /// plugin state, stays disabled until a later spawn reuses it, and that spawn gets a new
+    /// generation, so the stale handle never reaches the new entity. Authored entities are
+    /// refused (disable them, or remove them from the content), as are entities others are
+    /// parented to (no cascade: despawn the children first, or in the same batch).
+    pub fn despawn(&mut self, handle: RuntimeEntityId) -> Result<()> {
+        self.apply_structure(&[StructuralOp::Despawn(handle)])
+            .map(drop)
+    }
+    /// Applies structural changes atomically (engine separation M4, LIFE-02): every operation
+    /// is validated against the batch as a whole (handles, IDs, budgets, component values)
+    /// before the first one is applied, so a refused batch changes nothing. Despawns apply
+    /// before spawns (a batch may free a slot or an ID and reuse it). Returns, per operation,
+    /// the handle of the entity a spawn created. Never creates an authoring revision.
+    pub fn apply_structure(
+        &mut self,
+        ops: &[StructuralOp<'_>],
+    ) -> Result<Vec<Option<RuntimeEntityId>>> {
         ensure!(
-            !self.compiled.indices.contains_key(&id) && self.compiled.len() < MAX_ENTITIES,
-            "runtime entity ID or population budget exceeded"
+            ops.len() <= MAX_STRUCTURAL_OPS,
+            "structural batch too large ({} > {MAX_STRUCTURAL_OPS})",
+            ops.len()
         );
-        ensure!(
-            position.iter().all(|p| p.is_finite()),
-            "non-finite spawn position"
-        );
-        // Health belongs to the plugin that owns `core.health` (its extension column).
-        let health = axiom_core::health::Health::of(&template.components)?;
-        ensure!(
-            health.is_none() || self.has_extension(axiom_core::health::KEY),
-            "spawned entity {id} has core.health but no installed plugin owns health"
-        );
-        let instances = self
-            .compiled
-            .entities
-            .iter()
-            .filter_map(|e| e.mesh.as_ref())
-            .map(|m| m.parts.len())
-            .sum::<usize>()
-            + template.mesh.as_ref().map_or(0, |m| m.parts.len());
+        let authored = self.compiled.source.entities.len();
+        let mut freed = BTreeSet::new();
+        for op in ops {
+            if let StructuralOp::Despawn(handle) = op {
+                let slot = self
+                    .resolve(*handle)
+                    .context("stale or unknown entity handle")?;
+                let id = &self.compiled.entities[slot].id;
+                ensure!(
+                    slot >= authored,
+                    "{id} is authored content; disable it or remove it from the content instead of despawning it"
+                );
+                ensure!(freed.insert(slot), "{id} is despawned twice in one batch");
+            }
+        }
+        for (child, parent) in self.compiled.parents.iter().enumerate() {
+            if let Some(parent) = parent.filter(|p| freed.contains(p)) {
+                ensure!(
+                    freed.contains(&child),
+                    "{} has children; despawn them first or in the same batch",
+                    self.compiled.entities[parent].id
+                );
+            }
+        }
+        let parts = |e: &CompiledEntity| e.mesh.as_ref().map_or(0, |m| m.parts.len());
+        let active = |e: &CompiledEntity| usize::from(e.camera.as_ref().is_some_and(|c| c.active));
+        let mut instances: usize = self.compiled.entities.iter().map(parts).sum::<usize>()
+            - freed
+                .iter()
+                .map(|&s| parts(&self.compiled.entities[s]))
+                .sum::<usize>();
+        let mut cameras: usize = self.compiled.entities.iter().map(active).sum::<usize>()
+            - freed
+                .iter()
+                .map(|&s| active(&self.compiled.entities[s]))
+                .sum::<usize>();
+        let mut ids = BTreeSet::new();
+        let mut spawns = 0usize;
+        for op in ops {
+            let StructuralOp::Spawn {
+                template,
+                id,
+                position,
+            } = op
+            else {
+                continue;
+            };
+            valid_id(id)?;
+            let taken = self
+                .compiled
+                .indices
+                .get(id)
+                .is_some_and(|slot| !freed.contains(slot));
+            ensure!(
+                !taken && ids.insert(id.as_str()),
+                "runtime entity ID {id} is already in use"
+            );
+            ensure!(
+                position.iter().all(|p| p.is_finite()),
+                "non-finite spawn position"
+            );
+            if let Some(t) = &template.transform {
+                let mut t = t.clone();
+                t.position = *position;
+                t.validate()?;
+            }
+            for (name, schema) in &self.compiled.source.component_schemas {
+                if let Some(value) = template.components.get(name) {
+                    ComponentTable::new(schema).push(0, schema, value, &self.compiled.indices)?;
+                }
+            }
+            spawns += 1;
+            instances += parts(template);
+            cameras += active(template);
+        }
+        let room =
+            self.free_slots.len() + freed.len() + MAX_ENTITIES.saturating_sub(self.compiled.len());
+        ensure!(spawns <= room, "runtime entity population budget exceeded");
         ensure!(
             instances <= MAX_INSTANCES,
             "runtime instance budget exceeded"
         );
-        ensure!(
-            self.compiled
-                .entities
-                .iter()
-                .filter(|e| e.camera.as_ref().is_some_and(|c| c.active))
-                .count()
-                + usize::from(template.camera.as_ref().is_some_and(|c| c.active))
-                <= MAX_CAMERAS,
-            "runtime camera budget exceeded"
-        );
-        let slot = self.compiled.len();
-        let mut indices = self.compiled.indices.clone();
-        indices.insert(id.clone(), slot);
-        let mut columns = self.columns.clone();
+        ensure!(cameras <= MAX_CAMERAS, "runtime camera budget exceeded");
+        // Validated: from here on nothing is refused.
+        for op in ops {
+            if let StructuralOp::Despawn(handle) = op {
+                self.retire(handle.slot as usize);
+            }
+        }
+        let mut out = Vec::with_capacity(ops.len());
+        for op in ops {
+            out.push(match op {
+                StructuralOp::Despawn(_) => None,
+                StructuralOp::Spawn {
+                    template,
+                    id,
+                    position,
+                } => Some(self.place(template, id.clone(), *position)?),
+            });
+        }
+        Ok(out)
+    }
+    /// Fills a free slot (or a new one) with a validated spawn.
+    fn place(
+        &mut self,
+        template: &CompiledEntity,
+        id: String,
+        position: [f32; 3],
+    ) -> Result<RuntimeEntityId> {
+        let slot = self.free_slots.pop().unwrap_or(self.compiled.len());
+        let fresh = slot == self.compiled.len();
+        self.compiled.indices.insert(id.clone(), slot);
         for (name, schema) in &self.compiled.source.component_schemas {
             if let Some(value) = template.components.get(name) {
-                columns
+                self.columns
                     .entry(name.clone())
                     .or_insert_with(|| ComponentTable::new(schema))
-                    .push(slot, schema, value, &indices)?;
+                    .push(slot, schema, value, &self.compiled.indices)?;
             }
         }
         let mut entity = template.clone();
-        entity.id = id.clone();
+        entity.id = id;
         if let Some(t) = &mut entity.transform {
             t.position = position;
-            t.validate()?;
             entity
                 .components
                 .insert("core.transform".into(), serde_json::to_value(&*t)?);
@@ -476,23 +586,66 @@ impl RuntimeState {
             generation: self.next_generation,
         };
         self.next_generation += 1;
-        self.transforms.push(entity.transform.clone());
-        if let Some(column) =
-            self.extension_mut::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
-        {
-            column.push(health);
+        self.structure += 1;
+        if fresh {
+            self.transforms.push(entity.transform.clone());
+            self.ids.push(runtime_id);
+            // By name: the template may come from another compilation with other tag ids.
+            self.compiled.tag_index.push(&entity.tags);
+            self.compiled.entities.push(entity);
+            self.compiled.parents.push(None);
+            self.compiled.transform_order.push(slot);
+            self.compiled.enabled.push(true);
+            self.control_suppression.push(0);
+        } else {
+            self.transforms[slot] = entity.transform.clone();
+            self.ids[slot] = runtime_id;
+            self.compiled.tag_index.assign(slot, &entity.tags);
+            self.compiled.entities[slot] = entity;
+            self.compiled.enabled[slot] = true;
         }
-        self.ids.push(runtime_id);
-        // By name: the template may come from another compilation with other tag ids.
-        self.compiled.tag_index.push(&entity.tags);
-        self.compiled.entities.push(entity);
-        self.compiled.indices = indices;
-        self.compiled.parents.push(None);
-        self.compiled.transform_order.push(slot);
-        self.compiled.enabled.push(true);
-        self.control_suppression.push(0);
-        self.columns = columns;
+        // Plugin-owned per-slot state (e.g. health) follows the entity.
+        for hooks in self.slot_hooks.clone() {
+            if let Some(spawned) = hooks.spawned {
+                spawned(self, slot);
+            }
+        }
         Ok(runtime_id)
+    }
+    /// Empties a validated despawn's slot and frees it for reuse.
+    fn retire(&mut self, slot: usize) {
+        let id = std::mem::take(&mut self.compiled.entities[slot].id);
+        self.compiled.indices.remove(&id);
+        self.disabled_entities.remove(&id);
+        self.compiled.entities[slot] = CompiledEntity::default();
+        self.compiled.tag_index.clear(slot);
+        self.compiled.enabled[slot] = false;
+        self.transforms[slot] = None;
+        self.control_suppression[slot] = 0;
+        self.ids[slot].generation = self.next_generation;
+        self.next_generation += 1;
+        self.structure += 1;
+        for table in self.columns.values_mut() {
+            table.remove_slot(slot);
+        }
+        for hooks in self.slot_hooks.clone() {
+            if let Some(despawned) = hooks.despawned {
+                despawned(self, slot);
+            }
+        }
+        self.free_slots.push(slot);
+    }
+    /// Whether `slot` is free: its entity was despawned and no spawn reused it yet.
+    pub fn is_retired(&self, slot: usize) -> bool {
+        self.compiled.entities[slot].id.is_empty()
+    }
+    /// Live entities (slots minus free ones).
+    pub fn live_entities(&self) -> usize {
+        self.compiled.len() - self.free_slots.len()
+    }
+    /// Changes whenever an entity is spawned or despawned (see `SlotTracker`).
+    pub fn structure(&self) -> u64 {
+        self.structure
     }
     /// Entity handles start at generation `first_generation` (1 for a new runtime).
     fn new(compiled: CompiledWorld, registry: Registry, first_generation: u64) -> Self {
@@ -527,6 +680,9 @@ impl RuntimeState {
             events,
             contexts: None,
             extensions: Default::default(),
+            slot_hooks: Vec::new(),
+            free_slots: Vec::new(),
+            structure: 0,
             disabled_entities: BTreeSet::new(),
             control_suppression: vec![0; compiled.len()],
             scene_active_override: None,
@@ -535,7 +691,8 @@ impl RuntimeState {
         }
     }
     pub fn resolve(&self, id: RuntimeEntityId) -> Option<usize> {
-        self.ids.iter().position(|&v| v == id)
+        let slot = id.slot as usize;
+        (self.ids.get(slot) == Some(&id)).then_some(slot)
     }
     pub fn matrices(&self) -> Vec<Mat4> {
         compose_matrices(&self.compiled, self.transforms.len(), |i| {
@@ -651,6 +808,11 @@ impl RuntimeState {
                     self.compiled.enabled[i] = false;
                 }
             }
+            for (slot, e) in self.compiled.entities.iter().enumerate() {
+                if e.id.is_empty() {
+                    self.compiled.enabled[slot] = false;
+                }
+            }
         }
     }
 }
@@ -703,6 +865,19 @@ pub trait RuntimeSystem: Any + Send {
     /// Simulation state this system stores in checkpoints (`Checkpoint.systems`), if any.
     fn save_state(&self, _state: &RuntimeState) -> Option<Result<Value>> {
         None
+    }
+    /// Version of the form `save_state` writes (`Checkpoint.system_versions`). Bump it when
+    /// that form changes, and convert the older forms in `migrate_state`.
+    fn state_version(&self) -> u32 {
+        1
+    }
+    /// Converts state saved by an older `state_version` into the current form (refused by
+    /// default: nothing is loaded half-understood).
+    fn migrate_state(&self, version: u32, _saved: &Value) -> Result<Value> {
+        anyhow::bail!(
+            "saved state version {version} cannot be read (current {})",
+            self.state_version()
+        )
     }
     /// Restores what `save_state` stored, into this freshly built system (before `restored`).
     fn load_state(&mut self, _state: &mut RuntimeState, _value: &Value) -> Result<()> {
@@ -821,6 +996,87 @@ impl RuntimeSystem for MotionSystem {
             }
         }
     }
+}
+/// Most structural operations in one `RuntimeState::apply_structure` batch.
+pub const MAX_STRUCTURAL_OPS: usize = 4096;
+/// One structural change of a `RuntimeState::apply_structure` batch.
+pub enum StructuralOp<'a> {
+    Spawn {
+        template: &'a CompiledEntity,
+        id: String,
+        position: [f32; 3],
+    },
+    Despawn(RuntimeEntityId),
+}
+/// Follows entity slots for a system that keeps per-slot state: reports slots whose entity
+/// changed (spawned, despawned, or despawned and reused) since the last `update`, in slot
+/// order. Constant time while nothing was spawned or despawned.
+#[derive(Clone, Debug, Default)]
+pub struct SlotTracker {
+    generations: Vec<u64>,
+    structure: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotChange {
+    /// The entity the slot held is gone (forget it); a `Spawned` for the same slot may follow.
+    Despawned(usize),
+    /// A new entity holds the slot.
+    Spawned(usize),
+}
+impl SlotTracker {
+    /// Every current slot counts as seen.
+    pub fn new(state: &RuntimeState) -> Self {
+        Self {
+            generations: state.ids.iter().map(|id| id.generation).collect(),
+            structure: state.structure,
+        }
+    }
+    pub fn pending(&self, state: &RuntimeState) -> bool {
+        self.structure != state.structure
+    }
+    /// Marks every change seen and returns the first newly spawned slot whose entity
+    /// matches `pred` (systems that refuse spawned entities with their component).
+    pub fn first_spawned(
+        &mut self,
+        state: &RuntimeState,
+        pred: impl Fn(&CompiledEntity) -> bool,
+    ) -> Option<usize> {
+        let mut found = None;
+        self.update(state, |change| {
+            if let SlotChange::Spawned(slot) = change {
+                if found.is_none() && pred(&state.compiled.entities[slot]) {
+                    found = Some(slot);
+                }
+            }
+        });
+        found
+    }
+    /// Calls `f` for each change since the last update and marks it seen.
+    pub fn update(&mut self, state: &RuntimeState, mut f: impl FnMut(SlotChange)) {
+        if !self.pending(state) {
+            return;
+        }
+        for (slot, id) in state.ids.iter().enumerate() {
+            match self.generations.get(slot).copied() {
+                Some(seen) if seen == id.generation => continue,
+                Some(_) => {
+                    f(SlotChange::Despawned(slot));
+                    self.generations[slot] = id.generation;
+                }
+                None => self.generations.push(id.generation),
+            }
+            if !state.is_retired(slot) {
+                f(SlotChange::Spawned(slot));
+            }
+        }
+        self.structure = state.structure;
+    }
+}
+/// An extension's spawn/despawn hooks, kept in the state so `spawn`/`despawn` reach them.
+#[derive(Clone, Copy)]
+pub(crate) struct SlotHooks {
+    spawned: Option<crate::extension::ExtensionSlotHook>,
+    despawned: Option<crate::extension::ExtensionSlotHook>,
 }
 #[derive(Clone)]
 pub struct RuntimeRegistry {
@@ -1080,6 +1336,12 @@ impl RuntimeRegistry {
             .as_array_mut()
             .expect("plugins topic order")
             .push(id.into());
+        // Saved state envelopes name the plugin that owns each extension.
+        for (key, spec) in &mut added.extensions {
+            if !self.extensions.contains_key(key) {
+                spec.owner = id.to_owned();
+            }
+        }
         added.plugins.push(id.to_owned());
         added
             .plugin_versions
@@ -2389,32 +2651,64 @@ impl WorldRuntime {
         Ok(())
     }
     /// State of every system that stores some (`RuntimeSystem::save_state`).
-    pub(crate) fn save_system_states(&self) -> Result<BTreeMap<String, Value>> {
+    /// Saved system states and the version of each (`RuntimeSystem::state_version`).
+    pub(crate) fn save_system_states(
+        &self,
+    ) -> Result<(BTreeMap<String, Value>, BTreeMap<String, u32>)> {
         let mut out = BTreeMap::new();
+        let mut versions = BTreeMap::new();
         for (id, s) in &self.systems {
             if let Some(v) = s.save_state(&self.state) {
                 out.insert(
                     id.clone(),
                     v.map_err(|e| anyhow::anyhow!("system {id}: {e:#}"))?,
                 );
+                versions.insert(id.clone(), s.state_version());
             }
         }
-        Ok(out)
+        Ok((out, versions))
     }
     /// Loads saved system states; a system that stores state must find it and every saved
     /// entry must belong to a running system (nothing is dropped silently).
-    pub(crate) fn load_system_states(&mut self, saved: &BTreeMap<String, Value>) -> Result<()> {
+    /// Versions absent from `versions` are 1 (saves written before state was versioned).
+    pub(crate) fn load_system_states(
+        &mut self,
+        saved: &BTreeMap<String, Value>,
+        versions: &BTreeMap<String, u32>,
+    ) -> Result<()> {
         for id in saved.keys() {
             ensure!(
                 self.systems.iter().any(|(s, _)| s == id),
                 "checkpoint holds state of system {id}, which this world does not run"
             );
         }
+        for id in versions.keys() {
+            ensure!(
+                saved.contains_key(id),
+                "checkpoint versions state of system {id} but holds none"
+            );
+        }
         for (id, s) in &mut self.systems {
             match saved.get(id.as_str()) {
-                Some(v) => s
-                    .load_state(&mut self.state, v)
-                    .map_err(|e| anyhow::anyhow!("system {id}: {e:#}"))?,
+                Some(v) => {
+                    let version = versions.get(id.as_str()).copied().unwrap_or(1);
+                    let current = s.state_version();
+                    ensure!(
+                        (1..=current).contains(&version),
+                        "system {id}: saved state version {version} is not readable by this build (current {current})"
+                    );
+                    let migrated;
+                    let v = if version < current {
+                        migrated = s
+                            .migrate_state(version, v)
+                            .map_err(|e| anyhow::anyhow!("system {id}: {e:#}"))?;
+                        &migrated
+                    } else {
+                        v
+                    };
+                    s.load_state(&mut self.state, v)
+                        .map_err(|e| anyhow::anyhow!("system {id}: {e:#}"))?
+                }
                 None if s.save_state(&self.state).is_some() => anyhow::bail!(
                     "checkpoint lacks the state of system {id} (saved before it supported checkpoints)"
                 ),
@@ -2511,6 +2805,12 @@ impl WorldRuntime {
         for (key, spec) in &registry.extensions {
             if let Some(extension) = (spec.create)(&state)? {
                 state.extensions.insert(key, extension);
+            }
+            if spec.spawned.is_some() || spec.despawned.is_some() {
+                state.slot_hooks.push(SlotHooks {
+                    spawned: spec.spawned,
+                    despawned: spec.despawned,
+                });
             }
         }
         state.revision = rev;

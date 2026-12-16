@@ -4,7 +4,7 @@
 //! step computes the world pivot of every enabled candidate once and bins it into a hashed
 //! XZ grid (counting sort into preallocated arrays, `CELL` meters per cell). Each enabled
 //! zone then tests only the candidates in the cells its bounding sphere overlaps: per step
-//! O(candidates + buckets + Σ zones × nearby candidates). A zone whose bounds span more than
+//! O(candidates + buckets + ﾎ｣ zones ﾃ・nearby candidates). A zone whose bounds span more than
 //! `MAX_QUERY_CELLS` cells falls back to testing all of its filter's candidates; the worst
 //! case is bounded by `MAX_TRIGGER_PAIRS` (sum over zones of filter candidates). Occupants are kept as sorted slot vectors; the next set is built in
 //! a reused scratch vector and swapped in, so a steady step does not allocate. Events are
@@ -116,8 +116,8 @@ pub struct TriggerSystem {
     names: Vec<String>,
     /// World pivot per entity slot (only candidate slots are kept current).
     pivots: Vec<Vec3>,
-    /// Entity slots already matched against the filters (runtime spawns append).
-    scanned: usize,
+    /// Entity slots already matched against the filters (runtime spawns and despawns).
+    slots: SlotTracker,
     pairs: usize,
     next: Vec<u32>,
     /// Hashed XZ grid of enabled candidates: bucket b holds `grid_items[start[b]..start[b+1]]`.
@@ -170,7 +170,7 @@ impl TriggerSystem {
             union: vec![],
             names: vec![],
             pivots: vec![],
-            scanned: 0,
+            slots: SlotTracker::new(state),
             pairs: 0,
             grid_start: vec![],
             grid_cursor: vec![],
@@ -274,7 +274,8 @@ impl TriggerSystem {
         Ok(system)
     }
 
-    /// Matches entity slots added since the last scan (all of them on construction).
+    /// Matches entity slots spawned since the last scan (all of them on construction) and
+    /// forgets despawned ones.
     fn scan(&mut self, state: &RuntimeState, initial: bool) {
         let len = state.compiled.len();
         for f in &mut self.filters {
@@ -286,7 +287,20 @@ impl TriggerSystem {
             .iter()
             .map(|f| state.compiled.tag_index.resolve(&f.def.tags))
             .collect();
-        for slot in self.scanned..len {
+        let mut added = Vec::new();
+        if initial {
+            added.extend(0..len);
+        } else {
+            let mut gone = Vec::new();
+            self.slots.update(state, |change| match change {
+                SlotChange::Despawned(slot) => gone.push(slot as u32),
+                SlotChange::Spawned(slot) => added.push(slot),
+            });
+            for slot in gone {
+                self.forget(slot);
+            }
+        }
+        for slot in added {
             let e = &state.compiled.entities[slot];
             if !initial && e.trigger.is_some() {
                 self.halted = Some(format!(
@@ -304,17 +318,19 @@ impl TriggerSystem {
                 if f.def
                     .matches_interned(required.as_ref(), tags, |c| e.components.contains_key(c))
                 {
-                    f.slots.push(slot as u32);
+                    // Ascending: a spawn may reuse a lower slot.
+                    let at = f.slots.partition_point(|&s| s < slot as u32);
+                    f.slots.insert(at, slot as u32);
                     f.member[slot / 64] |= 1 << (slot % 64);
                     any = true;
                 }
             }
             if any {
-                self.union.push(slot as u32);
-                self.names.push(e.id.clone());
+                let at = self.union.partition_point(|&s| s < slot as u32);
+                self.union.insert(at, slot as u32);
+                self.names.insert(at, e.id.clone());
             }
         }
-        self.scanned = len;
         self.pivots.resize(len, Vec3::ZERO);
         let buckets = (self.union.len() * 2).next_power_of_two().clamp(64, 8192);
         self.grid_start.resize(buckets + 1, 0);
@@ -331,6 +347,30 @@ impl TriggerSystem {
                 self.pairs
             ));
         }
+    }
+
+    /// Drops a despawned entity: it leaves every zone without an exit event (it no longer
+    /// exists to be named by one) and its recent changes are forgotten.
+    fn forget(&mut self, slot: u32) {
+        let (word, bit) = (slot as usize / 64, 1u64 << (slot % 64));
+        for f in &mut self.filters {
+            if let Ok(i) = f.slots.binary_search(&slot) {
+                f.slots.remove(i);
+            }
+            if let Some(w) = f.member.get_mut(word) {
+                *w &= !bit;
+            }
+        }
+        if let Ok(i) = self.union.binary_search(&slot) {
+            self.union.remove(i);
+            self.names.remove(i);
+        }
+        for zone in &mut self.zones {
+            if let Ok(i) = zone.inside.binary_search(&slot) {
+                zone.inside.remove(i);
+            }
+        }
+        self.recent.retain(|c| c.slot != slot);
     }
 
     fn name(&self, slot: u32) -> &str {
@@ -477,7 +517,7 @@ impl RuntimeSystem for TriggerSystem {
         if self.halted.is_some() {
             return;
         }
-        if state.compiled.len() > self.scanned {
+        if self.slots.pending(state) {
             self.scan(state, false);
             if self.halted.is_some() {
                 return;

@@ -157,3 +157,30 @@
 
 - ADR-SEP-04 原本寫「`save_version` 2 reader 與 v1 並存」。實作改成不升版、加選用欄位,理由是 codebase 既有慣例,而且舊 reader 讀不到新欄位時本來就會拒絕(`deny_unknown_fields`),不會默默丟資料。
 - `Health` 型別和 `HealthColumn` 放在 `axiom-core`(純資料),讓 runtime 的 FSM/interact 與各外掛不必依賴 stats 外掛 crate 就能讀寫;擁有權(schema 註冊、生命週期、checkpoint)在外掛。
+
+## M4 執行期生命週期與存檔契約(ADR-SEP-05,LIFE-01..03、SAVE-01..04)
+
+**做了什麼**
+
+- **Despawn 與 slot 重用**(`RuntimeState::despawn`、`apply_structure`):只能移除 runtime spawn 的 entity。authored entity 一律拒絕(請停用或從內容刪除);有子節點的 entity 不會 cascade,子節點要先刪或同批刪。被移除的 slot 會清空 ID、tags、components、typed column row、transform 與控制旗標,並停用(`sync_scenes` 不會再把它打開)。之後的 spawn 優先重用最後釋放的 slot,並拿新的 generation,所以舊 handle 永遠解析不到新 entity。`resolve` 改成 O(1):以 handle 的 slot 直接比對 generation。
+- **原子結構批次**(`StructuralOp::{Spawn, Despawn}`):整批先驗證(handle、重複、authored、子節點、ID 衝突、非有限座標、transform、component 值、entity/instance/camera 預算),全部通過才開始套用;任何一項失敗,整批都不生效。同一批內先 despawn 後 spawn,所以可以釋放一個 ID 再立刻重用。`spawn`/`despawn` 就是只有一個操作的批次。批次不會產生 authoring revision,也和 runtime command batch 的部分提交語意分開。
+- **索引一致**:`TagIndex::assign`/`clear`;`ComponentTable::remove_slot`(也把指向被移除 entity 的 entity 欄位設為 None);`push` 依 slot 順序插入 row,而且先解析值再改 column,值無效時 table 不變。
+- **通用 slot 追蹤**(`world::SlotTracker`、`SlotChange`):system 用來取代只會往後掃的 `scanned` 計數器。沒有 spawn/despawn 時為 O(1)(`RuntimeState::structure` 計數);有變化時回報 `Despawned(slot)`/`Spawned(slot)`,包含「刪除後被重用」。trigger 與 interact 會遺忘被刪除的候選者:被刪除的 entity 靜默離開 zone,不發 exit 事件(它已經不存在,事件無法指名它),也會清掉它在 `recent` 的紀錄。camera rig、nav agent、path follow、spatial audio、tween、physics 原本就拒絕 spawn 出來的對應元件;現在連重用的 slot 也會檢查,原本只往後掃的做法會漏掉。
+- **Extension 生命週期 hook**:`ExtensionSpec::spawned`/`despawned`,由 `spawn`/`despawn` 呼叫。stats 外掛用它們維護血量 column,取代 M3c 在 `spawn` 裡的血量特例。
+- **存檔 envelope**(SAVE-01):
+  - Extension 的存檔狀態改成 `{owner, version, state}`(`checkpoint::ExtensionEnvelope`):owner 是註冊它的外掛(`try_add` 自動記錄),version 來自 `ExtensionCheckpoint::Saved { version, save, load }`,`load` 會收到存檔時的版本。
+  - 新增 `ExtensionCheckpoint::Transient`:這類狀態不存,還原時沿用外掛從內容建立的狀態。
+  - System 狀態加上 `Checkpoint.system_versions` 與 `RuntimeSystem::state_version`/`migrate_state`;舊存檔沒有這個欄位時視為版本 1。
+  - 拒絕的情況:比目前更新的版本、owner 不符、外掛未安裝、world 沒在跑的 system。
+- **還原與 runtime spawn**(SAVE-02 部分):`restore_checkpoint` 以前在 runtime 有 spawn 過的 entity 時一律拒絕(entity 數不符)。現在會丟掉那些 entity,它們的 handle 不再解析,generation 仍單調遞增。`checkpoint` 仍然**明確拒絕**含 runtime spawn entity 的狀態。
+
+**驗證**
+
+(gate 結果待填)
+
+**決策與偏離**
+
+- 規格 LIFE-02 列的 insert/remove component 與 reparent **沒有實作**。目前沒有任何呼叫端需要,依 AGENTS「兩個不相關用例才加 SDK 能力」暫不提供,所以 LIFE-02 標 PARTIAL。批次原子性與容量失敗有測試。「拒絕非葉節點、不 cascade」的檢查有實作,但目前碰不到:runtime spawn 的 entity 沒有 parent,authored entity 本來就不能 despawn。所以這條沒有測試,等 reparent 出現時再補。
+- SAVE-02 的完整目標(authored 加 persistent runtime entity、prefab identity、relations)**沒有做**。runtime spawn 的 entity 是 transient,存檔時明確拒絕,所以標 PARTIAL。之前已經能存的案例都沒有退步(既有 checkpoint 測試全過)。
+- Hot reload 不保留 runtime spawn 的 entity,這是原有行為;RTS 這類外掛由自己的 `transfer` 重建單位。測試已鎖住這個行為。
+- `extensions` 的格式從 M3c 的「直接放值」改成 envelope。M3c 只存在這條分支上、沒有發行,所以不另寫 reader;正式發行版的舊格式(entity `health`)仍由 v1 reader 讀取。

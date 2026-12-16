@@ -272,6 +272,7 @@ fn identical_runs_and_checkpoints_are_deterministic() {
     // A checkpoint without the physics state is refused, not silently restarted at rest.
     let mut stripped = saved.clone();
     stripped.systems.clear();
+    stripped.system_versions.clear();
     let error = format!("{:#}", d.restore_checkpoint(&stripped).unwrap_err());
     assert!(error.contains("physics.step"), "{error}");
 }

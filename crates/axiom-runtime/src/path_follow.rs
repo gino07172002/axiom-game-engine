@@ -98,7 +98,7 @@ pub struct PathSystem {
     /// Followers that arrived this step and emit an event (capacity = event budget).
     arrivals: Vec<usize>,
     emitted: u64,
-    scanned: usize,
+    slots: crate::world::SlotTracker,
     /// Set when a budget is exceeded or an unsupported runtime spawn appears; the system
     /// stops and observe reports why.
     halted: Option<String>,
@@ -219,7 +219,7 @@ impl PathSystem {
             events: vec![],
             arrivals: Vec::with_capacity(MAX_PATH_EVENTS_PER_STEP),
             emitted: 0,
-            scanned: compiled.len(),
+            slots: crate::world::SlotTracker::new(state),
             halted: None,
             fault: None,
         };
@@ -579,19 +579,16 @@ impl RuntimeSystem for PathSystem {
         if self.halted.is_some() {
             return;
         }
-        let len = state.compiled.len();
-        if len > self.scanned {
-            if let Some(e) = state.compiled.entities[self.scanned..]
-                .iter()
-                .find(|e| e.path.is_some() || e.follow.is_some())
-            {
-                self.halted = Some(format!(
-                    "runtime-spawned entity {} has path.spline or path.follow; spawned paths and followers are not supported (author them instead)",
-                    e.id
-                ));
-                return;
-            }
-            self.scanned = len;
+        if let Some(e) = self
+            .slots
+            .first_spawned(state, |e| e.path.is_some() || e.follow.is_some())
+            .map(|slot| &state.compiled.entities[slot])
+        {
+            self.halted = Some(format!(
+                "runtime-spawned entity {} has path.spline or path.follow; spawned paths and followers are not supported (author them instead)",
+                e.id
+            ));
+            return;
         }
         if self.followers.is_empty() {
             return;

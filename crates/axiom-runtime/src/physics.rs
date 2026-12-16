@@ -176,7 +176,7 @@ pub struct PhysicsSystem {
     by_slot: Vec<u32>,
     steps: u64,
     /// Entity slots scanned for runtime spawns.
-    scanned: usize,
+    slots: crate::world::SlotTracker,
     /// Runtime-spawned entities with a collider (not simulated; reported).
     ignored_spawns: u32,
     halted: Option<String>,
@@ -296,7 +296,7 @@ impl PhysicsSystem {
             entries: vec![],
             by_slot: vec![NONE; compiled.len()],
             steps: 0,
-            scanned: compiled.len(),
+            slots: crate::world::SlotTracker::new(state),
             ignored_spawns: 0,
             halted: None,
             world_body: None,
@@ -981,9 +981,14 @@ impl RuntimeSystem for PhysicsSystem {
         if self.halted.is_some() {
             return;
         }
-        let len = state.compiled.len();
-        if len > self.scanned {
-            for e in &state.compiled.entities[self.scanned..] {
+        let mut spawned = Vec::new();
+        self.slots.update(state, |change| {
+            if let crate::world::SlotChange::Spawned(slot) = change {
+                spawned.push(slot);
+            }
+        });
+        {
+            for e in spawned.iter().map(|&slot| &state.compiled.entities[slot]) {
                 if e.body.is_some() {
                     self.halted = Some(format!(
                         "runtime-spawned entity {} has {BODY}; spawned rigid bodies are not supported (author them instead)",
@@ -995,7 +1000,6 @@ impl RuntimeSystem for PhysicsSystem {
                     self.ignored_spawns += 1;
                 }
             }
-            self.scanned = len;
         }
         for entry in &mut self.entries {
             let enabled = state.compiled.enabled[entry.slot] && !entry.out;

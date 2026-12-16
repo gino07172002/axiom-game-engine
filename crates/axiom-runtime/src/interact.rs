@@ -148,8 +148,8 @@ pub struct InteractSystem {
     poses: Vec<(Vec3, Vec2, bool)>,
     best: Vec<Option<Candidate>>,
     target_pivots: Vec<Vec3>,
-    /// Entity slots already matched against the filters (runtime spawns append).
-    scanned: usize,
+    /// Entity slots already matched against the filters (runtime spawns and despawns).
+    slots: crate::world::SlotTracker,
     pairs: usize,
     /// Target index whose prompt the gameplay UI currently shows (local interactor's focus).
     published: Option<u16>,
@@ -203,7 +203,7 @@ impl InteractSystem {
             poses: vec![],
             best: vec![],
             target_pivots: vec![],
-            scanned: 0,
+            slots: crate::world::SlotTracker::new(state),
             pairs: 0,
             published: None,
             local_cached: None,
@@ -308,7 +308,23 @@ impl InteractSystem {
         Ok(system)
     }
 
-    /// Matches entity slots added since the last scan (all of them on construction).
+    /// Drops a despawned interactor (targets are authored, never despawned).
+    fn forget(&mut self, slot: u32) {
+        for f in &mut self.filters {
+            if let Ok(i) = f.slots.binary_search(&slot) {
+                f.slots.remove(i);
+            }
+        }
+        if let Ok(i) = self.union.binary_search(&slot) {
+            self.union.remove(i);
+            self.names.remove(i);
+            self.focus.remove(i);
+            self.local_cached = None;
+        }
+        self.recent.retain(|u| u.interactor != slot);
+    }
+    /// Matches entity slots spawned since the last scan (all of them on construction) and
+    /// forgets despawned ones.
     fn scan(&mut self, state: &RuntimeState, initial: bool) {
         let len = state.compiled.len();
         // Resolved per scan: spawns may intern tags the filters name.
@@ -317,7 +333,20 @@ impl InteractSystem {
             .iter()
             .map(|f| state.compiled.tag_index.resolve(&f.def.tags))
             .collect();
-        for slot in self.scanned..len {
+        let mut added = Vec::new();
+        if initial {
+            added.extend(0..len);
+        } else {
+            let mut gone = Vec::new();
+            self.slots.update(state, |change| match change {
+                crate::world::SlotChange::Despawned(slot) => gone.push(slot as u32),
+                crate::world::SlotChange::Spawned(slot) => added.push(slot),
+            });
+            for slot in gone {
+                self.forget(slot);
+            }
+        }
+        for slot in added {
             let e = &state.compiled.entities[slot];
             if !initial && e.interact.is_some() {
                 self.halted = Some(format!(
@@ -335,17 +364,21 @@ impl InteractSystem {
                 if f.def
                     .matches_interned(required.as_ref(), tags, |c| e.components.contains_key(c))
                 {
-                    f.slots.push(slot as u32);
+                    // Ascending: a spawn may reuse a lower slot.
+                    let at = f.slots.partition_point(|&s| s < slot as u32);
+                    f.slots.insert(at, slot as u32);
                     any = true;
                 }
             }
             if any {
-                self.union.push(slot as u32);
-                self.names.push(e.id.clone());
-                self.focus.push(None);
+                let at = self.union.partition_point(|&s| s < slot as u32);
+                self.union.insert(at, slot as u32);
+                self.names.insert(at, e.id.clone());
+                self.focus.insert(at, None);
+                // Union indices moved; the next step finds the local interactor again.
+                self.local_cached = None;
             }
         }
-        self.scanned = len;
         self.union_index.clear();
         self.union_index.resize(len, NONE);
         for (i, &s) in self.union.iter().enumerate() {
@@ -800,10 +833,7 @@ impl RuntimeSystem for InteractSystem {
     }
     fn save_state(&self, state: &RuntimeState) -> Option<Result<Value>> {
         Some((|| {
-            ensure!(
-                state.compiled.len() == self.scanned,
-                "interaction scan is pending"
-            );
+            ensure!(!self.slots.pending(state), "interaction scan is pending");
             Ok(serde_json::to_value(SavedInteract {
                 targets: self.targets.iter().map(|t| (t.uses, t.ready_at)).collect(),
                 focus: self.focus.clone(),
@@ -863,7 +893,7 @@ impl RuntimeSystem for InteractSystem {
         if self.halted.is_some() {
             return;
         }
-        if state.compiled.len() > self.scanned {
+        if self.slots.pending(state) {
             self.scan(state, false);
             if self.halted.is_some() {
                 // Nothing is focused any more: do not leave a prompt that cannot be used.

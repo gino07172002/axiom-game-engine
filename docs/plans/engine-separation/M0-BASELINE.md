@@ -117,6 +117,12 @@ crates/axiom-official                (聚合:official_registry())    M2
 
 `Health` 不再是 `CompiledEntity` 與 `RuntimeState` 的固定欄位。`core.health` 這個字串名稱維持不變,避免改壞內容,改由可選的 `axiom-plugin-stats`(或 combat 外掛的子能力)註冊。執行期資料改存在通用 typed column 或外掛擁有的 extension。FSM 的 `health_below` 與攻擊扣血改成透過「已註冊的 health 服務」取得,沒裝該服務時,只在 world 真的使用這些功能時拒絕載入。Checkpoint v1 reader 保留 `health` 鍵,寫出時移進 `systems` 或 `components`,`save_version` 2 的 reader 與 v1 並存。`state_hash` 對 health 投影保持相同的序列化,既有 recording 的 hash 不變;若做不到,就用一筆記錄過的格式遷移說明。
 
+### ADR-SEP-05 執行期生命週期與存檔 envelope(M4)
+
+結構變更走 `RuntimeState::apply_structure`(spawn、despawn 的原子批次,先整批驗證再套用),不另建命令緩衝:呼叫端都在 system step 或 extension hook 裡,本身就是同步點。只能 despawn runtime spawn 的 entity;authored entity 改用停用。刪除 policy 是「拒絕非葉節點,不 cascade」。被刪的 slot 進 free list,下次 spawn 重用時配新的 generation,所以舊 handle 解析不到新 entity。持有 per-slot 狀態的 system 用 `SlotTracker`(沒有結構變化時 O(1)),extension 用 `spawned`/`despawned` hook。insert/remove component 與 reparent 在出現兩個不相關的用例之前不提供。
+
+外掛狀態以 envelope 存檔:extension 是 `{owner, version, state}`,system 是 `systems` 加 `system_versions`(沒有時視為 1)。比目前更新的版本、owner 不符、外掛未安裝、world 沒在跑的 system,一律拒絕;還原會先建好新 runtime 並驗證,成功才交換。runtime spawn 的 entity 是 transient,存檔時明確拒絕,還原時丟棄。
+
 ### 里程碑順序(依實際程式修正規格)
 
 1. **M1**:`base_registry`、`standard_registry`;擴充 `Plugin`(在保留 `id`/`register` 的前提下加 `version`、`requires`,提供預設實作,不破壞既有外掛);讓 `try_with` 同時檢查 schema、resource、capability、topic、system descriptor 的覆寫,檢查依賴並做原子提交;排程循環與缺依賴的 diagnostic(先確認 core compiler 已有的部分);out-of-workspace 最小外掛 fixture(`tests/fixtures/external-plugin/`,獨立 `[workspace]`,以 path 依賴);discover 加 `plugins` topic,列出 owner 與 version。

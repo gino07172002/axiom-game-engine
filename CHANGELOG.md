@@ -9,6 +9,15 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 # axiom-player、axiom-core… 使用同一個 tag
 ```
 
+## 未發行(引擎／玩法解耦 M4)
+
+- **新增**:`RuntimeState::despawn(handle)`、`apply_structure(&[StructuralOp])`(spawn/despawn 原子批次:整批驗證通過才套用,先 despawn 後 spawn)、`live_entities`、`is_retired`、`structure`。只能 despawn runtime spawn 的 entity;authored entity 請停用,有子節點的不會 cascade。被釋放的 slot 會被下一次 spawn 重用並配新的 generation,舊 handle 解析不到新 entity。`resolve` 改為 O(1)。
+- **行為變更**:`spawn` 可能重用較低的 slot,不再保證「新 entity 的 slot = 目前 entity 數」。若外掛自己記錄 slot,請改用 handle(`resolve`)、`world::SlotTracker`,或 extension 的 `spawned`/`despawned` hook。官方外掛都以 ID 查詢,不受影響。
+- **新增**:`world::SlotTracker`/`SlotChange`,讓 system 追蹤 spawn、despawn 與 slot 重用,沒有變化時 O(1);`ExtensionSpec::spawned`/`despawned` hook;`TagIndex::assign`/`clear`;`ComponentTable::remove_slot`。
+- **破壞性**:`ExtensionCheckpoint::Saved` 新增 `version: u32`,`ExtensionLoad` 改為 `fn(&mut RuntimeState, u32, &Value)`(第二個參數是存檔時的版本)。新增 `ExtensionCheckpoint::Transient`(不存檔,還原時沿用從內容建立的狀態)。`ExtensionSpec` 不再是 `Copy`,新增 `owner`,由 `try_add` 填入。遷移:`Saved { save, load }` 改為 `Saved { version: 1, save, load }`,`load` 加上 `_version: u32` 參數。
+- **存檔格式**:`Checkpoint.extensions.<key>` 改為 envelope `{owner, version, state}`(`checkpoint::ExtensionEnvelope`);新增 `Checkpoint.system_versions`。`RuntimeSystem` 新增 `state_version`(預設 1)與 `migrate_state`(預設拒絕)。舊存檔沒有 `system_versions` 時視為版本 1。比目前更新的版本、owner 不符、外掛未安裝的狀態,一律拒絕載入。`save_version` 仍是 1。
+- **行為變更**:runtime 有 spawn 過 entity 時,`restore_checkpoint` 不再拒絕,改成丟掉這些 entity(存檔本來就不含它們)。含 runtime spawn entity 的 `checkpoint` 仍然明確拒絕。
+
 ## 未發行(引擎／玩法解耦 M3)
 
 - **破壞性**:`RuntimeSystem::combat_bodies`、`combat_obstacles`、`combat_commit` 與 `RuntimeState::combat` 已移除,改用通用 hook 與具名 extension。遷移方式:

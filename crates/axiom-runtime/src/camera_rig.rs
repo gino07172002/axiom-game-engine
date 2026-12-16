@@ -221,7 +221,7 @@ pub struct CameraRigSystem {
     activated: Option<String>,
     /// Authored (id, active) of every camera of this runtime's world.
     authored_active: Vec<(String, bool)>,
-    scanned: usize,
+    slots: crate::world::SlotTracker,
     /// Set when a runtime spawn brings an unsupported follow camera; the rig stops and
     /// observe says why.
     halted: Option<String>,
@@ -279,7 +279,7 @@ impl CameraRigSystem {
             scratch,
             activated: None,
             authored_active: authored_active(state),
-            scanned: compiled.len(),
+            slots: crate::world::SlotTracker::new(state),
             halted: None,
         })
     }
@@ -551,19 +551,16 @@ impl RuntimeSystem for CameraRigSystem {
         if self.halted.is_some() {
             return;
         }
-        let len = state.compiled.len();
-        if len > self.scanned {
-            if let Some(e) = state.compiled.entities[self.scanned..]
-                .iter()
-                .find(|e| e.camera_follow.is_some())
-            {
-                self.halted = Some(format!(
-                    "runtime-spawned entity {} has camera.follow; spawned follow cameras are not supported (author them instead)",
-                    e.id
-                ));
-                return;
-            }
-            self.scanned = len;
+        if let Some(e) = self
+            .slots
+            .first_spawned(state, |e| e.camera_follow.is_some())
+            .map(|slot| &state.compiled.entities[slot])
+        {
+            self.halted = Some(format!(
+                "runtime-spawned entity {} has camera.follow; spawned follow cameras are not supported (author them instead)",
+                e.id
+            ));
+            return;
         }
         let Self {
             rigs,

@@ -374,7 +374,7 @@ pub struct AudioSpatialSystem {
     steals: u64,
     finished: u64,
     starts: u64,
-    scanned: usize,
+    slots: crate::world::SlotTracker,
     halted: Option<String>,
     /// Short one-shots that ended while voiced, by serial (see [`SHOT_SECONDS`]); capacity
     /// [`SHOTS`], reserved once.
@@ -419,7 +419,7 @@ impl AudioSpatialSystem {
             steals: 0,
             finished: 0,
             starts: 0,
-            scanned: compiled.len(),
+            slots: crate::world::SlotTracker::new(state),
             halted: None,
             shots: std::collections::VecDeque::with_capacity(SHOTS),
             shot_serial: 0,
@@ -676,10 +676,7 @@ impl RuntimeSystem for AudioSpatialSystem {
     }
     fn save_state(&self, state: &RuntimeState) -> Option<Result<Value>> {
         Some((|| {
-            ensure!(
-                state.compiled.len() == self.scanned,
-                "spatial audio scan is pending"
-            );
+            ensure!(!self.slots.pending(state), "spatial audio scan is pending");
             let sources = self
                 .sources
                 .iter()
@@ -815,24 +812,23 @@ impl RuntimeSystem for AudioSpatialSystem {
         if self.halted.is_some() {
             return;
         }
-        let len = state.compiled.len();
-        if len > self.scanned {
-            if let Some(e) = state.compiled.entities[self.scanned..]
-                .iter()
-                .find(|e| e.audio_source.is_some() || e.audio_listener.is_some())
-            {
-                self.halted = Some(format!(
-                    "runtime-spawned entity {} has an audio component; spawned audio is not supported (author it instead)",
-                    e.id
-                ));
-                self.params = [VoiceParams::default(); MAX_VOICES];
-                self.voices = [None; MAX_VOICES];
-                for s in &mut self.sources {
-                    s.voice = None;
-                }
-                return;
+        if let Some(e) = self
+            .slots
+            .first_spawned(state, |e| {
+                e.audio_source.is_some() || e.audio_listener.is_some()
+            })
+            .map(|slot| &state.compiled.entities[slot])
+        {
+            self.halted = Some(format!(
+                "runtime-spawned entity {} has an audio component; spawned audio is not supported (author it instead)",
+                e.id
+            ));
+            self.params = [VoiceParams::default(); MAX_VOICES];
+            self.voices = [None; MAX_VOICES];
+            for s in &mut self.sources {
+                s.voice = None;
             }
-            self.scanned = len;
+            return;
         }
         let compiled = &state.compiled;
         let authored = self

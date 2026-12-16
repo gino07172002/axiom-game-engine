@@ -36,9 +36,18 @@ pub fn register(r: &mut RuntimeRegistry) {
     axiom_core::health::register(&mut r.authoring);
     r.extension(
         KEY,
-        ExtensionSpec::new(create, ExtensionCheckpoint::Saved { save, load })
-            .ready(ready)
-            .transfer(transfer),
+        ExtensionSpec::new(
+            create,
+            ExtensionCheckpoint::Saved {
+                version: 1,
+                save,
+                load,
+            },
+        )
+        .ready(ready)
+        .transfer(transfer)
+        .spawned(spawned)
+        .despawned(despawned),
     );
 }
 
@@ -51,6 +60,20 @@ fn create(state: &RuntimeState) -> Result<Option<Box<dyn ExtensionState>>> {
         .map(|e| Health::of(&e.components).with_context(|| format!("{} {COMPONENT}", e.id)))
         .collect::<Result<Vec<_>>>()?;
     Ok(Some(Box::new(HealthColumn::from_slots(slots))))
+}
+/// A spawned entity's authored health (its template was validated when it was compiled).
+fn spawned(state: &mut RuntimeState, slot: usize) {
+    let health = Health::of(&state.compiled.entities[slot].components)
+        .ok()
+        .flatten();
+    if let Some(column) = state.extension_mut::<HealthColumn>(KEY) {
+        column.put(slot, health);
+    }
+}
+fn despawned(state: &mut RuntimeState, slot: usize) {
+    if let Some(column) = state.extension_mut::<HealthColumn>(KEY) {
+        column.put(slot, None);
+    }
 }
 fn ready(state: &mut RuntimeState) -> Result<()> {
     let column = state
@@ -98,7 +121,7 @@ fn save(state: &RuntimeState) -> Result<Value> {
     Ok(serde_json::to_value(column.slots())?)
 }
 /// Into a runtime freshly built from the checkpoint's content: same entities, same layout.
-fn load(state: &mut RuntimeState, value: &Value) -> Result<()> {
+fn load(state: &mut RuntimeState, _version: u32, value: &Value) -> Result<()> {
     let saved: Vec<Option<Health>> = serde_json::from_value(value.clone())?;
     let column = state
         .extension_mut::<HealthColumn>(KEY)

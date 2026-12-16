@@ -42,11 +42,15 @@ pub struct Checkpoint {
     /// playback). Absent in older saves; a system that needs it then refuses the load.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub systems: BTreeMap<String, Value>,
+    /// `RuntimeSystem::state_version` of each entry of `systems`; absent entries (and saves
+    /// written before state was versioned) are version 1.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub system_versions: BTreeMap<String, u32>,
     /// Runtime extension state by key (`ExtensionCheckpoint::Saved`). Absent in older saves:
     /// a restored extension then keeps the state its plugin creates from the content, except
     /// health, which the legacy per-entity `health` records restore.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub extensions: BTreeMap<String, Value>,
+    pub extensions: BTreeMap<String, ExtensionEnvelope>,
     /// Effective scene/entity state may include transient visibility writes made this tick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<Vec<bool>>,
@@ -58,6 +62,16 @@ pub struct Checkpoint {
     pub(crate) dispatch: Option<DispatchState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) events: Option<crate::events::SavedEvents>,
+}
+/// Saved state of one runtime extension (engine separation M4, SAVE-01).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionEnvelope {
+    /// Plugin that owns the extension (`ExtensionSpec::owner`; empty for a host's own).
+    pub owner: String,
+    /// `ExtensionCheckpoint::Saved::version` the state was written with.
+    pub version: u32,
+    pub state: Value,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,6 +141,7 @@ impl WorldRuntime {
                     .insert(name.clone(), Value::Object(fields));
             }
         }
+        let (systems, system_versions) = self.save_system_states()?;
         Ok(Checkpoint {
             save_version: 1,
             engine_version: env!("CARGO_PKG_VERSION").into(),
@@ -142,7 +157,8 @@ impl WorldRuntime {
                 .suppressed_controls()
                 .map(|(id, bits)| (id.to_owned(), bits))
                 .collect(),
-            systems: self.save_system_states()?,
+            systems,
+            system_versions,
             extensions: self.save_extension_states()?,
             enabled: Some(self.state.compiled.enabled.clone()),
             scene_active_override: self.state.scene_active_override.clone(),
@@ -168,8 +184,11 @@ impl WorldRuntime {
             c.content == self.state.compiled.source,
             "checkpoint content mismatch; load the matching content revision or migrate explicitly"
         );
+        // Runtime-spawned entities are not saved (`checkpoint` refuses them); restoring drops
+        // the ones this runtime spawned, and their handles stop resolving.
+        let authored = self.state.compiled.source.entities.len();
         ensure!(
-            c.tick < 1_000_000_000_000 && c.entities.len() == self.state.compiled.len(),
+            c.tick < 1_000_000_000_000 && c.entities.len() == authored,
             "invalid checkpoint tick/entity budget"
         );
         // Saves from before health moved into a plugin carry it per entity.
@@ -220,14 +239,22 @@ impl WorldRuntime {
         let mut extensions = c.extensions.clone();
         if legacy_health && c.entities.values().any(|e| e.health.is_some()) {
             // The column's saved form: current health per slot, in slot order.
-            let slots = self
-                .state
-                .compiled
-                .entities
+            let slots = self.state.compiled.entities[..authored]
                 .iter()
                 .map(|e| c.entities[&e.id].health.clone())
                 .collect::<Vec<_>>();
-            extensions.insert(health::KEY.into(), serde_json::to_value(slots)?);
+            let owner = self
+                .extension_spec(health::KEY)
+                .map(|spec| spec.owner.clone())
+                .unwrap_or_default();
+            extensions.insert(
+                health::KEY.into(),
+                ExtensionEnvelope {
+                    owner,
+                    version: 1,
+                    state: serde_json::to_value(slots)?,
+                },
+            );
         }
         next.load_extension_states(&extensions)?;
         next.state.tick = c.tick;
@@ -249,7 +276,7 @@ impl WorldRuntime {
             }
         }
         // Keep entity handles valid when loading state into the same content.
-        next.state.ids = self.state.ids.clone();
+        next.state.ids = self.state.ids[..authored].to_vec();
         next.runtime_session = self.runtime_session.clone();
         next.runtime_epoch = self.runtime_epoch + 1;
         // The player's settings are not part of a save: loading keeps the current ones.
@@ -298,7 +325,7 @@ impl WorldRuntime {
         if let Some(events) = &c.events {
             next.state.events.load(events, c.tick)?;
         }
-        next.load_system_states(&c.systems)?;
+        next.load_system_states(&c.systems, &c.system_versions)?;
         // A diagnostic, not saved: a new window starting at the restored transforms.
         next.facing = crate::facing::Monitor::new(&next.state);
         next.restored();
@@ -306,15 +333,24 @@ impl WorldRuntime {
         *self = next;
         Ok(())
     }
-    fn save_extension_states(&self) -> Result<BTreeMap<String, Value>> {
+    fn save_extension_states(&self) -> Result<BTreeMap<String, ExtensionEnvelope>> {
         let mut saved = BTreeMap::new();
         for key in self.state.extensions.keys() {
-            match self.extension_spec(key).map(|spec| spec.checkpoint) {
-                Some(ExtensionCheckpoint::Saved { save, .. }) => {
-                    let value = save(&self.state)
+            let spec = self.extension_spec(key);
+            match spec.map(|spec| spec.checkpoint) {
+                Some(ExtensionCheckpoint::Saved { version, save, .. }) => {
+                    let state = save(&self.state)
                         .with_context(|| format!("save runtime extension {key}"))?;
-                    saved.insert(key.to_owned(), value);
+                    saved.insert(
+                        key.to_owned(),
+                        ExtensionEnvelope {
+                            owner: spec.map(|s| s.owner.clone()).unwrap_or_default(),
+                            version,
+                            state,
+                        },
+                    );
                 }
+                Some(ExtensionCheckpoint::Transient) => {}
                 _ => anyhow::bail!("runtime extension {key} does not implement checkpoints"),
             }
         }
@@ -322,18 +358,35 @@ impl WorldRuntime {
     }
     /// Loads saved extension state into this freshly built runtime. Every saved key must be
     /// an extension this runtime has and can load.
-    fn load_extension_states(&mut self, saved: &BTreeMap<String, Value>) -> Result<()> {
-        for (key, value) in saved {
-            let Some(ExtensionCheckpoint::Saved { load, .. }) =
-                self.extension_spec(key).map(|spec| spec.checkpoint)
-            else {
-                anyhow::bail!("checkpoint holds state of runtime extension {key}, which is not installed or not saved");
+    fn load_extension_states(&mut self, saved: &BTreeMap<String, ExtensionEnvelope>) -> Result<()> {
+        for (key, envelope) in saved {
+            let owner = if envelope.owner.is_empty() {
+                "the host".to_owned()
+            } else {
+                format!("plugin {}", envelope.owner)
             };
+            let spec = self.extension_spec(key).with_context(|| {
+                format!("checkpoint holds state of runtime extension {key} of {owner}, which is not installed")
+            })?;
+            ensure!(
+                spec.owner == envelope.owner,
+                "checkpoint holds state of runtime extension {key} of {owner}, but the installed one belongs to {}",
+                if spec.owner.is_empty() { "the host".to_owned() } else { format!("plugin {}", spec.owner) }
+            );
+            let ExtensionCheckpoint::Saved { version, load, .. } = spec.checkpoint else {
+                anyhow::bail!("checkpoint holds state of runtime extension {key}, which this build does not save");
+            };
+            ensure!(
+                (1..=version).contains(&envelope.version),
+                "runtime extension {key}: saved state version {} is not readable by this build (current {version})",
+                envelope.version
+            );
+            let value = &envelope.state;
             ensure!(
                 self.state.has_extension(key),
                 "checkpoint holds state of runtime extension {key}, which this content does not use"
             );
-            load(&mut self.state, value)
+            load(&mut self.state, envelope.version, value)
                 .with_context(|| format!("load runtime extension {key}"))?;
         }
         Ok(())
