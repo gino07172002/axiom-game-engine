@@ -1,7 +1,7 @@
 use crate::{
     gameplay::{GameAction, Narrative, Program, ScalarType},
     local::{at, escape, fingerprint},
-    NativeEvent, Registry, World,
+    Diagnostic, NativeEvent, Registry, World,
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -130,13 +130,27 @@ impl PackageLock {
                 );
             }
             for (event, contract) in &p.exports.events {
+                let path = format!("/packages/@{}/exports/events/{}", escape(id), escape(event));
                 at(
-                    &format!("/packages/@{}/exports/events/{}", escape(id), escape(event)),
+                    &path,
                     (|| {
                         ensure!(
                             providers.insert(event, id).is_none(),
                             "multiple owners for event {event}"
                         );
+                        // No installed plugin declares this event at all: the host lacks the
+                        // capability (a genre plugin), which is a different fix than a
+                        // contract that disagrees with the installed one.
+                        if !r.native_events.contains_key(event.as_str()) {
+                            return Err(Diagnostic::error(
+                                "missing_capability",
+                                path.as_str(),
+                                format!(
+                                    "native event {event} is not provided by any installed plugin (publisher {})",
+                                    contract.publisher
+                                ),
+                            ));
+                        }
                         ensure!(
                             r.native_events.get(event) == Some(contract),
                             "native event version, publisher or payload mismatch"

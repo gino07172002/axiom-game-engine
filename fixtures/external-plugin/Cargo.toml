@@ -1,0 +1,29 @@
+# Out-of-workspace third-party plugin fixture (engine separation SDK-02/04, EXT-01).
+# Its own [workspace]: it is NOT a member of the engine workspace and builds only against the
+# engine's public crates, exactly like a game crate that depends on a git tag would (here by
+# path so CI tests the checkout). It must never need a change inside crates/ to compile.
+#   . .\scripts\env.ps1; cargo test --manifest-path fixtures/external-plugin/Cargo.toml
+[package]
+name = "axiom-external-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+axiom-core = { path = "../../crates/axiom-core" }
+axiom-runtime = { path = "../../crates/axiom-runtime" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace]
+
+# Same profiles as the engine workspace so a shared CARGO_TARGET_DIR reuses its artifacts.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0

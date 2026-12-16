@@ -9,6 +9,14 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 # axiom-player、axiom-core… 使用同一個 tag
 ```
 
+## 未發行(引擎／玩法解耦 M1,`docs/plans/engine-separation/`)
+
+- **組合根**:`axiom_runtime::base_registry()`(只有核心)、`standard_registry()`(核心 + 所有通用 engine module,不含 FPS/RTS/Action/Combat/Rhythm/Showcase)。`installed_registry()` 照舊可用,是過渡期的 legacy 組合。新的遊戲應從 `standard_registry()` 開始,只加自己需要的外掛。
+- **外掛描述**:`Plugin::version()`(`MAJOR.MINOR.PATCH`,預設 `0.0.0`)、`Plugin::requires()`(`PluginRequirement { plugin, min_version }`,要求 major 相同且版本不低於 `min_version`)。兩者都有預設實作,既有外掛不需修改。
+- **原子註冊**:新增 `RuntimeRegistry::try_add(&mut self, plugin)`,失敗時 registry 完全不變。`try_with` 與 `with` 改為建立在它之上。**行為變更**:以前只檢查 system factory 和 action schema 的覆寫,現在外掛只能「新增」,任何修改或刪除已安裝項目的動作都會被拒絕,包括 capability 版本、component/resource/action descriptor(含 validator 與 normalizer)、system descriptor、topic、native event、migration、mover,以及移除或重排 validator 等 hook。如果外掛原本會覆寫既有的 topic 或 descriptor,升級後會在啟動時收到明確錯誤。
+- **探索**:`axiom discover plugins` 列出已安裝外掛的 version、requires,以及它新增的 capability/component/resource/action/system/topic/event/hook。
+- **診斷**:package lock 匯出的 native event 如果沒有任何已安裝外掛宣告,回報 `missing_capability`。以前回報的是 `invalid_value`(「native event version, publisher or payload mismatch」)。
+
 ## plugin-sdk-m5.1
 
 - 新增這份變更紀錄。介面與 `plugin-sdk-m5` 相同。

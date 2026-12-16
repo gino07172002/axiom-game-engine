@@ -799,18 +799,159 @@ pub struct RuntimeRegistry {
     /// Ids of the plugins added with `try_with`, in order. A packaged game records the ids
     /// its content needs; a player built without one of them refuses to start.
     pub plugins: Vec<String>,
+    /// Installed plugin versions by id (requirements are checked against these).
+    pub plugin_versions: BTreeMap<String, String>,
+}
+fn plugins_topic() -> Value {
+    serde_json::json!({
+        "installed": {},
+        "order": [],
+        "rules": "Plugins are statically linked by the host (a game, player or editor build). Each has an id, a MAJOR.MINOR.PATCH version and optional requirements (same major, at least the minimum). Registration is atomic: a plugin may only add capabilities, schemas, actions, systems, topics, events and hooks; replacing or removing installed ones is refused. A world that names a capability no installed plugin provides is refused with missing_capability."
+    })
 }
 /// A native extension: registers capabilities, schemas, actions, systems and factories.
 /// Game crates compose plugins without editing `axiom-runtime`:
-/// `axiom_runtime::installed_registry().with(MyPlugin)`.
+/// `axiom_runtime::standard_registry().with(MyPlugin)`.
 pub trait Plugin {
     fn id(&self) -> &str;
+    /// `MAJOR.MINOR.PATCH`; other plugins require a minimum version with the same major.
+    fn version(&self) -> &str {
+        "0.0.0"
+    }
+    /// Plugins that must already be installed (checked before `register` runs).
+    fn requires(&self) -> Vec<PluginRequirement> {
+        Vec::new()
+    }
     fn register(&self, registry: &mut RuntimeRegistry);
 }
+/// "Plugin `plugin` is installed with the same major version and at least `min_version`".
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PluginRequirement {
+    pub plugin: String,
+    pub min_version: String,
+}
+impl PluginRequirement {
+    pub fn new(plugin: impl Into<String>, min_version: impl Into<String>) -> Self {
+        Self {
+            plugin: plugin.into(),
+            min_version: min_version.into(),
+        }
+    }
+}
+/// `MAJOR.MINOR.PATCH` of decimal numbers (no pre-release or build suffix).
+fn plugin_version(text: &str) -> Option<[u64; 3]> {
+    let mut parts = text.split('.').map(|p| {
+        (!p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| p.parse().ok())
+            .flatten()
+    });
+    let version = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some(version)
+}
+/// Everything a plugin may add to a registry, by kind, for the duplicate/override checks
+/// and for discovery. Values are compared by content; validator functions by address.
+fn registry_entries(r: &RuntimeRegistry) -> BTreeMap<(&'static str, String), String> {
+    fn descriptor(d: &TypeDescriptor) -> String {
+        format!(
+            "{}|{}|{:x}|{:x}",
+            d.capability,
+            d.schema,
+            d.validate as usize,
+            d.normalize.map_or(0, |f| f as usize)
+        )
+    }
+    let a = &r.authoring;
+    let mut out = BTreeMap::new();
+    let mut put = |kind: &'static str, id: &str, value: String| {
+        out.insert((kind, id.to_owned()), value);
+    };
+    for (id, v) in &a.capabilities {
+        put("capability", id, v.to_string());
+    }
+    for (id, d) in &a.components {
+        put("component", id, descriptor(d));
+    }
+    for (id, d) in &a.resources {
+        put("resource", id, descriptor(d));
+    }
+    for (id, d) in &a.actions {
+        put("action", id, descriptor(d));
+    }
+    for (id, d) in &a.systems {
+        put("system", id, format!("{d:?}"));
+    }
+    for (id, f) in &r.factories {
+        put("factory", id, format!("{:x}", *f as usize));
+    }
+    for (id, v) in &a.topics {
+        // The plugin list itself is maintained by `try_add`.
+        if id != PLUGINS_TOPIC {
+            put("topic", id, v.to_string());
+        }
+    }
+    for (id, e) in &a.native_events {
+        put("event", id, format!("{e:?}"));
+    }
+    for id in &a.event_consumers {
+        put("event_consumer", id, String::new());
+    }
+    for (id, f) in &a.resource_mergers {
+        put("resource_merger", id, format!("{:x}", *f as usize));
+    }
+    for (id, f) in &a.migrations {
+        put("migration", &id.to_string(), format!("{:x}", *f as usize));
+    }
+    for (id, system) in &a.movers {
+        put("mover", id, system.clone());
+    }
+    out
+}
+/// Ordered hook lists a plugin may only append to: `(name, function addresses)`.
+fn registry_hooks(a: &Registry) -> [(&'static str, Vec<usize>); 7] {
+    [
+        (
+            "world validator",
+            a.world_validators.iter().map(|f| *f as usize).collect(),
+        ),
+        (
+            "strict world validator",
+            a.strict_world_validators
+                .iter()
+                .map(|f| *f as usize)
+                .collect(),
+        ),
+        (
+            "write validator",
+            a.write_validators.iter().map(|f| *f as usize).collect(),
+        ),
+        (
+            "package resolver",
+            a.package_resolvers.iter().map(|f| *f as usize).collect(),
+        ),
+        (
+            "edit handler",
+            a.edit_handlers.iter().map(|f| *f as usize).collect(),
+        ),
+        (
+            "summary provider",
+            a.summaries.iter().map(|f| *f as usize).collect(),
+        ),
+        (
+            "verify warning",
+            a.verify_warnings.iter().map(|f| *f as usize).collect(),
+        ),
+    ]
+}
+/// Discovery topic listing installed plugins: `{installed: {id: {version, requires,
+/// provides: {kind: [ids]}}}, order: [ids]}` (`axiom discover plugins`).
+pub const PLUGINS_TOPIC: &str = "plugins";
 impl RuntimeRegistry {
-    /// Adds a plugin. Fails if it would silently replace an installed system or action,
-    /// so extensions cannot shadow built-in behavior by accident.
-    pub fn try_with(mut self, plugin: impl Plugin) -> Result<Self> {
+    /// Adds a plugin, or changes nothing and returns why not. Refused: an invalid or
+    /// duplicate id or version, a missing or incompatible required plugin, and any change
+    /// to what is already installed — a capability version, a component, resource or action
+    /// descriptor, a system descriptor or factory, a topic, a native event, a migration, a
+    /// mover, or removing/reordering validators and other hooks. Plugins can only add.
+    pub fn try_add(&mut self, plugin: impl Plugin) -> Result<()> {
         let id = plugin.id();
         ensure!(
             valid_plugin_id(id),
@@ -820,32 +961,106 @@ impl RuntimeRegistry {
             !self.plugins.iter().any(|p| p == id),
             "plugin {id} is already installed"
         );
-        let systems: Vec<String> = self.factories.keys().cloned().collect();
-        let actions: Vec<String> = self.authoring.actions.keys().cloned().collect();
+        let version = plugin.version();
+        ensure!(
+            plugin_version(version).is_some(),
+            "plugin {id} version {version:?} must be MAJOR.MINOR.PATCH"
+        );
+        let requires = plugin.requires();
+        for need in &requires {
+            let want = plugin_version(&need.min_version).with_context(|| {
+                format!(
+                    "plugin {id} requires {} with invalid version {:?}",
+                    need.plugin, need.min_version
+                )
+            })?;
+            let installed = self.plugin_versions.get(&need.plugin).with_context(|| {
+                format!(
+                    "plugin {id} requires plugin {} {}, which is not installed",
+                    need.plugin, need.min_version
+                )
+            })?;
+            let have = plugin_version(installed).expect("validated when installed");
+            ensure!(
+                have[0] == want[0] && have >= want,
+                "plugin {id} requires plugin {} {}-compatible, installed {installed}",
+                need.plugin,
+                need.min_version
+            );
+        }
+        let before = registry_entries(self);
+        let hooks = registry_hooks(&self.authoring);
         let mut added = self.clone();
         plugin.register(&mut added);
-        for id in &systems {
-            ensure!(
-                added.factories[id] as usize == self.factories[id] as usize,
-                "plugin {} replaces installed system {id}",
-                plugin.id()
-            );
+        let after = registry_entries(&added);
+        let mut provides: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for ((kind, key), value) in &before {
+            match after.get(&(*kind, key.clone())) {
+                None => anyhow::bail!("plugin {id} removes installed {kind} {key}"),
+                Some(v) => ensure!(v == value, "plugin {id} replaces installed {kind} {key}"),
+            }
         }
-        for id in &actions {
-            ensure!(
-                added.authoring.actions[id].schema == self.authoring.actions[id].schema,
-                "plugin {} replaces installed action {id}",
-                plugin.id()
-            );
+        for (kind, key) in after.keys() {
+            if !before.contains_key(&(*kind, key.clone())) {
+                let kind = match *kind {
+                    "capability" => "capabilities",
+                    "component" => "components",
+                    "resource" => "resources",
+                    "action" => "actions",
+                    "system" => "systems",
+                    "factory" => "factories",
+                    "topic" => "topics",
+                    "event" => "events",
+                    "event_consumer" => "event_consumers",
+                    "resource_merger" => "resource_mergers",
+                    "migration" => "migrations",
+                    other => other,
+                };
+                provides.entry(kind).or_default().push(key);
+            }
         }
+        for ((name, old), (_, new)) in hooks.iter().zip(registry_hooks(&added.authoring)) {
+            ensure!(
+                new.starts_with(old),
+                "plugin {id} removes or reorders an installed {name}"
+            );
+            if new.len() > old.len() {
+                provides.entry("hooks").or_default().push(name)
+            }
+        }
+        let entry = serde_json::json!({
+            "version": version,
+            "requires": requires,
+            "provides": provides,
+        });
+        let topic = added
+            .authoring
+            .topics
+            .entry(PLUGINS_TOPIC.into())
+            .or_insert_with(plugins_topic);
+        topic["installed"][id] = entry;
+        topic["order"]
+            .as_array_mut()
+            .expect("plugins topic order")
+            .push(id.into());
         added.plugins.push(id.to_owned());
-        self = added;
+        added
+            .plugin_versions
+            .insert(id.to_owned(), version.to_owned());
+        *self = added;
+        Ok(())
+    }
+    /// Consuming form of [`Self::try_add`].
+    pub fn try_with(mut self, plugin: impl Plugin) -> Result<Self> {
+        self.try_add(plugin)?;
         Ok(self)
     }
     /// `try_with` that panics on conflicts; convenient in `main`.
     pub fn with(self, plugin: impl Plugin) -> Self {
         self.try_with(plugin).unwrap_or_else(|e| panic!("{e:#}"))
     }
+    /// The engine core alone: World IR, behavior.execute, motion.integrate and the core,
+    /// camera, debug and render actions. No engine modules, no gameplay.
     pub fn core() -> Self {
         let mut authoring = Registry::core();
         authoring.resource(
@@ -1039,6 +1254,9 @@ impl RuntimeRegistry {
                 Ok(())
             },
         );
+        authoring
+            .topics
+            .insert(PLUGINS_TOPIC.into(), plugins_topic());
         Self {
             authoring,
             factories: BTreeMap::from([
@@ -1058,6 +1276,7 @@ impl RuntimeRegistry {
                 ),
             ]),
             plugins: Vec::new(),
+            plugin_versions: BTreeMap::new(),
         }
     }
 }

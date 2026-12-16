@@ -71,6 +71,48 @@ pub mod writer;
 pub use app::{run, RunMode, RunOptions};
 pub use editor::validate_thumbnails_gpu;
 pub use world::{ActionMap, WorldRuntime};
+/// The engine core alone (no engine modules, no gameplay): see [`world::RuntimeRegistry::core`].
+pub fn base_registry() -> world::RuntimeRegistry {
+    world::RuntimeRegistry::core()
+}
+/// The neutral engine: core plus every generic engine module (animation, audio, input,
+/// geometry, meshes, FSM, triggers, interaction, paths, tweens, navigation, physics, camera
+/// rigs, nameplates, UI effects, VFX, post effects, shaders, image packages, editor topics).
+/// No genre or demo plugin: a game adds the ones it needs with `try_add`/`with`.
+pub fn standard_registry() -> world::RuntimeRegistry {
+    let mut r = base_registry();
+    register_standard_modules(&mut r);
+    r
+}
+fn register_standard_modules(r: &mut world::RuntimeRegistry) {
+    animation::register(r);
+    audio::register(r);
+    spatial_audio::register(r);
+    input::register(r);
+    geometry::register(r);
+    static_mesh::register(r);
+    fsm::register(r);
+    trigger::register(r);
+    interact::register(r);
+    path_follow::register(r);
+    tween::register(r);
+    nav_agent::register(r);
+    physics::register(r);
+    camera_rig::register(r);
+    nameplate::register(r);
+    ui_effects::register(r);
+    vfx::register(r);
+    postfx::register(r);
+    shader::register(&mut r.authoring);
+    r.authoring.package_resolvers.push(ibl::resolve_package);
+    editor::register_topics(&mut r.authoring);
+    r.authoring.verify_warnings.push(ui::verify_font_glyphs);
+}
+/// Legacy composition (transitional, see `docs/plans/engine-separation`): the standard
+/// engine plus the official FPS, RTS, Action, Combat, Rhythm and Showcase modules that still
+/// live in this crate. Registration order is the historical one, so content validated by
+/// earlier builds sees the same validator order. New hosts should start from
+/// [`standard_registry`] and add only the gameplay they need.
 pub fn installed_registry() -> world::RuntimeRegistry {
     let mut r = world::RuntimeRegistry::core();
     fps::register(&mut r);
