@@ -249,10 +249,34 @@ fn plugin_player_beside(exe: &Path) -> Result<PathBuf> {
     Ok(exe.with_file_name(format!("{stem}-player{}", std::env::consts::EXE_SUFFIX)))
 }
 
+/// Collects `C.A` for every object with string fields `capability` and `action` (bounded).
+fn called_actions(value: &Value, out: &mut BTreeSet<String>, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            if let (Some(Value::String(c)), Some(Value::String(a))) =
+                (map.get("capability"), map.get("action"))
+            {
+                out.insert(format!("{c}.{a}"));
+            }
+            for v in map.values() {
+                called_actions(v, out, depth + 1);
+            }
+        }
+        Value::Array(items) => {
+            for v in items {
+                called_actions(v, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
 /// The plugins of `installed` (the packaging build's `RuntimeRegistry::plugins`) that
 /// `world` needs, with the version installed now, in install order: every plugin that
-/// provides one of the world's capabilities, systems, components, resources or package events
-/// (exported or imported contracts; from the `plugins` discovery topic), plus whatever those plugins require, transitively. A plugin
+/// provides one of the world's capabilities, systems, components, resources, package events
+/// (exported or imported contracts) or called actions (from the `plugins` discovery topic), plus whatever those plugins require, transitively. A plugin
 /// the topic does not describe is kept (it cannot be shown to be unneeded) with no version.
 pub fn required_plugins(
     registry: &axiom_core::Registry,
@@ -286,6 +310,12 @@ pub fn required_plugins(
         events.extend(package.imports.events.keys().map(String::as_str));
         consumers.extend(package.imports.events.values().map(|i| i.consumer.as_str()));
     }
+    // Actions the content calls (`{"capability": C, "action": A}` in rules, runtime bindings,
+    // UI commands): the plugin that registered `C.A` handles them.
+    let mut actions = BTreeSet::new();
+    for value in world.resources.values() {
+        called_actions(value, &mut actions, 0);
+    }
     let uses = |plugin: &Value| {
         let provides = &plugin["provides"];
         let any = |kind: &str, used: &dyn Fn(&str) -> bool| {
@@ -299,6 +329,7 @@ pub fn required_plugins(
             || any("resources", &|id| world.resources.contains_key(id))
             || any("events", &|id| events.contains(id))
             || any("event_consumers", &|id| consumers.contains(id))
+            || any("actions", &|id| actions.contains(id))
     };
     let mut needed: BTreeSet<&str> = installed
         .iter()
@@ -1866,6 +1897,53 @@ mod tests {
             }
         }
         host.try_add(Listener).unwrap();
+        // A plugin used only through an action the content calls (Codex review round 7).
+        struct Caller;
+        impl Plugin for Caller {
+            fn id(&self) -> &str {
+                "test.caller"
+            }
+            fn version(&self) -> &str {
+                "1.0.0"
+            }
+            fn register(&self, r: &mut RuntimeRegistry) {
+                r.authoring.actions.insert(
+                    "core.ping".into(),
+                    r.authoring.actions.values().next().unwrap().clone(),
+                );
+            }
+        }
+        host.try_add(Caller).unwrap();
+        let mut calls = axiom_core::World::empty("calls");
+        let called = |calls: &axiom_core::World| {
+            required_plugins(&host.authoring, &host.plugins, calls)
+                .unwrap()
+                .into_iter()
+                .any(|(id, _)| id == "test.caller")
+        };
+        assert!(!called(&calls));
+        calls.resources.insert(
+            "runtime.bindings".into(),
+            serde_json::json!({"events":[{"event":"tick","calls":[{"capability":"core","action":"ping","args":{}}]}]}),
+        );
+        assert!(called(&calls));
+        // The plugin list topic belongs to the registry: registering it is refused, not a panic.
+        struct Squatter;
+        impl Plugin for Squatter {
+            fn id(&self) -> &str {
+                "test.squatter"
+            }
+            fn version(&self) -> &str {
+                "1.0.0"
+            }
+            fn register(&self, r: &mut RuntimeRegistry) {
+                r.authoring
+                    .topics
+                    .insert(crate::world::PLUGINS_TOPIC.into(), serde_json::json!({}));
+            }
+        }
+        let error = format!("{:#}", host.try_add(Squatter).unwrap_err());
+        assert!(error.contains("may not register"), "{error}");
         let required = |world: &axiom_core::World| {
             required_plugins(&host.authoring, &host.plugins, world).unwrap()
         };

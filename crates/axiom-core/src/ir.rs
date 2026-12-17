@@ -1104,6 +1104,24 @@ pub struct ComponentTable {
     pub fields: BTreeMap<String, Column>,
 }
 impl ComponentTable {
+    /// Sets the entity references of `slot`'s row that were unresolved when it was added and
+    /// that `ids` resolves now (an entity spawned later in the same batch).
+    pub fn resolve_references(&mut self, slot: usize, v: &Value, ids: &BTreeMap<String, usize>) {
+        let Some(row) = self.entities.iter().position(|&e| e == slot) else {
+            return;
+        };
+        for (id, column) in &mut self.fields {
+            if let Column::Entity(c) = column {
+                if c[row].is_none() {
+                    c[row] = v
+                        .get(id)
+                        .and_then(Value::as_str)
+                        .and_then(|s| ids.get(s))
+                        .copied();
+                }
+            }
+        }
+    }
     pub fn new(s: &RecordSchema) -> Self {
         Self {
             entities: vec![],

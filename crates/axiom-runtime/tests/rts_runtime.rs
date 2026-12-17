@@ -326,3 +326,78 @@ fn full_64_unit_functional_scenario_passes() {
     assert_eq!(result["ok"], true);
     assert_eq!(result["observation"]["rts"]["summary"]["units_total"], 66);
 }
+
+/// Codex review round 7: a produced unit another system despawns is dead in the simulation,
+/// is not respawned by a hot reload, and an entity that reuses its ID is left alone.
+#[test]
+fn a_despawned_produced_unit_stays_gone_across_a_reload() {
+    let mut r = runtime();
+    call(
+        &mut r,
+        "train",
+        json!({"building":"base/0","recipe":"worker","count":1}),
+    );
+    for _ in 0..120 {
+        r.step(&ActionMap::default());
+    }
+    let slot = r.state.compiled.indices["produced/0/1"];
+    let handle = r.state.ids[slot];
+    // A plain entity (no RTS components) takes the ID later.
+    let mut template = r.state.compiled.entities[slot].clone();
+    template
+        .components
+        .retain(|name, _| name == "core.transform");
+    r.state.despawn(handle).unwrap();
+    r.step(&ActionMap::default());
+    let unit = |r: &WorldRuntime| {
+        let rts = r.system::<axiom_plugin_rts::RtsSystem>().unwrap();
+        rts.sim
+            .units
+            .iter()
+            .find(|u| u.id == "produced/0/1")
+            .map(|u| u.health)
+    };
+    assert_eq!(unit(&r), Some(0.0));
+    // Another entity takes the ID: the simulation does not move it.
+    let reused = r
+        .state
+        .spawn(&template, "produced/0/1".into(), [30.0, 0.0, 30.0])
+        .unwrap();
+    for _ in 0..10 {
+        r.step(&ActionMap::default());
+    }
+    let at = r.state.resolve(reused).unwrap();
+    assert_eq!(
+        r.state.transforms[at].as_ref().unwrap().position,
+        [30.0, 0.0, 30.0]
+    );
+    r.state.despawn(reused).unwrap();
+    let mut w = r.state.compiled.source.clone();
+    w.title = "Hot reload RTS".into();
+    r.reconcile(w, 2).unwrap();
+    assert!(!r.state.compiled.indices.contains_key("produced/0/1"));
+    assert_eq!(unit(&r), Some(0.0));
+}
+
+/// Codex review round 7: shared combat schedules on a host with RTS and no Action plugin.
+#[test]
+fn shared_combat_schedules_without_the_action_plugin() {
+    // No bodies: this checks the schedule, not the RTS demo layout.
+    let mut w = axiom_core::World::empty("combat-only");
+    w.capabilities.insert("combat".into(), 1);
+    w.resources.insert(
+        "combat.session".into(),
+        json!({"obstacles":[],"bounds":{"min":[-500.0,-500.0],"max":[500.0,500.0]}}),
+    );
+    w.systems.push("combat.resolve".into());
+    let mut host = axiom_runtime::standard_registry();
+    host.try_add(axiom_plugin_stats::StatsPlugin).unwrap();
+    host.try_add(axiom_plugin_combat::CombatPlugin).unwrap();
+    host.try_add(axiom_plugin_rts::RtsPlugin).unwrap();
+    assert!(!host.authoring.systems.contains_key("action.simulate"));
+    let mut r = WorldRuntime::new(w, 1, host).unwrap();
+    for _ in 0..30 {
+        r.step(&ActionMap::default());
+    }
+    r.assert_valid().unwrap();
+}

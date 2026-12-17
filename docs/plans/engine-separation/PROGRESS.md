@@ -322,3 +322,23 @@ P2(讀檔時 generation 配置器多前進 1)不影響正確性,列入待辦。
 
 第六輪審查(`ef7fea9`,`target/engine-sep/review/codex-6.md`):第五輪三項確認修好,沒有新的 P0 或 P1。審查到此收斂。
 
+第七輪審查改為整個分支(`main...HEAD`,`target/engine-sep/review/codex-7.md`):5 個 P0、7 個 P1、1 個 P2,都是這個分支新增的 API(despawn、slot 重用、extension、單玩法 player)開出來的路徑。除了 P1-9 列入待辦,其餘都已修正:
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| P0-1 | `snapshot` 在既有資料庫上一律以中性空世界取代目前世界(多一個 revision) | 只有 `--pack` 時才取代;沒有 `--pack` 時與 `play` 相同,走 `run_lazy` + `--seed-pack` | 實際執行(見下) |
+| P0-2 | 系統在 `world_ready` spawn 再 despawn,同一世界 hot reload 時 `transfer_state` 用空 ID 查索引而 panic | 轉移時略過已釋放的 slot | `world.rs::a_reload_adopts_a_replacement_with_a_freed_slot` |
+| P0-3 | 只註冊 `core.health` schema(沒有 stats)就能讓 FSM 的 `health_below`/`attack` 載入,之後永遠不觸發 | FSM 工廠要求 `health` extension 存在 | `health_plugin.rs::an_authoring_schema_does_not_stand_in_for_the_health_owner` |
+| P0-4 | 命中排入後目標被 despawn 並重用 ID,combat 仍以快取的 body 結算 | resolve 前 `Combat::retain_current` 丟掉 generation 已變的 body | `combat.rs::bodies_whose_entity_changed_since_the_snapshot_take_no_hits`、`lifecycle.rs::combat_never_commits_a_hit_against_a_replaced_target` |
+| P0-5 | 外掛註冊 `plugins` topic 時 `try_add` panic | 回傳錯誤(registry 保留這個 topic) | `packaging.rs::game_file_lists_only_the_plugins_the_content_uses` |
+| P1-6 | 只透過 action 被呼叫的外掛沒寫進 `game.json` | 打包時掃 resources 裡被呼叫的 `{capability, action}` | 同上 |
+| P1-7 | 已 despawn 的 RTS 生產單位留在模擬裡,reload 後重新出現;ID 重用時還會覆蓋新實體 | RTS 追蹤自己 spawn 的 handle,結構變更時把失效的單位標為死亡並不再同步或重生 | `rts_runtime.rs::a_despawned_produced_unit_stays_gone_across_a_reload` |
+| P1-8 | `interact.use` 可以替已 despawn 的 interactor 動作 | 有待處理的 slot 變更時先重新掃描,再檢查 halted | `lifecycle.rs::interact_use_never_acts_for_a_despawned_interactor` |
+| P1-10 | 同一批次中,引用稍後 spawn 實體的欄位存成 None | 批次放置完後再解析一次型別化的實體引用 | `lifecycle.rs::a_batch_resolves_references_to_entities_it_spawns_later` |
+| P1-11 | 在 `with_extension` 裡 spawn/despawn 會跳過該 extension 的 slot hook | 這時的結構變更一律拒絕 | `lifecycle.rs::structural_changes_are_refused_inside_with_extension` |
+| P1-12 | RTS 專用 player 不能排程共用 combat(`combat.resolve` 要求 `action.simulate`) | 移除 `after`;傷害本來就在所有系統的 step 之後的 `resolve_tick` 結算 | `rts_runtime.rs::shared_combat_schedules_without_the_action_plugin` |
+| P2-13 | `world` schema 範例含 `core.health`,中性 registry 不認得 | 從範例移除 | — |
+
+P1-9(spawn 後再 despawn 留下的空 slot 讓世界不能存檔)屬於 SAVE-02「存執行期實體」的範圍,只改了錯誤訊息,列入待辦。
+
+驗證:十個反向檢查(每個修正各一,拿掉修正後對應測試失敗)全部 KILLED;`r7retain` 第一次 SURVIVED(只有純 crate 的測試),補了跑在 runtime 上的 `combat_never_commits_a_hit_against_a_replaced_target` 後 KILLED。P0-1 實際執行(`target/engine-sep/review/r7-snap`):新資料庫 `--seed-pack content/fps snapshot` → rev 1 `proving-ground`;同一資料庫再跑兩次(有/沒有 `--seed-pack`)仍是 rev 1,截圖是 REV 001 的 FPS 世界;`--pack content/fps` 內容相同也仍是 rev 1。完整 gate:fmt、clippy 乾淨,**1417 / 0 / 7**(`target/engine-sep/review/test-r7.log`);依賴邊界三組閉包 exit 0;外部外掛 fixture 10/10。

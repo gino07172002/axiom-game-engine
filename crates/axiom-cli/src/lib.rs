@@ -643,7 +643,8 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             (None, Some(h)) => Some(((h * 16 / 9).clamp(320, 7680), h.clamp(240, 4320))),
             (None, None) => None,
         };
-        let world = initial(cli.pack.as_deref(), &registry.authoring)?;
+        let pack = cli.pack.clone();
+        let authoring = registry.authoring.clone();
         let temp_db = cli.db.is_none().then(|| {
             std::env::temp_dir().join(format!("axiom-snapshot-{}.sqlite", std::process::id()))
         });
@@ -651,25 +652,31 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             .db
             .unwrap_or_else(|| temp_db.clone().expect("temp db path"));
         let _cleanup = TempDbGuard(temp_db);
-        return axiom_runtime::run(
-            axiom_runtime::RunOptions {
-                mode: axiom_runtime::RunMode::Play { player: None },
-                db,
-                replace_world: true,
-                port: 0,
-                start_play: start,
-                camera_script: Some(axiom_runtime::snapshot::CameraScriptRun {
-                    script,
-                    out_dir: out,
-                    default_overlay: default_overlay.clone(),
-                }),
-                window_size,
-                debug_overlay: Some(default_overlay),
-                ..Default::default()
-            },
-            registry,
-            world,
-        );
+        // `--pack` replaces the world; without it an existing database is rendered as it is
+        // (a new one starts from `--seed-pack` or the neutral world), never replaced.
+        let options = axiom_runtime::RunOptions {
+            mode: axiom_runtime::RunMode::Play { player: None },
+            db,
+            replace_world: pack.is_some(),
+            port: 0,
+            start_play: start,
+            camera_script: Some(axiom_runtime::snapshot::CameraScriptRun {
+                script,
+                out_dir: out,
+                default_overlay: default_overlay.clone(),
+            }),
+            window_size,
+            debug_overlay: Some(default_overlay),
+            ..Default::default()
+        };
+        return match pack.as_deref() {
+            Some(pack) => axiom_runtime::run(options, registry, initial(Some(pack), &authoring)?),
+            None => axiom_runtime::run_lazy(
+                options,
+                registry,
+                first_world(cli.seed_pack.as_deref(), &authoring, || Ok(neutral_world())),
+            ),
+        };
     }
     if let Command::InspectGlb {
         file,

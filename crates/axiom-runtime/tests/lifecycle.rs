@@ -395,3 +395,141 @@ fn the_population_budget_refuses_whole_batches_and_counts_free_slots() {
     assert_eq!(r.state.compiled.len(), axiom_core::MAX_ENTITIES);
     step(&mut r);
 }
+
+/// Codex review round 7: a structural batch resolves typed references to entities it spawns
+/// later in the same batch.
+#[test]
+fn a_batch_resolves_references_to_entities_it_spawns_later() {
+    let mut r = runtime();
+    let mut holder = minion(&r);
+    holder
+        .components
+        .insert("game.link".into(), json!({"target":"later","rank":2}));
+    let target = minion(&r);
+    let placed = r
+        .state
+        .apply_structure(&[
+            StructuralOp::Spawn {
+                template: &holder,
+                id: "holder".into(),
+                position: [60.0, 0.0, 0.0],
+            },
+            StructuralOp::Spawn {
+                template: &target,
+                id: "later".into(),
+                position: [70.0, 0.0, 0.0],
+            },
+        ])
+        .unwrap();
+    let holder = placed[0].unwrap().slot as usize;
+    let later = placed[1].unwrap().slot as usize;
+    let table = &r.state.columns["game.link"];
+    let row = table.entities.iter().position(|&e| e == holder).unwrap();
+    let axiom_core::Column::Entity(targets) = &table.fields["target"] else {
+        panic!("entity column")
+    };
+    assert_eq!(targets[row], Some(later));
+}
+
+/// Codex review round 7: `interact.use` with a despawned interactor's ID is refused even
+/// before the next step rescans (its slot may already hold another entity).
+#[test]
+fn interact_use_never_acts_for_a_despawned_interactor() {
+    let mut r = runtime();
+    let template = minion(&r);
+    let a = r.state.spawn(&template, "m/a".into(), [0.0; 3]).unwrap();
+    step(&mut r);
+    r.state.despawn(a).unwrap();
+    let mut other = template.clone();
+    other.tags = vec!["crate".into()];
+    r.state.spawn(&other, "m/b".into(), [0.0; 3]).unwrap();
+    let result = r.command(&axiom_core::gameplay::RuntimeCommand::Call {
+        capability: "interact".into(),
+        action: "use".into(),
+        args: json!({"interactor":"m/a"}),
+    });
+    assert!(result.is_err(), "{result:?}");
+}
+
+/// Codex review round 7: spawn and despawn are refused while an extension is taken out by
+/// `with_extension` (its slot hooks could not run).
+#[test]
+fn structural_changes_are_refused_inside_with_extension() {
+    let mut r = runtime();
+    let template = minion(&r);
+    let refused = r
+        .state
+        .with_extension(health::KEY, |_: &mut HealthColumn, state| {
+            state.spawn(&template, "m/inside".into(), [0.0; 3])
+        })
+        .unwrap();
+    let error = format!("{:#}", refused.unwrap_err());
+    assert!(error.contains("with_extension"), "{error}");
+    assert!(!r.state.compiled.indices.contains_key("m/inside"));
+    // Outside it works, and the hook gave the entity its health.
+    let a = r
+        .state
+        .spawn(&template, "m/outside".into(), [0.0; 3])
+        .unwrap();
+    assert_eq!(hp(&r, a.slot as usize), Some(30.0));
+}
+
+/// Codex review round 7: a hit queued against a runtime entity that is despawned and whose ID
+/// is reused before the resolve commits nothing and publishes nothing for the new entity.
+#[test]
+fn combat_never_commits_a_hit_against_a_replaced_target() {
+    use axiom_combat::{Body, Handle, Outcome};
+    let w: World = serde_json::from_value(json!({
+        "schema_version":2,"id":"stale-combat","title":"Stale combat",
+        "capabilities":{"core":1,"combat":1},
+        "systems":["combat.resolve"],
+        "entities":[{"id":"a","components":{"core.transform":{"position":[0.0,0.0,0.0]}}}],
+        "resources":{"combat.session":{"obstacles":[],"bounds":{"min":[-10.0,-10.0],"max":[10.0,10.0]}}}
+    }))
+    .unwrap();
+    let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
+    let template = r.state.compiled.entities[0].clone();
+    let t = r
+        .state
+        .spawn(&template, "t".into(), [1.0, 0.0, 0.0])
+        .unwrap();
+    let body = |id: &str, generation: u64, x: f32| Body {
+        handle: Handle {
+            id: id.into(),
+            generation,
+        },
+        owner: id.into(),
+        position: glam::Vec2::new(x, 0.0),
+        radius: 0.3,
+        faction: if id == "a" { 0 } else { 1 },
+        health: 10.0,
+        max_health: 10.0,
+        invulnerable: false,
+    };
+    let a = r.state.ids[0].generation;
+    axiom_plugin_combat::snapshot(
+        &mut r.state,
+        vec![body("a", a, 0.0), body("t", t.generation, 1.0)],
+    );
+    let hit = axiom_plugin_combat::combat(&r.state)
+        .unwrap()
+        .scene
+        .attempt("a", "t", 5.0, 2.0, None)
+        .unwrap();
+    axiom_plugin_combat::submit(&mut r.state, vec![hit]);
+    // Another system despawns `t` and reuses the ID before the resolve.
+    r.state.despawn(t).unwrap();
+    r.state
+        .spawn(&template, "t".into(), [1.0, 0.0, 0.0])
+        .unwrap();
+    axiom_plugin_combat::resolve(&mut r.state);
+    let combat = axiom_plugin_combat::combat(&r.state).unwrap();
+    assert!(
+        combat
+            .receipts
+            .iter()
+            .all(|r| r.outcome == Outcome::Rejected),
+        "{:?}",
+        combat.receipts
+    );
+}

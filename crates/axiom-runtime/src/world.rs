@@ -171,6 +171,8 @@ pub struct RuntimeState {
     free_slots: Vec<usize>,
     /// Bumped by every spawn and despawn.
     structure: u64,
+    /// Extensions taken out by `with_extension` right now (structural changes are refused).
+    lent_extensions: u32,
     /// Entities dynamically disabled via `core.set_enabled` (preserved across `sync_scenes`).
     pub disabled_entities: BTreeSet<String>,
     control_suppression: Vec<u8>,
@@ -251,10 +253,13 @@ impl RuntimeState {
         f: impl FnOnce(&mut T, &mut RuntimeState) -> R,
     ) -> Option<R> {
         let (key, mut slot) = self.extensions.remove(key)?;
+        // Spawning or despawning now would skip this extension's slot hooks.
+        self.lent_extensions += 1;
         let result = (*slot)
             .as_any_mut()
             .downcast_mut::<T>()
             .map(|value| f(value, self));
+        self.lent_extensions -= 1;
         self.extensions.restore(key, slot);
         result
     }
@@ -449,6 +454,10 @@ impl RuntimeState {
         ops: &[StructuralOp<'_>],
     ) -> Result<Vec<Option<RuntimeEntityId>>> {
         ensure!(
+            self.lent_extensions == 0,
+            "spawn and despawn are refused inside with_extension: its slot hooks would not run"
+        );
+        ensure!(
             ops.len() <= MAX_STRUCTURAL_OPS,
             "structural batch too large ({} > {MAX_STRUCTURAL_OPS})",
             ops.len()
@@ -552,6 +561,23 @@ impl RuntimeState {
                     position,
                 } => Some(self.place(template, id.clone(), *position)?),
             });
+        }
+        // A typed reference to an entity spawned later in the same batch resolves too, so
+        // the result does not depend on the order of the operations.
+        if spawns > 1 {
+            for (op, placed) in ops.iter().zip(&out) {
+                if let (StructuralOp::Spawn { template, .. }, Some(handle)) = (op, placed) {
+                    for (name, table) in &mut self.columns {
+                        if let Some(value) = template.components.get(name) {
+                            table.resolve_references(
+                                handle.slot as usize,
+                                value,
+                                &self.compiled.indices,
+                            );
+                        }
+                    }
+                }
+            }
         }
         Ok(out)
     }
@@ -683,6 +709,7 @@ impl RuntimeState {
             slot_hooks: Vec::new(),
             free_slots: Vec::new(),
             structure: 0,
+            lent_extensions: 0,
             disabled_entities: BTreeSet::new(),
             control_suppression: vec![0; compiled.len()],
             scene_active_override: None,
@@ -1333,6 +1360,10 @@ impl RuntimeRegistry {
             "requires": requires,
             "provides": provides,
         });
+        ensure!(
+            added.authoring.topics.get(PLUGINS_TOPIC) == self.authoring.topics.get(PLUGINS_TOPIC),
+            "plugin {id} may not register the discovery topic {PLUGINS_TOPIC} (the registry keeps it)"
+        );
         let topic = added
             .authoring
             .topics
@@ -3119,6 +3150,11 @@ impl WorldRuntime {
             // factories saw them); one built by `new` gets them here.
             next.state.next_generation = next.state.next_generation.max(self.state.next_generation);
             for e in &next.state.compiled.entities {
+                // A slot the replacement already freed (a system despawned in `world_ready`)
+                // holds no entity to carry over.
+                if e.id.is_empty() {
+                    continue;
+                }
                 if let Some(&old) = self.state.compiled.indices.get(&e.id) {
                     let new = next.state.compiled.indices[&e.id];
                     next.state.ids[new] = self.state.ids[old];
@@ -4311,6 +4347,35 @@ mod generation_tests {
         let slot = running.state.compiled.indices["box"];
         assert_eq!(running.state.ids[slot], boxed);
         assert_ne!(fresh, boxed);
+    }
+
+    /// Codex review round 7: a system that spawns and despawns a temporary entity in
+    /// `world_ready` leaves a freed slot in the replacement; a same-world reload adopts it.
+    #[test]
+    fn a_reload_adopts_a_replacement_with_a_freed_slot() {
+        struct Temp;
+        impl RuntimeSystem for Temp {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn step(&mut self, _state: &mut RuntimeState, _input: &ActionMap) {}
+            fn world_ready(&mut self, state: &mut RuntimeState) -> Result<()> {
+                let template = state.compiled.entities[0].clone();
+                let temp = state.spawn(&template, "temp".into(), [0.0; 3])?;
+                state.despawn(temp)
+            }
+        }
+        let mut registry = registry();
+        registry.factories.insert("holder.keep".into(), |_| {
+            Ok(Box::new(Temp) as Box<dyn RuntimeSystem>)
+        });
+        let mut running = WorldRuntime::new(world("a"), 1, registry).unwrap();
+        assert!(running.state.is_retired(1));
+        let mut titled = world("a");
+        titled.title = "Renamed".into();
+        running.reconcile(titled, 2).unwrap();
+        assert_eq!(running.state.compiled.indices["box"], 0);
+        running.assert_valid().unwrap();
     }
 
     #[test]

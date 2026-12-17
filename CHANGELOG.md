@@ -25,6 +25,17 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
   - **新增**:`axiom_runtime::run_lazy(options, registry, initial)`:資料庫沒有任何 revision 時,才在開啟資料庫的 transaction 裡呼叫 `initial` 建立第一個世界(不能和 `replace_world` 一起用)。
   - CLI 新增 `--seed-pack DIR`(資料庫還沒有任何 revision 時才讀,由資料庫開啟時的 transaction 決定,與 headless 指令相同;既有資料庫不讀這個目錄,空檔案會被初始化);`Play Axiom.cmd`、`Edit Axiom.cmd`、`scripts/play.ps1` 改用它。兩個 `.cmd` 在舊版 `axiom.exe` 不認得這個選項時(用法錯誤,exit 2)改用不帶它的指令。
 
+- Codex 第七輪審查後的修正(行為變更):
+  - `snapshot` 沒有 `--pack` 時不再取代資料庫裡的世界(之前會以中性空世界新增一個 revision);和 `play` 一樣讀 `--seed-pack`。
+  - `RuntimeState::with_extension` 執行期間,`spawn`/`despawn`/`apply_structure` 一律回傳錯誤(否則借出的 extension 收不到 slot hook)。
+  - 同一個 `apply_structure` 批次裡,型別化的實體引用可以指向批次中較晚 spawn 的實體。
+  - combat 在 resolve 前丟掉快照後已 despawn 或 ID 被重用的 body,不會對它們結算或發出事件。`combat.resolve` 不再排在 `action.simulate` 之後(傷害本來就在 `resolve_tick` 結算),RTS 專用宿主可以用共用 combat。**新增**:`axiom_combat::session::Combat::retain_current`。
+  - 打包:只透過 `runtime.bindings` 等 resources 呼叫的 `{capability, action}` 所屬的外掛也寫進 `game.json`。
+  - 外掛不能註冊 `plugins` discovery topic(`try_add` 回傳錯誤,之前會 panic)。
+  - FSM:用到 `health_below` 或 `attack` 的機器需要 `health` extension(stats 外掛),只註冊 `core.health` schema 不夠。
+  - RTS:已 despawn 的生產單位在模擬中視為死亡,hot reload 不會重新 spawn。
+  - `interact.use` 在 interactor 被 despawn 或 slot 重用後,先重新掃描再動作。
+
 ## 未發行(引擎／玩法解耦 M5)
 
 - **破壞性**:`RuntimeSystem::draw_ui` 已移除,改為 `RuntimeSystem::legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud>`,通用模擬 trait 不再出現 egui 型別。遷移:把原本的 `fn draw_ui(&self, ctx, state, ui)` 原封不動搬進 `impl axiom_runtime::legacy_hud::LegacyHud for MySystem { … }`,再在 `impl RuntimeSystem` 裡加上 `fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> { Some(self) }`。宿主的 `WorldRuntime::draw_ui` 不變。

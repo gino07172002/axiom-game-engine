@@ -82,3 +82,52 @@ fn shared_discs_and_rectangles_block_all_factions() {
     s.bodies.get_mut("b").unwrap().health = 0.0;
     assert!(s.clear("a", Vec2::new(1.0, 0.0), 0.3));
 }
+
+/// Codex review round 7: a body whose entity was despawned (or whose ID now names another
+/// entity) since the snapshot takes no hit; nothing is committed or published for it.
+#[test]
+fn bodies_whose_entity_changed_since_the_snapshot_take_no_hits() {
+    use axiom_combat::session::{BodySlot, Combat, EventBus};
+    struct Bus(usize);
+    impl EventBus for Bus {
+        fn room(&self) -> usize {
+            64
+        }
+        fn owns(&self, _: &str) -> bool {
+            true
+        }
+        fn publish(
+            &mut self,
+            _: &'static str,
+            _: u64,
+            _: std::collections::BTreeMap<String, axiom_core::gameplay::Scalar>,
+        ) {
+            self.0 += 1;
+        }
+    }
+    let mut w = axiom_core::World::empty("c");
+    w.resources.insert(
+        "combat.session".into(),
+        serde_json::json!({"obstacles":[],"bounds":{"min":[-10.0,-10.0],"max":[10.0,10.0]}}),
+    );
+    let mut combat = Combat::new(&w).unwrap().unwrap();
+    combat.scene = scene();
+    let hit = combat.scene.attempt("a", "b", 10.0, 2.0, None).unwrap();
+    combat.submit(vec![hit]).unwrap();
+    // `b` was despawned and its ID reused (a newer generation) before the resolve.
+    combat.retain_current(|id| {
+        Some(BodySlot {
+            enabled: true,
+            generation: if id == "b" { 2 } else { 1 },
+            max_health: None,
+        })
+    });
+    assert!(!combat.scene.bodies.contains_key("b"));
+    let mut bus = Bus(0);
+    combat.resolve(1, &mut bus);
+    assert!(combat
+        .receipts
+        .iter()
+        .all(|r| r.outcome == Outcome::Rejected));
+    assert_eq!(bus.0, 0);
+}

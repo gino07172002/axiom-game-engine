@@ -618,6 +618,16 @@ impl InteractSystem {
         if let Some(reason) = &self.halted {
             return Err(unavailable(format!("interact.focus halted: {reason}")));
         }
+        // An interactor or target despawned (or its slot reused) since the last step is
+        // rescanned before anything cached about it is used.
+        if self.slots.pending(state) {
+            self.scan(state, false);
+            if let Some(reason) = self.halted.clone() {
+                self.focus.fill(None);
+                self.publish(state);
+                return Err(unavailable(format!("interact.focus halted: {reason}")));
+            }
+        }
         let u = match args.get("interactor").and_then(Value::as_str) {
             Some(id) => self.interactor_index(id).ok_or_else(|| {
                 not_found(

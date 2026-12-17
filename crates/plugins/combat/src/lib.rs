@@ -86,6 +86,7 @@ impl EventBus for Bus<'_> {
 /// Resolves this tick's hits once and publishes the results.
 pub fn resolve(state: &mut RuntimeState) {
     state.with_extension(KEY, |combat: &mut Combat, state| {
+        combat.retain_current(|id| body_slot(state, id));
         let tick = state.tick;
         combat.resolve(tick, &mut Bus(&mut state.events));
     });
@@ -190,7 +191,9 @@ pub fn register(r: &mut RuntimeRegistry) {
             phase: 90,
             reads: vec!["combat.session".into()],
             writes: vec!["core.health".into()],
-            after: vec!["rts.simulate".into(), "action.simulate".into()],
+            // Damage commits in `resolve_tick`, after every system's step, so this needs no
+            // ordering against the controllers (an RTS-only host has no `action.simulate`).
+            after: vec![],
         },
     );
     for (id, fields) in [

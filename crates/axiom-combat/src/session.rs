@@ -95,6 +95,13 @@ impl Combat {
             self.scene.bodies.insert(body.handle.id.clone(), body);
         }
     }
+    /// Drops bodies whose entity was despawned, or whose ID now names another entity, since
+    /// they were snapshotted: hits against them are rejected instead of committed.
+    pub fn retain_current(&mut self, slot: impl Fn(&str) -> Option<BodySlot>) {
+        self.scene.bodies.retain(|id, body| {
+            slot(id).is_some_and(|entity| entity.generation == body.handle.generation)
+        });
+    }
     pub fn submit(&mut self, hits: Vec<Hit>) -> Result<()> {
         ensure!(
             self.pending.len() + hits.len() <= MAX_HITS,

@@ -139,7 +139,7 @@ impl WorldRuntime {
         self.checkpoint_ready()?;
         ensure!(
             self.state.compiled.len() == self.state.compiled.source.entities.len(),
-            "cannot checkpoint with runtime-spawned entities"
+            "cannot checkpoint with runtime-spawned entities (also after they were despawned; saving runtime entities is not supported yet)"
         );
         self.assert_valid()?;
         let mut entities = self
