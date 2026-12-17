@@ -1,0 +1,180 @@
+# egui → Axiom UI 全面替換計畫
+
+狀態:Phase 0–4 草稿(2026-12-18)。S1–S3 已執行,結論見「Spike 結論」;R5(`ViewportHole` 輸入分流)的 spike 排在 M4 前。等使用者看過計畫(GATE 5)才開始 M1。
+
+## Phase 0 — 需求與成功樣貌
+
+### 需求
+
+使用者決定(2026-12-18):
+
+- 把引擎目前用的 UI 系統從 egui 全面換成自製的 Axiom UI(`D:\Axiom_UI`)。
+- **直接全面替換**:不保留 egui 共存模式,也不提供切回 egui 的開關。
+- **只記錄,不改 Axiom_UI**:替換時遇到 Axiom UI 缺少的功能、做起來卡、或做不到的效果,記在 [GAPS.md](GAPS.md),不修改 `D:\Axiom_UI`。
+
+這推翻了 AGENTS.md 原本「Axiom UI 通過 parity gates 前不得移除 egui」的規則,AGENTS.md 要同步改寫(在 M1 一起改)。
+
+### 最終驗收 demo
+
+1. `cargo tree -p axiom-player-official` 與 `-p axiom` 不含任何 `egui*` crate,依賴邊界檢查在 CI 擋住它重新加入。
+2. 以 `Play Axiom.cmd` 開 FPS 世界:標題畫面、HUD、暫停選單、設定頁都由 Axiom UI 繪製,滑鼠點擊與鍵盤操作正常。
+3. 開 ADV(`content/adv`)走到一個結局:對話框、選項、頁面開關、語系切換、存讀檔都可用,`observe` 的 `ui_layout` 與替換前同一個場景的矩形一致(容差內)。
+4. 開 RTS、Action、Rhythm、Showcase 內容:各外掛的 HUD 都可用。
+5. 開編輯器:21 個 dock 分頁都能開、拖動、存回偏好(既有的偏好檔照樣讀得進來)。Scene/Game 視窗裡的 3D 畫面正確,Hierarchy 選取、Inspector 改欄位(走 transaction)、Asset Browser、Graph、Timeline、VFX、Shader、UI Editor、Console、Problems、Build 都能完成它們目前的主要操作。
+6. 所有 smoke 腳本(m0、m1、m15、m2、combat、effects)通過,截圖逐張看過。
+7. [GAPS.md](GAPS.md) 列出遷移中遇到的每一個 Axiom UI 缺口,附位置、影響與繞法。
+
+### 約束
+
+- AGENTS.md 的全部規則仍然有效,只有 egui 那一條按使用者決定修改:headless/editor parity、transaction、hot reload、scenario 重播、存檔相容、16 ms 主執行緒預算、不在熱路徑每幀配置、量測前不宣稱效能。
+- `D:\Axiom_UI` 唯讀。以 path 依賴引用,版本固定在一個 commit(見決策 #1)。
+- 共用版本已對齊:wgpu 24、winit 0.30、glam 0.29。
+- 引擎的 `ui.document`(v1/v2)是內容格式,**不改格式**;換的是它的執行與繪製後端。
+- 生成的內容與既有存檔不得因為換 UI 而失效。
+
+### Non-goals
+
+- 不改 `ui.document` 的格式,也不把它換成 AUL。
+- 不修 Axiom UI 本身的 bug 或補功能(只記錄)。
+- 不重新設計編輯器的資訊架構;每個面板先達到功能對等,不做額外改版。
+- 不做跨平台(Linux/macOS)驗證,沿用目前只驗 Windows 的範圍。
+
+### 未知與假設
+
+- 假設 Axiom UI 的嵌入模式(`UiSession::render_to_texture`)能和引擎共用同一個 wgpu device 與 swapchain,而且每幀成本在預算內 → S1 驗證。
+- 假設 `axiom-ui-axiom-adapter` 的 `ui.document` lowering 可以支撐互動(按鈕、滑桿、頁面),而不只是繪製 → S2 驗證。目前讀到的 `lower_to_display_list` 只回傳 `DisplayList` 與 `LayoutObservation`,沒有看到點擊判定。
+- 編輯器的 egui 程式碼是 immediate mode(每幀用程式碼畫出 UI),Axiom UI 是 retained mode(AUL 宣告 + 狀態綁定 + command handler)。53k 行的編輯器**不能逐行翻譯**,每個面板都要重新設計成「AUL 文件 + 狀態 + command」→ S3 量測一個面板的實際成本,用來校正後面的估算。
+
+## Phase 1 — 勘查與風險
+
+### 現況(2026-12-18 量測)
+
+- egui 出現在 75 個 `.rs` 檔、1811 處(`axiom-runtime` 與 5 個外掛 crate)。依賴:`egui 0.31`、`egui-wgpu`、`egui-winit`、`egui_dock 0.16.0`。
+- 最重的檔案:`bound_ui.rs` 177、`editor/ui.rs` 151、`editor/viewport.rs` 138、`app.rs` 98、`editor/form.rs` 62、`editor/asset_browser.rs` 60、`editor/graph.rs` 56、`tests/effects.rs` 53、`plugins/showcase` 43、`tests/ui_panels.rs` 43。
+- 編輯器 `crates/axiom-runtime/src/editor/` 共 51 個檔案、52,928 行。
+- `app.rs` 每幀用 `egui_winit::State::take_egui_input` 收輸入,`ctx.run` 裡依模式畫編輯器(`editor.draw`)或遊戲 UI(`runtime.draw_ui`);Play-in-tab 時遊戲 UI 用第二個 `egui::Context`,輸入經縮放後送進 Game 分頁的區域。
+- 外掛的 HUD 走 `axiom_runtime::legacy_hud::LegacyHud`(M5 時從 `RuntimeSystem` 拆出),fps、rts、action、rhythm、showcase 五個外掛實作它。
+- Axiom UI:7 個 crate,約 39k 行;`axiom-ui` facade 提供 `App`/`UiSession`/`HeadlessApp`;adapter 有 `ui.document` v1/v2 的 serde 鏡像、lowering、`observe.ui_layout`、`RuntimeCommandBus`、dock Spec v1 轉換。
+- **Axiom UI 工作目錄目前有 10 個未提交的修改**(`git status`,2026-12-18),有人正在平行修改它。
+
+### 風險清單
+
+| # | 風險 | 若不成立 | 驗證成本 | 處理 |
+|---|---|---|---|---|
+| R1 | 嵌入繪製無法共用引擎的 device/swapchain,或每幀成本超出預算 | 致命 | 低 | S1 |
+| R2 | adapter 只能畫 `ui.document`,不能處理互動 | 繞得過(自己做點擊判定)但工作量大增 | 低 | S2 |
+| R3 | 編輯器面板改寫成本遠超預期 | 致命(計畫時程失真) | 中 | S3 |
+| R4 | 文字輸入、IME、剪貼簿、快捷鍵在嵌入模式下不完整 | 繞得過 | 中 | S3 一併測 |
+| R5 | `ViewportHole` 與 3D 視窗的輸入分流(Scene/Game 分頁) | 致命(編輯器不能用) | 中 | M3 前 spike |
+| R6 | Axiom UI 同時被他人修改,path 依賴跟著漂移 | 繞得過 | 低 | 決策 #1 |
+| R7 | 測試大量斷言 egui 的內部狀態(`tests/ui_panels.rs` 等) | 繞得過,但每個都要重寫 | 中 | 跟著各 milestone 改 |
+| R8 | 截圖對等:字型、antialias、DPI 與 egui 不同,smoke 的截圖比對失效 | 繞得過(更新基準截圖並逐張檢視) | 低 | 每個 milestone |
+
+### Spike 清單(拋棄式,code 不進正式分支)
+
+- **S1 嵌入繪製**:在 `target/ui-spike` 的獨立 crate 中,用引擎同版 wgpu/winit 開窗,先畫一個清屏的「3D」pass,再以 `UiSession::render_to_texture(..., None)` 疊一份 AUL HUD;量測 debug 與 release 每幀 CPU 時間,確認一個 frame 內 submit 次數。問題:能不能共用 device/queue/swapchain texture?每幀成本多少?
+- **S2 `ui.document` 互動**:用 adapter 讀 `content/adv` 的 `ui.document`,lower 後畫出來;再試著讓一個按鈕點擊產生 `RuntimeCommand`。問題:adapter 有沒有點擊判定?沒有的話,`lower_to_author_document` + `UnifiedUiEngine` 能不能接手?
+- **S3 一個編輯器面板**:把 Console 分頁(輸入框、捲動清單、按鈕)用 AUL + `UiSession` 重做,接上真實的 console 資料;記錄行數、時間、遇到的缺口。問題:一個中等面板要多久?文字輸入與捲動夠不夠用?
+
+## Phase 2 — 方案設計
+
+### 決策 #1:如何引用 Axiom UI
+
+- 選項 A:path 依賴 `D:\Axiom_UI\crates\...`,直接跟著工作目錄。
+- 選項 B:git 依賴 `D:\Axiom_UI` 的固定 commit(`git = "file:///D:/Axiom_UI", rev = "..."`)。
+- 選項 C:複製一份進 repo。
+- 比較:A 會吃進他人未提交的修改(R6),建置不可重現;C 違反「不改 Axiom UI」的精神,而且兩份會分岔;B 固定版本、可重現,升級時只改 rev。B 的代價是 CI 需要能取得該 repo(目前 Axiom UI 也在 GitHub `gino07172002/Axiom_UI`,可改用遠端 URL)。
+- 決定:**B**,固定在一個已提交的 commit。
+- 後果:Axiom UI 的修正不會自動進來,升級是一個明確的動作(記在 GAPS.md 的「已在上游修正」欄)。
+
+### 決策 #2:引擎裡的 UI 抽象層
+
+- 選項 A:各處直接使用 `axiom_ui` 的型別(和現在直接用 egui 一樣)。
+- 選項 B:在 `axiom-runtime` 加一個薄的 `ui_host` 模組:持有 `UiSession`、轉送 winit 輸入、在 render 尾端合成,並定義外掛 HUD 的新 trait;面板與外掛只透過它取得 session 與狀態。
+- 比較:A 改得快,但輸入分流、多個 session(編輯器 chrome、Game 分頁裡的遊戲 UI、外掛 HUD)、DPI 與合成順序會散落各處,正是現在 `app.rs` 的 egui 程式碼難改的原因。B 多一層,但這些規則只寫一次,也是之後換掉 UI 後端時唯一要改的地方。
+- 決定:**B**。
+- 後果:`ui_host` 是新的對外介面,外掛 HUD trait 一旦發佈要走 CHANGELOG 的破壞性變更流程。
+
+### 決策 #3:外掛 HUD 的新介面(取代 `LegacyHud`)
+
+- 選項 A:外掛回傳 AUL 字串 + 每幀狀態更新(retained)。
+- 選項 B:外掛直接產生 `DisplayList`(每幀畫)。
+- 選項 C:外掛只提供 `ui.document` 片段,與內容的 HUD 走同一條路。
+- 比較:B 最接近 egui 的寫法但放棄了 Axiom UI 的版面、點擊判定與 AI 可檢視性;C 最一致,但 `ui.document` 表達不了外掛 HUD 需要的動態清單(例如 RTS 的選取單位列);A 保留 retained 的優點,狀態以型別化路徑更新。
+- 決定:**A**(spike S2 後重審:若 adapter 對 `ui.document` 的支援足夠,外掛中能用 `ui.document` 表達的部分改用 C)。
+- 後果:每個外掛 HUD 都要重寫成 AUL + 狀態;外掛 crate 依賴 `axiom-ui`(不依賴 egui)。
+
+### 決策 #4:編輯器面板的遷移方式
+
+- 選項 A:一次把整個編輯器換成 Axiom UI 的 DockController 與全部面板。
+- 選項 B:先換 chrome(dock、選單、狀態列、`ViewportHole`),面板分批改寫,每批都是可執行的狀態。
+- 比較:使用者選了「直接全面替換」,指的是最終狀態不保留 egui,而不是一次提交。A 沒有中間可驗收狀態,違反本流程的鐵律 1。B 在全部面板完成前,dock 裡會同時有 egui 面板與 Axiom UI 面板——這是過渡期的實作狀態,不是給使用者的共存選項,在最後一個 milestone 移除。
+- 決定:**B**,過渡期 egui 只存在於尚未改寫的面板內,最後一個 milestone 刪除 egui 依賴。
+- 後果:過渡期每幀有兩個 UI 繪製 pass(量測並記錄);過渡期間不發佈版本。
+
+> 本決策的過渡期若使用者不接受,替代方案是 A,但必須接受長時間沒有可執行的編輯器。開工前回報給使用者。
+
+### 決策 #5:測試
+
+- egui 內部狀態的斷言改為對 Axiom UI 的 `layout_rect`、狀態路徑與 `HeadlessApp` 的操作結果做斷言;能用 `observe.ui_layout` 的地方優先(與 AI 看到的一致)。
+- 截圖基準在每個 milestone 更新,更新前後的截圖都存進 `target/ui-migration/` 並逐張檢視。
+
+## Phase 3 — Milestone
+
+| M | 名稱 | 範圍 | 驗收(可演示的行為) | 依賴 |
+|---|---|---|---|---|
+| S | Spikes | S1–S3 | 本檔補上三個 spike 的結論與證據 | — |
+| M1 | Walking skeleton | `ui_host` 模組;axiom-ui 以固定 rev 引入;render 尾端合成一個 AUL 疊層;winit 輸入轉送;AGENTS.md 改寫 | FPS 世界跑起來,左上角多一個 Axiom UI 繪製的 FPS 計數器,點它會切換顯示;egui 的 UI 照常運作;fmt/clippy/test 綠 | S |
+| M2 | 內容 HUD | `bound_ui.rs` 的 `ui.document` 繪製與互動改走 Axiom UI(頁面、按鈕、滑桿、語系、圖片、效果、淡入) | ADV 走到結局、設定頁改值、存讀檔;`ui_layout` 與 M1 前同一場景對照;m1 smoke 通過 | M1 |
+| M3 | 外掛 HUD | 新 HUD trait;fps、rts、action、rhythm、showcase 改寫;刪除 `LegacyHud`;nameplate | 每個外掛的內容都能玩,HUD 截圖逐張檢視;m2、combat smoke 通過 | M2 |
+| M4 | 編輯器 chrome | DockController(讀既有偏好檔)、選單、狀態列、工具列、`ViewportHole` 的 Scene/Game 分頁與輸入分流 | 編輯器打開,分頁可拖動並存回;Scene 視窗可操作 gizmo;Play-in-tab 的遊戲 UI 可用 | M3 + R5 spike |
+| M4b | 引擎端自訂元件 | 以 `WidgetPaintProvider` 實作虛擬化、逐列樣式、點擊回報列 ID 的清單/樹元件(S3 的缺口 G-9–G-12),以及畫布元件的共用基礎 | Console 分頁以新元件完成:4,000 列每幀 < 2 ms(量測並標 debug/release)、點列選取物件、等級顏色與圖示保留 | M4 |
+| M5–M9 | 面板批次 | 依 S3 的實測成本分 5 批:①Hierarchy/Inspector/form ②Assets/Asset Browser/thumbnails ③Graphs/Timeline/Anim ④VFX/Shader/UI Editor ⑤Console/Problems/History/Proposals/Scenarios/Build/Settings/Agent/Help/Debug/Profiler | 每批:該批分頁的主要操作可完成,parity 測試仍通過,相關測試改寫完成 | M4 |
+| M10 | 移除 egui | 刪除 egui 依賴與殘留;依賴邊界檢查加入 `egui*` 禁止;全部 smoke | 最終驗收 demo 全部項目 | M9 |
+
+M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 session 就再拆。
+
+## Phase 4 — Pre-mortem
+
+1. **整合炸在輸入分流**:編輯器 chrome、Game 分頁的遊戲 UI、3D 視窗三方搶滑鼠與鍵盤。對策:M1 就把輸入轉送寫進 `ui_host`,M4 前針對 `ViewportHole` 再做一次 spike;分流規則集中在 `ui_host`,有單元測試。
+2. **依賴卡死在 Axiom UI 缺功能**:某個面板需要的元件(例如可編輯表格、樹狀拖放、程式碼編輯器)Axiom UI 沒有,又不能改它。對策:先查能否用 `WidgetPaintProvider`(Axiom UI 正式的擴充點)在引擎端實作;不行就記進 GAPS.md、該功能以最小可用形式完成並在驗收中標明降級,不默默拿掉功能。
+3. **範圍爆在「順便改版」**:改寫面板時順手重設計。對策:non-goals 已排除;每個面板的驗收是「既有的主要操作都能做」,不是新設計。
+4. **估算最樂觀的是 M5–M9**:53k 行的 immediate-mode 編輯器。對策:S3 實測一個面板後重估;批次可再拆;每批都是可回退點。
+5. **Axiom UI 被他人改動**:path 依賴會跟著漂移。對策:決策 #1 固定 rev。
+
+## Phase 5 — 執行協定
+
+1. 每個 milestone 走 `rigorous-change`,驗收走 `rigorous-verify`。
+2. Milestone 結束:①依驗收條件演示並記錄證據(截圖、log、測試數字)②回頭修訂本檔(以補記的方式,不改寫歷史)③寫 WORKLOG。
+3. 每遇到 Axiom UI 的缺口,當下記進 [GAPS.md](GAPS.md),不要等到 milestone 結束。
+4. 偏離計畫(介面要改、milestone 要重排)時先改本檔再繼續。
+5. 每個 milestone 結束跑 Codex 審查(gpt-6.2-sol, high),依收斂規則處理。
+
+## Spike 結論
+
+### S1 嵌入繪製(2026-12-18,通過)
+
+- 程式:`target/ui-spike/s1`(拋棄式);Axiom UI 以 `git = "file:///D:/Axiom_UI", rev = "e4077bd"` 引用。path 依賴無法建置(工作目錄的未提交修改編譯失敗,GAPS G-3),證實決策 #1。
+- 同一個 device/queue:宿主先以 `LoadOp::Clear` 畫場景,再 `render_to_texture(..., None)` 疊上 AUL HUD,透明合成正確(`target/ui-spike/s1/s1.png`,已檢視)。
+- 互動:`layout_rect("bump")` 取得按鈕位置,`pointer_event` down/up 兩次,`hit_author_id = bump`,command 執行兩次,狀態變成 `clicks 2`,截圖相符。
+- 成本(MX150,debug,依賴 opt-level 2,frame 10–299):p50 0.541 ms、p95 0.730 ms、max 1.165 ms;3 個 draw call。第一幀 164.9 ms(初始化),需要預熱(GAPS G-4)。
+- 結論:R1 解除。G-1 的額外 submit 成本可接受。
+
+### S2 `ui.document` 互動(2026-12-18,部分通過)
+
+- 程式:`target/ui-spike/s2`;內容:`content/adv`(v1)、`content/axiom-town`(v2,5 個 panel、theme、pages、templates)。
+- 繪製路徑 `lower_to_display_list`:lowering 0.13 / 0.31 ms,8 / 22 個 draw call;畫面與原本的版面一致(theme、frame、anchor、中文、選項;`adv-A.png`、`axiom-town-A.png`,已檢視)。image 需要宿主上傳 texture(GAPS G-8)。
+- 互動路徑 `lower_to_author_document` → AUL → `UiSession`:無法使用(版面全失、關閉的頁面也畫出、點擊命中錯的 widget、沒有 action;`axiom-town-B.png`,GAPS G-2)。
+- 結論:R2 成立。M2 改為「Axiom UI 負責版面與繪製,宿主負責點擊判定與命令」:點擊用 `LayoutObservation` 的 widget 矩形判定,命令取自 `UiDocument`(與現在 `bound_ui.rs` 的命令執行共用);按鈕回饋與焦點由宿主疊加(GAPS G-7)。這也表示決策 #3 的選項 C(外掛 HUD 用 `ui.document`)會繼承同樣的限制,外掛 HUD 維持選項 A(AUL + `UiSession`,S1 已證實互動可用)。
+
+### S3 編輯器面板:Console(2026-12-18,部分通過)
+
+- 程式:`target/ui-spike/s3`;AUL 28 行重做 Console 的標頭(三個等級切換、來源下拉、文字篩選、Clear)與列清單,以 100 / 1,000 / 4,000 列實測。
+- 可用:`Toggle` 綁定、`ComboBox`、`Input`(含中文)寫回狀態、`Button` 命令、`ScrollView` 滾輪。
+- 不可用或成本過高:`for` 清單沒有虛擬化(1,000 列 5.28 ms、4,000 列 14.06 ms 每幀),新增一列要整份替換(16.2 / 31.8 ms),點到某一列時宿主不知道是哪一列(GAPS G-9、G-10、G-11)。虛擬化的 `TableView` 能回報選取列,但列不能有顏色、圖示與連結(G-12)。
+- 成本:這個 spike 約 1 小時,只做到 Console 的一部分。編輯器多數面板(Console、Problems、History、Hierarchy、Assets、Scenarios)的核心都是「可點擊、有樣式、可能很長的清單」,都會碰到同樣的缺口。
+- 結論:R3 成立且比預期嚴重。在不修改 Axiom UI 的前提下,引擎端必須用 Axiom UI 的正式擴充點 `WidgetPaintProvider` 自己實作一個虛擬化、可逐列設定樣式、點擊回報列 ID 的清單元件,大部分面板才能達到功能對等;Graph、Timeline、Curve 等畫布類面板同樣要自訂元件。M5–M9 前新增一個 milestone「引擎端自訂元件」(清單/樹、畫布),並以 Console 為驗收對象。整體估算:編輯器 21 個分頁加 chrome,依 S3 的速度與缺口,每個中型面板約需 2–4 小時,全部完成需要多個 session。
+
+## 修訂補記
+
+(尚無)
