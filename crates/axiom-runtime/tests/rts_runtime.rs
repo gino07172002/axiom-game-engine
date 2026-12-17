@@ -401,3 +401,119 @@ fn shared_combat_schedules_without_the_action_plugin() {
     }
     r.assert_valid().unwrap();
 }
+
+/// Codex review round 8: a despawned unit leaves the selection, so an order for the rest of
+/// the selection still goes through.
+#[test]
+fn a_despawned_unit_leaves_the_selection() {
+    let mut r = runtime();
+    call(
+        &mut r,
+        "train",
+        json!({"building":"base/0","recipe":"worker","count":1}),
+    );
+    for _ in 0..120 {
+        r.step(&ActionMap::default());
+    }
+    call(&mut r, "select", json!({"ids":["produced/0/1","unit/0/0"]}));
+    assert_eq!(stats(&r)["selected"], 2);
+    let slot = r.state.compiled.indices["produced/0/1"];
+    let handle = r.state.ids[slot];
+    r.state.despawn(handle).unwrap();
+    r.step(&ActionMap::default());
+    assert_eq!(stats(&r)["selected"], 1);
+    call(&mut r, "move", json!({"destination":[10.0,10.0]}));
+}
+
+static SWAP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// Despawns `produced/0/1` and spawns a plain entity under its ID at tick `SWAP_AT`,
+/// during the step phase before `rts.simulate`.
+struct Swapper;
+impl axiom_runtime::world::RuntimeSystem for Swapper {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn step(&mut self, state: &mut axiom_runtime::world::RuntimeState, _: &ActionMap) {
+        if state.tick != SWAP_AT.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let slot = state.compiled.indices["produced/0/1"];
+        let mut template = state.compiled.entities[slot].clone();
+        template
+            .components
+            .retain(|name, _| name == "core.transform");
+        state.despawn(state.ids[slot]).unwrap();
+        state
+            .spawn(&template, "produced/0/1".into(), [30.0, 0.0, 30.0])
+            .unwrap();
+    }
+}
+/// Codex review round 8: a despawn by a system that steps before RTS, in the tick another
+/// unit finishes training, is noticed (the replacement is left alone).
+#[test]
+fn a_despawn_in_the_tick_another_unit_finishes_training_is_noticed() {
+    let host = || {
+        let mut host = axiom_official::installed_registry();
+        host.authoring.systems.insert(
+            "test.swap".into(),
+            SystemDescriptor {
+                id: "test.swap".into(),
+                capability: "rts".into(),
+                phase: 1,
+                reads: vec![],
+                writes: vec![],
+                after: vec![],
+            },
+        );
+        host.factories.insert("test.swap".into(), |_| {
+            Ok(Box::new(Swapper) as Box<dyn axiom_runtime::world::RuntimeSystem>)
+        });
+        let mut w = axiom_rts::content::demo_world(64).unwrap();
+        w.systems.insert(0, "test.swap".into());
+        WorldRuntime::new(w, 1, host).unwrap()
+    };
+    // The tick the second worker appears (the simulation is deterministic).
+    let mut probe = host();
+    call(
+        &mut probe,
+        "train",
+        json!({"building":"base/0","recipe":"worker","count":2}),
+    );
+    let mut second = None;
+    for _ in 0..400 {
+        probe.step(&ActionMap::default());
+        if probe.state.compiled.indices.contains_key("produced/0/2") {
+            second = Some(probe.state.tick);
+            break;
+        }
+    }
+    let second = second.expect("the second worker is trained");
+    assert!(probe.state.compiled.indices.contains_key("produced/0/1"));
+    let mut r = host();
+    call(
+        &mut r,
+        "train",
+        json!({"building":"base/0","recipe":"worker","count":2}),
+    );
+    // The step that produces the second worker runs at tick `second - 1`.
+    SWAP_AT.store(second - 1, std::sync::atomic::Ordering::SeqCst);
+    while r.state.tick < second + 5 {
+        r.step(&ActionMap::default());
+    }
+    SWAP_AT.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+    assert!(r.state.compiled.indices.contains_key("produced/0/2"));
+    let at = r.state.compiled.indices["produced/0/1"];
+    assert_eq!(
+        r.state.transforms[at].as_ref().unwrap().position,
+        [30.0, 0.0, 30.0]
+    );
+    let rts = r.system::<axiom_plugin_rts::RtsSystem>().unwrap();
+    assert_eq!(
+        rts.sim
+            .units
+            .iter()
+            .find(|u| u.id == "produced/0/1")
+            .map(|u| u.health),
+        Some(0.0)
+    );
+}

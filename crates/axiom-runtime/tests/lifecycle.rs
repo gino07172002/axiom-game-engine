@@ -525,11 +525,75 @@ fn combat_never_commits_a_hit_against_a_replaced_target() {
     axiom_plugin_combat::resolve(&mut r.state);
     let combat = axiom_plugin_combat::combat(&r.state).unwrap();
     assert!(
-        combat
-            .receipts
-            .iter()
-            .all(|r| r.outcome == Outcome::Rejected),
+        !combat.receipts.is_empty()
+            && combat
+                .receipts
+                .iter()
+                .all(|r| r.outcome == Outcome::Rejected),
         "{:?}",
         combat.receipts
     );
+}
+
+/// Codex review round 8: a callback that rolls the state back to a snapshot taken before
+/// `with_extension` (whose loan count is zero) neither panics nor leaves spawning refused.
+#[test]
+fn restoring_a_snapshot_inside_with_extension_keeps_structure_usable() {
+    let mut r = runtime();
+    let template = minion(&r);
+    let snapshot = r.state.clone();
+    r.state
+        .with_extension(health::KEY, |_: &mut HealthColumn, state| {
+            *state = snapshot.clone();
+        })
+        .unwrap();
+    r.state
+        .spawn(&template, "m/after".into(), [0.0; 3])
+        .unwrap();
+}
+
+/// Codex review round 8: a reference that comes from the schema default resolves to an
+/// entity spawned later in the same batch, and a spawn hook already sees it.
+#[test]
+fn a_default_reference_to_a_later_spawn_in_the_batch_resolves() {
+    let mut w = world();
+    w.component_schemas.insert(
+        "game.follow".into(),
+        serde_json::from_value(json!({"fields":{"target":{"ty":"entity","default":"later"}}}))
+            .unwrap(),
+    );
+    let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
+    let base = minion(&r);
+    let mut holder = base.clone();
+    holder.components.insert("game.follow".into(), json!({}));
+    let target = base.clone();
+    let placed = r
+        .state
+        .apply_structure(&[
+            StructuralOp::Spawn {
+                template: &holder,
+                id: "holder".into(),
+                position: [0.0; 3],
+            },
+            StructuralOp::Spawn {
+                template: &target,
+                id: "later".into(),
+                position: [1.0, 0.0, 0.0],
+            },
+        ])
+        .unwrap();
+    let (holder, later) = (placed[0].unwrap(), placed[1].unwrap());
+    let table = &r.state.columns["game.follow"];
+    let row = table
+        .entities
+        .iter()
+        .position(|&e| e == holder.slot as usize)
+        .unwrap();
+    let axiom_core::ir::Column::Entity(targets) = &table.fields["target"] else {
+        panic!("target is an entity column");
+    };
+    assert_eq!(targets[row], Some(later.slot as usize));
+    // Both got their health from the spawn hook (it ran after the whole batch was placed).
+    assert_eq!(hp(&r, holder.slot as usize), Some(30.0));
+    assert_eq!(hp(&r, later.slot as usize), Some(30.0));
 }

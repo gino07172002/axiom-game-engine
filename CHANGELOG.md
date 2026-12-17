@@ -36,6 +36,12 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
   - RTS:已 despawn 的生產單位在模擬中視為死亡,hot reload 不會重新 spawn。
   - `interact.use` 在 interactor 被 despawn 或 slot 重用後,先重新掃描再動作。
 
+- Codex 第八輪審查後的修正(行為變更):
+  - `ExtensionSpec::spawned` hook 改在整個 `apply_structure` 批次都放好之後才執行(依序對每個 spawn 的 slot 呼叫一次),hook 裡看得到同批次較晚 spawn 的實體。批次中的實體引用(包含 schema 預設值)不論順序都會解析。
+  - 打包只把 `"kind": "call"` 的物件當成 action 呼叫;UI 的呼叫以展開 template 之後的內容計算。
+  - FSM 的生命值功能要求 `health` extension 是 `HealthColumn`(stats 外掛),其他以同一個 key 註冊的 extension 不算。
+  - **新增**:`axiom_rts::simulation::Simulation::remove(id)`:把實體已被 despawn 的單位或建築移出遊戲(生命值歸零、清路徑、移出選取、清空生產佇列;不算擊殺)。RTS 外掛對被別的系統 despawn 的單位使用它,也不再為它們送出 combat body。
+
 ## 未發行(引擎／玩法解耦 M5)
 
 - **破壞性**:`RuntimeSystem::draw_ui` 已移除,改為 `RuntimeSystem::legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud>`,通用模擬 trait 不再出現 egui 型別。遷移:把原本的 `fn draw_ui(&self, ctx, state, ui)` 原封不動搬進 `impl axiom_runtime::legacy_hud::LegacyHud for MySystem { … }`,再在 `impl RuntimeSystem` 裡加上 `fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> { Some(self) }`。宿主的 `WorldRuntime::draw_ui` 不變。

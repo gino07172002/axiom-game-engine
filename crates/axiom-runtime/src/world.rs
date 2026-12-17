@@ -253,13 +253,15 @@ impl RuntimeState {
         f: impl FnOnce(&mut T, &mut RuntimeState) -> R,
     ) -> Option<R> {
         let (key, mut slot) = self.extensions.remove(key)?;
-        // Spawning or despawning now would skip this extension's slot hooks.
-        self.lent_extensions += 1;
+        // Spawning or despawning now would skip this extension's slot hooks. The count is
+        // put back, not decremented: `f` may restore `self` from a snapshot taken outside.
+        let lent = self.lent_extensions;
+        self.lent_extensions = lent + 1;
         let result = (*slot)
             .as_any_mut()
             .downcast_mut::<T>()
             .map(|value| f(value, self));
-        self.lent_extensions -= 1;
+        self.lent_extensions = lent;
         self.extensions.restore(key, slot);
         result
     }
@@ -551,6 +553,20 @@ impl RuntimeState {
         for slot in retiring {
             self.retire(slot);
         }
+        // Every spawned ID is indexed at the slot it will take before any row is filled, so a
+        // typed reference (authored or a schema default) to an entity spawned later in the
+        // same batch resolves: the result does not depend on the order of the operations.
+        let mut free = self.free_slots.clone();
+        let mut next = self.compiled.len();
+        for op in ops {
+            if let StructuralOp::Spawn { id, .. } = op {
+                let slot = free.pop().unwrap_or_else(|| {
+                    next += 1;
+                    next - 1
+                });
+                self.compiled.indices.insert(id.clone(), slot);
+            }
+        }
         let mut out = Vec::with_capacity(ops.len());
         for op in ops {
             out.push(match op {
@@ -562,26 +578,19 @@ impl RuntimeState {
                 } => Some(self.place(template, id.clone(), *position)?),
             });
         }
-        // A typed reference to an entity spawned later in the same batch resolves too, so
-        // the result does not depend on the order of the operations.
-        if spawns > 1 {
-            for (op, placed) in ops.iter().zip(&out) {
-                if let (StructuralOp::Spawn { template, .. }, Some(handle)) = (op, placed) {
-                    for (name, table) in &mut self.columns {
-                        if let Some(value) = template.components.get(name) {
-                            table.resolve_references(
-                                handle.slot as usize,
-                                value,
-                                &self.compiled.indices,
-                            );
-                        }
-                    }
+        // Plugin-owned per-slot state (e.g. health) follows the entities, once the whole batch
+        // is in place (a hook may look at an entity spawned later in the batch).
+        for handle in out.iter().flatten() {
+            for hooks in self.slot_hooks.clone() {
+                if let Some(spawned) = hooks.spawned {
+                    spawned(self, handle.slot as usize);
                 }
             }
         }
         Ok(out)
     }
-    /// Fills a free slot (or a new one) with a validated spawn.
+    /// Fills a free slot (or a new one) with a validated spawn; `apply_structure` already
+    /// indexed its ID at this slot and runs the slot hooks afterwards.
     fn place(
         &mut self,
         template: &CompiledEntity,
@@ -590,7 +599,7 @@ impl RuntimeState {
     ) -> Result<RuntimeEntityId> {
         let slot = self.free_slots.pop().unwrap_or(self.compiled.len());
         let fresh = slot == self.compiled.len();
-        self.compiled.indices.insert(id.clone(), slot);
+        debug_assert_eq!(self.compiled.indices.get(&id), Some(&slot));
         for (name, schema) in &self.compiled.source.component_schemas {
             if let Some(value) = template.components.get(name) {
                 self.columns
@@ -629,12 +638,6 @@ impl RuntimeState {
             self.compiled.tag_index.assign(slot, &entity.tags);
             self.compiled.entities[slot] = entity;
             self.compiled.enabled[slot] = true;
-        }
-        // Plugin-owned per-slot state (e.g. health) follows the entity.
-        for hooks in self.slot_hooks.clone() {
-            if let Some(spawned) = hooks.spawned {
-                spawned(self, slot);
-            }
         }
         Ok(runtime_id)
     }

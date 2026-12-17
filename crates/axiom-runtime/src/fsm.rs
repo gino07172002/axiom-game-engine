@@ -710,7 +710,8 @@ impl FsmSystem {
             // `health_below` and `attack` need the plugin that owns health; without it the
             // world is refused instead of the conditions silently never holding.
             ensure!(
-                !machines[m].uses_health() || state.has_extension(health::KEY),
+                !machines[m].uses_health()
+                    || state.extension::<health::HealthColumn>(health::KEY).is_some(),
                 "fsm machine {} uses health (health_below or attack); install the plugin that owns core.health (axiom.stats)",
                 agent.machine
             );

@@ -232,14 +232,16 @@ impl RtsSystem {
             .collect();
         for id in gone {
             self.handles.remove(&id);
-            for u in self.sim.units.iter_mut().filter(|u| u.id == id) {
-                u.health = 0.0;
-            }
-            for b in self.sim.buildings.iter_mut().filter(|b| b.id == id) {
-                b.health = 0.0;
-            }
+            self.sim.remove(&id);
             self.gone.insert(id);
         }
+    }
+    /// The simulation's combat bodies, without units whose entity is gone (their ID may
+    /// name another controller's entity now).
+    fn combat_bodies(&self) -> Vec<axiom_combat::Body> {
+        let mut bodies = self.sim.combat_bodies();
+        bodies.retain(|b| !self.gone.contains(&b.handle.id));
+        bodies
     }
     fn sync(&self, state: &mut RuntimeState) {
         if let Some(gameplay) = &mut state.gameplay {
@@ -696,6 +698,8 @@ impl RuntimeSystem for RtsSystem {
         Some(result)
     }
     fn step(&mut self, state: &mut RuntimeState, input: &ActionMap) {
+        // An earlier system may have despawned (and replaced) one of ours this tick.
+        self.forget_despawned(state);
         self.sim
             .set_combat(combat::combat(state).map(|c| c.scene.clone()));
         let delivered = self.sim.stats.delivered;
@@ -723,7 +727,8 @@ impl RuntimeSystem for RtsSystem {
             match result {
                 Ok(()) => {
                     self.track(state, produced.iter().cloned());
-                    self.structure = state.structure();
+                    // Another system may have despawned one of ours earlier this tick.
+                    self.forget_despawned(state);
                     for id in &produced {
                         state.events.publish(
                             "rts.simulate",
@@ -783,7 +788,7 @@ impl RuntimeSystem for RtsSystem {
             }
         }
         if combat::active(state) {
-            combat::snapshot(state, self.sim.combat_bodies());
+            combat::snapshot(state, self.combat_bodies());
             combat::submit(state, std::mem::take(&mut self.sim.hits));
         }
         self.sync(state);
@@ -791,7 +796,7 @@ impl RuntimeSystem for RtsSystem {
     fn begin_tick(&mut self, state: &mut RuntimeState) {
         self.forget_despawned(state);
         if combat::active(state) {
-            combat::snapshot(state, self.sim.combat_bodies());
+            combat::snapshot(state, self.combat_bodies());
         }
     }
     fn world_ready(&mut self, state: &mut RuntimeState) -> Result<()> {
@@ -836,15 +841,8 @@ impl RuntimeSystem for RtsSystem {
         // found against the state it ran on.
         let mut seen = old.clone_tracking();
         seen.forget_despawned(previous);
-        for u in &mut self.sim.units {
-            if seen.gone.contains(&u.id) {
-                u.health = 0.0;
-            }
-        }
-        for b in &mut self.sim.buildings {
-            if seen.gone.contains(&b.id) {
-                b.health = 0.0;
-            }
+        for id in &seen.gone {
+            self.sim.remove(id);
         }
         let mut respawned = vec![];
         for u in &self.sim.units {

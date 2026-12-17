@@ -249,16 +249,19 @@ fn plugin_player_beside(exe: &Path) -> Result<PathBuf> {
     Ok(exe.with_file_name(format!("{stem}-player{}", std::env::consts::EXE_SUFFIX)))
 }
 
-/// Collects `C.A` for every object with string fields `capability` and `action` (bounded).
+/// Collects `C.A` for every call command (`{"kind": "call", "capability": C, "action": A}`)
+/// in `value` (bounded depth). Data that only looks like one (other kinds) is not a call.
 fn called_actions(value: &Value, out: &mut BTreeSet<String>, depth: usize) {
     if depth > 32 {
         return;
     }
     match value {
         Value::Object(map) => {
-            if let (Some(Value::String(c)), Some(Value::String(a))) =
-                (map.get("capability"), map.get("action"))
-            {
+            if let (Some("call"), Some(Value::String(c)), Some(Value::String(a))) = (
+                map.get("kind").and_then(Value::as_str),
+                map.get("capability"),
+                map.get("action"),
+            ) {
                 out.insert(format!("{c}.{a}"));
             }
             for v in map.values() {
@@ -312,9 +315,15 @@ pub fn required_plugins(
     }
     // Actions the content calls (`{"capability": C, "action": A}` in rules, runtime bindings,
     // UI commands): the plugin that registered `C.A` handles them.
+    // UI calls come from the expanded document (templates fill `{NAME}` placeholders).
     let mut actions = BTreeSet::new();
-    for value in world.resources.values() {
-        called_actions(value, &mut actions, 0);
+    for (id, value) in &world.resources {
+        if id != "ui.document" {
+            called_actions(value, &mut actions, 0);
+        }
+    }
+    for call in axiom_core::gameplay::authored_calls(world)? {
+        actions.insert(format!("{}.{}", call.capability, call.action));
     }
     let uses = |plugin: &Value| {
         let provides = &plugin["provides"];
@@ -1924,9 +1933,33 @@ mod tests {
         assert!(!called(&calls));
         calls.resources.insert(
             "runtime.bindings".into(),
-            serde_json::json!({"events":[{"event":"tick","calls":[{"capability":"core","action":"ping","args":{}}]}]}),
+            serde_json::json!({"events":[{"event":"tick","calls":[{"kind":"call","capability":"core","action":"ping","args":{}}]}]}),
         );
+        // The fixture is a binding the runtime accepts.
+        serde_json::from_value::<crate::world::EventBindings>(
+            calls.resources["runtime.bindings"].clone(),
+        )
+        .unwrap()
+        .validate()
+        .unwrap();
         assert!(called(&calls));
+        // Data that only looks like a call (two variables named capability and action).
+        let mut data = axiom_core::World::empty("data");
+        data.resources.insert(
+            "behavior.program".into(),
+            serde_json::json!({"variables":{"capability":"core","action":"ping"}}),
+        );
+        assert!(!called(&data));
+        // A UI template call, named only after expansion.
+        let mut templated = axiom_core::World::empty("templated");
+        templated.resources.insert(
+            "ui.document".into(),
+            serde_json::json!({"locale":"en","catalogs":{"en":{"go":"Go"}},"widgets":[],"templates":{"t":{"params":["VERB"],"widgets":[
+                {"kind":"button","id":"b_{VERB}","text":"go","command":{"kind":"call","capability":"core","action":"{VERB}","args":{}}}]}},
+                "panels":[{"id":"p","anchor":"center","children":[]}],
+                "uses":[{"id":"u","template":"t","into":"p","instances":[{"VERB":"ping"}]}]}),
+        );
+        assert!(called(&templated));
         // The plugin list topic belongs to the registry: registering it is refused, not a panic.
         struct Squatter;
         impl Plugin for Squatter {

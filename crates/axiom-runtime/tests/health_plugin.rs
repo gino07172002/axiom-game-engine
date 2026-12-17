@@ -370,3 +370,38 @@ fn an_authoring_schema_does_not_stand_in_for_the_health_owner() {
         "{error}"
     );
 }
+
+/// Codex review round 8: an extension that happens to use the key `health` without being
+/// the health column does not stand in for the owner either.
+#[test]
+fn an_unrelated_health_extension_does_not_stand_in_for_the_owner() {
+    let mut w = World::empty("fsm");
+    w.capabilities.insert("fsm".into(), 1);
+    w.systems.push("fsm.step".into());
+    w.resources.insert(
+        "fsm.machines".into(),
+        json!({"machines":{"brute":{"initial":"hit","states":{
+            "hit":{"action":{"kind":"attack","tag":"crate","range":2.0,"damage":5.0,"interval_ticks":10}}}}}}),
+    );
+    let mut brute = entity("brute", None);
+    brute
+        .components
+        .insert("fsm.agent".into(), json!({"machine":"brute"}));
+    w.entities = vec![brute, entity("crate", None)];
+    let mut registry = axiom_runtime::standard_registry();
+    registry.extension(
+        health::KEY,
+        axiom_runtime::extension::ExtensionSpec::new(
+            |_| Ok(Some(Box::new(()))),
+            axiom_runtime::extension::ExtensionCheckpoint::Transient,
+        ),
+    );
+    let error = WorldRuntime::new(w, 1, registry)
+        .err()
+        .map(|e| format!("{e:#}"))
+        .unwrap();
+    assert!(
+        error.contains("install the plugin that owns core.health"),
+        "{error}"
+    );
+}

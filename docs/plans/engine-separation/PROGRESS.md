@@ -342,3 +342,22 @@ P2(讀檔時 generation 配置器多前進 1)不影響正確性,列入待辦。
 P1-9(spawn 後再 despawn 留下的空 slot 讓世界不能存檔)屬於 SAVE-02「存執行期實體」的範圍,只改了錯誤訊息,列入待辦。
 
 驗證:十個反向檢查(每個修正各一,拿掉修正後對應測試失敗)全部 KILLED;`r7retain` 第一次 SURVIVED(只有純 crate 的測試),補了跑在 runtime 上的 `combat_never_commits_a_hit_against_a_replaced_target` 後 KILLED。P0-1 實際執行(`target/engine-sep/review/r7-snap`):新資料庫 `--seed-pack content/fps snapshot` → rev 1 `proving-ground`;同一資料庫再跑兩次(有/沒有 `--seed-pack`)仍是 rev 1,截圖是 REV 001 的 FPS 世界;`--pack content/fps` 內容相同也仍是 rev 1。完整 gate:fmt、clippy 乾淨,**1417 / 0 / 7**(`target/engine-sep/review/test-r7.log`);依賴邊界三組閉包 exit 0;外部外掛 fixture 10/10。
+
+第八輪審查(`68f6dc5`,`target/engine-sep/review/codex-8.md`):1 個 P0、7 個 P1、1 個 P2,大多是第七輪修正不完整。全部處理:
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| P0 | `with_extension` 的回呼把狀態還原成借出前的快照(借出數為 0),離開時減一會溢位 panic | 離開時把借出數設回進入前的值,不做減法 | `lifecycle.rs::restoring_a_snapshot_inside_with_extension_keeps_structure_usable` |
+| P1 | RTS:同一個 tick 另一個單位完成訓練時,結構計數被直接更新,漏掉了較早系統做的 despawn | step 開始與生產完成時都先檢查舊 handle,不再直接取用計數 | `rts_runtime.rs::a_despawn_in_the_tick_another_unit_finishes_training_is_noticed` |
+| P1 | RTS:被 despawn 的單位留在選取中,整組移動因「unit is dead」失敗 | 新增 `Simulation::remove`:生命值歸零、清路徑、移出選取、建築清空佇列(記帳與被摧毀相同) | `rts_runtime.rs::a_despawned_unit_leaves_the_selection` |
+| P1 | RTS:已消失的單位仍送出 combat body,會蓋掉重用其 ID 的別人的 body | 送 body 前排除已消失的單位 | 沒有測試(見反向檢查) |
+| P1 | 打包漏掉 UI template 展開後才有名稱的 action | UI 的呼叫改用 `authored_calls`(展開後) | `packaging.rs::game_file_lists_only_the_plugins_the_content_uses` |
+| P1 | 打包把剛好有 `capability`/`action` 欄位的一般資料當成呼叫 | 只認 `"kind": "call"` 的物件 | 同上 |
+| P1 | 打包測試的 binding 少了 `"kind": "call"`,runtime 不會接受 | 補上,並以 `EventBindings` 解析、驗證 | 同上 |
+| P1 | 同批次引用:schema 預設值的引用仍依順序;`spawned` hook 看到的是修補前的值 | 批次裡所有 spawn 的 ID 在填任何一列之前就建立索引,`spawned` hook 在整批放好之後才執行;第七輪的第二次修補與 `ComponentTable::resolve_references` 移除 | `lifecycle.rs::a_default_reference_to_a_later_spawn_in_the_batch_resolves` |
+| P1 | 任何以 `health` 為 key 的 extension 都能通過 FSM 的檢查 | 要求該 extension 的型別是 `HealthColumn` | `health_plugin.rs::an_unrelated_health_extension_does_not_stand_in_for_the_owner` |
+| P2 | runtime 的 combat 測試在沒有任何 receipt 時也會通過 | 要求至少一筆 receipt;事件不發出由純 crate 的測試(擁有事件的 bus)涵蓋 | — |
+
+反向檢查:8 個反向檢查中 6 個 KILLED。`r8prodforget`(生產完成時不檢查、直接取計數)SURVIVED,屬於等價變異:step 開始時已經檢查過,step 中途沒有其他系統會改結構,所以生產處的檢查只是同步計數。`r8bodies`(仍送出已消失單位的 body)SURVIVED:沒有測試,因為需要 RTS 與另一個控制器共用 combat 的世界,而 RTS 示範世界在 combat 驗證下單位彼此重疊(第七輪 P1-12 測試遇到同樣的問題);以讀碼確認,列為未驗證。
+
+完整 gate:fmt、clippy 乾淨,**1422 / 0 / 7**(`target/engine-sep/review/test-r8.log`);依賴邊界 exit 0;外部外掛 fixture 10/10。

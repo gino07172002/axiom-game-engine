@@ -346,6 +346,23 @@ impl Simulation {
         self.stats.path_requests += 1;
         self.stats.max_nav_queue = self.stats.max_nav_queue.max(self.nav_queue.len());
     }
+    /// Takes a unit or building out of the game because its entity is gone (another system
+    /// despawned it): no health, no path, not selected, no queued production. Not a kill.
+    pub fn remove(&mut self, id: &str) {
+        if let Some(i) = self.units.iter().position(|u| u.id == id) {
+            self.units[i].health = 0.0;
+            self.units[i].carried = 0;
+            self.clear_path(i);
+            self.selected.remove(&i);
+        } else if let Some(b) = self.buildings.iter_mut().find(|b| b.id == id) {
+            // Queued production is lost, as when the building is destroyed.
+            let queued = b.queue.iter().map(|j| j.cost as u64).sum::<u64>();
+            self.stats.lost += queued;
+            self.stats.spent -= queued;
+            b.health = 0.0;
+            b.queue.clear();
+        }
+    }
     fn clear_path(&mut self, i: usize) {
         let u = &mut self.units[i];
         u.path.clear();
