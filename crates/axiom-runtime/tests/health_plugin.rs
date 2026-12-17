@@ -97,6 +97,15 @@ fn fsm_health_features_are_refused_without_the_owner() {
         error.contains("install the plugin that owns core.health"),
         "{error}"
     );
+    // A game of it lists the owner, although no entity has health (Codex review round 3).
+    let official = axiom_official::official_registry();
+    let ids: Vec<_> =
+        axiom_runtime::packaging::required_plugins(&official.authoring, &official.plugins, &w)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+    assert!(ids.iter().any(|id| id == health::OWNER), "{ids:?}");
     // With the owner the same world loads; a target without health takes no damage.
     let mut r = WorldRuntime::new(w, 1, with_stats()).unwrap();
     for _ in 0..30 {
@@ -267,4 +276,32 @@ fn saves_with_the_first_bare_health_form_still_load() {
     // Only health had that form: another bare entry is refused.
     json["extensions"]["other"] = json!([1, 2]);
     assert!(serde_json::from_value::<Checkpoint>(json).is_err());
+}
+
+/// Codex review round 3: a column with a row no entity has is refused on save (the loader
+/// would refuse it, and the save would replace a readable one).
+#[test]
+fn a_health_row_without_an_entity_is_never_saved() {
+    let mut r = WorldRuntime::new(arena(80.0), 1, with_stats()).unwrap();
+    r.state
+        .extension_mut::<HealthColumn>(health::KEY)
+        .unwrap()
+        .push(None);
+    let error = format!("{:#}", r.checkpoint().unwrap_err());
+    assert!(error.contains("rows for 2 entities"), "{error}");
+}
+
+/// Codex review round 3: a host that registers health directly (not through `try_add`)
+/// saves under the same owner as the stock hosts, so saves move between them.
+#[test]
+fn a_host_registering_health_directly_saves_under_the_stats_owner() {
+    let mut registry = axiom_runtime::standard_registry();
+    axiom_plugin_stats::register(&mut registry);
+    let mut r = WorldRuntime::new(arena(80.0), 1, registry).unwrap();
+    let saved = r.checkpoint().unwrap();
+    assert_eq!(saved.extensions[health::KEY].owner, health::OWNER);
+    r.restore_checkpoint(&saved).unwrap();
+    let mut stock = WorldRuntime::new(arena(80.0), 1, with_stats()).unwrap();
+    stock.restore_checkpoint(&saved).unwrap();
+    assert_eq!(hp(&stock, "hero"), Some(80.0));
 }

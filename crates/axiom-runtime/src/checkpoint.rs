@@ -400,8 +400,8 @@ impl WorldRuntime {
     /// Loads saved extension state into this freshly built runtime. Every saved key must be
     /// an extension this runtime has and can load. An extension this runtime saves but the
     /// checkpoint has no entry for (saved where its plugin was missing, or before it saved
-    /// state) is loaded at version 0 with no state: its owner accepts that only when nothing
-    /// is lost, otherwise the restore is refused instead of restarting it from the content.
+    /// state) is refused instead of restarting it from the content, unless its owner's
+    /// `missing` hook accepts the freshly built state (nothing is lost).
     fn load_extension_states(&mut self, saved: &BTreeMap<String, ExtensionEnvelope>) -> Result<()> {
         let absent: Vec<String> = self
             .state
@@ -411,13 +411,17 @@ impl WorldRuntime {
             .map(|key| key.to_string())
             .collect();
         for key in absent {
-            if let Some(ExtensionCheckpoint::Saved { load, .. }) =
-                self.extension_spec(&key).map(|spec| spec.checkpoint)
-            {
-                load(&mut self.state, 0, &Value::Null).with_context(|| {
-                    format!("checkpoint has no state of runtime extension {key}")
-                })?;
+            let Some(spec) = self.extension_spec(&key) else {
+                continue;
+            };
+            if !matches!(spec.checkpoint, ExtensionCheckpoint::Saved { .. }) {
+                continue;
             }
+            let missing = spec.missing.with_context(|| {
+                format!("checkpoint has no state of runtime extension {key}, and its plugin does not accept a save without it")
+            })?;
+            missing(&mut self.state)
+                .with_context(|| format!("checkpoint has no state of runtime extension {key}"))?;
         }
         for (key, envelope) in saved {
             // A host without the health owner reads a save of content without health made

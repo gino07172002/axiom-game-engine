@@ -203,6 +203,9 @@ struct App {
     /// Revision of the in-flight activation when `reload_assets` started it as a retry
     /// (its `cancel` stops it like an asset reload job).
     retry_rev: Option<i64>,
+    /// Background builds discarded in a row because the running runtime respawned an
+    /// entity they share while they were built ([`WorldRuntime::replacement_is_current`]).
+    stale_activations: u32,
     /// The editor asked `asset.reload` while a revision activation was in flight: it runs
     /// once that activation is done (as a protocol `reload_assets` waits for it).
     reload_waiting: bool,
@@ -624,6 +627,8 @@ struct Activation {
 
 /// Watchdog for one background runtime build.
 const ACTIVATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Stale background builds rebuilt in a row before the activation is reported as failed.
+const MAX_STALE_ACTIVATIONS: u32 = 3;
 
 /// Main-thread wall-clock phases of applying one new authoring revision (milliseconds).
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
@@ -983,6 +988,7 @@ impl App {
             console_undo_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             asset_reload,
             retry_rev: None,
+            stale_activations: 0,
             reload_waiting: false,
             writer_required: false,
             #[cfg(test)]
@@ -2760,6 +2766,32 @@ impl App {
             }
             return Ok(());
         }
+        // Built from a snapshot that a respawn made stale: rebuilt against the runtime as it is
+        // now (bounded; a world that keeps respawning that ID reports a failed activation).
+        let built = match built {
+            Ok(next) if !self.runtime.replacement_is_current(&next) => {
+                retire(next);
+                if self.stale_activations < MAX_STALE_ACTIVATIONS {
+                    self.stale_activations += 1;
+                    let started = Instant::now();
+                    let (rev, world) = self.store.current_shared()?;
+                    let timings = ReloadTimings {
+                        rev,
+                        read_ms: ms(started),
+                        background: true,
+                        ..Default::default()
+                    };
+                    self.runtime.requested_rev = rev;
+                    self.start_activation(world, rev, timings, started)?;
+                    return Ok(());
+                }
+                Err(anyhow::anyhow!(
+                    "runtime build for revision {rev}: entities it shares with the running world were respawned during {MAX_STALE_ACTIVATIONS} builds in a row"
+                ))
+            }
+            other => other,
+        };
+        self.stale_activations = 0;
         let started = Instant::now();
         let renderer = &mut self.renderer;
         let adopted = self
@@ -6192,6 +6224,63 @@ mod tests {
         assert_eq!(app.store.revision().unwrap(), base);
         assert_eq!(app.store.current().unwrap().1.entities.len(), entities);
         assert_eq!(app.editor.as_ref().unwrap().world.entities.len(), entities);
+    }
+
+    /// Codex review round 3: a background build whose snapshot a respawn made stale is
+    /// rebuilt instead of adopted, and the rebuild is adopted.
+    #[test]
+    fn a_background_build_made_stale_by_a_respawn_is_rebuilt_not_adopted() {
+        let mut app = editor_app();
+        let rev = app.runtime.rev;
+        let slot = app.runtime.state.compiled.indices["box"];
+        let template = app.runtime.state.compiled.entities[slot].clone();
+        let first = app
+            .runtime
+            .state
+            .spawn(&template, "unit".into(), [0.0; 3])
+            .unwrap();
+        let mut added = app.store.current().unwrap().1;
+        let mut unit = axiom_core::Entity::new("unit");
+        unit.set("core.transform", axiom_core::Transform::default())
+            .unwrap();
+        added.entities.push(unit);
+        if let Some(scene) = added.scenes.first_mut() {
+            scene.entities.push("unit".into());
+        }
+        let next = WorldRuntime::new_replacing(
+            &added,
+            rev,
+            app.runtime.registry_clone(),
+            app.runtime.replacement(crate::world::GENERATION_HEADROOM),
+        );
+        app.runtime.state.despawn(first).unwrap();
+        app.runtime
+            .state
+            .spawn(&template, "unit".into(), [0.0; 3])
+            .unwrap();
+        app.runtime.requested_rev = rev;
+        app.activation = Some(Activation {
+            rev,
+            job: crate::jobs::Job::spawn("activation", "stale", ACTIVATION_TIMEOUT, move |_| next)
+                .unwrap(),
+            timings: ReloadTimings::default(),
+            cancelled: false,
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        while app.stale_activations == 0 {
+            app.poll_activation_within(std::time::Duration::from_millis(100))
+                .unwrap();
+            assert!(Instant::now() < deadline, "stale build never finished");
+        }
+        assert!(app.activation.is_some(), "rebuilt");
+        assert!(app.error.is_none());
+        while app.activation.is_some() {
+            app.poll_activation_within(std::time::Duration::from_millis(100))
+                .unwrap();
+            assert!(Instant::now() < deadline, "rebuild never adopted");
+        }
+        assert_eq!(app.stale_activations, 0);
+        assert_eq!(app.runtime.activation_error, None);
     }
 
     #[test]

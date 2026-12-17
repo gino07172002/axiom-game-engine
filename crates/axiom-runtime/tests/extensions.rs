@@ -316,8 +316,8 @@ impl Plugin for CountPlugin {
                     version: 1,
                     save: |state| Ok(json!(state.extension::<Count>("test.count").unwrap().0)),
                     load: |state, version, value| {
-                        // Version 0: the save has no count; the content default would lose it.
-                        ensure!(version >= 1, "a save without the count cannot be restored");
+                        // The runtime never passes a version this build cannot read.
+                        assert!(version == 1, "unexpected version {version}");
                         state.extension_mut::<Count>("test.count").unwrap().0 =
                             value.as_u64().unwrap_or_default();
                         Ok(())
@@ -344,7 +344,7 @@ fn a_checkpoint_without_a_saved_extension_entry_is_refused() {
     let error = format!("{:#}", r.restore_checkpoint(&broken).unwrap_err());
     assert!(
         error.contains("no state of runtime extension test.count")
-            && error.contains("cannot be restored"),
+            && error.contains("does not accept a save without it"),
         "{error}"
     );
     assert_eq!(r.state.extension::<Count>("test.count").unwrap().0, 42);

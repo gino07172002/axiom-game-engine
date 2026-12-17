@@ -268,6 +268,11 @@ pub fn required_plugins(
     for prefab in world.prefabs.values() {
         components.extend(prefab.components.keys().map(String::as_str));
     }
+    // An FSM that reads or changes health needs the owner of `core.health`, which the FSM
+    // system refuses to run without, even when no entity has health yet.
+    if crate::fsm::uses_health(world)? {
+        components.insert(axiom_core::health::COMPONENT);
+    }
     // A pack that exports or imports a native event needs the plugin declaring its contract,
     // and an import needs the plugin that made its consumer system an event consumer.
     let mut events = BTreeSet::new();

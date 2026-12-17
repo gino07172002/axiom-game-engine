@@ -10,7 +10,7 @@
 //! Gameplay plugins read and write health through `axiom_core::health` and the key; they do
 //! not depend on this crate.
 use anyhow::{ensure, Context, Result};
-pub use axiom_core::health::{Health, HealthColumn, COMPONENT, KEY};
+pub use axiom_core::health::{Health, HealthColumn, COMPONENT, KEY, OWNER};
 use axiom_runtime::{
     extension::{ExtensionCheckpoint, ExtensionSpec, ExtensionState},
     world::{Plugin, RuntimeRegistry, RuntimeState},
@@ -47,8 +47,14 @@ pub fn register(r: &mut RuntimeRegistry) {
         .ready(ready)
         .transfer(transfer)
         .spawned(spawned)
-        .despawned(despawned),
+        .despawned(despawned)
+        .missing(missing),
     );
+    // Also when a host registers health directly (not through `try_add(StatsPlugin)`): its
+    // saves name the same owner as the stock hosts', so they move between them.
+    if let Some(spec) = r.extensions.get_mut(KEY) {
+        spec.owner = OWNER.into();
+    }
 }
 
 /// The authored `core.health` of every compiled entity (merged with its prefab). Every world
@@ -122,6 +128,12 @@ fn save(state: &RuntimeState) -> Result<Value> {
     // A save the loader would refuse is refused here, before anything is written: values in
     // range, and health exactly where the content has it (the layout `load` checks).
     column.validate()?;
+    ensure!(
+        column.len() == state.compiled.entities.len(),
+        "health has {} rows for {} entities",
+        column.len(),
+        state.compiled.entities.len()
+    );
     for (slot, entity) in state.compiled.entities.iter().enumerate() {
         ensure!(
             column.get(slot).is_some() == entity.components.contains_key(COMPONENT),
@@ -139,17 +151,22 @@ fn save(state: &RuntimeState) -> Result<Value> {
 /// Into a runtime freshly built from the checkpoint's content: same entities, same layout.
 /// Version 0: the save has no health state (written where this plugin was not installed, or
 /// before it saved any); accepted only when no entity has health, so nothing is lost.
-fn load(state: &mut RuntimeState, version: u32, value: &Value) -> Result<()> {
+/// The save has no health state (written where this plugin was not installed, or before it
+/// saved any): accepted only when no entity has health, so nothing is lost.
+fn missing(state: &mut RuntimeState) -> Result<()> {
+    let column = state
+        .extension::<HealthColumn>(KEY)
+        .context("health not active")?;
+    ensure!(
+        (0..column.len()).all(|slot| column.get(slot).is_none()),
+        "checkpoint has no health state, but this content has entities with health"
+    );
+    Ok(())
+}
+fn load(state: &mut RuntimeState, _version: u32, value: &Value) -> Result<()> {
     let column = state
         .extension_mut::<HealthColumn>(KEY)
         .context("health not active")?;
-    if version == 0 {
-        ensure!(
-            (0..column.len()).all(|slot| column.get(slot).is_none()),
-            "checkpoint has no health state, but this content has entities with health"
-        );
-        return Ok(());
-    }
     let saved: Vec<Option<Health>> = serde_json::from_value(value.clone())?;
     ensure!(
         saved.len() == column.len()

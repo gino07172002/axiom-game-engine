@@ -412,12 +412,20 @@ fn initial(pack: Option<&std::path::Path>, registry: &axiom_core::Registry) -> R
     }
     Ok(neutral_world())
 }
-/// `--seed-pack` only matters for a database that does not exist yet, so an existing one
-/// opens even when the seed pack is missing or broken. The store still decides at open time
-/// whether the database is new, so a race never changes an existing database: a database
-/// created meanwhile ignores the loaded seed, and one deleted meanwhile starts neutral.
-fn seed_for<'a>(seed: &'a Option<PathBuf>, db: &std::path::Path) -> Option<&'a std::path::Path> {
-    seed.as_deref().filter(|_| !db.exists())
+/// `--seed-pack`: a database without a revision yet starts from the seed pack. The store
+/// decides that inside its open transaction (as for the headless commands), so the pack is
+/// read only when the database is new, however its path is written (a SQLite URI, an empty
+/// file), an existing database opens even when the seed pack is missing or broken, and a
+/// database created meanwhile by another process is never changed.
+fn seed_database(
+    db: &std::path::Path,
+    seed: Option<&std::path::Path>,
+    registry: &axiom_core::Registry,
+) -> Result<()> {
+    if let Some(seed) = seed {
+        Store::open_lazy(db, registry.clone(), || initial(Some(seed), registry))?;
+    }
+    Ok(())
 }
 /// `content/empty`: id `empty`, capability `core` 1, no entities.
 pub fn neutral_world() -> World {
@@ -591,10 +599,8 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             )?)
         };
         let db = cli.db.unwrap_or_else(|| "data/world.sqlite".into());
-        let world = initial(
-            cli.pack.as_deref().or(seed_for(&cli.seed_pack, &db)),
-            &registry.authoring,
-        )?;
+        seed_database(&db, cli.seed_pack.as_deref(), &registry.authoring)?;
+        let world = initial(cli.pack.as_deref(), &registry.authoring)?;
         return axiom_runtime::run(
             axiom_runtime::RunOptions {
                 mode: axiom_runtime::RunMode::Play { player: None },
@@ -816,7 +822,8 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             )?)
         };
         let db = cli.db.unwrap_or_else(|| "data/editor.sqlite".into());
-        let world = if let Some(path) = cli.pack.as_deref().or(seed_for(&cli.seed_pack, &db)) {
+        seed_database(&db, cli.seed_pack.as_deref(), &registry.authoring)?;
+        let world = if let Some(path) = cli.pack.as_deref() {
             initial(Some(path), &registry.authoring)?
         } else {
             registry
@@ -1380,15 +1387,30 @@ fn print(value: &serde_json::Value, pretty: bool) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// --seed-pack is only read for a database that does not exist yet.
+    /// --seed-pack is only read for a database without a revision, decided by the store: an
+    /// existing one opens with a missing seed pack and is never changed; an empty file is
+    /// seeded.
     #[test]
     fn the_seed_pack_is_read_only_for_a_new_database() {
-        let seed = Some(PathBuf::from("content/does-not-exist"));
-        let existing = std::env::current_exe().unwrap();
-        assert_eq!(seed_for(&seed, &existing), None);
-        let missing = existing.with_file_name("no-such-database.sqlite");
-        assert_eq!(seed_for(&seed, &missing), seed.as_deref());
-        assert_eq!(seed_for(&None, &missing), None);
+        let registry = axiom_core::Registry::core();
+        let dir = std::env::temp_dir().join(format!("axiom-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = std::path::Path::new("content/does-not-exist");
+        let seed =
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/empty"));
+        // An empty file is a new database: seeded.
+        let empty = dir.join("empty.sqlite");
+        std::fs::write(&empty, b"").unwrap();
+        seed_database(&empty, Some(seed), &registry).unwrap();
+        let (rev, world) = Store::open(&empty).unwrap().current().unwrap();
+        assert_eq!((rev, world.id.as_str()), (1, "empty"));
+        // An existing database: the missing seed is never read, nothing is written.
+        assert!(seed_database(&empty, Some(missing), &registry).is_ok());
+        assert_eq!(Store::open(&empty).unwrap().current().unwrap().0, 1);
+        // A new database with a missing seed is refused.
+        assert!(seed_database(&dir.join("new.sqlite"), Some(missing), &registry).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// MIG-03: with no `--pack`, a new database starts from the neutral empty world (the same

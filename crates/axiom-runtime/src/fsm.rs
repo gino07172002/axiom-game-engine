@@ -622,6 +622,18 @@ fn validate_radius(w: &World) -> Result<()> {
 /// Cross-object checks `fsm.step` needs to start. Strict on write (`Registry::validate_write`:
 /// preview, apply, proposals, editor commits): a revision stored before these checks still
 /// opens and undoes, while a write may not introduce an invalid reference.
+/// Whether the world runs an FSM that reads or changes health (`health_below`, `attack`): it
+/// needs the plugin that owns `core.health` even when no entity has health (packaging).
+pub(crate) fn uses_health(w: &World) -> Result<bool> {
+    if !w.systems.iter().any(|s| s == "fsm.step") || !w.resources.contains_key("fsm.machines") {
+        return Ok(false);
+    }
+    let defs: Machines = w.resource("fsm.machines")?;
+    Ok(defs
+        .machines
+        .iter()
+        .any(|(id, m)| Compiled::new(id, m).uses_health()))
+}
 fn validate_world(w: &World) -> Result<()> {
     if !w.systems.iter().any(|s| s == "fsm.step") {
         return Ok(());

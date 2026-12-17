@@ -281,3 +281,16 @@ P2(讀檔時 generation 配置器多前進 1)不影響正確性,列入待辦。
 
 驗證:十個反向檢查都做過(把修正改回去,對應測試會失敗):R2-1、R2-2、R2-3、R2-4、R2-5、R2-6、R2-8 各一個,R2-7 的 owner、版本、長度三個條件各一個。完整 gate:fmt 與 clippy 乾淨,**1405 / 0 / 7**(`target/engine-sep/review/test-r2.log`);外部外掛 fixture 10/10;`axiom-runtime`/`axiom-core` 的依賴閉包檢查 exit 0。
 
+第三輪審查範圍是 `396b473`(第二輪修正),報了 4 個 P0、3 個 P1(`target/engine-sep/review/codex-3.md`)。第二輪八項確認修好,其中三項(R2-1、R2-3、R2-5)還有未涵蓋的情況。只有 R3-4 是 `396b473` 造成的,其他是更早就存在的問題,但都在這個分支的程式碼裡,依收斂規則全部修正。R3-1 與 R3-5 取代 R2-1 的 `seed_for`,R3-4 取代 R2-3 的「版本 0」作法。
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| R3-1(P0)、R3-5(P1) | `seed_for` 用路徑存不存在來判斷新資料庫:SQLite URI 寫法的既有資料庫仍會去讀 seed;空檔案或沒有 revision 的資料庫則略過 seed | 改成 `seed_database`:在 `run` 之前先用 `Store::open_lazy` 開資料庫,由開啟時的 transaction 決定是否新資料庫(與 headless 指令相同)。Windows 上絕對路徑的 URI 本來就會在 store 的 `create_dir_all` 失敗,現在 GUI 與 headless 對 URI 的處理一致 | `lib.rs::the_seed_pack_is_read_only_for_a_new_database`(空檔案、既有資料庫加不存在的 seed、新資料庫加不存在的 seed) |
+| R3-2(P0) | `HealthColumn::push` 多出一列後仍可存檔,讀檔會拒絕 | stats 存檔時檢查列數等於實體數 | `health_plugin.rs::a_health_row_without_an_entity_is_never_saved` |
+| R3-3(P0) | 直接呼叫 `axiom_plugin_stats::register` 的宿主,extension owner 是空字串,讀不了 M3c 存檔,中性 player 也讀不了它的存檔 | `register` 自己把 owner 設成 `axiom.stats`(`try_add` 設的值相同) | `health_plugin.rs::a_host_registering_health_directly_saves_under_the_stats_owner` |
+| R3-4(P0,`396b473` 造成) | 用版本 0 呼叫既有的 `ExtensionLoad`:原本保證版本在 `1..=version`,窮舉 match 的 loader 會 panic,寬鬆的 loader 會默默接受遺失的狀態 | 改成選用的 `ExtensionSpec::missing` hook;沒設定就拒絕。`load` 的版本保證恢復原狀。stats 設定這個 hook | `extensions.rs`(沒有 hook 時拒絕;CountPlugin 的 load 對非 1 的版本 panic)、`save_contract.rs`(stats 的 hook) |
+| R3-6(P1) | 背景 hot reload 建置期間,執行中的 runtime 用同一個 ID 重新 spawn 兩邊共有的實體;`adopt` 換上新 handle,建構子或系統工廠保留的 snapshot handle 就失效 | `WorldRuntime::replacement_is_current`:`poll_activation` 採用前檢查;過期就丟棄並針對目前的 runtime 重建,連續最多 3 次,之後回報 activation 失敗 | `world.rs::a_replacement_is_stale_when_an_entity_it_shares_was_respawned_meanwhile`、`app.rs::a_background_build_made_stale_by_a_respawn_is_rebuilt_not_adopted` |
+| R3-7(P1) | 用到 `health_below`/`attack` 的 FSM 而沒有實體有生命值時,`game.json` 不列 `axiom.stats`,中性 player 通過預檢後才失敗 | `fsm::uses_health`;`required_plugins` 把這種世界當成使用 `core.health` | `health_plugin.rs::fsm_health_features_are_refused_without_the_owner`(新增打包斷言) |
+
+驗證:八個反向檢查都做過(R3-1/5、R3-2、R3-3、R3-4 的 stats hook 與「沒有 hook 就拒絕」、R3-6 的判斷式與 app 接線、R3-7),把修正改回去,對應測試都會失敗。完整 gate:fmt 與 clippy 乾淨,**1409 / 0 / 7**(`target/engine-sep/review/test-r3.log`);外部外掛 fixture 10/10。
+

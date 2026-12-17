@@ -94,10 +94,7 @@ impl std::fmt::Debug for ExtensionCheckpoint {
 /// Hooks receive the whole runtime state; the extension's own state is in its slot.
 pub type ExtensionCreate = fn(&RuntimeState) -> Result<Option<Box<dyn ExtensionState>>>;
 pub type ExtensionSave = fn(&RuntimeState) -> Result<Value>;
-/// `(state, saved version, saved state)`. Version 0 with `Value::Null` means the checkpoint has
-/// no entry for this extension (written where the plugin was missing or did not save yet): accept
-/// it only when the freshly built state loses nothing by it, otherwise return an error so the
-/// restore is refused.
+/// `(state, saved version, saved state)`; the version is always in `1..=` the current one.
 pub type ExtensionLoad = fn(&mut RuntimeState, u32, &Value) -> Result<()>;
 pub type ExtensionHook = fn(&mut RuntimeState);
 pub type ExtensionCheck = fn(&mut RuntimeState) -> Result<()>;
@@ -128,6 +125,10 @@ pub struct ExtensionSpec {
     pub spawned: Option<ExtensionSlotHook>,
     /// After `RuntimeState::despawn` retired a slot (drop what the slot held).
     pub despawned: Option<ExtensionSlotHook>,
+    /// A checkpoint has no entry for this `Saved` extension (written where its plugin was
+    /// not installed, or before the extension saved state), on the freshly built state:
+    /// return `Ok` only when nothing is lost by that. Without it such a restore is refused.
+    pub missing: Option<ExtensionCheck>,
 }
 impl ExtensionSpec {
     pub fn new(create: ExtensionCreate, checkpoint: ExtensionCheckpoint) -> Self {
@@ -141,7 +142,12 @@ impl ExtensionSpec {
             observe: None,
             spawned: None,
             despawned: None,
+            missing: None,
         }
+    }
+    pub fn missing(mut self, hook: ExtensionCheck) -> Self {
+        self.missing = Some(hook);
+        self
     }
     pub fn spawned(mut self, hook: ExtensionSlotHook) -> Self {
         self.spawned = Some(hook);
@@ -171,7 +177,7 @@ impl ExtensionSpec {
     /// be replaced).
     pub(crate) fn fingerprint(&self) -> String {
         format!(
-            "{:x}|{:?}|{:x}|{:x}|{:x}|{:x}|{:x}|{:x}",
+            "{:x}|{:?}|{:x}|{:x}|{:x}|{:x}|{:x}|{:x}|{:x}",
             self.create as usize,
             self.checkpoint,
             self.begin_tick.map_or(0, |f| f as usize),
@@ -180,6 +186,7 @@ impl ExtensionSpec {
             self.observe.map_or(0, |f| f as usize),
             self.spawned.map_or(0, |f| f as usize),
             self.despawned.map_or(0, |f| f as usize),
+            self.missing.map_or(0, |f| f as usize),
         )
     }
 }
