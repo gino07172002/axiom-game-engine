@@ -16,11 +16,11 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 外掛 API 沒有變更。
 - Codex 審查後的修正(行為變更,外掛可能看得到):
   - `RuntimeState::resolve`:已釋放的 slot 一律不解析(即使拿的是 `ids[slot]` 上顯示的 handle);hot reload 後換了 slot 的實體,舊 handle 仍可解析。
-  - `axiom-plugin-stats`:每個世界都建立 `health` extension(之後 spawn 的實體才有地方放生命值)。存檔前會檢查數值範圍,以及生命值只出現在內容有 `core.health` 的實體上;讀取端不能讀的存檔一律不寫。stats 存檔前也會檢查欄位列數等於實體數。新增常數 `axiom_core::health::OWNER`(`"axiom.stats"`)。直接呼叫 `axiom_plugin_stats::register` 的宿主,存檔的 owner 也是 `axiom.stats`;它較早寫出、owner 為空字串的 `health` 存檔照樣讀得進來。
+  - `axiom-plugin-stats`:每個世界都建立 `health` extension(之後 spawn 的實體才有地方放生命值)。存檔前會檢查數值範圍,以及生命值只出現在內容有 `core.health` 的實體上;讀取端不能讀的存檔一律不寫。stats 存檔前也會檢查欄位列數等於實體數。新增常數 `axiom_core::health::OWNER`(`"axiom.stats"`)。直接呼叫 `axiom_plugin_stats::register` 的宿主,存檔的 owner 也是 `axiom.stats`;它較早寫出、owner 為空字串的 `health` 存檔,在安裝了 stats 的宿主上照樣讀得進來。
   - **新增**:`ExtensionSpec::missing(hook)`(`ExtensionCheck`)。存檔裡沒有某個 `Saved` extension 的項目時(存檔時沒裝它的外掛,或它當時還是 `Transient`),讀檔會對剛建好的狀態呼叫這個 hook:沒有東西會遺失就回傳 `Ok`,否則回傳錯誤。沒有設定 hook 的 extension 遇到這種存檔一律拒絕。`ExtensionLoad` 收到的版本仍一定在 `1..=` 目前版本之間,既有的 loader 不用改。stats 外掛已設定這個 hook。
   - 讀檔:沒有生命值的內容在官方 player 存的檔,中性 player 也能讀(health envelope 必須是 `axiom.stats` 版本 1、每個 authored 實體一個 null);其他 owner、版本或內容一律拒絕。這個分支最早的存檔把 `health` 寫成裸陣列,讀成 `axiom.stats` 版本 1。`HealthColumn::damage` 限制在 `0..=max`。
   - Extension 建構子(`ExtensionSpec::create`)在讀檔與 hot reload 時看到的已是最終 handle,保留的 handle 之後仍可解析。
-  - 打包:只讓某個 system 成為事件 consumer(`event_consumers`)的外掛,在 pack 匯入事件到該 consumer 時也會寫進 `game.json`。FSM agent(authored 實體或 prefab)用到 `health_below` 或 `attack` 的機器時,`axiom.stats` 會寫進 `game.json`(即使沒有實體有生命值);沒有 agent 使用的機器不算。
+  - 打包:只讓某個 system 成為事件 consumer(`event_consumers`)的外掛,在 pack 匯入事件到該 consumer 時也會寫進 `game.json`。世界執行 FSM,而且 `fsm.machines` 定義了用到 `health_below` 或 `attack` 的機器時(以編譯後的轉移為準),`axiom.stats` 會寫進 `game.json`,即使沒有實體有生命值。每台定義的機器都算,因為 prefab 或原生系統可能建立它的 agent;不用的機器請從定義中刪除。定義無效時打包會回報錯誤。
   - 打包:pack 匯出或匯入某個 native event 時,宣告該事件契約的外掛也會寫進 `game.json`。
   - **新增**:`axiom_runtime::run_lazy(options, registry, initial)`:資料庫沒有任何 revision 時,才在開啟資料庫的 transaction 裡呼叫 `initial` 建立第一個世界(不能和 `replace_world` 一起用)。
   - CLI 新增 `--seed-pack DIR`(資料庫還沒有任何 revision 時才讀,由資料庫開啟時的 transaction 決定,與 headless 指令相同;既有資料庫不讀這個目錄,空檔案會被初始化);`Play Axiom.cmd`、`Edit Axiom.cmd`、`scripts/play.ps1` 改用它。兩個 `.cmd` 在舊版 `axiom.exe` 不認得這個選項時(用法錯誤,exit 2)改用不帶它的指令。

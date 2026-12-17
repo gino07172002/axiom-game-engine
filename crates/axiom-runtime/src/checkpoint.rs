@@ -91,14 +91,7 @@ fn read_extensions<'de, D: serde::Deserializer<'de>>(
     let mut out = BTreeMap::new();
     for (key, form) in BTreeMap::<String, Form>::deserialize(d)? {
         let envelope = match form {
-            // A host that registered health directly before `register` named its owner saved
-            // it with an empty owner: it is the stats plugin's state.
-            Form::Envelope(mut e) => {
-                if key == health::KEY && e.owner.is_empty() {
-                    e.owner = health::OWNER.into();
-                }
-                e
-            }
+            Form::Envelope(e) => e,
             Form::Bare(slots) if key == health::KEY => ExtensionEnvelope {
                 owner: health::OWNER.into(),
                 version: 1,
@@ -454,8 +447,12 @@ impl WorldRuntime {
             let spec = self.extension_spec(key).with_context(|| {
                 format!("checkpoint holds state of runtime extension {key} of {owner}, which is not installed")
             })?;
+            // A host that registered the stats plugin's health directly before `register` named
+            // the owner saved it with an empty one; only that installed owner reads it so.
+            let legacy_direct_stats =
+                key == health::KEY && envelope.owner.is_empty() && spec.owner == health::OWNER;
             ensure!(
-                spec.owner == envelope.owner,
+                spec.owner == envelope.owner || legacy_direct_stats,
                 "checkpoint holds state of runtime extension {key} of {owner}, but the installed one belongs to {}",
                 if spec.owner.is_empty() { "the host".to_owned() } else { format!("plugin {}", spec.owner) }
             );

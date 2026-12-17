@@ -106,23 +106,23 @@ fn fsm_health_features_are_refused_without_the_owner() {
             .map(|(id, _)| id)
             .collect();
     assert!(ids.iter().any(|id| id == health::OWNER), "{ids:?}");
-    // Machines no agent uses do not count, and definitions are only read: an initial state
-    // the runtime would refuse does not panic the packaging helper (Codex review round 4).
-    let mut unused = w.clone();
-    unused.resources.insert(
-        "fsm.machines".into(),
-        json!({"machines":{
-            "brute":{"initial":"idle","states":{"idle":{"action":{"kind":"stop"}}}},
-            "spare":{"initial":"missing","states":{
-                "hit":{"action":{"kind":"attack","tag":"crate","range":2.0,"damage":5.0,"interval_ticks":10}}}}}}),
-    );
-    let ids: Vec<_> =
-        axiom_runtime::packaging::required_plugins(&official.authoring, &official.plugins, &unused)
-            .unwrap()
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-    assert!(!ids.iter().any(|id| id == health::OWNER), "{ids:?}");
+    // Codex review rounds 4 and 5: a machine is counted as compiled (a wildcard transition
+    // into the only state is no edge), every defined machine counts (a native system may
+    // create its agent), and an invalid definition is an error, never a panic.
+    let required = |machines: Value| {
+        let mut world = w.clone();
+        world.resources.insert("fsm.machines".into(), machines);
+        axiom_runtime::packaging::required_plugins(&official.authoring, &official.plugins, &world)
+            .map(|ids| ids.into_iter().any(|(id, _)| id == health::OWNER))
+    };
+    let idle = json!({"initial":"idle","states":{"idle":{"action":{"kind":"stop"}}},
+        "transitions":[{"from":"*","to":"idle","when":{"kind":"health_below","value":10.0}}]});
+    let attack = json!({"initial":"hit","states":{"hit":{"action":{"kind":"attack","tag":"crate","range":2.0,"damage":5.0,"interval_ticks":10}}}});
+    assert!(!required(json!({"machines":{"brute":idle}})).unwrap());
+    assert!(required(json!({"machines":{"brute":idle,"spare":attack}})).unwrap());
+    let mut broken = attack;
+    broken["initial"] = json!("missing");
+    assert!(required(json!({"machines":{"brute":idle,"spare":broken}})).is_err());
     // With the owner the same world loads; a target without health takes no damage.
     let mut r = WorldRuntime::new(w, 1, with_stats()).unwrap();
     for _ in 0..30 {

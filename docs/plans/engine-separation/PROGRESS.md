@@ -311,3 +311,12 @@ P2(讀檔時 generation 配置器多前進 1)不影響正確性,列入待辦。
 
 驗證:三個反向檢查都做過(seed helper、FSM 只看 agent、空 owner)。完整 gate:fmt 乾淨,**1408 / 0 / 7**(`target/engine-sep/review/test-r4.log`;比第三輪少的兩個是撤回的 R3-6 測試,多一個新測試);clippy 第一次報出一個 `Ok(…?)`,修正後 clippy 乾淨,`axiom` 的測試重跑通過。實際 GUI 路徑(`target/engine-sep/review/seed-gui`):新資料庫加 `--seed-pack content/fps` 執行 `play`,exit 0,`query` 顯示 rev 1、`proving-ground`;同一個資料庫加不存在的 seed,exit 0,截圖同樣是 rev 001 的 FPS 世界;新資料庫加不存在的 seed 被拒絕(exit 1,os error 2);`--db :memory: --seed-pack content/fps` 的截圖是 FPS 世界。截圖都看過。
 
+第五輪審查範圍是 `6f5d08c`(第四輪修正),報了 1 個 P0、4 個 P1、1 個 P2(`target/engine-sep/review/codex-5.md`),並確認 R3-6 撤回完整、啟動流程(author、migration revision、`--pack` 取代、editor-lab fallback、`load_slot`)沒有改變。由 `6f5d08c` 造成的三項都已修正:
+
+- **P0**:讀檔時把空 owner 的 `health` envelope 改寫成 `axiom.stats`,會讓宿主自己以 `health` 為 key 註冊的 extension 讀不回自己的存檔。改成不在讀取時改寫;還原時只有在安裝的 `health` 屬於 `axiom.stats` 時才接受空 owner,其他一律照 owner 完全比對。中性 player 的略過規則仍然只接受 owner 正好是 `axiom.stats` 的 envelope。
+- **兩個 P1(FSM 打包)**:只看 agent 用到的機器,會漏掉原生系統 spawn 的 agent;只讀原始轉移,又會把「萬用轉移進入唯一狀態」(編譯後沒有邊)誤算成用到生命值。改成先驗證定義(無效時回報錯誤,不會 panic),再以編譯後的結果計算每一台定義的機器。代價是:定義了卻沒用的「讀生命值」機器仍會讓遊戲需要 stats,中性 player 會在預檢時明確拒絕(已寫進 CHANGELOG)。這比預檢通過、啟動後才失敗安全。
+
+其餘三項(`:memory:` 時 editor writer 與 bridge 各自開另一個空資料庫、bridge 啟動時的第二次 writer lock 時間窗、seed 不存在時留下沒有 revision 的資料庫檔案)在 `main` 或更早就存在,列入待辦。
+
+驗證:三個反向檢查都做過(空 owner 只限 stats、以編譯結果計算、先驗證定義)。完整 gate:fmt、clippy 乾淨,**1408 / 0 / 7**(`target/engine-sep/review/test-r5.log`)。
+
