@@ -46,6 +46,16 @@ fn seed_pack_initializes_only_a_new_database() {
     let (ok, after, err) = axiom(&["--db", &existing, "--seed-pack", "content/fps", "query"]);
     assert!(ok, "{err}");
     assert_eq!(after, before);
+    // ...and opens even when the seed pack is missing (it is only read for a new database).
+    let (ok, missing, err) = axiom(&[
+        "--db",
+        &existing,
+        "--seed-pack",
+        "content/does-not-exist",
+        "query",
+    ]);
+    assert!(ok, "{err}");
+    assert_eq!(missing, before);
 
     // --pack and --seed-pack contradict each other.
     let (ok, _, err) = axiom(&[

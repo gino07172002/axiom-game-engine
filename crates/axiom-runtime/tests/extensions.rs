@@ -315,7 +315,9 @@ impl Plugin for CountPlugin {
                 ExtensionCheckpoint::Saved {
                     version: 1,
                     save: |state| Ok(json!(state.extension::<Count>("test.count").unwrap().0)),
-                    load: |state, _, value| {
+                    load: |state, version, value| {
+                        // Version 0: the save has no count; the content default would lose it.
+                        ensure!(version >= 1, "a save without the count cannot be restored");
                         state.extension_mut::<Count>("test.count").unwrap().0 =
                             value.as_u64().unwrap_or_default();
                         Ok(())
@@ -341,10 +343,66 @@ fn a_checkpoint_without_a_saved_extension_entry_is_refused() {
     broken.extensions.remove("test.count");
     let error = format!("{:#}", r.restore_checkpoint(&broken).unwrap_err());
     assert!(
-        error.contains("missing the state of runtime extension test.count"),
+        error.contains("no state of runtime extension test.count")
+            && error.contains("cannot be restored"),
         "{error}"
     );
     assert_eq!(r.state.extension::<Count>("test.count").unwrap().0, 42);
     r.restore_checkpoint(&saved).unwrap();
     assert_eq!(r.state.extension::<Count>("test.count").unwrap().0, 42);
+}
+
+/// An extension whose constructor keeps an entity handle (Codex review round 2): restore and
+/// hot reload build the replacement with its final handles before any constructor runs.
+#[derive(Clone)]
+struct Kept(axiom_runtime::world::RuntimeEntityId);
+struct KeepPlugin;
+impl Plugin for KeepPlugin {
+    fn id(&self) -> &str {
+        "test.keep"
+    }
+    fn register(&self, r: &mut RuntimeRegistry) {
+        r.authoring.capabilities.insert("keep".into(), 1);
+        r.extension(
+            "test.keep",
+            ExtensionSpec::new(
+                |state| {
+                    Ok(state
+                        .ids
+                        .first()
+                        .map(|&id| Box::new(Kept(id)) as Box<dyn ExtensionState>))
+                },
+                ExtensionCheckpoint::Transient,
+            ),
+        );
+    }
+}
+
+#[test]
+fn handles_kept_by_extension_constructors_resolve_after_reload_and_restore() {
+    let mut registry = axiom_runtime::standard_registry();
+    registry.try_add(KeepPlugin).unwrap();
+    let mut w = World::empty("keep");
+    w.capabilities.insert("keep".into(), 1);
+    w.capabilities.insert("save".into(), 1);
+    let mut e = axiom_core::Entity::new("first");
+    e.set("core.transform", json!({"position":[0.0, 0.0, 0.0]}))
+        .unwrap();
+    w.entities.push(e);
+    let mut r = WorldRuntime::new(w.clone(), 1, registry).unwrap();
+    let kept = |r: &WorldRuntime| r.state.extension::<Kept>("test.keep").unwrap().0;
+    assert_eq!(r.state.resolve(kept(&r)), Some(0));
+    let saved = r.checkpoint().unwrap();
+    r.restore_checkpoint(&saved).unwrap();
+    assert_eq!(r.state.resolve(kept(&r)), Some(0), "after restore");
+    w.title = "edited".into();
+    r.reconcile(w, 2).unwrap();
+    assert_eq!(r.state.resolve(kept(&r)), Some(0), "after reload");
+    let saved = r.checkpoint().unwrap();
+    r.restore_checkpoint(&saved).unwrap();
+    assert_eq!(
+        r.state.resolve(kept(&r)),
+        Some(0),
+        "after reload and restore"
+    );
 }

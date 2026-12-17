@@ -94,7 +94,10 @@ impl std::fmt::Debug for ExtensionCheckpoint {
 /// Hooks receive the whole runtime state; the extension's own state is in its slot.
 pub type ExtensionCreate = fn(&RuntimeState) -> Result<Option<Box<dyn ExtensionState>>>;
 pub type ExtensionSave = fn(&RuntimeState) -> Result<Value>;
-/// `(state, saved version, saved state)`.
+/// `(state, saved version, saved state)`. Version 0 with `Value::Null` means the checkpoint has
+/// no entry for this extension (written where the plugin was missing or did not save yet): accept
+/// it only when the freshly built state loses nothing by it, otherwise return an error so the
+/// restore is refused.
 pub type ExtensionLoad = fn(&mut RuntimeState, u32, &Value) -> Result<()>;
 pub type ExtensionHook = fn(&mut RuntimeState);
 pub type ExtensionCheck = fn(&mut RuntimeState) -> Result<()>;

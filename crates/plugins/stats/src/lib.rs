@@ -21,7 +21,7 @@ use serde_json::Value;
 pub struct StatsPlugin;
 impl Plugin for StatsPlugin {
     fn id(&self) -> &str {
-        "axiom.stats"
+        axiom_core::health::OWNER
     }
     fn version(&self) -> &str {
         env!("CARGO_PKG_VERSION")
@@ -51,9 +51,8 @@ pub fn register(r: &mut RuntimeRegistry) {
     );
 }
 
-/// The authored `core.health` of every compiled entity (merged with its prefab). Content in
-/// which no entity has health gets no column (readers treat that as "no entity has health"),
-/// so its saves carry no health state and load on a host without this plugin.
+/// The authored `core.health` of every compiled entity (merged with its prefab). Every world
+/// gets the column, so an entity spawned later from a template with health has a place for it.
 fn create(state: &RuntimeState) -> Result<Option<Box<dyn ExtensionState>>> {
     let slots = state
         .compiled
@@ -61,9 +60,6 @@ fn create(state: &RuntimeState) -> Result<Option<Box<dyn ExtensionState>>> {
         .iter()
         .map(|e| Health::of(&e.components).with_context(|| format!("{} {COMPONENT}", e.id)))
         .collect::<Result<Vec<_>>>()?;
-    if slots.iter().all(Option::is_none) {
-        return Ok(None);
-    }
     Ok(Some(Box::new(HealthColumn::from_slots(slots))))
 }
 /// A spawned entity's authored health (its template was validated when it was compiled).
@@ -123,16 +119,38 @@ fn save(state: &RuntimeState) -> Result<Value> {
     let column = state
         .extension::<HealthColumn>(KEY)
         .context("health not active")?;
-    // A save the loader would refuse is refused here, before anything is written.
+    // A save the loader would refuse is refused here, before anything is written: values in
+    // range, and health exactly where the content has it (the layout `load` checks).
     column.validate()?;
+    for (slot, entity) in state.compiled.entities.iter().enumerate() {
+        ensure!(
+            column.get(slot).is_some() == entity.components.contains_key(COMPONENT),
+            "health of {} does not match its content ({COMPONENT} {})",
+            entity.id,
+            if column.get(slot).is_some() {
+                "removed"
+            } else {
+                "added"
+            }
+        );
+    }
     Ok(serde_json::to_value(column.slots())?)
 }
 /// Into a runtime freshly built from the checkpoint's content: same entities, same layout.
-fn load(state: &mut RuntimeState, _version: u32, value: &Value) -> Result<()> {
-    let saved: Vec<Option<Health>> = serde_json::from_value(value.clone())?;
+/// Version 0: the save has no health state (written where this plugin was not installed, or
+/// before it saved any); accepted only when no entity has health, so nothing is lost.
+fn load(state: &mut RuntimeState, version: u32, value: &Value) -> Result<()> {
     let column = state
         .extension_mut::<HealthColumn>(KEY)
         .context("health not active")?;
+    if version == 0 {
+        ensure!(
+            (0..column.len()).all(|slot| column.get(slot).is_none()),
+            "checkpoint has no health state, but this content has entities with health"
+        );
+        return Ok(());
+    }
+    let saved: Vec<Option<Health>> = serde_json::from_value(value.clone())?;
     ensure!(
         saved.len() == column.len()
             && saved

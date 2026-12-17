@@ -176,41 +176,56 @@ fn broken_saves_are_refused_and_leave_the_runtime_unchanged() {
 }
 
 #[test]
-fn a_save_whose_plugin_is_not_installed_is_refused() {
-    // Content without health saved with the stats plugin installed carries no health state
-    // (as before health moved into a plugin), so it loads where the plugin is missing.
+fn saves_move_between_the_official_and_the_neutral_host_only_when_nothing_is_lost() {
+    // Content without health. The official host saves a provably empty health envelope (one
+    // null per authored entity); the neutral host has no health owner and saves none.
     let mut w = World::empty("plain");
     w.capabilities.insert("save".into(), 1);
-    let mut saved = WorldRuntime::new(w.clone(), 1, installed_registry())
-        .unwrap()
-        .checkpoint()
+    let mut crate_ = axiom_core::Entity::new("crate");
+    crate_
+        .set("core.transform", json!({"position":[0.0, 0.0, 0.0]}))
         .unwrap();
-    assert!(saved.extensions.is_empty(), "{:?}", saved.extensions.keys());
+    w.entities.push(crate_);
+    let mut stock = WorldRuntime::new(w.clone(), 1, installed_registry()).unwrap();
     let mut bare = WorldRuntime::new(w, 1, axiom_runtime::standard_registry()).unwrap();
-    bare.restore_checkpoint(&saved).unwrap();
-    // A save of such content by an earlier build of this branch (an all-empty health
-    // envelope) still loads, with or without the stats plugin.
-    let mut earlier = saved.clone();
-    earlier.extensions.insert(
-        "health".into(),
-        serde_json::from_value(json!({"owner":"axiom.stats","version":1,"state":[]})).unwrap(),
-    );
-    bare.restore_checkpoint(&earlier).unwrap();
-    // State that belongs to a plugin this host lacks is refused, not dropped.
-    saved.extensions.insert(
-        "health".into(),
-        serde_json::from_value(
+    let from_stock = stock.checkpoint().unwrap();
+    assert_eq!(from_stock.extensions["health"].state, json!([null]));
+    bare.restore_checkpoint(&from_stock).unwrap();
+    let from_bare = bare.checkpoint().unwrap();
+    assert!(from_bare.extensions.is_empty());
+    // The official host reads it at version 0: no entity has health, nothing to restore.
+    stock.restore_checkpoint(&from_bare).unwrap();
+    // Anything but that exact empty form is refused where the owner is missing (a refused
+    // restore leaves the runtime as it was).
+    for (envelope, expect) in [
+        (
+            json!({"owner":"other.plugin","version":1,"state":[null]}),
+            "other.plugin",
+        ),
+        (
+            json!({"owner":"axiom.stats","version":999,"state":[null]}),
+            "not installed",
+        ),
+        (
+            json!({"owner":"axiom.stats","version":1,"state":[]}),
+            "not installed",
+        ),
+        (
             json!({"owner":"axiom.stats","version":1,"state":[{"value":5.0,"max":10.0}]}),
-        )
-        .unwrap(),
-    );
-    let error = format!("{:#}", bare.restore_checkpoint(&saved).unwrap_err());
-    assert!(
-        error.contains("health")
-            && error.contains("axiom.stats")
-            && error.contains("not installed"),
-        "{error}"
-    );
+            "not installed",
+        ),
+    ] {
+        let mut c = from_stock.clone();
+        c.extensions.insert(
+            "health".into(),
+            serde_json::from_value(envelope.clone()).unwrap(),
+        );
+        let error = format!("{:#}", bare.restore_checkpoint(&c).unwrap_err());
+        assert!(
+            error.contains("health") && error.contains(expect),
+            "{envelope}: {error}"
+        );
+    }
 }
 
 #[test]

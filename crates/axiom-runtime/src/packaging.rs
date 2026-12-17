@@ -268,8 +268,10 @@ pub fn required_plugins(
     for prefab in world.prefabs.values() {
         components.extend(prefab.components.keys().map(String::as_str));
     }
-    // A pack that exports or imports a native event needs the plugin declaring its contract.
+    // A pack that exports or imports a native event needs the plugin declaring its contract,
+    // and an import needs the plugin that made its consumer system an event consumer.
     let mut events = BTreeSet::new();
+    let mut consumers = BTreeSet::new();
     for package in world
         .packages
         .iter()
@@ -277,6 +279,7 @@ pub fn required_plugins(
     {
         events.extend(package.exports.events.keys().map(String::as_str));
         events.extend(package.imports.events.keys().map(String::as_str));
+        consumers.extend(package.imports.events.values().map(|i| i.consumer.as_str()));
     }
     let uses = |plugin: &Value| {
         let provides = &plugin["provides"];
@@ -290,6 +293,7 @@ pub fn required_plugins(
             || any("components", &|id| components.contains(id))
             || any("resources", &|id| world.resources.contains_key(id))
             || any("events", &|id| events.contains(id))
+            || any("event_consumers", &|id| consumers.contains(id))
     };
     let mut needed: BTreeSet<&str> = installed
         .iter()
@@ -1843,6 +1847,20 @@ mod tests {
             }
         }
         host.try_add(Signal).unwrap();
+        // A plugin that only makes a system an event consumer is needed by an import into it.
+        struct Listener;
+        impl Plugin for Listener {
+            fn id(&self) -> &str {
+                "test.listener"
+            }
+            fn version(&self) -> &str {
+                "1.0.0"
+            }
+            fn register(&self, r: &mut RuntimeRegistry) {
+                r.authoring.event_consumers.insert("listen.step".into());
+            }
+        }
+        host.try_add(Listener).unwrap();
         let required = |world: &axiom_core::World| {
             required_plugins(&host.authoring, &host.plugins, world).unwrap()
         };
@@ -1855,7 +1873,7 @@ mod tests {
             package[side]["events"]["signal.fired"] = if side == "exports" {
                 contract.clone()
             } else {
-                serde_json::json!({"package":"q","version":1,"consumer":"behavior.execute","fields":{}})
+                serde_json::json!({"package":"q","version":1,"consumer":"listen.step","fields":{}})
             };
             packed.packages = Some(
                 serde_json::from_value(serde_json::json!({"root":"p","packages":{"p":package}}))
@@ -1863,6 +1881,11 @@ mod tests {
             );
             let ids: Vec<_> = required(&packed).into_iter().map(|(id, _)| id).collect();
             assert!(ids.contains(&"test.signal".to_string()), "{side}: {ids:?}");
+            assert_eq!(
+                ids.contains(&"test.listener".to_string()),
+                side == "imports",
+                "{side}: {ids:?}"
+            );
         }
     }
 

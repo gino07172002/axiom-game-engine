@@ -2809,6 +2809,20 @@ impl WorldRuntime {
         };
         let mut state = RuntimeState::new(compiled, registry.authoring.clone(), first_generation);
         state.contexts = crate::input::Contexts::new(world)?;
+        state.revision = rev;
+        if let Some(previous) = replacing.filter(|r| r.world == state.compiled.source.id) {
+            // Same world: the handles `transfer_state` carries over, set before the extension
+            // constructors and the system factories run.
+            for (slot, entity) in state.compiled.entities.iter().enumerate() {
+                match previous.ids.get(&entity.id) {
+                    Some(&id) => state.ids[slot] = id,
+                    None => {
+                        state.ids[slot].generation = state.next_generation;
+                        state.next_generation += 1;
+                    }
+                }
+            }
+        }
         for (key, spec) in &registry.extensions {
             if let Some(extension) = (spec.create)(&state)? {
                 state.extensions.insert(key, extension);
@@ -2818,19 +2832,6 @@ impl WorldRuntime {
                     spawned: spec.spawned,
                     despawned: spec.despawned,
                 });
-            }
-        }
-        state.revision = rev;
-        if let Some(previous) = replacing.filter(|r| r.world == state.compiled.source.id) {
-            // Same world: the handles `transfer_state` carries over, set before the factories.
-            for (slot, entity) in state.compiled.entities.iter().enumerate() {
-                match previous.ids.get(&entity.id) {
-                    Some(&id) => state.ids[slot] = id,
-                    None => {
-                        state.ids[slot].generation = state.next_generation;
-                        state.next_generation += 1;
-                    }
-                }
             }
         }
         let mut system_build_ms = vec![];

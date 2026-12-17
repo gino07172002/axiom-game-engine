@@ -412,6 +412,13 @@ fn initial(pack: Option<&std::path::Path>, registry: &axiom_core::Registry) -> R
     }
     Ok(neutral_world())
 }
+/// `--seed-pack` only matters for a database that does not exist yet, so an existing one
+/// opens even when the seed pack is missing or broken. The store still decides at open time
+/// whether the database is new, so a race never changes an existing database: a database
+/// created meanwhile ignores the loaded seed, and one deleted meanwhile starts neutral.
+fn seed_for<'a>(seed: &'a Option<PathBuf>, db: &std::path::Path) -> Option<&'a std::path::Path> {
+    seed.as_deref().filter(|_| !db.exists())
+}
 /// `content/empty`: id `empty`, capability `core` 1, no entities.
 pub fn neutral_world() -> World {
     let mut world = World::empty("empty");
@@ -583,15 +590,16 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
                 &debug_overlay,
             )?)
         };
+        let db = cli.db.unwrap_or_else(|| "data/world.sqlite".into());
         let world = initial(
-            cli.pack.as_deref().or(cli.seed_pack.as_deref()),
+            cli.pack.as_deref().or(seed_for(&cli.seed_pack, &db)),
             &registry.authoring,
         )?;
         return axiom_runtime::run(
             axiom_runtime::RunOptions {
                 mode: axiom_runtime::RunMode::Play { player: None },
                 load_slot,
-                db: cli.db.unwrap_or_else(|| "data/world.sqlite".into()),
+                db,
                 replace_world: cli.pack.is_some(),
                 port,
                 start_play: start,
@@ -807,7 +815,8 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
                 &debug_overlay,
             )?)
         };
-        let world = if let Some(path) = cli.pack.as_deref().or(cli.seed_pack.as_deref()) {
+        let db = cli.db.unwrap_or_else(|| "data/editor.sqlite".into());
+        let world = if let Some(path) = cli.pack.as_deref().or(seed_for(&cli.seed_pack, &db)) {
             initial(Some(path), &registry.authoring)?
         } else {
             registry
@@ -823,7 +832,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
                     pack: cli.pack.clone(),
                 },
                 load_slot: None,
-                db: cli.db.unwrap_or_else(|| "data/editor.sqlite".into()),
+                db,
                 replace_world: cli.pack.is_some(),
                 port,
                 start_play: false,
@@ -1370,6 +1379,17 @@ fn print(value: &serde_json::Value, pretty: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// --seed-pack is only read for a database that does not exist yet.
+    #[test]
+    fn the_seed_pack_is_read_only_for_a_new_database() {
+        let seed = Some(PathBuf::from("content/does-not-exist"));
+        let existing = std::env::current_exe().unwrap();
+        assert_eq!(seed_for(&seed, &existing), None);
+        let missing = existing.with_file_name("no-such-database.sqlite");
+        assert_eq!(seed_for(&seed, &missing), seed.as_deref());
+        assert_eq!(seed_for(&None, &missing), None);
+    }
 
     /// MIG-03: with no `--pack`, a new database starts from the neutral empty world (the same
     /// world `content/empty` loads), whatever plugins the host has; an explicit pack still wins.

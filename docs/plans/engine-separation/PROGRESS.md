@@ -264,3 +264,20 @@
 
 驗證:修正後跑完整 gate,fmt 與 clippy 乾淨、fixture 10/10、**1398 / 1 / 7**(`target/engine-sep/review/test.log`)。唯一失敗的是我自己新加的 P0-4 案例預期錯了:刪掉 `health` 項目後,存檔會被當成舊格式處理,一樣會被拒絕,只是錯誤訊息是「layout mismatch」。已改正預期,並在 `extensions.rs` 用一個非 health 的 `Saved` extension 加了通用的缺項測試(反向檢查同樣做過)。另外補了一條相容規則:這個分支較早的建置,會替沒有生命值的內容寫出全空的 health envelope;讀這種存檔時略過它(有沒有裝 stats 都一樣),其他內容照樣檢查。之後重跑受影響的測試目標(`extensions` 7/7、`save_contract` 5/5、`health_plugin` 7/7),fmt 與 clippy 也乾淨。
 
+第二輪審查範圍是 `c4ef9be`(第一輪修正),報了 5 個 P0、3 個 P1、1 個 P2(`target/engine-sep/review/codex-2.md`)。第一輪九項中有七項確認已修好;P0-5 與 P1-4 只修了一部分,剩下的情況列在下表(R2-5、R2-8)。表中八項都先讀程式碼確認,確實存在,都是這個分支造成的,全部修正。P1-3 第一輪的修法(沒有生命值就不建立欄位)本身造成 R2-2,所以撤回,改成 R2-7 的作法。
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| R2-1 | GUI 啟動時 `--seed-pack` 在開資料庫前就讀 pack:資料庫已存在、pack 卻壞了或不在,遊戲就打不開;舊版 exe 不認得這個選項,啟動器直接失敗 | 新函式 `seed_for`:資料庫存在時不讀 pack(play 與 editor 兩條路徑都用);兩個 `.cmd` 在 exit 2(clap 用法錯誤)時改用不帶它的指令。已用 M0 的 exe 確認:會 exit 2,而且不會建立資料庫 | `lib.rs::the_seed_pack_is_read_only_for_a_new_database`、`seed_pack.rs`(既有資料庫 + 不存在的 pack) |
+| R2-2 | 沒有 authored 生命值的世界不建立 health 欄位,之後 spawn 的帶生命值實體就沒有生命值 | 撤回第一輪 P1-3 的作法:每個世界都建立欄位 | `health_plugin.rs::a_spawned_entity_gets_health_even_when_no_authored_entity_has_any` |
+| R2-3 | 第一輪 P0-4 的「存檔必須有每個 Saved extension」會拒絕正當的存檔:extension 從 Transient 改成 Saved,或後來才裝的外掛 | 改成由 owner 決定:缺項時呼叫 `load(state, 0, Null)`,沒有東西會遺失才接受(stats:沒有實體有生命值)。契約寫在 `ExtensionLoad` 的文件 | `extensions.rs`(CountPlugin 在版本 0 時拒絕)、`save_contract.rs` |
+| R2-4 | M3c 存檔把 `health` 寫成裸陣列,目前的 envelope 格式(`deny_unknown_fields`)讀不了 | `extensions` 用 `read_extensions` 解析:只有 `health` 接受裸陣列,讀成 `axiom.stats` 版本 1;其他 key 仍必須是 envelope | `health_plugin.rs::saves_with_the_first_bare_health_form_still_load` |
+| R2-5 | 對 authored 實體 `put(None)` 後仍可存檔,但讀檔會以 layout 不符拒絕 | stats 存檔時檢查每個 authored slot:有沒有生命值要和內容一致 | `health_plugin.rs::a_health_layout_the_loader_would_refuse_is_never_saved` |
+| R2-6 | 讀檔與 hot reload 時,extension 建構子在換成最終 handle 之前就執行,保留的是舊 handle | 先換 handle,再跑 extension 建構子與系統工廠 | `extensions.rs::handles_kept_by_extension_constructors_resolve_after_reload_and_restore` |
+| R2-7 | 第一輪的相容規則只要 `health` 全是 null 就略過,不檢查 owner 與版本 | 只有在 runtime 沒有 health、owner 是 `axiom.stats`、版本 1、長度等於 authored 實體數且全是 null 時才略過 | `save_contract.rs::saves_move_between_the_official_and_the_neutral_host_only_when_nothing_is_lost`(四種應拒絕的 envelope) |
+| R2-8 | 只登記 `event_consumers` 的外掛不會寫進 `game.json` | pack 匯入事件的 consumer 也納入 `uses` | `packaging.rs::game_file_lists_only_the_plugins_the_content_uses` |
+
+P2(讀檔時 generation 配置器多前進 1)不影響正確性,列入待辦。
+
+驗證:十個反向檢查都做過(把修正改回去,對應測試會失敗):R2-1、R2-2、R2-3、R2-4、R2-5、R2-6、R2-8 各一個,R2-7 的 owner、版本、長度三個條件各一個。完整 gate:fmt 與 clippy 乾淨,**1405 / 0 / 7**(`target/engine-sep/review/test-r2.log`);外部外掛 fixture 10/10;`axiom-runtime`/`axiom-core` 的依賴閉包檢查 exit 0。
+

@@ -12,6 +12,9 @@ use serde_json::json;
 pub const COMPONENT: &str = "core.health";
 /// Runtime extension slot holding the [`HealthColumn`].
 pub const KEY: &str = "health";
+/// The id of the plugin that owns `core.health` (`axiom-plugin-stats`), as saved state
+/// envelopes record it.
+pub const OWNER: &str = "axiom.stats";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]

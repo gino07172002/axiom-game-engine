@@ -201,11 +201,70 @@ fn health_stays_in_range_and_an_invalid_value_is_never_saved() {
 }
 
 #[test]
-fn content_without_health_has_no_column_and_saves_no_health() {
+fn content_without_health_saves_a_provably_empty_envelope() {
     let mut w = World::empty("plain");
     w.capabilities.insert("save".into(), 1);
     w.entities = vec![entity("crate", None)];
     let r = WorldRuntime::new(w, 1, with_stats()).unwrap();
-    assert!(!r.state.has_extension(health::KEY));
-    assert!(r.checkpoint().unwrap().extensions.is_empty());
+    // The column exists (a spawn may bring health), one empty slot per authored entity.
+    assert!(r.state.has_extension(health::KEY));
+    let saved = r.checkpoint().unwrap();
+    let envelope = &saved.extensions["health"];
+    assert_eq!(
+        (envelope.owner.as_str(), envelope.version),
+        (health::OWNER, 1)
+    );
+    assert_eq!(envelope.state, json!([null]));
+}
+
+#[test]
+fn a_spawned_entity_gets_health_even_when_no_authored_entity_has_any() {
+    let mut w = World::empty("plain");
+    w.entities = vec![entity("crate", None)];
+    let mut r = WorldRuntime::new(w, 1, with_stats()).unwrap();
+    let mut template = r.state.compiled.entities[0].clone();
+    template
+        .components
+        .insert("core.health".into(), json!({"value": 30.0, "max": 30.0}));
+    let spawned = r.state.spawn(&template, "unit".into(), [0.0; 3]).unwrap();
+    assert_eq!(hp(&r, "unit"), Some(30.0));
+    assert_eq!(
+        r.state.resolve(spawned),
+        Some(r.state.compiled.indices["unit"])
+    );
+}
+
+#[test]
+fn a_health_layout_the_loader_would_refuse_is_never_saved() {
+    let mut r = WorldRuntime::new(arena(100.0), 1, with_stats()).unwrap();
+    let slot = r.state.compiled.indices["hero"];
+    r.state
+        .extension_mut::<HealthColumn>(health::KEY)
+        .unwrap()
+        .put(slot, None);
+    let error = format!("{:#}", r.checkpoint().unwrap_err());
+    assert!(
+        error.contains("hero") && error.contains("health"),
+        "{error}"
+    );
+}
+
+#[test]
+fn saves_with_the_first_bare_health_form_still_load() {
+    let mut r = WorldRuntime::new(arena(100.0), 1, with_stats()).unwrap();
+    set_hp(&mut r, "hero", 61.0);
+    let saved = r.checkpoint().unwrap();
+    // The first health-plugin builds wrote the slot array without an envelope.
+    let mut json = serde_json::to_value(&saved).unwrap();
+    let slots = json["extensions"]["health"]["state"].clone();
+    assert!(slots.is_array());
+    json["extensions"]["health"] = slots;
+    let bare: Checkpoint = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(bare.extensions["health"], saved.extensions["health"]);
+    set_hp(&mut r, "hero", 5.0);
+    r.restore_checkpoint(&bare).unwrap();
+    assert_eq!(hp(&r, "hero"), Some(61.0));
+    // Only health had that form: another bare entry is refused.
+    json["extensions"]["other"] = json!([1, 2]);
+    assert!(serde_json::from_value::<Checkpoint>(json).is_err());
 }

@@ -49,7 +49,13 @@ pub struct Checkpoint {
     /// Runtime extension state by key (`ExtensionCheckpoint::Saved`). Absent in older saves:
     /// a restored extension then keeps the state its plugin creates from the content, except
     /// health, which the legacy per-entity `health` records restore.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// Saves from the first health-plugin builds stored `health` as a bare slot array; it
+    /// reads as a version-1 envelope of the health owner.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "read_extensions"
+    )]
     pub extensions: BTreeMap<String, ExtensionEnvelope>,
     /// Effective scene/entity state may include transient visibility writes made this tick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,6 +78,34 @@ pub struct ExtensionEnvelope {
     /// `ExtensionCheckpoint::Saved::version` the state was written with.
     pub version: u32,
     pub state: Value,
+}
+fn read_extensions<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<BTreeMap<String, ExtensionEnvelope>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Form {
+        Envelope(ExtensionEnvelope),
+        Bare(Vec<Value>),
+    }
+    let mut out = BTreeMap::new();
+    for (key, form) in BTreeMap::<String, Form>::deserialize(d)? {
+        let envelope = match form {
+            Form::Envelope(e) => e,
+            Form::Bare(slots) if key == health::KEY => ExtensionEnvelope {
+                owner: health::OWNER.into(),
+                version: 1,
+                state: Value::Array(slots),
+            },
+            Form::Bare(_) => {
+                return Err(serde::de::Error::custom(format!(
+                    "runtime extension {key}: saved state is not an envelope"
+                )))
+            }
+        };
+        out.insert(key, envelope);
+    }
+    Ok(out)
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -364,30 +398,40 @@ impl WorldRuntime {
         Ok(saved)
     }
     /// Loads saved extension state into this freshly built runtime. Every saved key must be
-    /// an extension this runtime has and can load, and every extension this runtime saves must
-    /// be in the checkpoint (a missing one would silently restart from the content).
+    /// an extension this runtime has and can load. An extension this runtime saves but the
+    /// checkpoint has no entry for (saved where its plugin was missing, or before it saved
+    /// state) is loaded at version 0 with no state: its owner accepts that only when nothing
+    /// is lost, otherwise the restore is refused instead of restarting it from the content.
     fn load_extension_states(&mut self, saved: &BTreeMap<String, ExtensionEnvelope>) -> Result<()> {
-        for key in self.state.extensions.keys() {
-            let saves = matches!(
-                self.extension_spec(key).map(|spec| spec.checkpoint),
-                Some(ExtensionCheckpoint::Saved { .. })
-            );
-            ensure!(
-                !saves || saved.contains_key(key),
-                "checkpoint is missing the state of runtime extension {key}"
-            );
+        let absent: Vec<String> = self
+            .state
+            .extensions
+            .keys()
+            .filter(|key| !saved.contains_key(*key))
+            .map(|key| key.to_string())
+            .collect();
+        for key in absent {
+            if let Some(ExtensionCheckpoint::Saved { load, .. }) =
+                self.extension_spec(&key).map(|spec| spec.checkpoint)
+            {
+                load(&mut self.state, 0, &Value::Null).with_context(|| {
+                    format!("checkpoint has no state of runtime extension {key}")
+                })?;
+            }
         }
         for (key, envelope) in saved {
-            // Saves written by earlier builds of the stats plugin carry an all-empty health
-            // envelope for content without health, which now has no column (with or without
-            // the plugin installed). Nothing is lost by skipping it; any other value is still
-            // checked below.
+            // A host without the health owner reads a save of content without health made
+            // where the owner was installed: its envelope is provably empty (one null per
+            // authored entity), so nothing is lost by skipping it. Anything else is checked
+            // below and refused if this host cannot load it.
             if key == health::KEY
                 && !self.state.has_extension(key)
-                && envelope
-                    .state
-                    .as_array()
-                    .is_some_and(|slots| slots.iter().all(Value::is_null))
+                && envelope.owner == health::OWNER
+                && envelope.version == 1
+                && envelope.state.as_array().is_some_and(|slots| {
+                    slots.len() == self.state.compiled.source.entities.len()
+                        && slots.iter().all(Value::is_null)
+                })
             {
                 continue;
             }
