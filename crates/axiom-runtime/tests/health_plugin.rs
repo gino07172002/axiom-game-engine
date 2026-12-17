@@ -183,3 +183,29 @@ fn the_scenario_hash_does_not_depend_on_who_owns_health() {
     }
     assert_eq!(hashes[0], hashes[1]);
 }
+
+#[test]
+fn health_stays_in_range_and_an_invalid_value_is_never_saved() {
+    let mut r = WorldRuntime::new(arena(100.0), 1, with_stats()).unwrap();
+    let slot = r.state.compiled.indices["hero"];
+    let column = r.state.extension_mut::<HealthColumn>(health::KEY).unwrap();
+    // A negative amount heals, but never past max; a NaN amount does not poison the value.
+    column.damage(slot, -1.0);
+    assert_eq!(column.value(slot), Some(100.0));
+    column.damage(slot, f32::NAN);
+    assert_eq!(column.value(slot), Some(0.0));
+    // A value written past the API is caught by the save, before anything is written.
+    column.get_mut(slot).unwrap().value = 101.0;
+    let error = format!("{:#}", r.checkpoint().unwrap_err());
+    assert!(error.contains("health"), "{error}");
+}
+
+#[test]
+fn content_without_health_has_no_column_and_saves_no_health() {
+    let mut w = World::empty("plain");
+    w.capabilities.insert("save".into(), 1);
+    w.entities = vec![entity("crate", None)];
+    let r = WorldRuntime::new(w, 1, with_stats()).unwrap();
+    assert!(!r.state.has_extension(health::KEY));
+    assert!(r.checkpoint().unwrap().extensions.is_empty());
+}

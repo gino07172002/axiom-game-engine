@@ -51,7 +51,9 @@ pub fn register(r: &mut RuntimeRegistry) {
     );
 }
 
-/// The authored `core.health` of every compiled entity (merged with its prefab).
+/// The authored `core.health` of every compiled entity (merged with its prefab). Content in
+/// which no entity has health gets no column (readers treat that as "no entity has health"),
+/// so its saves carry no health state and load on a host without this plugin.
 fn create(state: &RuntimeState) -> Result<Option<Box<dyn ExtensionState>>> {
     let slots = state
         .compiled
@@ -59,6 +61,9 @@ fn create(state: &RuntimeState) -> Result<Option<Box<dyn ExtensionState>>> {
         .iter()
         .map(|e| Health::of(&e.components).with_context(|| format!("{} {COMPONENT}", e.id)))
         .collect::<Result<Vec<_>>>()?;
+    if slots.iter().all(Option::is_none) {
+        return Ok(None);
+    }
     Ok(Some(Box::new(HealthColumn::from_slots(slots))))
 }
 /// A spawned entity's authored health (its template was validated when it was compiled).
@@ -118,6 +123,8 @@ fn save(state: &RuntimeState) -> Result<Value> {
     let column = state
         .extension::<HealthColumn>(KEY)
         .context("health not active")?;
+    // A save the loader would refuse is refused here, before anything is written.
+    column.validate()?;
     Ok(serde_json::to_value(column.slots())?)
 }
 /// Into a runtime freshly built from the checkpoint's content: same entities, same layout.

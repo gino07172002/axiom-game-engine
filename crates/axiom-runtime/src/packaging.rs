@@ -251,8 +251,8 @@ fn plugin_player_beside(exe: &Path) -> Result<PathBuf> {
 
 /// The plugins of `installed` (the packaging build's `RuntimeRegistry::plugins`) that
 /// `world` needs, with the version installed now, in install order: every plugin that
-/// provides one of the world's capabilities, systems, components or resources (from the
-/// `plugins` discovery topic), plus whatever those plugins require, transitively. A plugin
+/// provides one of the world's capabilities, systems, components, resources or package events
+/// (exported or imported contracts; from the `plugins` discovery topic), plus whatever those plugins require, transitively. A plugin
 /// the topic does not describe is kept (it cannot be shown to be unneeded) with no version.
 pub fn required_plugins(
     registry: &axiom_core::Registry,
@@ -268,6 +268,16 @@ pub fn required_plugins(
     for prefab in world.prefabs.values() {
         components.extend(prefab.components.keys().map(String::as_str));
     }
+    // A pack that exports or imports a native event needs the plugin declaring its contract.
+    let mut events = BTreeSet::new();
+    for package in world
+        .packages
+        .iter()
+        .flat_map(|lock| lock.packages.values())
+    {
+        events.extend(package.exports.events.keys().map(String::as_str));
+        events.extend(package.imports.events.keys().map(String::as_str));
+    }
     let uses = |plugin: &Value| {
         let provides = &plugin["provides"];
         let any = |kind: &str, used: &dyn Fn(&str) -> bool| {
@@ -279,6 +289,7 @@ pub fn required_plugins(
             || any("systems", &|id| world.systems.iter().any(|s| s == id))
             || any("components", &|id| components.contains(id))
             || any("resources", &|id| world.resources.contains_key(id))
+            || any("events", &|id| events.contains(id))
     };
     let mut needed: BTreeSet<&str> = installed
         .iter()
@@ -1810,6 +1821,49 @@ mod tests {
                 .unwrap()
                 .contains(&("game.opaque".to_string(), None))
         );
+        // A plugin that only declares an event contract is needed by a pack that exports
+        // (or imports) that event, even when nothing else of it is used.
+        struct Signal;
+        impl Plugin for Signal {
+            fn id(&self) -> &str {
+                "test.signal"
+            }
+            fn version(&self) -> &str {
+                "1.0.0"
+            }
+            fn register(&self, r: &mut RuntimeRegistry) {
+                r.authoring.native_events.insert(
+                    "signal.fired".into(),
+                    axiom_core::NativeEvent {
+                        version: 1,
+                        publisher: "motion.integrate".into(),
+                        fields: Default::default(),
+                    },
+                );
+            }
+        }
+        host.try_add(Signal).unwrap();
+        let required = |world: &axiom_core::World| {
+            required_plugins(&host.authoring, &host.plugins, world).unwrap()
+        };
+        let mut packed = axiom_core::World::empty("w");
+        assert!(!required(&packed).iter().any(|(id, _)| id == "test.signal"));
+        let contract = serde_json::json!({"version":1,"publisher":"motion.integrate","fields":{}});
+        for side in ["exports", "imports"] {
+            let mut package = serde_json::json!({"content_version":1,"fingerprint":"f","dependencies":{},
+                "exports":{"events":{},"resources":{}},"imports":{"events":{},"resources":{}}});
+            package[side]["events"]["signal.fired"] = if side == "exports" {
+                contract.clone()
+            } else {
+                serde_json::json!({"package":"q","version":1,"consumer":"behavior.execute","fields":{}})
+            };
+            packed.packages = Some(
+                serde_json::from_value(serde_json::json!({"root":"p","packages":{"p":package}}))
+                    .unwrap(),
+            );
+            let ids: Vec<_> = required(&packed).into_iter().map(|(id, _)| id).collect();
+            assert!(ids.contains(&"test.signal".to_string()), "{side}: {ids:?}");
+        }
     }
 
     fn scratch(tag: &str) -> (PathBuf, PathBuf) {

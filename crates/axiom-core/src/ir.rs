@@ -1128,21 +1128,21 @@ impl ComponentTable {
     }
     /// Drops the row of entity slot `slot`, if it has one (despawn).
     pub fn remove_slot(&mut self, slot: usize) {
-        let Some(row) = self.entities.iter().position(|&e| e == slot) else {
-            return;
-        };
-        self.entities.remove(row);
-        for column in self.fields.values_mut() {
-            match column {
-                Column::Bool(c) => drop(c.remove(row)),
-                Column::Int(c) => drop(c.remove(row)),
-                Column::Float(c) => drop(c.remove(row)),
-                Column::String(c) => drop(c.remove(row)),
-                Column::Vec3(c) => drop(c.remove(row)),
-                Column::Entity(c) => drop(c.remove(row)),
+        if let Some(row) = self.entities.iter().position(|&e| e == slot) {
+            self.entities.remove(row);
+            for column in self.fields.values_mut() {
+                match column {
+                    Column::Bool(c) => drop(c.remove(row)),
+                    Column::Int(c) => drop(c.remove(row)),
+                    Column::Float(c) => drop(c.remove(row)),
+                    Column::String(c) => drop(c.remove(row)),
+                    Column::Vec3(c) => drop(c.remove(row)),
+                    Column::Entity(c) => drop(c.remove(row)),
+                }
             }
         }
-        // References to the removed entity no longer resolve.
+        // References to the removed entity no longer resolve, whether or not it had a row of
+        // its own in this table (a reused slot must never inherit them).
         for column in self.fields.values_mut() {
             if let Column::Entity(c) = column {
                 for v in c.iter_mut().filter(|v| **v == Some(slot)) {

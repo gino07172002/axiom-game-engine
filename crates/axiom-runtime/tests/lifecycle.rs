@@ -120,6 +120,65 @@ fn a_stale_handle_never_reaches_the_entity_that_reuses_its_slot() {
 }
 
 #[test]
+fn a_free_slot_cannot_be_despawned_again_through_its_current_handle() {
+    let mut r = runtime();
+    let template = minion(&r);
+    let a = r.state.spawn(&template, "m/a".into(), [0.0; 3]).unwrap();
+    let slot = a.slot as usize;
+    let live = r.state.live_entities();
+    r.state.despawn(a).unwrap();
+    // `ids[slot]` of a free slot carries a fresh generation (so trackers see the despawn),
+    // but it names no entity: it resolves to nothing and cannot free the slot twice.
+    let shown = r.state.ids[slot];
+    assert_eq!(r.state.resolve(shown), None);
+    let error = format!("{:#}", r.state.despawn(shown).unwrap_err());
+    assert!(error.contains("stale"), "{error}");
+    assert_eq!(r.state.live_entities(), live - 1);
+    // Two spawns take two different slots: the free list held the slot once.
+    let b = r.state.spawn(&template, "m/b".into(), [0.0; 3]).unwrap();
+    let c = r.state.spawn(&template, "m/c".into(), [0.0; 3]).unwrap();
+    assert_ne!(b.slot, c.slot);
+    assert_eq!(r.state.compiled.indices["m/b"], b.slot as usize);
+    assert_eq!(r.state.compiled.indices["m/c"], c.slot as usize);
+    assert_eq!(r.state.live_entities(), live + 1);
+}
+
+#[test]
+fn a_typed_reference_never_moves_to_the_entity_that_reuses_its_target_slot() {
+    let mut r = runtime();
+    // The target has no `game.link` row of its own; the holder points at it.
+    let plain = r.state.compiled.entities[r.state.compiled.indices["hero"]].clone();
+    let target = r.state.spawn(&plain, "t".into(), [0.0; 3]).unwrap();
+    let mut holder = minion(&r);
+    holder
+        .components
+        .insert("game.link".into(), json!({"target": "t", "rank": 2}));
+    let h = r.state.spawn(&holder, "holder".into(), [0.0; 3]).unwrap();
+    let link = |r: &WorldRuntime| {
+        let table = &r.state.columns["game.link"];
+        let row = table
+            .entities
+            .iter()
+            .position(|&e| e == h.slot as usize)
+            .unwrap();
+        match &table.fields["target"] {
+            axiom_core::ir::Column::Entity(c) => c[row],
+            _ => unreachable!(),
+        }
+    };
+    assert_eq!(link(&r), Some(target.slot as usize));
+    r.state.despawn(target).unwrap();
+    assert_eq!(link(&r), None, "the reference died with its target");
+    let replacement = r.state.spawn(&plain, "r".into(), [0.0; 3]).unwrap();
+    assert_eq!(replacement.slot, target.slot, "the slot was reused");
+    assert_eq!(
+        link(&r),
+        None,
+        "and the reference did not move to the replacement"
+    );
+}
+
+#[test]
 fn authored_entities_are_refused() {
     let mut r = runtime();
     let hero = r.state.ids[r.state.compiled.indices["hero"]];

@@ -245,3 +245,22 @@
 
 - **EXT-01 的 CI**:CI 步驟已寫進 `.github/workflows/ci.yml`,本機用同樣指令跑過,但分支沒有 push,所以 GitHub 上還沒有實際跑過。fixture 是 repo 內的獨立 workspace,不是獨立 repo。
 - **記憶體**:每個 fresh process 多出 1–1.5 MB,原因沒有追到(可能是外掛註冊表、extension 規格與較大的執行檔);沒有洩漏測試,只有 fresh process 的上限量測與 M4 的 slot 重用測試。
+
+## Codex review(gpt-6.2-sol,reasoning high,唯讀)
+
+第一輪審查範圍是 `main...HEAD`(`77c2955`),報了 5 個 P0、4 個 P1(`target/engine-sep/review/codex-1.md`)。九項都先讀程式碼確認,再寫測試重現,全部屬實,而且都是這個分支造成的,所以都修了。每個新測試都做過反向檢查:把修正改回去,測試會失敗;改回來,測試通過。
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| P0-1 | `scripts/play.ps1` 與兩個 `.cmd` 先檢查 `data/*.sqlite` 存不存在,再用 `--pack` 啟動;兩步之間若有別的程序建立資料庫,會被整個換成 FPS 世界 | 新增 CLI 選項 `--seed-pack DIR`:只在**新**資料庫時當作初始世界,既有資料庫一律不動;與 `--pack` 互斥。三個啟動器都改成直接帶 `--seed-pack`,不再先檢查檔案 | `crates/axiom-cli/tests/seed_pack.rs` |
+| P0-2 | 空出的 slot 在 `ids[slot]` 上帶著新 generation,`resolve` 不檢查 slot 是否有實體,同一個 slot 可以被 despawn 第二次,free list 會重複 | `resolve` 不接受已釋放的 slot | `lifecycle.rs::a_free_slot_cannot_be_despawned_again_through_its_current_handle` |
+| P0-3 | 讀檔時先用 `Self::new` 建好系統,才把 handle 換成現行的;系統的 `SlotTracker` 記錄的是舊 generation,下一次 spawn 時把 authored 實體當成新生成,interact 因此停擺 | 讀檔改用 `new_replacing(..., self.replacement(0))`:系統工廠執行前 handle 就已是最終值 | `reload_handles.rs::restore_after_a_reload_keeps_interaction_running_through_the_next_spawn` |
+| P0-4 | 存檔少了某個 `Saved` extension 的項目時仍可讀入,該狀態默默從內容重新開始 | runtime 有、而且會存的 extension,讀檔時必須在存檔裡 | `save_contract.rs` 新增 `missing extension state` 案例 |
+| P0-5 | `HealthColumn::damage` 給負值可以超過 max;存檔照存,讀檔卻拒絕 | `damage` 限制在 `0..=max`(NaN 落在 0);stats 外掛存檔前先驗證欄位 | `health_plugin.rs::health_stays_in_range_and_an_invalid_value_is_never_saved` |
+| P1-1 | M4 的 O(1) `resolve` 只看 `id.slot`;hot reload 後實體換到別的 slot,保留的 handle 就找不到了(`main` 是全表搜尋) | 先看 `id.slot`,沒有再全表搜尋(handle 唯一,不會比 `main` 慢);`apply_structure` 改用 resolve 得到的 slot 來 retire | `reload_handles.rs::a_kept_handle_resolves_after_a_reload_moves_its_entity` |
+| P1-2 | 被引用的實體本身在該型別表沒有 row 時,`remove_slot` 提早 return,沒清掉指向它的引用;slot 重用後引用會指到新實體 | 不論有沒有 row 都清引用 | `lifecycle.rs::a_typed_reference_never_moves_to_the_entity_that_reuses_its_target_slot` |
+| P1-3 | 沒有任何生命值的內容(例如 ADV)在官方 player 存檔時也會寫出 `health` envelope,換成中性 player 就讀不了 | 沒有任何實體有 `core.health` 時,stats 外掛不建立欄位,存檔裡也就沒有 health 狀態(與 `main` 相同);讀取端本來就把「沒有欄位」當成「沒有實體有生命值」,scenario hash 不變 | `save_contract.rs::a_save_whose_plugin_is_not_installed_is_refused`(改寫)、`health_plugin.rs::content_without_health_has_no_column_and_saves_no_health` |
+| P1-4 | `required_plugins` 沒把「pack 匯出或匯入的 native event 契約」算進去,缺提供者的 player 能通過 manifest 預檢 | 把 package lock 的 exports/imports events 也算進 `uses` | `packaging.rs::game_file_lists_only_the_plugins_the_content_uses`(新增事件案例) |
+
+驗證:修正後跑完整 gate,fmt 與 clippy 乾淨、fixture 10/10、**1398 / 1 / 7**(`target/engine-sep/review/test.log`)。唯一失敗的是我自己新加的 P0-4 案例預期錯了:刪掉 `health` 項目後,存檔會被當成舊格式處理,一樣會被拒絕,只是錯誤訊息是「layout mismatch」。已改正預期,並在 `extensions.rs` 用一個非 health 的 `Saved` extension 加了通用的缺項測試(反向檢查同樣做過)。另外補了一條相容規則:這個分支較早的建置,會替沒有生命值的內容寫出全空的 health envelope;讀這種存檔時略過它(有沒有裝 stats 都一樣),其他內容照樣檢查。之後重跑受影響的測試目標(`extensions` 7/7、`save_contract` 5/5、`health_plugin` 7/7),fmt 與 clippy 也乾淨。
+

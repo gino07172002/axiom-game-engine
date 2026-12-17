@@ -1,13 +1,9 @@
 @echo off
 cd /d "%~dp0"
-rem The engine default is a neutral empty world. The first run seeds data\world.sqlite
-rem with the FPS demo; an existing database is never replaced.
+rem The engine default is a neutral empty world. A new data\world.sqlite starts from the
+rem FPS demo (--seed-pack); an existing database is never changed.
 if exist "target\debug\axiom.exe" (
-    if exist "data\world.sqlite" (
-        "target\debug\axiom.exe" play
-    ) else (
-        "target\debug\axiom.exe" --pack content\fps play
-    )
+    "target\debug\axiom.exe" --seed-pack content\fps play
 ) else (
     powershell.exe -NoProfile -File "scripts\play.ps1"
 )

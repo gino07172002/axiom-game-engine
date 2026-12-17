@@ -289,3 +289,62 @@ fn a_plugin_may_not_replace_an_installed_extension() {
     let provides = &r.authoring.topics["plugins"]["installed"]["test.tally"]["provides"];
     assert_eq!(provides["extensions"], json!(["test.tally"]));
 }
+
+/// A plugin whose extension is saved: a checkpoint without its entry is refused, not loaded
+/// with the state restarted from the content.
+#[derive(Clone, Default)]
+struct Count(u64);
+struct CountPlugin;
+impl Plugin for CountPlugin {
+    fn id(&self) -> &str {
+        "test.count"
+    }
+    fn register(&self, r: &mut RuntimeRegistry) {
+        r.authoring.capabilities.insert("count".into(), 1);
+        r.extension(
+            "test.count",
+            ExtensionSpec::new(
+                |state| {
+                    Ok(state
+                        .compiled
+                        .source
+                        .capabilities
+                        .contains_key("count")
+                        .then(|| Box::new(Count(7)) as Box<dyn ExtensionState>))
+                },
+                ExtensionCheckpoint::Saved {
+                    version: 1,
+                    save: |state| Ok(json!(state.extension::<Count>("test.count").unwrap().0)),
+                    load: |state, _, value| {
+                        state.extension_mut::<Count>("test.count").unwrap().0 =
+                            value.as_u64().unwrap_or_default();
+                        Ok(())
+                    },
+                },
+            ),
+        );
+    }
+}
+
+#[test]
+fn a_checkpoint_without_a_saved_extension_entry_is_refused() {
+    let mut registry = axiom_runtime::standard_registry();
+    registry.try_add(CountPlugin).unwrap();
+    let mut w = World::empty("count");
+    w.capabilities.insert("count".into(), 1);
+    w.capabilities.insert("save".into(), 1);
+    let mut r = WorldRuntime::new(w, 1, registry).unwrap();
+    r.state.extension_mut::<Count>("test.count").unwrap().0 = 42;
+    let saved = r.checkpoint().unwrap();
+    assert_eq!(saved.extensions["test.count"].state, json!(42));
+    let mut broken = saved.clone();
+    broken.extensions.remove("test.count");
+    let error = format!("{:#}", r.restore_checkpoint(&broken).unwrap_err());
+    assert!(
+        error.contains("missing the state of runtime extension test.count"),
+        "{error}"
+    );
+    assert_eq!(r.state.extension::<Count>("test.count").unwrap().0, 42);
+    r.restore_checkpoint(&saved).unwrap();
+    assert_eq!(r.state.extension::<Count>("test.count").unwrap().0, 42);
+}

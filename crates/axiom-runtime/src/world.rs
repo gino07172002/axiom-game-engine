@@ -455,11 +455,13 @@ impl RuntimeState {
         );
         let authored = self.compiled.source.entities.len();
         let mut freed = BTreeSet::new();
+        let mut retiring = Vec::new();
         for op in ops {
             if let StructuralOp::Despawn(handle) = op {
                 let slot = self
                     .resolve(*handle)
                     .context("stale or unknown entity handle")?;
+                retiring.push(slot);
                 let id = &self.compiled.entities[slot].id;
                 ensure!(
                     slot >= authored,
@@ -537,10 +539,8 @@ impl RuntimeState {
         );
         ensure!(cameras <= MAX_CAMERAS, "runtime camera budget exceeded");
         // Validated: from here on nothing is refused.
-        for op in ops {
-            if let StructuralOp::Despawn(handle) = op {
-                self.retire(handle.slot as usize);
-            }
+        for slot in retiring {
+            self.retire(slot);
         }
         let mut out = Vec::with_capacity(ops.len());
         for op in ops {
@@ -690,9 +690,18 @@ impl RuntimeState {
             tick: 0,
         }
     }
+    /// The slot of a live entity. A free slot resolves to nothing even through the handle
+    /// `ids[slot]` shows for it (its generation is bumped on despawn so trackers notice).
+    /// A handle kept across a hot reload whose entity moved to another slot (content above it
+    /// changed) still resolves: handles are unique, so a miss at `id.slot` falls back to a
+    /// search, as every lookup did before slots were reused.
     pub fn resolve(&self, id: RuntimeEntityId) -> Option<usize> {
+        let live = |slot: usize| self.ids.get(slot) == Some(&id) && !self.is_retired(slot);
         let slot = id.slot as usize;
-        (self.ids.get(slot) == Some(&id)).then_some(slot)
+        if live(slot) {
+            return Some(slot);
+        }
+        self.ids.iter().position(|&v| v == id).filter(|&s| live(s))
     }
     pub fn matrices(&self) -> Vec<Mat4> {
         compose_matrices(&self.compiled, self.transforms.len(), |i| {

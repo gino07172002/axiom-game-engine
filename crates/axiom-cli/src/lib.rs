@@ -45,6 +45,10 @@ struct Cli {
     /// Content package directory. Switches play worlds; initializes new headless databases.
     #[arg(long, global = true)]
     pack: Option<PathBuf>,
+    /// Content package a NEW database starts from; an existing database is never changed (unlike
+    /// --pack, which replaces the world of an existing one). Launchers use it to seed a demo.
+    #[arg(long, global = true, conflicts_with = "pack")]
+    seed_pack: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -579,7 +583,10 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
                 &debug_overlay,
             )?)
         };
-        let world = initial(cli.pack.as_deref(), &registry.authoring)?;
+        let world = initial(
+            cli.pack.as_deref().or(cli.seed_pack.as_deref()),
+            &registry.authoring,
+        )?;
         return axiom_runtime::run(
             axiom_runtime::RunOptions {
                 mode: axiom_runtime::RunMode::Play { player: None },
@@ -800,7 +807,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
                 &debug_overlay,
             )?)
         };
-        let world = if let Some(path) = cli.pack.as_deref() {
+        let world = if let Some(path) = cli.pack.as_deref().or(cli.seed_pack.as_deref()) {
             initial(Some(path), &registry.authoring)?
         } else {
             registry
@@ -844,7 +851,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
         request_id: cli.request_id.clone(),
         runtime_session: cli.runtime_session.clone(),
         db,
-        pack: cli.pack.clone(),
+        pack: cli.pack.clone().or_else(|| cli.seed_pack.clone()),
         registry: registry.authoring.clone(),
         store: None,
     };

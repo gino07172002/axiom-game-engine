@@ -14,6 +14,12 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - **建置變更**:單玩法玩家程式從範例 `axiom-player-official --example rts_player` 改為獨立套件 `axiom-player-rts`(`cargo build -p axiom-player-rts`,執行檔 `axiom-player-rts.exe`)。它的依賴閉包只有通用引擎加 stats、combat、rts,不含其他玩法;`axiom-player-official` 不再有 dev-dependencies。
 - **工具**:`scripts/dep-closure.cjs` 的 `--forbid` 支援結尾 `*` 的前綴(`axiom-plugin-*`);之前這種寫法不會比對到任何套件。CI 新增依賴邊界檢查與外部外掛 fixture 測試。
 - 外掛 API 沒有變更。
+- Codex 審查後的修正(行為變更,外掛可能看得到):
+  - `RuntimeState::resolve`:已釋放的 slot 一律不解析(即使拿的是 `ids[slot]` 上顯示的 handle);hot reload 後換了 slot 的實體,舊 handle 仍可解析。
+  - `axiom-plugin-stats`:沒有任何實體有 `core.health` 的內容不建立 `health` extension。外掛讀取時必須照既有規則,把「沒有欄位」當成「沒有實體有生命值」。
+  - 讀檔:runtime 會存的 extension 若不在存檔裡就拒絕。`HealthColumn::damage` 限制在 `0..=max`;stats 存檔前會驗證欄位。
+  - 打包:pack 匯出或匯入某個 native event 時,宣告該事件契約的外掛也會寫進 `game.json`。
+  - CLI 新增 `--seed-pack DIR`(只用來初始化新資料庫,不會改動既有資料庫);`Play Axiom.cmd`、`Edit Axiom.cmd`、`scripts/play.ps1` 改用它。
 
 ## 未發行(引擎／玩法解耦 M5)
 

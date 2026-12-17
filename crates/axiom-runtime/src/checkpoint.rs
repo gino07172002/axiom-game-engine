@@ -231,7 +231,14 @@ impl WorldRuntime {
             }
         }
         let storage = snapshot.compile(&self.registry_clone().authoring)?;
-        let mut next = Self::new(c.content.clone(), self.rev, self.registry_clone())?;
+        // Built with the final entity handles (this runtime's, the content is the same) before
+        // any system factory runs, so per-slot trackers start from the handles they will see.
+        let mut next = Self::new_replacing(
+            c.content.clone(),
+            self.rev,
+            self.registry_clone(),
+            self.replacement(0),
+        )?;
         for (i, e) in storage.entities.iter().enumerate() {
             next.state.transforms[i] = e.transform.clone();
         }
@@ -281,7 +288,7 @@ impl WorldRuntime {
         next.runtime_epoch = self.runtime_epoch + 1;
         // The player's settings are not part of a save: loading keeps the current ones.
         self.carry_player_settings(&mut next);
-        next.state.next_generation = self.state.next_generation;
+        next.state.next_generation = next.state.next_generation.max(self.state.next_generation);
         if let Some(flags) = &c.scene_active_override {
             ensure!(
                 flags.len() == c.content.scenes.len(),
@@ -357,9 +364,33 @@ impl WorldRuntime {
         Ok(saved)
     }
     /// Loads saved extension state into this freshly built runtime. Every saved key must be
-    /// an extension this runtime has and can load.
+    /// an extension this runtime has and can load, and every extension this runtime saves must
+    /// be in the checkpoint (a missing one would silently restart from the content).
     fn load_extension_states(&mut self, saved: &BTreeMap<String, ExtensionEnvelope>) -> Result<()> {
+        for key in self.state.extensions.keys() {
+            let saves = matches!(
+                self.extension_spec(key).map(|spec| spec.checkpoint),
+                Some(ExtensionCheckpoint::Saved { .. })
+            );
+            ensure!(
+                !saves || saved.contains_key(key),
+                "checkpoint is missing the state of runtime extension {key}"
+            );
+        }
         for (key, envelope) in saved {
+            // Saves written by earlier builds of the stats plugin carry an all-empty health
+            // envelope for content without health, which now has no column (with or without
+            // the plugin installed). Nothing is lost by skipping it; any other value is still
+            // checked below.
+            if key == health::KEY
+                && !self.state.has_extension(key)
+                && envelope
+                    .state
+                    .as_array()
+                    .is_some_and(|slots| slots.iter().all(Value::is_null))
+            {
+                continue;
+            }
             let owner = if envelope.owner.is_empty() {
                 "the host".to_owned()
             } else {

@@ -109,11 +109,12 @@ impl HealthColumn {
             h.value = value.clamp(0.0, h.max);
         }
     }
-    /// Subtracts `amount` (floored at 0). Returns whether the slot has health.
+    /// Subtracts `amount`, kept in `0..=max` (a negative amount heals up to max; a NaN one
+    /// leaves 0). Returns whether the slot has health.
     pub fn damage(&mut self, slot: usize, amount: f32) -> bool {
         match self.get_mut(slot) {
             Some(h) => {
-                h.value = (h.value - amount).max(0.0);
+                h.value = (h.value - amount).max(0.0).min(h.max);
                 true
             }
             None => false,

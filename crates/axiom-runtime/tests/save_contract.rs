@@ -81,7 +81,7 @@ fn broken_saves_are_refused_and_leave_the_runtime_unchanged() {
     steps(&mut r, 7);
     let before = fingerprint(&r);
     type Break = fn(&mut Checkpoint);
-    let cases: [(&str, Break, &str); 11] = [
+    let cases: [(&str, Break, &str); 12] = [
         ("save version", |c| c.save_version = 2, "version"),
         (
             "engine version",
@@ -149,6 +149,15 @@ fn broken_saves_are_refused_and_leave_the_runtime_unchanged() {
             |c| c.content.title = "edited".into(),
             "content mismatch",
         ),
+        (
+            // Without the health entry the save reads as the pre-plugin form, whose
+            // per-entity health is missing: refused, not restarted from the content.
+            "missing health state",
+            |c| {
+                c.extensions.remove("health");
+            },
+            "layout mismatch",
+        ),
     ];
     for (name, break_it, expect) in cases {
         let mut bad = good.clone();
@@ -168,16 +177,33 @@ fn broken_saves_are_refused_and_leave_the_runtime_unchanged() {
 
 #[test]
 fn a_save_whose_plugin_is_not_installed_is_refused() {
-    // Content without health, saved with the stats plugin installed (its extension is
-    // saved), loaded where the plugin is missing.
+    // Content without health saved with the stats plugin installed carries no health state
+    // (as before health moved into a plugin), so it loads where the plugin is missing.
     let mut w = World::empty("plain");
     w.capabilities.insert("save".into(), 1);
-    let saved = WorldRuntime::new(w.clone(), 1, installed_registry())
+    let mut saved = WorldRuntime::new(w.clone(), 1, installed_registry())
         .unwrap()
         .checkpoint()
         .unwrap();
-    assert_eq!(saved.extensions["health"].owner, "axiom.stats");
+    assert!(saved.extensions.is_empty(), "{:?}", saved.extensions.keys());
     let mut bare = WorldRuntime::new(w, 1, axiom_runtime::standard_registry()).unwrap();
+    bare.restore_checkpoint(&saved).unwrap();
+    // A save of such content by an earlier build of this branch (an all-empty health
+    // envelope) still loads, with or without the stats plugin.
+    let mut earlier = saved.clone();
+    earlier.extensions.insert(
+        "health".into(),
+        serde_json::from_value(json!({"owner":"axiom.stats","version":1,"state":[]})).unwrap(),
+    );
+    bare.restore_checkpoint(&earlier).unwrap();
+    // State that belongs to a plugin this host lacks is refused, not dropped.
+    saved.extensions.insert(
+        "health".into(),
+        serde_json::from_value(
+            json!({"owner":"axiom.stats","version":1,"state":[{"value":5.0,"max":10.0}]}),
+        )
+        .unwrap(),
+    );
     let error = format!("{:#}", bare.restore_checkpoint(&saved).unwrap_err());
     assert!(
         error.contains("health")
