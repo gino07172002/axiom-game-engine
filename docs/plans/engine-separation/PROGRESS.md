@@ -320,3 +320,5 @@ P2(讀檔時 generation 配置器多前進 1)不影響正確性,列入待辦。
 
 驗證:三個反向檢查都做過(空 owner 只限 stats、以編譯結果計算、先驗證定義)。完整 gate:fmt、clippy 乾淨,**1408 / 0 / 7**(`target/engine-sep/review/test-r5.log`)。
 
+第六輪審查(`ef7fea9`,`target/engine-sep/review/codex-6.md`):第五輪三項確認修好,沒有新的 P0 或 P1。審查到此收斂。
+

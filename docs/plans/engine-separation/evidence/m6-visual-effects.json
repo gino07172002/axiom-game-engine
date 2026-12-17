@@ -1,0 +1,385 @@
+{
+    "ok":  false,
+    "tolerance":  16,
+    "max_mean":  2,
+    "max_share":  0.01,
+    "images":  [
+                   {
+                       "image":  "fx-01-cpu.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\fx-01-cpu.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\fx-01-cpu.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "fx-02-gpu.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\fx-02-gpu.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\fx-02-gpu.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "fx-03-lights.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\fx-03-lights.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\fx-03-lights.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "fx-04-model.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\fx-04-model.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\fx-04-model.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "fx-05-ribbon.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\fx-05-ribbon.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\fx-05-ribbon.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "fx-06-attached.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\fx-06-attached.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\fx-06-attached.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "fx-07-smoke.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\fx-07-smoke.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\fx-07-smoke.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "fx-08-heat.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\fx-08-heat.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\fx-08-heat.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "fx-09-snow.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\fx-09-snow.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\fx-09-snow.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "fx-10-collision.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\fx-10-collision.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\fx-10-collision.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "fx-11-sampling.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\fx-11-sampling.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\fx-11-sampling.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "fx-12-fog.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\fx-12-fog.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\fx-12-fog.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "live-repaired.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\live-repaired.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\live-repaired.png",
+                       "ok":  false,
+                       "reason":  "missing"
+                   },
+                   {
+                       "image":  "mat-01-pbr.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-01-pbr.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-01-pbr.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-02-color.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-02-color.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-02-color.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-03-metalness.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-03-metalness.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-03-metalness.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-04-roughness.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-04-roughness.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-04-roughness.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-05-specular.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-05-specular.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-05-specular.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-06-emissive.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-06-emissive.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-06-emissive.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-07-animated.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-07-animated.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-07-animated.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-08-transparent.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-08-transparent.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-08-transparent.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-09-opacity.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-09-opacity.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-09-opacity.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-10-alpha.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-10-alpha.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-10-alpha.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-11-vertex.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-11-vertex.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-11-vertex.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-12-normal.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-12-normal.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-12-normal.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-13-parallax.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-13-parallax.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-13-parallax.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-14-displacement.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-14-displacement.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-14-displacement.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-15-tessellation.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-15-tessellation.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-15-tessellation.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-16-two-sided.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-16-two-sided.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-16-two-sided.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-17-instances.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-17-instances.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-17-instances.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-18-layered.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-18-layered.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-18-layered.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-19-forward.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-19-forward.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-19-forward.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-20-postfx.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-20-postfx.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-20-postfx.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-21-decals.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-21-decals.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-21-decals.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-22-subsurface.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-22-subsurface.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-22-subsurface.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-23-blend.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-23-blend.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-23-blend.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "mat-24-cel.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\mat-24-cel.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\mat-24-cel.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   },
+                   {
+                       "image":  "overview.png",
+                       "base":  "artifacts\\effects-20261217-060341-985\\overview.png",
+                       "new":  "artifacts\\effects-20261217-054558-766\\overview.png",
+                       "ok":  true,
+                       "size_match":  true,
+                       "size":  "1805x950",
+                       "mean_abs":  0,
+                       "share_over_tolerance":  0
+                   }
+               ]
+}
