@@ -64,7 +64,7 @@ pub mod vfx_gpu;
 pub mod vram;
 pub mod world;
 pub mod writer;
-pub use app::{run, RunMode, RunOptions};
+pub use app::{run, run_lazy, RunMode, RunOptions};
 pub use editor::validate_thumbnails_gpu;
 pub use world::{ActionMap, WorldRuntime};
 /// The engine core alone (no engine modules, no gameplay): see [`world::RuntimeRegistry::core`].

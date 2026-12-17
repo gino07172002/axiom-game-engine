@@ -294,3 +294,20 @@ P2(讀檔時 generation 配置器多前進 1)不影響正確性,列入待辦。
 
 驗證:八個反向檢查都做過(R3-1/5、R3-2、R3-3、R3-4 的 stats hook 與「沒有 hook 就拒絕」、R3-6 的判斷式與 app 接線、R3-7),把修正改回去,對應測試都會失敗。完整 gate:fmt 與 clippy 乾淨,**1409 / 0 / 7**(`target/engine-sep/review/test-r3.log`);外部外掛 fixture 10/10。
 
+第四輪審查範圍是 `d95bbf7`(第三輪修正),報了 3 個 P0、8 個 P1(`target/engine-sep/review/codex-4.md`)。R3-2 與 R3-4 確認修好。大部分新問題來自第三輪的修正本身:R3-6 的「過期就重建」迴圈造成 1 個 P0(系統工廠自己 spawn 固定 ID 的實體時,每次重建都被判為過期,revision 永遠無法生效)和 3 個 P1(重建時清掉 retry 的取消標記、重建次數被別的 revision 用掉、在主執行緒讀取並解碼新 revision)。R3-1 的「先開一次資料庫」造成 2 個 P1(`:memory:` 的 seed 消失、第二次開啟多一個 writer lock 失敗的時間窗)。處理方式:
+
+- **撤回 R3-6**(`world.rs`、`app.rs` 還原成 `396b473`)。它要處理的問題在這之前就存在,而且範圍很窄:背景 hot reload 建置期間,編輯新增的 authored ID 剛好等於一個 runtime spawn 的實體,而且該實體在建置期間被 despawn 或重新 spawn;結果是工廠或建構子保留的 handle 失效。第四輪另外報的「只有 despawn」變形也是同一個問題。目前沒有不會引入更大回歸的修法,**列為已知限制,未修正**(見下方待辦)。
+- **R3-1 改用單次開啟**:新增 `axiom_runtime::run_lazy`,`play`/`editor` 沒有 `--pack` 時把「第一個世界」交給 `Store::open_lazy`,在 `run` 唯一一次開啟資料庫的 transaction 裡決定是否 seed。`:memory:` 與空檔案會被 seed,既有資料庫不讀 seed,也不再有第二次開啟。
+- **R3-7 改為只看 agent 用到的機器**(authored 實體與 prefab 的 `fsm.agent`),而且只讀定義、不編譯:沒有 agent 使用的機器不再讓遊戲需要 stats,初始狀態不存在的定義也不會讓 `required_plugins` panic。
+- **R3-3 的相容**:`health` envelope 的 owner 是空字串時讀成 `axiom.stats`(`396b473` 直接註冊的宿主寫出的存檔)。
+
+| # | 測試 |
+|---|---|
+| R4 seed(`:memory:`、單次開啟) | `lib.rs::the_seed_pack_is_read_only_for_a_new_database`(空檔案、既有資料庫加不存在的 seed、`:memory:`、沒有 seed、新資料庫加不存在的 seed) |
+| R4 FSM | `health_plugin.rs::fsm_health_features_are_refused_without_the_owner`(沒有 agent 使用的 attack 機器、不存在的初始狀態) |
+| R4 owner | `health_plugin.rs::health_saves_with_an_empty_owner_still_load` |
+
+第四輪的「Play 啟動失敗會留下未完成的 activation」在 `main` 就已存在(`editor_play` 先 detach 再準備 preview),不屬於這個分支,列入待辦。
+
+驗證:三個反向檢查都做過(seed helper、FSM 只看 agent、空 owner)。完整 gate:fmt 乾淨,**1408 / 0 / 7**(`target/engine-sep/review/test-r4.log`;比第三輪少的兩個是撤回的 R3-6 測試,多一個新測試);clippy 第一次報出一個 `Ok(…?)`,修正後 clippy 乾淨,`axiom` 的測試重跑通過。實際 GUI 路徑(`target/engine-sep/review/seed-gui`):新資料庫加 `--seed-pack content/fps` 執行 `play`,exit 0,`query` 顯示 rev 1、`proving-ground`;同一個資料庫加不存在的 seed,exit 0,截圖同樣是 rev 001 的 FPS 世界;新資料庫加不存在的 seed 被拒絕(exit 1,os error 2);`--db :memory: --seed-pack content/fps` 的截圖是 FPS 世界。截圖都看過。
+

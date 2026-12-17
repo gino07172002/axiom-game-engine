@@ -106,6 +106,23 @@ fn fsm_health_features_are_refused_without_the_owner() {
             .map(|(id, _)| id)
             .collect();
     assert!(ids.iter().any(|id| id == health::OWNER), "{ids:?}");
+    // Machines no agent uses do not count, and definitions are only read: an initial state
+    // the runtime would refuse does not panic the packaging helper (Codex review round 4).
+    let mut unused = w.clone();
+    unused.resources.insert(
+        "fsm.machines".into(),
+        json!({"machines":{
+            "brute":{"initial":"idle","states":{"idle":{"action":{"kind":"stop"}}}},
+            "spare":{"initial":"missing","states":{
+                "hit":{"action":{"kind":"attack","tag":"crate","range":2.0,"damage":5.0,"interval_ticks":10}}}}}}),
+    );
+    let ids: Vec<_> =
+        axiom_runtime::packaging::required_plugins(&official.authoring, &official.plugins, &unused)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+    assert!(!ids.iter().any(|id| id == health::OWNER), "{ids:?}");
     // With the owner the same world loads; a target without health takes no damage.
     let mut r = WorldRuntime::new(w, 1, with_stats()).unwrap();
     for _ in 0..30 {
@@ -304,4 +321,23 @@ fn a_host_registering_health_directly_saves_under_the_stats_owner() {
     let mut stock = WorldRuntime::new(arena(80.0), 1, with_stats()).unwrap();
     stock.restore_checkpoint(&saved).unwrap();
     assert_eq!(hp(&stock, "hero"), Some(80.0));
+}
+
+/// Codex review round 4: saves of a host that registered health directly before `register`
+/// named the owner carry an empty owner; they still load, on that host and on the stock ones.
+#[test]
+fn health_saves_with_an_empty_owner_still_load() {
+    let mut registry = axiom_runtime::standard_registry();
+    axiom_plugin_stats::register(&mut registry);
+    let mut direct = WorldRuntime::new(arena(80.0), 1, registry).unwrap();
+    set_hp(&mut direct, "hero", 55.0);
+    let mut saved = serde_json::to_value(direct.checkpoint().unwrap()).unwrap();
+    saved["extensions"]["health"]["owner"] = json!("");
+    let saved: Checkpoint = serde_json::from_value(saved).unwrap();
+    set_hp(&mut direct, "hero", 10.0);
+    direct.restore_checkpoint(&saved).unwrap();
+    assert_eq!(hp(&direct, "hero"), Some(55.0));
+    let mut stock = WorldRuntime::new(arena(80.0), 1, with_stats()).unwrap();
+    stock.restore_checkpoint(&saved).unwrap();
+    assert_eq!(hp(&stock, "hero"), Some(55.0));
 }

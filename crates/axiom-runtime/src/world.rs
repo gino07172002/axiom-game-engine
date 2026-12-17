@@ -1896,9 +1896,6 @@ pub struct WorldRuntime {
     pub rev: i64,
     pub requested_rev: i64,
     pub activation_error: Option<Value>,
-    /// Built by `new_replacing` for the same world: its handles come from a snapshot of the
-    /// runtime it replaces ([`Self::replacement_is_current`]).
-    from_snapshot: bool,
     pub(crate) authored_visibility: Vec<bool>,
     registry: RuntimeRegistry,
     systems: Vec<(String, Box<dyn RuntimeSystem>)>,
@@ -2770,28 +2767,6 @@ impl WorldRuntime {
     /// (the one `transfer_state` carries over); new entities, and every entity of another
     /// world, get generations from `replacing.first_generation` up, never equal to a handle
     /// of the replaced runtime.
-    /// Whether `next` (a replacement built off-thread) still holds this runtime's handles.
-    /// One built from a snapshot of the same world is stale when an entity it shares with
-    /// this runtime was despawned, respawned or spawned under the same ID while it was built:
-    /// `adopt` would give that entity this runtime's newer handle, and the snapshot handle
-    /// an extension constructor or a system factory kept would stop resolving. Rebuild it.
-    pub(crate) fn replacement_is_current(&self, next: &WorldRuntime) -> bool {
-        !next.from_snapshot
-            || next.state.compiled.source.id != self.state.compiled.source.id
-            || next
-                .state
-                .compiled
-                .entities
-                .iter()
-                .enumerate()
-                .all(|(new, e)| {
-                    self.state
-                        .compiled
-                        .indices
-                        .get(&e.id)
-                        .is_none_or(|&old| next.state.ids[new] == self.state.ids[old])
-                })
-    }
     pub(crate) fn new_replacing(
         world: impl std::borrow::Borrow<World>,
         rev: i64,
@@ -2835,9 +2810,6 @@ impl WorldRuntime {
         let mut state = RuntimeState::new(compiled, registry.authoring.clone(), first_generation);
         state.contexts = crate::input::Contexts::new(world)?;
         state.revision = rev;
-        let from_snapshot = replacing
-            .as_ref()
-            .is_some_and(|r| r.world == state.compiled.source.id);
         if let Some(previous) = replacing.filter(|r| r.world == state.compiled.source.id) {
             // Same world: the handles `transfer_state` carries over, set before the extension
             // constructors and the system factories run.
@@ -2923,7 +2895,6 @@ impl WorldRuntime {
             g.settings = player;
         }
         Ok(Self {
-            from_snapshot,
             player,
             player_rev: 0,
             build_timings,
@@ -4340,58 +4311,6 @@ mod generation_tests {
         let slot = running.state.compiled.indices["box"];
         assert_eq!(running.state.ids[slot], boxed);
         assert_ne!(fresh, boxed);
-    }
-
-    /// Codex review round 3: the running runtime respawns an entity under the ID of one the
-    /// replacement adds while it builds. The snapshot handle the factory kept would not
-    /// resolve after `adopt`, so the replacement is reported stale; a rebuild is current.
-    #[test]
-    fn a_replacement_is_stale_when_an_entity_it_shares_was_respawned_meanwhile() {
-        let mut running = WorldRuntime::new(world("a"), 1, registry()).unwrap();
-        let template = running.state.compiled.entities[0].clone();
-        let first = running
-            .state
-            .spawn(&template, "unit".into(), [1.0, 0.0, 0.0])
-            .unwrap();
-        // The edit authors `unit` in front, so the factory keeps its handle.
-        let mut added = world("a");
-        let mut unit = Entity::new("unit");
-        unit.set("core.transform", Transform::default()).unwrap();
-        added.entities.insert(0, unit);
-        let build = |running: &WorldRuntime| {
-            WorldRuntime::new_replacing(
-                &added,
-                2,
-                running.registry_clone(),
-                running.replacement(GENERATION_HEADROOM),
-            )
-            .unwrap()
-        };
-        let next = build(&running);
-        assert!(running.replacement_is_current(&next));
-        running.state.despawn(first).unwrap();
-        running
-            .state
-            .spawn(&template, "unit".into(), [1.0, 0.0, 0.0])
-            .unwrap();
-        assert!(!running.replacement_is_current(&next));
-        // Why it is rebuilt: adopted as is, the handle its factory kept does not resolve.
-        let stale_kept = next.system::<Holder>().unwrap().handle;
-        running
-            .adopt(Ok(next), |_| Ok(()), std::time::Instant::now())
-            .unwrap();
-        assert!(running.state.resolve(stale_kept).is_none());
-        // Rebuilt against the runtime as it is now: current, and the kept handle resolves.
-        let next = build(&running);
-        assert!(running.replacement_is_current(&next));
-        running
-            .adopt(Ok(next), |_| Ok(()), std::time::Instant::now())
-            .unwrap();
-        let kept = running.system::<Holder>().unwrap().handle;
-        assert_eq!(
-            running.state.resolve(kept),
-            running.state.compiled.indices.get("unit").copied()
-        );
     }
 
     #[test]

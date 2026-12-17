@@ -412,20 +412,20 @@ fn initial(pack: Option<&std::path::Path>, registry: &axiom_core::Registry) -> R
     }
     Ok(neutral_world())
 }
-/// `--seed-pack`: a database without a revision yet starts from the seed pack. The store
-/// decides that inside its open transaction (as for the headless commands), so the pack is
-/// read only when the database is new, however its path is written (a SQLite URI, an empty
-/// file), an existing database opens even when the seed pack is missing or broken, and a
-/// database created meanwhile by another process is never changed.
-fn seed_database(
-    db: &std::path::Path,
-    seed: Option<&std::path::Path>,
-    registry: &axiom_core::Registry,
-) -> Result<()> {
-    if let Some(seed) = seed {
-        Store::open_lazy(db, registry.clone(), || initial(Some(seed), registry))?;
+/// The first world of a database without a revision: `--seed-pack`, else `fallback`. Built by
+/// the store inside its open transaction ([`axiom_runtime::run_lazy`], as for the headless
+/// commands), so the seed pack is read only for a new database (also an empty file or
+/// `:memory:`), an existing one opens even when it is missing or broken, and a database
+/// another process created meanwhile is never changed.
+fn first_world<'a>(
+    seed: Option<&'a std::path::Path>,
+    registry: &'a axiom_core::Registry,
+    fallback: impl FnOnce() -> Result<World> + 'a,
+) -> impl FnOnce() -> Result<World> + 'a {
+    move || match seed {
+        Some(seed) => initial(Some(seed), registry),
+        None => fallback(),
     }
-    Ok(())
 }
 /// `content/empty`: id `empty`, capability `core` 1, no entities.
 pub fn neutral_world() -> World {
@@ -599,26 +599,30 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             )?)
         };
         let db = cli.db.unwrap_or_else(|| "data/world.sqlite".into());
-        seed_database(&db, cli.seed_pack.as_deref(), &registry.authoring)?;
-        let world = initial(cli.pack.as_deref(), &registry.authoring)?;
-        return axiom_runtime::run(
-            axiom_runtime::RunOptions {
-                mode: axiom_runtime::RunMode::Play { player: None },
-                load_slot,
-                db,
-                replace_world: cli.pack.is_some(),
-                port,
-                start_play: start,
-                smoke_frames,
-                screenshot,
-                debug_overlay: overlay,
-                watch,
-                pack_dir: cli.pack,
-                ..Default::default()
-            },
-            registry,
-            world,
-        );
+        let pack = cli.pack.clone();
+        let authoring = registry.authoring.clone();
+        let options = axiom_runtime::RunOptions {
+            mode: axiom_runtime::RunMode::Play { player: None },
+            load_slot,
+            db,
+            replace_world: cli.pack.is_some(),
+            port,
+            start_play: start,
+            smoke_frames,
+            screenshot,
+            debug_overlay: overlay,
+            watch,
+            pack_dir: cli.pack,
+            ..Default::default()
+        };
+        return match pack.as_deref() {
+            Some(pack) => axiom_runtime::run(options, registry, initial(Some(pack), &authoring)?),
+            None => axiom_runtime::run_lazy(
+                options,
+                registry,
+                first_world(cli.seed_pack.as_deref(), &authoring, || Ok(neutral_world())),
+            ),
+        };
     }
     if let Command::Snapshot {
         camera_script,
@@ -822,37 +826,37 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             )?)
         };
         let db = cli.db.unwrap_or_else(|| "data/editor.sqlite".into());
-        seed_database(&db, cli.seed_pack.as_deref(), &registry.authoring)?;
-        let world = if let Some(path) = cli.pack.as_deref() {
-            initial(Some(path), &registry.authoring)?
-        } else {
-            registry
-                .authoring
-                .decode(serde_json::from_str(include_str!(
-                    "../../../content/editor-lab/world.json"
-                ))?)?
-        };
-        return axiom_runtime::run(
-            axiom_runtime::RunOptions {
-                mode: axiom_runtime::RunMode::Editor {
-                    selected: select,
-                    pack: cli.pack.clone(),
-                },
-                load_slot: None,
-                db,
-                replace_world: cli.pack.is_some(),
-                port,
-                start_play: false,
-                smoke_frames,
-                screenshot,
-                debug_overlay: overlay,
-                watch,
-                pack_dir: cli.pack,
-                ..Default::default()
+        let pack = cli.pack.clone();
+        let authoring = registry.authoring.clone();
+        let options = axiom_runtime::RunOptions {
+            mode: axiom_runtime::RunMode::Editor {
+                selected: select,
+                pack: cli.pack.clone(),
             },
-            registry,
-            world,
-        );
+            load_slot: None,
+            db,
+            replace_world: cli.pack.is_some(),
+            port,
+            start_play: false,
+            smoke_frames,
+            screenshot,
+            debug_overlay: overlay,
+            watch,
+            pack_dir: cli.pack,
+            ..Default::default()
+        };
+        return match pack.as_deref() {
+            Some(pack) => axiom_runtime::run(options, registry, initial(Some(pack), &authoring)?),
+            None => axiom_runtime::run_lazy(
+                options,
+                registry,
+                first_world(cli.seed_pack.as_deref(), &authoring, || {
+                    authoring.decode(serde_json::from_str(include_str!(
+                        "../../../content/editor-lab/world.json"
+                    ))?)
+                }),
+            ),
+        };
     }
     // Registry-only topics are answered before a database is opened: they neither create one
     // nor depend on the initial content package.
@@ -1387,9 +1391,9 @@ fn print(value: &serde_json::Value, pretty: bool) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// --seed-pack is only read for a database without a revision, decided by the store: an
-    /// existing one opens with a missing seed pack and is never changed; an empty file is
-    /// seeded.
+    /// --seed-pack is only read for a database without a revision, decided by the store inside
+    /// its open transaction: an empty file and `:memory:` are seeded; an existing database
+    /// opens with a missing seed pack and is never changed.
     #[test]
     fn the_seed_pack_is_read_only_for_a_new_database() {
         let registry = axiom_core::Registry::core();
@@ -1399,17 +1403,26 @@ mod tests {
         let missing = std::path::Path::new("content/does-not-exist");
         let seed =
             std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/empty"));
+        let fallback = || -> Result<World> { Ok(World::empty("fallback")) };
+        let open = |db: &std::path::Path, seed| {
+            Store::open_lazy(db, registry.clone(), first_world(seed, &registry, fallback))
+        };
         // An empty file is a new database: seeded.
         let empty = dir.join("empty.sqlite");
         std::fs::write(&empty, b"").unwrap();
-        seed_database(&empty, Some(seed), &registry).unwrap();
-        let (rev, world) = Store::open(&empty).unwrap().current().unwrap();
+        let (rev, world) = open(&empty, Some(seed)).unwrap().current().unwrap();
         assert_eq!((rev, world.id.as_str()), (1, "empty"));
         // An existing database: the missing seed is never read, nothing is written.
-        assert!(seed_database(&empty, Some(missing), &registry).is_ok());
-        assert_eq!(Store::open(&empty).unwrap().current().unwrap().0, 1);
-        // A new database with a missing seed is refused.
-        assert!(seed_database(&dir.join("new.sqlite"), Some(missing), &registry).is_err());
+        let (rev, world) = open(&empty, Some(missing)).unwrap().current().unwrap();
+        assert_eq!((rev, world.id.as_str()), (1, "empty"));
+        // A connection-local database is seeded on the connection that keeps it.
+        let memory = open(std::path::Path::new(":memory:"), Some(seed)).unwrap();
+        assert_eq!(memory.current().unwrap().1.id, "empty");
+        // Without a seed the fallback; a new database with a missing seed is refused.
+        let fresh = open(&dir.join("fresh.sqlite"), None).unwrap();
+        assert_eq!(fresh.current().unwrap().1.id, "fallback");
+        assert!(open(&dir.join("new.sqlite"), Some(missing)).is_err());
+        drop((memory, fresh));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

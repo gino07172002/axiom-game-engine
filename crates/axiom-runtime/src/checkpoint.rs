@@ -91,7 +91,14 @@ fn read_extensions<'de, D: serde::Deserializer<'de>>(
     let mut out = BTreeMap::new();
     for (key, form) in BTreeMap::<String, Form>::deserialize(d)? {
         let envelope = match form {
-            Form::Envelope(e) => e,
+            // A host that registered health directly before `register` named its owner saved
+            // it with an empty owner: it is the stats plugin's state.
+            Form::Envelope(mut e) => {
+                if key == health::KEY && e.owner.is_empty() {
+                    e.owner = health::OWNER.into();
+                }
+                e
+            }
             Form::Bare(slots) if key == health::KEY => ExtensionEnvelope {
                 owner: health::OWNER.into(),
                 version: 1,

@@ -622,17 +622,41 @@ fn validate_radius(w: &World) -> Result<()> {
 /// Cross-object checks `fsm.step` needs to start. Strict on write (`Registry::validate_write`:
 /// preview, apply, proposals, editor commits): a revision stored before these checks still
 /// opens and undoes, while a write may not introduce an invalid reference.
-/// Whether the world runs an FSM that reads or changes health (`health_below`, `attack`): it
-/// needs the plugin that owns `core.health` even when no entity has health (packaging).
+/// Whether the world runs an FSM agent (authored, or a prefab that can spawn one) whose machine
+/// reads or changes health (`health_below`, `attack`): it needs the plugin that owns
+/// `core.health` even when no entity has health (packaging). Machines no agent uses do not
+/// count, and nothing is compiled, so definitions are only read, never trusted.
 pub(crate) fn uses_health(w: &World) -> Result<bool> {
     if !w.systems.iter().any(|s| s == "fsm.step") || !w.resources.contains_key("fsm.machines") {
         return Ok(false);
     }
     let defs: Machines = w.resource("fsm.machines")?;
-    Ok(defs
-        .machines
-        .iter()
-        .any(|(id, m)| Compiled::new(id, m).uses_health()))
+    let reads_health = |raw: &Value| -> Result<bool> {
+        let agent: Agent = serde_json::from_value(raw.clone())?;
+        Ok(defs.machines.get(&agent.machine).is_some_and(|m| {
+            m.states
+                .values()
+                .any(|s| matches!(s.action, ActionDef::Attack { .. }))
+                || m.transitions
+                    .iter()
+                    .any(|t| matches!(t.when, Cond::HealthBelow { .. }))
+        }))
+    };
+    for e in &w.entities {
+        if let Some(raw) = w.resolved_components(e).get("fsm.agent") {
+            if reads_health(raw)? {
+                return Ok(true);
+            }
+        }
+    }
+    for prefab in w.prefabs.values() {
+        if let Some(raw) = prefab.components.get("fsm.agent") {
+            if reads_health(raw)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 fn validate_world(w: &World) -> Result<()> {
     if !w.systems.iter().any(|s| s == "fsm.step") {
