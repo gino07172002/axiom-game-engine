@@ -957,3 +957,31 @@ fn a_reload_that_edits_the_after_entitys_controller_cancels_a_speed_set_stage() 
         "{s}"
     );
 }
+
+fn panicking_spawn_hook(_: &mut axiom_runtime::world::RuntimeState, _: usize) {
+    panic!("hook");
+}
+/// Codex review round 21: after a host caught a structural unwind, a click on a body part
+/// reaches no pointer handler: the click is refused and no gameplay variable changes.
+#[test]
+fn a_poisoned_runtime_ignores_clicks_on_body_parts() {
+    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
+    let mut registry = axiom_official::installed_registry();
+    let mut hook = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
+    hook.spawned = Some(panicking_spawn_hook);
+    registry.extension("zz.panic", hook);
+    let mut r = WorldRuntime::new(lab(), 1, registry).unwrap();
+    run(&mut r, 120);
+    let template = r.state().compiled.entities[0].clone();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        r.spawn(&template, "copy".into(), [0.0; 3])
+    }));
+    assert!(caught.is_err());
+    assert!(r.state().poisoned());
+    for kind in [PointerKind::PrimaryDown, PointerKind::PrimaryUp] {
+        assert!(r.screen_pointer(kind, [0.5, 0.5], 1.6, false).is_err());
+    }
+    assert_eq!(variable(&r, "who"), "-");
+    assert_eq!(variable(&r, "part"), "-");
+    assert_eq!(r.observation().metrics["animation"]["pick"]["hits"], 0);
+}

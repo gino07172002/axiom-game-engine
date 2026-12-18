@@ -532,4 +532,15 @@ P1-9(spawn 後再 despawn 留下的空 slot 讓世界不能存檔)屬於 SAVE-02
 
 反向檢查:`queue_call` 與 `screen_pointer` 的檢查都 KILLED。另外試過在 `pointer_allowed` 加檢查:測試世界本來就不擷取 pointer,這個檢查 SURVIVED 且多餘(`screen_pointer` 才是實際關卡),所以拿掉。
 
-完整 gate:fmt、clippy 乾淨,**1443 / 0 / 7**(`target/engine-sep/review/test-r20.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。第一次完整 gate 有一個 IBL 測試(`round6_strict_headless_disabled_recovered_and_prewarm_isolation`)失敗:它檢查一個行程全域計數器,平行執行的其他 IBL 測試可能動到它。單獨重跑 5 次都通過,第十四到十七輪也都通過,和這次修改無關(記入 backlog);重跑完整 gate 得到上面的結果。
+完整 gate:fmt、clippy 乾淨,**1443 / 0 / 7**(`target/engine-sep/review/test-r20.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。
+
+第二十一輪審查(`f238bba`,`target/engine-sep/review/codex-21.md`):**沒有 P0,沒有執行期回歸**,只有 2 個 P1 測試缺口,這輪只補測試,程式不變。
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| P1 | bridge 測試在回條存好之後才 poison,看不到「批次本身 poison 了 runtime」的情況(測試缺口) | 測試用 system 的 `test.poison` 命令讓批次第二項 poison 並失敗 | `app.rs::a_batch_that_poisons_during_execute_keeps_its_receipt`(回條有 `applied_count: 1`,重試由回條回答,不再花礦) |
+| P1 | pointer 測試的世界沒有攝影機與 pointer 處理器,看不到遊戲派送(`f238bba` 測試缺口) | 用 Duet Lab 測:poisoned 後點身體部位 | `choreography.rs::a_poisoned_runtime_ignores_clicks_on_body_parts`(`who`/`part` 不變、pick 次數 0) |
+
+反向檢查:2 個全部 KILLED(拿掉 `screen_pointer` 的檢查、bridge 在 poisoned 時不存回條)。
+
+完整 gate:fmt、clippy 乾淨,**1445 / 0 / 7**(`target/engine-sep/review/test-r21.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。第一次完整 gate 有一個 IBL 測試(`round6_strict_headless_disabled_recovered_and_prewarm_isolation`)失敗:它檢查一個行程全域計數器,平行執行的其他 IBL 測試可能動到它。單獨重跑 5 次都通過,第十四到十七輪也都通過,和這次修改無關(記入 backlog);重跑完整 gate 得到上面的結果。

@@ -5002,7 +5002,9 @@ mod tests {
     }
 
     fn editor_app_with(world: World) -> App {
-        let registry = crate::installed_registry();
+        editor_app_with_registry(world, crate::installed_registry())
+    }
+    fn editor_app_with_registry(world: World, registry: crate::world::RuntimeRegistry) -> App {
         let store = Store::memory_with(registry.authoring.clone(), world).unwrap();
         App::new(
             RunOptions {
@@ -6885,6 +6887,90 @@ mod tests {
         let plain = bridge_request(&mut app, batch.clone());
         assert!(plain.to_string().contains("unwound part way"), "{plain}");
         assert_eq!(spent(&app), 60);
+    }
+
+    /// A test system whose command `test.poison` poisons the state (as a structural batch
+    /// that unwound part way would) and fails.
+    struct Poisoner;
+    impl crate::world::RuntimeSystem for Poisoner {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn step(&mut self, _: &mut crate::world::RuntimeState, _: &crate::ActionMap) {}
+        fn command(
+            &mut self,
+            state: &mut crate::world::RuntimeState,
+            capability: &str,
+            action: &str,
+            _: &Value,
+        ) -> Option<anyhow::Result<Value>> {
+            (capability == "test" && action == "poison").then(|| {
+                state.poison_for_test();
+                Err(anyhow::anyhow!("poisoned"))
+            })
+        }
+    }
+
+    /// Codex review round 21: a batch that poisons the runtime during its first live
+    /// `execute` still gets a receipt with its applied count; the retry answers from it.
+    #[test]
+    fn a_batch_that_poisons_during_execute_keeps_its_receipt() {
+        let mut registry = crate::installed_registry();
+        registry.authoring.capabilities.insert("test".into(), 1);
+        registry.authoring.systems.insert(
+            "test.poisoner".into(),
+            axiom_core::SystemDescriptor {
+                id: "test.poisoner".into(),
+                capability: "test".into(),
+                phase: 990,
+                reads: vec![],
+                writes: vec![],
+                after: vec![],
+            },
+        );
+        registry
+            .factories
+            .insert("test.poisoner".into(), |_| Ok(Box::new(Poisoner)));
+        registry.authoring.actions.insert(
+            "test.poison".into(),
+            axiom_core::TypeDescriptor {
+                capability: "test".into(),
+                schema: json!({"type":"object"}),
+                validate: |_| Ok(()),
+                normalize: None,
+            },
+        );
+        let mut world = m4_world();
+        world.capabilities.insert("test".into(), 1);
+        world.systems.push("test.poisoner".into());
+        let mut app = editor_app_with_registry(world, registry);
+        app.editor_play(true).unwrap();
+        let session = app.runtime.runtime_session.clone();
+        let batch = Request::Command {
+            command: axiom_core::gameplay::RuntimeCommand::Batch {
+                commands: vec![
+                    train("squad/base"),
+                    axiom_core::gameplay::RuntimeCommand::Call {
+                        capability: "test".into(),
+                        action: "poison".into(),
+                        args: json!({}),
+                    },
+                ],
+            },
+            expected_rev: None,
+        };
+        let execute = || Request::Execute {
+            request_id: "live-poisons".into(),
+            runtime_session: Some(session.clone()),
+            request: Box::new(batch.clone()),
+        };
+        let first = bridge_request(&mut app, execute());
+        assert_eq!(first["diagnostics"][0]["code"], "batch_partial", "{first}");
+        assert_eq!(first["applied_count"], 1, "{first}");
+        assert!(app.runtime.state().poisoned());
+        let again = bridge_request(&mut app, execute());
+        assert_eq!(again, first);
+        assert_eq!(spent(&app), 60, "the retry applied nothing");
     }
 
     /// N2: a batch that fails after applying a prefix during a recorded Play makes the
