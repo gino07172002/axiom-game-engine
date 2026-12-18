@@ -28,6 +28,8 @@ struct Pings {
 thread_local! {
     /// `receive_events` calls of `ping.b` (the staging copy is discarded, so not in Pings).
     static B_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// `receive_events` calls of `ping.a` (the first consumer).
+    static A_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 /// Spawns a copy of the first entity; the spawn hook `zz.panic` panics and this catches it,
 /// which leaves `state` poisoned.
@@ -127,6 +129,8 @@ impl RuntimeSystem for Listener {
     fn receive_events(&self, state: &mut RuntimeState, events: &[Envelope]) -> anyhow::Result<()> {
         if self.0 == "ping.b" {
             B_CALLS.with(|c| c.set(c.get() + 1));
+        } else {
+            A_CALLS.with(|c| c.set(c.get() + 1));
         }
         let title = state.compiled.source.title.clone();
         // A structural batch whose hook panics, caught here: the consumer reports success.
@@ -323,7 +327,13 @@ fn a_tick_stops_where_the_state_is_poisoned() {
     for title in ["tick-panic", "late-tick-panic"] {
         let mut r = WorldRuntime::new(with_entity(title), 1, registry()).unwrap();
         B_CALLS.with(|c| c.set(0));
+        A_CALLS.with(|c| c.set(0));
         r.step(&ActionMap::default());
+        assert_eq!(
+            A_CALLS.with(|c| c.get()),
+            0,
+            "the first consumer ran on a poisoned state"
+        );
         assert_eq!(
             pings(r.state()).resolves,
             0,

@@ -519,4 +519,17 @@ P1-9(spawn 後再 despawn 留下的空 slot 讓世界不能存檔)屬於 SAVE-02
 
 反向檢查:2 個全部 KILLED(命令出口改回一律換成錯誤、拿掉 resolve 前的檢查)。後者第一次 SURVIVED:poison 的 system 排在最前面,step 迴圈就先返回了;補了最後一個 system 才 poison 的情況後 KILLED。
 
-完整 gate:fmt、clippy 乾淨,**1442 / 0 / 7**(`target/engine-sep/review/test-r19.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。第一次完整 gate 有一個 IBL 測試(`round6_strict_headless_disabled_recovered_and_prewarm_isolation`)失敗:它檢查一個行程全域計數器,平行執行的其他 IBL 測試可能動到它。單獨重跑 5 次都通過,第十四到十七輪也都通過,和這次修改無關(記入 backlog);重跑完整 gate 得到上面的結果。
+完整 gate:fmt、clippy 乾淨,**1442 / 0 / 7**(`target/engine-sep/review/test-r19.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。
+
+第二十輪審查(`6d8a885`,`target/engine-sep/review/codex-20.md`):**沒有 P0**,`6d8a885` 沒有新回歸。4 個 P1:兩個既有的入口缺口,兩個測試缺口。
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| P1 | 宿主在最上層接住 unwind 後,點擊畫面仍經 pointer 處理器發出遊戲命令(既有) | `screen_pointer` 拒絕 poisoned 的狀態 | `lifecycle.rs::a_batch_that_unwinds_poisons_the_state` |
+| P1 | poisoned 後 `queue_call` 仍回報成功,但工作永遠不會執行(既有) | `queue_call` 拒絕 | 同上 |
+| P1 | tick 測試看不到第一個消費者在暫存副本上執行(測試缺口) | 新增 `ping.a` 的呼叫計數 | `event_rollback.rs::a_tick_stops_where_the_state_is_poisoned` |
+| P1 | 回條測試只檢查錯誤型別,沒經過 bridge(`6d8a885` 測試缺口) | 經 bridge 的 `Execute`:poisoned 後重試仍由回條回答、不再執行;一般命令被拒絕 | `app.rs::a_receipt_answers_the_retry_on_a_poisoned_runtime` |
+
+反向檢查:`queue_call` 與 `screen_pointer` 的檢查都 KILLED。另外試過在 `pointer_allowed` 加檢查:測試世界本來就不擷取 pointer,這個檢查 SURVIVED 且多餘(`screen_pointer` 才是實際關卡),所以拿掉。
+
+完整 gate:fmt、clippy 乾淨,**1443 / 0 / 7**(`target/engine-sep/review/test-r20.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。第一次完整 gate 有一個 IBL 測試(`round6_strict_headless_disabled_recovered_and_prewarm_isolation`)失敗:它檢查一個行程全域計數器,平行執行的其他 IBL 測試可能動到它。單獨重跑 5 次都通過,第十四到十七輪也都通過,和這次修改無關(記入 backlog);重跑完整 gate 得到上面的結果。

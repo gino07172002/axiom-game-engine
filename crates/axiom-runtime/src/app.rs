@@ -6858,6 +6858,35 @@ mod tests {
         assert_eq!(spent(&app), 120);
     }
 
+    /// Codex review round 20: a stored receipt still answers the retry after the runtime is
+    /// poisoned (nothing runs again), and new commands through the bridge are refused.
+    #[test]
+    fn a_receipt_answers_the_retry_on_a_poisoned_runtime() {
+        let mut app = editor_app_with(m4_world());
+        app.editor_play(true).unwrap();
+        let session = app.runtime.runtime_session.clone();
+        let batch = Request::Command {
+            command: axiom_core::gameplay::RuntimeCommand::Batch {
+                commands: vec![train("squad/base"), train("nowhere")],
+            },
+            expected_rev: None,
+        };
+        let execute = || Request::Execute {
+            request_id: "live-poison".into(),
+            runtime_session: Some(session.clone()),
+            request: Box::new(batch.clone()),
+        };
+        let first = bridge_request(&mut app, execute());
+        assert_eq!(first["applied_count"], 1, "{first}");
+        app.runtime.state.poison_for_test();
+        let again = bridge_request(&mut app, execute());
+        assert_eq!(again, first);
+        assert_eq!(spent(&app), 60, "the retry applied nothing");
+        let plain = bridge_request(&mut app, batch.clone());
+        assert!(plain.to_string().contains("unwound part way"), "{plain}");
+        assert_eq!(spent(&app), 60);
+    }
+
     /// N2: a batch that fails after applying a prefix during a recorded Play makes the
     /// recording inexact (no `state_hash` assertion that its replay would fail).
     #[test]

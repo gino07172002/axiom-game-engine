@@ -813,6 +813,32 @@ fn a_batch_that_unwinds_poisons_the_state() {
         "{error:#}"
     );
     assert!(r.state().compiled.enabled[r.state().compiled.indices["hero"]]);
+    // Nor can work be queued, or pointer input reach gameplay (Codex review round 20).
+    let error = r
+        .edit_state((), |s, ()| {
+            s.queue_call(
+                "core",
+                "set_enabled",
+                json!({"entity":"hero","enabled":false}),
+            )
+        })
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unwound part way"),
+        "{error:#}"
+    );
+    let error = r
+        .screen_pointer(
+            axiom_runtime::world::PointerKind::PrimaryDown,
+            [0.5, 0.5],
+            1.0,
+            false,
+        )
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unwound part way"),
+        "{error:#}"
+    );
     // The checkpoint refusal is tested on a savable world (`plugin_services.rs`).
     let same = r.state().compiled.source.clone();
     let error = format!("{:#}", r.reconcile(same, 2).unwrap_err());

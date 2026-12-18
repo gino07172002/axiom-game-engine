@@ -484,6 +484,11 @@ impl RuntimeState {
     /// Enqueues a capability action for the end of the step or top-level command.
     /// Argument validation runs when the action is dispatched.
     pub fn queue_call(&mut self, capability: &str, action: &str, args: Value) -> Result<()> {
+        // Work queued on a poisoned state would never run (Codex review round 20).
+        ensure!(
+            !self.poisoned,
+            "a structural batch unwound part way (restore a checkpoint or switch content)"
+        );
         ensure!(
             self.compiled.source.capabilities.contains_key(capability),
             "capability {capability} not enabled in this world"
@@ -587,6 +592,10 @@ impl RuntimeState {
     /// Whether a structural batch unwound part way on this state (see `apply_structure`).
     pub fn poisoned(&self) -> bool {
         self.poisoned
+    }
+    #[cfg(test)]
+    pub(crate) fn poison_for_test(&mut self) {
+        self.poisoned = true;
     }
     fn apply_structure_unguarded(
         &mut self,
@@ -3703,6 +3712,11 @@ impl WorldRuntime {
         aspect: f32,
         additive: bool,
     ) -> Result<()> {
+        // Pointer handlers issue gameplay commands: refused on a poisoned state like commands.
+        ensure!(
+            !self.state.poisoned,
+            "a structural batch unwound part way (restore a checkpoint or switch content)"
+        );
         ensure!(
             aspect.is_finite() && aspect > 0.0 && screen.iter().all(|v| v.is_finite()),
             "invalid screen pointer"
