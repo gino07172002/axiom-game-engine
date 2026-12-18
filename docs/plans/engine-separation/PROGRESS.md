@@ -543,4 +543,8 @@ P1-9(spawn 後再 despawn 留下的空 slot 讓世界不能存檔)屬於 SAVE-02
 
 反向檢查:2 個全部 KILLED(拿掉 `screen_pointer` 的檢查、bridge 在 poisoned 時不存回條)。
 
-完整 gate:fmt、clippy 乾淨,**1445 / 0 / 7**(`target/engine-sep/review/test-r21.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。第一次完整 gate 有一個 IBL 測試(`round6_strict_headless_disabled_recovered_and_prewarm_isolation`)失敗:它檢查一個行程全域計數器,平行執行的其他 IBL 測試可能動到它。單獨重跑 5 次都通過,第十四到十七輪也都通過,和這次修改無關(記入 backlog);重跑完整 gate 得到上面的結果。
+完整 gate:fmt、clippy 乾淨,**1445 / 0 / 7**(`target/engine-sep/review/test-r21.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。
+
+第二十二輪審查(`0add7af`,`target/engine-sep/review/codex-22.md`):**沒有 P0,沒有執行期回歸**。1 個 P1 測試缺口:pointer 測試沒涵蓋「健康時按下、poison 後放開」(已武裝的放開)。測試改為兩種情況都測:poison 前按下與放開都被拒絕;健康時按下、poison 後放開也被拒絕,`who`/`part` 不變、pick 次數 0(`choreography.rs::a_poisoned_runtime_ignores_clicks_on_body_parts`)。反向檢查:讓 `PrimaryUp` 繞過關卡,KILLED。
+
+完整 gate:fmt、clippy 乾淨,**1445 / 0 / 7**(`target/engine-sep/review/test-r22.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。第一次完整 gate 有一個 IBL 測試(`round6_strict_headless_disabled_recovered_and_prewarm_isolation`)失敗:它檢查一個行程全域計數器,平行執行的其他 IBL 測試可能動到它。單獨重跑 5 次都通過,第十四到十七輪也都通過,和這次修改無關(記入 backlog);重跑完整 gate 得到上面的結果。

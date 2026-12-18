@@ -970,18 +970,31 @@ fn a_poisoned_runtime_ignores_clicks_on_body_parts() {
     let mut hook = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
     hook.spawned = Some(panicking_spawn_hook);
     registry.extension("zz.panic", hook);
-    let mut r = WorldRuntime::new(lab(), 1, registry).unwrap();
-    run(&mut r, 120);
-    let template = r.state().compiled.entities[0].clone();
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        r.spawn(&template, "copy".into(), [0.0; 3])
-    }));
-    assert!(caught.is_err());
-    assert!(r.state().poisoned());
-    for kind in [PointerKind::PrimaryDown, PointerKind::PrimaryUp] {
-        assert!(r.screen_pointer(kind, [0.5, 0.5], 1.6, false).is_err());
+    // Poisoned before the press, and between a healthy press and its release (Codex review
+    // round 22: the armed release must not dispatch either).
+    for pressed_before in [false, true] {
+        let mut r = WorldRuntime::new(lab(), 1, registry.clone()).unwrap();
+        run(&mut r, 120);
+        if pressed_before {
+            r.screen_pointer(PointerKind::PrimaryDown, [0.5, 0.5], 1.6, false)
+                .unwrap();
+        }
+        let template = r.state().compiled.entities[0].clone();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.spawn(&template, "copy".into(), [0.0; 3])
+        }));
+        assert!(caught.is_err());
+        assert!(r.state().poisoned());
+        let kinds: &[PointerKind] = if pressed_before {
+            &[PointerKind::PrimaryUp]
+        } else {
+            &[PointerKind::PrimaryDown, PointerKind::PrimaryUp]
+        };
+        for &kind in kinds {
+            assert!(r.screen_pointer(kind, [0.5, 0.5], 1.6, false).is_err());
+        }
+        assert_eq!(variable(&r, "who"), "-", "pressed before: {pressed_before}");
+        assert_eq!(variable(&r, "part"), "-");
+        assert_eq!(r.observation().metrics["animation"]["pick"]["hits"], 0);
     }
-    assert_eq!(variable(&r, "who"), "-");
-    assert_eq!(variable(&r, "part"), "-");
-    assert_eq!(r.observation().metrics["animation"]["pick"]["hits"], 0);
 }
