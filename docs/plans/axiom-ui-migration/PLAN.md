@@ -194,4 +194,12 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
   - P2:游標離開視窗時 hover 不消失 → `UiHost::leave`。
   - P2 轉 backlog:GPU 計時的 `Ui` 區段不含疊層;疊層後沒有讀回或查詢時仍 submit 一個空 encoder(M4 整理 render 尾端時一併處理)。
   - P2 記為 G-17:Axiom UI 每次繪製都重建 GPU buffer。
+- Codex 審查第 2 輪(`codex-m1-2.md`,0 P0、3 P1、1 P2),已修。根因是第 1 輪用同一個旗標同時表示「放開歸誰」與「手勢還有效」,取消手勢就連帶把放開還給遊戲:
+  - P1:按住讀數時 Alt+Tab 再回來放開,放開漏給 egui/遊戲(它們沒看過那個按下)。
+  - P1:按住讀數時遊戲鎖定滑鼠(按 Enter 進入遊戲),放開仍會完成點擊。
+  - P1:游標離開視窗後、移回之前的放開,會用最後的視窗內座標完成點擊。
+  - 修法:`UiHost` 分成 `owns_release`(只有按下會改)與 `gesture`(取消只改這個)。`cancel` 送 `pointercancel`、保留放開歸屬;`leave` 也取消手勢;滑鼠鎖定時的按下改呼叫 `yield_press`(取消並把放開交出),鎖定時的放開先取消手勢。模組文件寫明規則。
+  - P2:讀數用的是上限 0.1 s 的模擬步長,5 FPS 會顯示成 10 FPS。改成每 0.25 s 視窗以未設上限的實際幀時間平均(`UiHost::frame`)。
+  - 實機:讀數顯示「FPS 8 · 132.0 ms」時,內容自己的計數顯示 32 FPS(`target/ui-m1/r2_steady2.png`)。以 `observe` 的 `metrics.frame` 獨立核對(`obs1.json`、`obs2.json`):兩次相隔約 5 秒只多了 34 幀,347 幀中 286 幀超過 16 ms,慢幀幾乎全花在等 swapchain(`render_present_acquire_wait` 約 245 ms;視窗在其他視窗後面,Windows 節流 Fifo present)。實際約 6–8 FPS,新讀數正確;舊的 `fps_smooth` 是每幀速率的指數平均、又有 0.1 s 上限,會高估。背景視窗的節流是環境現象,不是這次改動造成。
+  - 測試:`ui_host` 13 個、app 層 1 個(加上鎖定中放開、失去焦點後放開、離開視窗後放開、之後正常點擊)。4 個突變(`yield_press` 不交出放開、`leave` 不取消、取消後放開仍完成、鎖定中放開不取消)都被測試抓到。
 - 新缺口:G-14(嵌入也帶進桌面平台依賴)、G-15(沒有不派送事件的命中查詢)、G-16(點過的按鈕保留焦點框)、G-17(每次繪製重建 GPU buffer);G-5 已繞過。

@@ -1061,12 +1061,21 @@ impl App {
                 ..
             } => {
                 // A captured pointer (mouse look) has no place on screen: its presses are the
-                // game's, and so is the release of each (a press the overlay took before is over).
-                if *state == ElementState::Pressed && self.captured {
-                    if let Err(error) = self.ui_host.as_mut().unwrap().cancel() {
+                // game's, with their releases, and a click on the overlay that was under way
+                // when the game captured the pointer runs nothing (its release is still taken).
+                if self.captured {
+                    let host = self.ui_host.as_mut().unwrap();
+                    let result = if *state == ElementState::Pressed {
+                        host.yield_press()
+                    } else {
+                        host.cancel()
+                    };
+                    if let Err(error) = result {
                         self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
                     }
-                    return false;
+                    if *state == ElementState::Pressed {
+                        return false;
+                    }
                 }
                 if *state == ElementState::Pressed {
                     Pointer::Down
@@ -3660,12 +3669,14 @@ impl App {
         self.poll_writes(std::time::Duration::ZERO)?;
         self.handle_commands();
         let now = Instant::now();
-        let elapsed = (now - self.last).as_secs_f32().min(0.1);
+        let frame_s = (now - self.last).as_secs_f32();
+        let elapsed = frame_s.min(0.1);
         self.last = now;
         self.fps_smooth = self.fps_smooth * 0.95 + elapsed.max(0.001).recip() * 0.05;
         self.ui.fps = self.fps_smooth;
         if let Some(host) = &mut self.ui_host {
-            host.update_fps(self.fps_smooth, elapsed);
+            // The readout shows wall-clock frames, not the capped simulation step.
+            host.frame(frame_s);
         }
         self.poll_elapsed += elapsed;
         self.gpu_alloc_elapsed += elapsed;
@@ -5107,20 +5118,41 @@ mod tests {
         assert!(!app.ui_host_pointer(&moved(640.0, 360.0)));
         assert!(!app.ui_host_pointer(&left(true)));
         assert!(!app.ui_host_pointer(&left(false)));
+        // The game captures the pointer while the readout is held: the release is still the
+        // overlay's (egui and the game never saw its press) but completes nothing.
+        app.ui_host_pointer(&moved(cx, cy));
+        assert!(app.ui_host_pointer(&left(true)));
+        app.captured = true;
+        assert!(app.ui_host_pointer(&left(false)));
+        assert!(detail(&app));
         // Mouse look: a press over the readout is the game's, and so is its release, even
         // right after a press the overlay took.
-        app.ui_host_pointer(&moved(cx, cy));
+        app.captured = false;
         assert!(app.ui_host_pointer(&left(true)));
         app.captured = true;
         assert!(!app.ui_host_pointer(&left(true)));
         assert!(!app.ui_host_pointer(&left(false)));
         app.captured = false;
-        // Focus lost mid-press: the release that comes later is not the overlay's, and the
-        // cancelled click toggled nothing.
+        // Focus lost mid-press (Alt+Tab while holding the readout): the release that comes
+        // later is still the overlay's, and the cancelled click toggled nothing.
         assert!(app.ui_host_pointer(&left(true)));
         app.ui_host_window(&WindowEvent::Focused(false));
-        assert!(!app.ui_host_pointer(&left(false)));
+        assert!(app.ui_host_pointer(&left(false)));
         assert!(detail(&app));
+        // The cursor leaves mid-press and the release comes before any move back in: no click.
+        assert!(app.ui_host_pointer(&left(true)));
+        app.ui_host_window(&WindowEvent::CursorLeft { device_id });
+        assert!(app.ui_host_pointer(&left(false)));
+        assert!(detail(&app));
+        // After all that, a plain click on the readout still works, and the next click
+        // elsewhere is the game's.
+        app.ui_host_pointer(&moved(cx, cy));
+        assert!(app.ui_host_pointer(&left(true)));
+        assert!(app.ui_host_pointer(&left(false)));
+        assert!(!detail(&app));
+        app.ui_host_pointer(&moved(640.0, 360.0));
+        assert!(!app.ui_host_pointer(&left(true)));
+        assert!(!app.ui_host_pointer(&left(false)));
         // Other buttons are never the overlay's.
         assert!(!app.ui_host_pointer(&WindowEvent::MouseInput {
             device_id,

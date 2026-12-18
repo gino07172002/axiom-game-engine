@@ -2,10 +2,18 @@
 //! (`docs/plans/axiom-ui-migration/PLAN.md`).
 //!
 //! A [`UiHost`] owns one Axiom UI session, decides which pointer input the session takes, and
-//! draws the session over a finished frame. The routing rule lives here and nowhere else: the
-//! session takes a press only when it lands on one of the widgets the host lists as
-//! interactive, and then also the matching release, wherever it lands. Everything else goes on
-//! to egui and the game exactly as before.
+//! draws the session over a finished frame. The routing rule lives here and nowhere else:
+//!
+//! - A press is taken only when it lands on one of the widgets the host lists as interactive.
+//!   Every press decides who owns the next release: the release of a taken press is taken
+//!   wherever it lands, the release of any other press never is. Nothing else changes that, so
+//!   egui and the game never see a release without its press, nor a press without its release.
+//! - A taken press can be cancelled before its release (the window lost focus, the game
+//!   captured the pointer, the cursor left the window): the session drops the gesture without
+//!   running its command, and the release, when it comes, is still taken and does nothing.
+//! - Moves go to the session for hover and are never taken.
+//!
+//! Everything not taken goes on to egui and the game exactly as before.
 
 use anyhow::{Context, Result};
 use axiom_ui::{wgpu, App, PointerButton, UiSession, UiViewport};
@@ -22,8 +30,9 @@ Window #root "":
 /// Widgets of [`FPS_HUD`] that take presses.
 const FPS_HUD_TARGETS: &[&str] = &["fps_chip"];
 
-/// How often the readout text changes: often enough to read, rarely enough that the label is
-/// not rebuilt (and the session re-laid out) every frame.
+/// The readout averages the frames of each window this long and changes once per window: often
+/// enough to read, rarely enough that the label is not rebuilt (and the session re-laid out)
+/// every frame.
 const READOUT_PERIOD_S: f32 = 0.25;
 
 /// A pointer event as the host sees it, in physical window pixels.
@@ -37,15 +46,21 @@ pub enum Pointer {
 pub struct UiHost {
     session: UiSession,
     targets: &'static [&'static str],
-    /// Logical size and scale of the last layout, used to turn window pixels into the logical
-    /// coordinates of the session's widgets.
+    /// Scale of the last layout, used to turn window pixels into the logical coordinates of the
+    /// session's widgets.
     scale: f32,
-    /// A press the session took: its release goes to the session too.
-    pressed: bool,
+    /// The release that comes next belongs to the session (its press was taken).
+    owns_release: bool,
+    /// The session has a press that its release would complete (not cancelled).
+    gesture: bool,
     /// Last pointer position given to the session, in its logical coordinates.
     last: [f32; 2],
-    since_readout: f32,
     laid_out: bool,
+    /// Frames and wall-clock seconds of the current readout window.
+    frames: u32,
+    window_s: f32,
+    /// Frame rate and frame time (ms) of the last complete window.
+    shown: Option<(f32, f32)>,
 }
 
 impl UiHost {
@@ -65,11 +80,13 @@ impl UiHost {
             session,
             targets: FPS_HUD_TARGETS,
             scale: 1.0,
-            pressed: false,
+            owns_release: false,
+            gesture: false,
             last: [-1.0; 2],
-            // The first frame writes the readout.
-            since_readout: READOUT_PERIOD_S,
             laid_out: false,
+            frames: 0,
+            window_s: 0.0,
+            shown: None,
         })
     }
 
@@ -83,23 +100,25 @@ impl UiHost {
         self.session.state_str("hud.fps").unwrap_or("")
     }
 
-    /// Advances the readout by `elapsed_s` seconds of a frame with the smoothed rate `fps`.
-    /// The text changes at most every [`READOUT_PERIOD_S`] (and right after a toggle).
-    pub fn update_fps(&mut self, fps: f32, elapsed_s: f32) {
-        self.since_readout += elapsed_s;
-        if self.since_readout < READOUT_PERIOD_S {
-            return;
+    /// Counts one frame that took `frame_s` wall-clock seconds (uncapped: a slow frame shows as
+    /// slow). The readout changes when a [`READOUT_PERIOD_S`] window completes.
+    pub fn frame(&mut self, frame_s: f32) {
+        self.frames += 1;
+        self.window_s += frame_s.max(0.0);
+        if self.window_s >= READOUT_PERIOD_S {
+            let frames = self.frames as f32;
+            self.shown = Some((frames / self.window_s, self.window_s * 1000.0 / frames));
+            self.frames = 0;
+            self.window_s = 0.0;
+            self.write_readout();
         }
-        self.since_readout = 0.0;
-        self.write_readout(fps);
     }
 
-    fn write_readout(&mut self, fps: f32) {
-        let fps = fps.max(0.0);
-        let text = if self.detail() {
-            format!("FPS {:.0} · {:.1} ms", fps, 1000.0 / fps.max(0.001))
-        } else {
-            format!("FPS {fps:.0}")
+    fn write_readout(&mut self) {
+        let text = match self.shown {
+            None => "FPS --".to_owned(),
+            Some((fps, ms)) if self.detail() => format!("FPS {fps:.0} · {ms:.1} ms"),
+            Some((fps, _)) => format!("FPS {fps:.0}"),
         };
         if self.readout() != text {
             self.session.set_state("hud.fps", text);
@@ -132,58 +151,68 @@ impl UiHost {
     }
 
     /// Routes one pointer event at `(x, y)` physical window pixels. Returns `true` when the
-    /// session took it, in which case nothing else may see it.
-    ///
-    /// A press is taken only on an interactive widget; the release of a taken press is taken
-    /// wherever it lands, so a click that starts on the readout ends there. Moves are passed to
-    /// the session for hover and are never taken.
+    /// session took it, in which case nothing else may see it (the module documentation has the
+    /// rule).
     pub fn pointer(&mut self, kind: Pointer, x: f32, y: f32) -> Result<bool> {
-        let take = match kind {
-            Pointer::Move => false,
-            Pointer::Down => self.claims(x, y),
-            Pointer::Up => std::mem::take(&mut self.pressed),
-        };
-        if kind == Pointer::Move || take {
-            let name = match kind {
-                Pointer::Move => "pointermove",
-                Pointer::Down => "pointerdown",
-                Pointer::Up => "pointerup",
-            };
-            let (lx, ly) = (x / self.scale, y / self.scale);
-            self.last = [lx, ly];
-            self.session
-                .pointer_event(1, name, PointerButton::Left, lx, ly)?;
+        let (lx, ly) = (x / self.scale, y / self.scale);
+        match kind {
+            Pointer::Move => {
+                self.last = [lx, ly];
+                self.send("pointermove")?;
+                Ok(false)
+            }
+            Pointer::Down => {
+                let take = self.claims(x, y);
+                self.owns_release = take;
+                self.gesture = take;
+                if take {
+                    self.last = [lx, ly];
+                    self.send("pointerdown")?;
+                }
+                Ok(take)
+            }
+            Pointer::Up => {
+                let take = std::mem::take(&mut self.owns_release);
+                if take && std::mem::take(&mut self.gesture) {
+                    self.last = [lx, ly];
+                    self.send("pointerup")?;
+                    // A toggle shows at once instead of at the end of the readout window.
+                    self.write_readout();
+                }
+                Ok(take)
+            }
         }
-        if kind == Pointer::Down {
-            // Every press starts a new pairing: a taken press whose release never came (let go
-            // outside the window, focus lost) must not take the release of a later press that
-            // went to egui or the game.
-            self.pressed = take;
-        }
-        if kind == Pointer::Up && take {
-            // A toggle shows at once instead of at the next readout period.
-            self.since_readout = READOUT_PERIOD_S;
-        }
-        Ok(take)
     }
 
-    /// Ends a taken press whose release will not come (the window lost focus, or the game
-    /// captured the pointer): the session cancels it without running its command, and the
-    /// next release is no longer the session's.
+    /// A press that egui or the game got instead (the pointer is captured, so the host was
+    /// never asked): any gesture is cancelled and the next release is not the session's.
+    pub fn yield_press(&mut self) -> Result<()> {
+        self.cancel()?;
+        self.owns_release = false;
+        Ok(())
+    }
+
+    /// Drops a pending gesture without running its command (the window lost focus, the game
+    /// captured the pointer). The release that follows, if any, is still taken.
     pub fn cancel(&mut self) -> Result<()> {
-        if std::mem::take(&mut self.pressed) {
-            let [x, y] = self.last;
-            self.session
-                .pointer_event(1, "pointercancel", PointerButton::Left, x, y)?;
+        if std::mem::take(&mut self.gesture) {
+            self.send("pointercancel")?;
         }
         Ok(())
     }
 
-    /// The cursor left the window: hover ends. A taken press keeps its release.
+    /// The cursor left the window: hover ends, and so does a pending gesture (a release outside
+    /// the window is no click). The release itself stays taken.
     pub fn leave(&mut self) -> Result<()> {
+        self.cancel()?;
         self.last = [-1.0; 2];
+        self.send("pointermove")
+    }
+
+    fn send(&mut self, kind: &str) -> Result<()> {
+        let [x, y] = self.last;
         self.session
-            .pointer_event(1, "pointermove", PointerButton::Left, -1.0, -1.0)?;
+            .pointer_event(1, kind, PointerButton::Left, x, y)?;
         Ok(())
     }
 
@@ -235,6 +264,19 @@ mod tests {
         host.target_centre("fps_chip").expect("chip laid out")
     }
 
+    /// `n` frames of `dt` seconds.
+    fn frames(host: &mut UiHost, n: u32, dt: f32) {
+        for _ in 0..n {
+            host.frame(dt);
+        }
+    }
+
+    fn click(host: &mut UiHost, x: f32, y: f32) -> (bool, bool) {
+        let down = host.pointer(Pointer::Down, x, y).unwrap();
+        let up = host.pointer(Pointer::Up, x, y).unwrap();
+        (down, up)
+    }
+
     #[test]
     fn the_readout_sits_in_the_top_left_corner() {
         let host = laid_out(1.0);
@@ -246,26 +288,46 @@ mod tests {
     #[test]
     fn a_click_on_the_readout_toggles_the_frame_time_and_is_taken() {
         let mut host = laid_out(1.0);
-        host.update_fps(60.0, 1.0);
-        assert_eq!(host.readout(), "FPS 60");
+        frames(&mut host, 13, 0.02);
+        assert_eq!(host.readout(), "FPS 50");
         let (x, y) = chip_centre(&host);
-        assert!(host.pointer(Pointer::Down, x, y).unwrap());
-        assert!(host.pointer(Pointer::Up, x, y).unwrap());
+        assert_eq!(click(&mut host, x, y), (true, true));
         assert!(host.detail());
-        // The toggle shows on the next frame, not a readout period later.
-        host.update_fps(60.0, 0.0);
-        assert_eq!(host.readout(), "FPS 60 · 16.7 ms");
+        // The toggle shows at once, not at the end of the next window.
+        assert_eq!(host.readout(), "FPS 50 · 20.0 ms");
         // A second click switches back.
-        host.pointer(Pointer::Down, x, y).unwrap();
-        host.pointer(Pointer::Up, x, y).unwrap();
+        click(&mut host, x, y);
         assert!(!host.detail());
+        assert_eq!(host.readout(), "FPS 50");
+    }
+
+    #[test]
+    fn slow_frames_show_as_slow() {
+        let mut host = laid_out(1.0);
+        let (x, y) = chip_centre(&host);
+        click(&mut host, x, y);
+        // 5 frames a second: well past the simulation's 0.1 s step cap.
+        frames(&mut host, 2, 0.2);
+        assert_eq!(host.readout(), "FPS 5 · 200.0 ms");
+    }
+
+    #[test]
+    fn the_readout_changes_once_per_window() {
+        let mut host = laid_out(1.0);
+        assert_eq!(host.readout(), "FPS --");
+        frames(&mut host, 13, 0.02);
+        assert_eq!(host.readout(), "FPS 50");
+        // Faster frames inside the next window do not show until it completes.
+        frames(&mut host, 10, 0.01);
+        assert_eq!(host.readout(), "FPS 50");
+        frames(&mut host, 16, 0.01);
+        assert_eq!(host.readout(), "FPS 100");
     }
 
     #[test]
     fn presses_elsewhere_are_left_for_egui_and_the_game() {
         let mut host = laid_out(1.0);
-        assert!(!host.pointer(Pointer::Down, 640.0, 360.0).unwrap());
-        assert!(!host.pointer(Pointer::Up, 640.0, 360.0).unwrap());
+        assert_eq!(click(&mut host, 640.0, 360.0), (false, false));
         // Moves are never taken, even over the readout.
         let (x, y) = chip_centre(&host);
         assert!(!host.pointer(Pointer::Move, x, y).unwrap());
@@ -292,34 +354,45 @@ mod tests {
         // Pressed on the readout; the release never arrives (let go outside the window).
         assert!(host.pointer(Pointer::Down, x, y).unwrap());
         // The next click is the game's, both halves.
-        assert!(!host.pointer(Pointer::Down, 640.0, 360.0).unwrap());
-        assert!(!host.pointer(Pointer::Up, 640.0, 360.0).unwrap());
+        assert_eq!(click(&mut host, 640.0, 360.0), (false, false));
     }
 
     #[test]
-    fn a_cancelled_press_runs_nothing_and_gives_up_its_release() {
+    fn a_cancelled_press_keeps_its_release_but_runs_nothing() {
         let mut host = laid_out(1.0);
         let (x, y) = chip_centre(&host);
         assert!(host.pointer(Pointer::Down, x, y).unwrap());
         host.cancel().unwrap();
-        // The release that follows (back in the window) is not the session's, and the
-        // readout did not toggle.
-        assert!(!host.pointer(Pointer::Up, x, y).unwrap());
+        // The release that follows is still the session's (its press never reached egui or
+        // the game), and the readout did not toggle.
+        assert!(host.pointer(Pointer::Up, x, y).unwrap());
         assert!(!host.detail());
         // Cancelling with nothing pressed changes nothing.
         host.cancel().unwrap();
-        assert!(host.pointer(Pointer::Down, x, y).unwrap());
-        assert!(host.pointer(Pointer::Up, x, y).unwrap());
+        assert_eq!(click(&mut host, x, y), (true, true));
         assert!(host.detail());
     }
 
     #[test]
-    fn leaving_the_window_keeps_a_taken_release() {
+    fn a_yielded_press_gives_its_release_away() {
+        let mut host = laid_out(1.0);
+        let (x, y) = chip_centre(&host);
+        assert!(host.pointer(Pointer::Down, x, y).unwrap());
+        // The game got a press (pointer captured): the release is the game's.
+        host.yield_press().unwrap();
+        assert!(!host.pointer(Pointer::Up, x, y).unwrap());
+        assert!(!host.detail());
+    }
+
+    #[test]
+    fn a_release_outside_the_window_is_no_click() {
         let mut host = laid_out(1.0);
         let (x, y) = chip_centre(&host);
         assert!(host.pointer(Pointer::Down, x, y).unwrap());
         host.leave().unwrap();
+        // The release comes before any move back in, at the last in-window position.
         assert!(host.pointer(Pointer::Up, x, y).unwrap());
+        assert!(!host.detail());
     }
 
     #[test]
@@ -350,16 +423,5 @@ mod tests {
     fn nothing_is_taken_before_the_first_layout() {
         let mut host = UiHost::fps_hud().unwrap();
         assert!(!host.pointer(Pointer::Down, 10.0, 10.0).unwrap());
-    }
-
-    #[test]
-    fn the_readout_changes_at_most_four_times_a_second() {
-        let mut host = laid_out(1.0);
-        host.update_fps(60.0, 0.0);
-        assert_eq!(host.readout(), "FPS 60");
-        host.update_fps(30.0, 0.1);
-        assert_eq!(host.readout(), "FPS 60");
-        host.update_fps(30.0, 0.2);
-        assert_eq!(host.readout(), "FPS 30");
     }
 }
