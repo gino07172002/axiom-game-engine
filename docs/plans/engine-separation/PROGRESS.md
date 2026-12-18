@@ -389,3 +389,17 @@ P1-9(spawn 後再 despawn 留下的空 slot 讓世界不能存檔)屬於 SAVE-02
 反向檢查:3 個全部 KILLED。待辦:RTS 規劃用 combat scene 的過濾仍沒有回歸測試(與 `r8bodies`、`r9scene` 相同原因)。
 
 完整 gate:fmt、clippy 乾淨,**1427 / 0 / 7**(`target/engine-sep/review/test-r10.log`);依賴邊界 exit 0;外部外掛 fixture 10/10。
+
+第十一輪審查(`74b94fe`,`target/engine-sep/review/codex-11.md`):2 個 P0、2 個 P1、1 個 P2。
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| P0 | 第一次借出期間拍的快照帶著那次的 token 與借出數;第二次借出時還原它,health extension 消失、借出數停在 1(第十輪的 token 設計造成) | 改設計:借出時在 extension 原位放一個 `Lent` 標記,「借出中」成為狀態的一部分;歸還只放回標記所在處。移除 `lent_extensions`、`loan` 欄位。帶標記的狀態不能 spawn、despawn、checkpoint(明確錯誤) | `lifecycle.rs::a_snapshot_from_an_earlier_loan_restored_in_a_later_one_keeps_the_extension`、`a_state_with_a_lent_extension_refuses_structure_and_checkpoints` |
+| P0 | spawn hook 裡回滾會倒轉 generation 計數,之後的延後 hook 以「仍可解析」的 handle 重設替代實體的生命值(既有問題) | 每個批次有行程內唯一的 token 存在狀態上;某個 hook 換掉狀態(token 不同)後,其餘 hook 全部停止 | `lifecycle.rs::a_rollback_in_a_spawn_hook_stops_the_rest_of_the_batch` |
+| P1 | 呼叫參數裡形狀像命令的額外資料(例如 UI 的預覽欄位)也讓打包要求對應外掛,neutral player 會拒絕 | **接受,不改**:與第五輪 FSM 的情況相同,寧可在啟動前拒絕,也不要啟動後才出現 `unknown_action`;已列入待辦的「已接受」 | — |
+| P1 | 用 `$resource` 組出的轉發命令沒有算進去(既有問題) | `called_actions` 遇到 `$resource` 先用 `resolve_call_args` 合併再判斷 | `packaging.rs::game_file_lists_only_the_plugins_the_content_uses` |
+| P2 | 延後 hook 檢查用的 `resolve` 是線性搜尋,可能變成平方時間 | 改為直接比較 `ids[slot]` 與 handle | 既有 `deferred_spawn_hooks_skip_entities_an_earlier_hook_replaced` |
+
+反向檢查:6 個全部 KILLED(歸還條件、批次 token、slot 比較、`$resource`、spawn 與 checkpoint 的借出拒絕)。
+
+完整 gate:fmt、clippy 乾淨,**1430 / 0 / 7**(`target/engine-sep/review/test-r11.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。

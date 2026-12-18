@@ -50,6 +50,8 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 
 - Codex 第十輪審查後的修正:批次延後的 `spawned` hook 不會對已被前面 hook despawn 的實體執行;`with_extension` 的回呼換掉整個狀態時(不論新狀態有沒有這個 extension),借出的值都不放回;打包時,作為另一個呼叫參數的 `kind: call` 命令也算是被呼叫的 action。
 
+- Codex 第十一輪審查後的修正:`with_extension` 借出期間,extension 的位置留著一個「借出中」標記(屬於狀態本身),歸還時只放回標記所在處;借出期間拍的快照帶著標記,在別處還原後 spawn、despawn 與 checkpoint 都會明確拒絕,不會少掉這個 extension。`Extensions::contains`/`keys` 略過標記,新增 `Extensions::lent()`。批次延後的 `spawned` hook 在某個 hook 換掉整個狀態後全部停止。打包時,呼叫物件裡的 `$resource` 參照會先合併再判斷。
+
 ## 未發行(引擎／玩法解耦 M5)
 
 - **破壞性**:`RuntimeSystem::draw_ui` 已移除,改為 `RuntimeSystem::legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud>`,通用模擬 trait 不再出現 egui 型別。遷移:把原本的 `fn draw_ui(&self, ctx, state, ui)` 原封不動搬進 `impl axiom_runtime::legacy_hud::LegacyHud for MySystem { … }`,再在 `impl RuntimeSystem` 裡加上 `fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> { Some(self) }`。宿主的 `WorldRuntime::draw_ui` 不變。

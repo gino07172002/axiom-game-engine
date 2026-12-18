@@ -171,11 +171,9 @@ pub struct RuntimeState {
     free_slots: Vec<usize>,
     /// Bumped by every spawn and despawn.
     structure: u64,
-    /// Extensions taken out by `with_extension` right now (structural changes are refused).
-    lent_extensions: u32,
-    /// The innermost `with_extension` loan running on this state (process-unique; 0 = none).
-    /// A state the callback put in its place (a snapshot) carries another token.
-    loan: u64,
+    /// The structural batch whose spawn hooks are running on this state (process-unique;
+    /// 0 = none). A state a hook put in its place (a snapshot) carries another one.
+    batch: u64,
     /// Entities dynamically disabled via `core.set_enabled` (preserved across `sync_scenes`).
     pub disabled_entities: BTreeSet<String>,
     control_suppression: Vec<u8>,
@@ -255,28 +253,15 @@ impl RuntimeState {
         key: &str,
         f: impl FnOnce(&mut T, &mut RuntimeState) -> R,
     ) -> Option<R> {
-        static LOANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let (key, mut slot) = self.extensions.remove(key)?;
-        // Spawning or despawning now would skip this extension's slot hooks. The count is
-        // put back, not decremented: `f` may restore `self` from a snapshot taken outside.
-        let lent = self.lent_extensions;
-        let outer = self.loan;
-        let token = LOANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.lent_extensions = lent + 1;
-        self.loan = token;
+        // A marker stays in the slot meanwhile: spawning or despawning is refused (the
+        // extension's slot hooks could not run) and a snapshot taken now records the loan.
+        let mut slot = self.extensions.lend(key)?;
         let result = (*slot)
             .as_any_mut()
             .downcast_mut::<T>()
             .map(|value| f(value, self));
-        if self.loan == token {
-            self.lent_extensions = lent;
-            self.loan = outer;
-            self.extensions.restore(key, slot);
-        } else {
-            // `f` put another state in place (rolled back to a snapshot): its extensions are
-            // consistent with the rest of it, with or without this key; the loaned value is
-            // stale. Its own loan count and token stay as they were saved.
-        }
+        // Back where the marker stands; a state `f` put in place without one keeps its own.
+        self.extensions.give_back(key, slot);
         result
     }
     /// Whether this world has extension `key` (whatever its type).
@@ -469,10 +454,11 @@ impl RuntimeState {
         &mut self,
         ops: &[StructuralOp<'_>],
     ) -> Result<Vec<Option<RuntimeEntityId>>> {
-        ensure!(
-            self.lent_extensions == 0,
-            "spawn and despawn are refused inside with_extension: its slot hooks would not run"
-        );
+        if let Some(key) = self.extensions.lent() {
+            anyhow::bail!(
+                "spawn and despawn are refused while extension {key} is lent out (with_extension): its slot hooks would not run"
+            );
+        }
         ensure!(
             ops.len() <= MAX_STRUCTURAL_OPS,
             "structural batch too large ({} > {MAX_STRUCTURAL_OPS})",
@@ -594,16 +580,26 @@ impl RuntimeState {
         }
         // Plugin-owned per-slot state (e.g. health) follows the entities, once the whole batch
         // is in place (a hook may look at an entity spawned later in the batch).
-        for handle in out.iter().flatten() {
+        static BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let token = BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let outer = std::mem::replace(&mut self.batch, token);
+        'hooks: for handle in out.iter().flatten() {
             for hooks in self.slot_hooks.clone() {
-                // An earlier hook may have despawned this entity (and reused its slot).
-                if self.resolve(*handle).is_none() {
+                // A hook put another state in place (a snapshot): the batch is not in it.
+                if self.batch != token {
+                    break 'hooks;
+                }
+                // An earlier hook despawned this entity (its slot may hold a replacement).
+                if self.ids.get(handle.slot as usize) != Some(handle) {
                     break;
                 }
                 if let Some(spawned) = hooks.spawned {
                     spawned(self, handle.slot as usize);
                 }
             }
+        }
+        if self.batch == token {
+            self.batch = outer;
         }
         Ok(out)
     }
@@ -730,8 +726,7 @@ impl RuntimeState {
             slot_hooks: Vec::new(),
             free_slots: Vec::new(),
             structure: 0,
-            lent_extensions: 0,
-            loan: 0,
+            batch: 0,
             disabled_entities: BTreeSet::new(),
             control_suppression: vec![0; compiled.len()],
             scene_active_override: None,

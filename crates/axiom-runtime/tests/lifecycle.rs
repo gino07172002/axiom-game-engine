@@ -762,3 +762,107 @@ fn a_rollback_to_a_state_without_the_extension_does_not_resurrect_it() {
         .spawn(&template, "m/after".into(), [0.0; 3])
         .unwrap();
 }
+
+/// Codex review round 11: a snapshot taken during one loan, restored during a later loan of
+/// the same extension, gets the extension back (its marker stands there), and the state is
+/// usable afterwards.
+#[test]
+fn a_snapshot_from_an_earlier_loan_restored_in_a_later_one_keeps_the_extension() {
+    let mut r = runtime();
+    let template = minion(&r);
+    let during = r
+        .state
+        .with_extension(health::KEY, |_: &mut HealthColumn, state| state.clone())
+        .unwrap();
+    r.state
+        .with_extension(health::KEY, |_: &mut HealthColumn, state| {
+            *state = during.clone();
+        })
+        .unwrap();
+    assert!(r.state.has_extension(health::KEY));
+    let hero = r.state.compiled.indices["hero"];
+    assert_eq!(hp(&r, hero), Some(100.0));
+    // No marker is left behind: spawning (refused while one stands) works.
+    r.state
+        .spawn(&template, "m/after".into(), [0.0; 3])
+        .unwrap();
+}
+
+/// Codex review round 11: a snapshot taken during a loan and restored outside of one has
+/// the extension lent out: spawning and checkpoints are refused explicitly, not done without
+/// the extension.
+#[test]
+fn a_state_with_a_lent_extension_refuses_structure_and_checkpoints() {
+    let mut r = runtime();
+    let template = minion(&r);
+    let during = r
+        .state
+        .with_extension(health::KEY, |_: &mut HealthColumn, state| state.clone())
+        .unwrap();
+    r.state = during;
+    let error = format!(
+        "{:#}",
+        r.state
+            .spawn(&template, "m/x".into(), [0.0; 3])
+            .unwrap_err()
+    );
+    assert!(error.contains("lent out"), "{error}");
+    let error = format!("{:#}", r.checkpoint().unwrap_err());
+    assert!(error.contains("lent out"), "{error}");
+}
+
+thread_local! {
+    static BEFORE_BATCH: std::cell::RefCell<Option<axiom_runtime::world::RuntimeState>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// From `a`'s spawn hook: rolls back to the state before the batch, spawns two replacements
+/// (the second takes `later`'s slot and, the generation counter rewound too, its handle)
+/// and damages the second.
+fn rollback_hook(state: &mut axiom_runtime::world::RuntimeState, slot: usize) {
+    if state.compiled.entities.get(slot).map(|e| e.id.as_str()) != Some("a") {
+        return;
+    }
+    let Some(before) = BEFORE_BATCH.with(|b| b.borrow_mut().take()) else {
+        return;
+    };
+    let template = state.compiled.entities[slot].clone();
+    *state = before;
+    state.spawn(&template, "first".into(), [0.0; 3]).unwrap();
+    let second = state
+        .spawn(&template, "second".into(), [1.0, 0.0, 0.0])
+        .unwrap();
+    state
+        .extension_mut::<HealthColumn>(health::KEY)
+        .unwrap()
+        .set(second.slot as usize, 10.0);
+}
+/// Codex review round 11: after a hook rolls the state back, the batch's remaining hooks do
+/// not run (they would reset an entity that took a batch handle).
+#[test]
+fn a_rollback_in_a_spawn_hook_stops_the_rest_of_the_batch() {
+    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
+    let mut registry = installed_registry();
+    let mut roller = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
+    roller.spawned = Some(rollback_hook);
+    registry.extension("zz.rollback", roller);
+    let mut r = WorldRuntime::new(world(), 1, registry).unwrap();
+    let template = minion(&r);
+    BEFORE_BATCH.with(|b| *b.borrow_mut() = Some(r.state.clone()));
+    r.state
+        .apply_structure(&[
+            StructuralOp::Spawn {
+                template: &template,
+                id: "a".into(),
+                position: [0.0; 3],
+            },
+            StructuralOp::Spawn {
+                template: &template,
+                id: "later".into(),
+                position: [1.0, 0.0, 0.0],
+            },
+        ])
+        .unwrap();
+    let second = r.state.compiled.indices["second"];
+    assert_eq!(hp(&r, second), Some(10.0));
+    assert!(!r.state.compiled.indices.contains_key("a"));
+}

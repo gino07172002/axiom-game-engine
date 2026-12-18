@@ -191,6 +191,12 @@ impl ExtensionSpec {
     }
 }
 
+/// Stands in an extension's slot while `RuntimeState::with_extension` has lent it out. Part
+/// of the state, so a snapshot taken during a loan says so and a rolled-back state is
+/// consistent: the extension is put back only where its marker still stands.
+#[derive(Clone)]
+struct Lent;
+
 /// The extension slots of one runtime state.
 #[derive(Default)]
 pub struct Extensions(BTreeMap<String, Box<dyn ExtensionState>>);
@@ -208,18 +214,42 @@ impl Extensions {
     pub(crate) fn insert(&mut self, key: &str, state: Box<dyn ExtensionState>) {
         self.0.insert(key.to_owned(), state);
     }
+    /// Whether extension `key` is here (not lent out).
     pub fn contains(&self, key: &str) -> bool {
-        self.0.contains_key(key)
+        self.0
+            .get(key)
+            .is_some_and(|v| !(**v).as_any().is::<Lent>())
     }
+    /// The extensions here (not lent out).
     pub fn keys(&self) -> impl Iterator<Item = &str> {
-        self.0.keys().map(String::as_str)
+        self.0
+            .iter()
+            .filter(|(_, v)| !(***v).as_any().is::<Lent>())
+            .map(|(k, _)| k.as_str())
     }
-    /// Takes a slot out (with its key, so putting it back does not allocate).
-    pub(crate) fn remove(&mut self, key: &str) -> Option<(String, Box<dyn ExtensionState>)> {
-        self.0.remove_entry(key)
+    /// The first extension lent out right now, if any.
+    pub fn lent(&self) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(_, v)| (***v).as_any().is::<Lent>())
+            .map(|(k, _)| k.as_str())
     }
-    pub(crate) fn restore(&mut self, key: String, state: Box<dyn ExtensionState>) {
-        self.0.insert(key, state);
+    /// Lends extension `key` out, leaving its marker in place.
+    pub(crate) fn lend(&mut self, key: &str) -> Option<Box<dyn ExtensionState>> {
+        let slot = self.0.get_mut(key)?;
+        if (**slot).as_any().is::<Lent>() {
+            return None;
+        }
+        Some(std::mem::replace(slot, Box::new(Lent)))
+    }
+    /// Puts a lent extension back where its marker stands. If the state was replaced meanwhile
+    /// and has no marker there (its own value, or no such extension), the state is kept.
+    pub(crate) fn give_back(&mut self, key: &str, state: Box<dyn ExtensionState>) {
+        if let Some(slot) = self.0.get_mut(key) {
+            if (**slot).as_any().is::<Lent>() {
+                *slot = state;
+            }
+        }
     }
     pub(crate) fn get<T: 'static>(&self, key: &str) -> Option<&T> {
         (**self.0.get(key)?).as_any().downcast_ref()
