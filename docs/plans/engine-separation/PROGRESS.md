@@ -493,3 +493,18 @@ P1-9(spawn 後再 despawn 留下的空 slot 讓世界不能存檔)屬於 SAVE-02
 反向檢查:6 個全部 KILLED(guard 不標記、結構變更、tick、存檔、熱更新、事件投遞各拿掉一個檢查)。事件投遞那一個第一次 SURVIVED,補了 `event_rollback.rs` 的測試後 KILLED。
 
 完整 gate:fmt、clippy 乾淨,**1437 / 0 / 7**(`target/engine-sep/review/test-r17.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。
+
+第十八輪審查(`89ed0c3`,`target/engine-sep/review/codex-18.md`):3 個 P0、3 個 P1,都是 poisoned 的狀態在某個已經開始的操作中仍被使用、提交或安裝。這輪不逐點修補,改成在引擎少數幾個關卡統一檢查:驗證、tick 的階段邊界、每個事件消費者、批次的出口、命令與 call 的入口。
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| P0 | tick 中途 poisoned 後,同一 tick 仍執行 `resolve_tick`/`commit_tick`,命中照樣結算 | 每個 system 的 step 之前、resolve、commit、finish 之前,以及投遞與派送前後都檢查,poisoned 即結束這個 tick | `event_rollback.rs::a_tick_stops_where_the_state_is_poisoned`(後面的 step 與 commit 都沒執行) |
+| P0 | 熱更新的 `transfer`、還原的 `load_state`、建置的 `world_ready` 接住 panic 後,poisoned 的替代狀態仍被安裝 | `RuntimeState::validate` 拒絕 poisoned;建置在 `extensions_ready` 後再檢查一次 | `event_rollback.rs::a_poisoned_replacement_is_never_installed`(建置與熱更新;還原走同一個 `assert_valid` → `validate`,靠讀碼確認) |
+| P0 | 第一個事件消費者接住 panic 後,下一個消費者拿到 poisoned 的副本 | 每個消費者之前檢查 | `event_rollback.rs::the_next_consumer_never_sees_a_poisoned_copy` |
+| P1 | 巢狀批次 unwind 後,外層批次仍回傳成功 | 批次出口檢查 poisoned,回傳錯誤 | `lifecycle.rs::an_outer_batch_over_a_poisoned_nested_one_fails` |
+| P1 | poisoned 後命令仍會改狀態 | `command` 入口、出口與 `single` 都檢查;`dispatch_calls`/`dispatch_bindings` 不執行 | `lifecycle.rs::a_batch_that_unwinds_poisons_the_state`(`core.set_enabled` 被拒絕,hero 仍啟用) |
+| P1 | scenario 在 poisoned 後回報跑完全部 tick(`89ed0c3` 造成) | `assert_valid` 經 `validate` 拒絕 poisoned | 同上與 `a_tick_stops_where_the_state_is_poisoned`(`assert_valid` 失敗) |
+
+反向檢查:5 個 KILLED(`validate`、建置、批次出口、tick 內每個 system、事件消費者)。`r18tick` 第一次 SURVIVED:測試看不到後面 system 的 step,補了 step 計數後 KILLED。`single` 入口的檢查 SURVIVED:一般命令已在 `command` 入口擋下、call 在 `dispatch_calls` 擋下,它只在批次命令的後續項目有作用(需要一個會 poison 狀態的命令處理器),靠讀碼確認。
+
+完整 gate:fmt、clippy 乾淨,**1441 / 0 / 7**(`target/engine-sep/review/test-r18.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。第一次完整 gate 有一個 IBL 測試(`round6_strict_headless_disabled_recovered_and_prewarm_isolation`)失敗:它檢查一個行程全域計數器,平行執行的其他 IBL 測試可能動到它。單獨重跑 5 次都通過,第十四到十七輪也都通過,和這次修改無關(記入 backlog);重跑完整 gate 得到上面的結果。

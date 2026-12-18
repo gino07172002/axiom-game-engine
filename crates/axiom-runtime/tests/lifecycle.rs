@@ -799,6 +799,20 @@ fn a_batch_that_unwinds_poisons_the_state() {
     let tick = r.state().tick;
     r.step(&ActionMap::default());
     assert_eq!(r.state().tick, tick, "no tick runs on a poisoned state");
+    assert!(r.assert_valid().is_err(), "a poisoned state is not valid");
+    // Commands are refused too (they would change the state the batch left half-applied).
+    let error = r
+        .command(&axiom_core::gameplay::RuntimeCommand::Call {
+            capability: "core".into(),
+            action: "set_enabled".into(),
+            args: json!({"entity":"hero","enabled":false}),
+        })
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unwound part way"),
+        "{error:#}"
+    );
+    assert!(r.state().compiled.enabled[r.state().compiled.indices["hero"]]);
     // The checkpoint refusal is tested on a savable world (`plugin_services.rs`).
     let same = r.state().compiled.source.clone();
     let error = format!("{:#}", r.reconcile(same, 2).unwrap_err());
@@ -809,4 +823,41 @@ fn a_batch_that_unwinds_poisons_the_state() {
     r.reconcile(other, 3).unwrap();
     assert!(!r.state().poisoned());
     r.spawn(&template, "c".into(), [0.0; 3]).unwrap();
+}
+
+thread_local! {
+    static NESTED_PANIC: std::cell::RefCell<Option<CompiledEntity>> = const { std::cell::RefCell::new(None) };
+}
+/// On `a`'s spawn: spawns `b` (whose own spawn panics in this hook) and catches the panic.
+fn nesting_spawn_hook(state: &mut axiom_runtime::world::RuntimeState, slot: usize) {
+    match state.compiled.entities[slot].id.as_str() {
+        "a" => {
+            let template = NESTED_PANIC.with(|n| n.borrow().clone()).unwrap();
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                state.spawn(&template, "b".into(), [1.0, 0.0, 0.0])
+            }));
+            assert!(caught.is_err());
+        }
+        "b" => panic!("hook"),
+        _ => {}
+    }
+}
+/// Codex review round 18: when a nested batch (from a hook) unwinds and the hook catches it,
+/// the outer batch reports an error instead of success.
+#[test]
+fn an_outer_batch_over_a_poisoned_nested_one_fails() {
+    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
+    let mut registry = installed_registry();
+    let mut hook = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
+    hook.spawned = Some(nesting_spawn_hook);
+    registry.extension("zz.nest", hook);
+    let mut r = WorldRuntime::new(world(), 1, registry).unwrap();
+    let template = minion(&r);
+    NESTED_PANIC.with(|n| *n.borrow_mut() = Some(template.clone()));
+    let error = r.spawn(&template, "a".into(), [0.0; 3]).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unwound part way"),
+        "{error:#}"
+    );
+    assert!(r.state().poisoned());
 }

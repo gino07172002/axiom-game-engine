@@ -18,6 +18,24 @@ const KEY: &str = "test.pings";
 struct Pings {
     a: Vec<i64>,
     b: Vec<i64>,
+    /// `commit_tick` calls of `ping.a`.
+    commits: u32,
+    /// `step` calls of `ping.a`.
+    steps: u32,
+}
+thread_local! {
+    /// `receive_events` calls of `ping.b` (the staging copy is discarded, so not in Pings).
+    static B_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+/// Spawns a copy of the first entity; the spawn hook `zz.panic` panics and this catches it,
+/// which leaves `state` poisoned.
+fn poison(state: &mut RuntimeState) {
+    let template = state.compiled.entities[0].clone();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.spawn(&template, "copy".into(), [0.0; 3])
+    }));
+    assert!(caught.is_err());
+    assert!(state.poisoned());
 }
 fn pings(state: &RuntimeState) -> &Pings {
     state.extension::<Pings>(KEY).unwrap()
@@ -34,6 +52,9 @@ impl RuntimeSystem for Sender {
     }
     fn step(&mut self, state: &mut RuntimeState, _: &ActionMap) {
         let tick = state.tick;
+        if state.compiled.source.title == "tick-panic" {
+            poison(state);
+        }
         if tick < 3 {
             state.events.publish(
                 "ping.send",
@@ -53,15 +74,43 @@ impl RuntimeSystem for Listener {
     fn as_any(&self) -> &dyn Any {
         self
     }
-    fn step(&mut self, _: &mut RuntimeState, _: &ActionMap) {}
+    fn step(&mut self, state: &mut RuntimeState, _: &ActionMap) {
+        if self.0 == "ping.a" {
+            state.extension_mut::<Pings>(KEY).unwrap().steps += 1;
+        }
+    }
+    fn commit_tick(&mut self, state: &mut RuntimeState) {
+        if self.0 == "ping.a" {
+            state.extension_mut::<Pings>(KEY).unwrap().commits += 1;
+        }
+    }
+    fn world_ready(&mut self, state: &mut RuntimeState) -> anyhow::Result<()> {
+        if self.0 == "ping.a" && state.compiled.source.title == "ready-panic" {
+            poison(state);
+        }
+        Ok(())
+    }
+    fn transfer(
+        &mut self,
+        _: &dyn RuntimeSystem,
+        _: &RuntimeState,
+        next: &mut RuntimeState,
+    ) -> anyhow::Result<()> {
+        if self.0 == "ping.a" && next.compiled.source.title == "transfer-panic" {
+            poison(next);
+        }
+        Ok(())
+    }
     fn receive_events(&self, state: &mut RuntimeState, events: &[Envelope]) -> anyhow::Result<()> {
-        if self.0 == "ping.b" && state.compiled.source.title == "panicky" {
-            // A structural batch whose hook panics, caught here: the consumer reports success.
-            let template = state.compiled.entities[0].clone();
-            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                state.spawn(&template, "copy".into(), [0.0; 3])
-            }));
-            assert!(caught.is_err());
+        if self.0 == "ping.b" {
+            B_CALLS.with(|c| c.set(c.get() + 1));
+        }
+        let title = state.compiled.source.title.clone();
+        // A structural batch whose hook panics, caught here: the consumer reports success.
+        if (self.0 == "ping.b" && title == "panicky")
+            || (self.0 == "ping.a" && title == "panicky-first")
+        {
+            poison(state);
             return Ok(());
         }
         anyhow::ensure!(
@@ -113,6 +162,9 @@ fn registry() -> RuntimeRegistry {
         .insert("ping.a".into(), |_| Ok(Box::new(Listener("ping.a"))));
     r.factories
         .insert("ping.b".into(), |_| Ok(Box::new(Listener("ping.b"))));
+    let mut hook = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
+    hook.spawned = Some(panicking_spawn_hook);
+    r.extension("zz.panic", hook);
     r.authoring.event_consumers.insert("ping.a".into());
     r.authoring.event_consumers.insert("ping.b".into());
     r.authoring.native_events.insert(
@@ -199,13 +251,7 @@ fn panicking_spawn_hook(_: &mut RuntimeState, _: usize) {
 /// `Ok` hands back a half-applied staging copy; delivery discards it like a failure.
 #[test]
 fn a_consumer_that_caught_a_batch_panic_does_not_commit_the_batch() {
-    let mut registry = registry();
-    let mut hook = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
-    hook.spawned = Some(panicking_spawn_hook);
-    registry.extension("zz.panic", hook);
-    let mut w = world("panicky");
-    w.entities.push(axiom_core::Entity::new("e"));
-    let mut r = WorldRuntime::new(w, 1, registry).unwrap();
+    let mut r = WorldRuntime::new(with_entity("panicky"), 1, registry()).unwrap();
     r.step(&ActionMap::default());
     let fault = r.state().events.fault.clone().expect("delivery fault");
     assert!(fault.to_string().contains("half-applied"), "{fault}");
@@ -213,4 +259,71 @@ fn a_consumer_that_caught_a_batch_panic_does_not_commit_the_batch() {
     assert!(!r.state().compiled.indices.contains_key("copy"));
     assert!(pings(r.state()).a.is_empty());
     assert_eq!(r.state().events.pending.len(), 1);
+}
+
+fn with_entity(title: &str) -> World {
+    let mut w = world(title);
+    w.entities.push(axiom_core::Entity::new("e"));
+    w
+}
+/// Codex review round 18: a consumer that caught a batch panic stops delivery at once; the
+/// next consumer never sees the half-applied copy.
+#[test]
+fn the_next_consumer_never_sees_a_poisoned_copy() {
+    let mut r = WorldRuntime::new(with_entity("panicky-first"), 1, registry()).unwrap();
+    B_CALLS.with(|c| c.set(0));
+    r.step(&ActionMap::default());
+    let fault = r.state().events.fault.clone().expect("delivery fault");
+    assert!(fault.to_string().contains("half-applied"), "{fault}");
+    assert_eq!(
+        B_CALLS.with(|c| c.get()),
+        0,
+        "ping.b ran on the poisoned copy"
+    );
+    assert!(!r.state().poisoned());
+    assert_eq!(r.state().events.pending.len(), 1);
+}
+/// Codex review round 18: a system that poisons the state mid-tick ends the tick there: no
+/// later system steps, resolves or commits, and nothing is delivered.
+#[test]
+fn a_tick_stops_where_the_state_is_poisoned() {
+    let mut r = WorldRuntime::new(with_entity("tick-panic"), 1, registry()).unwrap();
+    r.step(&ActionMap::default());
+    assert!(r.state().poisoned());
+    assert_eq!(
+        pings(r.state()).steps,
+        0,
+        "a later step ran on a poisoned state"
+    );
+    assert_eq!(
+        pings(r.state()).commits,
+        0,
+        "commit_tick ran on a poisoned state"
+    );
+    assert!(pings(r.state()).a.is_empty());
+    assert!(r.assert_valid().is_err());
+}
+/// Codex review round 18: a replacement poisoned while it is built (`world_ready`) or carried
+/// over (`transfer`) is never installed; the running world stays as it was.
+#[test]
+fn a_poisoned_replacement_is_never_installed() {
+    let error = WorldRuntime::new(with_entity("ready-panic"), 1, registry())
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("unwound part way"),
+        "{error:#}"
+    );
+    let mut r = WorldRuntime::new(with_entity("fixed"), 1, registry()).unwrap();
+    r.step(&ActionMap::default());
+    let error = r.reconcile(with_entity("transfer-panic"), 2).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unwound part way"),
+        "{error:#}"
+    );
+    assert_eq!(r.rev, 1);
+    assert!(!r.state().poisoned());
+    let tick = r.state().tick;
+    r.step(&ActionMap::default());
+    assert_eq!(r.state().tick, tick + 1);
 }

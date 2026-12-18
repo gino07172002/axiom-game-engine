@@ -569,6 +569,12 @@ impl RuntimeState {
         };
         let result = batch.state.apply_structure_unguarded(ops);
         batch.done = true;
+        // A nested batch (from one of this batch's hooks) unwound part way and its panic was
+        // caught: this batch is not complete either.
+        ensure!(
+            !batch.state.poisoned,
+            "a structural batch unwound part way (restore a checkpoint or switch content)"
+        );
         result
     }
     /// Whether a structural batch unwound part way on this state (see `apply_structure`).
@@ -902,6 +908,10 @@ impl RuntimeState {
         }
     }
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.poisoned,
+            "a structural batch unwound part way (restore a checkpoint or switch content)"
+        );
         if let Some(g) = &self.gameplay {
             ensure!(g.fault.is_none(), "gameplay fault: {:?}", g.fault);
         }
@@ -2176,7 +2186,7 @@ pub struct WorldRuntime {
 impl WorldRuntime {
     /// Run `runtime.bindings` calls for gameplay events that fired since the last scan.
     fn dispatch_bindings(&mut self) {
-        if self.event_bindings.events.is_empty() {
+        if self.state.poisoned || self.event_bindings.events.is_empty() {
             return;
         }
         let Some(g) = &self.state.gameplay else {
@@ -2232,9 +2242,17 @@ impl WorldRuntime {
         };
         // Earlier commands may have queued calls even if a later batch item failed.
         self.dispatch_calls();
+        ensure!(
+            !self.state.poisoned,
+            "a structural batch unwound part way (restore a checkpoint or switch content)"
+        );
         out
     }
     fn check_event_delivery(&self) -> Result<()> {
+        ensure!(
+            !self.state.poisoned,
+            "a structural batch unwound part way (restore a checkpoint or switch content)"
+        );
         ensure!(
             self.state.events.fault.is_none(),
             "event delivery failed; repair content before issuing gameplay commands"
@@ -2422,6 +2440,9 @@ impl WorldRuntime {
     }
     /// The end of a fixed step or top-level command is a scheduling point for both queues.
     fn dispatch_calls(&mut self) {
+        if self.state.poisoned {
+            return;
+        }
         self.dispatch_call_rounds(true);
         self.state.queued_call_count = 0;
     }
@@ -2520,6 +2541,10 @@ impl WorldRuntime {
     }
 
     fn single(&mut self, command: &axiom_core::gameplay::RuntimeCommand) -> Result<Value> {
+        ensure!(
+            !self.state.poisoned,
+            "a structural batch unwound part way (restore a checkpoint or switch content)"
+        );
         // Player settings (plan S1): host preferences, not simulation state.
         if let axiom_core::gameplay::RuntimeCommand::Setting { key, value } = command {
             ensure!(!value.is_null(), "a setting command needs a value");
@@ -3089,6 +3114,10 @@ impl WorldRuntime {
         }
         begin_tick(&registry.extensions, &mut state, &mut systems);
         extensions_ready(&registry.extensions, &mut state)?;
+        ensure!(
+            !state.poisoned,
+            "a structural batch unwound part way (restore a checkpoint or switch content)"
+        );
         let event_bindings: EventBindings = if world_has_bindings(&state) {
             state.compiled.source.resource("runtime.bindings")?
         } else {
@@ -3482,11 +3511,19 @@ impl WorldRuntime {
             &mut self.state,
             &mut self.systems,
         );
+        // A callback may catch a panic from a structural batch: nothing more of this tick
+        // runs on the half-applied state (Codex review round 18).
+        if self.state.poisoned {
+            return;
+        }
         if let Some(contexts) = &mut self.state.contexts {
             contexts.step(input.pressed("context.next"));
         }
         let empty = ActionMap::default();
         for (index, (id, system)) in self.systems.iter_mut().enumerate() {
+            if self.state.poisoned {
+                return;
+            }
             let input = if self.state.contexts.as_ref().is_none_or(|c| c.routes(id)) {
                 input
             } else {
@@ -3507,10 +3544,19 @@ impl WorldRuntime {
             }
         }
         for (_, system) in &mut self.systems {
+            if self.state.poisoned {
+                return;
+            }
             system.resolve_tick(&mut self.state);
         }
         for (_, system) in &mut self.systems {
+            if self.state.poisoned {
+                return;
+            }
             system.commit_tick(&mut self.state);
+        }
+        if self.state.poisoned {
+            return;
         }
         let routed = |state: &RuntimeState, systems: &[(String, Box<dyn RuntimeSystem>)]| {
             systems
@@ -3528,6 +3574,11 @@ impl WorldRuntime {
         if self.state.events.fault.is_none() && !self.state.events.pending.is_empty() {
             let mut prepared = self.state.duplicate();
             let result = self.systems.iter().try_for_each(|(id, system)| {
+                // A consumer that caught a batch panic: the next one must not see the copy.
+                ensure!(
+                    !prepared.poisoned,
+                    "event delivery left a structural batch half-applied"
+                );
                 let events = prepared.events.for_consumer(id);
                 system.receive_events(&mut prepared, &events)
             });
@@ -3547,10 +3598,19 @@ impl WorldRuntime {
             }
         }
         for (_, system) in &mut self.systems {
+            if self.state.poisoned {
+                return;
+            }
             system.finish_step(&mut self.state);
+        }
+        if self.state.poisoned {
+            return;
         }
         self.dispatch_bindings();
         self.dispatch_calls();
+        if self.state.poisoned {
+            return;
+        }
         if let Some(g) = &mut self.state.gameplay {
             g.step_fade();
         }
