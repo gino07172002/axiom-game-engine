@@ -42,6 +42,8 @@ pub struct UiHost {
     scale: f32,
     /// A press the session took: its release goes to the session too.
     pressed: bool,
+    /// Last pointer position given to the session, in its logical coordinates.
+    last: [f32; 2],
     since_readout: f32,
     laid_out: bool,
 }
@@ -64,6 +66,7 @@ impl UiHost {
             targets: FPS_HUD_TARGETS,
             scale: 1.0,
             pressed: false,
+            last: [-1.0; 2],
             // The first frame writes the readout.
             since_readout: READOUT_PERIOD_S,
             laid_out: false,
@@ -147,17 +150,51 @@ impl UiHost {
                 Pointer::Up => "pointerup",
             };
             let (lx, ly) = (x / self.scale, y / self.scale);
+            self.last = [lx, ly];
             self.session
                 .pointer_event(1, name, PointerButton::Left, lx, ly)?;
         }
-        if kind == Pointer::Down && take {
-            self.pressed = true;
+        if kind == Pointer::Down {
+            // Every press starts a new pairing: a taken press whose release never came (let go
+            // outside the window, focus lost) must not take the release of a later press that
+            // went to egui or the game.
+            self.pressed = take;
         }
         if kind == Pointer::Up && take {
             // A toggle shows at once instead of at the next readout period.
             self.since_readout = READOUT_PERIOD_S;
         }
         Ok(take)
+    }
+
+    /// Ends a taken press whose release will not come (the window lost focus, or the game
+    /// captured the pointer): the session cancels it without running its command, and the
+    /// next release is no longer the session's.
+    pub fn cancel(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.pressed) {
+            let [x, y] = self.last;
+            self.session
+                .pointer_event(1, "pointercancel", PointerButton::Left, x, y)?;
+        }
+        Ok(())
+    }
+
+    /// The cursor left the window: hover ends. A taken press keeps its release.
+    pub fn leave(&mut self) -> Result<()> {
+        self.last = [-1.0; 2];
+        self.session
+            .pointer_event(1, "pointermove", PointerButton::Left, -1.0, -1.0)?;
+        Ok(())
+    }
+
+    /// The centre of an interactive widget in window pixels (tests drive input with it).
+    #[cfg(test)]
+    pub(crate) fn target_centre(&self, id: &str) -> Option<(f32, f32)> {
+        let r = self.session.layout_rect(id)?;
+        Some((
+            (r.x + r.w / 2.0) * self.scale,
+            (r.y + r.h / 2.0) * self.scale,
+        ))
     }
 
     /// Draws the session over `target` (a finished frame of `format`), compositing over what
@@ -195,11 +232,7 @@ mod tests {
     }
 
     fn chip_centre(host: &UiHost) -> (f32, f32) {
-        let r = host.session.layout_rect("fps_chip").expect("chip laid out");
-        (
-            (r.x + r.w / 2.0) * host.scale,
-            (r.y + r.h / 2.0) * host.scale,
-        )
+        host.target_centre("fps_chip").expect("chip laid out")
     }
 
     #[test]
@@ -250,6 +283,56 @@ mod tests {
         // release without its press).
         assert!(host.pointer(Pointer::Down, x, y).unwrap());
         assert!(host.pointer(Pointer::Up, 640.0, 360.0).unwrap());
+    }
+
+    #[test]
+    fn a_lost_release_does_not_take_the_next_one() {
+        let mut host = laid_out(1.0);
+        let (x, y) = chip_centre(&host);
+        // Pressed on the readout; the release never arrives (let go outside the window).
+        assert!(host.pointer(Pointer::Down, x, y).unwrap());
+        // The next click is the game's, both halves.
+        assert!(!host.pointer(Pointer::Down, 640.0, 360.0).unwrap());
+        assert!(!host.pointer(Pointer::Up, 640.0, 360.0).unwrap());
+    }
+
+    #[test]
+    fn a_cancelled_press_runs_nothing_and_gives_up_its_release() {
+        let mut host = laid_out(1.0);
+        let (x, y) = chip_centre(&host);
+        assert!(host.pointer(Pointer::Down, x, y).unwrap());
+        host.cancel().unwrap();
+        // The release that follows (back in the window) is not the session's, and the
+        // readout did not toggle.
+        assert!(!host.pointer(Pointer::Up, x, y).unwrap());
+        assert!(!host.detail());
+        // Cancelling with nothing pressed changes nothing.
+        host.cancel().unwrap();
+        assert!(host.pointer(Pointer::Down, x, y).unwrap());
+        assert!(host.pointer(Pointer::Up, x, y).unwrap());
+        assert!(host.detail());
+    }
+
+    #[test]
+    fn leaving_the_window_keeps_a_taken_release() {
+        let mut host = laid_out(1.0);
+        let (x, y) = chip_centre(&host);
+        assert!(host.pointer(Pointer::Down, x, y).unwrap());
+        host.leave().unwrap();
+        assert!(host.pointer(Pointer::Up, x, y).unwrap());
+    }
+
+    #[test]
+    fn a_new_scale_moves_the_hit_area_at_once() {
+        let mut host = laid_out(1.0);
+        let (x, y) = chip_centre(&host);
+        // At 2x the readout covers twice the pixels: a point past its 1x edge is on it now.
+        let r = host.session.layout_rect("fps_chip").unwrap();
+        let past = (r.x + r.w + 20.0, y);
+        assert!(!host.claims(past.0, past.1));
+        host.layout(2560, 1440, 2.0).unwrap();
+        assert!(host.claims(past.0, past.1));
+        assert!(host.claims(x, y));
     }
 
     #[test]

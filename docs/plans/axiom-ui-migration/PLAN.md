@@ -187,4 +187,11 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
 - 未量測:疊層在引擎裡的每幀成本(S1 的獨立量測是 p50 0.54 ms,debug)。不宣稱效能數字。
 - 已知:遊戲進行中讀數壓在內容 HUD 左上角的標題上(`host_enter.png`),M2 換掉內容 HUD 時一併處理位置。
 - **待決**:依賴的網址是 `file:///D:/Axiom_UI`,只有這台機器建置得了;GitHub CI 與其他機器抓不到,這個分支推上去 CI 會失敗。推送或合併前要改成可存取的網址(例如 Axiom UI 的 GitHub repo,同一個 rev),這需要使用者決定。
-- 新缺口:G-14(嵌入也帶進桌面平台依賴)、G-15(沒有不派送事件的命中查詢)、G-16(點過的按鈕保留焦點框);G-5 已繞過。
+- Codex 審查第 1 輪(`target/ui-m1/review/codex-m1-1.md`,1 P0、2 P1、3 P2),已修:
+  - P0:被拿走的按下若沒有等到放開(在視窗外放開、失去焦點、遊戲鎖定滑鼠時又按下),下一次給遊戲的按下的放開會被疊層吞掉(RTS 拖曳選取卡住)。改成每次按下都重新決定歸屬;`UiHost::cancel`(送 `pointercancel`,不執行命令)在失去焦點與滑鼠鎖定時的按下時呼叫。
+  - P1:DPI/大小改變後,命中區要等下一次成功繪製才更新。`App::ui_host_window` 在 `Resized`、`ScaleFactorChanged` 時立即重新排版。
+  - P1:路由只在 `ui_host` 內測。新增 app 層測試 `the_axiom_ui_overlay_owns_its_clicks_and_hands_back_the_rest`(經 `App::ui_host_pointer`/`ui_host_window`,含滑鼠鎖定與失去焦點);拿掉這兩個 cancel 的突變都會讓它失敗。`window_event` 裡「先問疊層、拿走就 return」的順序要有 `ActiveEventLoop` 才能測,沒有自動化測試,由實機截圖覆蓋。`Resized` 的接線同樣只有 `UiHost` 層的測試(`a_new_scale_moves_the_hit_area_at_once`)。
+  - P2:游標離開視窗時 hover 不消失 → `UiHost::leave`。
+  - P2 轉 backlog:GPU 計時的 `Ui` 區段不含疊層;疊層後沒有讀回或查詢時仍 submit 一個空 encoder(M4 整理 render 尾端時一併處理)。
+  - P2 記為 G-17:Axiom UI 每次繪製都重建 GPU buffer。
+- 新缺口:G-14(嵌入也帶進桌面平台依賴)、G-15(沒有不派送事件的命中查詢)、G-16(點過的按鈕保留焦點框)、G-17(每次繪製重建 GPU buffer);G-5 已繞過。

@@ -1061,8 +1061,11 @@ impl App {
                 ..
             } => {
                 // A captured pointer (mouse look) has no place on screen: its presses are the
-                // game's.
+                // game's, and so is the release of each (a press the overlay took before is over).
                 if *state == ElementState::Pressed && self.captured {
+                    if let Err(error) = self.ui_host.as_mut().unwrap().cancel() {
+                        self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+                    }
                     return false;
                 }
                 if *state == ElementState::Pressed {
@@ -1080,6 +1083,33 @@ impl App {
                 self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
                 false
             }
+        }
+    }
+
+    /// Window changes the Axiom UI host follows: a new size or scale lays it out again at once
+    /// (its hit areas must match what the next frame shows), focus loss cancels a taken press,
+    /// and the cursor leaving ends hover.
+    fn ui_host_window(&mut self, event: &WindowEvent) {
+        let Some(host) = &mut self.ui_host else {
+            return;
+        };
+        let scale = self.window.as_ref().map(|w| w.scale_factor() as f32);
+        let result = match (event, scale) {
+            (WindowEvent::Focused(false), _) => host.cancel(),
+            (WindowEvent::CursorLeft { .. }, _) => host.leave(),
+            (WindowEvent::Resized(size), Some(scale)) => {
+                host.layout(size.width, size.height, scale)
+            }
+            (WindowEvent::ScaleFactorChanged { scale_factor, .. }, _) => {
+                let size = self.window.as_ref().map(|w| w.inner_size());
+                size.map_or(Ok(()), |size| {
+                    host.layout(size.width, size.height, *scale_factor as f32)
+                })
+            }
+            _ => Ok(()),
+        };
+        if let Err(error) = result {
+            self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
         }
     }
 
@@ -4445,6 +4475,7 @@ impl ApplicationHandler for App {
         }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        self.ui_host_window(&event);
         if self.ui_host_pointer(&event) {
             if let Some(window) = &self.window {
                 window.request_redraw();
@@ -5039,6 +5070,66 @@ mod tests {
             .unwrap()
             .live_target(app.runtime.state.tick)
             .is_none());
+    }
+
+    #[test]
+    fn the_axiom_ui_overlay_owns_its_clicks_and_hands_back_the_rest() {
+        let world =
+            serde_json::from_str(include_str!("../../../content/two-cameras/world.json")).unwrap();
+        let registry = crate::installed_registry();
+        let store = Store::memory_with(registry.authoring.clone(), world).unwrap();
+        let mut app = App::new(RunOptions::default(), registry, store).unwrap();
+        let mut host = crate::ui_host::UiHost::fps_hud().unwrap();
+        host.layout(1280, 720, 1.0).unwrap();
+        let (cx, cy) = host.target_centre("fps_chip").unwrap();
+        app.ui_host = Some(host);
+        let device_id = winit::event::DeviceId::dummy();
+        let moved = |x: f32, y: f32| WindowEvent::CursorMoved {
+            device_id,
+            position: winit::dpi::PhysicalPosition::new(f64::from(x), f64::from(y)),
+        };
+        let left = |pressed: bool| WindowEvent::MouseInput {
+            device_id,
+            state: if pressed {
+                ElementState::Pressed
+            } else {
+                ElementState::Released
+            },
+            button: MouseButton::Left,
+        };
+        let detail = |app: &App| app.ui_host.as_ref().unwrap().detail();
+        // On the readout: both halves are the overlay's (egui and the game never see them).
+        assert!(!app.ui_host_pointer(&moved(cx, cy)));
+        assert!(app.ui_host_pointer(&left(true)));
+        assert!(app.ui_host_pointer(&left(false)));
+        assert!(detail(&app));
+        // Elsewhere: both halves go on to egui and the game.
+        assert!(!app.ui_host_pointer(&moved(640.0, 360.0)));
+        assert!(!app.ui_host_pointer(&left(true)));
+        assert!(!app.ui_host_pointer(&left(false)));
+        // Mouse look: a press over the readout is the game's, and so is its release, even
+        // right after a press the overlay took.
+        app.ui_host_pointer(&moved(cx, cy));
+        assert!(app.ui_host_pointer(&left(true)));
+        app.captured = true;
+        assert!(!app.ui_host_pointer(&left(true)));
+        assert!(!app.ui_host_pointer(&left(false)));
+        app.captured = false;
+        // Focus lost mid-press: the release that comes later is not the overlay's, and the
+        // cancelled click toggled nothing.
+        assert!(app.ui_host_pointer(&left(true)));
+        app.ui_host_window(&WindowEvent::Focused(false));
+        assert!(!app.ui_host_pointer(&left(false)));
+        assert!(detail(&app));
+        // Other buttons are never the overlay's.
+        assert!(!app.ui_host_pointer(&WindowEvent::MouseInput {
+            device_id,
+            state: ElementState::Pressed,
+            button: MouseButton::Right,
+        }));
+        // Without a host nothing is taken.
+        app.ui_host = None;
+        assert!(!app.ui_host_pointer(&left(true)));
     }
 
     fn editor_app() -> App {
