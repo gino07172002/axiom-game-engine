@@ -1051,6 +1051,8 @@ impl App {
             return false;
         }
         let kind = match event {
+            // A captured pointer has no place on screen: no hover.
+            WindowEvent::CursorMoved { .. } if self.captured => return false,
             WindowEvent::CursorMoved { position, .. } => {
                 self.ui_host_cursor = [position.x as f32, position.y as f32];
                 Pointer::Move
@@ -1119,6 +1121,11 @@ impl App {
         };
         if let Err(error) = result {
             self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+        }
+        if matches!(event, WindowEvent::CursorLeft { .. }) {
+            // No position until the cursor moves in again: a press before that is not the
+            // overlay's.
+            self.ui_host_cursor = [-1.0; 2];
         }
     }
 
@@ -2678,10 +2685,11 @@ impl App {
     }
 
     /// The game captured the pointer: a click on the Axiom UI overlay under way runs nothing,
-    /// even if the capture ends before the release (its release stays the overlay's).
+    /// even if the capture ends before the release (its release stays the overlay's), and
+    /// hover ends.
     fn ui_host_capture_started(&mut self) {
         if let Some(host) = &mut self.ui_host {
-            if let Err(error) = host.cancel() {
+            if let Err(error) = host.leave() {
                 self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
             }
         }
@@ -5106,6 +5114,7 @@ mod tests {
         let mut app = App::new(RunOptions::default(), registry, store).unwrap();
         let mut host = crate::ui_host::UiHost::fps_hud().unwrap();
         host.layout(1280, 720, 1.0).unwrap();
+        host.mark_shown();
         let (cx, cy) = host.target_centre("fps_chip").unwrap();
         app.ui_host = Some(host);
         let device_id = winit::event::DeviceId::dummy();
@@ -5158,6 +5167,10 @@ mod tests {
         app.ui_host_window(&WindowEvent::CursorLeft { device_id });
         assert!(app.ui_host_pointer(&left(false)));
         assert!(detail(&app));
+        // Back in without a move yet: the last position is gone, a press is the game's.
+        assert!(!app.ui_host_pointer(&left(true)));
+        assert!(!app.ui_host_pointer(&left(false)));
+        app.ui_host_pointer(&moved(cx, cy));
         // Captured and released again while the readout is held (Enter, then Tab for the
         // console): the release over the readout completes nothing.
         assert!(app.ui_host_pointer(&left(true)));

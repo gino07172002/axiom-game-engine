@@ -58,6 +58,9 @@ pub struct UiHost {
     /// Last pointer position given to the session, in its logical coordinates.
     last: [f32; 2],
     laid_out: bool,
+    /// The overlay has been drawn at least once: before that nothing is visible, so no press
+    /// may be taken.
+    drawn: bool,
     /// When the last frame was presented.
     last_present: Option<std::time::Instant>,
     /// Frames and wall-clock seconds of the current readout window.
@@ -88,6 +91,7 @@ impl UiHost {
             gesture: false,
             last: [-1.0; 2],
             laid_out: false,
+            drawn: false,
             last_present: None,
             frames: 0,
             window_s: 0.0,
@@ -147,9 +151,10 @@ impl UiHost {
         Ok(())
     }
 
-    /// Whether the point (physical window pixels) is on an interactive widget.
+    /// Whether the point (physical window pixels) is on an interactive widget that has been
+    /// drawn.
     pub fn claims(&self, x: f32, y: f32) -> bool {
-        if !self.laid_out {
+        if !self.laid_out || !self.drawn {
             return false;
         }
         let (x, y) = (x / self.scale, y / self.scale);
@@ -229,6 +234,12 @@ impl UiHost {
         Ok(())
     }
 
+    /// Tests without a GPU: treat the overlay as drawn.
+    #[cfg(test)]
+    pub(crate) fn mark_shown(&mut self) {
+        self.drawn = true;
+    }
+
     /// The centre of an interactive widget in window pixels (tests drive input with it).
     #[cfg(test)]
     pub(crate) fn target_centre(&self, id: &str) -> Option<(f32, f32)> {
@@ -259,6 +270,7 @@ impl UiHost {
             .session
             .render_to_texture(device, queue, target, format, viewport, dt_ms, None)?;
         self.laid_out = true;
+        self.drawn = true;
         Ok(stats.draw_calls)
     }
 }
@@ -270,6 +282,7 @@ mod tests {
     fn laid_out(scale: f32) -> UiHost {
         let mut host = UiHost::fps_hud().unwrap();
         host.layout(1280, 720, scale).unwrap();
+        host.mark_shown();
         host
     }
 
@@ -466,6 +479,18 @@ mod tests {
         // The click completes on the readout itself (the session gets logical coordinates).
         assert_eq!(click(&mut host, x, y), (true, true));
         assert!(host.detail());
+    }
+
+    #[test]
+    fn nothing_is_taken_before_the_overlay_is_drawn() {
+        // Laid out (the window opened) but no frame with the overlay presented yet.
+        let mut host = UiHost::fps_hud().unwrap();
+        host.layout(1280, 720, 1.0).unwrap();
+        let (x, y) = host.target_centre("fps_chip").unwrap();
+        assert!(!host.pointer(Pointer::Down, x, y).unwrap());
+        assert!(!host.pointer(Pointer::Up, x, y).unwrap());
+        host.mark_shown();
+        assert!(host.pointer(Pointer::Down, x, y).unwrap());
     }
 
     #[test]
