@@ -669,7 +669,7 @@ fn main() -> Result<()> {
     for _ in 0..20 {
         let (a, _) = counters();
         let t = Instant::now();
-        let copy = std::hint::black_box(runtime.state.clone());
+        let copy = std::hint::black_box(runtime.copy_state());
         clone_ms.push(ms(t));
         clone_allocs.push((counters().0 - a) as f64);
         drop(copy);

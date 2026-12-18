@@ -153,12 +153,9 @@ impl Identity {
         Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
 }
-impl Clone for Identity {
-    fn clone(&self) -> Self {
-        Self::new()
-    }
-}
-#[derive(Clone)]
+/// Not `Clone` (engine separation, Codex review round 14): only the engine copies a state
+/// (`RuntimeState::duplicate`), so a system or slot hook holding `&mut RuntimeState` cannot
+/// put a snapshot of it in its place. A copy gets a new `identity`.
 pub struct RuntimeState {
     pub registry: Registry,
     pub gameplay: Option<crate::gameplay::Gameplay>,
@@ -256,6 +253,38 @@ pub struct RngSettings {
     pub seed: u64,
 }
 impl RuntimeState {
+    /// A copy of this state (a staging copy or a snapshot), with a new identity.
+    /// Engine-internal on purpose: see the type.
+    pub(crate) fn duplicate(&self) -> Self {
+        Self {
+            registry: self.registry.clone(),
+            gameplay: self.gameplay.clone(),
+            revision: self.revision,
+            compiled: self.compiled.clone(),
+            transforms: self.transforms.clone(),
+            columns: self.columns.clone(),
+            ids: self.ids.clone(),
+            next_generation: self.next_generation,
+            animation_cues: self.animation_cues.clone(),
+            audio: self.audio.clone(),
+            queued_calls: self.queued_calls.clone(),
+            queued_call_count: self.queued_call_count,
+            queued_call_stats: self.queued_call_stats.clone(),
+            events: self.events.clone(),
+            contexts: self.contexts.clone(),
+            extensions: self.extensions.clone(),
+            slot_hooks: self.slot_hooks.clone(),
+            free_slots: self.free_slots.clone(),
+            structure: self.structure,
+            despawn_hooks: self.despawn_hooks,
+            disabled_entities: self.disabled_entities.clone(),
+            control_suppression: self.control_suppression.clone(),
+            scene_active_override: self.scene_active_override.clone(),
+            tick: self.tick,
+            rng: self.rng,
+            identity: Identity::new(),
+        }
+    }
     /// The state of extension `key` if this world has it and it is a `T`.
     pub fn extension<T: 'static>(&self, key: &str) -> Option<&T> {
         self.extensions.get(key)
@@ -275,19 +304,21 @@ impl RuntimeState {
         static LOANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let token = LOANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut slot = self.extensions.lend(key, token)?;
+        let me = self.identity.0;
         let result = (*slot)
             .as_any_mut()
             .downcast_mut::<T>()
             .map(|value| f(value, self));
         // Back where this loan's marker stands (see `Extensions::give_back`).
         self.extensions.give_back(key, token, slot);
-        if self.extensions.is_lent(key) && self.events.fault.is_none() {
-            // `f` put in place a snapshot taken during another loan: its value of this
-            // extension is not known. The world stops (`incomplete`) instead of running on.
+        if self.identity.0 != me && self.extensions.lent().is_some() && self.events.fault.is_none()
+        {
+            // `f` put in place a state with an extension lent out (of any key): its value is
+            // not known. The world stops (`incomplete`) instead of running on.
             self.events.fault = Some(axiom_core::error_response(&Diagnostic::error(
                 "extension_lent",
-                format!("/extensions/{key}"),
-                format!("runtime extension {key} is lent out (state restored from a snapshot taken inside with_extension)"),
+                "/extensions",
+                "a runtime extension is lent out (with_extension put in place a state taken during a loan)",
             )));
         }
         result
@@ -1973,6 +2004,16 @@ fn lerp_env(
     }
 }
 
+/// A copy of a runtime state that cannot be put in place of one (its state is private): it
+/// exists to measure what the engine's own copies cost (`WorldRuntime::copy_state`).
+pub struct StateCopy(#[allow(dead_code)] RuntimeState);
+impl WorldRuntime {
+    /// What the engine's staging copy of the state costs (benchmarks).
+    #[doc(hidden)]
+    pub fn copy_state(&self) -> StateCopy {
+        StateCopy(self.state.duplicate())
+    }
+}
 pub struct WorldRuntime {
     /// Phases of the `new` call that built this runtime.
     pub build_timings: BuildTimings,
@@ -2377,6 +2418,24 @@ impl WorldRuntime {
     }
 
     fn single(&mut self, command: &axiom_core::gameplay::RuntimeCommand) -> Result<Value> {
+        let me = self.state.identity.0;
+        let result = self.single_unchecked(command);
+        if self.state.identity.0 != me || self.state.incomplete() {
+            if self.state.events.fault.is_none() {
+                self.state.events.fault = Some(axiom_core::error_response(&Diagnostic::error(
+                    "state_replaced",
+                    "/command",
+                    "a command handler replaced the runtime state",
+                )));
+            }
+            anyhow::bail!("a command handler replaced the runtime state");
+        }
+        result
+    }
+    fn single_unchecked(
+        &mut self,
+        command: &axiom_core::gameplay::RuntimeCommand,
+    ) -> Result<Value> {
         // Player settings (plan S1): host preferences, not simulation state.
         if let axiom_core::gameplay::RuntimeCommand::Setting { key, value } = command {
             ensure!(!value.is_null(), "a setting command needs a value");
@@ -2940,7 +2999,11 @@ impl WorldRuntime {
         for (_, system) in &mut systems {
             system.world_ready(&mut state)?;
         }
-        begin_tick(&registry.extensions, &mut state, &mut systems);
+        let me = state.identity.0;
+        ensure!(
+            begin_tick(&registry.extensions, &mut state, &mut systems, me),
+            "a begin_tick callback replaced the runtime state while the world was built"
+        );
         extensions_ready(&registry.extensions, &mut state)?;
         let event_bindings: EventBindings = if world_has_bindings(&state) {
             state.compiled.source.resource("runtime.bindings")?
@@ -3050,11 +3113,6 @@ impl WorldRuntime {
         rev: i64,
         prepare: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<()> {
-        if let Some(key) = self.state.extensions.lent() {
-            anyhow::bail!(
-                "cannot reload while runtime extension {key} is lent out: its state would not carry over"
-            );
-        }
         let started = std::time::Instant::now();
         self.requested_rev = rev;
         // Built and adopted on this thread: nothing spawns in between, no headroom needed.
@@ -3071,6 +3129,11 @@ impl WorldRuntime {
         started: std::time::Instant,
     ) -> Result<Self> {
         let prepared = (|| -> Result<Self> {
+            if let Some(key) = self.state.extensions.lent() {
+                anyhow::bail!(
+                    "cannot reload while runtime extension {key} is lent out: its state would not carry over"
+                );
+            }
             let mut next = next?;
             let transfer = std::time::Instant::now();
             next.runtime_session = self.runtime_session.clone();
@@ -3101,10 +3164,15 @@ impl WorldRuntime {
             } else {
                 self.transfer_state(&mut next)?;
             }
-            begin_tick(
-                &next.registry.extensions,
-                &mut next.state,
-                &mut next.systems,
+            let me = next.state.identity.0;
+            ensure!(
+                begin_tick(
+                    &next.registry.extensions,
+                    &mut next.state,
+                    &mut next.systems,
+                    me,
+                ),
+                "a begin_tick callback replaced the runtime state while the world was adopted"
             );
             extensions_ready(&next.registry.extensions, &mut next.state)?;
             next.state.validate()?;
@@ -3341,11 +3409,17 @@ impl WorldRuntime {
             return;
         }
         self.state.tick += 1;
-        begin_tick(
+        // Every callback below is checked against this: a callback that puts another state in
+        // place (or leaves one incomplete) ends the tick with a fault.
+        let mut me = self.state.identity.0;
+        if !begin_tick(
             &self.registry.extensions,
             &mut self.state,
             &mut self.systems,
-        );
+            me,
+        ) {
+            return;
+        }
         if let Some(contexts) = &mut self.state.contexts {
             contexts.step(input.pressed("context.next"));
         }
@@ -3356,7 +3430,7 @@ impl WorldRuntime {
             } else {
                 &empty
             };
-            if self.state.incomplete() {
+            if halted(&mut self.state, me) {
                 return;
             }
             if self.state.contexts.as_ref().is_some_and(|c| !c.routes(id)) {
@@ -3374,16 +3448,19 @@ impl WorldRuntime {
             }
         }
         for (_, system) in &mut self.systems {
-            if self.state.incomplete() {
+            if halted(&mut self.state, me) {
                 return;
             }
             system.resolve_tick(&mut self.state);
         }
         for (_, system) in &mut self.systems {
-            if self.state.incomplete() {
+            if halted(&mut self.state, me) {
                 return;
             }
             system.commit_tick(&mut self.state);
+        }
+        if halted(&mut self.state, me) {
+            return;
         }
         let routed = |state: &RuntimeState, systems: &[(String, Box<dyn RuntimeSystem>)]| {
             systems
@@ -3399,24 +3476,41 @@ impl WorldRuntime {
             self.state.events.acknowledge();
         }
         if self.state.events.fault.is_none() && !self.state.events.pending.is_empty() {
-            let mut prepared = self.state.clone();
+            let mut prepared = self.state.duplicate();
+            let staged = prepared.identity.0;
             let result = self.systems.iter().try_for_each(|(id, system)| {
                 let events = prepared.events.for_consumer(id);
-                system.receive_events(&mut prepared, &events)
+                system.receive_events(&mut prepared, &events)?;
+                // The staging copy is the transaction: a consumer may not swap it.
+                ensure!(
+                    prepared.identity.0 == staged && prepared.extensions.lent().is_none(),
+                    "event consumer {id} replaced the runtime state"
+                );
+                Ok(())
             });
             match result {
                 Ok(()) => {
                     prepared.events.acknowledge();
                     self.state = prepared;
+                    me = self.state.identity.0;
                 }
                 Err(error) => self.state.events.fault = Some(error_response(&error)),
             }
         }
         for (_, system) in &mut self.systems {
+            if halted(&mut self.state, me) {
+                return;
+            }
             system.finish_step(&mut self.state);
+        }
+        if halted(&mut self.state, me) {
+            return;
         }
         self.dispatch_bindings();
         self.dispatch_calls();
+        if halted(&mut self.state, me) {
+            return;
+        }
         if let Some(g) = &mut self.state.gameplay {
             g.step_fade();
         }
@@ -4269,18 +4363,36 @@ fn begin_tick(
     specs: &BTreeMap<String, crate::extension::ExtensionSpec>,
     state: &mut RuntimeState,
     systems: &mut [(String, Box<dyn RuntimeSystem>)],
-) {
+    me: u64,
+) -> bool {
     for (key, spec) in specs {
+        if halted(state, me) {
+            return false;
+        }
         if let Some(hook) = spec.begin_tick.filter(|_| state.has_extension(key)) {
             hook(state);
         }
     }
     for (_, system) in systems {
-        if state.incomplete() {
-            return;
+        if halted(state, me) {
+            return false;
         }
         system.begin_tick(state);
     }
+    !halted(state, me)
+}
+/// Whether the running tick must stop: a callback put another state in place (`me` is the
+/// identity the tick started with; a fault is set) or left it incomplete.
+fn halted(state: &mut RuntimeState, me: u64) -> bool {
+    let replaced = state.identity.0 != me;
+    if replaced && state.events.fault.is_none() {
+        state.events.fault = Some(axiom_core::error_response(&Diagnostic::error(
+            "state_replaced",
+            "/",
+            "a system or hook replaced the runtime state during a tick",
+        )));
+    }
+    replaced || state.incomplete()
 }
 /// The `ready` checks of every present extension.
 fn extensions_ready(

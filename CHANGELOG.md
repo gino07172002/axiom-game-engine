@@ -56,6 +56,13 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 
 - Codex 第十三輪審查後的修正:每個 `RuntimeState` 有行程內唯一的 identity,clone 時換新,因此任何 callback 把整個狀態換成快照都偵測得到。slot hook 這樣做時,`apply_structure` 回傳錯誤,不再把 slot 放進還原後狀態的 free list;`with_extension` 的回呼這樣做而留下借出標記時,狀態立即 fault,同一個 tick 剩下的 system callback 都不執行(新增 `RuntimeState::incomplete`)。**行為變更**:despawn hook 裡的 spawn/despawn 一律拒絕(該批次已驗證過它的 slot);有借出中 extension 的狀態不能熱更新。打包時,被參照物件覆寫的 resource 欄位不掃描,深度上限之外的參照不會讓之後的直接參照漏掃。
 
+- Codex 第十四輪審查後的修正:
+  - **破壞性**:`RuntimeState` 不再實作 `Clone`。只有引擎自己會複製狀態(`RuntimeState::duplicate`,crate 內部),所以持有 `&mut RuntimeState` 的 system 或 hook 拿不到快照,也就無法把快照換回去。要做全有或全無的結構變更,改用一個 `apply_structure` 批次。基準測試量複製成本改用 `WorldRuntime::copy_state`,它回傳不能換回去的 `StateCopy`。
+  - RTS 外掛同一 tick 產出的多個單位改用一個結構批次 spawn,不再複製整個狀態。
+  - tick 開始時記下狀態的 identity。每個 callback(extension 與 system 的 `begin_tick`、`step`、`resolve_tick`、`commit_tick`、`finish_step`,以及 binding 與 call 派送)之後都會檢查;狀態被換掉,就設 `state_replaced` fault 並結束這個 tick。命令處理器換掉狀態時,命令回傳錯誤並設 fault。事件消費者換掉暫存副本時,整批事件失敗。建世界與 adopt 時的 `begin_tick` 換掉狀態,回傳錯誤。
+  - `with_extension` 的回呼換上帶有任何借出標記的狀態時,立即 fault。`adopt` 本身拒絕帶借出 extension 的狀態,背景熱更新與 asset 重新載入也包含在內。
+  - 打包時,被參照的 resource 先排入佇列,再從各自的根掃描:參照的位置與深度都不影響結果。每組覆寫欄位各掃一次。
+
 ## 未發行(引擎／玩法解耦 M5)
 
 - **破壞性**:`RuntimeSystem::draw_ui` 已移除,改為 `RuntimeSystem::legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud>`,通用模擬 trait 不再出現 egui 型別。遷移:把原本的 `fn draw_ui(&self, ctx, state, ui)` 原封不動搬進 `impl axiom_runtime::legacy_hud::LegacyHud for MySystem { … }`,再在 `impl RuntimeSystem` 裡加上 `fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> { Some(self) }`。宿主的 `WorldRuntime::draw_ui` 不變。

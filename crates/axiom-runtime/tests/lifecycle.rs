@@ -541,10 +541,11 @@ fn combat_never_commits_a_hit_against_a_replaced_target() {
 fn restoring_a_snapshot_inside_with_extension_keeps_structure_usable() {
     let mut r = runtime();
     let template = minion(&r);
-    let snapshot = r.state.clone();
+    // A fresh state of the same world (`RuntimeState` is not `Clone` outside the engine).
+    let snapshot = runtime().state;
     r.state
         .with_extension(health::KEY, |_: &mut HealthColumn, state| {
-            *state = snapshot.clone();
+            *state = snapshot;
         })
         .unwrap();
     r.state
@@ -604,11 +605,11 @@ fn a_default_reference_to_a_later_spawn_in_the_batch_resolves() {
 fn a_spawn_after_a_rollback_inside_with_extension_keeps_its_health() {
     let mut r = runtime();
     let template = minion(&r);
-    let snapshot = r.state.clone();
+    let snapshot = runtime().state;
     let spawned = r
         .state
         .with_extension(health::KEY, |_: &mut HealthColumn, state| {
-            *state = snapshot.clone();
+            *state = snapshot;
             state.spawn(&template, "m/rolled".into(), [0.0; 3])
         })
         .unwrap()
@@ -749,7 +750,7 @@ fn a_rollback_to_a_state_without_the_extension_does_not_resurrect_it() {
     assert!(r.state.has_extension("test.extra"));
     r.state
         .with_extension("test.extra", |_: &mut u32, state| {
-            *state = without.state.clone();
+            *state = without.state;
         })
         .unwrap();
     assert!(!r.state.has_extension("test.extra"));
@@ -763,36 +764,26 @@ fn a_rollback_to_a_state_without_the_extension_does_not_resurrect_it() {
         .unwrap();
 }
 
-/// Codex review rounds 11 and 12: a snapshot taken during one loan, restored during a later
-/// loan, never gets the later loan's value (it belongs to another world: here the slot was
-/// reused by another entity with other health). The state stays explicitly incomplete:
-/// structure, checkpoints and steps are refused.
-#[test]
-fn a_snapshot_from_an_earlier_loan_never_takes_a_later_loans_value() {
-    let mut r = runtime();
-    let template = minion(&r);
-    let old = r.state.spawn(&template, "old".into(), [0.0; 3]).unwrap();
-    let during = r
+/// Puts in `target` the state of a fresh runtime while its health is lent out (the only
+/// way to obtain such a state outside the engine: `RuntimeState` is not `Clone`).
+fn swap_in_a_lent_state(target: &mut axiom_runtime::world::RuntimeState) {
+    let mut other = runtime();
+    other
         .state
-        .with_extension(health::KEY, |_: &mut HealthColumn, state| state.clone())
-        .unwrap();
-    r.state.despawn(old).unwrap();
-    let replacement = r
-        .state
-        .spawn(&template, "replacement".into(), [0.0; 3])
-        .unwrap();
-    assert_eq!(replacement.slot, old.slot);
-    r.state
-        .extension_mut::<HealthColumn>(health::KEY)
-        .unwrap()
-        .set(replacement.slot as usize, 10.0);
-    r.state
-        .with_extension(health::KEY, |_: &mut HealthColumn, state| {
-            *state = during.clone();
+        .with_extension(health::KEY, |_: &mut HealthColumn, lent| {
+            std::mem::swap(lent, target)
         })
         .unwrap();
+}
+/// Codex review rounds 11 to 14: a state whose health is lent out (here swapped in from
+/// another runtime's loan) is refused explicitly everywhere: structure, checkpoints, reloads
+/// (the transfer would skip health) and steps.
+#[test]
+fn a_state_with_a_lent_extension_is_refused_everywhere() {
+    let mut r = runtime();
+    let template = minion(&r);
+    swap_in_a_lent_state(&mut r.state);
     assert!(!r.state.has_extension(health::KEY));
-    assert_eq!(hp(&r, old.slot as usize), None);
     let error = format!(
         "{:#}",
         r.state
@@ -801,8 +792,6 @@ fn a_snapshot_from_an_earlier_loan_never_takes_a_later_loans_value() {
     );
     assert!(error.contains("lent out"), "{error}");
     assert!(format!("{:#}", r.checkpoint().unwrap_err()).contains("lent out"));
-    // Codex review round 13: a reload would carry health over by its owner's rule only
-    // when the extension is present; refused instead of resetting it.
     let error = format!("{:#}", r.reconcile(world(), 2).unwrap_err());
     assert!(error.contains("lent out"), "{error}");
     let tick = r.state.tick;
@@ -812,45 +801,25 @@ fn a_snapshot_from_an_earlier_loan_never_takes_a_later_loans_value() {
     assert!(fault.to_string().contains("extension_lent"), "{fault}");
 }
 
-/// Codex review round 12: a loan whose callback restores a snapshot taken earlier in the
-/// same loan gets its value back (same world: structure cannot change during a loan).
+/// Codex review round 14: a loan of one extension whose callback puts in place a state with
+/// another extension lent out faults at once.
 #[test]
-fn a_snapshot_from_the_same_loan_gets_the_value_back() {
-    let mut r = runtime();
-    let template = minion(&r);
+fn a_loan_that_puts_in_place_a_state_with_another_loan_faults() {
+    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
+    let mut registry = installed_registry();
+    registry.extension(
+        "test.extra",
+        ExtensionSpec::new(|_| Ok(Some(Box::new(0u32))), ExtensionCheckpoint::Transient),
+    );
+    let mut r = WorldRuntime::new(world(), 1, registry).unwrap();
     r.state
-        .with_extension(health::KEY, |_: &mut HealthColumn, state| {
-            let snapshot = state.clone();
-            *state = snapshot;
+        .with_extension("test.extra", |_: &mut u32, state| {
+            swap_in_a_lent_state(state)
         })
         .unwrap();
-    assert!(r.state.has_extension(health::KEY));
-    r.state
-        .spawn(&template, "m/after".into(), [0.0; 3])
-        .unwrap();
-}
-
-/// Codex review round 11: a snapshot taken during a loan and restored outside of one has
-/// the extension lent out: spawning and checkpoints are refused explicitly, not done without
-/// the extension.
-#[test]
-fn a_state_with_a_lent_extension_refuses_structure_and_checkpoints() {
-    let mut r = runtime();
-    let template = minion(&r);
-    let during = r
-        .state
-        .with_extension(health::KEY, |_: &mut HealthColumn, state| state.clone())
-        .unwrap();
-    r.state = during;
-    let error = format!(
-        "{:#}",
-        r.state
-            .spawn(&template, "m/x".into(), [0.0; 3])
-            .unwrap_err()
-    );
-    assert!(error.contains("lent out"), "{error}");
-    let error = format!("{:#}", r.checkpoint().unwrap_err());
-    assert!(error.contains("lent out"), "{error}");
+    assert!(r.state.incomplete());
+    let fault = r.state.events.fault.clone().expect("a fault");
+    assert!(fault.to_string().contains("extension_lent"), "{fault}");
 }
 
 thread_local! {
@@ -887,9 +856,13 @@ fn a_rollback_in_a_spawn_hook_stops_the_rest_of_the_batch() {
     let mut roller = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
     roller.spawned = Some(rollback_hook);
     registry.extension("zz.rollback", roller);
-    let mut r = WorldRuntime::new(world(), 1, registry).unwrap();
+    let mut r = WorldRuntime::new(world(), 1, registry.clone()).unwrap();
     let template = minion(&r);
-    BEFORE_BATCH.with(|b| *b.borrow_mut() = Some(r.state.clone()));
+    // The state before the batch: r is fresh, so a fresh runtime's state is the same.
+    let before = WorldRuntime::new(world(), 1, registry.clone())
+        .unwrap()
+        .state;
+    BEFORE_BATCH.with(|b| *b.borrow_mut() = Some(before));
     // Codex review round 12: the batch's handles would name the replacements (the generation
     // counter was rewound), so none is returned.
     let error = r
@@ -940,7 +913,9 @@ fn a_rollback_in_a_despawn_hook_ends_the_batch_without_a_panic() {
     for reversed in [false, true] {
         let mut r = WorldRuntime::new(world(), 1, registry.clone()).unwrap();
         let template = minion(&r);
-        let before = r.state.clone();
+        let before = WorldRuntime::new(world(), 1, registry.clone())
+            .unwrap()
+            .state;
         let a = r.state.spawn(&template, "a".into(), [0.0; 3]).unwrap();
         let b = r
             .state
@@ -965,56 +940,6 @@ fn a_rollback_in_a_despawn_hook_ends_the_batch_without_a_panic() {
         }
         r.assert_valid().unwrap();
     }
-}
-
-thread_local! {
-    static BATCH_SNAPSHOT: std::cell::RefCell<Option<axiom_runtime::world::RuntimeState>> =
-        const { std::cell::RefCell::new(None) };
-}
-/// Runs before the health hook (key order): snapshots the state at `a`'s hook and restores
-/// it at `b`'s, where `a`'s health is not yet initialized in the snapshot.
-fn same_batch_snapshot_hook(state: &mut axiom_runtime::world::RuntimeState, slot: usize) {
-    match state.compiled.entities[slot].id.as_str() {
-        "a" => BATCH_SNAPSHOT.with(|s| *s.borrow_mut() = Some(state.clone())),
-        "b" => {
-            if let Some(snapshot) = BATCH_SNAPSHOT.with(|s| s.borrow_mut().take()) {
-                *state = snapshot;
-            }
-        }
-        _ => {}
-    }
-}
-/// Codex review round 13: restoring a snapshot taken earlier in the same batch is noticed
-/// (every clone has a new identity), so the batch reports it instead of succeeding with an
-/// entity whose health was never initialized.
-#[test]
-fn a_snapshot_from_the_same_batch_is_noticed() {
-    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
-    let mut registry = installed_registry();
-    let mut snap = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
-    snap.spawned = Some(same_batch_snapshot_hook);
-    registry.extension("aa.snapshot", snap);
-    let mut r = WorldRuntime::new(world(), 1, registry).unwrap();
-    let template = minion(&r);
-    let error = r
-        .state
-        .apply_structure(&[
-            StructuralOp::Spawn {
-                template: &template,
-                id: "a".into(),
-                position: [0.0; 3],
-            },
-            StructuralOp::Spawn {
-                template: &template,
-                id: "b".into(),
-                position: [1.0, 0.0, 0.0],
-            },
-        ])
-        .unwrap_err();
-    assert!(
-        format!("{error:#}").contains("handles are void"),
-        "{error:#}"
-    );
 }
 
 thread_local! {
@@ -1070,8 +995,9 @@ fn a_despawn_hook_cannot_restructure_the_running_batch() {
 }
 
 static NEEDS_RAN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static REPLACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// At `begin_tick`: restores, during a second health loan, a snapshot taken in a first one.
+/// 0: nothing; 1: a state with health lent out; 2: a complete state of another runtime.
+static REPLACE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// At `begin_tick`: puts another state in place (see `REPLACE`).
 struct Replacer;
 impl axiom_runtime::world::RuntimeSystem for Replacer {
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1079,13 +1005,11 @@ impl axiom_runtime::world::RuntimeSystem for Replacer {
     }
     fn step(&mut self, _: &mut axiom_runtime::world::RuntimeState, _: &ActionMap) {}
     fn begin_tick(&mut self, state: &mut axiom_runtime::world::RuntimeState) {
-        if !REPLACE.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
+        match REPLACE.load(std::sync::atomic::Ordering::SeqCst) {
+            1 => swap_in_a_lent_state(state),
+            2 => *state = runtime().state,
+            _ => {}
         }
-        let during = state
-            .with_extension(health::KEY, |_: &mut HealthColumn, s| s.clone())
-            .unwrap();
-        state.with_extension(health::KEY, |_: &mut HealthColumn, s| *s = during.clone());
     }
 }
 /// Requires health (as a system that checked it at `world_ready` may).
@@ -1099,8 +1023,8 @@ impl axiom_runtime::world::RuntimeSystem for Needs {
         NEEDS_RAN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
-/// Codex review round 13: a state made incomplete during a tick runs no further system
-/// callback in that tick (a later system would run without the extension).
+/// Codex review rounds 13 and 14: a callback that puts another state in place during a tick
+/// ends the tick with a fault (a later system would run without the extension).
 #[test]
 fn a_loan_mismatch_during_a_tick_stops_the_tick() {
     let mut registry = installed_registry();
@@ -1123,16 +1047,92 @@ fn a_loan_mismatch_during_a_tick_stops_the_tick() {
     registry.factories.insert("test.needs".into(), |_| {
         Ok(Box::new(Needs) as Box<dyn axiom_runtime::world::RuntimeSystem>)
     });
+    // A complete state (another runtime's) and one with health lent out: in both cases the
+    // later system does not run in that tick.
+    let mut ran = 0;
+    for mode in [2, 1] {
+        let mut w = world();
+        w.systems.insert(0, "test.needs".into());
+        w.systems.insert(0, "test.replace".into());
+        // Control: without the replacement the system runs (building the world runs
+        // `begin_tick` too).
+        REPLACE.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut r = WorldRuntime::new(w, 1, registry.clone()).unwrap();
+        step(&mut r);
+        ran += 1;
+        assert_eq!(NEEDS_RAN.load(std::sync::atomic::Ordering::SeqCst), ran);
+        REPLACE.store(mode, std::sync::atomic::Ordering::SeqCst);
+        step(&mut r);
+        assert_eq!(
+            NEEDS_RAN.load(std::sync::atomic::Ordering::SeqCst),
+            ran,
+            "mode {mode}"
+        );
+        let fault = r.state.events.fault.clone().expect("a fault");
+        assert!(fault.to_string().contains("state_replaced"), "{fault}");
+    }
+}
+
+/// Handles `core.swap` by putting a fresh runtime's state in place.
+struct Swapper;
+impl axiom_runtime::world::RuntimeSystem for Swapper {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn step(&mut self, _: &mut axiom_runtime::world::RuntimeState, _: &ActionMap) {}
+    fn command(
+        &mut self,
+        state: &mut axiom_runtime::world::RuntimeState,
+        _: &str,
+        action: &str,
+        _: &Value,
+    ) -> Option<anyhow::Result<Value>> {
+        (action == "swap").then(|| {
+            *state = runtime().state;
+            Ok(json!(null))
+        })
+    }
+}
+/// Codex review round 14: a command handler that puts another state in place is refused
+/// with a fault (later work in the step, such as the facing monitor, would read a state of
+/// another shape).
+#[test]
+fn a_command_handler_that_replaces_the_state_faults() {
+    let mut registry = installed_registry();
+    registry.authoring.systems.insert(
+        "test.swapper".into(),
+        axiom_core::SystemDescriptor {
+            id: "test.swapper".into(),
+            capability: "core".into(),
+            phase: 0,
+            reads: vec![],
+            writes: vec![],
+            after: vec![],
+        },
+    );
+    registry.factories.insert("test.swapper".into(), |_| {
+        Ok(Box::new(Swapper) as Box<dyn axiom_runtime::world::RuntimeSystem>)
+    });
+    registry.authoring.actions.insert(
+        "core.swap".into(),
+        axiom_core::TypeDescriptor {
+            capability: "core".into(),
+            schema: json!({"type":"object"}),
+            validate: |_| Ok(()),
+            normalize: None,
+        },
+    );
     let mut w = world();
-    w.systems.insert(0, "test.needs".into());
-    w.systems.insert(0, "test.replace".into());
+    w.systems.insert(0, "test.swapper".into());
     let mut r = WorldRuntime::new(w, 1, registry).unwrap();
-    // Control: without the replacement the system runs.
-    step(&mut r);
-    assert_eq!(NEEDS_RAN.load(std::sync::atomic::Ordering::SeqCst), 1);
-    REPLACE.store(true, std::sync::atomic::Ordering::SeqCst);
-    step(&mut r);
-    assert_eq!(NEEDS_RAN.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let error = r
+        .command(&axiom_core::gameplay::RuntimeCommand::Call {
+            capability: "core".into(),
+            action: "swap".into(),
+            args: json!({}),
+        })
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("replaced"), "{error:#}");
     let fault = r.state.events.fault.clone().expect("a fault");
-    assert!(fault.to_string().contains("extension_lent"), "{fault}");
+    assert!(fault.to_string().contains("state_replaced"), "{fault}");
 }

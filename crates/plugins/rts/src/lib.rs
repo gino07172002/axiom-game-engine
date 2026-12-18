@@ -348,6 +348,12 @@ impl RtsSystem {
         }
     }
     fn spawn(&self, state: &mut RuntimeState, id: &str) -> Result<()> {
+        let (template, position) = self.produced_template(id)?;
+        state.spawn(&template, id.into(), position)?;
+        Ok(())
+    }
+    /// The entity template and position of produced unit `id`.
+    fn produced_template(&self, id: &str) -> Result<(CompiledEntity, [f32; 3])> {
         let u = self
             .sim
             .units
@@ -372,8 +378,7 @@ impl RtsSystem {
                 }
             }
         }
-        state.spawn(&template, id.into(), [u.position[0], 0.0, u.position[1]])?;
-        Ok(())
+        Ok((template, [u.position[0], 0.0, u.position[1]]))
     }
     fn call(&mut self, action: &str, args: &Value) -> Result<Value> {
         match action {
@@ -711,17 +716,26 @@ impl RuntimeSystem for RtsSystem {
         self.sim.step(&self.definitions);
         let produced = std::mem::take(&mut self.sim.spawned);
         if !produced.is_empty() {
-            // `RuntimeState::spawn` validates everything before it mutates, so one spawn is
-            // already atomic; only a batch needs a scratch copy for all-or-nothing.
-            let result = if let [id] = produced.as_slice() {
-                self.spawn(state, id)
-            } else {
-                let mut prepared = state.clone();
-                produced
-                    .iter()
-                    .try_for_each(|id| self.spawn(&mut prepared, id))
-                    .map(|()| *state = prepared)
-            };
+            // One structural batch: validated as a whole before anything changes, so the
+            // units appear all together or not at all.
+            let result = produced
+                .iter()
+                .map(|id| self.produced_template(id))
+                .collect::<Result<Vec<_>>>()
+                .and_then(|templates| {
+                    let ops = templates
+                        .iter()
+                        .zip(&produced)
+                        .map(|((template, position), id)| {
+                            axiom_runtime::world::StructuralOp::Spawn {
+                                template,
+                                id: id.clone(),
+                                position: *position,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    state.apply_structure(&ops).map(drop)
+                });
             match result {
                 Ok(()) => {
                     self.track(state, produced.iter().cloned());

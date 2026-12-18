@@ -433,3 +433,19 @@ P1-9(spawn 後再 despawn 留下的空 slot 讓世界不能存檔)屬於 SAVE-02
 反向檢查:8 個全部 KILLED。其中 `r13incomplete`、`r13fault`、`r13depth` 第一次是 SURVIVED:前兩個是 runner 的判讀錯誤(平行測試的 panic 訊息插進 `... FAILED` 那一行,regex 沒抓到;改成也看 `test result: FAILED`,這個錯誤只會把 KILLED 誤判成 SURVIVED),第三個是測試把參照放在深度 40(超過上限根本不會讀),改成剛好在深度 32 後 KILLED。tick 測試加了對照步驟(不換狀態時 system 有執行)。
 
 完整 gate:fmt、clippy 乾淨,**1435 / 0 / 7**(`target/engine-sep/review/test-r13.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。
+
+第十四輪審查(`bad9908`,`target/engine-sep/review/codex-14.md`):5 個 P0、2 個 P1。五個 P0 都是 callback 把狀態換成自己拍的快照(`state.clone()`)。identity 偵測之後,每一輪還是在別的時機點找到新的情況,所以這輪從來源關掉:`RuntimeState` 不再公開 `Clone`。持有 `&mut RuntimeState` 的程式碼拿不到快照,只能換上另一個 runtime 的完整狀態;這種情況由每個 callback 之後的 identity 檢查擋下。出貨程式碼裡唯一換掉狀態的地方是 RTS 外掛的批次 spawn,已改成 `apply_structure` 批次。
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| P0 | 最後一個 despawn hook 還原 `state.clone()`,retire 提早返回,slot 漏掉(第十三輪造成) | 外部無法再 clone 狀態;另一個 runtime 的狀態是完整的 | (情境已不可能;`a_rollback_in_a_despawn_hook_ends_the_batch_without_a_panic` 涵蓋換成外部狀態的情況) |
+| P0 | 同批次快照讓兩個 minion 沒有生命值(既有,第十三輪加重) | 同上:批次中拍不到快照 | 刪除 `a_snapshot_from_the_same_batch_is_noticed`(情境不可能) |
+| P0 | 背景熱更新(`adopt`)不檢查借出標記,生命值重設(既有) | 檢查移進 `adopt` 本身,所有熱更新路徑都經過 | `lifecycle.rs::a_state_with_a_lent_extension_is_refused_everywhere` |
+| P0 | 在另一個 extension 的借出期間還原,不會 fault(既有) | `with_extension` 在 identity 改變、且狀態帶任何借出標記時就 fault | `lifecycle.rs::a_loan_that_puts_in_place_a_state_with_another_loan_faults` |
+| P0 | `commit_tick`、`finish_step`、extension `begin_tick`、事件消費者之間不檢查(既有) | tick 開始記 identity,每個 callback 後都檢查(`halted`);命令處理器(`single`)與事件消費者也檢查 | `a_loan_mismatch_during_a_tick_stops_the_tick`(換上完整狀態與借出狀態兩種)、`a_command_handler_that_replaces_the_state_faults`。事件消費者的檢查**沒有測試**(需要事件 contract 的 fixture),只靠讀碼確認 |
+| P1 | 部分走訪把 resource 標成已掃,之後的直接參照被略過(既有) | 參照只排入佇列,每個 resource 從自己的根掃描 | `packaging.rs::game_file_lists_only_the_plugins_the_content_uses` |
+| P1 | 測試沒涵蓋覆寫組合,fixture 不是有效內容(第十三輪造成) | 改用未使用的 UI 模板做 fixture,會經過型別化解析;兩種順序都測 | 同上 |
+
+反向檢查:8 個全部 KILLED。`r14halt` 第一次 SURVIVED:換上的是帶借出標記的狀態,`incomplete()` 本身就成立。補了換上完整狀態的情況後 KILLED。`r14rts` 第一次 SURVIVED:沒有任何測試在同一 tick 產出兩個單位。新增 `rts_runtime.rs::units_finished_in_the_same_tick_appear_together`(玩家陣營兩座基地)後 KILLED。
+
+完整 gate:fmt、clippy 乾淨,**1435 / 0 / 7**(`target/engine-sep/review/test-r14.log`;刪除 3 個情境已不可能的測試,新增 3 個);依賴邊界三組 exit 0;外部外掛 fixture 10/10。

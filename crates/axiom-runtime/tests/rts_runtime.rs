@@ -561,3 +561,37 @@ fn a_despawned_loaded_worker_keeps_resources_conserved() {
     r.reconcile(w, 2).unwrap();
     r.assert_valid().unwrap();
 }
+
+/// Codex review round 14: units produced in the same tick appear together, through one
+/// structural batch (the plugin no longer copies the whole state to stage them).
+#[test]
+fn units_finished_in_the_same_tick_appear_together() {
+    // A second base of the player's faction (the demo world has one per faction).
+    let mut w = axiom_rts::content::demo_world(64).unwrap();
+    let mut second = w
+        .entities
+        .iter()
+        .find(|e| e.id == "base/0")
+        .unwrap()
+        .clone();
+    second.id = "base/0b".into();
+    second.components.get_mut("core.transform").unwrap()["position"] = json!([-29.5, 0.0, 14.5]);
+    w.entities.push(second);
+    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
+    for building in ["base/0", "base/0b"] {
+        call(
+            &mut r,
+            "train",
+            json!({"building":building,"recipe":"worker","count":1}),
+        );
+    }
+    let before = r.state.live_entities();
+    for _ in 0..400 {
+        r.step(&ActionMap::default());
+        if r.state.live_entities() > before {
+            break;
+        }
+    }
+    assert_eq!(r.state.live_entities(), before + 2);
+    assert!(r.state.events.fault.is_none());
+}

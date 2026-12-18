@@ -228,10 +228,6 @@ impl Extensions {
             .filter(|(_, v)| !(***v).as_any().is::<Lent>())
             .map(|(k, _)| k.as_str())
     }
-    /// Whether extension `key` is lent out (its marker stands here).
-    pub fn is_lent(&self, key: &str) -> bool {
-        self.0.get(key).is_some_and(|v| (**v).as_any().is::<Lent>())
-    }
     /// The first extension lent out right now, if any.
     pub fn lent(&self) -> Option<&str> {
         self.0
