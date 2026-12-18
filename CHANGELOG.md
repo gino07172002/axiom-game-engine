@@ -62,6 +62,11 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
   - tick 開始時記下狀態的 identity。每個 callback(extension 與 system 的 `begin_tick`、`step`、`resolve_tick`、`commit_tick`、`finish_step`,以及 binding 與 call 派送)之後都會檢查;狀態被換掉,就設 `state_replaced` fault 並結束這個 tick。命令處理器換掉狀態時,命令回傳錯誤並設 fault。事件消費者換掉暫存副本時,整批事件失敗。建世界與 adopt 時的 `begin_tick` 換掉狀態,回傳錯誤。
   - `with_extension` 的回呼換上帶有任何借出標記的狀態時,立即 fault。`adopt` 本身拒絕帶借出 extension 的狀態,背景熱更新與 asset 重新載入也包含在內。
   - 打包時,被參照的 resource 先排入佇列,再從各自的根掃描:參照的位置與深度都不影響結果。每組覆寫欄位各掃一次。
+- Codex 第十五輪審查後的修正:
+  - **破壞性**:`WorldRuntime` 的 `state` 欄位不再公開。讀取改用 `WorldRuntime::state()`;修改用 `WorldRuntime::edit_state(arg, fn)`(函式指標加 `'static` 參數,不能捕捉另一個狀態),或包裝方法 `spawn`、`despawn`、`apply_structure`、`set_position`、`extension_mut`、`with_extension`(後者只交出 extension 的值)。`RuntimeState` 沒有公開建構子,也不是 `Clone`,所以引擎外拿不到第二個 `&mut RuntimeState` 或自有的狀態,無法把一個 runtime 的狀態換成另一個的。`RuntimeState` 文件上的 `compile_fail` 範例(`mem::swap` 欄位、在 `edit_state` 裡捕捉另一個 runtime、`clone`)由 doctest 確認無法編譯。
+  - 第十一到十四輪為了偵測「callback 換掉整個狀態」加的機制(狀態 identity、`state_replaced` fault、`incomplete`、`halted`、命令與事件消費者的替換檢查、`adopt`/checkpoint/step 的借出檢查)隨之移除:它們只防範已無法寫出的程式碼。保留:借出期間拒絕結構變更、despawn hook 裡拒絕結構變更、spawn hook 的過期 handle 檢查。
+  - RTS 外掛:同一批次的 spawn hook despawn 掉另一個新單位時,RTS 不再保留它的 handle,也不發布它的 `rts.produced`。
+  - 打包:走訪呼叫參數改用明確的堆疊,不設深度上限;任何深度的 `$resource` 參照都會被掃到。
 
 ## 未發行(引擎／玩法解耦 M5)
 

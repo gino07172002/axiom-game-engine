@@ -55,15 +55,15 @@ fn normal_package_runs_combo_dodge_enemy_and_actual_imported_clips() {
 #[test]
 fn native_input_edges_move_follow_camera_and_drive_synced_animation_and_audio() {
     let mut r = WorldRuntime::new(idle(), 1, installed_registry()).unwrap();
-    let before = r.state.transforms[r.state.compiled.indices["camera"]].clone();
+    let before = r.state().transforms[r.state().compiled.indices["camera"]].clone();
     let input = ActionMap(BTreeMap::from([("move_x".into(), 1.0)]));
     for _ in 0..20 {
         r.step(&input);
     }
-    let hero = r.state.compiled.indices["hero"];
-    assert!(r.state.transforms[hero].as_ref().unwrap().position[0] > 0.5);
+    let hero = r.state().compiled.indices["hero"];
+    assert!(r.state().transforms[hero].as_ref().unwrap().position[0] > 0.5);
     assert_ne!(
-        r.state.transforms[r.state.compiled.indices["camera"]],
+        r.state().transforms[r.state().compiled.indices["camera"]],
         before
     );
     let attack = ActionMap([("attack".into(), 1.0)].into());
@@ -72,7 +72,7 @@ fn native_input_edges_move_follow_camera_and_drive_synced_animation_and_audio() 
         r.observation().metrics["animation"]["players"]["hero"]["clip"],
         "slash1"
     );
-    let mut source = r.state.compiled.source.clone();
+    let mut source = r.state().compiled.source.clone();
     source.capabilities.insert("save".into(), 1);
     r.reconcile(source, 3).unwrap();
     assert!(r.checkpoint().is_err());
@@ -95,17 +95,17 @@ fn unrelated_reload_preserves_timeline_and_sequence_change_restarts_it() {
     let mut r = WorldRuntime::new(idle(), 1, installed_registry()).unwrap();
     command(&mut r, "attack");
     steps(&mut r, 20);
-    let mut w = r.state.compiled.source.clone();
+    let mut w = r.state().compiled.source.clone();
     w.title = "Edited label".into();
     r.reconcile(w, 2).unwrap();
     steps(&mut r, 1);
-    assert_eq!(r.system::<ActionSystem>().unwrap().sim.tick, r.state.tick);
+    assert_eq!(r.system::<ActionSystem>().unwrap().sim.tick, r.state().tick);
     assert_eq!(r.observation().metrics["action"]["hero"]["elapsed"], 21);
     assert_eq!(
         r.observation().metrics["animation"]["players"]["hero"]["clip"],
         "slash1"
     );
-    let mut w = r.state.compiled.source.clone();
+    let mut w = r.state().compiled.source.clone();
     w.resources.get_mut("action.abilities").unwrap()["abilities"]["slash2"]["cost"] = json!(14);
     r.reconcile(w, 3).unwrap();
     assert_eq!(
@@ -180,7 +180,7 @@ fn replacing_asset_and_fixed_frame_batches_preserve_simulation_results() {
         a.observation().metrics["action"],
         b.observation().metrics["action"]
     );
-    let mut w = a.state.compiled.source.clone();
+    let mut w = a.state().compiled.source.clone();
     let lib = w.resources.get_mut("animation.library").unwrap();
     lib["assets"]["alternate"] = lib["assets"]["sentinel"].clone();
     w.entity_mut("hero")
@@ -227,7 +227,7 @@ fn add_decks(w: &mut World, ramp: bool) {
 }
 
 fn position(r: &WorldRuntime, id: &str) -> [f32; 3] {
-    r.state.transforms[r.state.compiled.indices[id]]
+    r.state().transforms[r.state().compiled.indices[id]]
         .as_ref()
         .unwrap()
         .position
@@ -252,18 +252,20 @@ fn walk_x(r: &mut WorldRuntime, ticks: u32) {
 fn move_suppression_stops_action_walking_and_dodge_travel_until_cleared() {
     let mut r = WorldRuntime::new(idle(), 1, installed_registry()).unwrap();
     let start = position(&r, "hero");
-    r.state
-        .set_control_suppressed("hero", ControlFlags::MOVE, true)
-        .unwrap();
+    r.edit_state((), |s, ()| {
+        s.set_control_suppressed("hero", ControlFlags::MOVE, true)
+    })
+    .unwrap();
     walk_x(&mut r, 2);
     assert_eq!(position(&r, "hero"), start);
     command(&mut r, "dodge");
     walk_x(&mut r, 2);
     assert_eq!(position(&r, "hero"), start);
     assert_eq!(r.observation().metrics["action"]["stats"]["rolls"], 1);
-    r.state
-        .set_control_suppressed("hero", ControlFlags::MOVE, false)
-        .unwrap();
+    r.edit_state((), |s, ()| {
+        s.set_control_suppressed("hero", ControlFlags::MOVE, false)
+    })
+    .unwrap();
     steps(&mut r, 1);
     assert_ne!(position(&r, "hero"), start);
 }
@@ -282,9 +284,10 @@ fn targeting_suppression_prevents_and_drops_action_lock() {
     let lock = |r: &WorldRuntime| r.observation().metrics["action"]["target"].clone();
     command(&mut r, "lock");
     assert_eq!(lock(&r)["id"], "enemy/guard");
-    r.state
-        .set_control_suppressed("enemy/guard", ControlFlags::TARGETABLE, true)
-        .unwrap();
+    r.edit_state((), |s, ()| {
+        s.set_control_suppressed("enemy/guard", ControlFlags::TARGETABLE, true)
+    })
+    .unwrap();
     steps(&mut r, 1);
     assert!(lock(&r).is_null());
     command(&mut r, "lock");
@@ -292,9 +295,10 @@ fn targeting_suppression_prevents_and_drops_action_lock() {
     let input = ActionMap([("lock".into(), 1.0)].into());
     r.step(&input);
     assert!(lock(&r).is_null());
-    r.state
-        .set_control_suppressed("enemy/guard", ControlFlags::TARGETABLE, false)
-        .unwrap();
+    r.edit_state((), |s, ()| {
+        s.set_control_suppressed("enemy/guard", ControlFlags::TARGETABLE, false)
+    })
+    .unwrap();
     command(&mut r, "lock");
     assert_eq!(lock(&r)["id"], "enemy/guard");
 }
@@ -302,21 +306,23 @@ fn targeting_suppression_prevents_and_drops_action_lock() {
 #[test]
 fn look_at_suppression_preserves_the_action_heros_facing_while_walking() {
     let mut r = WorldRuntime::new(idle(), 1, installed_registry()).unwrap();
-    let hero = r.state.compiled.indices["hero"];
-    let start = r.state.transforms[hero].clone().unwrap();
-    r.state
-        .set_control_suppressed("hero", ControlFlags::LOOK_AT, true)
-        .unwrap();
+    let hero = r.state().compiled.indices["hero"];
+    let start = r.state().transforms[hero].clone().unwrap();
+    r.edit_state((), |s, ()| {
+        s.set_control_suppressed("hero", ControlFlags::LOOK_AT, true)
+    })
+    .unwrap();
     walk_x(&mut r, 2);
-    let walking = r.state.transforms[hero].as_ref().unwrap();
+    let walking = r.state().transforms[hero].as_ref().unwrap();
     assert_ne!(walking.position, start.position);
     assert_eq!(walking.rotation, start.rotation);
-    r.state
-        .set_control_suppressed("hero", ControlFlags::LOOK_AT, false)
-        .unwrap();
+    r.edit_state((), |s, ()| {
+        s.set_control_suppressed("hero", ControlFlags::LOOK_AT, false)
+    })
+    .unwrap();
     walk_x(&mut r, 1);
     assert_ne!(
-        r.state.transforms[hero].as_ref().unwrap().rotation,
+        r.state().transforms[hero].as_ref().unwrap().rotation,
         start.rotation
     );
 }
@@ -359,7 +365,7 @@ fn orbit_clamps_on_both_decks_and_recovers_only_on_fixed_steps() {
         command(&mut r, "lock");
         assert_eq!(position(&r, "camera"), recovering);
 
-        let mut edited = r.state.compiled.source.clone();
+        let mut edited = r.state().compiled.source.clone();
         edited.title = "Orbit reload".into();
         r.reconcile(edited, 2).unwrap();
         assert_eq!(position(&r, "camera"), recovering);
@@ -396,7 +402,7 @@ fn orbit_pitch_and_zoom_transfer_and_legacy_camera_keeps_its_bits() {
         position(&legacy, "camera").map(f32::to_bits),
         [0.0_f32, 3.2, 7.5].map(f32::to_bits)
     );
-    let camera = legacy.state.transforms[legacy.state.compiled.indices["camera"]]
+    let camera = legacy.state().transforms[legacy.state().compiled.indices["camera"]]
         .as_ref()
         .unwrap();
     let eye = glam::Vec3::new(0.0, 3.2, 7.5);
@@ -430,7 +436,7 @@ fn orbit_pitch_and_zoom_transfer_and_legacy_camera_keeps_its_bits() {
     assert!((camera_metric(&runtime, "pitch") - 0.65).abs() < 1e-5);
     assert!((camera_metric(&runtime, "distance") - 4.95).abs() < 1e-5);
     let before = position(&runtime, "camera");
-    let mut edited = runtime.state.compiled.source.clone();
+    let mut edited = runtime.state().compiled.source.clone();
     edited.title = "Reloaded orbit".into();
     runtime.reconcile(edited, 2).unwrap();
     assert_eq!(position(&runtime, "camera"), before);
@@ -574,7 +580,7 @@ fn spatial_spawn_uses_the_nearest_clear_exit_and_elevation_survives_reload() {
     let p = position(&r, "hero");
     assert!((-0.471..=-0.47).contains(&p[0]), "{p:?}");
     assert_eq!([p[1], p[2]], [4.0, 0.0]);
-    let mut w = r.state.compiled.source.clone();
+    let mut w = r.state().compiled.source.clone();
     w.title = "Updated".into();
     r.reconcile(w, 2).unwrap();
     assert_eq!(position(&r, "hero"), p);
@@ -712,8 +718,8 @@ fn m3a_scene_switch_moves_hero_to_nearest_safe_point_and_updates_the_frame() {
 
     r.set_active_scenes(Some(&["court".into(), "blocked".into()]));
 
-    assert_eq!(r.state.active_scene_flags(), [true, true]);
-    assert!(r.state.compiled.enabled[r.state.compiled.indices["court/walls"]]);
+    assert_eq!(r.state().active_scene_flags(), [true, true]);
+    assert!(r.state().compiled.enabled[r.state().compiled.indices["court/walls"]]);
     assert!(r.render_frame().instances.len() > instances);
     // Collision follows a scene switch at the next fixed step.
     steps(&mut r, 1);
@@ -739,17 +745,22 @@ fn runtime_state_scene_switch_matches_the_host_and_remaps_on_reload() {
         String::from("unknown-scene"),
         ids[1].clone(),
     ];
-    assert_eq!(service.state.active_scene_flags(), [true, false]);
+    assert_eq!(service.state().active_scene_flags(), [true, false]);
 
-    service.state.set_active_scenes(Some(&ids)).unwrap();
+    service
+        .edit_state((ids,), |s, (ids,)| s.set_active_scenes(Some(&ids)))
+        .unwrap();
     host.set_active_scenes(Some(&invalid));
-    assert_eq!(service.state.active_scene_flags(), [false, true]);
+    assert_eq!(service.state().active_scene_flags(), [false, true]);
     assert_eq!(
-        service.state.active_scene_flags(),
-        host.state.active_scene_flags()
+        service.state().active_scene_flags(),
+        host.state().active_scene_flags()
     );
-    assert_eq!(service.state.compiled.enabled, host.state.compiled.enabled);
-    assert!(service.state.compiled.enabled[service.state.compiled.indices["court/walls"]]);
+    assert_eq!(
+        service.state().compiled.enabled,
+        host.state().compiled.enabled
+    );
+    assert!(service.state().compiled.enabled[service.state().compiled.indices["court/walls"]]);
     assert_eq!(position(&service, "hero"), [0.0; 3]);
     assert!(service.observation().metrics["action"]["placement_blocked"].is_null());
     for r in [&mut service, &mut host] {
@@ -760,8 +771,8 @@ fn runtime_state_scene_switch_matches_the_host_and_remaps_on_reload() {
 
     w.scenes.reverse();
     service.reconcile(w, 2).unwrap();
-    assert_eq!(service.state.active_scene_flags(), [true, false]);
-    assert!(service.state.compiled.enabled[service.state.compiled.indices["court/walls"]]);
+    assert_eq!(service.state().active_scene_flags(), [true, false]);
+    assert!(service.state().compiled.enabled[service.state().compiled.indices["court/walls"]]);
 }
 
 fn unplaceable_wall_scene() -> World {
@@ -813,8 +824,8 @@ fn m3a_blocked_scene_command_updates_visibility_collision_camera_and_observe() {
 
     assert_eq!(reply["gameplay"]["variables"]["switches"], 1);
     assert_eq!(reply["gameplay"]["active_scenes"], json!(["blocked"]));
-    assert_eq!(r.state.active_scene_flags(), [false, true]);
-    assert!(r.state.compiled.enabled[r.state.compiled.indices["court/walls"]]);
+    assert_eq!(r.state().active_scene_flags(), [false, true]);
+    assert!(r.state().compiled.enabled[r.state().compiled.indices["court/walls"]]);
     assert!(r.render_frame().instances.len() > instances);
     // Collision follows a scene switch at the next fixed step.
     steps(&mut r, 1);
@@ -897,7 +908,7 @@ fn m3a_title_reload_keeps_blocked_scene_and_hero_position() {
 
     assert_eq!(r.observation().rev, 2);
     assert_eq!(r.observation().activation, "applied");
-    assert_eq!(r.state.active_scene_flags(), [false, true]);
+    assert_eq!(r.state().active_scene_flags(), [false, true]);
     assert_eq!(position(&r, "hero"), hero);
     assert_eq!(position(&r, "camera"), camera);
     assert_eq!(
@@ -927,7 +938,7 @@ fn m3a_scene_override_keeps_its_floor_when_scenes_are_reordered_on_reload() {
     w.scenes[0].entities.retain(|id| id != "court/floor");
     w.entities.retain(|e| e.id != "court/floor");
     let mut r = WorldRuntime::new(w.clone(), 1, installed_registry()).unwrap();
-    assert!(r.state.gameplay.is_none());
+    assert!(r.state().gameplay.is_none());
     r.set_active_scenes(Some(&["court".into(), "lower".into()]));
     steps(&mut r, 1);
     assert_eq!(position(&r, "hero"), [0.0, 0.0, 0.0]);
@@ -936,11 +947,11 @@ fn m3a_scene_override_keeps_its_floor_when_scenes_are_reordered_on_reload() {
     w.scenes.swap(1, 2);
     r.reconcile(w, 2).unwrap();
     assert_eq!(position(&r, "hero"), [0.0, 0.0, 0.0]);
-    assert!(r.state.compiled.enabled[r.state.compiled.indices["deck/lower"]]);
-    assert!(!r.state.compiled.enabled[r.state.compiled.indices["deck/upper"]]);
+    assert!(r.state().compiled.enabled[r.state().compiled.indices["deck/lower"]]);
+    assert!(!r.state().compiled.enabled[r.state().compiled.indices["deck/upper"]]);
     assert_eq!(r.render_frame().instances.len(), instances);
     steps(&mut r, 1);
-    assert_eq!(r.state.active_scene_flags(), vec![true, false, true]);
+    assert_eq!(r.state().active_scene_flags(), vec![true, false, true]);
     assert_eq!(position(&r, "hero"), [0.0, 0.0, 0.0]);
     r.assert_valid().unwrap();
 }
@@ -967,7 +978,7 @@ fn legacy_planar_fixture_preserves_serialization_motion_and_unclamped_camera() {
     w.resources.get_mut("action.session").unwrap()["obstacles"] =
         json!([{"min":[0.5,-1],"max":[0.6,1]},{"min":[-1,0.4],"max":[1,0.5]}]);
     let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
-    let mut reference = Simulation::new(&r.state.compiled).unwrap();
+    let mut reference = Simulation::new(&r.state().compiled).unwrap();
     for _ in 0..40 {
         reference.step(glam::Vec2::X);
         walk_x(&mut r, 1);

@@ -69,7 +69,7 @@ fn steps(r: &mut WorldRuntime, n: usize) {
 
 fn position(r: &WorldRuntime, id: &str) -> Vec3 {
     Vec3::from_array(
-        r.state.transforms[r.state.compiled.indices[id]]
+        r.state().transforms[r.state().compiled.indices[id]]
             .as_ref()
             .unwrap()
             .position,
@@ -149,7 +149,7 @@ fn walks_a_straight_line_brakes_and_reports_arrival() {
     assert_eq!(inspect["state"], "arrived");
     assert_eq!(inspect["speed"], 0.0);
     // Facing: models look along +Z; walking +X turns the yaw to +90 degrees.
-    let t = r.state.transforms[r.state.compiled.indices["bob"]]
+    let t = r.state().transforms[r.state().compiled.indices["bob"]]
         .as_ref()
         .unwrap();
     let forward = glam::Quat::from_array(t.rotation) * Vec3::Z;
@@ -490,7 +490,7 @@ fn editor_path_preview_is_spread_over_frames() {
         json!({"bounds":{"min":[-45,-20],"max":[45,20]}}),
     ));
     steps(&mut r, 1);
-    let slot = r.state.compiled.indices["bob"];
+    let slot = r.state().compiled.indices["bob"];
     let system = r.system::<axiom_runtime::nav_agent::NavSystem>().unwrap();
     let mut calls = 0;
     let route = loop {
@@ -499,7 +499,7 @@ fn editor_path_preview_is_spread_over_frames() {
             calls <= 16,
             "preview never finished (65536 expansions = 16 frames)"
         );
-        if let Some(route) = system.preview_path(&r.state, slot) {
+        if let Some(route) = system.preview_path(r.state(), slot) {
             break route;
         }
         assert!(system.preview_pending());
@@ -508,7 +508,7 @@ fn editor_path_preview_is_spread_over_frames() {
     assert!(!system.preview_pending());
     assert!(route.iter().any(|w| w.x.abs() > 39.0), "{route:?}");
     // Cached: the next call answers at once.
-    assert_eq!(system.preview_path(&r.state, slot).unwrap(), route);
+    assert_eq!(system.preview_path(r.state(), slot).unwrap(), route);
 }
 
 #[test]

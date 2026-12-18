@@ -40,8 +40,8 @@ fn an_external_plugin_registers_schema_system_action_and_runs() {
     assert_eq!(metric(&r)["flashes"], 2);
     assert_eq!(metric(&r)["lit"], json!([]));
     // The engine's own action ran through the call queue: dark beacons are hidden.
-    let slot = r.state.compiled.indices["b1"];
-    assert!(!r.state.compiled.enabled[slot]);
+    let slot = r.state().compiled.indices["b1"];
+    assert!(!r.state().compiled.enabled[slot]);
     // Typed command through the generic runtime command path.
     let reply = r
         .command(&axiom_core::gameplay::RuntimeCommand::Call {
@@ -51,7 +51,7 @@ fn an_external_plugin_registers_schema_system_action_and_runs() {
         })
         .unwrap();
     assert_eq!(reply["result"]["lit"], true);
-    assert!(r.state.compiled.enabled[slot]);
+    assert!(r.state().compiled.enabled[slot]);
     // Argument schema is the registered validator: a bad call is refused before the system.
     assert!(r
         .command(&axiom_core::gameplay::RuntimeCommand::Call {
@@ -94,11 +94,11 @@ fn hot_reload_keeps_live_state_and_applies_the_edit() {
     for _ in 0..4 {
         r.step(&ActionMap::default());
     }
-    let (tick, before) = (r.state.tick, metric(&r));
+    let (tick, before) = (r.state().tick, metric(&r));
     assert_eq!(before["flashes"], 2, "{before}");
     r.reconcile(world(json!({"period": 2})), 2).unwrap();
     // Same world, new revision: tick, live on/off state and counters carry over.
-    assert_eq!((r.rev, r.state.tick), (2, tick));
+    assert_eq!((r.rev, r.state().tick), (2, tick));
     assert_eq!(metric(&r), before);
     // The new period applies: six ticks toggle each beacon three times (period 3: twice).
     let lit_before = before["lit"].as_array().unwrap().len();
@@ -122,10 +122,10 @@ fn an_invalid_reload_keeps_the_running_world() {
     for _ in 0..3 {
         r.step(&ActionMap::default());
     }
-    let (tick, before) = (r.state.tick, metric(&r));
+    let (tick, before) = (r.state().tick, metric(&r));
     let error = r.reconcile(world(json!({"period": 0})), 2).unwrap_err();
     assert!(format!("{error:#}").contains("period"), "{error:#}");
-    assert_eq!((r.rev, r.state.tick), (1, tick));
+    assert_eq!((r.rev, r.state().tick), (1, tick));
     assert_eq!(metric(&r), before);
     let observed = r.observation();
     assert!(
@@ -134,7 +134,7 @@ fn an_invalid_reload_keeps_the_running_world() {
     );
     // The kept world keeps running.
     r.step(&ActionMap::default());
-    assert_eq!(r.state.tick, tick + 1);
+    assert_eq!(r.state().tick, tick + 1);
 }
 
 /// A plugin whose system refuses to take over from the previous revision (REG-03).
@@ -190,10 +190,10 @@ fn a_plugin_transfer_failure_keeps_the_old_world_with_an_explicit_error() {
     for _ in 0..3 {
         r.step(&ActionMap::default());
     }
-    let (tick, before) = (r.state.tick, metric(&r));
+    let (tick, before) = (r.state().tick, metric(&r));
     let error = r.reconcile(fragile(5), 2).unwrap_err();
     assert!(format!("{error:#}").contains("cannot migrate"), "{error:#}");
-    assert_eq!((r.rev, r.state.tick), (1, tick));
+    assert_eq!((r.rev, r.state().tick), (1, tick));
     assert_eq!(metric(&r), before);
     let reported = r.observation().activation_error.expect("reported");
     assert!(

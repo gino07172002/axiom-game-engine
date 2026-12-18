@@ -170,7 +170,7 @@ fn world(capability: bool) -> World {
 fn hooks_run_in_the_documented_order() {
     let mut r = WorldRuntime::new(world(true), 1, registry()).unwrap();
     assert_eq!(
-        tally(&r.state).log,
+        tally(r.state()).log,
         [
             "a.world_ready",
             "b.world_ready",
@@ -180,10 +180,10 @@ fn hooks_run_in_the_documented_order() {
             "tally.ready"
         ]
     );
-    let built = tally(&r.state).log.len();
+    let built = tally(r.state()).log.len();
     r.step(&ActionMap::default());
     assert_eq!(
-        tally(&r.state).log[built..],
+        tally(r.state()).log[built..],
         [
             "tally.begin",
             "a.begin",
@@ -209,7 +209,7 @@ fn a_world_without_the_capability_has_no_slot_and_the_hooks_see_nothing() {
     w.systems.clear();
     let mut r = WorldRuntime::new(w, 1, registry()).unwrap();
     r.step(&ActionMap::default());
-    assert!(!r.state.has_extension(KEY));
+    assert!(!r.state().has_extension(KEY));
     assert!(!r.observation().metrics.contains_key("test.tally"));
 }
 
@@ -229,9 +229,9 @@ fn hot_reload_moves_the_state_by_the_owner_transfer_hook() {
     for _ in 0..3 {
         r.step(&ActionMap::default());
     }
-    let before = tally(&r.state).resolved;
+    let before = tally(r.state()).resolved;
     r.reconcile(world(true), 2).unwrap();
-    let after = tally(&r.state);
+    let after = tally(r.state());
     assert_eq!(after.reloads, 1);
     // Carried over by the owner. The replacement's systems contributed at its build and
     // again when it was adopted (begin hooks re-run after the transfer); nothing resolved yet.
@@ -245,14 +245,14 @@ fn a_refused_extension_transfer_keeps_the_old_world_with_an_explicit_error() {
     for _ in 0..3 {
         r.step(&ActionMap::default());
     }
-    let (tick, resolved) = (r.state.tick, tally(&r.state).resolved);
+    let (tick, resolved) = (r.state().tick, tally(r.state()).resolved);
     let mut edited = world(true);
     edited.systems.retain(|s| s != "tally.a");
     let error = r.reconcile(edited, 2).unwrap_err();
     assert!(format!("{error:#}").contains("cannot migrate"), "{error:#}");
-    assert_eq!((r.rev, r.state.tick), (1, tick));
-    assert_eq!(tally(&r.state).resolved, resolved);
-    assert_eq!(tally(&r.state).reloads, 0);
+    assert_eq!((r.rev, r.state().tick), (1, tick));
+    assert_eq!(tally(r.state()).resolved, resolved);
+    assert_eq!(tally(r.state()).reloads, 0);
     let reported = r
         .observation()
         .activation_error
@@ -262,7 +262,7 @@ fn a_refused_extension_transfer_keeps_the_old_world_with_an_explicit_error() {
         "{reported}"
     );
     r.step(&ActionMap::default());
-    assert_eq!(r.state.tick, tick + 1);
+    assert_eq!(r.state().tick, tick + 1);
 }
 
 #[test]
@@ -336,7 +336,7 @@ fn a_checkpoint_without_a_saved_extension_entry_is_refused() {
     w.capabilities.insert("count".into(), 1);
     w.capabilities.insert("save".into(), 1);
     let mut r = WorldRuntime::new(w, 1, registry).unwrap();
-    r.state.extension_mut::<Count>("test.count").unwrap().0 = 42;
+    r.extension_mut::<Count>("test.count").unwrap().0 = 42;
     let saved = r.checkpoint().unwrap();
     assert_eq!(saved.extensions["test.count"].state, json!(42));
     let mut broken = saved.clone();
@@ -347,9 +347,9 @@ fn a_checkpoint_without_a_saved_extension_entry_is_refused() {
             && error.contains("does not accept a save without it"),
         "{error}"
     );
-    assert_eq!(r.state.extension::<Count>("test.count").unwrap().0, 42);
+    assert_eq!(r.state().extension::<Count>("test.count").unwrap().0, 42);
     r.restore_checkpoint(&saved).unwrap();
-    assert_eq!(r.state.extension::<Count>("test.count").unwrap().0, 42);
+    assert_eq!(r.state().extension::<Count>("test.count").unwrap().0, 42);
 }
 
 /// An extension whose constructor keeps an entity handle (Codex review round 2): restore and
@@ -390,18 +390,18 @@ fn handles_kept_by_extension_constructors_resolve_after_reload_and_restore() {
         .unwrap();
     w.entities.push(e);
     let mut r = WorldRuntime::new(w.clone(), 1, registry).unwrap();
-    let kept = |r: &WorldRuntime| r.state.extension::<Kept>("test.keep").unwrap().0;
-    assert_eq!(r.state.resolve(kept(&r)), Some(0));
+    let kept = |r: &WorldRuntime| r.state().extension::<Kept>("test.keep").unwrap().0;
+    assert_eq!(r.state().resolve(kept(&r)), Some(0));
     let saved = r.checkpoint().unwrap();
     r.restore_checkpoint(&saved).unwrap();
-    assert_eq!(r.state.resolve(kept(&r)), Some(0), "after restore");
+    assert_eq!(r.state().resolve(kept(&r)), Some(0), "after restore");
     w.title = "edited".into();
     r.reconcile(w, 2).unwrap();
-    assert_eq!(r.state.resolve(kept(&r)), Some(0), "after reload");
+    assert_eq!(r.state().resolve(kept(&r)), Some(0), "after reload");
     let saved = r.checkpoint().unwrap();
     r.restore_checkpoint(&saved).unwrap();
     assert_eq!(
-        r.state.resolve(kept(&r)),
+        r.state().resolve(kept(&r)),
         Some(0),
         "after reload and restore"
     );

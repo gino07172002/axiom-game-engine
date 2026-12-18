@@ -112,7 +112,7 @@ fn normalized_pointer_rays_box_select_and_right_click_use_real_camera() {
 #[test]
 fn production_creates_real_generation_ids_and_survives_data_reload() {
     let mut r = runtime();
-    let initial = r.state.compiled.len();
+    let initial = r.state().compiled.len();
     call(
         &mut r,
         "train",
@@ -122,18 +122,18 @@ fn production_creates_real_generation_ids_and_survives_data_reload() {
         r.step(&ActionMap::default());
     }
     r.assert_valid().unwrap();
-    assert_eq!(r.state.compiled.len(), initial + 1);
-    let slot = r.state.compiled.indices["produced/0/1"];
-    let handle = r.state.ids[slot];
-    let mut w = r.state.compiled.source.clone();
+    assert_eq!(r.state().compiled.len(), initial + 1);
+    let slot = r.state().compiled.indices["produced/0/1"];
+    let handle = r.state().ids[slot];
+    let mut w = r.state().compiled.source.clone();
     w.title = "Hot reload RTS".into();
     r.reconcile(w, 2).unwrap();
     assert_eq!(stats(&r)["stats"]["produced"], 1);
-    let new_slot = r.state.compiled.indices["produced/0/1"];
-    assert_eq!(r.state.ids[new_slot], handle);
-    assert!(r.state.resolve(handle).is_some());
+    let new_slot = r.state().compiled.indices["produced/0/1"];
+    assert_eq!(r.state().ids[new_slot], handle);
+    assert!(r.state().resolve(handle).is_some());
     assert_eq!(
-        axiom_core::health::value(r.state.extension(axiom_core::health::KEY), new_slot).unwrap(),
+        axiom_core::health::value(r.state().extension(axiom_core::health::KEY), new_slot).unwrap(),
         60.0
     );
     assert_eq!(stats(&r)["balance"], json!([260, 300]));
@@ -141,7 +141,7 @@ fn production_creates_real_generation_ids_and_survives_data_reload() {
 #[test]
 fn grid_edit_failure_retains_last_good_running_rts() {
     let mut r = runtime();
-    let mut w = r.state.compiled.source.clone();
+    let mut w = r.state().compiled.source.clone();
     w.resources.get_mut("rts.session").unwrap()["grid"]["blocked"]
         .as_array_mut()
         .unwrap()
@@ -182,12 +182,12 @@ fn attack_and_victory_follow_data_and_normal_group_command() {
     }
     r.assert_valid().unwrap();
     assert_eq!(stats(&r)["victory"], true);
-    let slot = r.state.compiled.indices["base/1"];
+    let slot = r.state().compiled.indices["base/1"];
     assert_eq!(
-        axiom_core::health::value(r.state.extension(axiom_core::health::KEY), slot).unwrap(),
+        axiom_core::health::value(r.state().extension(axiom_core::health::KEY), slot).unwrap(),
         0.0
     );
-    assert!(!r.state.compiled.enabled[slot]);
+    assert!(!r.state().compiled.enabled[slot]);
 }
 #[test]
 fn stress_reports_real_samples_with_all_units_active() {
@@ -215,19 +215,17 @@ fn runtime_spawns_preserve_custom_columns_and_reject_duplicate_ids() {
         .set("test.flag", json!({"enabled":false}))
         .unwrap();
     let mut r = WorldRuntime::new(world, 1, axiom_official::installed_registry()).unwrap();
-    let mut template = r.state.compiled.entities[r.state.compiled.indices["unit/0/0"]].clone();
+    let mut template = r.state().compiled.entities[r.state().compiled.indices["unit/0/0"]].clone();
     template.id = "template".into();
     template.components.get_mut("test.flag").unwrap()["enabled"] = json!(true);
     let handle = r
-        .state
         .spawn(&template, "test-spawn".into(), [-40.5, 0.0, -20.5])
         .unwrap();
-    assert!(r.state.resolve(handle).is_some());
+    assert!(r.state().resolve(handle).is_some());
     assert!(
-        matches!(&r.state.columns["test.flag"].fields["enabled"],Column::Bool(v) if v.last()==Some(&Some(true)))
+        matches!(&r.state().columns["test.flag"].fields["enabled"],Column::Bool(v) if v.last()==Some(&Some(true)))
     );
     assert!(r
-        .state
         .spawn(&template, "test-spawn".into(), [-39.5, 0.0, -20.5])
         .is_err());
 }
@@ -236,7 +234,7 @@ fn runtime_spawns_preserve_custom_columns_and_reject_duplicate_ids() {
 fn rts_hud_is_data_bound_and_buttons_use_shared_capability_commands() {
     let mut r = runtime();
     assert!(
-        r.state
+        r.state()
             .gameplay
             .as_ref()
             .unwrap()
@@ -304,7 +302,7 @@ fn rts_hud_is_data_bound_and_buttons_use_shared_capability_commands() {
     r.command(&command).unwrap();
     assert_eq!(stats(&r)["selected"], 16);
     assert_eq!(
-        r.state.gameplay.as_ref().unwrap().observation()["bindings"]["value/selected"],
+        r.state().gameplay.as_ref().unwrap().observation()["bindings"]["value/selected"],
         "16"
     );
 }
@@ -340,14 +338,14 @@ fn a_despawned_produced_unit_stays_gone_across_a_reload() {
     for _ in 0..120 {
         r.step(&ActionMap::default());
     }
-    let slot = r.state.compiled.indices["produced/0/1"];
-    let handle = r.state.ids[slot];
+    let slot = r.state().compiled.indices["produced/0/1"];
+    let handle = r.state().ids[slot];
     // A plain entity (no RTS components) takes the ID later.
-    let mut template = r.state.compiled.entities[slot].clone();
+    let mut template = r.state().compiled.entities[slot].clone();
     template
         .components
         .retain(|name, _| name == "core.transform");
-    r.state.despawn(handle).unwrap();
+    r.despawn(handle).unwrap();
     r.step(&ActionMap::default());
     let unit = |r: &WorldRuntime| {
         let rts = r.system::<axiom_plugin_rts::RtsSystem>().unwrap();
@@ -360,22 +358,21 @@ fn a_despawned_produced_unit_stays_gone_across_a_reload() {
     assert_eq!(unit(&r), Some(0.0));
     // Another entity takes the ID: the simulation does not move it.
     let reused = r
-        .state
         .spawn(&template, "produced/0/1".into(), [30.0, 0.0, 30.0])
         .unwrap();
     for _ in 0..10 {
         r.step(&ActionMap::default());
     }
-    let at = r.state.resolve(reused).unwrap();
+    let at = r.state().resolve(reused).unwrap();
     assert_eq!(
-        r.state.transforms[at].as_ref().unwrap().position,
+        r.state().transforms[at].as_ref().unwrap().position,
         [30.0, 0.0, 30.0]
     );
-    r.state.despawn(reused).unwrap();
-    let mut w = r.state.compiled.source.clone();
+    r.despawn(reused).unwrap();
+    let mut w = r.state().compiled.source.clone();
     w.title = "Hot reload RTS".into();
     r.reconcile(w, 2).unwrap();
-    assert!(!r.state.compiled.indices.contains_key("produced/0/1"));
+    assert!(!r.state().compiled.indices.contains_key("produced/0/1"));
     assert_eq!(unit(&r), Some(0.0));
 }
 
@@ -417,9 +414,9 @@ fn a_despawned_unit_leaves_the_selection() {
     }
     call(&mut r, "select", json!({"ids":["produced/0/1","unit/0/0"]}));
     assert_eq!(stats(&r)["selected"], 2);
-    let slot = r.state.compiled.indices["produced/0/1"];
-    let handle = r.state.ids[slot];
-    r.state.despawn(handle).unwrap();
+    let slot = r.state().compiled.indices["produced/0/1"];
+    let handle = r.state().ids[slot];
+    r.despawn(handle).unwrap();
     r.step(&ActionMap::default());
     assert_eq!(stats(&r)["selected"], 1);
     call(&mut r, "move", json!({"destination":[10.0,10.0]}));
@@ -482,13 +479,13 @@ fn a_despawn_in_the_tick_another_unit_finishes_training_is_noticed() {
     let mut second = None;
     for _ in 0..400 {
         probe.step(&ActionMap::default());
-        if probe.state.compiled.indices.contains_key("produced/0/2") {
-            second = Some(probe.state.tick);
+        if probe.state().compiled.indices.contains_key("produced/0/2") {
+            second = Some(probe.state().tick);
             break;
         }
     }
     let second = second.expect("the second worker is trained");
-    assert!(probe.state.compiled.indices.contains_key("produced/0/1"));
+    assert!(probe.state().compiled.indices.contains_key("produced/0/1"));
     let mut r = host();
     call(
         &mut r,
@@ -498,14 +495,14 @@ fn a_despawn_in_the_tick_another_unit_finishes_training_is_noticed() {
     // `step` advances `state.tick` before the systems run: the step that produced the
     // second worker ran its systems at tick `second`.
     SWAP_AT.store(second, std::sync::atomic::Ordering::SeqCst);
-    while r.state.tick < second + 5 {
+    while r.state().tick < second + 5 {
         r.step(&ActionMap::default());
     }
     SWAP_AT.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
-    assert!(r.state.compiled.indices.contains_key("produced/0/2"));
-    let at = r.state.compiled.indices["produced/0/1"];
+    assert!(r.state().compiled.indices.contains_key("produced/0/2"));
+    let at = r.state().compiled.indices["produced/0/1"];
     assert_eq!(
-        r.state.transforms[at].as_ref().unwrap().position,
+        r.state().transforms[at].as_ref().unwrap().position,
         [30.0, 0.0, 30.0]
     );
     let rts = r.system::<axiom_plugin_rts::RtsSystem>().unwrap();
@@ -552,11 +549,11 @@ fn a_despawned_loaded_worker_keeps_resources_conserved() {
         }
     }
     assert!(loaded, "the worker picked up minerals");
-    let slot = r.state.compiled.indices["produced/0/1"];
-    r.state.despawn(r.state.ids[slot]).unwrap();
+    let slot = r.state().compiled.indices["produced/0/1"];
+    r.despawn(r.state().ids[slot]).unwrap();
     r.step(&ActionMap::default());
     r.assert_valid().unwrap();
-    let mut w = r.state.compiled.source.clone();
+    let mut w = r.state().compiled.source.clone();
     w.title = "Hot reload RTS".into();
     r.reconcile(w, 2).unwrap();
     r.assert_valid().unwrap();
@@ -566,7 +563,21 @@ fn a_despawned_loaded_worker_keeps_resources_conserved() {
 /// structural batch (the plugin no longer copies the whole state to stage them).
 #[test]
 fn units_finished_in_the_same_tick_appear_together() {
-    // A second base of the player's faction (the demo world has one per faction).
+    let mut r = two_bases(axiom_official::installed_registry());
+    let before = r.state().live_entities();
+    for _ in 0..400 {
+        r.step(&ActionMap::default());
+        if r.state().live_entities() > before {
+            break;
+        }
+    }
+    assert_eq!(r.state().live_entities(), before + 2);
+    assert!(r.state().events.fault.is_none());
+}
+
+/// The demo world with a second base of the player's faction, both training a worker: the
+/// two units finish in the same tick (`produced/0/1` and `produced/0/2`).
+fn two_bases(registry: axiom_runtime::world::RuntimeRegistry) -> WorldRuntime {
     let mut w = axiom_rts::content::demo_world(64).unwrap();
     let mut second = w
         .entities
@@ -577,7 +588,7 @@ fn units_finished_in_the_same_tick_appear_together() {
     second.id = "base/0b".into();
     second.components.get_mut("core.transform").unwrap()["position"] = json!([-29.5, 0.0, 14.5]);
     w.entities.push(second);
-    let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
+    let mut r = WorldRuntime::new(w, 1, registry).unwrap();
     for building in ["base/0", "base/0b"] {
         call(
             &mut r,
@@ -585,13 +596,77 @@ fn units_finished_in_the_same_tick_appear_together() {
             json!({"building":building,"recipe":"worker","count":1}),
         );
     }
-    let before = r.state.live_entities();
+    r
+}
+/// From the spawn hook of the first produced unit: despawns the second (placed in the same
+/// batch, so already visible).
+fn despawn_second_hook(state: &mut axiom_runtime::world::RuntimeState, slot: usize) {
+    if state.compiled.entities[slot].id != "produced/0/1" {
+        return;
+    }
+    if let Some(&second) = state.compiled.indices.get("produced/0/2") {
+        state.despawn(state.ids[second]).unwrap();
+    }
+}
+/// Codex review round 15: a produced unit that a spawn hook despawns in its own batch is
+/// dead in the simulation (it is tracked by the handle the batch returned) and does not come
+/// back on a reload.
+#[test]
+fn a_unit_despawned_by_a_hook_in_its_own_batch_is_dead() {
+    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
+    let mut registry = axiom_official::installed_registry();
+    let mut hook = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
+    hook.spawned = Some(despawn_second_hook);
+    registry.extension("zz.despawn_second", hook);
+    let mut r = two_bases(registry);
     for _ in 0..400 {
         r.step(&ActionMap::default());
-        if r.state.live_entities() > before {
+        if r.state().compiled.indices.contains_key("produced/0/1") {
             break;
         }
     }
-    assert_eq!(r.state.live_entities(), before + 2);
-    assert!(r.state.events.fault.is_none());
+    assert!(r.state().compiled.indices.contains_key("produced/0/1"));
+    assert!(!r.state().compiled.indices.contains_key("produced/0/2"));
+    let health = |r: &WorldRuntime, id: &str| {
+        let rts = r.system::<axiom_plugin_rts::RtsSystem>().unwrap();
+        rts.sim.units.iter().find(|u| u.id == id).map(|u| u.health)
+    };
+    assert_eq!(health(&r, "produced/0/2"), Some(0.0));
+    assert!(health(&r, "produced/0/1").unwrap() > 0.0);
+    // `rts.produced` is not checked here: the demo world declares no event contracts, so no
+    // event is recorded (the filter is verified by reading).
+    let mut w = r.state().compiled.source.clone();
+    w.title = "Hot reload RTS".into();
+    r.reconcile(w, 2).unwrap();
+    assert!(!r.state().compiled.indices.contains_key("produced/0/2"));
+}
+/// Codex review round 15: the units of one tick appear all together or not at all (one
+/// structural batch): with the second ID taken, the first unit is not placed either.
+#[test]
+fn units_of_one_tick_are_placed_all_or_nothing() {
+    let mut r = two_bases(axiom_official::installed_registry());
+    let mut squatter = r.state().compiled.entities[r.state().compiled.indices["base/0"]].clone();
+    squatter
+        .components
+        .retain(|name, _| name == "core.transform");
+    r.spawn(&squatter, "produced/0/2".into(), [40.0, 0.0, 40.0])
+        .unwrap();
+    let before = r.state().live_entities();
+    let mut refused = false;
+    for _ in 0..400 {
+        r.step(&ActionMap::default());
+        let rts = r.system::<axiom_plugin_rts::RtsSystem>().unwrap();
+        if rts
+            .sim
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("runtime_spawn_failed"))
+        {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "the batch is refused");
+    assert_eq!(r.state().live_entities(), before);
+    assert!(!r.state().compiled.indices.contains_key("produced/0/1"));
 }

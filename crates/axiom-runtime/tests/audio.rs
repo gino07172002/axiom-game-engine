@@ -160,9 +160,11 @@ fn attenuation_and_panning_follow_the_listener() {
     let v = right["voice"].as_u64().unwrap() as usize;
     assert!(close(sys.voices()[v].right, 0.2) && sys.voices()[v].looping);
     // Turning the listener around swaps the ears.
-    let ear = r.state.compiled.indices["ear"];
-    r.state.transforms[ear].as_mut().unwrap().rotation =
-        glam::Quat::from_rotation_y(std::f32::consts::PI).to_array();
+    let ear = r.state().compiled.indices["ear"];
+    r.edit_state(ear, |s, ear| {
+        s.transforms[ear].as_mut().unwrap().rotation =
+            glam::Quat::from_rotation_y(std::f32::consts::PI).to_array()
+    });
     steps(&mut r, 1);
     assert!(close(f(&inspect(&mut r, "right")["pan"]), -1.0));
 }
@@ -271,8 +273,10 @@ fn voice_budget_steals_by_priority_then_distance_deterministically() {
     let slot = voiced(&mut a, 20);
     // The listener moves to the far end: near sources lose their voices (steals) and voices
     // still held keep their slots.
-    let ear = a.state.compiled.indices["ear"];
-    a.state.transforms[ear].as_mut().unwrap().position = [n as f32, 0.0, 0.0];
+    let ear = a.state().compiled.indices["ear"];
+    a.edit_state((ear, n), |s, (ear, n)| {
+        s.transforms[ear].as_mut().unwrap().position = [n as f32, 0.0, 0.0]
+    });
     steps(&mut a, 1);
     let s = summary(&a);
     assert_eq!(s["steals"], 8);
@@ -282,8 +286,10 @@ fn voice_budget_steals_by_priority_then_distance_deterministically() {
     // Same input, same result (the clip cache size is process-wide; leave it out).
     let mut b = runtime(w);
     steps(&mut b, 1);
-    let ear = b.state.compiled.indices["ear"];
-    b.state.transforms[ear].as_mut().unwrap().position = [n as f32, 0.0, 0.0];
+    let ear = b.state().compiled.indices["ear"];
+    b.edit_state((ear, n), |s, (ear, n)| {
+        s.transforms[ear].as_mut().unwrap().position = [n as f32, 0.0, 0.0]
+    });
     steps(&mut b, 1);
     let strip = |mut v: Value| {
         v.as_object_mut().unwrap().remove("clips");
@@ -554,8 +560,8 @@ fn checkpoint_restores_audio_and_refuses_runtime_spawns() {
     assert_eq!(inspect(&mut r, "s"), before);
     steps(&mut r, 12);
     assert_eq!(inspect(&mut r, "s"), later);
-    let template = r.state.compiled.entities[r.state.compiled.indices["s"]].clone();
-    r.state.spawn(&template, "s/2".into(), [0.0; 3]).unwrap();
+    let template = r.state().compiled.entities[r.state().compiled.indices["s"]].clone();
+    r.spawn(&template, "s/2".into(), [0.0; 3]).unwrap();
     steps(&mut r, 1);
     let s = summary(&r);
     assert!(s["halted"].as_str().unwrap().contains("s/2"), "{s}");

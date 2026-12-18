@@ -734,14 +734,18 @@ impl RuntimeSystem for RtsSystem {
                             }
                         })
                         .collect::<Vec<_>>();
-                    state.apply_structure(&ops).map(drop)
+                    state.apply_structure(&ops)
                 });
             match result {
-                Ok(()) => {
-                    self.track(state, produced.iter().cloned());
-                    // Another system may have despawned one of ours earlier this tick.
+                Ok(handles) => {
+                    // The handles the batch returned: a spawn hook may already have despawned
+                    // one of them (and its ID may name another entity now).
+                    for (id, handle) in produced.iter().zip(handles.into_iter().flatten()) {
+                        self.handles.insert(id.clone(), handle);
+                    }
+                    // Another system or hook may have despawned one of ours this tick.
                     self.forget_despawned(state);
-                    for id in &produced {
+                    for id in produced.iter().filter(|id| !self.gone.contains(*id)) {
                         state.events.publish(
                             "rts.simulate",
                             "rts.produced",
@@ -755,6 +759,7 @@ impl RuntimeSystem for RtsSystem {
                     }
                 }
                 Err(e) => {
+                    // Nothing was placed (the batch is validated as a whole).
                     if let Some(previous) = production_backup {
                         self.sim = previous;
                     }
@@ -1261,7 +1266,7 @@ mod template_tests {
                 .unwrap()
                 .world;
             let runtime = WorldRuntime::new(world, 1, registry.clone()).unwrap();
-            let state = &runtime.state;
+            let state = runtime.state();
             let sim = &runtime.system::<RtsSystem>().unwrap().sim;
             let batch = compile_templates(state, sim)
                 .unwrap()

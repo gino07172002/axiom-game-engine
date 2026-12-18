@@ -30,9 +30,11 @@ fn lab() -> WorldRuntime {
 }
 
 fn queue(r: &mut WorldRuntime, entity: &str, clip: &str) {
-    r.state
-        .play_animation(entity, clip, PlayOptions::default())
-        .unwrap();
+    let ids = (entity.to_owned(), clip.to_owned());
+    r.edit_state(ids, |s, (entity, clip)| {
+        s.play_animation(&entity, &clip, PlayOptions::default())
+    })
+    .unwrap();
 }
 
 fn clip(r: &WorldRuntime, id: &str) -> String {
@@ -46,10 +48,11 @@ fn clip(r: &WorldRuntime, id: &str) -> String {
 fn play_animation_starts_the_clip_within_the_step() {
     let mut r = lab();
     assert_eq!(clip(&r, "face"), "pulse");
-    assert!(r.state.animation_clips("face").unwrap()["pulse_cubic"] > 0.0);
-    r.state
-        .play_animation("face", "pulse_cubic", PlayOptions::default())
-        .unwrap();
+    assert!(r.state().animation_clips("face").unwrap()["pulse_cubic"] > 0.0);
+    r.edit_state((), |s, ()| {
+        s.play_animation("face", "pulse_cubic", PlayOptions::default())
+    })
+    .unwrap();
     r.step(&ActionMap::default());
     assert_eq!(clip(&r, "face"), "pulse_cubic");
 }
@@ -57,15 +60,18 @@ fn play_animation_starts_the_clip_within_the_step() {
 #[test]
 fn a_later_request_for_the_same_entity_replaces_the_pending_one() {
     let mut r = lab();
-    r.state
-        .play_animation("face", "pulse_cubic", PlayOptions::default())
-        .unwrap();
-    r.state
-        .play_animation("face", "pulse", PlayOptions::default())
-        .unwrap();
-    r.state
-        .play_animation("face2", "pulse_cubic", PlayOptions::default())
-        .unwrap();
+    r.edit_state((), |s, ()| {
+        s.play_animation("face", "pulse_cubic", PlayOptions::default())
+    })
+    .unwrap();
+    r.edit_state((), |s, ()| {
+        s.play_animation("face", "pulse", PlayOptions::default())
+    })
+    .unwrap();
+    r.edit_state((), |s, ()| {
+        s.play_animation("face2", "pulse_cubic", PlayOptions::default())
+    })
+    .unwrap();
     r.step(&ActionMap::default());
     assert_eq!(clip(&r, "face"), "pulse");
     assert_eq!(clip(&r, "face2"), "pulse_cubic");
@@ -83,23 +89,25 @@ fn cancel_animation_play_leaves_other_requests_and_active_playback_intact() {
         fade_seconds: 0.25,
         ..PlayOptions::default()
     };
-    r.state
-        .play_animation("face", "pulse_cubic", first)
-        .unwrap();
-    r.state
-        .play_animation("face2", "pulse_cubic", second)
-        .unwrap();
+    r.edit_state((first,), |s, (first,)| {
+        s.play_animation("face", "pulse_cubic", first)
+    })
+    .unwrap();
+    r.edit_state((second,), |s, (second,)| {
+        s.play_animation("face2", "pulse_cubic", second)
+    })
+    .unwrap();
     assert_eq!(
-        r.state.pending_animation_plays().collect::<Vec<_>>(),
+        r.state().pending_animation_plays().collect::<Vec<_>>(),
         [
             ("face", "pulse_cubic", first),
             ("face2", "pulse_cubic", second)
         ]
     );
-    assert!(r.state.cancel_animation_play("face"));
-    assert!(!r.state.cancel_animation_play("face"));
+    assert!(r.edit_state((), |s, ()| s.cancel_animation_play("face")));
+    assert!(!r.edit_state((), |s, ()| s.cancel_animation_play("face")));
     assert_eq!(
-        r.state.pending_animation_plays().collect::<Vec<_>>(),
+        r.state().pending_animation_plays().collect::<Vec<_>>(),
         [("face2", "pulse_cubic", second)]
     );
     r.step(&ActionMap::default());
@@ -111,7 +119,14 @@ fn cancel_animation_play_leaves_other_requests_and_active_playback_intact() {
 fn play_animation_rejects_unknown_targets_and_invalid_options() {
     let mut r = lab();
     let error = |r: &mut WorldRuntime, entity: &str, clip: &str, o: PlayOptions| {
-        format!("{:#}", r.state.play_animation(entity, clip, o).unwrap_err())
+        format!(
+            "{:#}",
+            r.edit_state(
+                (entity.to_owned(), clip.to_owned(), o),
+                |s, (entity, clip, o)| s.play_animation(&entity, &clip, o)
+            )
+            .unwrap_err()
+        )
     };
     let ok = PlayOptions::default();
     assert!(error(&mut r, "camera/main", "pulse", ok).contains("not an active animation.player"));
@@ -137,8 +152,8 @@ fn play_animation_rejects_unknown_targets_and_invalid_options() {
     // Nothing was queued by the failed requests.
     r.step(&ActionMap::default());
     assert_eq!(clip(&r, "face"), "pulse");
-    assert!(r.state.animation_clips("nobody").is_none());
-    assert!(!r.state.animation_finished("face"));
+    assert!(r.state().animation_clips("nobody").is_none());
+    assert!(!r.state().animation_finished("face"));
 }
 
 #[test]
@@ -191,18 +206,17 @@ fn audio_cues_list_and_emit_prepared_sounds_at_the_current_tick() {
         axiom_official::installed_registry(),
     )
     .unwrap();
-    assert_eq!(r.state.audio_cues().collect::<Vec<_>>(), ["chime", "pop"]);
+    assert_eq!(r.state().audio_cues().collect::<Vec<_>>(), ["chime", "pop"]);
     r.step(&ActionMap::default());
     let before = r.observation().metrics["audio"]["emitted"]
         .as_u64()
         .unwrap();
     assert!(r
-        .state
-        .emit_audio("typo")
+        .edit_state((), |s, ()| s.emit_audio("typo"))
         .unwrap_err()
         .to_string()
         .contains("typo"));
-    r.state.emit_audio("chime").unwrap();
+    r.edit_state((), |s, ()| s.emit_audio("chime")).unwrap();
     let observation = r.observation();
     assert_eq!(observation.metrics["audio"]["emitted"], before + 1);
     assert_eq!(
@@ -220,8 +234,11 @@ fn audio_cues_can_keep_the_producers_event_tick() {
     )
     .unwrap();
     r.step(&ActionMap::default());
-    assert!(r.state.emit_audio_at("chime", r.state.tick + 1).is_err());
-    r.state.emit_audio_at("chime", 0).unwrap();
+    assert!(r
+        .edit_state((), |s, ()| s.emit_audio_at("chime", s.tick + 1))
+        .is_err());
+    r.edit_state((), |s, ()| s.emit_audio_at("chime", 0))
+        .unwrap();
     let audio = &r.observation().metrics["audio"];
     assert_eq!(audio["recent"][0]["cue"], "chime");
     assert_eq!(audio["recent"][0]["tick"], 0);
@@ -236,13 +253,15 @@ fn call(capability: &str, action: &str, args: Value) -> RuntimeCommand {
 }
 
 fn queue_play(r: &mut WorldRuntime, args: Value) -> Result<()> {
-    r.state.queue_call("animation", "play", args)
+    r.edit_state((args,), |s, (args,)| {
+        s.queue_call("animation", "play", args)
+    })
 }
 
 #[test]
 fn a_queued_animation_action_dispatches_at_the_end_of_the_step() {
     let empty = WorldRuntime::new(World::empty("empty"), 1, RuntimeRegistry::core()).unwrap();
-    assert!(empty.state.gameplay.is_none());
+    assert!(empty.state().gameplay.is_none());
     assert_eq!(
         empty.observation().metrics["queued_calls"],
         json!({"run":0,"failed":0,"dropped":0,"fault":null})
@@ -277,15 +296,17 @@ fn queue_call_rejects_unknown_or_disabled_capabilities_and_unknown_actions() {
     let mut r = lab();
     for capability in ["missing", "camera"] {
         assert!(r
-            .state
-            .queue_call(capability, "override", json!({}))
+            .edit_state((capability,), |s, (capability,)| s.queue_call(
+                capability,
+                "override",
+                json!({})
+            ))
             .unwrap_err()
             .to_string()
             .contains("not enabled"));
     }
     let error = r
-        .state
-        .queue_call("animation", "missing", json!({}))
+        .edit_state((), |s, ()| s.queue_call("animation", "missing", json!({})))
         .unwrap_err();
     assert!(format!("{error:#}").contains("animation.missing"));
     r.step(&ActionMap::default());
@@ -481,89 +502,96 @@ fn checkpoint_rejects_pending_calls_and_succeeds_after_the_step() {
 fn entities_tagged_yields_the_matching_entity_ids_from_a_package() {
     let r = WorldRuntime::new(package("adv"), 1, axiom_official::installed_registry()).unwrap();
     assert_eq!(
-        r.state.entities_tagged("character").collect::<Vec<_>>(),
+        r.state().entities_tagged("character").collect::<Vec<_>>(),
         ["character/cen", "character/luo"]
     );
     assert_eq!(
-        r.state.entities_tagged("investigate").collect::<Vec<_>>(),
+        r.state().entities_tagged("investigate").collect::<Vec<_>>(),
         ["workbench"]
     );
-    assert_eq!(r.state.entities_tagged("missing").next(), None);
+    assert_eq!(r.state().entities_tagged("missing").next(), None);
 }
 
 #[test]
 fn scene_service_rejects_an_unknown_id_without_changing_state() {
     let mut r = lab();
-    let visible = r.state.compiled.enabled.clone();
-    let scenes = r.state.active_scene_flags();
+    let visible = r.state().compiled.enabled.clone();
+    let scenes = r.state().active_scene_flags();
     assert!(r
-        .state
-        .set_active_scenes(Some(&["missing-scene".into()]))
+        .edit_state((), |s, ()| s
+            .set_active_scenes(Some(&["missing-scene".into()])))
         .unwrap_err()
         .to_string()
         .contains("missing-scene"));
-    assert!(r.state.scene_active_override.is_none());
-    assert_eq!(r.state.active_scene_flags(), scenes);
-    assert_eq!(r.state.compiled.enabled, visible);
+    assert!(r.state().scene_active_override.is_none());
+    assert_eq!(r.state().active_scene_flags(), scenes);
+    assert_eq!(r.state().compiled.enabled, visible);
 }
 
 #[test]
 fn entity_services_reject_an_unknown_id_without_changing_state() {
     let mut r = lab();
-    let visible = r.state.compiled.enabled.clone();
+    let visible = r.state().compiled.enabled.clone();
     assert!(r
-        .state
-        .set_entity_enabled("missing-entity", false)
+        .edit_state((), |s, ()| s.set_entity_enabled("missing-entity", false))
         .unwrap_err()
         .to_string()
         .contains("missing-entity"));
     assert!(r
-        .state
-        .set_control_suppressed("missing-entity", ControlFlags::MOVE, true)
+        .edit_state((), |s, ()| s.set_control_suppressed(
+            "missing-entity",
+            ControlFlags::MOVE,
+            true
+        ))
         .unwrap_err()
         .to_string()
         .contains("missing-entity"));
     assert!(!r.set_entity_hidden("missing-entity", true));
     assert_eq!(
-        r.state.control_suppressed("missing-entity"),
+        r.state().control_suppressed("missing-entity"),
         ControlFlags::empty()
     );
-    assert_eq!(r.state.compiled.enabled, visible);
+    assert_eq!(r.state().compiled.enabled, visible);
 }
 
 #[test]
 fn set_entity_enabled_hides_and_restores_a_rendered_entity() {
     let mut r = lab();
     let visible = r.render_frame().meshes.len();
-    r.state.set_entity_enabled("face", false).unwrap();
-    assert!(!r.state.compiled.enabled[r.state.compiled.indices["face"]]);
+    r.edit_state((), |s, ()| s.set_entity_enabled("face", false))
+        .unwrap();
+    assert!(!r.state().compiled.enabled[r.state().compiled.indices["face"]]);
     assert!(r.render_frame().meshes.len() < visible);
-    r.state.set_entity_enabled("face", true).unwrap();
-    assert!(r.state.compiled.enabled[r.state.compiled.indices["face"]]);
+    r.edit_state((), |s, ()| s.set_entity_enabled("face", true))
+        .unwrap();
+    assert!(r.state().compiled.enabled[r.state().compiled.indices["face"]]);
     assert_eq!(r.render_frame().meshes.len(), visible);
 }
 
 #[test]
 fn control_suppression_hot_reload_follows_ids_and_observation_lists_nonzero_bits() {
     let mut r = lab();
-    let before = r.state.compiled.indices["face"];
-    r.state
-        .set_control_suppressed("face", ControlFlags::MOVE | ControlFlags::LOOK_AT, true)
-        .unwrap();
-    r.state
-        .set_control_suppressed("face", ControlFlags::MOVE, false)
-        .unwrap();
-    r.state
-        .set_control_suppressed("face2", ControlFlags::TARGETABLE, true)
-        .unwrap();
+    let before = r.state().compiled.indices["face"];
+    r.edit_state((), |s, ()| {
+        s.set_control_suppressed("face", ControlFlags::MOVE | ControlFlags::LOOK_AT, true)
+    })
+    .unwrap();
+    r.edit_state((), |s, ()| {
+        s.set_control_suppressed("face", ControlFlags::MOVE, false)
+    })
+    .unwrap();
+    r.edit_state((), |s, ()| {
+        s.set_control_suppressed("face2", ControlFlags::TARGETABLE, true)
+    })
+    .unwrap();
     let mut edited = world();
     edited.entities.reverse();
     r.reconcile(edited, 2).unwrap();
-    let after = r.state.compiled.indices["face"];
+    let after = r.state().compiled.indices["face"];
     assert_ne!(before, after);
-    assert_eq!(r.state.control_suppressed("face"), ControlFlags::LOOK_AT);
+    assert_eq!(r.state().control_suppressed("face"), ControlFlags::LOOK_AT);
     assert_eq!(
-        r.state.control_suppressed("face2"),
+        r.state().control_suppressed("face2"),
         ControlFlags::TARGETABLE
     );
     assert_eq!(
@@ -579,13 +607,16 @@ fn control_suppression_round_trips_through_checkpoint_json() {
     let savable = || WorldRuntime::new(w.clone(), 1, axiom_official::installed_registry()).unwrap();
     let mut r = savable();
     let flags = ControlFlags::MOVE | ControlFlags::GROUND_IK;
-    r.state.set_control_suppressed("face", flags, true).unwrap();
+    r.edit_state((flags,), |s, (flags,)| {
+        s.set_control_suppressed("face", flags, true)
+    })
+    .unwrap();
     let saved = serde_json::to_value(r.checkpoint().unwrap()).unwrap();
     let mut restored = savable();
     restored
         .restore_checkpoint(&serde_json::from_value(saved).unwrap())
         .unwrap();
-    assert_eq!(restored.state.control_suppressed("face"), flags);
+    assert_eq!(restored.state().control_suppressed("face"), flags);
 }
 
 #[test]
@@ -593,9 +624,10 @@ fn a_legacy_checkpoint_without_control_suppression_clears_it() {
     let mut w = world();
     w.capabilities.insert("save".into(), 1);
     let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
-    r.state
-        .set_control_suppressed("face", ControlFlags::MOVE, true)
-        .unwrap();
+    r.edit_state((), |s, ()| {
+        s.set_control_suppressed("face", ControlFlags::MOVE, true)
+    })
+    .unwrap();
     let mut saved = serde_json::to_value(r.checkpoint().unwrap()).unwrap();
     saved
         .as_object_mut()
@@ -604,7 +636,7 @@ fn a_legacy_checkpoint_without_control_suppression_clears_it() {
         .unwrap();
     r.restore_checkpoint(&serde_json::from_value(saved).unwrap())
         .unwrap();
-    assert_eq!(r.state.control_suppressed("face"), ControlFlags::empty());
+    assert_eq!(r.state().control_suppressed("face"), ControlFlags::empty());
     assert!(!r.observation().metrics.contains_key("control_suppressed"));
 }
 

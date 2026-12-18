@@ -449,3 +449,23 @@ P1-9(spawn 後再 despawn 留下的空 slot 讓世界不能存檔)屬於 SAVE-02
 反向檢查:8 個全部 KILLED。`r14halt` 第一次 SURVIVED:換上的是帶借出標記的狀態,`incomplete()` 本身就成立。補了換上完整狀態的情況後 KILLED。`r14rts` 第一次 SURVIVED:沒有任何測試在同一 tick 產出兩個單位。新增 `rts_runtime.rs::units_finished_in_the_same_tick_appear_together`(玩家陣營兩座基地)後 KILLED。
 
 完整 gate:fmt、clippy 乾淨,**1435 / 0 / 7**(`target/engine-sep/review/test-r14.log`;刪除 3 個情境已不可能的測試,新增 3 個);依賴邊界三組 exit 0;外部外掛 fixture 10/10。
+
+第十五輪審查(`713ee4c`,`target/engine-sep/review/codex-15.md`):4 個 P0、5 個 P1。四個 P0 都是同一類:callback 用 `mem::swap` 把手上的狀態和另一個 runtime 的完整狀態交換。另一個 runtime 是透過公開欄位 `WorldRuntime.state` 拿到的。第十一到十四輪每輪都在新的時機點補偵測,這輪由使用者決定從來源關掉(「改成私有,徹底關掉」)。
+
+- **設計**:交換需要同時持有兩個 `&mut RuntimeState`。callback 只拿到自己那一個;hook 是函式指標,system 是 `'static`,都無法捕捉另一個。欄位改成 `pub(crate)` 後,外部只剩 `state()`(唯讀)與 `edit_state(arg, fn)`:`fn` 是函式指標,`arg` 必須是 `'static`,所以拿不到另一個狀態。`RuntimeState` 沒有公開建構子、`Clone` 或 `Default`,所以外部也拿不到自有的狀態可以 `mem::replace`。這三點由 `RuntimeState` 文件上的三個 `compile_fail` doctest 確認,另有一個正常編譯的對照範例。
+- **移除偵測層**:identity、`state_replaced`、`incomplete`、`halted`、命令的 `single` 包裝、事件消費者的替換檢查、`adopt`/step/checkpoint 的借出檢查。這些只防範已無法寫出的程式碼。第十五輪曾對其中幾個時機點做反向檢查:事件派送前、命令派送前、淡入/朝向前與最後一個 `begin_tick` 的檢查 SURVIVED(前三者無法從測試觸發,最後一個是多餘的),也就是說這些檢查本來就沒有測試保護。保留的有實際觸發途徑:借出期間拒絕結構變更、despawn hook 拒絕結構變更、spawn hook 的過期 handle 檢查。
+- **刪除的測試**(情境已無法寫出):相對 `713ee4c` 共 9 個:`with_extension` 裡還原快照的三個、借出狀態換入的兩個(`a_state_with_a_lent_extension_is_refused_everywhere`、`a_loan_that_puts_in_place_a_state_with_another_loan_faults`,含 helper `swap_in_a_lent_state`)、spawn/despawn hook 裡還原的兩個、tick 中換狀態的 `a_loan_mismatch_during_a_tick_stops_the_tick`(`Replacer`/`Needs`)、命令處理器的 `a_command_handler_that_replaces_the_state_faults`(`Swapper`)。這輪先前新增、尚未提交的 `no_callback_runs_after_a_replacement_in_any_tick_phase` 與 crate 內的 `adopt_refuses_a_state_with_a_lent_extension` 也一併拿掉。
+- **呼叫端**:測試、範例、CLI 外掛測試與外部外掛 fixture 改用 `state()`、包裝方法與 `edit_state`。原本直接改欄位的測試(`tick`、`transforms`、`columns`、`revision`、`compiled.enabled`)改在 `edit_state` 裡改。直接呼叫 `InteractSystem::step` 的測試改用一個小 helper。
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| P0 ×4 | callback 用 `mem::swap` 換上另一個 runtime 的狀態:半套用批次流出、fault 後渲染 panic、命令繼續派送、`ready` hook 換掉 adopt 的版本(既有) | 欄位私有,修改只經 `edit_state`(函式指標)與包裝方法 | `world.rs` `RuntimeState` 的 3 個 `compile_fail` doctest |
+| P1 | 同批次 spawn hook despawn 另一個新單位,RTS 仍保留它(`713ee4c` 造成) | 記下 handle 後先 `forget_despawned`,只對還在的單位發布 `rts.produced` | `rts_runtime.rs::a_unit_despawned_by_a_hook_in_its_own_batch_is_dead`。展示世界沒有事件 contract,所以事件的過濾只靠讀碼確認 |
+| P1 | 深度 33 的 `$resource` 參照漏掃(既有) | 明確堆疊,不設深度上限 | `packaging.rs` wraps `[28, 32, 33, 200]` |
+| P1 | 打包 fixture 繞過套件驗證(既有測試缺口) | fixture 改成有效內容並經過 `compile`;新增註冊 `core.forward` 的 `Forwarder` 外掛 | 同上 |
+| P1 | reload 與 tick 測試沒涵蓋修正提到的入口(`713ee4c` 測試缺口) | 對應的檢查已隨偵測層移除,情境改由編譯期擋下 | (同 P0) |
+| P1 | RTS 測試沒驗證批次的全有或全無(`713ee4c` 測試缺口) | — | `rts_runtime.rs::units_of_one_tick_are_placed_all_or_nothing`(第二個產出位置被佔用,整批拒絕) |
+
+反向檢查:4 個全部 KILLED:欄位改回 `pub`(第一個 `compile_fail` doctest 失敗)、走訪加上 64 步上限(`game_file_lists_only_the_plugins_the_content_uses`)、RTS 不忘記被 despawn 的 handle(`a_unit_despawned_by_a_hook_in_its_own_batch_is_dead`)、RTS 只 spawn 批次第一個(三個 RTS 測試)。測試數 1432 比第十四輪少 3:刪除 9 個情境已無法寫出的 `#[test]`,新增 2 個 RTS 測試與 4 個 doctest(打包測試是改寫既有的)。
+
+完整 gate:fmt、clippy 乾淨,**1432 / 0 / 7**(`target/engine-sep/review/test-r15.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。

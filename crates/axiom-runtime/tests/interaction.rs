@@ -3,7 +3,18 @@
 //! checkpoints, authoring errors and the axiom-town port.
 use axiom_core::{gameplay::RuntimeCommand, ContentPackage, World};
 use axiom_official::installed_registry;
+use axiom_runtime::interact::InteractSystem;
+use axiom_runtime::world::RuntimeSystem;
 use axiom_runtime::{ActionMap, WorldRuntime};
+
+/// Advances the tick and steps `system` alone on `r`'s state.
+fn tick(r: &mut WorldRuntime, system: InteractSystem, input: &ActionMap) -> InteractSystem {
+    r.edit_state((system, input.clone()), |s, (mut system, input)| {
+        s.tick += 1;
+        system.step(s, &input);
+        system
+    })
+}
 use serde_json::{json, Value};
 
 /// Targets and interactors on an empty plane. Event `talk` (payload interactor + target)
@@ -123,7 +134,7 @@ fn key_press_uses_the_focus_and_reaches_rules_and_bindings() {
     press(&mut r, "use");
     assert_eq!(var(&r, "talks"), 1);
     // Out of range: no focus, pressing does nothing.
-    r.state.set_position("hero", [5.0, 0.0, 0.0]);
+    r.set_position("hero", [5.0, 0.0, 0.0]);
     step(&mut r);
     assert!(focus(&r, "hero").is_null());
     press(&mut r, "interact");
@@ -188,28 +199,28 @@ fn range_uses_world_pivots_and_exit_margin_holds_focus() {
         mover("hero", [12.2, 0.0, 0.0], &["player"]),
     ])));
     // The door is a child of base: world pivot (10,0,0).
-    let mut w = r.state.compiled.source.clone();
+    let mut w = r.state().compiled.source.clone();
     w.relations.push(
         serde_json::from_value(json!({"kind":"parent","source":"door","target":"base"})).unwrap(),
     );
     r = runtime(w);
     step(&mut r);
     assert!(focus(&r, "hero").is_null(), "2.2 m > range 2");
-    r.state.set_position("hero", [11.9, 0.0, 0.0]);
+    r.set_position("hero", [11.9, 0.0, 0.0]);
     step(&mut r);
     assert_eq!(focus(&r, "hero"), "door");
     // Inside range + margin the focus holds; beyond it, it is lost; re-entering needs range.
-    r.state.set_position("hero", [12.4, 0.0, 0.0]);
+    r.set_position("hero", [12.4, 0.0, 0.0]);
     step(&mut r);
     assert_eq!(focus(&r, "hero"), "door");
-    r.state.set_position("hero", [12.6, 0.0, 0.0]);
+    r.set_position("hero", [12.6, 0.0, 0.0]);
     step(&mut r);
     assert!(focus(&r, "hero").is_null());
-    r.state.set_position("hero", [12.3, 0.0, 0.0]);
+    r.set_position("hero", [12.3, 0.0, 0.0]);
     step(&mut r);
     assert!(focus(&r, "hero").is_null());
     // Distance is 3D: the same XZ spot two floors up is out of range.
-    r.state.set_position("hero", [11.0, 6.0, 0.0]);
+    r.set_position("hero", [11.0, 6.0, 0.0]);
     step(&mut r);
     assert!(focus(&r, "hero").is_null());
 }
@@ -229,9 +240,11 @@ fn view_angle_requires_the_interactor_to_face_the_target() {
     assert_eq!(focus(&r, "hero"), "sign");
     // view_angle 90 = within +-45 degrees: turned 180 (behind) or 60 degrees away, no focus.
     let set_yaw = |r: &mut WorldRuntime, degrees: f32| {
-        let slot = r.state.compiled.indices["hero"];
-        r.state.transforms[slot].as_mut().unwrap().rotation =
-            glam::Quat::from_rotation_y(degrees.to_radians()).to_array();
+        let slot = r.state().compiled.indices["hero"];
+        let rotation = glam::Quat::from_rotation_y(degrees.to_radians()).to_array();
+        r.edit_state((slot, rotation), |s, (slot, rotation)| {
+            s.transforms[slot].as_mut().unwrap().rotation = rotation
+        });
     };
     set_yaw(&mut r, 180.0);
     step(&mut r);
@@ -272,7 +285,7 @@ fn selection_is_priority_then_distance_then_facing_then_authored_order() {
         "priority beats distance"
     );
     // Same priority: nearer wins.
-    let mut w = r.state.compiled.source.clone();
+    let mut w = r.state().compiled.source.clone();
     w.entities[0].components.get_mut("interact.target").unwrap()["priority"] = json!(0);
     r.reconcile(w, 2).unwrap();
     step(&mut r);
@@ -348,7 +361,7 @@ fn cooldown_once_disabled_and_inactive_targets_are_not_focused() {
     for _ in 0..57 {
         step(&mut r);
     }
-    assert_eq!(r.state.tick, 61);
+    assert_eq!(r.state().tick, 61);
     assert!(focus(&r, "hero").is_null());
     step(&mut r);
     assert_eq!(focus(&r, "hero"), "well");
@@ -454,7 +467,7 @@ fn interact_use_reports_recoverable_errors_and_dispatches_bindings() {
         call(&mut r, "use", json!({"who":"hero"})).unwrap_err()
     );
     assert!(error.contains("interactor and target"), "{error}");
-    r.state.set_position("hero", [5.0, 0.0, 0.0]);
+    r.set_position("hero", [5.0, 0.0, 0.0]);
     step(&mut r);
     let error = format!("{:#}", call(&mut r, "use", json!({})).unwrap_err());
     assert!(error.contains("no target in range"), "{error}");
@@ -486,13 +499,13 @@ fn prompt_binding_follows_the_local_focus_and_locale() {
     step(&mut r);
     // Catalog key with {key}; literal text with the [KEY] prefix; the default prompt; no key.
     assert_eq!(prompt(&r), "Talk to E now");
-    r.state.set_position("hero", [7.0, 0.0, 0.0]);
+    r.set_position("hero", [7.0, 0.0, 0.0]);
     step(&mut r);
     assert_eq!(prompt(&r), "[E] Read the sign");
-    r.state.set_position("hero", [13.0, 0.0, 0.0]);
+    r.set_position("hero", [13.0, 0.0, 0.0]);
     step(&mut r);
     assert_eq!(prompt(&r), "[F] Interact");
-    r.state.set_position("hero", [19.0, 0.0, 0.0]);
+    r.set_position("hero", [19.0, 0.0, 0.0]);
     step(&mut r);
     assert_eq!(prompt(&r), "Say hello");
     r.command(&RuntimeCommand::Locale {
@@ -500,13 +513,13 @@ fn prompt_binding_follows_the_local_focus_and_locale() {
     })
     .unwrap();
     assert_eq!(prompt(&r), "打招呼");
-    r.state.set_position("hero", [1.0, 0.0, 0.0]);
+    r.set_position("hero", [1.0, 0.0, 0.0]);
     step(&mut r);
     assert_eq!(prompt(&r), "按 E 交談");
-    r.state.set_position("hero", [30.0, 0.0, 0.0]);
+    r.set_position("hero", [30.0, 0.0, 0.0]);
     step(&mut r);
     assert_eq!(prompt(&r), "");
-    assert!(r.state.gameplay.as_ref().unwrap().prompt.is_none());
+    assert!(r.state().gameplay.as_ref().unwrap().prompt.is_none());
 }
 
 #[test]
@@ -590,14 +603,12 @@ fn checkpoints_restore_focus_and_spawned_targets_halt_explicitly() {
     );
     // A spawned interactor becomes a candidate; a spawned target halts.
     step(&mut r);
-    let hero = r.state.compiled.entities[r.state.compiled.indices["hero"]].clone();
-    r.state
-        .spawn(&hero, "hero/2".into(), [0.0, 0.0, 0.5])
-        .unwrap();
+    let hero = r.state().compiled.entities[r.state().compiled.indices["hero"]].clone();
+    r.spawn(&hero, "hero/2".into(), [0.0, 0.0, 0.5]).unwrap();
     step(&mut r);
     assert_eq!(summary(&r)["focus"]["hero/2"], "npc");
-    let npc = r.state.compiled.entities[r.state.compiled.indices["npc"]].clone();
-    r.state.spawn(&npc, "npc/2".into(), [0.0; 3]).unwrap();
+    let npc = r.state().compiled.entities[r.state().compiled.indices["npc"]].clone();
+    r.spawn(&npc, "npc/2".into(), [0.0; 3]).unwrap();
     step(&mut r);
     let halted = summary(&r)["halted"].as_str().unwrap().to_owned();
     assert!(
@@ -656,8 +667,8 @@ fn pair_budget_fails_explicitly_at_build_and_on_spawn() {
     let mut r = runtime(world(Value::Array(entities.clone())));
     step(&mut r);
     assert_eq!(summary(&r)["pairs"], 16384);
-    let p = r.state.compiled.entities[r.state.compiled.indices["p/0"]].clone();
-    r.state.spawn(&p, "p/64".into(), [0.0; 3]).unwrap();
+    let p = r.state().compiled.entities[r.state().compiled.indices["p/0"]].clone();
+    r.spawn(&p, "p/64".into(), [0.0; 3]).unwrap();
     step(&mut r);
     let halted = summary(&r)["halted"].as_str().unwrap().to_owned();
     assert!(halted.contains("candidate budget exceeded"), "{halted}");
@@ -736,9 +747,11 @@ fn talk_walk(world: World) -> (Vec<(u64, String)>, Vec<[f32; 3]>, Value) {
             let mut input = ActionMap::default();
             input.0.insert("move_x".into(), x);
             input.0.insert("move_z".into(), z);
-            input.0.insert("interact".into(), (r.state.tick % 2) as f32);
+            input
+                .0
+                .insert("interact".into(), (r.state().tick % 2) as f32);
             r.step(&input);
-            let g = r.state.gameplay.as_ref().unwrap();
+            let g = r.state().gameplay.as_ref().unwrap();
             for t in g.trace.iter().filter(|t| t.seq > seen) {
                 if t.kind == "node" {
                     nodes.push((t.tick, t.id.clone()));
@@ -747,7 +760,7 @@ fn talk_walk(world: World) -> (Vec<(u64, String)>, Vec<[f32; 3]>, Value) {
             seen = g.trace.back().map_or(seen, |t| t.seq);
             for id in ["hero", "npc/lumi", "npc/rin"] {
                 poses.push(
-                    r.state.transforms[r.state.compiled.indices[id]]
+                    r.state().transforms[r.state().compiled.indices[id]]
                         .as_ref()
                         .unwrap()
                         .position,
@@ -804,32 +817,25 @@ fn review_regressions_reload_disable_halt_prompt_and_routed_input() {
     let mut r = runtime(w.clone());
     step(&mut r);
     assert_eq!(prompt(&r), "[E] Interact");
-    let npc = r.state.compiled.entities[r.state.compiled.indices["npc"]].clone();
-    r.state
-        .spawn(&npc, "npc/2".into(), [9.0, 0.0, 0.0])
-        .unwrap();
+    let npc = r.state().compiled.entities[r.state().compiled.indices["npc"]].clone();
+    r.spawn(&npc, "npc/2".into(), [9.0, 0.0, 0.0]).unwrap();
     step(&mut r);
     assert_eq!(prompt(&r), "");
     // Input routed away while the key is held: coming back with it still held is no press.
     let mut r = runtime(w);
-    let mut system = axiom_runtime::interact::InteractSystem::new(&r.state).unwrap();
+    let mut system = InteractSystem::new(r.state()).unwrap();
     let mut held = ActionMap::default();
     held.0.insert("interact".into(), 1.0);
-    r.state.tick += 1;
-    system.step(&mut r.state, &ActionMap::default());
+    system = tick(&mut r, system, &ActionMap::default());
     system.input_lost();
-    r.state.tick += 1;
-    system.step(&mut r.state, &ActionMap::default());
-    r.state.tick += 1;
-    system.step(&mut r.state, &held);
+    system = tick(&mut r, system, &ActionMap::default());
+    system = tick(&mut r, system, &held);
     assert_eq!(
         var(&r, "talks"),
         0,
         "held key after routing back is not a press"
     );
-    r.state.tick += 1;
-    system.step(&mut r.state, &ActionMap::default());
-    r.state.tick += 1;
-    system.step(&mut r.state, &held);
+    system = tick(&mut r, system, &ActionMap::default());
+    tick(&mut r, system, &held);
     assert_eq!(var(&r, "talks"), 1);
 }

@@ -89,8 +89,8 @@ fn enter_and_exit_fire_in_order_and_reach_rules_and_bindings() {
     assert_eq!(summary(&r)["occupied"], 0);
     // Both movers enter both zones in one step: zones in authored order, occupants in
     // authored order.
-    r.state.set_position("hero", [0.2, 0.0, 0.0]);
-    r.state.set_position("ally", [0.3, 0.0, 0.0]);
+    r.set_position("hero", [0.2, 0.0, 0.0]);
+    r.set_position("ally", [0.3, 0.0, 0.0]);
     step(&mut r);
     let s = summary(&r);
     assert_eq!(s["inside"]["gate/a"], json!(["hero", "ally"]), "{s}");
@@ -99,10 +99,10 @@ fn enter_and_exit_fire_in_order_and_reach_rules_and_bindings() {
     assert_eq!(var(&r, "last"), "ally");
     // Only hero leaves gate/a while ally enters nothing new; then ally leaves both and
     // hero is still in gate/b: per zone, exits come before enters.
-    r.state.set_position("hero", [1.2, 0.0, 0.0]);
+    r.set_position("hero", [1.2, 0.0, 0.0]);
     step(&mut r);
-    r.state.set_position("ally", [9.0, 0.0, 0.0]);
-    r.state.set_position("hero", [0.0, 0.0, 0.0]);
+    r.set_position("ally", [9.0, 0.0, 0.0]);
+    r.set_position("hero", [0.0, 0.0, 0.0]);
     step(&mut r);
     let s = |k: &str, z: &str, e: &str| [k.to_owned(), z.to_owned(), e.to_owned()];
     assert_eq!(
@@ -183,10 +183,10 @@ fn once_emits_one_enter_and_one_exit_but_keeps_tracking() {
         mover("hero", [5.0, 0.0, 0.0], &["player"]),
     ])));
     for _ in 0..3 {
-        r.state.set_position("hero", [0.0; 3]);
+        r.set_position("hero", [0.0; 3]);
         step(&mut r);
         assert_eq!(summary(&r)["inside"]["once"], json!(["hero"]));
-        r.state.set_position("hero", [5.0, 0.0, 0.0]);
+        r.set_position("hero", [5.0, 0.0, 0.0]);
         step(&mut r);
         assert!(summary(&r)["inside"].get("once").is_none());
     }
@@ -209,16 +209,16 @@ fn exit_margin_adds_hysteresis_and_disabled_zones_freeze() {
     ])));
     step(&mut r);
     assert_eq!(summary(&r)["occupied"], 0, "1.2 > radius: not entered");
-    r.state.set_position("hero", [0.9, 0.0, 0.0]);
+    r.set_position("hero", [0.9, 0.0, 0.0]);
     step(&mut r);
-    r.state.set_position("hero", [1.4, 0.0, 0.0]);
+    r.set_position("hero", [1.4, 0.0, 0.0]);
     step(&mut r);
     assert_eq!(
         summary(&r)["inside"]["zone"],
         json!(["hero"]),
         "inside the margin"
     );
-    r.state.set_position("hero", [1.6, 0.0, 0.0]);
+    r.set_position("hero", [1.6, 0.0, 0.0]);
     step(&mut r);
     assert_eq!(summary(&r)["occupied"], 0);
     assert_eq!((var(&r, "ins"), var(&r, "outs")), (json!(1), json!(1)));
@@ -250,13 +250,15 @@ fn zones_and_occupants_follow_parent_transforms() {
     // World pivot (10,0,-1.5) lies along the zone's long axis (world Z), 1.5 m from center.
     assert_eq!(summary(&r)["inside"]["rig/zone"], json!(["cart/rider"]));
     // Moving the parent of the rider moves it out (world X offset 1 > half 0.5).
-    r.state.set_position("cart", [1.0, 0.0, 0.0]);
+    r.set_position("cart", [1.0, 0.0, 0.0]);
     step(&mut r);
     assert_eq!(summary(&r)["occupied"], 0);
     // Rotating the zone's parent back to identity: the long axis becomes world X again.
-    r.state.set_position("cart", [0.0, 0.0, 0.0]);
-    let slot = r.state.compiled.indices["rig"];
-    r.state.transforms[slot].as_mut().unwrap().rotation = [0.0, 0.0, 0.0, 1.0];
+    r.set_position("cart", [0.0, 0.0, 0.0]);
+    let slot = r.state().compiled.indices["rig"];
+    r.edit_state(slot, |s, slot| {
+        s.transforms[slot].as_mut().unwrap().rotation = [0.0, 0.0, 0.0, 1.0]
+    });
     step(&mut r);
     assert_eq!(
         summary(&r)["occupied"],
@@ -318,7 +320,7 @@ fn zone_pair_and_event_budgets_fail_explicitly() {
     let mut r = runtime(world(Value::Array(entities)));
     step(&mut r);
     for i in 0..65 {
-        r.state.set_position(&format!("m/{i}"), [0.0; 3]);
+        r.set_position(&format!("m/{i}"), [0.0; 3]);
     }
     step(&mut r);
     let s = summary(&r);
@@ -351,7 +353,7 @@ fn once_zone_counts_many_simultaneous_enters_as_one_event() {
     let mut r = runtime(world(Value::Array(entities)));
     step(&mut r);
     for i in 0..65 {
-        r.state.set_position(&format!("m/{i}"), [0.0; 3]);
+        r.set_position(&format!("m/{i}"), [0.0; 3]);
     }
     step(&mut r);
     let s = summary(&r);
@@ -359,7 +361,7 @@ fn once_zone_counts_many_simultaneous_enters_as_one_event() {
     assert_eq!(var(&r, "ins"), 1);
     assert_eq!(s["emitted"], 1);
     for i in 0..65 {
-        r.state.set_position(&format!("m/{i}"), [5.0, 0.0, 0.0]);
+        r.set_position(&format!("m/{i}"), [5.0, 0.0, 0.0]);
     }
     step(&mut r);
     assert!(summary(&r)["halted"].is_null());
@@ -381,7 +383,7 @@ fn rotated_box_keeps_an_occupant_in_the_grown_corner_of_another_cell() {
     ])));
     step(&mut r);
     assert_eq!(summary(&r)["inside"]["z"], json!(["hero"]));
-    r.state.set_position("hero", [4.9, 0.0, 0.0]);
+    r.set_position("hero", [4.9, 0.0, 0.0]);
     step(&mut r);
     assert_eq!(
         summary(&r)["inside"]["z"],
@@ -389,7 +391,7 @@ fn rotated_box_keeps_an_occupant_in_the_grown_corner_of_another_cell() {
         "within the margin"
     );
     assert_eq!(var(&r, "outs"), 0);
-    r.state.set_position("hero", [5.2, 0.0, 0.0]);
+    r.set_position("hero", [5.2, 0.0, 0.0]);
     step(&mut r);
     assert_eq!(summary(&r)["occupied"], 0);
     assert_eq!(var(&r, "outs"), 1);
@@ -403,12 +405,12 @@ fn spawned_zones_halt_and_checkpoints_refuse_explicitly() {
     ])));
     step(&mut r);
     // A runtime spawn of a matching mover becomes a candidate; a spawned zone halts.
-    let template = r.state.compiled.entities[r.state.compiled.indices["hero"]].clone();
-    r.state.spawn(&template, "hero/2".into(), [0.0; 3]).unwrap();
+    let template = r.state().compiled.entities[r.state().compiled.indices["hero"]].clone();
+    r.spawn(&template, "hero/2".into(), [0.0; 3]).unwrap();
     step(&mut r);
     assert_eq!(summary(&r)["inside"]["z"], json!(["hero", "hero/2"]));
-    let template = r.state.compiled.entities[r.state.compiled.indices["z"]].clone();
-    r.state.spawn(&template, "z/2".into(), [0.0; 3]).unwrap();
+    let template = r.state().compiled.entities[r.state().compiled.indices["z"]].clone();
+    r.spawn(&template, "z/2".into(), [0.0; 3]).unwrap();
     step(&mut r);
     assert!(summary(&r)["halted"]
         .as_str()
@@ -444,7 +446,7 @@ fn hot_reload_keeps_occupancy_without_repeating_enter() {
     assert_eq!(summary(&r)["inside"]["z"], json!(["hero"]));
     assert_eq!(var(&r, "ins"), 1);
     // Shrinking the zone below the occupant's distance makes it leave.
-    r.state.set_position("hero", [0.8, 0.0, 0.0]);
+    r.set_position("hero", [0.8, 0.0, 0.0]);
     step(&mut r);
     let mut smaller = edited;
     smaller.entities[0]
@@ -456,7 +458,7 @@ fn hot_reload_keeps_occupancy_without_repeating_enter() {
     assert_eq!(summary(&r)["occupied"], 0);
     assert_eq!(var(&r, "outs"), 1);
     // A filter edit that no longer matches the occupant makes it leave, named correctly.
-    r.state.set_position("hero", [0.0; 3]);
+    r.set_position("hero", [0.0; 3]);
     step(&mut r);
     assert_eq!(var(&r, "ins"), 2);
     let mut retagged = smaller;
@@ -539,10 +541,10 @@ fn walk(world: World) -> Vec<(u64, &'static str, Value)> {
             r.step(&input);
             let now = (var(&r, "at_bench"), var(&r, "at_clip"));
             if now.0 != last.0 {
-                out.push((r.state.tick, "at_bench", now.0.clone()));
+                out.push((r.state().tick, "at_bench", now.0.clone()));
             }
             if now.1 != last.1 {
-                out.push((r.state.tick, "at_clip", now.1.clone()));
+                out.push((r.state().tick, "at_clip", now.1.clone()));
             }
             last = now;
         }
@@ -622,18 +624,19 @@ fn grid_query_matches_a_brute_force_reference() {
     let mut r = runtime(w);
     for _ in 0..240 {
         step(&mut r);
-        if !r.state.tick.is_multiple_of(8) {
+        if !r.state().tick.is_multiple_of(8) {
             continue;
         }
         let system = r.system::<axiom_runtime::trigger::TriggerSystem>().unwrap();
         for (id, center, rotation, sphere, size) in &zones {
             let mut expected = vec![];
-            for (slot, e) in r.state.compiled.entities.iter().enumerate() {
+            for (slot, e) in r.state().compiled.entities.iter().enumerate() {
                 if !e.tags.iter().any(|t| t == "player") {
                     continue;
                 }
-                let d = glam::Vec3::from_array(r.state.transforms[slot].as_ref().unwrap().position)
-                    - *center;
+                let d =
+                    glam::Vec3::from_array(r.state().transforms[slot].as_ref().unwrap().position)
+                        - *center;
                 let inside = if *sphere {
                     d.length_squared() <= size * size
                 } else {
@@ -648,7 +651,7 @@ fn grid_query_matches_a_brute_force_reference() {
                 system.occupants(id).unwrap(),
                 expected,
                 "{id} at tick {}",
-                r.state.tick
+                r.state().tick
             );
         }
     }
@@ -675,7 +678,7 @@ fn play_overlay_wireframes_mark_occupied_zones() {
     ])));
     step(&mut r);
     let system = r.system::<axiom_runtime::trigger::TriggerSystem>().unwrap();
-    let lines = system.wireframes(&r.state);
+    let lines = system.wireframes(r.state());
     // Sphere: 3 circles x 24 segments; box: 12 edges; the disabled zone is not drawn.
     assert_eq!(lines.len(), 72 + 12);
     assert!(lines[..72].iter().all(|(a, b, occupied)| !occupied

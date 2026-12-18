@@ -24,7 +24,7 @@ fn input(pairs: &[(&str, f32)]) -> ActionMap {
     )
 }
 fn transform(r: &WorldRuntime, id: &str) -> axiom_core::Transform {
-    r.state.transforms[r.state.compiled.indices[id]]
+    r.state().transforms[r.state().compiled.indices[id]]
         .clone()
         .unwrap()
 }

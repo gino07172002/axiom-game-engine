@@ -75,16 +75,16 @@ fn the_pause_page_stops_the_fixed_step_until_it_closes() {
     r.command(&open()).unwrap();
     assert_eq!(pages(&r), serde_json::json!(["pause"]));
     assert!(r.ui_paused());
-    let tick = r.state.tick;
+    let tick = r.state().tick;
     for _ in 0..30 {
         r.step(&ActionMap::default());
     }
-    assert_eq!(r.state.tick, tick, "paused: no fixed steps");
+    assert_eq!(r.state().tick, tick, "paused: no fixed steps");
     // Closing (the page's own button, or Esc again) resumes.
     r.command(&RuntimeCommand::Close { page: None }).unwrap();
     assert!(!r.ui_paused());
     r.step(&ActionMap::default());
-    assert_eq!(r.state.tick, tick + 1);
+    assert_eq!(r.state().tick, tick + 1);
     assert!(
         r.command(&RuntimeCommand::Close { page: None }).is_err(),
         "nothing open"

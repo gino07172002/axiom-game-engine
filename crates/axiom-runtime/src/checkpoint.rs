@@ -135,9 +135,6 @@ pub(crate) fn column_value(
 }
 impl WorldRuntime {
     pub fn checkpoint(&self) -> Result<Checkpoint> {
-        if let Some(key) = self.state.extensions.lent() {
-            anyhow::bail!("cannot checkpoint while runtime extension {key} is lent out");
-        }
         self.checkpoint_supported()?;
         self.checkpoint_ready()?;
         ensure!(
@@ -378,9 +375,6 @@ impl WorldRuntime {
         Ok(())
     }
     fn save_extension_states(&self) -> Result<BTreeMap<String, ExtensionEnvelope>> {
-        if let Some(key) = self.state.extensions.lent() {
-            anyhow::bail!("cannot checkpoint while runtime extension {key} is lent out");
-        }
         let mut saved = BTreeMap::new();
         for key in self.state.extensions.keys() {
             let spec = self.extension_spec(key);

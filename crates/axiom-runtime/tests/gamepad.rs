@@ -129,8 +129,8 @@ fn the_right_stick_turns_the_fps_camera_at_the_look_rate() {
     );
     assert_eq!(look.axis("look.x"), 1.0);
     let heading = |r: &WorldRuntime| {
-        let i = r.state.compiled.indices["camera/fps"];
-        let q = glam::Quat::from_array(r.state.transforms[i].as_ref().unwrap().rotation);
+        let i = r.state().compiled.indices["camera/fps"];
+        let q = glam::Quat::from_array(r.state().transforms[i].as_ref().unwrap().rotation);
         let f = q * -glam::Vec3::Z;
         f.x.atan2(-f.z)
     };
@@ -148,9 +148,9 @@ fn the_right_stick_turns_the_fps_camera_at_the_look_rate() {
         &BTreeSet::new(),
         &pads(json!({"right_stick":[0.0,1.0]})),
     );
-    let i = r.state.compiled.indices["camera/fps"];
+    let i = r.state().compiled.indices["camera/fps"];
     let pitch = |r: &WorldRuntime| {
-        let q = glam::Quat::from_array(r.state.transforms[i].as_ref().unwrap().rotation);
+        let q = glam::Quat::from_array(r.state().transforms[i].as_ref().unwrap().rotation);
         (q * -glam::Vec3::Z).y
     };
     let level = pitch(&r);
@@ -189,8 +189,8 @@ fn an_injected_pad_moves_the_action_hero() {
     for _ in 0..30 {
         r.step(&forward);
     }
-    let i = r.state.compiled.indices["hero"];
-    let p = r.state.transforms[i].as_ref().unwrap().position;
+    let i = r.state().compiled.indices["hero"];
+    let p = r.state().transforms[i].as_ref().unwrap().position;
     let moved = ((p[0] as f64 - origin[0]).powi(2) + (p[2] as f64 - origin[2]).powi(2)).sqrt();
     assert!(moved > 0.5, "hero moved {moved} m from {origin:?} to {p:?}");
 }

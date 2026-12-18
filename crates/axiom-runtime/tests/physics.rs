@@ -42,7 +42,7 @@ fn steps(r: &mut WorldRuntime, n: usize) {
 
 fn position(r: &WorldRuntime, id: &str) -> Vec3 {
     Vec3::from_array(
-        r.state.transforms[r.state.compiled.indices[id]]
+        r.state().transforms[r.state().compiled.indices[id]]
             .as_ref()
             .unwrap()
             .position,
@@ -244,7 +244,7 @@ fn identical_runs_and_checkpoints_are_deterministic() {
     let mut b = runtime(scene());
     steps(&mut a, 200);
     steps(&mut b, 200);
-    assert_eq!(a.state.transforms, b.state.transforms);
+    assert_eq!(a.state().transforms, b.state().transforms);
     let hash = |r: &WorldRuntime| axiom_runtime::scenario::state_hash(r).unwrap();
     assert_eq!(hash(&a), hash(&b));
     // Save mid-flight; loading continues with the saved velocities (two loads of the same
@@ -264,11 +264,11 @@ fn identical_runs_and_checkpoints_are_deterministic() {
     c.restore_checkpoint(&saved).unwrap();
     d.restore_checkpoint(&saved).unwrap();
     assert_eq!(velocity(&mut c), before);
-    assert_eq!(c.state.transforms, a.state.transforms);
+    assert_eq!(c.state().transforms, a.state().transforms);
     steps(&mut c, 300);
     steps(&mut d, 300);
     assert_eq!(hash(&c), hash(&d));
-    assert_eq!(c.state.tick, 500);
+    assert_eq!(c.state().tick, 500);
     // A checkpoint without the physics state is refused, not silently restarted at rest.
     let mut stripped = saved.clone();
     stripped.systems.clear();
@@ -309,7 +309,7 @@ fn a_fast_light_body_checkpoint_round_trips() {
     );
     steps(&mut a, 10);
     steps(&mut b, 10);
-    assert_eq!(a.state.transforms, b.state.transforms);
+    assert_eq!(a.state().transforms, b.state().transforms);
 }
 
 #[test]
@@ -602,8 +602,8 @@ fn bodies_built_in_an_inactive_scene_collide_once_it_is_active() {
     steps(&mut r, 60);
     assert_eq!(position(&r, "late").y, 3.0, "inactive: not simulated");
     // Scene activation (what sync_scenes does when gameplay switches scenes).
-    let slot = r.state.compiled.indices["late"];
-    r.state.compiled.enabled[slot] = true;
+    let slot = r.state().compiled.indices["late"];
+    r.edit_state(slot, |s, slot| s.compiled.enabled[slot] = true);
     steps(&mut r, 360);
     assert!(
         (position(&r, "late").y - 0.5).abs() < 0.02,

@@ -46,19 +46,19 @@ fn steps(r: &mut WorldRuntime, n: usize) {
 }
 
 fn slot(r: &WorldRuntime, id: &str) -> usize {
-    r.state.compiled.indices[id]
+    r.state().compiled.indices[id]
 }
 
 fn eye(r: &WorldRuntime, id: &str) -> Vec3 {
-    Vec3::from_array(r.state.transforms[slot(r, id)].as_ref().unwrap().position)
+    Vec3::from_array(r.state().transforms[slot(r, id)].as_ref().unwrap().position)
 }
 
 fn forward(r: &WorldRuntime, id: &str) -> Vec3 {
-    Quat::from_array(r.state.transforms[slot(r, id)].as_ref().unwrap().rotation) * -Vec3::Z
+    Quat::from_array(r.state().transforms[slot(r, id)].as_ref().unwrap().rotation) * -Vec3::Z
 }
 
 fn place(r: &mut WorldRuntime, id: &str, p: Vec3) {
-    r.state.set_position(id, p.to_array());
+    r.set_position(id, p.to_array());
 }
 
 fn call(r: &mut WorldRuntime, action: &str, args: Value) -> anyhow::Result<Value> {
@@ -364,7 +364,7 @@ fn input_axes_orbit_tilt_and_zoom() {
     steps(&mut r, 30);
     assert!(close(eye(&r, "cam"), before, 1e-5));
     // A hot reload keeps what the player turned and zoomed to.
-    let mut edited = r.state.compiled.source.clone();
+    let mut edited = r.state().compiled.source.clone();
     edited.entities.push(
         serde_json::from_value(json!({"id":"lamp","components":{"core.transform":{}}})).unwrap(),
     );
@@ -791,8 +791,8 @@ fn disabled_follows_spawns_and_checkpoints_are_explicit() {
         close(eye(&r, "cam"), Vec3::new(0.0, 10.0, 0.0), 1e-6),
         "a disabled follow leaves the camera"
     );
-    let template = r.state.compiled.entities[slot(&r, "cam")].clone();
-    r.state.spawn(&template, "cam/2".into(), [0.0; 3]).unwrap();
+    let template = r.state().compiled.entities[slot(&r, "cam")].clone();
+    r.spawn(&template, "cam/2".into(), [0.0; 3]).unwrap();
     steps(&mut r, 1);
     let halted = r.observation().metrics["camera"]["halted"].clone();
     assert!(

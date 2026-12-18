@@ -353,7 +353,7 @@ fn delivery_events_report_gross_minerals_when_the_opponent_spends_in_the_same_ti
     let ai = sim(&r).session.opponent.clone().unwrap();
     let period = ai.think_ticks * sim(&r).session.nav_stride;
     // The next step thinks (and spends) and decides (and delivers).
-    while !(r.state.tick + 1).is_multiple_of(period) {
+    while !(r.state().tick + 1).is_multiple_of(period) {
         r.step(&ActionMap::default());
     }
     let s = &mut r.system_mut::<RtsSystem>().unwrap().sim;
@@ -414,7 +414,7 @@ fn a_reload_that_would_overflow_a_balance_is_refused() {
     let top = u32::MAX - (minerals + carried) as u32;
     s.initial_economy += u64::from(top - s.balance[0]);
     s.balance[0] = top;
-    let world = r.state.compiled.source.clone();
+    let world = r.state().compiled.source.clone();
     r.reconcile(world.clone(), 2).unwrap();
     assert_eq!(sim(&r).balance[0], top);
     // One more mineral (a new node of 1) in the new revision: refused, old state kept.

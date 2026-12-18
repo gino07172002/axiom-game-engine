@@ -25,8 +25,8 @@ fn external_plugin_adds_a_system_without_touching_engine_crates() {
         r.step(&ActionMap::default());
     }
     // 90 deg/s for 0.5 s = 45 degrees about Y.
-    let slot = r.state.compiled.indices["cube"];
-    let q = glam::Quat::from_array(r.state.transforms[slot].as_ref().unwrap().rotation);
+    let slot = r.state().compiled.indices["cube"];
+    let q = glam::Quat::from_array(r.state().transforms[slot].as_ref().unwrap().rotation);
     let (axis, angle) = q.to_axis_angle();
     assert!(
         (angle.to_degrees() - 45.0).abs() < 0.01,
@@ -59,7 +59,7 @@ fn the_external_plugin_switches_scenes_visibility_and_rotation() {
     );
     let registry = axiom_runtime::standard_registry().with(plugin::SpinPlugin);
     let mut r = WorldRuntime::new(w, 1, registry).unwrap();
-    let slot = r.state.compiled.indices["cube"];
+    let slot = r.state().compiled.indices["cube"];
     let display = |r: &mut WorldRuntime, args| {
         r.command(&RuntimeCommand::Call {
             capability: "spin".into(),
@@ -68,23 +68,23 @@ fn the_external_plugin_switches_scenes_visibility_and_rotation() {
         })
         .unwrap();
     };
-    assert!(!r.state.compiled.enabled[slot]);
+    assert!(!r.state().compiled.enabled[slot]);
     display(&mut r, json!({"kind":"scenes","ids":["showcase"]}));
-    assert!(r.state.compiled.enabled[slot]);
+    assert!(r.state().compiled.enabled[slot]);
     display(&mut r, json!({"kind":"entity","id":"cube","enabled":false}));
-    assert!(!r.state.compiled.enabled[slot]);
+    assert!(!r.state().compiled.enabled[slot]);
     display(&mut r, json!({"kind":"entity","id":"cube","enabled":true}));
-    assert!(r.state.compiled.enabled[slot]);
-    let before = r.state.transforms[slot].clone();
+    assert!(r.state().compiled.enabled[slot]);
+    let before = r.state().transforms[slot].clone();
     display(&mut r, json!({"kind":"rotation","id":"cube","paused":true}));
     r.step(&ActionMap::default());
-    assert_eq!(r.state.transforms[slot], before);
+    assert_eq!(r.state().transforms[slot], before);
     display(
         &mut r,
         json!({"kind":"rotation","id":"cube","paused":false}),
     );
     r.step(&ActionMap::default());
-    assert_ne!(r.state.transforms[slot], before);
+    assert_ne!(r.state().transforms[slot], before);
 }
 
 #[test]

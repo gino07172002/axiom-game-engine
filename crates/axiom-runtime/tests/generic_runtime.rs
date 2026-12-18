@@ -27,8 +27,8 @@ fn fps_and_motion_are_scheduled_through_the_same_registry() {
     for _ in 0..120 {
         r.step(&ActionMap::default());
     }
-    let slot = r.state.compiled.indices["moving-marker"];
-    assert!((r.state.transforms[slot].as_ref().unwrap().position[0] - 1.0).abs() < 0.001);
+    let slot = r.state().compiled.indices["moving-marker"];
+    assert!((r.state().transforms[slot].as_ref().unwrap().position[0] - 1.0).abs() < 0.001);
     assert_eq!(r.observation().metrics["enemies_total"], 8);
     assert_eq!(
         r.observation().systems,
@@ -51,24 +51,25 @@ fn custom_columns_survive_reload_and_entity_refs_are_relinked() {
         .unwrap();
     w.entities = vec![a, Entity::new("b")];
     let mut r = WorldRuntime::new(w.clone(), 1, RuntimeRegistry::core()).unwrap();
-    if let Column::Bool(v) = r
-        .state
-        .columns
-        .get_mut("game.flags")
-        .unwrap()
-        .fields
-        .get_mut("enabled")
-        .unwrap()
-    {
-        v[0] = Some(true);
-    }
+    r.edit_state((), |s, ()| {
+        if let Column::Bool(v) = s
+            .columns
+            .get_mut("game.flags")
+            .unwrap()
+            .fields
+            .get_mut("enabled")
+            .unwrap()
+        {
+            v[0] = Some(true);
+        }
+    });
     w.entities.swap(0, 1);
     r.reconcile(w, 2).unwrap();
     assert!(
-        matches!(&r.state.columns["game.flags"].fields["enabled"],Column::Bool(v) if v[0]==Some(true))
+        matches!(&r.state().columns["game.flags"].fields["enabled"],Column::Bool(v) if v[0]==Some(true))
     );
     assert!(
-        matches!(&r.state.columns["game.flags"].fields["target"],Column::Entity(v) if v[0]==Some(0))
+        matches!(&r.state().columns["game.flags"].fields["target"],Column::Entity(v) if v[0]==Some(0))
     );
 }
 
@@ -79,7 +80,7 @@ fn fps_hud_and_presets_use_the_applied_revision() {
     assert_eq!(r.observation().metrics["fps_revision"], 7);
     r.reconcile(w, 8).unwrap();
     assert_eq!(r.observation().metrics["fps_revision"], 8);
-    assert_eq!(r.state.revision, r.rev);
+    assert_eq!(r.state().revision, r.rev);
 }
 fn motion_world() -> World {
     let mut w = World::empty("motion");
@@ -123,19 +124,19 @@ fn typed_motion_and_hot_reload_preserve_runtime_state() {
     for _ in 0..120 {
         r.step(&ActionMap::default());
     }
-    assert!((r.state.transforms[0].as_ref().unwrap().position[0] - 1.0).abs() < 0.001);
-    let id = r.state.ids[0];
+    assert!((r.state().transforms[0].as_ref().unwrap().position[0] - 1.0).abs() < 0.001);
+    let id = r.state().ids[0];
     w.title = "Renamed".into();
     r.reconcile(w.clone(), 2).unwrap();
-    assert_eq!(r.state.ids[0], id);
-    assert!((r.state.transforms[0].as_ref().unwrap().position[0] - 1.0).abs() < 0.001);
+    assert_eq!(r.state().ids[0], id);
+    assert!((r.state().transforms[0].as_ref().unwrap().position[0] - 1.0).abs() < 0.001);
     w.entities.clear();
     r.reconcile(w.clone(), 3).unwrap();
-    assert!(r.state.resolve(id).is_none());
+    assert!(r.state().resolve(id).is_none());
     w = motion_world();
     r.reconcile(w, 4).unwrap();
-    assert_ne!(r.state.ids[0], id);
-    assert!(r.state.resolve(id).is_none());
+    assert_ne!(r.state().ids[0], id);
+    assert!(r.state().resolve(id).is_none());
 }
 #[test]
 fn failed_activation_preserves_last_good_world_and_reports_requested_revision() {
@@ -253,19 +254,19 @@ fn replacing_the_world_with_another_world_id_starts_fresh_simulation_state() {
     for _ in 0..120 {
         r.step(&ActionMap::default());
     }
-    let old = r.state.ids[0];
+    let old = r.state().ids[0];
     let epoch = r.runtime_epoch;
     let session = r.runtime_session.clone();
-    assert!(r.state.transforms[0].as_ref().unwrap().position[0] > 0.5);
+    assert!(r.state().transforms[0].as_ref().unwrap().position[0] > 0.5);
     // Same entity ID and authored transform in another world: nothing carries over.
     r.reconcile(b, 2).unwrap();
-    assert_eq!(r.state.tick, 0);
+    assert_eq!(r.state().tick, 0);
     assert_eq!(
-        r.state.transforms[0].as_ref().unwrap().position,
+        r.state().transforms[0].as_ref().unwrap().position,
         [0.0, 0.0, 0.0]
     );
     assert!(
-        r.state.resolve(old).is_none(),
+        r.state().resolve(old).is_none(),
         "an old handle never resolves"
     );
     assert_eq!(r.runtime_epoch, epoch + 1);
@@ -277,11 +278,11 @@ fn replacing_the_world_with_another_world_id_starts_fresh_simulation_state() {
     let mut renamed = motion_world();
     renamed.id = "world-b".into();
     renamed.title = "Renamed".into();
-    let id = r.state.ids[0];
+    let id = r.state().ids[0];
     r.reconcile(renamed, 3).unwrap();
-    assert_eq!(r.state.tick, 120);
-    assert_eq!(r.state.ids[0], id);
-    assert!(r.state.transforms[0].as_ref().unwrap().position[0] > 0.5);
+    assert_eq!(r.state().tick, 120);
+    assert_eq!(r.state().ids[0], id);
+    assert!(r.state().transforms[0].as_ref().unwrap().position[0] > 0.5);
 }
 #[test]
 fn switching_to_another_fps_world_starts_a_fresh_round() {
@@ -354,16 +355,16 @@ fn a_handle_a_system_factory_keeps_resolves_after_switching_to_another_world() {
     };
     let mut r = WorldRuntime::new(holder_world("world-a"), 1, registry).unwrap();
     let kept = |r: &WorldRuntime| r.system::<Holder>().unwrap().handle;
-    assert!(r.state.resolve(kept(&r)).is_some());
-    let old = r.state.ids[0];
+    assert!(r.state().resolve(kept(&r)).is_some());
+    let old = r.state().ids[0];
     r.reconcile(holder_world("world-b"), 2).unwrap();
     // The new world's system kept a handle that is valid in the new world...
     assert_eq!(
-        r.state.resolve(kept(&r)),
+        r.state().resolve(kept(&r)),
         Some(0),
         "factory handle resolves"
     );
     // ...and the old world's handle still never resolves there.
-    assert!(r.state.resolve(old).is_none());
+    assert!(r.state().resolve(old).is_none());
     assert_ne!(kept(&r), old);
 }

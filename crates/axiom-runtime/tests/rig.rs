@@ -275,14 +275,16 @@ fn look_at_suppression_leaves_the_head_in_its_animated_pose() {
     gaze["smoothing"] = json!(0.0);
     let mut r = runtime(w);
     let rest = bone(&mut r, "puppet/a", "head").1;
-    r.state
-        .set_control_suppressed("puppet/a", ControlFlags::LOOK_AT, true)
-        .unwrap();
+    r.edit_state((), |s, ()| {
+        s.set_control_suppressed("puppet/a", ControlFlags::LOOK_AT, true)
+    })
+    .unwrap();
     run(&mut r, 1);
     assert!(rest.angle_between(bone(&mut r, "puppet/a", "head").1) < 1e-4);
-    r.state
-        .set_control_suppressed("puppet/a", ControlFlags::LOOK_AT, false)
-        .unwrap();
+    r.edit_state((), |s, ()| {
+        s.set_control_suppressed("puppet/a", ControlFlags::LOOK_AT, false)
+    })
+    .unwrap();
     run(&mut r, 1);
     assert!(rest.angle_between(bone(&mut r, "puppet/a", "head").1) > 0.2);
 }
@@ -600,8 +602,10 @@ fn ground_ik_reloads_with_the_transferred_live_scale() {
         "contacts":[{"bone":"root","radius":0.0}]
     });
     let mut r = runtime(world.clone());
-    let puppet = r.state.compiled.indices["puppet"];
-    r.state.transforms[puppet].as_mut().unwrap().scale[1] = 2.0;
+    let puppet = r.state().compiled.indices["puppet"];
+    r.edit_state(puppet, |s, puppet| {
+        s.transforms[puppet].as_mut().unwrap().scale[1] = 2.0
+    });
     run(&mut r, 1);
     let before = ground_metrics(&r);
     assert!((before["min_clearance"].as_f64().unwrap() - 0.30).abs() < 1e-5);
@@ -734,7 +738,7 @@ fn ground_ik_plants_both_feet_at_the_authored_raised_plane() {
     );
     let mut r = runtime(world);
     for entity_y in [0.65, 2.0] {
-        r.state.set_position("anchor", [0.0, entity_y - 0.65, 0.0]);
+        r.set_position("anchor", [0.0, entity_y - 0.65, 0.0]);
         run(&mut r, 30);
         let floor_y = entity_y + 0.16;
         for id in ["foot.L", "foot.R"] {
@@ -767,9 +771,10 @@ fn ground_ik_suppression_leaves_feet_unadjusted_until_cleared() {
         .remove("animation.ground_ik");
     let mut baseline = runtime(no_ground);
     let mut r = runtime(w);
-    r.state
-        .set_control_suppressed("puppet", ControlFlags::GROUND_IK, true)
-        .unwrap();
+    r.edit_state((), |s, ()| {
+        s.set_control_suppressed("puppet", ControlFlags::GROUND_IK, true)
+    })
+    .unwrap();
     run(&mut r, 1);
     run(&mut baseline, 1);
     assert_eq!(ground_metrics(&r)["active_chains"], 0);
@@ -781,9 +786,10 @@ fn ground_ik_suppression_leaves_feet_unadjusted_until_cleared() {
                 < 1e-4
         );
     }
-    r.state
-        .set_control_suppressed("puppet", ControlFlags::GROUND_IK, false)
-        .unwrap();
+    r.edit_state((), |s, ()| {
+        s.set_control_suppressed("puppet", ControlFlags::GROUND_IK, false)
+    })
+    .unwrap();
     run(&mut r, 1);
     assert_eq!(ground_metrics(&r)["active_chains"], 2);
     for id in ["foot.L", "foot.R"] {
@@ -854,7 +860,7 @@ fn grounding_resolves_close_moving_aim_and_only_the_conflicting_spring_yields() 
     for step in 0..24 {
         let target = [0.34 + step as f32 * 0.003, 1.68, 0.18 - step as f32 * 0.004];
         for runtime in [&mut mixed, &mut stiff] {
-            runtime.state.set_position("target", target);
+            runtime.set_position("target", target);
             run(runtime, 1);
         }
         let shift = ground_metrics(&mixed)["pelvis_shift"].as_f64().unwrap();

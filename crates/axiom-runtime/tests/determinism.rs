@@ -44,7 +44,9 @@ fn seeded_stream_is_reproducible_and_seed_sensitive() {
                 .insert("core.rng".into(), json!({ "seed": seed }));
         }
         let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
-        (0..8).map(|_| r.state.random_u64()).collect::<Vec<_>>()
+        (0..8)
+            .map(|_| r.edit_state((), |s, ()| s.random_u64()))
+            .collect::<Vec<_>>()
     };
     assert_eq!(draw(Some(7)), draw(Some(7)));
     assert_ne!(draw(Some(7)), draw(Some(8)));
@@ -56,7 +58,7 @@ fn seeded_stream_is_reproducible_and_seed_sensitive() {
     let mut r =
         WorldRuntime::new(World::empty("f"), 1, axiom_official::installed_registry()).unwrap();
     for _ in 0..1000 {
-        let x = r.state.random_f32();
+        let x = r.edit_state((), |s, ()| s.random_f32());
         assert!((0.0..1.0).contains(&x));
     }
 }
@@ -67,12 +69,16 @@ fn checkpoint_restores_the_random_stream_position() {
     w.capabilities.insert("save".into(), 1);
     w.resources.insert("core.rng".into(), json!({"seed": 42}));
     let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
-    r.state.random_u64();
+    r.edit_state((), |s, ()| s.random_u64());
     let saved = r.checkpoint().unwrap();
     assert!(saved.rng.is_some());
-    let expected: Vec<u64> = (0..4).map(|_| r.state.random_u64()).collect();
+    let expected: Vec<u64> = (0..4)
+        .map(|_| r.edit_state((), |s, ()| s.random_u64()))
+        .collect();
     r.restore_checkpoint(&saved).unwrap();
-    let replay: Vec<u64> = (0..4).map(|_| r.state.random_u64()).collect();
+    let replay: Vec<u64> = (0..4)
+        .map(|_| r.edit_state((), |s, ()| s.random_u64()))
+        .collect();
     assert_eq!(expected, replay);
 }
 

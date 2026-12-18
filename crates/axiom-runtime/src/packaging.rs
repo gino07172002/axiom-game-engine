@@ -253,7 +253,7 @@ fn plugin_player_beside(exe: &Path) -> Result<PathBuf> {
 /// object overrides (the runtime replaces them, so they are not scanned).
 type Referenced = (String, Vec<String>);
 /// Collects `C.A` for every call command (`{"kind": "call", "capability": C, "action": A}`)
-/// in `value` (bounded depth), with an object's `$resource` reference merged in as the
+/// in `value`, with an object's `$resource` reference merged in as the
 /// runtime does. Data that only looks like one (other kinds) is not a call. Referenced
 /// resources are queued in `referenced` and scanned by `referenced_calls`.
 fn called_actions(
@@ -261,44 +261,38 @@ fn called_actions(
     value: &Value,
     out: &mut BTreeSet<String>,
     referenced: &mut Vec<Referenced>,
-    depth: usize,
 ) {
-    if depth > 32 {
-        return;
-    }
-    match value {
-        Value::Object(map) => {
-            // A `$resource` object is the resource's fields overridden by its own (as
-            // `resolve_call_args` merges them), read in place.
-            let base = map
-                .get("$resource")
-                .and_then(Value::as_str)
-                .and_then(|id| Some((id, world.resources.get_key_value(id)?)))
-                .and_then(|(_, (id, v))| Some((id.as_str(), v.as_object()?)));
-            let field = |k: &str| map.get(k).or_else(|| base.and_then(|(_, b)| b.get(k)));
-            if let (Some("call"), Some(Value::String(c)), Some(Value::String(a))) = (
-                field("kind").and_then(Value::as_str),
-                field("capability"),
-                field("action"),
-            ) {
-                out.insert(format!("{c}.{a}"));
+    // An explicit stack: content of any depth is walked without recursion.
+    let mut stack = vec![value];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Object(map) => {
+                // A `$resource` object is the resource's fields overridden by its own (as
+                // `resolve_call_args` merges them), read in place.
+                let base = map
+                    .get("$resource")
+                    .and_then(Value::as_str)
+                    .and_then(|id| world.resources.get_key_value(id))
+                    .and_then(|(id, v)| Some((id.as_str(), v.as_object()?)));
+                let field = |k: &str| map.get(k).or_else(|| base.and_then(|(_, b)| b.get(k)));
+                if let (Some("call"), Some(Value::String(c)), Some(Value::String(a))) = (
+                    field("kind").and_then(Value::as_str),
+                    field("capability"),
+                    field("action"),
+                ) {
+                    out.insert(format!("{c}.{a}"));
+                }
+                stack.extend(map.values());
+                // The resource's fields the object does not override reach the callee too (a
+                // forwarder may queue a command nested in them).
+                if let Some((id, base)) = base {
+                    let overridden = base.keys().filter(|k| map.contains_key(*k)).cloned();
+                    referenced.push((id.to_owned(), overridden.collect()));
+                }
             }
-            for v in map.values() {
-                called_actions(world, v, out, referenced, depth + 1);
-            }
-            // The resource's fields the object does not override reach the callee too (a
-            // forwarder may queue a command nested in them).
-            if let Some((id, base)) = base {
-                let overridden = base.keys().filter(|k| map.contains_key(*k)).cloned();
-                referenced.push((id.to_owned(), overridden.collect()));
-            }
+            Value::Array(items) => stack.extend(items),
+            _ => {}
         }
-        Value::Array(items) => {
-            for v in items {
-                called_actions(world, v, out, referenced, depth + 1);
-            }
-        }
-        _ => {}
     }
 }
 /// Scans every queued referenced resource from its own root (where and how deep it was
@@ -319,7 +313,7 @@ fn referenced_calls(
         }
         for (k, v) in base {
             if !overridden.contains(k) {
-                called_actions(world, v, out, &mut referenced, 1);
+                called_actions(world, v, out, &mut referenced);
             }
         }
     }
@@ -373,7 +367,7 @@ pub fn required_plugins(
             id.as_str(),
             "ui.document" | "behavior.program" | "narrative.graph"
         ) {
-            called_actions(world, value, &mut actions, &mut referenced, 0);
+            called_actions(world, value, &mut actions, &mut referenced);
         }
     }
     for call in axiom_core::gameplay::authored_calls(world)? {
@@ -381,7 +375,7 @@ pub fn required_plugins(
         // A call command passed as an argument (a forwarder queues it). Counted even when the
         // action ignores that argument: refusing a player before launch is safer than an
         // `unknown_action` after it.
-        called_actions(world, &call.args, &mut actions, &mut referenced, 0);
+        called_actions(world, &call.args, &mut actions, &mut referenced);
     }
     referenced_calls(world, referenced, &mut actions);
     let uses = |plugin: &Value| {
@@ -1982,6 +1976,28 @@ mod tests {
             }
         }
         host.try_add(Caller).unwrap();
+        // The forwarder belongs to another plugin, so only `core.ping` requires `test.caller`.
+        struct Forwarder;
+        impl Plugin for Forwarder {
+            fn id(&self) -> &str {
+                "test.forwarder"
+            }
+            fn version(&self) -> &str {
+                "1.0.0"
+            }
+            fn register(&self, r: &mut RuntimeRegistry) {
+                r.authoring.actions.insert(
+                    "core.forward".into(),
+                    axiom_core::TypeDescriptor {
+                        capability: "core".into(),
+                        schema: serde_json::json!({"type":"object"}),
+                        validate: |_| Ok(()),
+                        normalize: None,
+                    },
+                );
+            }
+        }
+        host.try_add(Forwarder).unwrap();
         let mut calls = axiom_core::World::empty("calls");
         let called = |calls: &axiom_core::World| {
             required_plugins(&host.authoring, &host.plugins, calls)
@@ -2041,12 +2057,18 @@ mod tests {
         let forward = |args: serde_json::Value| serde_json::json!({"kind":"call","capability":"core","action":"forward","args":args});
         let with_rules = |actions: Vec<serde_json::Value>| {
             let mut w = axiom_core::World::empty("referencing");
+            w.capabilities.insert("behavior".into(), 1);
+            w.capabilities.insert("ui".into(), 1);
+            w.systems.push("behavior.execute".into());
             w.resources.insert("ui.document".into(), ui.clone());
             w.resources.insert(
                 "behavior.program".into(),
                 serde_json::json!({"events":{"go":{"fields":{}}},
                     "rules":[{"id":"r","event":"go","actions":actions}]}),
             );
+            // A content package the host accepts (capabilities, systems, actions, resources).
+            w.compile(&host.authoring)
+                .unwrap_or_else(|e| panic!("fixture: {e:#}"));
             w
         };
         let whole = serde_json::json!({"$resource":"ui.document"});
@@ -2067,7 +2089,7 @@ mod tests {
             forward(overriding.clone())
         ])));
         // How deep the reference sits does not matter: the resource is scanned from its root.
-        for wraps in [28, 32] {
+        for wraps in [28, 32, 33, 200] {
             let mut deep = whole.clone();
             for _ in 0..wraps {
                 deep = serde_json::json!({ "n": deep });

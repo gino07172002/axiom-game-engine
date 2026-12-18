@@ -584,9 +584,9 @@ fn main() -> Result<()> {
     let preview = runtime
         .system::<axiom_runtime::nav_agent::NavSystem>()
         .and_then(|s| {
-            let slot = *runtime.state.compiled.indices.get("agent/0")?;
+            let slot = *runtime.state().compiled.indices.get("agent/0")?;
             let t = Instant::now();
-            let path = s.preview_path(&runtime.state, slot);
+            let path = s.preview_path(runtime.state(), slot);
             Some(json!({"ms":ms(t),"waypoints":path.map(|p| p.len())}))
         });
     let nav = runtime.observation().metrics.get("nav").map(|n| {

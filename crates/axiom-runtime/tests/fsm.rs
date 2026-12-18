@@ -60,22 +60,30 @@ fn idle_enemy_explains_why_it_is_not_chasing_then_chases_when_in_range() {
 #[test]
 fn fsm_obeys_independent_movement_and_targetability_suppression() {
     let mut r = WorldRuntime::new(lab(), 1, axiom_official::installed_registry()).unwrap();
-    let target = r.state.entities_tagged("player").next().unwrap().to_owned();
+    let target = r
+        .state()
+        .entities_tagged("player")
+        .next()
+        .unwrap()
+        .to_owned();
     let agent = "enemy/0";
     let inspect = |r: &mut WorldRuntime| call(r, "inspect", json!({"id":agent}));
 
-    r.state
-        .set_control_suppressed(&target, ControlFlags::TARGETABLE, true)
-        .unwrap();
+    r.edit_state((target.clone(),), |s, (target,)| {
+        s.set_control_suppressed(&target, ControlFlags::TARGETABLE, true)
+    })
+    .unwrap();
     run(&mut r, 1200);
     assert_eq!(inspect(&mut r)["state"], "idle");
 
-    r.state
-        .set_control_suppressed(&target, ControlFlags::TARGETABLE, false)
-        .unwrap();
-    r.state
-        .set_control_suppressed(agent, ControlFlags::MOVE, true)
-        .unwrap();
+    r.edit_state((target,), |s, (target,)| {
+        s.set_control_suppressed(&target, ControlFlags::TARGETABLE, false)
+    })
+    .unwrap();
+    r.edit_state((agent,), |s, (agent,)| {
+        s.set_control_suppressed(agent, ControlFlags::MOVE, true)
+    })
+    .unwrap();
     let before = inspect(&mut r)["position"].clone();
     run(&mut r, 1);
     let held = inspect(&mut r);
@@ -87,9 +95,10 @@ fn fsm_obeys_independent_movement_and_targetability_suppression() {
         .iter()
         .any(|t| t["to"] == "chase" && t["pass"] == true));
 
-    r.state
-        .set_control_suppressed(agent, ControlFlags::MOVE, false)
-        .unwrap();
+    r.edit_state((agent,), |s, (agent,)| {
+        s.set_control_suppressed(agent, ControlFlags::MOVE, false)
+    })
+    .unwrap();
     run(&mut r, 1);
     let resumed = inspect(&mut r);
     assert_eq!(resumed["state"], "chase");
@@ -100,21 +109,23 @@ fn fsm_obeys_independent_movement_and_targetability_suppression() {
 fn look_at_suppression_keeps_an_fsm_agents_rotation_while_it_chases() {
     let mut r = WorldRuntime::new(lab(), 1, axiom_official::installed_registry()).unwrap();
     let id = "enemy/0";
-    let slot = r.state.compiled.indices[id];
-    let before = r.state.transforms[slot].clone().unwrap();
-    r.state
-        .set_control_suppressed(id, ControlFlags::LOOK_AT, true)
-        .unwrap();
+    let slot = r.state().compiled.indices[id];
+    let before = r.state().transforms[slot].clone().unwrap();
+    r.edit_state((id,), |s, (id,)| {
+        s.set_control_suppressed(id, ControlFlags::LOOK_AT, true)
+    })
+    .unwrap();
     run(&mut r, 1200);
-    let chased = r.state.transforms[slot].as_ref().unwrap();
+    let chased = r.state().transforms[slot].as_ref().unwrap();
     assert!(chased.position[0] < 9.0);
     assert_eq!(chased.rotation, before.rotation);
-    r.state
-        .set_control_suppressed(id, ControlFlags::LOOK_AT, false)
-        .unwrap();
+    r.edit_state((id,), |s, (id,)| {
+        s.set_control_suppressed(id, ControlFlags::LOOK_AT, false)
+    })
+    .unwrap();
     run(&mut r, 1);
     assert_ne!(
-        r.state.transforms[slot].as_ref().unwrap().rotation,
+        r.state().transforms[slot].as_ref().unwrap().rotation,
         before.rotation
     );
 }
@@ -124,7 +135,7 @@ fn overlay_labels_follow_agents_and_project_into_the_game_view() {
     let mut r = WorldRuntime::new(lab(), 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 1200);
     let fsm = r.system::<axiom_runtime::fsm::FsmSystem>().unwrap();
-    let labels = fsm.labels(&r.state);
+    let labels = fsm.labels(r.state());
     assert_eq!(labels.len(), 6);
     assert!(labels.iter().any(|(_, s)| s == "chase"));
     let frame = r.render_frame();
@@ -167,9 +178,9 @@ fn data_only_combat_reaches_victory_through_events_and_rules() {
     let obs = json!(r.observation());
     assert_eq!(obs["gameplay"]["ending"], "victory", "{}", obs["gameplay"]);
     assert_eq!(obs["gameplay"]["variables"]["kills"], 6);
-    let hero = r.state.compiled.indices["hero"];
+    let hero = r.state().compiled.indices["hero"];
     let hp = r
-        .state
+        .state()
         .extension::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
         .unwrap()
         .value(hero)
@@ -344,10 +355,10 @@ fn defeated_attacker_deals_no_damage() {
     let mut r = WorldRuntime::new(w.clone(), 1, axiom_official::installed_registry()).unwrap();
     run(&mut r, 300);
     let hero_hp = |r: &WorldRuntime| {
-        r.state
+        r.state()
             .extension::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
             .unwrap()
-            .value(r.state.compiled.indices["hero"])
+            .value(r.state().compiled.indices["hero"])
             .unwrap()
     };
     assert_eq!(hero_hp(&r), 100.0);
@@ -423,7 +434,7 @@ fn checkpoint_restores_fsm_transition_and_wander_state() {
 fn fps_inspect_reports_sentinel_state_and_transition_verdicts() {
     let w = axiom_fps::demo_world().unwrap();
     let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
-    let id = r.state.compiled.entities[1].id.clone();
+    let id = r.state().compiled.entities[1].id.clone();
     let out = r
         .command(&RuntimeCommand::Call {
             capability: "fps".into(),

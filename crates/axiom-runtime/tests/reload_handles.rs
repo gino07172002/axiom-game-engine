@@ -60,10 +60,8 @@ fn restore_after_a_reload_keeps_interaction_running_through_the_next_spawn() {
     let saved = r.checkpoint().unwrap();
     r.restore_checkpoint(&saved).unwrap();
     // An ordinary spawn changes the structure; trackers rescan.
-    let template = r.state.compiled.entities[r.state.compiled.indices["minion"]].clone();
-    r.state
-        .spawn(&template, "m/1".into(), [30.0, 0.0, 0.0])
-        .unwrap();
+    let template = r.state().compiled.entities[r.state().compiled.indices["minion"]].clone();
+    r.spawn(&template, "m/1".into(), [30.0, 0.0, 0.0]).unwrap();
     step(&mut r, 2);
     let reply = talk(&mut r);
     let error = reply.as_ref().err().map(|e| format!("{e:#}"));
@@ -77,12 +75,12 @@ fn restore_after_a_reload_keeps_interaction_running_through_the_next_spawn() {
 #[test]
 fn a_kept_handle_resolves_after_a_reload_moves_its_entity() {
     let mut r = WorldRuntime::new(world(false, true), 1, installed_registry()).unwrap();
-    let slot = r.state.compiled.indices["hero"];
-    let kept = r.state.ids[slot];
-    assert_eq!(r.state.resolve(kept), Some(slot));
+    let slot = r.state().compiled.indices["hero"];
+    let kept = r.state().ids[slot];
+    assert_eq!(r.state().resolve(kept), Some(slot));
     // Removing the entity above it renumbers the hero's slot.
     r.reconcile(world(false, false), 2).unwrap();
-    let moved = r.state.compiled.indices["hero"];
+    let moved = r.state().compiled.indices["hero"];
     assert_ne!(moved, slot);
-    assert_eq!(r.state.resolve(kept), Some(moved));
+    assert_eq!(r.state().resolve(kept), Some(moved));
 }

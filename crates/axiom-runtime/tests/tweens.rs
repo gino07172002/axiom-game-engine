@@ -101,7 +101,7 @@ fn call(r: &mut WorldRuntime, action: &str, args: Value) -> anyhow::Result<Value
 }
 
 fn yaw(r: &WorldRuntime, id: &str) -> f32 {
-    let t = r.state.transforms[r.state.compiled.indices[id]]
+    let t = r.state().transforms[r.state().compiled.indices[id]]
         .as_ref()
         .unwrap();
     axiom_core::tween::yaw_degrees(Quat::from_array(t.rotation))
@@ -175,7 +175,7 @@ fn easing_shapes_runtime_values() {
     ])));
     steps(&mut r, 60);
     let x = |r: &WorldRuntime, id: &str| {
-        r.state.transforms[r.state.compiled.indices[id]]
+        r.state().transforms[r.state().compiled.indices[id]]
             .as_ref()
             .unwrap()
             .position[0]
@@ -257,7 +257,7 @@ fn interact_plays_open_and_close_through_rules_and_bindings() {
     assert_eq!(var(&r, "last_clip"), "swing");
     assert_eq!(summary(&r)["emitted"], 1);
     // The leaf (child) swings with the hinge: world position rotated by 90 degrees.
-    let m = r.state.matrices()[r.state.compiled.indices["door/leaf"]];
+    let m = r.state().matrices()[r.state().compiled.indices["door/leaf"]];
     let p = m.transform_point3(Vec3::ZERO);
     assert!((p - Vec3::new(0.0, 1.0, -0.5)).length() < 1e-3, "{p}");
     // Press again (release first): closes by reversing the same clip.
@@ -302,7 +302,7 @@ fn child_light_mesh_and_variable_tracks() {
     let mut r = runtime(w);
     // Autoplay writes nothing before the first step (edit-mode runtimes are never stepped).
     let light = |r: &WorldRuntime| {
-        r.state.compiled.entities[r.state.compiled.indices["signal/lamp"]]
+        r.state().compiled.entities[r.state().compiled.indices["signal/lamp"]]
             .light
             .clone()
             .unwrap()
@@ -315,14 +315,14 @@ fn child_light_mesh_and_variable_tracks() {
     steps(&mut r, 60);
     assert_eq!(light(&r).color, [1.0, 0.0, 0.0], "step colour holds");
     assert!(close(light(&r).intensity, 2.0));
-    let lens = r.state.compiled.indices["signal/lens"];
-    let mesh = r.state.compiled.entities[lens].mesh.clone().unwrap();
+    let lens = r.state().compiled.indices["signal/lens"];
+    let mesh = r.state().compiled.entities[lens].mesh.clone().unwrap();
     assert!(mesh
         .parts
         .iter()
         .all(|p| close(p.color[0], 0.5) && close(p.emission, 1.0)));
     assert!(close(
-        r.state.transforms[lens].as_ref().unwrap().scale[1],
+        r.state().transforms[lens].as_ref().unwrap().scale[1],
         1.5
     ));
     assert!((var(&r, "glow").as_f64().unwrap() - 0.5).abs() < 1e-4);
@@ -539,10 +539,8 @@ fn spawned_tweens_halt_and_checkpoints_refuse_explicitly() {
         json!({"a":yaw_clip(json!({"autoplay":true,"mode":"loop"}))})
     )])));
     steps(&mut r, 1);
-    let template = r.state.compiled.entities[r.state.compiled.indices["spinner"]].clone();
-    r.state
-        .spawn(&template, "spinner/2".into(), [0.0; 3])
-        .unwrap();
+    let template = r.state().compiled.entities[r.state().compiled.indices["spinner"]].clone();
+    r.spawn(&template, "spinner/2".into(), [0.0; 3]).unwrap();
     steps(&mut r, 1);
     assert!(summary(&r)["halted"]
         .as_str()

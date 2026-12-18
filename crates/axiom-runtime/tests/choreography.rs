@@ -48,7 +48,7 @@ fn player(r: &WorldRuntime, id: &str) -> Value {
 
 /// The command of UI button `id` as authored (what a click sends).
 fn button(r: &WorldRuntime, id: &str) -> RuntimeCommand {
-    r.state
+    r.state()
         .gameplay
         .as_ref()
         .unwrap()
@@ -63,7 +63,7 @@ fn button(r: &WorldRuntime, id: &str) -> RuntimeCommand {
 }
 
 fn button_visible(r: &WorldRuntime, id: &str) -> bool {
-    let g = r.state.gameplay.as_ref().unwrap();
+    let g = r.state().gameplay.as_ref().unwrap();
     g.compiled.widgets.iter().any(|w| match w {
         BoundWidget::Button(b, _, _, when) => b == id && g.test(when),
         _ => false,
@@ -80,7 +80,7 @@ fn one_button_batch_starts_two_actors_on_the_same_tick() {
     run(&mut r, 30);
     let click = button(&r, "walk_both");
     assert!(matches!(click, RuntimeCommand::Batch { .. }));
-    let tick = r.state.tick;
+    let tick = r.state().tick;
     let reply = r.command(&click).unwrap();
     assert_eq!(reply["batch"].as_array().unwrap().len(), 2, "{reply}");
     for id in ["axi", "lyn"] {
@@ -88,7 +88,7 @@ fn one_button_batch_starts_two_actors_on_the_same_tick() {
         assert_eq!(p["clip"], "walk", "{id}: {p}");
         assert_eq!(p["time"], 0.0, "{id}: {p}");
     }
-    assert_eq!(r.state.tick, tick, "a command does not step");
+    assert_eq!(r.state().tick, tick, "a command does not step");
     run(&mut r, 7);
     assert_eq!(player(&r, "axi")["time"], player(&r, "lyn")["time"]);
 
@@ -520,10 +520,10 @@ fn stage_speed_changes_every_actor_in_place_and_rejects_invalid_args_before_a_ba
     )
     .unwrap();
     let initial = times(&r);
-    let tick = r.state.tick;
+    let tick = r.state().tick;
     let frozen = call(&mut r, "animation", "stage_speed", json!({"speed":0})).unwrap();
     assert_eq!(frozen["result"]["actors"], json!(["axi", "lyn"]));
-    assert_eq!(r.state.tick, tick);
+    assert_eq!(r.state().tick, tick);
     assert_eq!(times(&r), initial);
     run(&mut r, 20);
     assert_eq!(times(&r), initial, "the previous ramp was cancelled");
@@ -712,7 +712,7 @@ fn checkpoints_keep_the_stage_calls_and_clicks_and_replay_matches() {
     let state = |r: &WorldRuntime| {
         let mut m = r.observation().metrics;
         m.get_mut("gameplay").unwrap()["trace"] = Value::Null;
-        (r.state.tick, m)
+        (r.state().tick, m)
     };
     let mut r = runtime(savable());
     run(&mut r, 20);
@@ -743,7 +743,7 @@ fn checkpoints_keep_the_stage_calls_and_clicks_and_replay_matches() {
         state(&r),
         "replay after the checkpoint differs"
     );
-    assert_eq!(r.state.transforms, restored.state.transforms);
+    assert_eq!(r.state().transforms, restored.state().transforms);
     assert_eq!(
         r.observation().metrics["animation"]["stage"]["active"],
         "rest"

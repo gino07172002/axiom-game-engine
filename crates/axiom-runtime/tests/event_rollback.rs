@@ -147,34 +147,38 @@ fn a_failing_consumer_discards_the_whole_batch_and_the_retry_applies_it_once() {
     let mut r = WorldRuntime::new(world("broken"), 1, registry()).unwrap();
     r.step(&ActionMap::default());
     // ping.a ran first and succeeded, ping.b failed: nothing of the batch is applied.
-    let fault = r.state.events.fault.clone().expect("delivery fault");
+    let fault = r.state().events.fault.clone().expect("delivery fault");
     assert!(fault.to_string().contains("ping.b is broken"), "{fault}");
-    assert!(pings(&r.state).a.is_empty());
-    assert!(pings(&r.state).b.is_empty());
-    assert_eq!(r.state.events.pending.len(), 1);
+    assert!(pings(r.state()).a.is_empty());
+    assert!(pings(r.state()).b.is_empty());
+    assert_eq!(r.state().events.pending.len(), 1);
     // A faulted runtime does not advance (no new events, no partial retries).
-    let stopped = r.state.tick;
+    let stopped = r.state().tick;
     r.step(&ActionMap::default());
-    assert_eq!(r.state.tick, stopped);
-    assert!(pings(&r.state).a.is_empty());
+    assert_eq!(r.state().tick, stopped);
+    assert!(pings(r.state()).a.is_empty());
 
     // Repairing the consumer (a content edit) retries the pending batch: each consumer
     // applies it once, then later ticks deliver normally.
     r.reconcile(world("fixed"), 2).unwrap();
     assert_eq!(
-        r.state.events.pending.len(),
+        r.state().events.pending.len(),
         1,
         "the held batch moves with the reload"
     );
     r.step(&ActionMap::default());
-    assert!(r.state.events.fault.is_none(), "{:?}", r.state.events.fault);
+    assert!(
+        r.state().events.fault.is_none(),
+        "{:?}",
+        r.state().events.fault
+    );
     // The held n=1 and this tick's n=2, each applied once by each consumer.
-    assert_eq!(pings(&r.state).a, [1, 2]);
-    assert_eq!(pings(&r.state).b, [1, 2]);
+    assert_eq!(pings(r.state()).a, [1, 2]);
+    assert_eq!(pings(r.state()).b, [1, 2]);
     for _ in 0..4 {
         r.step(&ActionMap::default());
     }
-    assert_eq!(pings(&r.state).a, [1, 2]);
-    assert_eq!(pings(&r.state).b, [1, 2]);
-    assert!(r.state.events.pending.is_empty());
+    assert_eq!(pings(r.state()).a, [1, 2]);
+    assert_eq!(pings(r.state()).b, [1, 2]);
+    assert!(r.state().events.pending.is_empty());
 }

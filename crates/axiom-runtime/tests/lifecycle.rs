@@ -49,7 +49,7 @@ fn runtime() -> WorldRuntime {
     WorldRuntime::new(world(), 1, installed_registry()).unwrap()
 }
 fn minion(r: &WorldRuntime) -> CompiledEntity {
-    r.state.compiled.entities[r.state.compiled.indices["minion"]].clone()
+    r.state().compiled.entities[r.state().compiled.indices["minion"]].clone()
 }
 fn step(r: &mut WorldRuntime) {
     r.step(&ActionMap::default());
@@ -61,101 +61,101 @@ fn var(r: &WorldRuntime, name: &str) -> Value {
     metrics(r, "gameplay")["variables"][name].clone()
 }
 fn hp(r: &WorldRuntime, slot: usize) -> Option<f32> {
-    health::value(r.state.extension::<HealthColumn>(health::KEY), slot)
+    health::value(r.state().extension::<HealthColumn>(health::KEY), slot)
 }
 fn link_rows(r: &WorldRuntime) -> Vec<usize> {
-    r.state.columns["game.link"].entities.clone()
+    r.state().columns["game.link"].entities.clone()
 }
 
 #[test]
 fn a_stale_handle_never_reaches_the_entity_that_reuses_its_slot() {
     let mut r = runtime();
-    let rev = r.state.revision;
+    let rev = r.state().revision;
     let template = minion(&r);
-    let a = r.state.spawn(&template, "m/a".into(), [0.0; 3]).unwrap();
+    let a = r.spawn(&template, "m/a".into(), [0.0; 3]).unwrap();
     let slot = a.slot as usize;
-    assert_eq!(r.state.resolve(a), Some(slot));
+    assert_eq!(r.state().resolve(a), Some(slot));
     assert_eq!(hp(&r, slot), Some(30.0));
-    r.state.despawn(a).unwrap();
+    r.despawn(a).unwrap();
     // Gone at once: handle, ID, tags, health, typed row; the slot is disabled.
-    assert_eq!(r.state.resolve(a), None);
-    assert!(!r.state.compiled.indices.contains_key("m/a"));
-    assert!(r.state.is_retired(slot));
-    assert!(!r.state.compiled.enabled[slot]);
+    assert_eq!(r.state().resolve(a), None);
+    assert!(!r.state().compiled.indices.contains_key("m/a"));
+    assert!(r.state().is_retired(slot));
+    assert!(!r.state().compiled.enabled[slot]);
     assert_eq!(
-        r.state.entities_tagged("minion").count(),
+        r.state().entities_tagged("minion").count(),
         1,
         "only the prefab"
     );
     assert_eq!(hp(&r, slot), None);
     assert!(!link_rows(&r).contains(&slot));
     // A despawned handle is refused again, and does not touch anything.
-    let error = format!("{:#}", r.state.despawn(a).unwrap_err());
+    let error = format!("{:#}", r.despawn(a).unwrap_err());
     assert!(error.contains("stale"), "{error}");
     // The next spawn reuses the slot under a new generation; the old handle stays dead.
-    let b = r.state.spawn(&template, "m/b".into(), [0.0; 3]).unwrap();
+    let b = r.spawn(&template, "m/b".into(), [0.0; 3]).unwrap();
     assert_eq!(b.slot, a.slot);
     assert_ne!(b.generation, a.generation);
-    assert_eq!(r.state.resolve(a), None);
-    assert_eq!(r.state.resolve(b), Some(slot));
-    assert!(r.state.despawn(a).is_err());
+    assert_eq!(r.state().resolve(a), None);
+    assert_eq!(r.state().resolve(b), Some(slot));
+    assert!(r.despawn(a).is_err());
     assert_eq!(
-        r.state.resolve(b),
+        r.state().resolve(b),
         Some(slot),
         "the stale despawn left b alone"
     );
-    assert_eq!(r.state.compiled.entities[slot].id, "m/b");
+    assert_eq!(r.state().compiled.entities[slot].id, "m/b");
     assert_eq!(hp(&r, slot), Some(30.0));
     // A reused lower slot keeps typed rows in slot order, with references resolved.
     let rows = link_rows(&r);
     assert!(rows.windows(2).all(|w| w[0] < w[1]), "{rows:?}");
     // No authoring revision for runtime lifecycle.
-    assert_eq!(r.state.revision, rev);
+    assert_eq!(r.state().revision, rev);
     // A forged handle (right slot, wrong generation) is refused too.
     let forged = RuntimeEntityId {
         slot: b.slot,
         generation: b.generation + 1000,
     };
-    assert!(r.state.despawn(forged).is_err());
+    assert!(r.despawn(forged).is_err());
 }
 
 #[test]
 fn a_free_slot_cannot_be_despawned_again_through_its_current_handle() {
     let mut r = runtime();
     let template = minion(&r);
-    let a = r.state.spawn(&template, "m/a".into(), [0.0; 3]).unwrap();
+    let a = r.spawn(&template, "m/a".into(), [0.0; 3]).unwrap();
     let slot = a.slot as usize;
-    let live = r.state.live_entities();
-    r.state.despawn(a).unwrap();
+    let live = r.state().live_entities();
+    r.despawn(a).unwrap();
     // `ids[slot]` of a free slot carries a fresh generation (so trackers see the despawn),
     // but it names no entity: it resolves to nothing and cannot free the slot twice.
-    let shown = r.state.ids[slot];
-    assert_eq!(r.state.resolve(shown), None);
-    let error = format!("{:#}", r.state.despawn(shown).unwrap_err());
+    let shown = r.state().ids[slot];
+    assert_eq!(r.state().resolve(shown), None);
+    let error = format!("{:#}", r.despawn(shown).unwrap_err());
     assert!(error.contains("stale"), "{error}");
-    assert_eq!(r.state.live_entities(), live - 1);
+    assert_eq!(r.state().live_entities(), live - 1);
     // Two spawns take two different slots: the free list held the slot once.
-    let b = r.state.spawn(&template, "m/b".into(), [0.0; 3]).unwrap();
-    let c = r.state.spawn(&template, "m/c".into(), [0.0; 3]).unwrap();
+    let b = r.spawn(&template, "m/b".into(), [0.0; 3]).unwrap();
+    let c = r.spawn(&template, "m/c".into(), [0.0; 3]).unwrap();
     assert_ne!(b.slot, c.slot);
-    assert_eq!(r.state.compiled.indices["m/b"], b.slot as usize);
-    assert_eq!(r.state.compiled.indices["m/c"], c.slot as usize);
-    assert_eq!(r.state.live_entities(), live + 1);
+    assert_eq!(r.state().compiled.indices["m/b"], b.slot as usize);
+    assert_eq!(r.state().compiled.indices["m/c"], c.slot as usize);
+    assert_eq!(r.state().live_entities(), live + 1);
 }
 
 #[test]
 fn a_typed_reference_never_moves_to_the_entity_that_reuses_its_target_slot() {
     let mut r = runtime();
     // The target has no `game.link` row of its own; the holder points at it.
-    let plain = r.state.compiled.entities[r.state.compiled.indices["hero"]].clone();
-    let target = r.state.spawn(&plain, "t".into(), [0.0; 3]).unwrap();
+    let plain = r.state().compiled.entities[r.state().compiled.indices["hero"]].clone();
+    let target = r.spawn(&plain, "t".into(), [0.0; 3]).unwrap();
     let mut holder = minion(&r);
     holder
         .components
         .insert("game.link".into(), json!({"target": "t", "rank": 2}));
-    let h = r.state.spawn(&holder, "holder".into(), [0.0; 3]).unwrap();
+    let h = r.spawn(&holder, "holder".into(), [0.0; 3]).unwrap();
     let link = |r: &WorldRuntime| {
-        let table = &r.state.columns["game.link"];
+        let table = &r.state().columns["game.link"];
         let row = table
             .entities
             .iter()
@@ -167,9 +167,9 @@ fn a_typed_reference_never_moves_to_the_entity_that_reuses_its_target_slot() {
         }
     };
     assert_eq!(link(&r), Some(target.slot as usize));
-    r.state.despawn(target).unwrap();
+    r.despawn(target).unwrap();
     assert_eq!(link(&r), None, "the reference died with its target");
-    let replacement = r.state.spawn(&plain, "r".into(), [0.0; 3]).unwrap();
+    let replacement = r.spawn(&plain, "r".into(), [0.0; 3]).unwrap();
     assert_eq!(replacement.slot, target.slot, "the slot was reused");
     assert_eq!(
         link(&r),
@@ -181,21 +181,21 @@ fn a_typed_reference_never_moves_to_the_entity_that_reuses_its_target_slot() {
 #[test]
 fn authored_entities_are_refused() {
     let mut r = runtime();
-    let hero = r.state.ids[r.state.compiled.indices["hero"]];
-    let error = format!("{:#}", r.state.despawn(hero).unwrap_err());
+    let hero = r.state().ids[r.state().compiled.indices["hero"]];
+    let error = format!("{:#}", r.despawn(hero).unwrap_err());
     assert!(error.contains("authored content"), "{error}");
-    assert!(r.state.compiled.indices.contains_key("hero"));
+    assert!(r.state().compiled.indices.contains_key("hero"));
 }
 
 #[test]
 fn a_refused_batch_changes_nothing() {
     let mut r = runtime();
     let template = minion(&r);
-    let a = r.state.spawn(&template, "m/a".into(), [0.0; 3]).unwrap();
+    let a = r.spawn(&template, "m/a".into(), [0.0; 3]).unwrap();
     let before = (
-        r.state.compiled.len(),
-        r.state.live_entities(),
-        r.state.structure(),
+        r.state().compiled.len(),
+        r.state().live_entities(),
+        r.state().structure(),
         link_rows(&r),
     );
     // The last operation is invalid (duplicate ID): the despawn and first spawn do not apply.
@@ -212,14 +212,14 @@ fn a_refused_batch_changes_nothing() {
             position: [0.0; 3],
         },
     ];
-    let error = format!("{:#}", r.state.apply_structure(&ops).unwrap_err());
+    let error = format!("{:#}", r.apply_structure(&ops).unwrap_err());
     assert!(error.contains("already in use"), "{error}");
-    assert_eq!(r.state.resolve(a), Some(a.slot as usize));
-    assert!(!r.state.compiled.indices.contains_key("m/x"));
+    assert_eq!(r.state().resolve(a), Some(a.slot as usize));
+    assert!(!r.state().compiled.indices.contains_key("m/x"));
     let after = (
-        r.state.compiled.len(),
-        r.state.live_entities(),
-        r.state.structure(),
+        r.state().compiled.len(),
+        r.state().live_entities(),
+        r.state().structure(),
         link_rows(&r),
     );
     assert_eq!(before, after);
@@ -232,12 +232,11 @@ fn a_refused_batch_changes_nothing() {
         }],
         vec![StructuralOp::Despawn(a), StructuralOp::Despawn(a)],
     ] {
-        assert!(r.state.apply_structure(&ops).is_err());
-        assert_eq!(r.state.resolve(a), Some(a.slot as usize));
+        assert!(r.apply_structure(&ops).is_err());
+        assert_eq!(r.state().resolve(a), Some(a.slot as usize));
     }
     // A valid batch may free an ID and reuse it at once.
     let out = r
-        .state
         .apply_structure(&[
             StructuralOp::Despawn(a),
             StructuralOp::Spawn {
@@ -250,51 +249,51 @@ fn a_refused_batch_changes_nothing() {
     let again = out[1].unwrap();
     assert_eq!(out[0], None);
     assert_eq!(again.slot, a.slot);
-    assert_eq!(r.state.resolve(a), None);
-    assert_eq!(r.state.compiled.indices["m/a"], again.slot as usize);
+    assert_eq!(r.state().resolve(a), None);
+    assert_eq!(r.state().compiled.indices["m/a"], again.slot as usize);
 }
 
 #[test]
 fn spawn_despawn_cycles_leave_no_references_or_slot_leaks() {
     let mut r = runtime();
     let template = minion(&r);
-    let authored = r.state.compiled.len();
+    let authored = r.state().compiled.len();
     step(&mut r);
     let mut live: Vec<RuntimeEntityId> = vec![];
     for cycle in 0..200u32 {
         // Grow to 8, inside the zone and in interaction range, then shrink to 0.
         let id = format!("m/{cycle}");
         let pos = [0.0, 0.0, (cycle % 3) as f32 * 0.5];
-        live.push(r.state.spawn(&template, id, pos).unwrap());
+        live.push(r.spawn(&template, id, pos).unwrap());
         step(&mut r);
         if live.len() == 8 || cycle == 199 {
             let ops: Vec<_> = live.drain(..).map(StructuralOp::Despawn).collect();
-            r.state.apply_structure(&ops).unwrap();
+            r.apply_structure(&ops).unwrap();
             step(&mut r);
         }
     }
     // Bounded: at most 8 runtime slots ever existed, all free again.
     assert!(
-        r.state.compiled.len() <= authored + 8,
+        r.state().compiled.len() <= authored + 8,
         "{}",
-        r.state.compiled.len()
+        r.state().compiled.len()
     );
-    assert_eq!(r.state.live_entities(), authored);
-    assert_eq!(r.state.compiled.indices.len(), authored);
-    let tagged: Vec<_> = r.state.entities_tagged("player").collect();
+    assert_eq!(r.state().live_entities(), authored);
+    assert_eq!(r.state().compiled.indices.len(), authored);
+    let tagged: Vec<_> = r.state().entities_tagged("player").collect();
     assert_eq!(tagged, ["hero", "minion"]);
-    for slot in authored..r.state.compiled.len() {
-        assert!(r.state.is_retired(slot));
+    for slot in authored..r.state().compiled.len() {
+        assert!(r.state().is_retired(slot));
         assert_eq!(hp(&r, slot), None);
-        assert!(r.state.transforms[slot].is_none());
+        assert!(r.state().transforms[slot].is_none());
     }
-    assert_eq!(link_rows(&r), vec![r.state.compiled.indices["minion"]]);
+    assert_eq!(link_rows(&r), vec![r.state().compiled.indices["minion"]]);
     assert_eq!(
-        r.state
+        r.state()
             .extension::<HealthColumn>(health::KEY)
             .unwrap()
             .len(),
-        r.state.compiled.len()
+        r.state().compiled.len()
     );
     // Trigger and interaction systems hold only the authored candidates now.
     let trigger = metrics(&r, "trigger");
@@ -313,13 +312,13 @@ fn spawn_despawn_cycles_leave_no_references_or_slot_leaks() {
 fn reused_slots_are_rescanned_by_systems_that_refuse_spawned_components() {
     let mut r = runtime();
     let template = minion(&r);
-    let a = r.state.spawn(&template, "m/a".into(), [9.0; 3]).unwrap();
+    let a = r.spawn(&template, "m/a".into(), [9.0; 3]).unwrap();
     step(&mut r);
-    r.state.despawn(a).unwrap();
+    r.despawn(a).unwrap();
     // The interactable prefab spawned into the reused slot: interaction halts explicitly
     // (an append-only scan would have missed the reused slot).
-    let npc = r.state.compiled.entities[r.state.compiled.indices["npc"]].clone();
-    let b = r.state.spawn(&npc, "npc/2".into(), [9.0; 3]).unwrap();
+    let npc = r.state().compiled.entities[r.state().compiled.indices["npc"]].clone();
+    let b = r.spawn(&npc, "npc/2".into(), [9.0; 3]).unwrap();
     assert_eq!(b.slot, a.slot);
     step(&mut r);
     let halted = metrics(&r, "interact")["halted"]
@@ -333,14 +332,13 @@ fn reused_slots_are_rescanned_by_systems_that_refuse_spawned_components() {
 fn hot_reload_after_despawns_keeps_authored_state_and_drops_free_slots() {
     let mut r = runtime();
     let template = minion(&r);
-    let a = r.state.spawn(&template, "m/a".into(), [0.0; 3]).unwrap();
-    let b = r.state.spawn(&template, "m/b".into(), [0.0; 3]).unwrap();
+    let a = r.spawn(&template, "m/a".into(), [0.0; 3]).unwrap();
+    let b = r.spawn(&template, "m/b".into(), [0.0; 3]).unwrap();
     step(&mut r);
-    r.state.despawn(a).unwrap();
+    r.despawn(a).unwrap();
     step(&mut r);
-    let hero = r.state.compiled.indices["hero"];
-    r.state
-        .extension_mut::<HealthColumn>(health::KEY)
+    let hero = r.state().compiled.indices["hero"];
+    r.extension_mut::<HealthColumn>(health::KEY)
         .unwrap()
         .set(hero, 60.0);
     let mut edited = world();
@@ -349,12 +347,12 @@ fn hot_reload_after_despawns_keeps_authored_state_and_drops_free_slots() {
     // Runtime-spawned entities do not survive a reload of authored content; authored
     // simulation state does.
     assert_eq!(
-        r.state.compiled.len(),
-        r.state.compiled.source.entities.len()
+        r.state().compiled.len(),
+        r.state().compiled.source.entities.len()
     );
-    assert_eq!(r.state.resolve(a), None);
-    assert_eq!(r.state.resolve(b), None);
-    assert_eq!(hp(&r, r.state.compiled.indices["hero"]), Some(60.0));
+    assert_eq!(r.state().resolve(a), None);
+    assert_eq!(r.state().resolve(b), None);
+    assert_eq!(hp(&r, r.state().compiled.indices["hero"]), Some(60.0));
     step(&mut r);
     let trigger = metrics(&r, "trigger");
     assert!(trigger["halted"].is_null(), "{trigger}");
@@ -364,7 +362,7 @@ fn hot_reload_after_despawns_keeps_authored_state_and_drops_free_slots() {
 fn the_population_budget_refuses_whole_batches_and_counts_free_slots() {
     let mut r = runtime();
     let template = minion(&r);
-    let authored = r.state.compiled.len();
+    let authored = r.state().compiled.len();
     let spawn = |n: usize, from: usize| -> Vec<StructuralOp<'_>> {
         (from..from + n)
             .map(|i| StructuralOp::Spawn {
@@ -376,23 +374,20 @@ fn the_population_budget_refuses_whole_batches_and_counts_free_slots() {
     };
     let room = axiom_core::MAX_ENTITIES - authored;
     // One over the budget: nothing is spawned.
-    let error = format!(
-        "{:#}",
-        r.state.apply_structure(&spawn(room + 1, 0)).unwrap_err()
-    );
+    let error = format!("{:#}", r.apply_structure(&spawn(room + 1, 0)).unwrap_err());
     assert!(error.contains("population budget"), "{error}");
-    assert_eq!(r.state.compiled.len(), authored);
-    assert_eq!(r.state.compiled.indices.len(), authored);
+    assert_eq!(r.state().compiled.len(), authored);
+    assert_eq!(r.state().compiled.indices.len(), authored);
     // Exactly the budget fits; then even one more is refused.
-    let handles = r.state.apply_structure(&spawn(room, 0)).unwrap();
-    assert_eq!(r.state.live_entities(), axiom_core::MAX_ENTITIES);
-    assert!(r.state.spawn(&template, "late".into(), [0.0; 3]).is_err());
+    let handles = r.apply_structure(&spawn(room, 0)).unwrap();
+    assert_eq!(r.state().live_entities(), axiom_core::MAX_ENTITIES);
+    assert!(r.spawn(&template, "late".into(), [0.0; 3]).is_err());
     // A despawn frees room for exactly one spawn, in the same slot.
     let first = handles[0].unwrap();
-    r.state.despawn(first).unwrap();
-    let late = r.state.spawn(&template, "late".into(), [0.0; 3]).unwrap();
+    r.despawn(first).unwrap();
+    let late = r.spawn(&template, "late".into(), [0.0; 3]).unwrap();
     assert_eq!(late.slot, first.slot);
-    assert_eq!(r.state.compiled.len(), axiom_core::MAX_ENTITIES);
+    assert_eq!(r.state().compiled.len(), axiom_core::MAX_ENTITIES);
     step(&mut r);
 }
 
@@ -407,7 +402,6 @@ fn a_batch_resolves_references_to_entities_it_spawns_later() {
         .insert("game.link".into(), json!({"target":"later","rank":2}));
     let target = minion(&r);
     let placed = r
-        .state
         .apply_structure(&[
             StructuralOp::Spawn {
                 template: &holder,
@@ -423,7 +417,7 @@ fn a_batch_resolves_references_to_entities_it_spawns_later() {
         .unwrap();
     let holder = placed[0].unwrap().slot as usize;
     let later = placed[1].unwrap().slot as usize;
-    let table = &r.state.columns["game.link"];
+    let table = &r.state().columns["game.link"];
     let row = table.entities.iter().position(|&e| e == holder).unwrap();
     let axiom_core::Column::Entity(targets) = &table.fields["target"] else {
         panic!("entity column")
@@ -437,12 +431,12 @@ fn a_batch_resolves_references_to_entities_it_spawns_later() {
 fn interact_use_never_acts_for_a_despawned_interactor() {
     let mut r = runtime();
     let template = minion(&r);
-    let a = r.state.spawn(&template, "m/a".into(), [0.0; 3]).unwrap();
+    let a = r.spawn(&template, "m/a".into(), [0.0; 3]).unwrap();
     step(&mut r);
-    r.state.despawn(a).unwrap();
+    r.despawn(a).unwrap();
     let mut other = template.clone();
     other.tags = vec!["crate".into()];
-    r.state.spawn(&other, "m/b".into(), [0.0; 3]).unwrap();
+    r.spawn(&other, "m/b".into(), [0.0; 3]).unwrap();
     let result = r.command(&axiom_core::gameplay::RuntimeCommand::Call {
         capability: "interact".into(),
         action: "use".into(),
@@ -457,20 +451,17 @@ fn interact_use_never_acts_for_a_despawned_interactor() {
 fn structural_changes_are_refused_inside_with_extension() {
     let mut r = runtime();
     let template = minion(&r);
-    let refused = r
-        .state
-        .with_extension(health::KEY, |_: &mut HealthColumn, state| {
+    let refused = r.edit_state(template.clone(), |s, template| {
+        s.with_extension(health::KEY, |_: &mut HealthColumn, state| {
             state.spawn(&template, "m/inside".into(), [0.0; 3])
         })
-        .unwrap();
+        .unwrap()
+    });
     let error = format!("{:#}", refused.unwrap_err());
     assert!(error.contains("with_extension"), "{error}");
-    assert!(!r.state.compiled.indices.contains_key("m/inside"));
+    assert!(!r.state().compiled.indices.contains_key("m/inside"));
     // Outside it works, and the hook gave the entity its health.
-    let a = r
-        .state
-        .spawn(&template, "m/outside".into(), [0.0; 3])
-        .unwrap();
+    let a = r.spawn(&template, "m/outside".into(), [0.0; 3]).unwrap();
     assert_eq!(hp(&r, a.slot as usize), Some(30.0));
 }
 
@@ -488,11 +479,8 @@ fn combat_never_commits_a_hit_against_a_replaced_target() {
     }))
     .unwrap();
     let mut r = WorldRuntime::new(w, 1, installed_registry()).unwrap();
-    let template = r.state.compiled.entities[0].clone();
-    let t = r
-        .state
-        .spawn(&template, "t".into(), [1.0, 0.0, 0.0])
-        .unwrap();
+    let template = r.state().compiled.entities[0].clone();
+    let t = r.spawn(&template, "t".into(), [1.0, 0.0, 0.0]).unwrap();
     let body = |id: &str, generation: u64, x: f32| Body {
         handle: Handle {
             id: id.into(),
@@ -506,24 +494,20 @@ fn combat_never_commits_a_hit_against_a_replaced_target() {
         max_health: 10.0,
         invulnerable: false,
     };
-    let a = r.state.ids[0].generation;
-    axiom_plugin_combat::snapshot(
-        &mut r.state,
-        vec![body("a", a, 0.0), body("t", t.generation, 1.0)],
-    );
-    let hit = axiom_plugin_combat::combat(&r.state)
+    let a = r.state().ids[0].generation;
+    let bodies = vec![body("a", a, 0.0), body("t", t.generation, 1.0)];
+    r.edit_state(bodies, axiom_plugin_combat::snapshot);
+    let hit = axiom_plugin_combat::combat(r.state())
         .unwrap()
         .scene
         .attempt("a", "t", 5.0, 2.0, None)
         .unwrap();
-    axiom_plugin_combat::submit(&mut r.state, vec![hit]);
+    r.edit_state(hit, |s, hit| axiom_plugin_combat::submit(s, vec![hit]));
     // Another system despawns `t` and reuses the ID before the resolve.
-    r.state.despawn(t).unwrap();
-    r.state
-        .spawn(&template, "t".into(), [1.0, 0.0, 0.0])
-        .unwrap();
-    axiom_plugin_combat::resolve(&mut r.state);
-    let combat = axiom_plugin_combat::combat(&r.state).unwrap();
+    r.despawn(t).unwrap();
+    r.spawn(&template, "t".into(), [1.0, 0.0, 0.0]).unwrap();
+    r.edit_state((), |s, ()| axiom_plugin_combat::resolve(s));
+    let combat = axiom_plugin_combat::combat(r.state()).unwrap();
     assert!(
         !combat.receipts.is_empty()
             && combat
@@ -533,24 +517,6 @@ fn combat_never_commits_a_hit_against_a_replaced_target() {
         "{:?}",
         combat.receipts
     );
-}
-
-/// Codex review round 8: a callback that rolls the state back to a snapshot taken before
-/// `with_extension` (whose loan count is zero) neither panics nor leaves spawning refused.
-#[test]
-fn restoring_a_snapshot_inside_with_extension_keeps_structure_usable() {
-    let mut r = runtime();
-    let template = minion(&r);
-    // A fresh state of the same world (`RuntimeState` is not `Clone` outside the engine).
-    let snapshot = runtime().state;
-    r.state
-        .with_extension(health::KEY, |_: &mut HealthColumn, state| {
-            *state = snapshot;
-        })
-        .unwrap();
-    r.state
-        .spawn(&template, "m/after".into(), [0.0; 3])
-        .unwrap();
 }
 
 /// Codex review round 8: a reference that comes from the schema default resolves to an
@@ -569,7 +535,6 @@ fn a_default_reference_to_a_later_spawn_in_the_batch_resolves() {
     holder.components.insert("game.follow".into(), json!({}));
     let target = base.clone();
     let placed = r
-        .state
         .apply_structure(&[
             StructuralOp::Spawn {
                 template: &holder,
@@ -584,7 +549,7 @@ fn a_default_reference_to_a_later_spawn_in_the_batch_resolves() {
         ])
         .unwrap();
     let (holder, later) = (placed[0].unwrap(), placed[1].unwrap());
-    let table = &r.state.columns["game.follow"];
+    let table = &r.state().columns["game.follow"];
     let row = table
         .entities
         .iter()
@@ -597,24 +562,6 @@ fn a_default_reference_to_a_later_spawn_in_the_batch_resolves() {
     // Both got their health from the spawn hook (it ran after the whole batch was placed).
     assert_eq!(hp(&r, holder.slot as usize), Some(30.0));
     assert_eq!(hp(&r, later.slot as usize), Some(30.0));
-}
-
-/// Codex review round 9: a callback that rolls back to a snapshot and then spawns keeps the
-/// spawned entity's health (the rolled-back state's own column is kept, not the loaned one).
-#[test]
-fn a_spawn_after_a_rollback_inside_with_extension_keeps_its_health() {
-    let mut r = runtime();
-    let template = minion(&r);
-    let snapshot = runtime().state;
-    let spawned = r
-        .state
-        .with_extension(health::KEY, |_: &mut HealthColumn, state| {
-            *state = snapshot;
-            state.spawn(&template, "m/rolled".into(), [0.0; 3])
-        })
-        .unwrap()
-        .unwrap();
-    assert_eq!(hp(&r, spawned.slot as usize), Some(30.0));
 }
 
 /// Records, for every spawn hook call, whether the batch's `later` entity was in place.
@@ -659,7 +606,6 @@ fn spawn_hooks_see_the_whole_batch_and_may_spawn() {
     let mut r = hooked_runtime();
     let template = minion(&r);
     let placed = r
-        .state
         .apply_structure(&[
             StructuralOp::Spawn {
                 template: &template,
@@ -673,12 +619,12 @@ fn spawn_hooks_see_the_whole_batch_and_may_spawn() {
             },
         ])
         .unwrap();
-    let seen = r.state.extension::<Vec<bool>>("probe").unwrap();
+    let seen = r.state().extension::<Vec<bool>>("probe").unwrap();
     assert!(
         seen.len() >= 2 && seen.iter().all(|&placed| placed),
         "{seen:?}"
     );
-    let child = r.state.compiled.indices["a/child"];
+    let child = r.state().compiled.indices["a/child"];
     assert_eq!(hp(&r, child), Some(30.0));
     for handle in placed.into_iter().flatten() {
         assert_eq!(hp(&r, handle.slot as usize), Some(30.0));
@@ -715,231 +661,23 @@ fn deferred_spawn_hooks_skip_entities_an_earlier_hook_replaced() {
     registry.extension("zz.replacer", replacer);
     let mut r = WorldRuntime::new(world(), 1, registry).unwrap();
     let template = minion(&r);
-    r.state
-        .apply_structure(&[
-            StructuralOp::Spawn {
-                template: &template,
-                id: "a".into(),
-                position: [0.0; 3],
-            },
-            StructuralOp::Spawn {
-                template: &template,
-                id: "later".into(),
-                position: [1.0, 0.0, 0.0],
-            },
-        ])
-        .unwrap();
-    assert!(!r.state.compiled.indices.contains_key("later"));
-    let replacement = r.state.compiled.indices["replacement"];
+    r.apply_structure(&[
+        StructuralOp::Spawn {
+            template: &template,
+            id: "a".into(),
+            position: [0.0; 3],
+        },
+        StructuralOp::Spawn {
+            template: &template,
+            id: "later".into(),
+            position: [1.0, 0.0, 0.0],
+        },
+    ])
+    .unwrap();
+    assert!(!r.state().compiled.indices.contains_key("later"));
+    let replacement = r.state().compiled.indices["replacement"];
     assert_eq!(hp(&r, replacement), Some(10.0));
     r.assert_valid().unwrap();
-}
-
-/// Codex review round 10: rolling back to a state that does not have the loaned extension
-/// does not bring the extension back.
-#[test]
-fn a_rollback_to_a_state_without_the_extension_does_not_resurrect_it() {
-    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
-    let without = runtime();
-    let mut registry = installed_registry();
-    registry.extension(
-        "test.extra",
-        ExtensionSpec::new(|_| Ok(Some(Box::new(0u32))), ExtensionCheckpoint::Transient),
-    );
-    let mut r = WorldRuntime::new(world(), 1, registry).unwrap();
-    assert!(r.state.has_extension("test.extra"));
-    r.state
-        .with_extension("test.extra", |_: &mut u32, state| {
-            *state = without.state;
-        })
-        .unwrap();
-    assert!(!r.state.has_extension("test.extra"));
-    // Loans still work afterwards.
-    let template = minion(&r);
-    r.state
-        .with_extension(health::KEY, |_: &mut HealthColumn, _| ())
-        .unwrap();
-    r.state
-        .spawn(&template, "m/after".into(), [0.0; 3])
-        .unwrap();
-}
-
-/// Puts in `target` the state of a fresh runtime while its health is lent out (the only
-/// way to obtain such a state outside the engine: `RuntimeState` is not `Clone`).
-fn swap_in_a_lent_state(target: &mut axiom_runtime::world::RuntimeState) {
-    let mut other = runtime();
-    other
-        .state
-        .with_extension(health::KEY, |_: &mut HealthColumn, lent| {
-            std::mem::swap(lent, target)
-        })
-        .unwrap();
-}
-/// Codex review rounds 11 to 14: a state whose health is lent out (here swapped in from
-/// another runtime's loan) is refused explicitly everywhere: structure, checkpoints, reloads
-/// (the transfer would skip health) and steps.
-#[test]
-fn a_state_with_a_lent_extension_is_refused_everywhere() {
-    let mut r = runtime();
-    let template = minion(&r);
-    swap_in_a_lent_state(&mut r.state);
-    assert!(!r.state.has_extension(health::KEY));
-    let error = format!(
-        "{:#}",
-        r.state
-            .spawn(&template, "m/x".into(), [0.0; 3])
-            .unwrap_err()
-    );
-    assert!(error.contains("lent out"), "{error}");
-    assert!(format!("{:#}", r.checkpoint().unwrap_err()).contains("lent out"));
-    let error = format!("{:#}", r.reconcile(world(), 2).unwrap_err());
-    assert!(error.contains("lent out"), "{error}");
-    let tick = r.state.tick;
-    step(&mut r);
-    assert_eq!(r.state.tick, tick);
-    let fault = r.state.events.fault.clone().expect("a fault");
-    assert!(fault.to_string().contains("extension_lent"), "{fault}");
-}
-
-/// Codex review round 14: a loan of one extension whose callback puts in place a state with
-/// another extension lent out faults at once.
-#[test]
-fn a_loan_that_puts_in_place_a_state_with_another_loan_faults() {
-    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
-    let mut registry = installed_registry();
-    registry.extension(
-        "test.extra",
-        ExtensionSpec::new(|_| Ok(Some(Box::new(0u32))), ExtensionCheckpoint::Transient),
-    );
-    let mut r = WorldRuntime::new(world(), 1, registry).unwrap();
-    r.state
-        .with_extension("test.extra", |_: &mut u32, state| {
-            swap_in_a_lent_state(state)
-        })
-        .unwrap();
-    assert!(r.state.incomplete());
-    let fault = r.state.events.fault.clone().expect("a fault");
-    assert!(fault.to_string().contains("extension_lent"), "{fault}");
-}
-
-thread_local! {
-    static BEFORE_BATCH: std::cell::RefCell<Option<axiom_runtime::world::RuntimeState>> =
-        const { std::cell::RefCell::new(None) };
-}
-/// From `a`'s spawn hook: rolls back to the state before the batch, spawns two replacements
-/// (the second takes `later`'s slot and, the generation counter rewound too, its handle)
-/// and damages the second.
-fn rollback_hook(state: &mut axiom_runtime::world::RuntimeState, slot: usize) {
-    if state.compiled.entities.get(slot).map(|e| e.id.as_str()) != Some("a") {
-        return;
-    }
-    let Some(before) = BEFORE_BATCH.with(|b| b.borrow_mut().take()) else {
-        return;
-    };
-    let template = state.compiled.entities[slot].clone();
-    *state = before;
-    state.spawn(&template, "first".into(), [0.0; 3]).unwrap();
-    let second = state
-        .spawn(&template, "second".into(), [1.0, 0.0, 0.0])
-        .unwrap();
-    state
-        .extension_mut::<HealthColumn>(health::KEY)
-        .unwrap()
-        .set(second.slot as usize, 10.0);
-}
-/// Codex review round 11: after a hook rolls the state back, the batch's remaining hooks do
-/// not run (they would reset an entity that took a batch handle).
-#[test]
-fn a_rollback_in_a_spawn_hook_stops_the_rest_of_the_batch() {
-    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
-    let mut registry = installed_registry();
-    let mut roller = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
-    roller.spawned = Some(rollback_hook);
-    registry.extension("zz.rollback", roller);
-    let mut r = WorldRuntime::new(world(), 1, registry.clone()).unwrap();
-    let template = minion(&r);
-    // The state before the batch: r is fresh, so a fresh runtime's state is the same.
-    let before = WorldRuntime::new(world(), 1, registry.clone())
-        .unwrap()
-        .state;
-    BEFORE_BATCH.with(|b| *b.borrow_mut() = Some(before));
-    // Codex review round 12: the batch's handles would name the replacements (the generation
-    // counter was rewound), so none is returned.
-    let error = r
-        .state
-        .apply_structure(&[
-            StructuralOp::Spawn {
-                template: &template,
-                id: "a".into(),
-                position: [0.0; 3],
-            },
-            StructuralOp::Spawn {
-                template: &template,
-                id: "later".into(),
-                position: [1.0, 0.0, 0.0],
-            },
-        ])
-        .unwrap_err();
-    assert!(
-        format!("{error:#}").contains("handles are void"),
-        "{error:#}"
-    );
-    let second = r.state.compiled.indices["second"];
-    assert_eq!(hp(&r, second), Some(10.0));
-    assert!(!r.state.compiled.indices.contains_key("a"));
-}
-
-thread_local! {
-    static BEFORE_DESPAWN: std::cell::RefCell<Option<axiom_runtime::world::RuntimeState>> =
-        const { std::cell::RefCell::new(None) };
-}
-/// From a despawn hook: rolls back to the snapshot (taken before `a` and `b` were spawned).
-fn despawn_rollback_hook(state: &mut axiom_runtime::world::RuntimeState, _slot: usize) {
-    if let Some(before) = BEFORE_DESPAWN.with(|b| b.borrow_mut().take()) {
-        *state = before;
-    }
-}
-/// Codex review round 12: a despawn hook that rolls the state back ends the batch with an
-/// error instead of retiring the next slot in a state that does not have it (a panic).
-#[test]
-fn a_rollback_in_a_despawn_hook_ends_the_batch_without_a_panic() {
-    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
-    let mut registry = installed_registry();
-    let mut roller = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
-    roller.despawned = Some(despawn_rollback_hook);
-    registry.extension("zz.rollback", roller);
-    // Codex review round 13: in either order (the first hook's slot is not freed in the
-    // restored state).
-    for reversed in [false, true] {
-        let mut r = WorldRuntime::new(world(), 1, registry.clone()).unwrap();
-        let template = minion(&r);
-        let before = WorldRuntime::new(world(), 1, registry.clone())
-            .unwrap()
-            .state;
-        let a = r.state.spawn(&template, "a".into(), [0.0; 3]).unwrap();
-        let b = r
-            .state
-            .spawn(&template, "b".into(), [1.0, 0.0, 0.0])
-            .unwrap();
-        BEFORE_DESPAWN.with(|s| *s.borrow_mut() = Some(before));
-        let ops = if reversed {
-            [StructuralOp::Despawn(b), StructuralOp::Despawn(a)]
-        } else {
-            [StructuralOp::Despawn(a), StructuralOp::Despawn(b)]
-        };
-        let error = r.state.apply_structure(&ops).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("handles are void"),
-            "{error:#}"
-        );
-        assert!(!r.state.compiled.indices.contains_key("a"));
-        assert!(!r.state.compiled.indices.contains_key("b"));
-        // The restored state is usable: no slot past its end is on its free list.
-        for id in ["c", "d", "e"] {
-            r.state.spawn(&template, id.into(), [0.0; 3]).unwrap();
-        }
-        r.assert_valid().unwrap();
-    }
 }
 
 thread_local! {
@@ -975,164 +713,17 @@ fn a_despawn_hook_cannot_restructure_the_running_batch() {
     registry.extension("zz.reenter", hook);
     let mut r = WorldRuntime::new(world(), 1, registry).unwrap();
     let template = minion(&r);
-    let a = r.state.spawn(&template, "a".into(), [0.0; 3]).unwrap();
-    let b = r
-        .state
-        .spawn(&template, "b".into(), [1.0, 0.0, 0.0])
-        .unwrap();
+    let a = r.spawn(&template, "a".into(), [0.0; 3]).unwrap();
+    let b = r.spawn(&template, "b".into(), [1.0, 0.0, 0.0]).unwrap();
     NESTED.with(|n| *n.borrow_mut() = Some((a.slot as usize, b, template.clone(), String::new())));
-    r.state
-        .apply_structure(&[StructuralOp::Despawn(a), StructuralOp::Despawn(b)])
+    r.apply_structure(&[StructuralOp::Despawn(a), StructuralOp::Despawn(b)])
         .unwrap();
     let error = NESTED.with(|n| n.borrow().as_ref().unwrap().3.clone());
     assert!(error.contains("inside a despawn hook"), "{error}");
     for id in ["a", "b", "c"] {
-        assert!(!r.state.compiled.indices.contains_key(id), "{id}");
+        assert!(!r.state().compiled.indices.contains_key(id), "{id}");
     }
     r.assert_valid().unwrap();
     // Outside the batch, structural changes work again.
-    r.state.spawn(&template, "c".into(), [0.0; 3]).unwrap();
-}
-
-static NEEDS_RAN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// 0: nothing; 1: a state with health lent out; 2: a complete state of another runtime.
-static REPLACE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-/// At `begin_tick`: puts another state in place (see `REPLACE`).
-struct Replacer;
-impl axiom_runtime::world::RuntimeSystem for Replacer {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-    fn step(&mut self, _: &mut axiom_runtime::world::RuntimeState, _: &ActionMap) {}
-    fn begin_tick(&mut self, state: &mut axiom_runtime::world::RuntimeState) {
-        match REPLACE.load(std::sync::atomic::Ordering::SeqCst) {
-            1 => swap_in_a_lent_state(state),
-            2 => *state = runtime().state,
-            _ => {}
-        }
-    }
-}
-/// Requires health (as a system that checked it at `world_ready` may).
-struct Needs;
-impl axiom_runtime::world::RuntimeSystem for Needs {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-    fn step(&mut self, state: &mut axiom_runtime::world::RuntimeState, _: &ActionMap) {
-        state.extension::<HealthColumn>(health::KEY).unwrap();
-        NEEDS_RAN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-/// Codex review rounds 13 and 14: a callback that puts another state in place during a tick
-/// ends the tick with a fault (a later system would run without the extension).
-#[test]
-fn a_loan_mismatch_during_a_tick_stops_the_tick() {
-    let mut registry = installed_registry();
-    for (id, phase) in [("test.replace", 0), ("test.needs", 1)] {
-        registry.authoring.systems.insert(
-            id.into(),
-            axiom_core::SystemDescriptor {
-                id: id.into(),
-                capability: "core".into(),
-                phase,
-                reads: vec![],
-                writes: vec![],
-                after: vec![],
-            },
-        );
-    }
-    registry.factories.insert("test.replace".into(), |_| {
-        Ok(Box::new(Replacer) as Box<dyn axiom_runtime::world::RuntimeSystem>)
-    });
-    registry.factories.insert("test.needs".into(), |_| {
-        Ok(Box::new(Needs) as Box<dyn axiom_runtime::world::RuntimeSystem>)
-    });
-    // A complete state (another runtime's) and one with health lent out: in both cases the
-    // later system does not run in that tick.
-    let mut ran = 0;
-    for mode in [2, 1] {
-        let mut w = world();
-        w.systems.insert(0, "test.needs".into());
-        w.systems.insert(0, "test.replace".into());
-        // Control: without the replacement the system runs (building the world runs
-        // `begin_tick` too).
-        REPLACE.store(0, std::sync::atomic::Ordering::SeqCst);
-        let mut r = WorldRuntime::new(w, 1, registry.clone()).unwrap();
-        step(&mut r);
-        ran += 1;
-        assert_eq!(NEEDS_RAN.load(std::sync::atomic::Ordering::SeqCst), ran);
-        REPLACE.store(mode, std::sync::atomic::Ordering::SeqCst);
-        step(&mut r);
-        assert_eq!(
-            NEEDS_RAN.load(std::sync::atomic::Ordering::SeqCst),
-            ran,
-            "mode {mode}"
-        );
-        let fault = r.state.events.fault.clone().expect("a fault");
-        assert!(fault.to_string().contains("state_replaced"), "{fault}");
-    }
-}
-
-/// Handles `core.swap` by putting a fresh runtime's state in place.
-struct Swapper;
-impl axiom_runtime::world::RuntimeSystem for Swapper {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-    fn step(&mut self, _: &mut axiom_runtime::world::RuntimeState, _: &ActionMap) {}
-    fn command(
-        &mut self,
-        state: &mut axiom_runtime::world::RuntimeState,
-        _: &str,
-        action: &str,
-        _: &Value,
-    ) -> Option<anyhow::Result<Value>> {
-        (action == "swap").then(|| {
-            *state = runtime().state;
-            Ok(json!(null))
-        })
-    }
-}
-/// Codex review round 14: a command handler that puts another state in place is refused
-/// with a fault (later work in the step, such as the facing monitor, would read a state of
-/// another shape).
-#[test]
-fn a_command_handler_that_replaces_the_state_faults() {
-    let mut registry = installed_registry();
-    registry.authoring.systems.insert(
-        "test.swapper".into(),
-        axiom_core::SystemDescriptor {
-            id: "test.swapper".into(),
-            capability: "core".into(),
-            phase: 0,
-            reads: vec![],
-            writes: vec![],
-            after: vec![],
-        },
-    );
-    registry.factories.insert("test.swapper".into(), |_| {
-        Ok(Box::new(Swapper) as Box<dyn axiom_runtime::world::RuntimeSystem>)
-    });
-    registry.authoring.actions.insert(
-        "core.swap".into(),
-        axiom_core::TypeDescriptor {
-            capability: "core".into(),
-            schema: json!({"type":"object"}),
-            validate: |_| Ok(()),
-            normalize: None,
-        },
-    );
-    let mut w = world();
-    w.systems.insert(0, "test.swapper".into());
-    let mut r = WorldRuntime::new(w, 1, registry).unwrap();
-    let error = r
-        .command(&axiom_core::gameplay::RuntimeCommand::Call {
-            capability: "core".into(),
-            action: "swap".into(),
-            args: json!({}),
-        })
-        .unwrap_err();
-    assert!(format!("{error:#}").contains("replaced"), "{error:#}");
-    let fault = r.state.events.fault.clone().expect("a fault");
-    assert!(fault.to_string().contains("state_replaced"), "{fault}");
+    r.spawn(&template, "c".into(), [0.0; 3]).unwrap();
 }

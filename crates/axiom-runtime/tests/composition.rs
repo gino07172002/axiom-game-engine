@@ -77,7 +77,7 @@ fn base_registry_is_the_core_alone() {
     let empty = load(&root().join("content/empty"), &base);
     let mut runtime = WorldRuntime::new(empty, 1, base).unwrap();
     runtime.step(&ActionMap::default());
-    assert_eq!(runtime.state.tick, 1);
+    assert_eq!(runtime.state().tick, 1);
 }
 
 /// Every content pack whose capabilities the neutral registry provides runs identically

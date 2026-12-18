@@ -36,7 +36,7 @@ fn inspect(r: &mut WorldRuntime) -> Value {
 #[test]
 fn spawned_templates_from_another_compilation_are_interned_by_name() {
     let mut r = WorldRuntime::new(world(), 1, installed_registry()).unwrap();
-    let index = &r.state.compiled.tag_index;
+    let index = &r.state().compiled.tag_index;
     assert_eq!((index.len(), index.slots()), (1, 2));
     assert_eq!(index.id("beacon"), None);
     r.step(&ActionMap::default());
@@ -53,12 +53,11 @@ fn spawned_templates_from_another_compilation_are_interned_by_name() {
     let compiled = other.compile(&installed_registry().authoring).unwrap();
     assert_eq!(compiled.tag_index.id("beacon"), Some(3));
     let template = compiled.entities[0].clone();
-    r.state
-        .spawn(&template, "beacon/1".into(), [5.0, 0.0, 0.0])
+    r.spawn(&template, "beacon/1".into(), [5.0, 0.0, 0.0])
         .unwrap();
     r.step(&ActionMap::default());
     r.assert_valid().unwrap();
-    let index = &r.state.compiled.tag_index;
+    let index = &r.state().compiled.tag_index;
     assert_eq!(index.slots(), 3);
     let beacon = index.id("beacon").unwrap();
     assert!(index.has(2, beacon) && !index.has(0, beacon));
@@ -70,8 +69,7 @@ fn spawned_templates_from_another_compilation_are_interned_by_name() {
     // Without one of the filter's tags the trigger ignores it.
     let mut partial = template.clone();
     partial.tags = vec!["beacon".into()];
-    r.state
-        .spawn(&partial, "beacon/2".into(), [5.0, 0.0, 0.2])
+    r.spawn(&partial, "beacon/2".into(), [5.0, 0.0, 0.2])
         .unwrap();
     r.step(&ActionMap::default());
     let trigger = r.system::<TriggerSystem>().unwrap();

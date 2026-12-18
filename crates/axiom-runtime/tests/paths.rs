@@ -57,7 +57,7 @@ fn steps(r: &mut WorldRuntime, n: usize) {
 
 fn position(r: &WorldRuntime, id: &str) -> Vec3 {
     Vec3::from_array(
-        r.state.transforms[r.state.compiled.indices[id]]
+        r.state().transforms[r.state().compiled.indices[id]]
             .as_ref()
             .unwrap()
             .position,
@@ -66,7 +66,7 @@ fn position(r: &WorldRuntime, id: &str) -> Vec3 {
 
 /// Local +Z of the entity in its parent's space (the facing direction).
 fn facing(r: &WorldRuntime, id: &str) -> Vec3 {
-    let t = r.state.transforms[r.state.compiled.indices[id]]
+    let t = r.state().transforms[r.state().compiled.indices[id]]
         .as_ref()
         .unwrap();
     Quat::from_array(t.rotation) * Vec3::Z
@@ -216,7 +216,7 @@ fn parented_and_rotated_paths_and_parented_followers() {
     );
     assert!(near(facing(&r, "car"), -Vec3::Z));
     // Moving the rig at runtime moves the path (and the follower) on the next step.
-    r.state.set_position("rig", [20.0, 0.0, 0.0]);
+    r.set_position("rig", [20.0, 0.0, 0.0]);
     steps(&mut r, 120);
     assert!(
         near(position(&r, "car"), Vec3::new(19.0, 0.0, -4.0)),
@@ -588,8 +588,8 @@ fn spawned_followers_halt_and_checkpoints_refuse_explicitly() {
         follower("car", json!({"path":"road"})),
     ])));
     steps(&mut r, 1);
-    let template = r.state.compiled.entities[r.state.compiled.indices["car"]].clone();
-    r.state.spawn(&template, "car/2".into(), [0.0; 3]).unwrap();
+    let template = r.state().compiled.entities[r.state().compiled.indices["car"]].clone();
+    r.spawn(&template, "car/2".into(), [0.0; 3]).unwrap();
     steps(&mut r, 1);
     assert!(summary(&r)["halted"]
         .as_str()

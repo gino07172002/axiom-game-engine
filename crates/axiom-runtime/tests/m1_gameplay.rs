@@ -61,7 +61,7 @@ fn key_gates_choices_and_stale_or_hidden_commands_are_recoverable() {
     choose(&mut r, "workshop", "inspect");
     choose(&mut r, "clue", "return");
     assert!(r
-        .state
+        .state()
         .gameplay
         .as_ref()
         .unwrap()
@@ -79,10 +79,10 @@ fn key_gates_choices_and_stale_or_hidden_commands_are_recoverable() {
 fn scene_activation_reaches_render_extraction() {
     let mut r = runtime();
     let before = r.render_frame().instances.len();
-    assert!(r.state.compiled.enabled[r.state.compiled.indices["platform"]]);
+    assert!(r.state().compiled.enabled[r.state().compiled.indices["platform"]]);
     choose(&mut r, "arrival", "help");
-    assert!(!r.state.compiled.enabled[r.state.compiled.indices["platform"]]);
-    assert!(r.state.compiled.enabled[r.state.compiled.indices["workbench"]]);
+    assert!(!r.state().compiled.enabled[r.state().compiled.indices["platform"]]);
+    assert!(r.state().compiled.enabled[r.state().compiled.indices["workbench"]]);
     assert_eq!(r.render_frame().views.len(), 1);
     assert_eq!(r.render_frame().instances.len(), before);
 }
@@ -99,15 +99,15 @@ fn m3a_p2_variable_slider_preserves_an_explicitly_enabled_entity() {
         }));
     w.resources.get_mut("behavior.program").unwrap()["variables"]["test_slider_value"] = json!(0);
     let mut r = WorldRuntime::new(w, 1, RuntimeRegistry::core()).unwrap();
-    let slot = r.state.compiled.indices["workbench"];
-    assert!(!r.state.compiled.enabled[slot]);
+    let slot = r.state().compiled.indices["workbench"];
+    assert!(!r.state().compiled.enabled[slot]);
     r.command(&RuntimeCommand::Call {
         capability: "core".into(),
         action: "set_enabled".into(),
         args: json!({"entity":"workbench","enabled":true}),
     })
     .unwrap();
-    assert!(r.state.compiled.enabled[slot]);
+    assert!(r.state().compiled.enabled[slot]);
     let before = r.render_frame().instances.len();
 
     r.command(&RuntimeCommand::Slide {
@@ -117,7 +117,7 @@ fn m3a_p2_variable_slider_preserves_an_explicitly_enabled_entity() {
     .unwrap();
 
     assert_eq!(obs(&r)["variables"]["test_slider_value"], 4);
-    assert!(r.state.compiled.enabled[slot]);
+    assert!(r.state().compiled.enabled[slot]);
     assert_eq!(r.render_frame().instances.len(), before);
 }
 
@@ -131,7 +131,7 @@ fn m3a_p2_reload_uses_authored_visibility_when_scenes_become_exclusive() {
     }
     let mut r = WorldRuntime::new(w.clone(), 1, RuntimeRegistry::core()).unwrap();
     r.set_active_scenes(Some(&["first".into(), "second".into()]));
-    assert_eq!(r.state.compiled.enabled, [true, true]);
+    assert_eq!(r.state().compiled.enabled, [true, true]);
 
     for scene in &mut w.scenes {
         scene.exclusive_group = Some("region".into());
@@ -139,8 +139,8 @@ fn m3a_p2_reload_uses_authored_visibility_when_scenes_become_exclusive() {
     w.scenes[1].active = false;
     r.reconcile(w, 2).unwrap();
 
-    assert!(r.state.compiled.enabled[r.state.compiled.indices["first"]]);
-    assert!(!r.state.compiled.enabled[r.state.compiled.indices["second"]]);
+    assert!(r.state().compiled.enabled[r.state().compiled.indices["first"]]);
+    assert!(!r.state().compiled.enabled[r.state().compiled.indices["second"]]);
 }
 #[test]
 fn typed_payloads_and_overflow_are_atomic() {
@@ -217,7 +217,7 @@ fn ui_bindings_localize_and_update_after_rules() {
     key(&mut r);
     assert_eq!(obs(&r)["bindings"]["chapter"], "Collected: Brass key");
     assert_eq!(obs(&r)["bindings"]["progress"], 1.0);
-    assert_eq!(r.state.gameplay.as_ref().unwrap().images.len(), 1);
+    assert_eq!(r.state().gameplay.as_ref().unwrap().images.len(), 1);
     let ctx = egui::Context::default();
     axiom_runtime::ui::configure(&ctx);
     let mut ui = axiom_runtime::ui::UiState {
@@ -285,9 +285,9 @@ fn checkpoints_restore_flags_timers_node_scene_and_do_not_reenter() {
     let mut fresh = WorldRuntime::new(world(), 19, RuntimeRegistry::core()).unwrap();
     fresh.restore_checkpoint(&c).unwrap();
     assert_eq!(fresh.rev, 19);
-    assert_eq!(fresh.state.tick, 2);
+    assert_eq!(fresh.state().tick, 2);
     assert_eq!(
-        fresh.state.gameplay.as_ref().unwrap().progress(),
+        fresh.state().gameplay.as_ref().unwrap().progress(),
         c.gameplay.clone().unwrap()
     );
     for _ in 0..4 {
@@ -376,27 +376,28 @@ fn checkpoint_restores_typed_columns_and_core_motion() {
         .unwrap();
     w.entities.push(e);
     let mut r = WorldRuntime::new(w, 1, RuntimeRegistry::core()).unwrap();
-    if let Column::Bool(v) = r
-        .state
-        .columns
-        .get_mut("game.flags")
-        .unwrap()
-        .fields
-        .get_mut("flag")
-        .unwrap()
-    {
-        v[0] = Some(true);
-    }
+    r.edit_state((), |s, ()| {
+        if let Column::Bool(v) = s
+            .columns
+            .get_mut("game.flags")
+            .unwrap()
+            .fields
+            .get_mut("flag")
+            .unwrap()
+        {
+            v[0] = Some(true);
+        }
+    });
     r.step(&ActionMap::default());
     let checkpoint = r.checkpoint().unwrap();
     r.step(&ActionMap::default());
     r.restore_checkpoint(&checkpoint).unwrap();
-    assert_eq!(r.state.tick, 1);
+    assert_eq!(r.state().tick, 1);
     assert!(
-        matches!(&r.state.columns["game.flags"].fields["flag"],Column::Bool(v) if v[0]==Some(true))
+        matches!(&r.state().columns["game.flags"].fields["flag"],Column::Bool(v) if v[0]==Some(true))
     );
     r.step(&ActionMap::default());
-    assert!((r.state.transforms[0].as_ref().unwrap().position[0] - 2.0 / 120.0).abs() < 0.0001);
+    assert!((r.state().transforms[0].as_ref().unwrap().position[0] - 2.0 / 120.0).abs() < 0.0001);
 }
 #[test]
 fn reachability_proves_three_endings_and_reports_exhausted_budget() {
@@ -454,7 +455,7 @@ fn fps_still_uses_its_registered_system_and_rejects_unsupported_save() {
     }
     r.assert_valid().unwrap();
     assert_eq!(r.observation().metrics["enemies_total"], 8);
-    assert!(r.state.gameplay.is_none());
+    assert!(r.state().gameplay.is_none());
     assert!(r.checkpoint().is_err());
 }
 
@@ -652,7 +653,7 @@ fn newly_activated_gameplay_rebases_initial_timers_and_node_end_saves() {
 fn committed_scene_flags_win_over_runtime_state_on_reload_and_undo() {
     let mut r = runtime();
     let enabled =
-        |r: &WorldRuntime, id: &str| r.state.compiled.enabled[r.state.compiled.indices[id]];
+        |r: &WorldRuntime, id: &str| r.state().compiled.enabled[r.state().compiled.indices[id]];
     // A committed scene switch is visible in observe and in extraction.
     let mut w = world();
     w.scenes[1].active = true;
@@ -702,14 +703,14 @@ fn idle_steps_change_nothing_and_rule_scene_switches_still_sync() {
     }
     let mut r = WorldRuntime::new(w, 1, RuntimeRegistry::core()).unwrap();
     let enabled =
-        |r: &WorldRuntime, id: &str| r.state.compiled.enabled[r.state.compiled.indices[id]];
+        |r: &WorldRuntime, id: &str| r.state().compiled.enabled[r.state().compiled.indices[id]];
     let before = obs(&r);
-    let visibility = r.state.compiled.enabled.clone();
+    let visibility = r.state().compiled.enabled.clone();
     for _ in 0..30 {
         r.step(&ActionMap::default());
     }
     assert_eq!(obs(&r), before);
-    assert_eq!(r.state.compiled.enabled, visibility);
+    assert_eq!(r.state().compiled.enabled, visibility);
     // A delayed rule switches scenes inside a fixed step: visibility follows.
     r.command(&RuntimeCommand::Emit {
         event: "arm".into(),

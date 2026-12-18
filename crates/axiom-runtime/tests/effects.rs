@@ -75,7 +75,7 @@ fn pinned_official_inventory_maps_24_materials_and_12_particles_without_template
 #[test]
 fn all_stations_focus_with_valid_frames_and_shared_reusable_render_components() {
     let mut r = runtime();
-    let ids = r.state.compiled.source.resources["showcase.tour"]["stations"]
+    let ids = r.state().compiled.source.resources["showcase.tour"]["stations"]
         .as_object()
         .unwrap()
         .keys()
@@ -412,7 +412,7 @@ fn bone_trails_restart_pause_and_hot_reload_preserve_unmodified_effects() {
             >= 2
     );
     let before = r.observation().metrics["vfx"].clone();
-    let mut updated = r.state.compiled.source.clone();
+    let mut updated = r.state().compiled.source.clone();
     updated.resources.get_mut("render.shaders").unwrap()["materials"]["rough-0"]["parameters"]
         ["roughness"] = json!(0.7);
     r.reconcile(updated, 2).unwrap();
@@ -456,7 +456,7 @@ fn bone_trails_restart_pause_and_hot_reload_preserve_unmodified_effects() {
 fn invalid_references_and_budgets_retain_the_last_usable_world() {
     let mut r = runtime();
     steps(&mut r, 2);
-    let original = r.state.compiled.source.clone();
+    let original = r.state().compiled.source.clone();
     let mut invalid = original.clone();
     invalid.resources.get_mut("vfx.library").unwrap()["emitters"]["fx/06-attached"]["bone"] =
         json!("missing-bone");
@@ -593,11 +593,11 @@ fn vertex_hook_signature_and_blend_modes_are_validated_as_material_contracts() {
 }
 
 fn camera(r: &WorldRuntime) -> (Vec3, Value) {
-    let slot = r.state.compiled.indices["tour/camera"];
+    let slot = r.state().compiled.indices["tour/camera"];
     (
-        Vec3::from_array(r.state.transforms[slot].as_ref().unwrap().position),
+        Vec3::from_array(r.state().transforms[slot].as_ref().unwrap().position),
         json!(
-            r.state.compiled.entities[slot]
+            r.state().compiled.entities[slot]
                 .camera
                 .as_ref()
                 .unwrap()
@@ -733,14 +733,14 @@ fn mouse_drags_wheel_and_map_clicks_drive_the_camera_through_commands() {
     // Clicking a pedestal label enters that exhibit.
     call(&mut r, "showcase", "reset_view", json!({}));
     frame(&mut r, vec![]);
-    let slot = r.state.compiled.indices["tour/camera"];
+    let slot = r.state().compiled.indices["tour/camera"];
     let view = axiom_runtime::presentation::RenderView {
         id: "tour/camera".into(),
         eye: camera(&r).0,
-        forward: glam::Quat::from_array(r.state.transforms[slot].as_ref().unwrap().rotation)
+        forward: glam::Quat::from_array(r.state().transforms[slot].as_ref().unwrap().rotation)
             * -Vec3::Z,
-        up: glam::Quat::from_array(r.state.transforms[slot].as_ref().unwrap().rotation) * Vec3::Y,
-        camera: r.state.compiled.entities[slot].camera.clone().unwrap(),
+        up: glam::Quat::from_array(r.state().transforms[slot].as_ref().unwrap().rotation) * Vec3::Y,
+        camera: r.state().compiled.entities[slot].camera.clone().unwrap(),
         instances: vec![],
     };
     let label = view
@@ -940,7 +940,7 @@ fn a_slider_drag_commits_against_the_revision_it_started_from() {
         vec![egui::Event::PointerMoved(at(40.0))],
     ));
     // Another author commits while the drag is held; the runtime reloads that revision.
-    r.state.revision = 5;
+    r.edit_state((), |s, ()| s.revision = 5);
     requests.extend(apply_frame(
         &ctx,
         &r,

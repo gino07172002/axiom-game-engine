@@ -25,8 +25,8 @@ fn clip_of(r: &WorldRuntime, id: &str) -> Value {
 }
 
 fn position(r: &WorldRuntime, id: &str) -> Vec3 {
-    let slot = r.state.compiled.indices[id];
-    Vec3::from_array(r.state.transforms[slot].as_ref().unwrap().position)
+    let slot = r.state().compiled.indices[id];
+    Vec3::from_array(r.state().transforms[slot].as_ref().unwrap().position)
 }
 
 #[test]
@@ -242,8 +242,8 @@ fn face_turns_toward_the_target_and_unknown_clips_are_reported() {
     run(&mut r, 2);
     let me = position(&r, "mascot/long");
     let target = position(&r, "mascot/short");
-    let slot = r.state.compiled.indices["mascot/long"];
-    let forward = Quat::from_array(r.state.transforms[slot].as_ref().unwrap().rotation) * Vec3::Z;
+    let slot = r.state().compiled.indices["mascot/long"];
+    let forward = Quat::from_array(r.state().transforms[slot].as_ref().unwrap().rotation) * Vec3::Z;
     let want = Vec3::new(target.x - me.x, 0.0, target.z - me.z).normalize();
     assert!(forward.dot(want) > 0.999, "{forward:?} vs {want:?}");
     let summary = r

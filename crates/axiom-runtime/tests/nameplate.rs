@@ -39,7 +39,8 @@ fn a_keyed_plate_follows_the_locale_and_falls_back_to_its_text() {
     r.step(&ActionMap::default());
     let plate: nameplate::Nameplate =
         serde_json::from_value(json!({"key":"plate_lumi","text":"fallback"})).unwrap();
-    let label = |r: &WorldRuntime| nameplate::label(r.state.gameplay.as_ref(), &plate).into_owned();
+    let label =
+        |r: &WorldRuntime| nameplate::label(r.state().gameplay.as_ref(), &plate).into_owned();
     let first = label(&r);
     assert!(first == "露米" || first == "Lumi", "{first}");
     for (locale, want) in [("en", "Lumi"), ("zh-TW", "露米")] {
@@ -53,7 +54,7 @@ fn a_keyed_plate_follows_the_locale_and_falls_back_to_its_text() {
     let missing: nameplate::Nameplate =
         serde_json::from_value(json!({"key":"plate_nobody","text":"Nobody"})).unwrap();
     assert_eq!(
-        nameplate::label(r.state.gameplay.as_ref(), &missing),
+        nameplate::label(r.state().gameplay.as_ref(), &missing),
         "Nobody"
     );
 }

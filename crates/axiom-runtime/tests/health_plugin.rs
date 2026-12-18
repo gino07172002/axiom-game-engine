@@ -37,14 +37,13 @@ fn arena(hp: f32) -> World {
 }
 fn hp(r: &WorldRuntime, id: &str) -> Option<f32> {
     health::value(
-        r.state.extension::<HealthColumn>(health::KEY),
-        r.state.compiled.indices[id],
+        r.state().extension::<HealthColumn>(health::KEY),
+        r.state().compiled.indices[id],
     )
 }
 fn set_hp(r: &mut WorldRuntime, id: &str, value: f32) {
-    let slot = r.state.compiled.indices[id];
-    r.state
-        .extension_mut::<HealthColumn>(health::KEY)
+    let slot = r.state().compiled.indices[id];
+    r.extension_mut::<HealthColumn>(health::KEY)
         .unwrap()
         .set(slot, value);
 }
@@ -213,8 +212,8 @@ fn the_scenario_hash_does_not_depend_on_who_owns_health() {
 #[test]
 fn health_stays_in_range_and_an_invalid_value_is_never_saved() {
     let mut r = WorldRuntime::new(arena(100.0), 1, with_stats()).unwrap();
-    let slot = r.state.compiled.indices["hero"];
-    let column = r.state.extension_mut::<HealthColumn>(health::KEY).unwrap();
+    let slot = r.state().compiled.indices["hero"];
+    let column = r.extension_mut::<HealthColumn>(health::KEY).unwrap();
     // A negative amount heals, but never past max; a NaN amount does not poison the value.
     column.damage(slot, -1.0);
     assert_eq!(column.value(slot), Some(100.0));
@@ -233,7 +232,7 @@ fn content_without_health_saves_a_provably_empty_envelope() {
     w.entities = vec![entity("crate", None)];
     let r = WorldRuntime::new(w, 1, with_stats()).unwrap();
     // The column exists (a spawn may bring health), one empty slot per authored entity.
-    assert!(r.state.has_extension(health::KEY));
+    assert!(r.state().has_extension(health::KEY));
     let saved = r.checkpoint().unwrap();
     let envelope = &saved.extensions["health"];
     assert_eq!(
@@ -248,24 +247,23 @@ fn a_spawned_entity_gets_health_even_when_no_authored_entity_has_any() {
     let mut w = World::empty("plain");
     w.entities = vec![entity("crate", None)];
     let mut r = WorldRuntime::new(w, 1, with_stats()).unwrap();
-    let mut template = r.state.compiled.entities[0].clone();
+    let mut template = r.state().compiled.entities[0].clone();
     template
         .components
         .insert("core.health".into(), json!({"value": 30.0, "max": 30.0}));
-    let spawned = r.state.spawn(&template, "unit".into(), [0.0; 3]).unwrap();
+    let spawned = r.spawn(&template, "unit".into(), [0.0; 3]).unwrap();
     assert_eq!(hp(&r, "unit"), Some(30.0));
     assert_eq!(
-        r.state.resolve(spawned),
-        Some(r.state.compiled.indices["unit"])
+        r.state().resolve(spawned),
+        Some(r.state().compiled.indices["unit"])
     );
 }
 
 #[test]
 fn a_health_layout_the_loader_would_refuse_is_never_saved() {
     let mut r = WorldRuntime::new(arena(100.0), 1, with_stats()).unwrap();
-    let slot = r.state.compiled.indices["hero"];
-    r.state
-        .extension_mut::<HealthColumn>(health::KEY)
+    let slot = r.state().compiled.indices["hero"];
+    r.extension_mut::<HealthColumn>(health::KEY)
         .unwrap()
         .put(slot, None);
     let error = format!("{:#}", r.checkpoint().unwrap_err());
@@ -300,8 +298,7 @@ fn saves_with_the_first_bare_health_form_still_load() {
 #[test]
 fn a_health_row_without_an_entity_is_never_saved() {
     let mut r = WorldRuntime::new(arena(80.0), 1, with_stats()).unwrap();
-    r.state
-        .extension_mut::<HealthColumn>(health::KEY)
+    r.extension_mut::<HealthColumn>(health::KEY)
         .unwrap()
         .push(None);
     let error = format!("{:#}", r.checkpoint().unwrap_err());

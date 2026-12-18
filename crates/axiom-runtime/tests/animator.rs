@@ -833,7 +833,7 @@ fn an_eight_direction_blend_replays_identically_and_steps_without_allocating() {
     walker.components.remove("animation.player");
     let count = |w: World| {
         let mut r = WorldRuntime::new(w, 1, axiom_official::installed_registry()).unwrap();
-        if r.state
+        if r.state()
             .compiled
             .entities
             .iter()

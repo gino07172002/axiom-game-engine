@@ -69,7 +69,7 @@ fn steps(r: &mut WorldRuntime, n: usize) {
 
 fn position(r: &WorldRuntime, id: &str) -> Vec3 {
     Vec3::from_array(
-        r.state.transforms[r.state.compiled.indices[id]]
+        r.state().transforms[r.state().compiled.indices[id]]
             .as_ref()
             .unwrap()
             .position,
@@ -78,7 +78,7 @@ fn position(r: &WorldRuntime, id: &str) -> Vec3 {
 
 fn rotation(r: &WorldRuntime, id: &str) -> glam::Quat {
     glam::Quat::from_array(
-        r.state.transforms[r.state.compiled.indices[id]]
+        r.state().transforms[r.state().compiled.indices[id]]
             .as_ref()
             .unwrap()
             .rotation,

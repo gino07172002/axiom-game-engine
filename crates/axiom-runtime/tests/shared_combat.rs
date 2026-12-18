@@ -57,14 +57,18 @@ fn step(r: &mut WorldRuntime, n: u32) {
     for _ in 0..n {
         r.step(&ActionMap::default());
         r.assert_valid().unwrap();
-        assert!(r.state.events.fault.is_none(), "{:?}", r.state.events.fault);
+        assert!(
+            r.state().events.fault.is_none(),
+            "{:?}",
+            r.state().events.fault
+        );
     }
 }
 fn hp(r: &WorldRuntime, id: &str) -> f32 {
-    r.state
+    r.state()
         .extension::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
         .unwrap()
-        .value(r.state.compiled.indices[id])
+        .value(r.state().compiled.indices[id])
         .unwrap()
 }
 fn raider(w: &mut World, p: [f32; 2], health: f32) {
@@ -103,7 +107,7 @@ fn hero_and_squad_share_guard_health_and_death_without_duplicate_events() {
     call(&mut r, "action", "lock", json!({}));
     call(&mut r, "action", "attack", json!({}));
     step(&mut r, 40);
-    let scene = &axiom_plugin_combat::combat(&r.state).unwrap().scene;
+    let scene = &axiom_plugin_combat::combat(r.state()).unwrap().scene;
     assert_eq!(scene.bodies["enemy/guard"].health, hp(&r, "enemy/guard"));
     assert!(hp(&r, "enemy/guard") < 52.0);
     let recent = r.observation().metrics["combat"]["recent"]
@@ -115,7 +119,7 @@ fn hero_and_squad_share_guard_health_and_death_without_duplicate_events() {
         .iter()
         .any(|v| v["receipt"]["source"] == "squad/soldier/4"));
     let before = hp(&r, "enemy/guard");
-    let mut edited = r.state.compiled.source.clone();
+    let mut edited = r.state().compiled.source.clone();
     edited.title = "Shared damage retained".into();
     r.reconcile(edited, 2).unwrap();
     assert_eq!(hp(&r, "enemy/guard"), before);
@@ -141,8 +145,10 @@ fn hit_burst_beyond_the_event_queue_defers_events_instead_of_freezing() {
             .unwrap()
     };
     let start = published(&r);
-    let burst_tick = r.state.tick + 1;
-    let combat = axiom_plugin_combat::combat_mut(&mut r.state).unwrap();
+    let burst_tick = r.state().tick + 1;
+    let combat = r
+        .extension_mut::<axiom_combat::session::Combat>(axiom_plugin_combat::KEY)
+        .unwrap();
     let hit = combat
         .scene
         .attempt("hero", "enemy/guard", 0.1, 5.0, None)
@@ -185,7 +191,9 @@ fn a_reload_that_changes_the_combat_contract_waits_for_the_event_backlog() {
                 .unwrap()
         };
         let start = published(&r);
-        let combat = axiom_plugin_combat::combat_mut(&mut r.state).unwrap();
+        let combat = r
+            .extension_mut::<axiom_combat::session::Combat>(axiom_plugin_combat::KEY)
+            .unwrap();
         let hit = combat
             .scene
             .attempt("hero", "enemy/guard", 0.1, 5.0, None)
@@ -193,7 +201,7 @@ fn a_reload_that_changes_the_combat_contract_waits_for_the_event_backlog() {
         combat.submit(vec![hit; 200]).unwrap();
         step(&mut r, 1);
         assert_eq!(r.observation().metrics["combat"]["queued_events"], 72);
-        let mut edited = r.state.compiled.source.clone();
+        let mut edited = r.state().compiled.source.clone();
         edited.title = "Contract edit during a combat backlog".into();
         if change_contract {
             let lock = edited.packages.as_mut().unwrap();
@@ -239,7 +247,7 @@ fn moving_controllers_cannot_cross_each_others_live_bodies() {
         r.step(&ActionMap([("move_z".into(), 1.0)].into()));
         r.assert_valid().unwrap();
     }
-    let scene = &axiom_plugin_combat::combat(&r.state).unwrap().scene;
+    let scene = &axiom_plugin_combat::combat(r.state()).unwrap().scene;
     assert!(scene.bodies["hero"].position.y > -0.5);
     call(
         &mut r,
@@ -250,7 +258,7 @@ fn moving_controllers_cannot_cross_each_others_live_bodies() {
     for _ in 0..240 {
         r.step(&ActionMap::default());
         r.assert_valid().unwrap();
-        let scene = &axiom_plugin_combat::combat(&r.state).unwrap().scene;
+        let scene = &axiom_plugin_combat::combat(r.state()).unwrap().scene;
         let (a, b) = (&scene.bodies["hero"], &scene.bodies["squad/soldier/4"]);
         assert!(a.position.distance(b.position) + 0.001 >= a.radius + b.radius);
     }
@@ -272,7 +280,7 @@ fn production_avoids_foreign_bodies_and_keeps_generated_handles_on_reload() {
         r.observation().metrics["rts"]["summary"]["stats"]["produced"],
         2
     );
-    let scene = &axiom_plugin_combat::combat(&r.state).unwrap().scene;
+    let scene = &axiom_plugin_combat::combat(r.state()).unwrap().scene;
     scene.validate().unwrap();
     assert_ne!(
         scene.bodies["produced/0/1"].position,
@@ -282,7 +290,7 @@ fn production_avoids_foreign_bodies_and_keeps_generated_handles_on_reload() {
     w.title = "Keep combat handles".into();
     r.reconcile(w, 2).unwrap();
     assert_eq!(
-        axiom_plugin_combat::combat(&r.state).unwrap().scene.bodies["produced/0/1"].handle,
+        axiom_plugin_combat::combat(r.state()).unwrap().scene.bodies["produced/0/1"].handle,
         handle
     );
 }
@@ -300,7 +308,7 @@ fn hero_locks_and_kills_rts_enemy_and_rts_removes_dead_selection_paths() {
     call(&mut r, "action", "attack", json!({}));
     step(&mut r, 45);
     assert_eq!(hp(&r, "enemy/raider"), 0.0);
-    assert!(!r.state.compiled.enabled[r.state.compiled.indices["enemy/raider"]]);
+    assert!(!r.state().compiled.enabled[r.state().compiled.indices["enemy/raider"]]);
     assert_eq!(r.observation().metrics["combat"]["deaths"], 1);
     assert_eq!(r.observation().metrics["action"]["victory"], false);
     assert_eq!(
@@ -318,9 +326,10 @@ fn action_lock_skips_a_suppressed_rts_target_in_shared_combat() {
     let target = |r: &WorldRuntime| r.observation().metrics["action"]["target"]["id"].clone();
     call(&mut r, "action", "lock", json!({}));
     assert_eq!(target(&r), "enemy/raider");
-    r.state
-        .set_control_suppressed("enemy/raider", ControlFlags::TARGETABLE, true)
-        .unwrap();
+    r.edit_state((), |s, ()| {
+        s.set_control_suppressed("enemy/raider", ControlFlags::TARGETABLE, true)
+    })
+    .unwrap();
     step(&mut r, 1);
     assert!(target(&r).is_null());
     call(&mut r, "action", "lock", json!({}));
@@ -339,15 +348,16 @@ fn control_suppression_survives_reload_for_an_rts_produced_entity() {
     );
     step(&mut r, 500);
     let id = "produced/0/1";
-    r.state
-        .set_control_suppressed(id, ControlFlags::TARGETABLE, true)
-        .unwrap();
+    r.edit_state((id,), |s, (id,)| {
+        s.set_control_suppressed(id, ControlFlags::TARGETABLE, true)
+    })
+    .unwrap();
     w.entities.push(Entity::new("extra"));
-    let old_slot = r.state.compiled.indices[id];
+    let old_slot = r.state().compiled.indices[id];
     r.reconcile(w, 2).unwrap();
-    assert_ne!(r.state.compiled.indices[id], old_slot);
-    assert_eq!(r.state.control_suppressed(id), ControlFlags::TARGETABLE);
-    assert_eq!(r.state.control_suppressed("extra"), ControlFlags::empty());
+    assert_ne!(r.state().compiled.indices[id], old_slot);
+    assert_eq!(r.state().control_suppressed(id), ControlFlags::TARGETABLE);
+    assert_eq!(r.state().control_suppressed("extra"), ControlFlags::empty());
 }
 
 #[test]
@@ -362,14 +372,14 @@ fn m3a_p2_title_reload_keeps_a_defeated_rts_unit_hidden() {
     call(&mut r, "action", "attack", json!({}));
     step(&mut r, 45);
     assert_eq!(hp(&r, "enemy/raider"), 0.0);
-    assert!(!r.state.compiled.enabled[r.state.compiled.indices["enemy/raider"]]);
+    assert!(!r.state().compiled.enabled[r.state().compiled.indices["enemy/raider"]]);
     let instances = r.render_frame().instances.len();
 
     w.title = "Renamed battlefield".into();
     r.reconcile(w, 2).unwrap();
 
     assert_eq!(hp(&r, "enemy/raider"), 0.0);
-    assert!(!r.state.compiled.enabled[r.state.compiled.indices["enemy/raider"]]);
+    assert!(!r.state().compiled.enabled[r.state().compiled.indices["enemy/raider"]]);
     assert_eq!(r.render_frame().instances.len(), instances);
 }
 
@@ -414,7 +424,7 @@ fn m3a_p2_decorative_switch_leaves_a_defeated_hero_under_an_rts_unit() {
         step(&mut r, 1);
     }
     assert_eq!(hp(&r, "hero"), 0.0);
-    let hero = axiom_plugin_combat::combat(&r.state).unwrap().scene.bodies["hero"].position;
+    let hero = axiom_plugin_combat::combat(r.state()).unwrap().scene.bodies["hero"].position;
     call(
         &mut r,
         "rts",
@@ -422,7 +432,7 @@ fn m3a_p2_decorative_switch_leaves_a_defeated_hero_under_an_rts_unit() {
         json!({"units":["squad/soldier/4"], "destination":hero.to_array()}),
     );
     step(&mut r, 240);
-    let combat = &axiom_plugin_combat::combat(&r.state).unwrap().scene;
+    let combat = &axiom_plugin_combat::combat(r.state()).unwrap().scene;
     let soldier = &combat.bodies["squad/soldier/4"];
     assert!(soldier.alive());
     assert!(
@@ -430,17 +440,17 @@ fn m3a_p2_decorative_switch_leaves_a_defeated_hero_under_an_rts_unit() {
         "{:?} {hero:?}",
         soldier.position
     );
-    let slot = r.state.compiled.indices["decoration"];
-    assert!(!r.state.compiled.enabled[slot]);
+    let slot = r.state().compiled.indices["decoration"];
+    assert!(!r.state().compiled.enabled[slot]);
 
     active.push("decoration".into());
     r.set_active_scenes(Some(&active));
     // The switch reaches collision at the next fixed step and does not touch scoped geometry.
     step(&mut r, 1);
 
-    assert!(r.state.compiled.enabled[slot]);
+    assert!(r.state().compiled.enabled[slot]);
     assert_eq!(
-        axiom_plugin_combat::combat(&r.state).unwrap().scene.bodies["hero"].position,
+        axiom_plugin_combat::combat(r.state()).unwrap().scene.bodies["hero"].position,
         hero
     );
     assert_eq!(
@@ -501,7 +511,7 @@ fn shared_wall_blocks_rts_damage_hero_motion_and_survives_hot_reload() {
         r.assert_valid().unwrap();
     }
     assert!(
-        r.state.transforms[r.state.compiled.indices["hero"]]
+        r.state().transforms[r.state().compiled.indices["hero"]]
             .as_ref()
             .unwrap()
             .position[0]
@@ -515,14 +525,14 @@ fn shared_wall_blocks_rts_damage_hero_motion_and_survives_hot_reload() {
             > 0
     );
     let old = r.observation().metrics["combat"].clone();
-    let ids = r.state.ids.clone();
+    let ids = r.state().ids.clone();
     w.title = "Shared combat reload".into();
     r.reconcile(w, 2).unwrap();
     assert_eq!(
         r.observation().metrics["combat"]["sequence"],
         old["sequence"]
     );
-    assert_eq!(r.state.ids, ids);
+    assert_eq!(r.state().ids, ids);
     step(&mut r, 20);
     assert_eq!(hp(&r, "hero"), 300.0);
 }

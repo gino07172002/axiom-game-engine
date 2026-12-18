@@ -69,7 +69,7 @@ fn the_default_prompt_takes_the_theme_prompt_look() {
         r.step(&axiom_runtime::ActionMap::default());
     }
     assert!(
-        r.state.gameplay.as_ref().unwrap().prompt.is_some(),
+        r.state().gameplay.as_ref().unwrap().prompt.is_some(),
         "the player is in range of Ming"
     );
     let ctx = egui::Context::default();

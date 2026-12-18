@@ -79,27 +79,27 @@ fn input_contexts_route_controls_pointers_and_cameras_without_pausing_simulation
         6
     );
     call(&mut r, "rts", "select", json!({"ids":[]}));
-    let hero = r.state.compiled.indices["hero"];
-    let camera = r.state.compiled.indices["squad/camera"];
-    let old_hero = r.state.transforms[hero].clone();
-    let old_camera = r.state.transforms[camera].clone();
+    let hero = r.state().compiled.indices["hero"];
+    let camera = r.state().compiled.indices["squad/camera"];
+    let old_hero = r.state().transforms[hero].clone();
+    let old_camera = r.state().transforms[camera].clone();
     let input = ActionMap([("move_x".into(), 1.0), ("camera.x".into(), 1.0)].into());
     r.step(&input);
-    assert_eq!(r.state.transforms[hero], old_hero);
+    assert_eq!(r.state().transforms[hero], old_hero);
     assert!(r.observation().metrics["rts"]["selected"]
         .as_array()
         .unwrap()
         .is_empty());
-    assert_ne!(r.state.transforms[camera], old_camera);
+    assert_ne!(r.state().transforms[camera], old_camera);
     assert_eq!(r.render_frame().views[0].id, "squad/camera");
-    let old_camera = r.state.transforms[camera].clone();
+    let old_camera = r.state().transforms[camera].clone();
     call(&mut r, "input", "activate", json!({"context":"hero"}));
     assert!(r.pointer_allowed());
     r.step(&input);
-    assert_ne!(r.state.transforms[hero], old_hero);
-    assert_eq!(r.state.transforms[camera], old_camera);
+    assert_ne!(r.state().transforms[hero], old_hero);
+    assert_eq!(r.state().transforms[camera], old_camera);
     assert_eq!(r.render_frame().views[0].id, "camera");
-    let old_hero = r.state.transforms[hero].clone();
+    let old_hero = r.state().transforms[hero].clone();
     r.screen_pointer(
         axiom_runtime::world::PointerKind::SecondaryDown,
         [0.3, 0.4],
@@ -107,7 +107,7 @@ fn input_contexts_route_controls_pointers_and_cameras_without_pausing_simulation
         false,
     )
     .unwrap();
-    assert_eq!(r.state.transforms[hero], old_hero);
+    assert_eq!(r.state().transforms[hero], old_hero);
     assert_eq!(r.observation().metrics["rts"]["summary"]["tick"], 2);
     let switch = ActionMap([("context.next".into(), 1.0)].into());
     r.step(&switch);
@@ -143,11 +143,12 @@ fn native_events_cannot_be_impersonated_by_player_commands() {
         r.observation().metrics["gameplay"]["variables"]["quest.supplies"],
         0
     );
-    r.state
-        .events
-        .publish("action.simulate", "rts.delivered", 0, BTreeMap::new());
+    r.edit_state((), |s, ()| {
+        s.events
+            .publish("action.simulate", "rts.delivered", 0, BTreeMap::new())
+    });
     assert!(r.assert_valid().is_err());
-    assert_eq!(r.state.events.pending.len(), 0);
+    assert_eq!(r.state().events.pending.len(), 0);
 }
 #[test]
 fn unrelated_reload_preserves_progress_and_generated_entity_handles() {
@@ -161,15 +162,15 @@ fn unrelated_reload_preserves_progress_and_generated_entity_handles() {
         json!({"building":"squad/base","recipe":"soldier","count":1}),
     );
     steps(&mut r, 600);
-    let slot = r.state.compiled.indices["produced/0/1"];
-    let handle = r.state.ids[slot];
+    let slot = r.state().compiled.indices["produced/0/1"];
+    let handle = r.state().ids[slot];
     let before = r.observation().metrics["gameplay"]["variables"].clone();
-    let mut world = r.state.compiled.source.clone();
+    let mut world = r.state().compiled.source.clone();
     world.title = "Joint operation hot edit".into();
     r.reconcile(world, 2).unwrap();
     steps(&mut r, 10);
     assert_eq!(
-        r.state.ids[r.state.compiled.indices["produced/0/1"]],
+        r.state().ids[r.state().compiled.indices["produced/0/1"]],
         handle
     );
     assert_eq!(
@@ -182,35 +183,39 @@ fn unrelated_reload_preserves_progress_and_generated_entity_handles() {
             .unwrap()
             >= before["quest.supplies"].as_i64().unwrap()
     );
-    assert_eq!(r.state.events.pending.len(), 0);
+    assert_eq!(r.state().events.pending.len(), 0);
 }
 #[test]
 fn event_delivery_is_atomic_and_an_edited_consumer_can_retry_the_pending_batch() {
     let mut r = runtime();
-    r.state.events.publish(
-        "rts.simulate",
-        "rts.produced",
-        0,
-        [("entity".into(), Scalar::Text("fixture".into()))].into(),
-    );
-    for amount in [i64::MAX, 1] {
-        r.state.events.publish(
+    r.edit_state((), |s, ()| {
+        s.events.publish(
             "rts.simulate",
-            "rts.delivered",
+            "rts.produced",
             0,
-            [
-                ("amount".into(), Scalar::Int(amount)),
-                ("faction".into(), Scalar::Int(0)),
-            ]
-            .into(),
-        );
+            [("entity".into(), Scalar::Text("fixture".into()))].into(),
+        )
+    });
+    for amount in [i64::MAX, 1] {
+        r.edit_state((amount,), |s, (amount,)| {
+            s.events.publish(
+                "rts.simulate",
+                "rts.delivered",
+                0,
+                [
+                    ("amount".into(), Scalar::Int(amount)),
+                    ("faction".into(), Scalar::Int(0)),
+                ]
+                .into(),
+            )
+        });
     }
     r.step(&ActionMap::default());
-    assert!(r.state.events.fault.is_some());
-    assert_eq!(r.state.events.pending.len(), 3);
-    let stopped_tick = r.state.tick;
+    assert!(r.state().events.fault.is_some());
+    assert_eq!(r.state().events.pending.len(), 3);
+    let stopped_tick = r.state().tick;
     r.step(&ActionMap::default());
-    assert_eq!(r.state.tick, stopped_tick);
+    assert_eq!(r.state().tick, stopped_tick);
     assert_eq!(
         r.observation().metrics["gameplay"]["variables"]["quest.trained"],
         0
@@ -219,7 +224,7 @@ fn event_delivery_is_atomic_and_an_edited_consumer_can_retry_the_pending_batch()
         r.observation().metrics["gameplay"]["variables"]["quest.supplies"],
         0
     );
-    let mut source = r.state.compiled.source.clone();
+    let mut source = r.state().compiled.source.clone();
     source
         .packages
         .as_mut()
@@ -232,7 +237,7 @@ fn event_delivery_is_atomic_and_an_edited_consumer_can_retry_the_pending_batch()
         .remove("rts.produced");
     assert!(r.reconcile(source, 2).is_err());
     assert_eq!(r.rev, 1);
-    let mut source = r.state.compiled.source.clone();
+    let mut source = r.state().compiled.source.clone();
     let program = source.resources.get_mut("behavior.program").unwrap();
     program["rules"]
         .as_array_mut()
@@ -243,7 +248,7 @@ fn event_delivery_is_atomic_and_an_edited_consumer_can_retry_the_pending_batch()
     r.reconcile(source, 3).unwrap();
     r.step(&ActionMap::default());
     r.assert_valid().unwrap();
-    assert_eq!(r.state.events.pending.len(), 0);
+    assert_eq!(r.state().events.pending.len(), 0);
     assert_eq!(
         r.observation().metrics["gameplay"]["variables"]["quest.trained"],
         1
@@ -257,20 +262,21 @@ fn event_delivery_is_atomic_and_an_edited_consumer_can_retry_the_pending_batch()
 fn contract_queue_overflow_and_unsupported_checkpoints_are_explicit() {
     let mut r = runtime();
     for _ in 0..129 {
-        r.state
-            .events
-            .publish("action.simulate", "action.victory", 0, BTreeMap::new());
+        r.edit_state((), |s, ()| {
+            s.events
+                .publish("action.simulate", "action.victory", 0, BTreeMap::new())
+        });
     }
-    assert_eq!(r.state.events.pending.len(), 128);
-    assert!(r.state.events.fault.is_some());
+    assert_eq!(r.state().events.pending.len(), 128);
+    assert!(r.state().events.fault.is_some());
     assert!(r.checkpoint().is_err());
 }
 #[test]
 fn failed_native_spawn_does_not_publish_a_production_completion() {
     let mut r = runtime();
-    let template = r.state.compiled.entities[r.state.compiled.indices["squad/soldier/4"]].clone();
-    r.state
-        .spawn(&template, "produced/0/1".into(), [9.5, 0.0, 5.5])
+    let template =
+        r.state().compiled.entities[r.state().compiled.indices["squad/soldier/4"]].clone();
+    r.spawn(&template, "produced/0/1".into(), [9.5, 0.0, 5.5])
         .unwrap();
     call(
         &mut r,
@@ -376,7 +382,7 @@ fn compact_quest_choices_stay_visible_and_click_through_the_shared_command_path(
 #[test]
 fn batch_preflight_checks_input_context_ids_like_the_real_activation() {
     let mut r = runtime();
-    let before = r.state.contexts.as_ref().unwrap().observation()["context"].clone();
+    let before = r.state().contexts.as_ref().unwrap().observation()["context"].clone();
     let batch = RuntimeCommand::Batch {
         commands: vec![
             RuntimeCommand::Call {
@@ -397,7 +403,7 @@ fn batch_preflight_checks_input_context_ids_like_the_real_activation() {
     // Refused before the first item applied: nothing to redo on a retry.
     assert_ne!(before, json!("hero"));
     assert_eq!(
-        r.state.contexts.as_ref().unwrap().observation()["context"],
+        r.state().contexts.as_ref().unwrap().observation()["context"],
         before
     );
 }

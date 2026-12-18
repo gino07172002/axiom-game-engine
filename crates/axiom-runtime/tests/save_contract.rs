@@ -39,8 +39,8 @@ fn steps(r: &mut WorldRuntime, n: u32) {
 fn fingerprint(r: &WorldRuntime) -> (String, u64, usize, Value) {
     (
         state_hash(r).unwrap(),
-        r.state.tick,
-        r.state.compiled.len(),
+        r.state().tick,
+        r.state().compiled.len(),
         r.observation().metrics["fsm"].clone(),
     )
 }
@@ -234,18 +234,18 @@ fn restoring_drops_runtime_spawned_entities() {
     steps(&mut r, 5);
     let saved = r.checkpoint().unwrap();
     let hash = state_hash(&r).unwrap();
-    let template = r.state.compiled.entities[0].clone();
-    let spawned = r.state.spawn(&template, "extra".into(), [0.0; 3]).unwrap();
+    let template = r.state().compiled.entities[0].clone();
+    let spawned = r.spawn(&template, "extra".into(), [0.0; 3]).unwrap();
     steps(&mut r, 3);
     // Saving refuses runtime-spawned entities (they are not persisted), explicitly.
     let error = format!("{:#}", r.checkpoint().unwrap_err());
     assert!(error.contains("runtime-spawned"), "{error}");
     r.restore_checkpoint(&saved).unwrap();
-    assert_eq!(r.state.resolve(spawned), None);
-    assert!(!r.state.compiled.indices.contains_key("extra"));
+    assert_eq!(r.state().resolve(spawned), None);
+    assert!(!r.state().compiled.indices.contains_key("extra"));
     assert_eq!(state_hash(&r).unwrap(), hash);
     // Handles issued later never collide with the dropped one.
-    let again = r.state.spawn(&template, "extra".into(), [0.0; 3]).unwrap();
+    let again = r.spawn(&template, "extra".into(), [0.0; 3]).unwrap();
     assert!(again.generation > spawned.generation);
 }
 

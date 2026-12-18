@@ -112,7 +112,7 @@ fn preview_cas_and_undo_on_a_plugin_owned_component() {
     .unwrap();
     r.reconcile(s.current().unwrap().1, 4).unwrap();
     let column = r
-        .state
+        .state()
         .extension::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
         .unwrap();
     assert_eq!(column.get(0).map(|h| h.value), Some(55.0));
