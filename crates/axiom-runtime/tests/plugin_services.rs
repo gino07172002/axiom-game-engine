@@ -600,6 +600,32 @@ fn control_suppression_hot_reload_follows_ids_and_observation_lists_nonzero_bits
     );
 }
 
+/// Panics from a spawn hook (the batch unwinds part way).
+fn panicking_spawn_hook(_: &mut axiom_runtime::world::RuntimeState, _: usize) {
+    panic!("hook");
+}
+/// Codex review round 17: a savable world whose structural batch unwound part way refuses
+/// to checkpoint (instead of saving a half-applied batch).
+#[test]
+fn a_poisoned_state_refuses_to_checkpoint() {
+    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
+    let mut w = world();
+    w.capabilities.insert("save".into(), 1);
+    let mut registry = axiom_official::installed_registry();
+    let mut hook = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
+    hook.spawned = Some(panicking_spawn_hook);
+    registry.extension("zz.panic", hook);
+    let mut r = WorldRuntime::new(w, 1, registry).unwrap();
+    r.checkpoint().unwrap();
+    let template = r.state().compiled.entities[r.state().compiled.indices["face"]].clone();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        r.spawn(&template, "copy".into(), [0.0; 3])
+    }));
+    assert!(caught.is_err());
+    let error = format!("{:#}", r.checkpoint().unwrap_err());
+    assert!(error.contains("unwound part way"), "{error}");
+}
+
 #[test]
 fn control_suppression_round_trips_through_checkpoint_json() {
     let mut w = world();

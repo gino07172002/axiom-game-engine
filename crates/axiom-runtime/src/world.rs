@@ -211,6 +211,10 @@ pub struct RuntimeState {
     /// Whether a structural batch is running its despawn hooks: structural changes are
     /// refused then (the batch validated its slots).
     despawn_hooks: bool,
+    /// A structural batch unwound part way (a hook panicked and a caller caught it): the
+    /// state may be half-applied, so it refuses further structure, ticks, checkpoints and
+    /// same-world reloads. `restore_checkpoint` or switching content replaces it.
+    poisoned: bool,
     /// Entities dynamically disabled via `core.set_enabled` (preserved across `sync_scenes`).
     pub disabled_entities: BTreeSet<String>,
     control_suppression: Vec<u8>,
@@ -300,6 +304,7 @@ impl RuntimeState {
             free_slots: self.free_slots.clone(),
             structure: self.structure,
             despawn_hooks: self.despawn_hooks,
+            poisoned: self.poisoned,
             disabled_entities: self.disabled_entities.clone(),
             control_suppression: self.control_suppression.clone(),
             scene_active_override: self.scene_active_override.clone(),
@@ -537,6 +542,40 @@ impl RuntimeState {
     /// before spawns (a batch may free a slot or an ID and reuse it). Returns, per operation,
     /// the handle of the entity a spawn created. Never creates an authoring revision.
     pub fn apply_structure(
+        &mut self,
+        ops: &[StructuralOp<'_>],
+    ) -> Result<Vec<Option<RuntimeEntityId>>> {
+        ensure!(
+            !self.poisoned,
+            "structural changes are refused: an earlier structural batch unwound part way (restore a checkpoint)"
+        );
+        // A hook that panics leaves the batch half-applied; if a caller catches the unwind,
+        // the state says so instead of passing for consistent (Codex review round 17).
+        struct Batch<'a> {
+            state: &'a mut RuntimeState,
+            done: bool,
+        }
+        impl Drop for Batch<'_> {
+            fn drop(&mut self) {
+                if !self.done {
+                    self.state.poisoned = true;
+                    self.state.despawn_hooks = false;
+                }
+            }
+        }
+        let batch = &mut Batch {
+            state: self,
+            done: false,
+        };
+        let result = batch.state.apply_structure_unguarded(ops);
+        batch.done = true;
+        result
+    }
+    /// Whether a structural batch unwound part way on this state (see `apply_structure`).
+    pub fn poisoned(&self) -> bool {
+        self.poisoned
+    }
+    fn apply_structure_unguarded(
         &mut self,
         ops: &[StructuralOp<'_>],
     ) -> Result<Vec<Option<RuntimeEntityId>>> {
@@ -809,6 +848,7 @@ impl RuntimeState {
             free_slots: Vec::new(),
             structure: 0,
             despawn_hooks: false,
+            poisoned: false,
             disabled_entities: BTreeSet::new(),
             control_suppression: vec![0; compiled.len()],
             scene_active_override: None,
@@ -2834,6 +2874,10 @@ impl WorldRuntime {
     /// Saving needs every system's transient state to be saveable now (`checkpoint_ready`).
     pub(crate) fn checkpoint_ready(&self) -> Result<()> {
         ensure!(
+            !self.state.poisoned,
+            "cannot checkpoint: a structural batch unwound part way"
+        );
+        ensure!(
             self.state.queued_calls.is_empty(),
             "cannot checkpoint with pending plugin calls"
         );
@@ -3230,6 +3274,10 @@ impl WorldRuntime {
     /// live values (matched by entity ID), custom columns, native system state, runtime extensions (by their transfer hooks),
     /// event batches and input contexts.
     fn transfer_state(&self, next: &mut Self) -> Result<()> {
+        ensure!(
+            !self.state.poisoned,
+            "cannot carry over simulation state: a structural batch unwound part way (restore a checkpoint or switch content)"
+        );
         {
             next.state.tick = self.state.tick;
             next.state.queued_call_stats = self.state.queued_call_stats.clone();
@@ -3419,7 +3467,7 @@ impl WorldRuntime {
         Ok(())
     }
     pub fn step(&mut self, input: &ActionMap) {
-        if self.state.events.fault.is_some() {
+        if self.state.events.fault.is_some() || self.state.poisoned {
             return;
         }
         // An open pause page (plan M6) stops the fixed step: UI, scenarios and loopback alike.
@@ -3484,6 +3532,13 @@ impl WorldRuntime {
                 system.receive_events(&mut prepared, &events)
             });
             match result {
+                // A consumer that caught a panic from a structural batch returns a
+                // half-applied copy: discard it like a failed delivery.
+                Ok(()) if prepared.poisoned => {
+                    self.state.events.fault = Some(error_response(&anyhow::anyhow!(
+                        "event delivery left a structural batch half-applied"
+                    )))
+                }
                 Ok(()) => {
                     prepared.events.acknowledge();
                     self.state = prepared;

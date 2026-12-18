@@ -55,6 +55,15 @@ impl RuntimeSystem for Listener {
     }
     fn step(&mut self, _: &mut RuntimeState, _: &ActionMap) {}
     fn receive_events(&self, state: &mut RuntimeState, events: &[Envelope]) -> anyhow::Result<()> {
+        if self.0 == "ping.b" && state.compiled.source.title == "panicky" {
+            // A structural batch whose hook panics, caught here: the consumer reports success.
+            let template = state.compiled.entities[0].clone();
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                state.spawn(&template, "copy".into(), [0.0; 3])
+            }));
+            assert!(caught.is_err());
+            return Ok(());
+        }
         anyhow::ensure!(
             !(self.0 == "ping.b" && state.compiled.source.title == "broken"),
             "ping.b is broken"
@@ -181,4 +190,27 @@ fn a_failing_consumer_discards_the_whole_batch_and_the_retry_applies_it_once() {
     assert_eq!(pings(r.state()).a, [1, 2]);
     assert_eq!(pings(r.state()).b, [1, 2]);
     assert!(r.state().events.pending.is_empty());
+}
+
+fn panicking_spawn_hook(_: &mut RuntimeState, _: usize) {
+    panic!("hook");
+}
+/// Codex review round 17: a consumer that catches a panic from a structural batch and returns
+/// `Ok` hands back a half-applied staging copy; delivery discards it like a failure.
+#[test]
+fn a_consumer_that_caught_a_batch_panic_does_not_commit_the_batch() {
+    let mut registry = registry();
+    let mut hook = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
+    hook.spawned = Some(panicking_spawn_hook);
+    registry.extension("zz.panic", hook);
+    let mut w = world("panicky");
+    w.entities.push(axiom_core::Entity::new("e"));
+    let mut r = WorldRuntime::new(w, 1, registry).unwrap();
+    r.step(&ActionMap::default());
+    let fault = r.state().events.fault.clone().expect("delivery fault");
+    assert!(fault.to_string().contains("half-applied"), "{fault}");
+    assert!(!r.state().poisoned());
+    assert!(!r.state().compiled.indices.contains_key("copy"));
+    assert!(pings(r.state()).a.is_empty());
+    assert_eq!(r.state().events.pending.len(), 1);
 }

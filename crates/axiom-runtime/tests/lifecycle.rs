@@ -758,3 +758,55 @@ fn a_despawn_hook_cannot_restructure_the_running_batch() {
     // Outside the batch, structural changes work again.
     r.spawn(&template, "c".into(), [0.0; 3]).unwrap();
 }
+
+/// Panics inside a loan, from a despawn hook.
+fn panicking_despawn_hook(state: &mut axiom_runtime::world::RuntimeState, _slot: usize) {
+    state.with_extension(health::KEY, |_: &mut HealthColumn, _| panic!("hook"));
+}
+/// Codex review round 17: a hook that panics leaves its batch half-applied; when a caller
+/// catches the unwind, the state is poisoned: structure, ticks, checkpoints and same-world
+/// reloads are refused instead of running on a half-applied batch.
+#[test]
+fn a_batch_that_unwinds_poisons_the_state() {
+    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
+    let mut registry = installed_registry();
+    let mut hook = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
+    hook.despawned = Some(panicking_despawn_hook);
+    registry.extension("zz.panic", hook);
+    let mut r = WorldRuntime::new(world(), 1, registry).unwrap();
+    let template = minion(&r);
+    let a = r.spawn(&template, "a".into(), [0.0; 3]).unwrap();
+    assert!(!r.state().poisoned());
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        r.apply_structure(&[
+            StructuralOp::Despawn(a),
+            StructuralOp::Spawn {
+                template: &template,
+                id: "b".into(),
+                position: [1.0, 0.0, 0.0],
+            },
+        ])
+    }));
+    assert!(caught.is_err());
+    assert!(r.state().poisoned());
+    // The loan still gave health back (round 16), but the batch is half-applied.
+    assert!(r.state().has_extension(health::KEY));
+    let error = format!(
+        "{:#}",
+        r.spawn(&template, "c".into(), [0.0; 3]).unwrap_err()
+    );
+    assert!(error.contains("unwound part way"), "{error}");
+    let tick = r.state().tick;
+    r.step(&ActionMap::default());
+    assert_eq!(r.state().tick, tick, "no tick runs on a poisoned state");
+    // The checkpoint refusal is tested on a savable world (`plugin_services.rs`).
+    let same = r.state().compiled.source.clone();
+    let error = format!("{:#}", r.reconcile(same, 2).unwrap_err());
+    assert!(error.contains("unwound part way"), "{error}");
+    // Switching content starts fresh.
+    let mut other = world();
+    other.id = "elsewhere".into();
+    r.reconcile(other, 3).unwrap();
+    assert!(!r.state().poisoned());
+    r.spawn(&template, "c".into(), [0.0; 3]).unwrap();
+}

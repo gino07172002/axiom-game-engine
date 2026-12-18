@@ -481,3 +481,15 @@ P1-9(spawn 後再 despawn 留下的空 slot 讓世界不能存檔)屬於 SAVE-02
 反向檢查:3 個全部 KILLED(借出改回呼叫後才歸還、拿掉 `gone` 過濾、走訪加上 64 步上限)。
 
 完整 gate:fmt、clippy 乾淨,**1434 / 0 / 7**(`target/engine-sep/review/test-r16.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。
+
+第十七輪審查(`219ac3e`,`target/engine-sep/review/codex-17.md`):1 個 P0(既有),沒有 P1。審查確認第十六輪的三個修正都成立。
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| P0 | 結構批次的 hook 在借出中 panic、呼叫端接住 unwind:A 的 ID 與 handle 已移除、slot 沒進 free list、B 沒 spawn,`despawn_hooks` 卡住;事件消費者接住時,暫存副本被採用(既有) | 批次以 guard 包住,unwind 時把狀態標記為 poisoned。poisoned 的狀態拒絕結構變更、tick、存檔與同一世界的熱更新(`restore_checkpoint` 或切換內容換掉它)。事件投遞遇到 poisoned 的暫存副本時丟棄並設 fault | `lifecycle.rs::a_batch_that_unwinds_poisons_the_state`、`plugin_services.rs::a_poisoned_state_refuses_to_checkpoint`、`event_rollback.rs::a_consumer_that_caught_a_batch_panic_does_not_commit_the_batch` |
+
+說明:引擎不還原只套用一半的批次。和 `Mutex` 的 poison 一樣,它只保證不會在不一致的狀態上繼續執行或存檔。
+
+反向檢查:6 個全部 KILLED(guard 不標記、結構變更、tick、存檔、熱更新、事件投遞各拿掉一個檢查)。事件投遞那一個第一次 SURVIVED,補了 `event_rollback.rs` 的測試後 KILLED。
+
+完整 gate:fmt、clippy 乾淨,**1437 / 0 / 7**(`target/engine-sep/review/test-r17.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。

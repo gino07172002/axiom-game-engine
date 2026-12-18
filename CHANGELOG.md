@@ -68,6 +68,7 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
   - RTS 外掛:同一批次的 spawn hook despawn 掉另一個新單位時,RTS 不再保留它的 handle,也不發布它的 `rts.produced`。
   - 打包:走訪呼叫參數改用明確的堆疊,不設深度上限;任何深度的 `$resource` 參照都會被掃到。
 - Codex 第十六輪審查後的修正:`with_extension` 的回呼 panic、而呼叫端接住 unwind 時,extension 仍會放回原位(借出改由 drop 時歸還)。原本 extension 會遺失,存檔會少掉生命值、熱更新會把生命值重設成作者設定值。
+- Codex 第十七輪審查後的修正:結構批次的 hook panic、呼叫端接住 unwind 時,批次可能只套用一半。這時狀態會標記為 poisoned(新增 `RuntimeState::poisoned`,類似 `Mutex` 的 poison):之後的結構變更、tick、存檔與同一世界的熱更新一律拒絕。`restore_checkpoint` 或切換內容會換掉這個狀態。事件消費者接住這種 panic 並回傳 `Ok` 時,暫存副本會像投遞失敗一樣丟棄。
 
 ## 未發行(引擎／玩法解耦 M5)
 
