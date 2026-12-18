@@ -469,3 +469,15 @@ P1-9(spawn 後再 despawn 留下的空 slot 讓世界不能存檔)屬於 SAVE-02
 反向檢查:4 個全部 KILLED:欄位改回 `pub`(第一個 `compile_fail` doctest 失敗)、走訪加上 64 步上限(`game_file_lists_only_the_plugins_the_content_uses`)、RTS 不忘記被 despawn 的 handle(`a_unit_despawned_by_a_hook_in_its_own_batch_is_dead`)、RTS 只 spawn 批次第一個(三個 RTS 測試)。測試數 1432 比第十四輪少 3:刪除 9 個情境已無法寫出的 `#[test]`,新增 2 個 RTS 測試與 4 個 doctest(打包測試是改寫既有的)。
 
 完整 gate:fmt、clippy 乾淨,**1432 / 0 / 7**(`target/engine-sep/review/test-r15.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。
+
+第十六輪審查(`67e9df2`,`target/engine-sep/review/codex-16.md`):1 個 P0、2 個 P1。審查確認私有化有效:找不到任何安全的公開途徑能拿到第二個 `&mut RuntimeState`、自有的狀態或交換狀態;機械改寫的測試保留原本的操作與斷言。
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| P0 | `with_extension` 回呼 panic、呼叫端以 `catch_unwind` 接住時,extension 隨 unwind 被丟掉。存檔略過生命值,熱更新重設生命值;事件消費者這樣做時,暫存狀態也會被採用(借出既有,接受不完整狀態是 `67e9df2` 造成) | 借出改成 guard,drop 時歸還(含 unwind) | `lifecycle.rs::a_panic_caught_inside_with_extension_keeps_the_extension`(`WorldRuntime::with_extension` 與 callback 內的 `RuntimeState::with_extension` 兩種) |
+| P1 | 打包 fixture 的 forwarder 只有描述子;深度 200 的世界套件載入器讀不進來(`67e9df2` 造成) | 註明打包是靜態分析(假設任何被呼叫者都可能轉送參數,不需要 runtime handler);深度改為 100,並從序列化文字讀回 `World` 後再檢查 | `packaging.rs::game_file_lists_only_the_plugins_the_content_uses` |
+| P1 | RTS 測試看不到多發的 `rts.produced`(展示世界沒有事件 contract,`67e9df2` 的測試缺口) | 測試世界加上 m4 squad 套件匯出的 `rts.produced` contract | `rts_runtime.rs::a_unit_despawned_by_a_hook_in_its_own_batch_is_not_announced`(有 hook 只公告 `produced/0/1`,沒有 hook 兩個都公告) |
+
+反向檢查:3 個全部 KILLED(借出改回呼叫後才歸還、拿掉 `gone` 過濾、走訪加上 64 步上限)。
+
+完整 gate:fmt、clippy 乾淨,**1434 / 0 / 7**(`target/engine-sep/review/test-r16.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。

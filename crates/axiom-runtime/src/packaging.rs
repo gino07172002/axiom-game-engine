@@ -1977,6 +1977,8 @@ mod tests {
         }
         host.try_add(Caller).unwrap();
         // The forwarder belongs to another plugin, so only `core.ping` requires `test.caller`.
+        // Packaging is static: it assumes any callee may forward what its arguments contain,
+        // so the forwarder needs only its action descriptor (no runtime handler runs here).
         struct Forwarder;
         impl Plugin for Forwarder {
             fn id(&self) -> &str {
@@ -2089,12 +2091,16 @@ mod tests {
             forward(overriding.clone())
         ])));
         // How deep the reference sits does not matter: the resource is scanned from its root.
-        for wraps in [28, 32, 33, 200] {
+        // 33 is past the old depth limit; 100 is near the deepest the package loader's JSON
+        // parser accepts (checked by reading the world back from its text).
+        for wraps in [28, 32, 33, 100] {
             let mut deep = whole.clone();
             for _ in 0..wraps {
                 deep = serde_json::json!({ "n": deep });
             }
-            assert!(called(&with_rules(vec![forward(deep.clone())])), "{wraps}");
+            let text = serde_json::to_string(&with_rules(vec![forward(deep.clone())])).unwrap();
+            let loaded: axiom_core::World = serde_json::from_str(&text).unwrap();
+            assert!(called(&loaded), "{wraps}");
             assert!(called(&with_rules(vec![
                 forward(deep),
                 forward(whole.clone())

@@ -325,13 +325,30 @@ impl RuntimeState {
         // extension's slot hooks could not run).
         static LOANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let token = LOANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut slot = self.extensions.lend(key, token)?;
-        let result = (*slot)
-            .as_any_mut()
-            .downcast_mut::<T>()
-            .map(|value| f(value, self));
-        self.extensions.give_back(key, token, slot);
-        result
+        let slot = self.extensions.lend(key, token)?;
+        // The value goes back when the loan ends, also when `f` panics and a caller catches
+        // the unwind (Codex review round 16): the state is never left without it.
+        struct Loan<'a> {
+            state: &'a mut RuntimeState,
+            key: &'a str,
+            token: u64,
+            slot: Option<Box<dyn crate::extension::ExtensionState>>,
+        }
+        impl Drop for Loan<'_> {
+            fn drop(&mut self) {
+                if let Some(slot) = self.slot.take() {
+                    self.state.extensions.give_back(self.key, self.token, slot);
+                }
+            }
+        }
+        let loan = &mut Loan {
+            state: self,
+            key,
+            token,
+            slot: Some(slot),
+        };
+        let value = loan.slot.as_mut()?.as_any_mut().downcast_mut::<T>()?;
+        Some(f(value, loan.state))
     }
     /// Whether this world has extension `key` (whatever its type).
     pub fn has_extension(&self, key: &str) -> bool {

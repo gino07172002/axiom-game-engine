@@ -578,7 +578,12 @@ fn units_finished_in_the_same_tick_appear_together() {
 /// The demo world with a second base of the player's faction, both training a worker: the
 /// two units finish in the same tick (`produced/0/1` and `produced/0/2`).
 fn two_bases(registry: axiom_runtime::world::RuntimeRegistry) -> WorldRuntime {
-    let mut w = axiom_rts::content::demo_world(64).unwrap();
+    two_bases_in(axiom_rts::content::demo_world(64).unwrap(), registry)
+}
+fn two_bases_in(
+    mut w: axiom_core::World,
+    registry: axiom_runtime::world::RuntimeRegistry,
+) -> WorldRuntime {
     let mut second = w
         .entities
         .iter()
@@ -633,12 +638,62 @@ fn a_unit_despawned_by_a_hook_in_its_own_batch_is_dead() {
     };
     assert_eq!(health(&r, "produced/0/2"), Some(0.0));
     assert!(health(&r, "produced/0/1").unwrap() > 0.0);
-    // `rts.produced` is not checked here: the demo world declares no event contracts, so no
-    // event is recorded (the filter is verified by reading).
     let mut w = r.state().compiled.source.clone();
     w.title = "Hot reload RTS".into();
     r.reconcile(w, 2).unwrap();
     assert!(!r.state().compiled.indices.contains_key("produced/0/2"));
+}
+/// Codex review round 16: in a world with the `rts.produced` contract, the unit a hook
+/// despawned in its own batch is not announced; the other one is.
+#[test]
+fn a_unit_despawned_by_a_hook_in_its_own_batch_is_not_announced() {
+    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
+    let mut w = axiom_rts::content::demo_world(64).unwrap();
+    // The event contract of the m4 squad package, as the only package of this world.
+    let m4 = axiom_core::ContentPackage::load(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/m4"),
+        &axiom_official::installed_registry().authoring,
+    )
+    .unwrap()
+    .world;
+    let mut lock = m4.packages.unwrap();
+    let mut squad = lock.packages.remove("m4.squad").unwrap();
+    squad.dependencies.clear();
+    squad.imports = Default::default();
+    squad.exports.resources.clear();
+    squad.exports.events.retain(|id, _| id == "rts.produced");
+    assert_eq!(squad.exports.events.len(), 1);
+    lock.packages = [("m4.squad".to_owned(), squad)].into();
+    lock.root = "m4.squad".into();
+    w.packages = Some(lock);
+    for hooked in [false, true] {
+        let mut registry = axiom_official::installed_registry();
+        if hooked {
+            let mut hook = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
+            hook.spawned = Some(despawn_second_hook);
+            registry.extension("zz.despawn_second", hook);
+        }
+        let mut r = two_bases_in(w.clone(), registry);
+        for _ in 0..400 {
+            r.step(&ActionMap::default());
+            if r.state().compiled.indices.contains_key("produced/0/1") {
+                break;
+            }
+        }
+        let announced: Vec<String> = r
+            .state()
+            .events
+            .recent()
+            .filter(|e| e.event == "rts.produced")
+            .map(|e| format!("{:?}", e.fields["entity"]))
+            .collect();
+        let expected: &[&str] = if hooked {
+            &["Text(\"produced/0/1\")"]
+        } else {
+            &["Text(\"produced/0/1\")", "Text(\"produced/0/2\")"]
+        };
+        assert_eq!(announced, expected, "hooked: {hooked}");
+    }
 }
 /// Codex review round 15: the units of one tick appear all together or not at all (one
 /// structural batch): with the second ID taken, the first unit is not placed either.

@@ -465,6 +465,37 @@ fn structural_changes_are_refused_inside_with_extension() {
     assert_eq!(hp(&r, a.slot as usize), Some(30.0));
 }
 
+/// Codex review round 16: a callback that panics inside `with_extension` (and a caller that
+/// catches the unwind) leaves the extension in place (`has_extension` is false while it is
+/// lent), structure still
+/// works and spawn hooks still give health.
+#[test]
+fn a_panic_caught_inside_with_extension_keeps_the_extension() {
+    let mut r = runtime();
+    let template = minion(&r);
+    for nested in [false, true] {
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if nested {
+                // From inside a callback, which has only `&mut RuntimeState`.
+                r.edit_state((), |s, ()| {
+                    let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        s.with_extension(health::KEY, |_: &mut HealthColumn, _| panic!("inner"))
+                    }));
+                    assert!(inner.is_err());
+                    assert!(s.has_extension(health::KEY), "lent");
+                });
+            } else {
+                r.with_extension(health::KEY, |_: &mut HealthColumn| panic!("callback"));
+            }
+        }));
+        assert_eq!(caught.is_err(), !nested);
+        assert!(r.state().has_extension(health::KEY));
+        let id = format!("m/after-{nested}");
+        let a = r.spawn(&template, id, [0.0; 3]).unwrap();
+        assert_eq!(hp(&r, a.slot as usize), Some(30.0));
+    }
+}
+
 /// Codex review round 7: a hit queued against a runtime entity that is despawned and whose ID
 /// is reused before the resolve commits nothing and publishes nothing for the new entity.
 #[test]
