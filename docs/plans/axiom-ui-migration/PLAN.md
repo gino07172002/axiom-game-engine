@@ -202,4 +202,9 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
   - P2:讀數用的是上限 0.1 s 的模擬步長,5 FPS 會顯示成 10 FPS。改成每 0.25 s 視窗以未設上限的實際幀時間平均(`UiHost::frame`)。
   - 實機:讀數顯示「FPS 8 · 132.0 ms」時,內容自己的計數顯示 32 FPS(`target/ui-m1/r2_steady2.png`)。以 `observe` 的 `metrics.frame` 獨立核對(`obs1.json`、`obs2.json`):兩次相隔約 5 秒只多了 34 幀,347 幀中 286 幀超過 16 ms,慢幀幾乎全花在等 swapchain(`render_present_acquire_wait` 約 245 ms;視窗在其他視窗後面,Windows 節流 Fifo present)。實際約 6–8 FPS,新讀數正確;舊的 `fps_smooth` 是每幀速率的指數平均、又有 0.1 s 上限,會高估。背景視窗的節流是環境現象,不是這次改動造成。
   - 測試:`ui_host` 13 個、app 層 1 個(加上鎖定中放開、失去焦點後放開、離開視窗後放開、之後正常點擊)。4 個突變(`yield_press` 不交出放開、`leave` 不取消、取消後放開仍完成、鎖定中放開不取消)都被測試抓到。
+- Codex 審查第 3 輪(`codex-m1-3.md`,0 P0、3 P1),已修:
+  - P1:按住讀數時遊戲鎖定滑鼠、又在放開前解除(Enter 再 Tab 開主控台),放開仍會完成點擊。`capture()` 在開始鎖定的那一刻呼叫 `App::ui_host_capture_started`(取消手勢、保留放開歸屬)。
+  - P1:surface 取不到(timeout、重新設定)的幀也被算成一幀。拆成 `UiHost::elapse`(每幀加時間)與 `presented`(只有真的 present 的幀才計數)。
+  - P1:2x 測試只看歸屬,沒驗證送給 Axiom UI 的座標。改成在 2x 位置完成點擊並確認讀數切換。
+  - 3 個突變(拿掉鎖定開始時的取消、拿掉座標縮放、跳過的幀也計數)都被測試抓到。`capture()` 與 `presented()` 的呼叫點只在有視窗時執行,沒有自動化測試(與 `window_event` 的順序相同)。
 - 新缺口:G-14(嵌入也帶進桌面平台依賴)、G-15(沒有不派送事件的命中查詢)、G-16(點過的按鈕保留焦點框)、G-17(每次繪製重建 GPU buffer);G-5 已繞過。

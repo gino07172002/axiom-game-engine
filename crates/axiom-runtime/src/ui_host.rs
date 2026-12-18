@@ -100,11 +100,16 @@ impl UiHost {
         self.session.state_str("hud.fps").unwrap_or("")
     }
 
-    /// Counts one frame that took `frame_s` wall-clock seconds (uncapped: a slow frame shows as
-    /// slow). The readout changes when a [`READOUT_PERIOD_S`] window completes.
-    pub fn frame(&mut self, frame_s: f32) {
-        self.frames += 1;
+    /// Adds `frame_s` wall-clock seconds (uncapped: a slow frame shows as slow) to the readout
+    /// window, whether or not the frame is presented.
+    pub fn elapse(&mut self, frame_s: f32) {
         self.window_s += frame_s.max(0.0);
+    }
+
+    /// Counts one presented frame (a frame whose surface could not be acquired is not one: its
+    /// time still counts). The readout changes when a [`READOUT_PERIOD_S`] window completes.
+    pub fn presented(&mut self) {
+        self.frames += 1;
         if self.window_s >= READOUT_PERIOD_S {
             let frames = self.frames as f32;
             self.shown = Some((frames / self.window_s, self.window_s * 1000.0 / frames));
@@ -264,10 +269,11 @@ mod tests {
         host.target_centre("fps_chip").expect("chip laid out")
     }
 
-    /// `n` frames of `dt` seconds.
+    /// `n` presented frames of `dt` seconds.
     fn frames(host: &mut UiHost, n: u32, dt: f32) {
         for _ in 0..n {
-            host.frame(dt);
+            host.elapse(dt);
+            host.presented();
         }
     }
 
@@ -309,6 +315,20 @@ mod tests {
         // 5 frames a second: well past the simulation's 0.1 s step cap.
         frames(&mut host, 2, 0.2);
         assert_eq!(host.readout(), "FPS 5 · 200.0 ms");
+    }
+
+    #[test]
+    fn frames_that_present_nothing_count_only_their_time() {
+        let mut host = laid_out(1.0);
+        // 26 attempts of 10 ms, every other one skipped (surface timed out): 13 frames shown
+        // in 0.26 s.
+        for i in 0..26 {
+            host.elapse(0.01);
+            if i % 2 == 1 {
+                host.presented();
+            }
+        }
+        assert_eq!(host.readout(), "FPS 50");
     }
 
     #[test]
@@ -416,7 +436,9 @@ mod tests {
         let (x, y) = ((r.x + r.w - 2.0) * 2.0, (r.y + r.h - 2.0) * 2.0);
         assert!(host.claims(x, y));
         assert!(!host.claims(x + 8.0, y + 8.0));
-        assert!(host.pointer(Pointer::Down, x, y).unwrap());
+        // The click completes on the readout itself (the session gets logical coordinates).
+        assert_eq!(click(&mut host, x, y), (true, true));
+        assert!(host.detail());
     }
 
     #[test]

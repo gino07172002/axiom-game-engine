@@ -2656,6 +2656,7 @@ impl App {
             && !self.runtime.pointer_drag()
             && self.focused
             && !self.is_headless();
+        let capture_starts = should && !self.captured && self.window.is_some();
         if let Some(window) = &self.window {
             if should != self.captured {
                 if should {
@@ -2669,6 +2670,19 @@ impl App {
                 }
                 window.set_cursor_visible(!should);
                 self.captured = should;
+            }
+        }
+        if capture_starts {
+            self.ui_host_capture_started();
+        }
+    }
+
+    /// The game captured the pointer: a click on the Axiom UI overlay under way runs nothing,
+    /// even if the capture ends before the release (its release stays the overlay's).
+    fn ui_host_capture_started(&mut self) {
+        if let Some(host) = &mut self.ui_host {
+            if let Err(error) = host.cancel() {
+                self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
             }
         }
     }
@@ -3676,7 +3690,7 @@ impl App {
         self.ui.fps = self.fps_smooth;
         if let Some(host) = &mut self.ui_host {
             // The readout shows wall-clock frames, not the capped simulation step.
-            host.frame(frame_s);
+            host.elapse(frame_s);
         }
         self.poll_elapsed += elapsed;
         self.gpu_alloc_elapsed += elapsed;
@@ -4288,6 +4302,9 @@ impl App {
         if !rendered {
             self.frames -= 1;
             return Ok(());
+        }
+        if let Some(host) = &mut self.ui_host {
+            host.presented();
         }
         phases.mark("render_present");
         let acquire = self.renderer.as_ref().unwrap().last_acquire;
@@ -5142,6 +5159,12 @@ mod tests {
         // The cursor leaves mid-press and the release comes before any move back in: no click.
         assert!(app.ui_host_pointer(&left(true)));
         app.ui_host_window(&WindowEvent::CursorLeft { device_id });
+        assert!(app.ui_host_pointer(&left(false)));
+        assert!(detail(&app));
+        // Captured and released again while the readout is held (Enter, then Tab for the
+        // console): the release over the readout completes nothing.
+        assert!(app.ui_host_pointer(&left(true)));
+        app.ui_host_capture_started();
         assert!(app.ui_host_pointer(&left(false)));
         assert!(detail(&app));
         // After all that, a plain click on the readout still works, and the next click
