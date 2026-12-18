@@ -150,7 +150,14 @@ pub(crate) fn compose_matrices(
 /// (only the engine copies it, `RuntimeState::duplicate`), it has no public constructor,
 /// `WorldRuntime::state` is read-only and `WorldRuntime::edit_state` takes a function
 /// pointer and a `'static` argument. A system, hook or command handler therefore changes
-/// the state it is given but can never put another state in its place. Each of these is
+/// the state it is given but can never put another state in its place.
+///
+/// Panics: a callback must not catch a panic that unwinds out of an engine call (for
+/// example `catch_unwind(AssertUnwindSafe(..))` around `spawn`) and keep using the state;
+/// that is unsupported, like any `AssertUnwindSafe` the engine cannot verify. The engine
+/// only guarantees that a structural batch that unwound part way poisons the state
+/// (`poisoned`), and that a poisoned state is never saved, installed by a reload or
+/// restore, stepped again or given commands. Each of these is
 /// refused by the compiler:
 ///
 /// ```compile_fail
@@ -2242,11 +2249,15 @@ impl WorldRuntime {
         };
         // Earlier commands may have queued calls even if a later batch item failed.
         self.dispatch_calls();
-        ensure!(
-            !self.state.poisoned,
-            "a structural batch unwound part way (restore a checkpoint or switch content)"
-        );
-        out
+        // A command that poisoned the state does not report success; an error it already
+        // reports (e.g. a partial batch with its applied count) is kept as it is, so a retry
+        // receipt still records what was applied (Codex review round 19).
+        match out {
+            Ok(_) if self.state.poisoned => Err(anyhow::anyhow!(
+                "a structural batch unwound part way (restore a checkpoint or switch content)"
+            )),
+            out => out,
+        }
     }
     fn check_event_delivery(&self) -> Result<()> {
         ensure!(

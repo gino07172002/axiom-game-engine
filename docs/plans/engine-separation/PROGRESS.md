@@ -507,4 +507,16 @@ P1-9(spawn 後再 despawn 留下的空 slot 讓世界不能存檔)屬於 SAVE-02
 
 反向檢查:5 個 KILLED(`validate`、建置、批次出口、tick 內每個 system、事件消費者)。`r18tick` 第一次 SURVIVED:測試看不到後面 system 的 step,補了 step 計數後 KILLED。`single` 入口的檢查 SURVIVED:一般命令已在 `command` 入口擋下、call 在 `dispatch_calls` 擋下,它只在批次命令的後續項目有作用(需要一個會 poison 狀態的命令處理器),靠讀碼確認。
 
-完整 gate:fmt、clippy 乾淨,**1441 / 0 / 7**(`target/engine-sep/review/test-r18.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。第一次完整 gate 有一個 IBL 測試(`round6_strict_headless_disabled_recovered_and_prewarm_isolation`)失敗:它檢查一個行程全域計數器,平行執行的其他 IBL 測試可能動到它。單獨重跑 5 次都通過,第十四到十七輪也都通過,和這次修改無關(記入 backlog);重跑完整 gate 得到上面的結果。
+完整 gate:fmt、clippy 乾淨,**1441 / 0 / 7**(`target/engine-sep/review/test-r18.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。
+
+第十九輪審查(`4eb2f2f`,`target/engine-sep/review/codex-19.md`):4 個 P0、3 個 P1。其中 5 個(`begin_tick`、建置/熱更新/還原、巢狀批次的其他 hook、pointer 派送、slider)都是同一類:外掛在 callback 裡用 `catch_unwind(AssertUnwindSafe(..))` 接住引擎呼叫的 panic 後繼續執行,同一操作的下一個 callback 看到只套用一半的狀態。第十八輪起每輪都在新的 callback 迴圈找到這種情況,和第十一到十四輪一樣不收斂。**使用者決定把它列為不支援**:`AssertUnwindSafe` 本來就是呼叫端自行擔保。引擎保留 poison 關卡(不存檔、不安裝、不再執行 tick、不接受命令),並把約定寫進 `RuntimeState` 文件、AGENTS.md 與 CHANGELOG。這 5 項記入 backlog,不修。
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| P0 ×4、P1 ×1 | 接住引擎 panic 後繼續,同一操作的下一個 callback 看到半套用狀態(既有) | 列為不支援(SDK 約定),記入 backlog | — |
+| P1 | 命令出口的檢查把部分批次錯誤換成一般錯誤,重試回條遺失(`4eb2f2f` 造成) | 只有成功結果改成錯誤,原本的錯誤保持不變 | `event_rollback.rs::a_batch_that_poisons_keeps_its_partial_receipt` |
+| P1 | tick 測試沒觀察 `resolve_tick` 與事件消費者(`4eb2f2f` 測試缺口) | 新增 `resolve_tick` 計數與 `ping.b` 呼叫計數;再加上「最後一個 system 的 step 才 poison」的情況 | `event_rollback.rs::a_tick_stops_where_the_state_is_poisoned` |
+
+反向檢查:2 個全部 KILLED(命令出口改回一律換成錯誤、拿掉 resolve 前的檢查)。後者第一次 SURVIVED:poison 的 system 排在最前面,step 迴圈就先返回了;補了最後一個 system 才 poison 的情況後 KILLED。
+
+完整 gate:fmt、clippy 乾淨,**1442 / 0 / 7**(`target/engine-sep/review/test-r19.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。第一次完整 gate 有一個 IBL 測試(`round6_strict_headless_disabled_recovered_and_prewarm_isolation`)失敗:它檢查一個行程全域計數器,平行執行的其他 IBL 測試可能動到它。單獨重跑 5 次都通過,第十四到十七輪也都通過,和這次修改無關(記入 backlog);重跑完整 gate 得到上面的結果。

@@ -22,6 +22,8 @@ struct Pings {
     commits: u32,
     /// `step` calls of `ping.a`.
     steps: u32,
+    /// `resolve_tick` calls of `ping.a`.
+    resolves: u32,
 }
 thread_local! {
     /// `receive_events` calls of `ping.b` (the staging copy is discarded, so not in Pings).
@@ -77,6 +79,27 @@ impl RuntimeSystem for Listener {
     fn step(&mut self, state: &mut RuntimeState, _: &ActionMap) {
         if self.0 == "ping.a" {
             state.extension_mut::<Pings>(KEY).unwrap().steps += 1;
+        }
+        // The last system of the step phase poisons: the next phase must not run.
+        if self.0 == "ping.b" && state.compiled.source.title == "late-tick-panic" {
+            poison(state);
+        }
+    }
+    fn command(
+        &mut self,
+        state: &mut RuntimeState,
+        capability: &str,
+        action: &str,
+        _: &serde_json::Value,
+    ) -> Option<anyhow::Result<serde_json::Value>> {
+        (self.0 == "ping.a" && capability == "ping" && action == "poison").then(|| {
+            poison(state);
+            Err(anyhow::anyhow!("poisoned the state"))
+        })
+    }
+    fn resolve_tick(&mut self, state: &mut RuntimeState) {
+        if self.0 == "ping.a" {
+            state.extension_mut::<Pings>(KEY).unwrap().resolves += 1;
         }
     }
     fn commit_tick(&mut self, state: &mut RuntimeState) {
@@ -165,6 +188,15 @@ fn registry() -> RuntimeRegistry {
     let mut hook = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
     hook.spawned = Some(panicking_spawn_hook);
     r.extension("zz.panic", hook);
+    r.authoring.actions.insert(
+        "ping.poison".into(),
+        axiom_core::TypeDescriptor {
+            capability: "ping".into(),
+            schema: json!({"type":"object"}),
+            validate: |_| Ok(()),
+            normalize: None,
+        },
+    );
     r.authoring.event_consumers.insert("ping.a".into());
     r.authoring.event_consumers.insert("ping.b".into());
     r.authoring.native_events.insert(
@@ -287,21 +319,35 @@ fn the_next_consumer_never_sees_a_poisoned_copy() {
 /// later system steps, resolves or commits, and nothing is delivered.
 #[test]
 fn a_tick_stops_where_the_state_is_poisoned() {
-    let mut r = WorldRuntime::new(with_entity("tick-panic"), 1, registry()).unwrap();
-    r.step(&ActionMap::default());
-    assert!(r.state().poisoned());
-    assert_eq!(
-        pings(r.state()).steps,
-        0,
-        "a later step ran on a poisoned state"
-    );
-    assert_eq!(
-        pings(r.state()).commits,
-        0,
-        "commit_tick ran on a poisoned state"
-    );
-    assert!(pings(r.state()).a.is_empty());
-    assert!(r.assert_valid().is_err());
+    // Poisoned by the first system's step, and by the last one (the step phase ends normally).
+    for title in ["tick-panic", "late-tick-panic"] {
+        let mut r = WorldRuntime::new(with_entity(title), 1, registry()).unwrap();
+        B_CALLS.with(|c| c.set(0));
+        r.step(&ActionMap::default());
+        assert_eq!(
+            pings(r.state()).resolves,
+            0,
+            "resolve_tick ran on a poisoned state"
+        );
+        assert_eq!(
+            B_CALLS.with(|c| c.get()),
+            0,
+            "a consumer ran on a poisoned state"
+        );
+        assert!(r.state().poisoned());
+        assert_eq!(
+            pings(r.state()).steps,
+            u32::from(title == "late-tick-panic"),
+            "a later step ran on a poisoned state"
+        );
+        assert_eq!(
+            pings(r.state()).commits,
+            0,
+            "commit_tick ran on a poisoned state"
+        );
+        assert!(pings(r.state()).a.is_empty());
+        assert!(r.assert_valid().is_err());
+    }
 }
 /// Codex review round 18: a replacement poisoned while it is built (`world_ready`) or carried
 /// over (`transfer`) is never installed; the running world stays as it was.
@@ -326,4 +372,37 @@ fn a_poisoned_replacement_is_never_installed() {
     let tick = r.state().tick;
     r.step(&ActionMap::default());
     assert_eq!(r.state().tick, tick + 1);
+}
+
+/// Codex review round 19: a batch whose later item poisons the state and fails keeps its
+/// partial-batch error (with the applied count), so the retry receipt records the prefix.
+#[test]
+fn a_batch_that_poisons_keeps_its_partial_receipt() {
+    use axiom_core::gameplay::RuntimeCommand;
+    let mut r = WorldRuntime::new(with_entity("fixed"), 1, registry()).unwrap();
+    let call = |capability: &str, action: &str, args: serde_json::Value| RuntimeCommand::Call {
+        capability: capability.into(),
+        action: action.into(),
+        args,
+    };
+    let error = r
+        .command(&RuntimeCommand::Batch {
+            commands: vec![
+                call("core", "set_enabled", json!({"entity":"e","enabled":false})),
+                call("ping", "poison", json!({})),
+            ],
+        })
+        .unwrap_err();
+    assert_eq!(
+        axiom_runtime::world::PartialBatch::of(&error),
+        Some(axiom_runtime::world::PartialBatch { applied: 1 }),
+        "{error:#}"
+    );
+    assert!(r.state().poisoned());
+    // Once poisoned, the next command is refused outright.
+    let error = r.command(&call("ping", "poison", json!({}))).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unwound part way"),
+        "{error:#}"
+    );
 }
