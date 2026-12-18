@@ -59,6 +59,7 @@ pub mod trigger;
 pub mod tween;
 pub mod ui;
 pub mod ui_effects;
+pub mod ui_host;
 pub mod vfx;
 pub mod vfx_gpu;
 pub mod vram;

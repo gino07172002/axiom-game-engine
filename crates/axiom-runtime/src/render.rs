@@ -891,13 +891,15 @@ impl Renderer {
     }
 
     /// Draws the world views, then `game` (the game interface of the editor's Game tab, from its
-    /// own egui context) and finally the main interface on top.
+    /// own egui context), the main interface, and finally `overlay` (Axiom UI, with the
+    /// window's scale factor and the frame time in milliseconds) on top.
     pub fn render(
         &mut self,
         snapshot: &RenderFrame,
         ctx: &egui::Context,
         output: egui::FullOutput,
         game: Option<(&egui::Context, egui::FullOutput)>,
+        overlay: Option<(&mut crate::ui_host::UiHost, f32, f64)>,
         screenshot: Option<&Path>,
     ) -> Result<bool> {
         let render_started = std::time::Instant::now();
@@ -2307,6 +2309,29 @@ impl Renderer {
         }
         self.timer
             .mark(&mut encoder, crate::gpu_timing::Section::Ui);
+        if let Some((host, scale, dt_ms)) = overlay {
+            // Axiom UI records and submits its own command buffer (GAPS G-1): what is recorded
+            // so far goes first, and the read-backs below go in a new encoder after it.
+            self.queue
+                .submit(extra.drain(..).chain(std::iter::once(encoder.finish())));
+            stats.ui_draw_calls += host
+                .render(
+                    &self.device,
+                    &self.queue,
+                    &frame.texture,
+                    self.config.format,
+                    self.config.width,
+                    self.config.height,
+                    scale,
+                    dt_ms,
+                )
+                .context("Axiom UI overlay")?;
+            encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("after overlay"),
+                });
+        }
         // Editor / loopback screenshot: copied into its own buffer and mapped asynchronously
         // (`take_grab` picks it up on a later frame), so the main thread never waits for the
         // GPU. One read-back in flight at a time; a `--screenshot` frame grabs on the next one.

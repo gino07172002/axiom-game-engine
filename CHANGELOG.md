@@ -9,6 +9,13 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 # axiom-player、axiom-core… 使用同一個 tag
 ```
 
+## 未發行(Axiom UI 遷移 M1)
+
+- **新增**:模組 `axiom_runtime::ui_host`(`UiHost`):以 Axiom UI(`D:\Axiom_UI`,git 依賴固定在 `e4077bd`)繪製、疊在每一幀最上層的介面,並集中決定哪些滑鼠輸入給它。開發用的 Play 視窗(非編輯器、非發行版玩家程式、非 headless 擷取)左上角多了一個 FPS 讀數,點一下切換是否顯示幀時間。
+- **破壞性**(只影響直接呼叫渲染器的程式):`Renderer::render` 多了 `overlay: Option<(&mut UiHost, f32, f64)>` 參數(縮放比例與幀時間毫秒),不需要時傳 `None`。
+- 依賴:`axiom-runtime` 現在會編譯 Axiom UI 的全部 crate(含 `rfd`、`arboard`、`cosmic-text`,見 `docs/plans/axiom-ui-migration/GAPS.md` G-14)。
+- 外掛 API 沒有變更。
+
 ## 未發行(引擎／玩法解耦 M6)
 
 - **建置變更**:單玩法玩家程式從範例 `axiom-player-official --example rts_player` 改為獨立套件 `axiom-player-rts`(`cargo build -p axiom-player-rts`,執行檔 `axiom-player-rts.exe`)。它的依賴閉包只有通用引擎加 stats、combat、rts,不含其他玩法;`axiom-player-official` 不再有 dev-dependencies。

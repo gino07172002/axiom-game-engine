@@ -128,6 +128,10 @@ pub enum RunMode {
 struct App {
     cursor: [f32; 2],
     pointer_px: Option<[f64; 2]>,
+    /// Interface drawn with Axiom UI over the frame (the frame-rate readout of a development
+    /// Play window), and the last cursor position in window pixels for its input routing.
+    ui_host: Option<crate::ui_host::UiHost>,
+    ui_host_cursor: [f32; 2],
     orbit_drag: bool,
     receipts: axiom_core::retry::SessionReceipts,
     history: axiom_core::observe::ObservationHistory,
@@ -978,6 +982,8 @@ impl App {
             keys: HashSet::new(),
             mouse_down: false,
             pointer_px: None,
+            ui_host: None,
+            ui_host_cursor: [0.0; 2],
             orbit_drag: false,
             wheel: 0.0,
             focused: true,
@@ -1035,6 +1041,46 @@ impl App {
             script_state,
             world_watch,
         })
+    }
+
+    /// Gives a pointer event to the Axiom UI host first. `true`: the host took it, and neither
+    /// egui nor the game may see it (`ui_host::UiHost::pointer` has the rule).
+    fn ui_host_pointer(&mut self, event: &WindowEvent) -> bool {
+        use crate::ui_host::Pointer;
+        if self.ui_host.is_none() {
+            return false;
+        }
+        let kind = match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.ui_host_cursor = [position.x as f32, position.y as f32];
+                Pointer::Move
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                // A captured pointer (mouse look) has no place on screen: its presses are the
+                // game's.
+                if *state == ElementState::Pressed && self.captured {
+                    return false;
+                }
+                if *state == ElementState::Pressed {
+                    Pointer::Down
+                } else {
+                    Pointer::Up
+                }
+            }
+            _ => return false,
+        };
+        let [x, y] = self.ui_host_cursor;
+        match self.ui_host.as_mut().unwrap().pointer(kind, x, y) {
+            Ok(taken) => taken,
+            Err(error) => {
+                self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+                false
+            }
+        }
     }
 
     fn is_headless(&self) -> bool {
@@ -3588,6 +3634,9 @@ impl App {
         self.last = now;
         self.fps_smooth = self.fps_smooth * 0.95 + elapsed.max(0.001).recip() * 0.05;
         self.ui.fps = self.fps_smooth;
+        if let Some(host) = &mut self.ui_host {
+            host.update_fps(self.fps_smooth, elapsed);
+        }
         self.poll_elapsed += elapsed;
         self.gpu_alloc_elapsed += elapsed;
         if let Some(editor) = &mut self.editor {
@@ -4179,6 +4228,13 @@ impl App {
             &ctx,
             output,
             game_ctx.as_ref().zip(game_output),
+            self.ui_host.as_mut().map(|host| {
+                (
+                    host,
+                    window.scale_factor() as f32,
+                    f64::from(elapsed) * 1000.0,
+                )
+            }),
             capture_path,
         )?;
         if !in_flight && self.renderer.as_ref().unwrap().grab_in_flight() {
@@ -4369,6 +4425,14 @@ impl ApplicationHandler for App {
                 None,
                 None,
             ));
+            // A development Play window (not the editor, not a shipped player, not a headless
+            // capture) shows the Axiom UI frame-rate readout.
+            if self.editor.is_none() && !self.ui.player && !headless {
+                let size = window.inner_size();
+                let mut host = crate::ui_host::UiHost::fps_hud()?;
+                host.layout(size.width, size.height, window.scale_factor() as f32)?;
+                self.ui_host = Some(host);
+            }
             self.window = Some(window);
             self.renderer = Some(renderer);
             self.last = Instant::now();
@@ -4381,6 +4445,12 @@ impl ApplicationHandler for App {
         }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if self.ui_host_pointer(&event) {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            return;
+        }
         let consumed = if let (Some(egui), Some(window)) = (&mut self.egui_state, &self.window) {
             egui.on_window_event(window, &event).consumed
         } else {

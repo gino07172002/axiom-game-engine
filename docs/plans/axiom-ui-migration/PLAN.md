@@ -177,4 +177,14 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
 
 ## 修訂補記
 
-(尚無)
+### M1 完成(2026-12-19)
+
+- 使用者在 GATE 5 同意依本計畫開始,接受 M10 前編輯器混用 egui 與 Axiom UI。
+- `crates/axiom-runtime/src/ui_host.rs`:`UiHost` 持有一個 `UiSession`(AUL 的 FPS 讀數)。輸入分流規則集中在 `UiHost::pointer`:按下只在列出的可互動元件上才拿走,拿走的按下對應的放開不論落點都拿走,移動只轉送不拿走;滑鼠被遊戲鎖定(mouse look)時按下一律給遊戲。7 個單元測試;把「按下」或「放開」改成一律拿走的兩個突變都會讓測試失敗。
+- 繪製:`Renderer::render` 在 egui pass 之後先 submit,再呼叫 `render_to_texture` 疊到 swapchain 的 texture 上,截圖與讀回改錄在新的 encoder(G-1 的直接後果)。
+- 只在開發用 Play 視窗出現:編輯器、發行版玩家程式、headless 擷取(`snapshot`、`--screenshot`)都不建立,所以既有 smoke 的截圖不變。
+- 實機驗證(`target/ui-m1/`,隔離 QA 資料庫,FPS 內容):`before.png` 讀數在左上角;以 Win32 `PostMessage` 送點擊後 `after2.png` 變成「FPS 70 · 14.3 ms」,再點 `after3.png` 切回。同一個執行檔關掉疊層(暫時的環境變數開關,驗證後已移除)與開著疊層各送一次 Enter,兩邊都進入遊戲(`ab_nohost_enter.png`、`host_enter.png`),egui 的介面照常運作。送到「ENTER SIMULATION」按鈕的 `PostMessage` 點擊在兩種情況下都沒有反應,是送訊息的方式不被那個按鈕接受,不是這次的改動造成。
+- 未量測:疊層在引擎裡的每幀成本(S1 的獨立量測是 p50 0.54 ms,debug)。不宣稱效能數字。
+- 已知:遊戲進行中讀數壓在內容 HUD 左上角的標題上(`host_enter.png`),M2 換掉內容 HUD 時一併處理位置。
+- **待決**:依賴的網址是 `file:///D:/Axiom_UI`,只有這台機器建置得了;GitHub CI 與其他機器抓不到,這個分支推上去 CI 會失敗。推送或合併前要改成可存取的網址(例如 Axiom UI 的 GitHub repo,同一個 rev),這需要使用者決定。
+- 新缺口:G-14(嵌入也帶進桌面平台依賴)、G-15(沒有不派送事件的命中查詢)、G-16(點過的按鈕保留焦點框);G-5 已繞過。
