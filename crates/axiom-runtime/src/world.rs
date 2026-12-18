@@ -255,13 +255,15 @@ impl RuntimeState {
     ) -> Option<R> {
         // A marker stays in the slot meanwhile: spawning or despawning is refused (the
         // extension's slot hooks could not run) and a snapshot taken now records the loan.
-        let mut slot = self.extensions.lend(key)?;
+        static LOANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let token = LOANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut slot = self.extensions.lend(key, token)?;
         let result = (*slot)
             .as_any_mut()
             .downcast_mut::<T>()
             .map(|value| f(value, self));
-        // Back where the marker stands; a state `f` put in place without one keeps its own.
-        self.extensions.give_back(key, slot);
+        // Back where this loan's marker stands (see `Extensions::give_back`).
+        self.extensions.give_back(key, token, slot);
         result
     }
     /// Whether this world has extension `key` (whatever its type).
@@ -549,9 +551,15 @@ impl RuntimeState {
             "runtime instance budget exceeded"
         );
         ensure!(cameras <= MAX_CAMERAS, "runtime camera budget exceeded");
-        // Validated: from here on nothing is refused.
+        // Validated: from here on nothing is refused, unless a slot hook puts another state in
+        // place (a snapshot): the batch is not in that state, so it stops and reports it.
+        static BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let token = BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let outer = std::mem::replace(&mut self.batch, token);
+        let replaced = "a slot hook replaced the runtime state during a structural batch: the batch is not applied to it and its handles are void";
         for slot in retiring {
             self.retire(slot);
+            ensure!(self.batch == token, "{replaced}");
         }
         // Every spawned ID is indexed at the slot it will take before any row is filled, so a
         // typed reference (authored or a schema default) to an entity spawned later in the
@@ -580,15 +588,8 @@ impl RuntimeState {
         }
         // Plugin-owned per-slot state (e.g. health) follows the entities, once the whole batch
         // is in place (a hook may look at an entity spawned later in the batch).
-        static BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let token = BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let outer = std::mem::replace(&mut self.batch, token);
-        'hooks: for handle in out.iter().flatten() {
+        for handle in out.iter().flatten() {
             for hooks in self.slot_hooks.clone() {
-                // A hook put another state in place (a snapshot): the batch is not in it.
-                if self.batch != token {
-                    break 'hooks;
-                }
                 // An earlier hook despawned this entity (its slot may hold a replacement).
                 if self.ids.get(handle.slot as usize) != Some(handle) {
                     break;
@@ -596,11 +597,11 @@ impl RuntimeState {
                 if let Some(spawned) = hooks.spawned {
                     spawned(self, handle.slot as usize);
                 }
+                // The handles would name entities of another state (generations rewound).
+                ensure!(self.batch == token, "{replaced}");
             }
         }
-        if self.batch == token {
-            self.batch = outer;
-        }
+        self.batch = outer;
         Ok(out)
     }
     /// Fills a free slot (or a new one) with a validated spawn; `apply_structure` already
@@ -3275,6 +3276,16 @@ impl WorldRuntime {
     }
     pub fn step(&mut self, input: &ActionMap) {
         if self.state.events.fault.is_some() {
+            return;
+        }
+        if let Some(key) = self.state.extensions.lent() {
+            // Restored from a snapshot taken while the extension was lent out: its state is
+            // not in this one. Stop explicitly instead of running without it.
+            self.state.events.fault = Some(axiom_core::error_response(&Diagnostic::error(
+                "extension_lent",
+                format!("/extensions/{key}"),
+                format!("runtime extension {key} is lent out (state restored from a snapshot taken inside with_extension)"),
+            )));
             return;
         }
         // An open pause page (plan M6) stops the fixed step: UI, scenarios and loopback alike.

@@ -763,26 +763,64 @@ fn a_rollback_to_a_state_without_the_extension_does_not_resurrect_it() {
         .unwrap();
 }
 
-/// Codex review round 11: a snapshot taken during one loan, restored during a later loan of
-/// the same extension, gets the extension back (its marker stands there), and the state is
-/// usable afterwards.
+/// Codex review rounds 11 and 12: a snapshot taken during one loan, restored during a later
+/// loan, never gets the later loan's value (it belongs to another world: here the slot was
+/// reused by another entity with other health). The state stays explicitly incomplete:
+/// structure, checkpoints and steps are refused.
 #[test]
-fn a_snapshot_from_an_earlier_loan_restored_in_a_later_one_keeps_the_extension() {
+fn a_snapshot_from_an_earlier_loan_never_takes_a_later_loans_value() {
     let mut r = runtime();
     let template = minion(&r);
+    let old = r.state.spawn(&template, "old".into(), [0.0; 3]).unwrap();
     let during = r
         .state
         .with_extension(health::KEY, |_: &mut HealthColumn, state| state.clone())
         .unwrap();
+    r.state.despawn(old).unwrap();
+    let replacement = r
+        .state
+        .spawn(&template, "replacement".into(), [0.0; 3])
+        .unwrap();
+    assert_eq!(replacement.slot, old.slot);
+    r.state
+        .extension_mut::<HealthColumn>(health::KEY)
+        .unwrap()
+        .set(replacement.slot as usize, 10.0);
     r.state
         .with_extension(health::KEY, |_: &mut HealthColumn, state| {
             *state = during.clone();
         })
         .unwrap();
+    assert!(!r.state.has_extension(health::KEY));
+    assert_eq!(hp(&r, old.slot as usize), None);
+    let error = format!(
+        "{:#}",
+        r.state
+            .spawn(&template, "m/x".into(), [0.0; 3])
+            .unwrap_err()
+    );
+    assert!(error.contains("lent out"), "{error}");
+    assert!(format!("{:#}", r.checkpoint().unwrap_err()).contains("lent out"));
+    let tick = r.state.tick;
+    step(&mut r);
+    assert_eq!(r.state.tick, tick);
+    let fault = r.state.events.fault.clone().expect("a fault");
+    assert!(fault.to_string().contains("extension_lent"), "{fault}");
+}
+
+/// Codex review round 12: a loan whose callback restores a snapshot taken earlier in the
+/// same loan gets its value back (same world: structure cannot change during a loan).
+#[test]
+fn a_snapshot_from_the_same_loan_gets_the_value_back() {
+    let mut r = runtime();
+    let template = minion(&r);
+    r.state
+        .with_extension(health::KEY, |_: &mut HealthColumn, state| {
+            let snapshot = state.clone();
+            *state = snapshot;
+        })
+        .unwrap();
     assert!(r.state.has_extension(health::KEY));
-    let hero = r.state.compiled.indices["hero"];
-    assert_eq!(hp(&r, hero), Some(100.0));
-    // No marker is left behind: spawning (refused while one stands) works.
     r.state
         .spawn(&template, "m/after".into(), [0.0; 3])
         .unwrap();
@@ -848,7 +886,10 @@ fn a_rollback_in_a_spawn_hook_stops_the_rest_of_the_batch() {
     let mut r = WorldRuntime::new(world(), 1, registry).unwrap();
     let template = minion(&r);
     BEFORE_BATCH.with(|b| *b.borrow_mut() = Some(r.state.clone()));
-    r.state
+    // Codex review round 12: the batch's handles would name the replacements (the generation
+    // counter was rewound), so none is returned.
+    let error = r
+        .state
         .apply_structure(&[
             StructuralOp::Spawn {
                 template: &template,
@@ -861,8 +902,54 @@ fn a_rollback_in_a_spawn_hook_stops_the_rest_of_the_batch() {
                 position: [1.0, 0.0, 0.0],
             },
         ])
-        .unwrap();
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("handles are void"),
+        "{error:#}"
+    );
     let second = r.state.compiled.indices["second"];
     assert_eq!(hp(&r, second), Some(10.0));
     assert!(!r.state.compiled.indices.contains_key("a"));
+}
+
+thread_local! {
+    static BEFORE_DESPAWN: std::cell::RefCell<Option<axiom_runtime::world::RuntimeState>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// From a despawn hook: rolls back to the snapshot (taken before `a` and `b` were spawned).
+fn despawn_rollback_hook(state: &mut axiom_runtime::world::RuntimeState, _slot: usize) {
+    if let Some(before) = BEFORE_DESPAWN.with(|b| b.borrow_mut().take()) {
+        *state = before;
+    }
+}
+/// Codex review round 12: a despawn hook that rolls the state back ends the batch with an
+/// error instead of retiring the next slot in a state that does not have it (a panic).
+#[test]
+fn a_rollback_in_a_despawn_hook_ends_the_batch_without_a_panic() {
+    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
+    let mut registry = installed_registry();
+    let mut roller = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
+    roller.despawned = Some(despawn_rollback_hook);
+    registry.extension("zz.rollback", roller);
+    let mut r = WorldRuntime::new(world(), 1, registry).unwrap();
+    let template = minion(&r);
+    let before = r.state.clone();
+    let a = r.state.spawn(&template, "a".into(), [0.0; 3]).unwrap();
+    let b = r
+        .state
+        .spawn(&template, "b".into(), [1.0, 0.0, 0.0])
+        .unwrap();
+    BEFORE_DESPAWN.with(|s| *s.borrow_mut() = Some(before));
+    let error = r
+        .state
+        .apply_structure(&[StructuralOp::Despawn(a), StructuralOp::Despawn(b)])
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("handles are void"),
+        "{error:#}"
+    );
+    assert!(!r.state.compiled.indices.contains_key("a"));
+    assert!(!r.state.compiled.indices.contains_key("b"));
+    // The restored state is usable.
+    r.state.spawn(&template, "c".into(), [0.0; 3]).unwrap();
 }

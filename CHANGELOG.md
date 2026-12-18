@@ -52,6 +52,8 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 
 - Codex 第十一輪審查後的修正:`with_extension` 借出期間,extension 的位置留著一個「借出中」標記(屬於狀態本身),歸還時只放回標記所在處;借出期間拍的快照帶著標記,在別處還原後 spawn、despawn 與 checkpoint 都會明確拒絕,不會少掉這個 extension。`Extensions::contains`/`keys` 略過標記,新增 `Extensions::lent()`。批次延後的 `spawned` hook 在某個 hook 換掉整個狀態後全部停止。打包時,呼叫物件裡的 `$resource` 參照會先合併再判斷。
 
+- Codex 第十二輪審查後的修正:借出標記帶著該次借出的 token,只有同一次借出會放回;在另一次借出時還原的快照保持「extension 借出中」,`WorldRuntime::step` 不再執行並回報 `extension_lent` fault(與 spawn、despawn、checkpoint 一樣明確拒絕)。**行為變更**:slot hook 換掉整個狀態時,`apply_structure` 回傳錯誤(該批次不在新狀態裡,handle 無效),despawn hook 也一樣,不再 panic。打包時,`$resource` 參照的 resource 內容也會掃描(每個 resource 只掃一次,不複製)。
+
 ## 未發行(引擎／玩法解耦 M5)
 
 - **破壞性**:`RuntimeSystem::draw_ui` 已移除,改為 `RuntimeSystem::legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud>`,通用模擬 trait 不再出現 egui 型別。遷移:把原本的 `fn draw_ui(&self, ctx, state, ui)` 原封不動搬進 `impl axiom_runtime::legacy_hud::LegacyHud for MySystem { … }`,再在 `impl RuntimeSystem` 裡加上 `fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> { Some(self) }`。宿主的 `WorldRuntime::draw_ui` 不變。

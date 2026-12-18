@@ -252,10 +252,11 @@ fn plugin_player_beside(exe: &Path) -> Result<PathBuf> {
 /// Collects `C.A` for every call command (`{"kind": "call", "capability": C, "action": A}`)
 /// in `value` (bounded depth), with an object's `$resource` reference merged in as the
 /// runtime does. Data that only looks like one (other kinds) is not a call.
-fn called_actions(
-    world: &axiom_core::World,
+fn called_actions<'w>(
+    world: &'w axiom_core::World,
     value: &Value,
     out: &mut BTreeSet<String>,
+    seen: &mut BTreeSet<&'w str>,
     depth: usize,
 ) {
     if depth > 32 {
@@ -263,25 +264,37 @@ fn called_actions(
     }
     match value {
         Value::Object(map) => {
-            let merged = map
-                .contains_key("$resource")
-                .then(|| axiom_core::gameplay::resolve_call_args(world, value).ok())
-                .flatten();
-            let call = merged.as_ref().and_then(Value::as_object).unwrap_or(map);
+            // A `$resource` object is the resource's fields overridden by its own (as
+            // `resolve_call_args` merges them), read in place.
+            let base = map
+                .get("$resource")
+                .and_then(Value::as_str)
+                .and_then(|id| Some((id, world.resources.get_key_value(id)?)))
+                .and_then(|(_, (id, v))| Some((id.as_str(), v.as_object()?)));
+            let field = |k: &str| map.get(k).or_else(|| base.and_then(|(_, b)| b.get(k)));
             if let (Some("call"), Some(Value::String(c)), Some(Value::String(a))) = (
-                call.get("kind").and_then(Value::as_str),
-                call.get("capability"),
-                call.get("action"),
+                field("kind").and_then(Value::as_str),
+                field("capability"),
+                field("action"),
             ) {
                 out.insert(format!("{c}.{a}"));
             }
             for v in map.values() {
-                called_actions(world, v, out, depth + 1);
+                called_actions(world, v, out, seen, depth + 1);
+            }
+            // The resource's contents reach the callee too (a forwarder may queue a command
+            // nested in them); each resource is walked once.
+            if let Some((id, base)) = base {
+                if seen.insert(id) {
+                    for v in base.values() {
+                        called_actions(world, v, out, seen, depth + 1);
+                    }
+                }
             }
         }
         Value::Array(items) => {
             for v in items {
-                called_actions(world, v, out, depth + 1);
+                called_actions(world, v, out, seen, depth + 1);
             }
         }
         _ => {}
@@ -328,6 +341,7 @@ pub fn required_plugins(
     // UI commands): the plugin that registered `C.A` handles them.
     // UI calls come from the expanded document (templates fill `{NAME}` placeholders).
     let mut actions = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     // Behavior rules, narrative actions and UI commands are read by their typed parser
     // (`authored_calls`); their other data (variables, text) is not scanned.
     for (id, value) in &world.resources {
@@ -335,7 +349,7 @@ pub fn required_plugins(
             id.as_str(),
             "ui.document" | "behavior.program" | "narrative.graph"
         ) {
-            called_actions(world, value, &mut actions, 0);
+            called_actions(world, value, &mut actions, &mut seen, 0);
         }
     }
     for call in axiom_core::gameplay::authored_calls(world)? {
@@ -343,7 +357,7 @@ pub fn required_plugins(
         // A call command passed as an argument (a forwarder queues it). Counted even when the
         // action ignores that argument: refusing a player before launch is safer than an
         // `unknown_action` after it.
-        called_actions(world, &call.args, &mut actions, 0);
+        called_actions(world, &call.args, &mut actions, &mut seen, 0);
     }
     let uses = |plugin: &Value| {
         let provides = &plugin["provides"];
@@ -1992,6 +2006,17 @@ mod tests {
                  "args":{"$resource":"game.forwarded","kind":"call","args":{}}}]}]}),
         );
         assert!(called(&referenced));
+        // A whole resource passed by reference: a command nested in it reaches the forwarder
+        // (here the program's own call-shaped data, which alone is not a call).
+        let mut whole = axiom_core::World::empty("whole");
+        whole.resources.insert(
+            "behavior.program".into(),
+            serde_json::json!({"variables":{"kind":"call","capability":"core","action":"ping"},
+                "events":{"go":{"fields":{}}},"rules":[{"id":"r","event":"go","actions":[
+                {"kind":"call","capability":"core","action":"forward",
+                 "args":{"$resource":"behavior.program"}}]}]}),
+        );
+        assert!(called(&whole));
         // A UI template call, named only after expansion.
         let mut templated = axiom_core::World::empty("templated");
         templated.resources.insert(

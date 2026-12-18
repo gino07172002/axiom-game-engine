@@ -194,8 +194,9 @@ impl ExtensionSpec {
 /// Stands in an extension's slot while `RuntimeState::with_extension` has lent it out. Part
 /// of the state, so a snapshot taken during a loan says so and a rolled-back state is
 /// consistent: the extension is put back only where its marker still stands.
+/// Carries the loan's process-unique token: only that loan gives the value back.
 #[derive(Clone)]
-struct Lent;
+struct Lent(u64);
 
 /// The extension slots of one runtime state.
 #[derive(Default)]
@@ -234,19 +235,25 @@ impl Extensions {
             .find(|(_, v)| (***v).as_any().is::<Lent>())
             .map(|(k, _)| k.as_str())
     }
-    /// Lends extension `key` out, leaving its marker in place.
-    pub(crate) fn lend(&mut self, key: &str) -> Option<Box<dyn ExtensionState>> {
+    /// Lends extension `key` out under loan `token`, leaving its marker in place.
+    pub(crate) fn lend(&mut self, key: &str, token: u64) -> Option<Box<dyn ExtensionState>> {
         let slot = self.0.get_mut(key)?;
         if (**slot).as_any().is::<Lent>() {
             return None;
         }
-        Some(std::mem::replace(slot, Box::new(Lent)))
+        Some(std::mem::replace(slot, Box::new(Lent(token))))
     }
-    /// Puts a lent extension back where its marker stands. If the state was replaced meanwhile
-    /// and has no marker there (its own value, or no such extension), the state is kept.
-    pub(crate) fn give_back(&mut self, key: &str, state: Box<dyn ExtensionState>) {
+    /// Puts the value of loan `token` back where that loan's marker stands. A state put in
+    /// place meanwhile without it keeps its own extension (or none); a state with another
+    /// loan's marker (a snapshot taken during that loan) keeps the marker: its value is not
+    /// this one, so the state stays explicitly incomplete instead of mixing two worlds.
+    pub(crate) fn give_back(&mut self, key: &str, token: u64, state: Box<dyn ExtensionState>) {
         if let Some(slot) = self.0.get_mut(key) {
-            if (**slot).as_any().is::<Lent>() {
+            if (**slot)
+                .as_any()
+                .downcast_ref::<Lent>()
+                .is_some_and(|l| l.0 == token)
+            {
                 *slot = state;
             }
         }

@@ -403,3 +403,17 @@ P1-9(spawn 後再 despawn 留下的空 slot 讓世界不能存檔)屬於 SAVE-02
 反向檢查:6 個全部 KILLED(歸還條件、批次 token、slot 比較、`$resource`、spawn 與 checkpoint 的借出拒絕)。
 
 完整 gate:fmt、clippy 乾淨,**1430 / 0 / 7**(`target/engine-sep/review/test-r11.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。
+
+第十二輪審查(`372a03d`,`target/engine-sep/review/codex-12.md`):3 個 P0、1 個 P1、1 個 P2。
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| P0 | 第一次借出時拍的快照在第二次借出時還原,標記相符就放回,舊 entity 拿到重用 slot 的替代實體的生命值(第十一輪造成) | 標記帶借出 token,只有同一次借出放回;其他情況狀態保持「借出中」,step 回報 `extension_lent` fault,spawn、despawn、checkpoint 拒絕 | `lifecycle.rs::a_snapshot_from_an_earlier_loan_never_takes_a_later_loans_value`、`a_snapshot_from_the_same_loan_gets_the_value_back` |
+| P0 | spawn hook 回滾後,批次仍回傳原本的 handle,因 generation 倒轉而指向替代實體(既有問題) | hook 換掉狀態時 `apply_structure` 回傳錯誤,不回傳 handle | `lifecycle.rs::a_rollback_in_a_spawn_hook_stops_the_rest_of_the_batch` |
+| P0 | despawn hook 回滾後,同批次繼續 retire 下一個 slot,在還原後的狀態越界 panic(既有問題) | 批次 token 在 retire 前設定,每次 retire 後檢查,狀態被換掉就回傳錯誤 | `lifecycle.rs::a_rollback_in_a_despawn_hook_ends_the_batch_without_a_panic` |
+| P1 | 用 `$resource` 傳整個 resource 給轉發 action 時,resource 內的命令沒算(既有問題) | 也掃描被參照 resource 的內容 | `packaging.rs::game_file_lists_only_the_plugins_the_content_uses` |
+| P2 | 每個 `$resource` 參照都深複製整個 resource(第十一輪造成) | 不再合併複製:欄位先查物件本身再查 resource,每個 resource 只掃一次 | 同上(反向檢查) |
+
+反向檢查:5 個全部 KILLED。
+
+完整 gate:fmt、clippy 乾淨,**1432 / 0 / 7**(`target/engine-sep/review/test-r12.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。
