@@ -377,3 +377,15 @@ P1-9(spawn 後再 despawn 留下的空 slot 讓世界不能存檔)屬於 SAVE-02
 反向檢查:5 個中 4 個 KILLED;`r9scene` SURVIVED(沒有 RTS 與另一個控制器共用 combat 的測試世界,讀碼確認)。
 
 完整 gate:fmt、clippy 乾淨,**1425 / 0 / 7**(`target/engine-sep/review/test-r9.log`);依賴邊界 exit 0;外部外掛 fixture 10/10。
+
+第十輪審查(`e91cee2`,`target/engine-sep/review/codex-10.md`):1 個 P0、2 個 P1、1 個 P2(列入待辦)。第九輪七項確認修好。
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| P0 | 延後執行的 spawn hook 仍以 slot 執行在已被前面 hook despawn 的實體上,把重用該 slot 的替代實體生命值重設 | 執行每個 hook 前確認該批次的 handle 仍可解析,否則跳過 | `lifecycle.rs::deferred_spawn_hooks_skip_entities_an_earlier_hook_replaced` |
+| P1 | 打包:rule 把 call 命令當參數傳給轉發 action 時,被轉發的 action 沒算進去(第九輪改用型別化讀取造成) | 每個型別化呼叫的參數也掃描 `kind: call` 物件 | `packaging.rs::game_file_lists_only_the_plugins_the_content_uses` |
+| P1 | 回呼把狀態換成沒有該 extension 的狀態時,借出的 extension 被放回 | 每次借出有一個行程內唯一的 token;離開時狀態上的 token 不同(狀態被換掉)就不放回,借出數與 token 保持被換入狀態的值 | `lifecycle.rs::a_rollback_to_a_state_without_the_extension_does_not_resurrect_it` |
+
+反向檢查:3 個全部 KILLED。待辦:RTS 規劃用 combat scene 的過濾仍沒有回歸測試(與 `r8bodies`、`r9scene` 相同原因)。
+
+完整 gate:fmt、clippy 乾淨,**1427 / 0 / 7**(`target/engine-sep/review/test-r10.log`);依賴邊界 exit 0;外部外掛 fixture 10/10。

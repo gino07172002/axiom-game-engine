@@ -329,6 +329,8 @@ pub fn required_plugins(
     }
     for call in axiom_core::gameplay::authored_calls(world)? {
         actions.insert(format!("{}.{}", call.capability, call.action));
+        // A call command passed as an argument (a forwarder queues it).
+        called_actions(&call.args, &mut actions, 0);
     }
     let uses = |plugin: &Value| {
         let provides = &plugin["provides"];
@@ -1955,6 +1957,15 @@ mod tests {
             serde_json::json!({"variables":{"kind":"call","capability":"core","action":"ping"}}),
         );
         assert!(!called(&data));
+        // A call forwarded as another call's arguments (a rule calls a forwarder).
+        let mut forwarded = axiom_core::World::empty("forwarded");
+        forwarded.resources.insert(
+            "behavior.program".into(),
+            serde_json::json!({"events":{"go":{"fields":{}}},"rules":[{"id":"r","event":"go","actions":[
+                {"kind":"call","capability":"core","action":"forward",
+                 "args":{"kind":"call","capability":"core","action":"ping","args":{}}}]}]}),
+        );
+        assert!(called(&forwarded));
         // A UI template call, named only after expansion.
         let mut templated = axiom_core::World::empty("templated");
         templated.resources.insert(

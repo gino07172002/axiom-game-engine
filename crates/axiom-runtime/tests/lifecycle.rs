@@ -684,3 +684,81 @@ fn spawn_hooks_see_the_whole_batch_and_may_spawn() {
     }
     r.assert_valid().unwrap();
 }
+
+/// From `a`'s spawn hook: despawns `later`, spawns a replacement into its slot, damages it.
+fn replacing_hook(state: &mut axiom_runtime::world::RuntimeState, slot: usize) {
+    if state.compiled.entities[slot].id != "a" {
+        return;
+    }
+    let Some(&later) = state.compiled.indices.get("later") else {
+        return;
+    };
+    let template = state.compiled.entities[later].clone();
+    state.despawn(state.ids[later]).unwrap();
+    let replacement = state
+        .spawn(&template, "replacement".into(), [2.0, 0.0, 0.0])
+        .unwrap();
+    state
+        .extension_mut::<HealthColumn>(health::KEY)
+        .unwrap()
+        .set(replacement.slot as usize, 10.0);
+}
+/// Codex review round 10: a deferred spawn hook does not run for an entity an earlier hook
+/// despawned; it would reset the replacement that took its slot.
+#[test]
+fn deferred_spawn_hooks_skip_entities_an_earlier_hook_replaced() {
+    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
+    let mut registry = installed_registry();
+    let mut replacer = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
+    replacer.spawned = Some(replacing_hook);
+    registry.extension("zz.replacer", replacer);
+    let mut r = WorldRuntime::new(world(), 1, registry).unwrap();
+    let template = minion(&r);
+    r.state
+        .apply_structure(&[
+            StructuralOp::Spawn {
+                template: &template,
+                id: "a".into(),
+                position: [0.0; 3],
+            },
+            StructuralOp::Spawn {
+                template: &template,
+                id: "later".into(),
+                position: [1.0, 0.0, 0.0],
+            },
+        ])
+        .unwrap();
+    assert!(!r.state.compiled.indices.contains_key("later"));
+    let replacement = r.state.compiled.indices["replacement"];
+    assert_eq!(hp(&r, replacement), Some(10.0));
+    r.assert_valid().unwrap();
+}
+
+/// Codex review round 10: rolling back to a state that does not have the loaned extension
+/// does not bring the extension back.
+#[test]
+fn a_rollback_to_a_state_without_the_extension_does_not_resurrect_it() {
+    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
+    let without = runtime();
+    let mut registry = installed_registry();
+    registry.extension(
+        "test.extra",
+        ExtensionSpec::new(|_| Ok(Some(Box::new(0u32))), ExtensionCheckpoint::Transient),
+    );
+    let mut r = WorldRuntime::new(world(), 1, registry).unwrap();
+    assert!(r.state.has_extension("test.extra"));
+    r.state
+        .with_extension("test.extra", |_: &mut u32, state| {
+            *state = without.state.clone();
+        })
+        .unwrap();
+    assert!(!r.state.has_extension("test.extra"));
+    // Loans still work afterwards.
+    let template = minion(&r);
+    r.state
+        .with_extension(health::KEY, |_: &mut HealthColumn, _| ())
+        .unwrap();
+    r.state
+        .spawn(&template, "m/after".into(), [0.0; 3])
+        .unwrap();
+}

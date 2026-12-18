@@ -48,6 +48,8 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
   - `Simulation::remove` 把工人攜帶的礦物記為損失;RTS 規劃時使用的 combat scene 不含 entity 已改變的 body。
   - 打包:behavior、narrative、UI 的呼叫只從型別化的內容讀取,這些 resource 的其他資料不會被當成呼叫。
 
+- Codex 第十輪審查後的修正:批次延後的 `spawned` hook 不會對已被前面 hook despawn 的實體執行;`with_extension` 的回呼換掉整個狀態時(不論新狀態有沒有這個 extension),借出的值都不放回;打包時,作為另一個呼叫參數的 `kind: call` 命令也算是被呼叫的 action。
+
 ## 未發行(引擎／玩法解耦 M5)
 
 - **破壞性**:`RuntimeSystem::draw_ui` 已移除,改為 `RuntimeSystem::legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud>`,通用模擬 trait 不再出現 egui 型別。遷移:把原本的 `fn draw_ui(&self, ctx, state, ui)` 原封不動搬進 `impl axiom_runtime::legacy_hud::LegacyHud for MySystem { … }`,再在 `impl RuntimeSystem` 裡加上 `fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> { Some(self) }`。宿主的 `WorldRuntime::draw_ui` 不變。

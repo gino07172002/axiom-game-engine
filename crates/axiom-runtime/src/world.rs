@@ -173,6 +173,9 @@ pub struct RuntimeState {
     structure: u64,
     /// Extensions taken out by `with_extension` right now (structural changes are refused).
     lent_extensions: u32,
+    /// The innermost `with_extension` loan running on this state (process-unique; 0 = none).
+    /// A state the callback put in its place (a snapshot) carries another token.
+    loan: u64,
     /// Entities dynamically disabled via `core.set_enabled` (preserved across `sync_scenes`).
     pub disabled_entities: BTreeSet<String>,
     control_suppression: Vec<u8>,
@@ -252,20 +255,27 @@ impl RuntimeState {
         key: &str,
         f: impl FnOnce(&mut T, &mut RuntimeState) -> R,
     ) -> Option<R> {
+        static LOANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let (key, mut slot) = self.extensions.remove(key)?;
         // Spawning or despawning now would skip this extension's slot hooks. The count is
         // put back, not decremented: `f` may restore `self` from a snapshot taken outside.
         let lent = self.lent_extensions;
+        let outer = self.loan;
+        let token = LOANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.lent_extensions = lent + 1;
+        self.loan = token;
         let result = (*slot)
             .as_any_mut()
             .downcast_mut::<T>()
             .map(|value| f(value, self));
-        self.lent_extensions = lent;
-        // `f` replaced the whole state (rolled back to a snapshot that holds this extension):
-        // the state's own copy is consistent with the rest of it; the loaned one is stale.
-        if !self.extensions.contains(&key) {
+        if self.loan == token {
+            self.lent_extensions = lent;
+            self.loan = outer;
             self.extensions.restore(key, slot);
+        } else {
+            // `f` put another state in place (rolled back to a snapshot): its extensions are
+            // consistent with the rest of it, with or without this key; the loaned value is
+            // stale. Its own loan count and token stay as they were saved.
         }
         result
     }
@@ -586,6 +596,10 @@ impl RuntimeState {
         // is in place (a hook may look at an entity spawned later in the batch).
         for handle in out.iter().flatten() {
             for hooks in self.slot_hooks.clone() {
+                // An earlier hook may have despawned this entity (and reused its slot).
+                if self.resolve(*handle).is_none() {
+                    break;
+                }
                 if let Some(spawned) = hooks.spawned {
                     spawned(self, handle.slot as usize);
                 }
@@ -717,6 +731,7 @@ impl RuntimeState {
             free_slots: Vec::new(),
             structure: 0,
             lent_extensions: 0,
+            loan: 0,
             disabled_entities: BTreeSet::new(),
             control_suppression: vec![0; compiled.len()],
             scene_active_override: None,
