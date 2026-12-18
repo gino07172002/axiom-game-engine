@@ -13,7 +13,9 @@
 //!   running its command, and the release, when it comes, is still taken and does nothing.
 //! - Moves go to the session for hover and are never taken.
 //!
-//! Everything not taken goes on to egui and the game exactly as before.
+//! Everything not taken goes on to egui and the game exactly as before. Only the mouse is
+//! routed: touch and pen events never reach the host (per-contact ownership is part of the
+//! input routing planned before M4).
 
 use anyhow::{Context, Result};
 use axiom_ui::{wgpu, App, PointerButton, UiSession, UiViewport};
