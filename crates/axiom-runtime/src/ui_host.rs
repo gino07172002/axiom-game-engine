@@ -56,6 +56,8 @@ pub struct UiHost {
     /// Last pointer position given to the session, in its logical coordinates.
     last: [f32; 2],
     laid_out: bool,
+    /// When the last frame was presented.
+    last_present: Option<std::time::Instant>,
     /// Frames and wall-clock seconds of the current readout window.
     frames: u32,
     window_s: f32,
@@ -84,6 +86,7 @@ impl UiHost {
             gesture: false,
             last: [-1.0; 2],
             laid_out: false,
+            last_present: None,
             frames: 0,
             window_s: 0.0,
             shown: None,
@@ -100,16 +103,16 @@ impl UiHost {
         self.session.state_str("hud.fps").unwrap_or("")
     }
 
-    /// Adds `frame_s` wall-clock seconds (uncapped: a slow frame shows as slow) to the readout
-    /// window, whether or not the frame is presented.
-    pub fn elapse(&mut self, frame_s: f32) {
-        self.window_s += frame_s.max(0.0);
-    }
-
-    /// Counts one presented frame (a frame whose surface could not be acquired is not one: its
-    /// time still counts). The readout changes when a [`READOUT_PERIOD_S`] window completes.
-    pub fn presented(&mut self) {
+    /// A frame was presented at `now`. The readout measures wall-clock time between presents,
+    /// so a slow present (waiting for the surface) and attempts that presented nothing count
+    /// in full, in the window they belong to. It changes when a [`READOUT_PERIOD_S`] window
+    /// completes.
+    pub fn presented(&mut self, now: std::time::Instant) {
+        let Some(last) = self.last_present.replace(now) else {
+            return;
+        };
         self.frames += 1;
+        self.window_s += now.saturating_duration_since(last).as_secs_f32();
         if self.window_s >= READOUT_PERIOD_S {
             let frames = self.frames as f32;
             self.shown = Some((frames / self.window_s, self.window_s * 1000.0 / frames));
@@ -167,6 +170,9 @@ impl UiHost {
                 Ok(false)
             }
             Pointer::Down => {
+                // A gesture whose release never came ends here (the chip does not stay
+                // pressed).
+                self.cancel()?;
                 let take = self.claims(x, y);
                 self.owns_release = take;
                 self.gesture = take;
@@ -269,11 +275,19 @@ mod tests {
         host.target_centre("fps_chip").expect("chip laid out")
     }
 
-    /// `n` presented frames of `dt` seconds.
+    /// `n` presented frames of `dt` seconds (after a first present that starts the clock).
     fn frames(host: &mut UiHost, n: u32, dt: f32) {
+        let mut now = match host.last_present {
+            Some(last) => last,
+            None => {
+                let now = std::time::Instant::now();
+                host.presented(now);
+                now
+            }
+        };
         for _ in 0..n {
-            host.elapse(dt);
-            host.presented();
+            now += std::time::Duration::from_secs_f32(dt);
+            host.presented(now);
         }
     }
 
@@ -318,17 +332,20 @@ mod tests {
     }
 
     #[test]
-    fn frames_that_present_nothing_count_only_their_time() {
+    fn time_between_presents_counts_in_full() {
         let mut host = laid_out(1.0);
-        // 26 attempts of 10 ms, every other one skipped (surface timed out): 13 frames shown
-        // in 0.26 s.
-        for i in 0..26 {
-            host.elapse(0.01);
-            if i % 2 == 1 {
-                host.presented();
-            }
+        let start = std::time::Instant::now();
+        host.presented(start);
+        // 12 quick frames, then one that waited 1 s for the surface: the window it closes
+        // holds that second (13 frames in 1.12 s), it is not charged to the next window.
+        let mut now = start;
+        for _ in 0..12 {
+            now += std::time::Duration::from_millis(10);
+            host.presented(now);
         }
-        assert_eq!(host.readout(), "FPS 50");
+        now += std::time::Duration::from_secs(1);
+        host.presented(now);
+        assert_eq!(host.readout(), "FPS 12");
     }
 
     #[test]
@@ -373,8 +390,16 @@ mod tests {
         let (x, y) = chip_centre(&host);
         // Pressed on the readout; the release never arrives (let go outside the window).
         assert!(host.pointer(Pointer::Down, x, y).unwrap());
-        // The next click is the game's, both halves.
-        assert_eq!(click(&mut host, 640.0, 360.0), (false, false));
+        assert!(!host.session.engine.pressed.is_empty());
+        // The next click is the game's, both halves, and the stale gesture is over: the
+        // readout no longer shows as pressed.
+        assert!(!host.pointer(Pointer::Down, 640.0, 360.0).unwrap());
+        assert!(!host.gesture);
+        assert!(host.session.engine.pressed.is_empty());
+        assert!(!host.pointer(Pointer::Up, 640.0, 360.0).unwrap());
+        // A click on the readout afterwards toggles it exactly once.
+        assert_eq!(click(&mut host, x, y), (true, true));
+        assert!(host.detail());
     }
 
     #[test]

@@ -132,6 +132,9 @@ struct App {
     /// Play window), and the last cursor position in window pixels for its input routing.
     ui_host: Option<crate::ui_host::UiHost>,
     ui_host_cursor: [f32; 2],
+    /// The touch (finger or pen) whose start the Axiom UI host took: all its events are the
+    /// host's until it ends.
+    ui_host_touch: Option<u64>,
     orbit_drag: bool,
     receipts: axiom_core::retry::SessionReceipts,
     history: axiom_core::observe::ObservationHistory,
@@ -984,6 +987,7 @@ impl App {
             pointer_px: None,
             ui_host: None,
             ui_host_cursor: [0.0; 2],
+            ui_host_touch: None,
             orbit_drag: false,
             wheel: 0.0,
             focused: true,
@@ -1083,6 +1087,7 @@ impl App {
                     Pointer::Up
                 }
             }
+            WindowEvent::Touch(touch) => return self.ui_host_touch(touch),
             _ => return false,
         };
         let [x, y] = self.ui_host_cursor;
@@ -1093,6 +1098,42 @@ impl App {
                 false
             }
         }
+    }
+
+    /// Routes a touch (finger or pen) with the same rule as the mouse: a touch that starts on an
+    /// interactive widget is the host's, every event of it until it ends or is cancelled (a
+    /// cancelled touch runs nothing); other touches, and touches starting while the host owns
+    /// one, go on to egui and the game.
+    fn ui_host_touch(&mut self, touch: &winit::event::Touch) -> bool {
+        use crate::ui_host::Pointer;
+        use winit::event::TouchPhase;
+        let (x, y) = (touch.location.x as f32, touch.location.y as f32);
+        let owned = self.ui_host_touch == Some(touch.id);
+        let host = self.ui_host.as_mut().unwrap();
+        let result = match touch.phase {
+            TouchPhase::Started if self.ui_host_touch.is_none() => {
+                host.pointer(Pointer::Down, x, y)
+            }
+            TouchPhase::Moved if owned => host.pointer(Pointer::Move, x, y).map(|_| true),
+            TouchPhase::Ended if owned => host.pointer(Pointer::Up, x, y),
+            TouchPhase::Cancelled if owned => {
+                host.cancel().and_then(|()| host.pointer(Pointer::Up, x, y))
+            }
+            _ => Ok(false),
+        };
+        let taken = match result {
+            Ok(taken) => taken,
+            Err(error) => {
+                self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+                owned
+            }
+        };
+        match touch.phase {
+            TouchPhase::Started if taken => self.ui_host_touch = Some(touch.id),
+            TouchPhase::Ended | TouchPhase::Cancelled if owned => self.ui_host_touch = None,
+            _ => {}
+        }
+        taken
     }
 
     /// Window changes the Axiom UI host follows: a new size or scale lays it out again at once
@@ -3683,15 +3724,10 @@ impl App {
         self.poll_writes(std::time::Duration::ZERO)?;
         self.handle_commands();
         let now = Instant::now();
-        let frame_s = (now - self.last).as_secs_f32();
-        let elapsed = frame_s.min(0.1);
+        let elapsed = (now - self.last).as_secs_f32().min(0.1);
         self.last = now;
         self.fps_smooth = self.fps_smooth * 0.95 + elapsed.max(0.001).recip() * 0.05;
         self.ui.fps = self.fps_smooth;
-        if let Some(host) = &mut self.ui_host {
-            // The readout shows wall-clock frames, not the capped simulation step.
-            host.elapse(frame_s);
-        }
         self.poll_elapsed += elapsed;
         self.gpu_alloc_elapsed += elapsed;
         if let Some(editor) = &mut self.editor {
@@ -4304,7 +4340,9 @@ impl App {
             return Ok(());
         }
         if let Some(host) = &mut self.ui_host {
-            host.presented();
+            // The readout shows wall-clock time between presents, not the capped simulation
+            // step.
+            host.presented(Instant::now());
         }
         phases.mark("render_present");
         let acquire = self.renderer.as_ref().unwrap().last_acquire;
@@ -5176,6 +5214,35 @@ mod tests {
         app.ui_host_pointer(&moved(640.0, 360.0));
         assert!(!app.ui_host_pointer(&left(true)));
         assert!(!app.ui_host_pointer(&left(false)));
+        // Touch: a tap on the readout is the overlay's, every event of it.
+        let touch = |id: u64, phase: winit::event::TouchPhase, x: f32, y: f32| {
+            WindowEvent::Touch(winit::event::Touch {
+                device_id,
+                phase,
+                location: winit::dpi::PhysicalPosition::new(f64::from(x), f64::from(y)),
+                force: None,
+                id,
+            })
+        };
+        use winit::event::TouchPhase::{Cancelled, Ended, Moved, Started};
+        assert!(app.ui_host_pointer(&touch(1, Started, cx, cy)));
+        // A second finger elsewhere meanwhile is the game's.
+        assert!(!app.ui_host_pointer(&touch(2, Started, 640.0, 360.0)));
+        assert!(!app.ui_host_pointer(&touch(2, Ended, 640.0, 360.0)));
+        assert!(app.ui_host_pointer(&touch(1, Moved, cx, cy)));
+        assert!(app.ui_host_pointer(&touch(1, Ended, cx, cy)));
+        assert!(detail(&app));
+        // A cancelled tap is still the overlay's but toggles nothing.
+        assert!(app.ui_host_pointer(&touch(3, Started, cx, cy)));
+        assert!(app.ui_host_pointer(&touch(3, Cancelled, cx, cy)));
+        assert!(detail(&app));
+        // A tap elsewhere is the game's, all of it, and leaves no owner behind.
+        assert!(!app.ui_host_pointer(&touch(4, Started, 640.0, 360.0)));
+        assert!(!app.ui_host_pointer(&touch(4, Moved, cx, cy)));
+        assert!(!app.ui_host_pointer(&touch(4, Ended, cx, cy)));
+        assert!(app.ui_host_pointer(&touch(5, Started, cx, cy)));
+        assert!(app.ui_host_pointer(&touch(5, Ended, cx, cy)));
+        assert!(!detail(&app));
         // Other buttons are never the overlay's.
         assert!(!app.ui_host_pointer(&WindowEvent::MouseInput {
             device_id,
