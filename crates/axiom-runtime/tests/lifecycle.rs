@@ -597,3 +597,90 @@ fn a_default_reference_to_a_later_spawn_in_the_batch_resolves() {
     assert_eq!(hp(&r, holder.slot as usize), Some(30.0));
     assert_eq!(hp(&r, later.slot as usize), Some(30.0));
 }
+
+/// Codex review round 9: a callback that rolls back to a snapshot and then spawns keeps the
+/// spawned entity's health (the rolled-back state's own column is kept, not the loaned one).
+#[test]
+fn a_spawn_after_a_rollback_inside_with_extension_keeps_its_health() {
+    let mut r = runtime();
+    let template = minion(&r);
+    let snapshot = r.state.clone();
+    let spawned = r
+        .state
+        .with_extension(health::KEY, |_: &mut HealthColumn, state| {
+            *state = snapshot.clone();
+            state.spawn(&template, "m/rolled".into(), [0.0; 3])
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(hp(&r, spawned.slot as usize), Some(30.0));
+}
+
+/// Records, for every spawn hook call, whether the batch's `later` entity was in place.
+fn probe_hook(state: &mut axiom_runtime::world::RuntimeState, _slot: usize) {
+    let placed = state.compiled.indices.get("later").is_some_and(|&s| {
+        state
+            .compiled
+            .entities
+            .get(s)
+            .is_some_and(|e| e.id == "later")
+    });
+    if let Some(seen) = state.extension_mut::<Vec<bool>>("probe") {
+        seen.push(placed);
+    }
+}
+/// Spawns a child next to `a` from a spawn hook (a nested structural change).
+fn spawner_hook(state: &mut axiom_runtime::world::RuntimeState, slot: usize) {
+    if state.compiled.entities[slot].id == "a" {
+        let template = state.compiled.entities[slot].clone();
+        state.spawn(&template, "a/child".into(), [0.0; 3]).unwrap();
+    }
+}
+fn hooked_runtime() -> WorldRuntime {
+    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
+    let mut registry = installed_registry();
+    let mut probe = ExtensionSpec::new(
+        |_| Ok(Some(Box::new(Vec::<bool>::new()))),
+        ExtensionCheckpoint::Transient,
+    );
+    probe.spawned = Some(probe_hook);
+    registry.extension("probe", probe);
+    // After `health` (hooks run in key order).
+    let mut spawner = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
+    spawner.spawned = Some(spawner_hook);
+    registry.extension("zz.spawner", spawner);
+    WorldRuntime::new(world(), 1, registry).unwrap()
+}
+/// Codex review round 9: spawn hooks run once the whole batch is placed (a hook for the first
+/// spawn already sees the second), and a nested spawn from a hook gets its health.
+#[test]
+fn spawn_hooks_see_the_whole_batch_and_may_spawn() {
+    let mut r = hooked_runtime();
+    let template = minion(&r);
+    let placed = r
+        .state
+        .apply_structure(&[
+            StructuralOp::Spawn {
+                template: &template,
+                id: "a".into(),
+                position: [0.0; 3],
+            },
+            StructuralOp::Spawn {
+                template: &template,
+                id: "later".into(),
+                position: [1.0, 0.0, 0.0],
+            },
+        ])
+        .unwrap();
+    let seen = r.state.extension::<Vec<bool>>("probe").unwrap();
+    assert!(
+        seen.len() >= 2 && seen.iter().all(|&placed| placed),
+        "{seen:?}"
+    );
+    let child = r.state.compiled.indices["a/child"];
+    assert_eq!(hp(&r, child), Some(30.0));
+    for handle in placed.into_iter().flatten() {
+        assert_eq!(hp(&r, handle.slot as usize), Some(30.0));
+    }
+    r.assert_valid().unwrap();
+}

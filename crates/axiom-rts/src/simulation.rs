@@ -351,6 +351,8 @@ impl Simulation {
     pub fn remove(&mut self, id: &str) {
         if let Some(i) = self.units.iter().position(|u| u.id == id) {
             self.units[i].health = 0.0;
+            // The cargo is lost, as when the unit dies (resource conservation).
+            self.stats.lost += self.units[i].carried as u64;
             self.units[i].carried = 0;
             self.clear_path(i);
             self.selected.remove(&i);

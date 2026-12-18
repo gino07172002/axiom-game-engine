@@ -262,7 +262,11 @@ impl RuntimeState {
             .downcast_mut::<T>()
             .map(|value| f(value, self));
         self.lent_extensions = lent;
-        self.extensions.restore(key, slot);
+        // `f` replaced the whole state (rolled back to a snapshot that holds this extension):
+        // the state's own copy is consistent with the rest of it; the loaned one is stale.
+        if !self.extensions.contains(&key) {
+            self.extensions.restore(key, slot);
+        }
         result
     }
     /// Whether this world has extension `key` (whatever its type).

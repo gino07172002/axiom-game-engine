@@ -97,11 +97,15 @@ impl HealthColumn {
         self.authored.push(health.as_ref().map(|h| h.value));
         self.values.push(health);
     }
-    /// Sets `slot` (one past the end appends): a spawned or despawned entity.
+    /// Sets `slot` (past the end grows the column with empty slots up to it): a spawned or
+    /// despawned entity. A nested spawn from a batch's spawn hook can take a slot before the
+    /// rows of the batch's later slots are written.
     pub fn put(&mut self, slot: usize, health: Option<Health>) {
-        if slot == self.values.len() {
+        if slot >= self.values.len() {
+            self.values.resize(slot, None);
+            self.authored.resize(slot, None);
             self.push(health);
-        } else if slot < self.values.len() {
+        } else {
             self.authored[slot] = health.as_ref().map(|h| h.value);
             self.values[slot] = health;
         }

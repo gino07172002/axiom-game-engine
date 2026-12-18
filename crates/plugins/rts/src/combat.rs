@@ -27,6 +27,15 @@ fn body_slot(state: &RuntimeState, id: &str) -> Option<BodySlot> {
             .map(|h| h.max),
     })
 }
+/// A copy of the tick's scene for planning (movement, spawn positions), without bodies whose
+/// entity was despawned or replaced since the snapshot.
+pub(crate) fn current_scene(state: &RuntimeState) -> Option<axiom_combat::Scene> {
+    let mut scene = combat(state)?.scene.clone();
+    scene.bodies.retain(|id, body| {
+        body_slot(state, id).is_some_and(|slot| slot.generation == body.handle.generation)
+    });
+    Some(scene)
+}
 /// Puts this controller's bodies into the tick's scene.
 pub(crate) fn snapshot(state: &mut RuntimeState, bodies: Vec<Body>) {
     state.with_extension(KEY, |combat: &mut Combat, state| {

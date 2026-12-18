@@ -317,8 +317,13 @@ pub fn required_plugins(
     // UI commands): the plugin that registered `C.A` handles them.
     // UI calls come from the expanded document (templates fill `{NAME}` placeholders).
     let mut actions = BTreeSet::new();
+    // Behavior rules, narrative actions and UI commands are read by their typed parser
+    // (`authored_calls`); their other data (variables, text) is not scanned.
     for (id, value) in &world.resources {
-        if id != "ui.document" {
+        if !matches!(
+            id.as_str(),
+            "ui.document" | "behavior.program" | "narrative.graph"
+        ) {
             called_actions(value, &mut actions, 0);
         }
     }
@@ -1947,7 +1952,7 @@ mod tests {
         let mut data = axiom_core::World::empty("data");
         data.resources.insert(
             "behavior.program".into(),
-            serde_json::json!({"variables":{"capability":"core","action":"ping"}}),
+            serde_json::json!({"variables":{"kind":"call","capability":"core","action":"ping"}}),
         );
         assert!(!called(&data));
         // A UI template call, named only after expansion.

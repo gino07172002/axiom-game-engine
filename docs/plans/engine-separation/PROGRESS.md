@@ -361,3 +361,19 @@ P1-9(spawn 後再 despawn 留下的空 slot 讓世界不能存檔)屬於 SAVE-02
 反向檢查:8 個反向檢查中 6 個 KILLED。`r8prodforget`(生產完成時不檢查、直接取計數)SURVIVED,屬於等價變異:step 開始時已經檢查過,step 中途沒有其他系統會改結構,所以生產處的檢查只是同步計數。`r8bodies`(仍送出已消失單位的 body)SURVIVED:沒有測試,因為需要 RTS 與另一個控制器共用 combat 的世界,而 RTS 示範世界在 combat 驗證下單位彼此重疊(第七輪 P1-12 測試遇到同樣的問題);以讀碼確認,列為未驗證。
 
 完整 gate:fmt、clippy 乾淨,**1422 / 0 / 7**(`target/engine-sep/review/test-r8.log`);依賴邊界 exit 0;外部外掛 fixture 10/10。
+
+第九輪審查(`c797c44`,`target/engine-sep/review/codex-9.md`):2 個 P0、5 個 P1、2 個 P2。P0/P1 全部處理,兩個 P2(測試涵蓋)列入待辦:
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| P0 | 批次的 spawn hook 裡再 spawn,新 slot 在批次後面 slot 的生命值列寫入之前,`HealthColumn::put` 默默忽略 | `put` 超出結尾時以空 slot 補齊再寫入 | `lifecycle.rs::spawn_hooks_see_the_whole_batch_and_may_spawn` |
+| P0 | 回呼還原快照後又 spawn,離開時借出的(舊的)column 蓋掉還原後的 column,新實體沒有生命值 | 回呼換掉整個狀態(狀態裡已有同一個 extension)時保留狀態自己的版本,丟棄借出的版本 | `lifecycle.rs::a_spawn_after_a_rollback_inside_with_extension_keeps_its_health` |
+| P1 | `Simulation::remove` 清掉工人攜帶的礦物卻沒記成損失,資源守恆失敗,reload 也會失敗 | 攜帶量計入 `stats.lost`(與陣亡相同) | `rts_runtime.rs::a_despawned_loaded_worker_keeps_resources_conserved` |
+| P1 | 第八輪的 RTS 同 tick 測試早一個 tick 換掉單位 | 改用 probe 記錄的 tick(`step` 先遞增 tick 再執行系統) | 同一個測試;`r8stepforget` 重跑仍 KILLED |
+| P1 | RTS 規劃移動與生產位置用的 combat scene 複本仍含已 despawn 的 body | 複本只保留 generation 仍相符的 body(`combat::current_scene`) | 沒有測試(同 `r8bodies`) |
+| P1 | `behavior.program.variables` 剛好是 `{kind: call, …}` 時仍被當成呼叫 | behavior、narrative、UI 只用型別化的 `authored_calls` 讀取 | `packaging.rs::game_file_lists_only_the_plugins_the_content_uses` |
+| P1 | 第八輪的同批次測試在 hook 時機改回之後仍會通過 | 新測試以 probe extension 記錄每次 hook 呼叫時批次的後一個實體是否已就位 | `lifecycle.rs::spawn_hooks_see_the_whole_batch_and_may_spawn` |
+
+反向檢查:5 個中 4 個 KILLED;`r9scene` SURVIVED(沒有 RTS 與另一個控制器共用 combat 的測試世界,讀碼確認)。
+
+完整 gate:fmt、clippy 乾淨,**1425 / 0 / 7**(`target/engine-sep/review/test-r9.log`);依賴邊界 exit 0;外部外掛 fixture 10/10。

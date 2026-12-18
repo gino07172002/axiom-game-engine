@@ -42,6 +42,12 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
   - FSM 的生命值功能要求 `health` extension 是 `HealthColumn`(stats 外掛),其他以同一個 key 註冊的 extension 不算。
   - **新增**:`axiom_rts::simulation::Simulation::remove(id)`:把實體已被 despawn 的單位或建築移出遊戲(生命值歸零、清路徑、移出選取、清空生產佇列;不算擊殺)。RTS 外掛對被別的系統 despawn 的單位使用它,也不再為它們送出 combat body。
 
+- Codex 第九輪審查後的修正:
+  - `HealthColumn::put` 寫到結尾之後的 slot 時以空 slot 補齊(之前會被忽略)。
+  - `RuntimeState::with_extension`:回呼把整個狀態換成另一個已含此 extension 的狀態(例如還原快照)時,保留該狀態的版本,借出的版本被丟棄。
+  - `Simulation::remove` 把工人攜帶的礦物記為損失;RTS 規劃時使用的 combat scene 不含 entity 已改變的 body。
+  - 打包:behavior、narrative、UI 的呼叫只從型別化的內容讀取,這些 resource 的其他資料不會被當成呼叫。
+
 ## 未發行(引擎／玩法解耦 M5)
 
 - **破壞性**:`RuntimeSystem::draw_ui` 已移除,改為 `RuntimeSystem::legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud>`,通用模擬 trait 不再出現 egui 型別。遷移:把原本的 `fn draw_ui(&self, ctx, state, ui)` 原封不動搬進 `impl axiom_runtime::legacy_hud::LegacyHud for MySystem { … }`,再在 `impl RuntimeSystem` 裡加上 `fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> { Some(self) }`。宿主的 `WorldRuntime::draw_ui` 不變。

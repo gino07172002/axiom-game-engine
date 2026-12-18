@@ -495,8 +495,9 @@ fn a_despawn_in_the_tick_another_unit_finishes_training_is_noticed() {
         "train",
         json!({"building":"base/0","recipe":"worker","count":2}),
     );
-    // The step that produces the second worker runs at tick `second - 1`.
-    SWAP_AT.store(second - 1, std::sync::atomic::Ordering::SeqCst);
+    // `step` advances `state.tick` before the systems run: the step that produced the
+    // second worker ran its systems at tick `second`.
+    SWAP_AT.store(second, std::sync::atomic::Ordering::SeqCst);
     while r.state.tick < second + 5 {
         r.step(&ActionMap::default());
     }
@@ -516,4 +517,47 @@ fn a_despawn_in_the_tick_another_unit_finishes_training_is_noticed() {
             .map(|u| u.health),
         Some(0.0)
     );
+}
+
+/// Codex review round 9: a worker despawned while carrying minerals loses its cargo the way a
+/// killed worker does, so the resource ledger still balances and a reload works.
+#[test]
+fn a_despawned_loaded_worker_keeps_resources_conserved() {
+    let mut r = runtime();
+    call(
+        &mut r,
+        "train",
+        json!({"building":"base/0","recipe":"worker","count":1}),
+    );
+    for _ in 0..120 {
+        r.step(&ActionMap::default());
+    }
+    call(&mut r, "select", json!({"ids":["produced/0/1"]}));
+    call(&mut r, "gather", json!({"target":"mineral/0"}));
+    let carried = |r: &WorldRuntime| {
+        r.system::<axiom_plugin_rts::RtsSystem>()
+            .unwrap()
+            .sim
+            .units
+            .iter()
+            .find(|u| u.id == "produced/0/1")
+            .map_or(0, |u| u.carried)
+    };
+    let mut loaded = false;
+    for _ in 0..3000 {
+        r.step(&ActionMap::default());
+        if carried(&r) > 0 {
+            loaded = true;
+            break;
+        }
+    }
+    assert!(loaded, "the worker picked up minerals");
+    let slot = r.state.compiled.indices["produced/0/1"];
+    r.state.despawn(r.state.ids[slot]).unwrap();
+    r.step(&ActionMap::default());
+    r.assert_valid().unwrap();
+    let mut w = r.state.compiled.source.clone();
+    w.title = "Hot reload RTS".into();
+    r.reconcile(w, 2).unwrap();
+    r.assert_valid().unwrap();
 }

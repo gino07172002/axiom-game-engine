@@ -689,8 +689,7 @@ impl RuntimeSystem for RtsSystem {
             );
         }
         self.forget_despawned(state);
-        self.sim
-            .set_combat(combat::combat(state).map(|c| c.scene.clone()));
+        self.sim.set_combat(combat::current_scene(state));
         let result = self.call(action, args);
         if result.is_ok() {
             self.sync(state);
@@ -700,8 +699,7 @@ impl RuntimeSystem for RtsSystem {
     fn step(&mut self, state: &mut RuntimeState, input: &ActionMap) {
         // An earlier system may have despawned (and replaced) one of ours this tick.
         self.forget_despawned(state);
-        self.sim
-            .set_combat(combat::combat(state).map(|c| c.scene.clone()));
+        self.sim.set_combat(combat::current_scene(state));
         let delivered = self.sim.stats.delivered;
         let production_backup = self
             .sim
@@ -872,8 +870,7 @@ impl RuntimeSystem for RtsSystem {
     }
     fn screen_pointer(&mut self, state: &mut RuntimeState, pointer: &ScreenPointer) -> Result<()> {
         self.forget_despawned(state);
-        self.sim
-            .set_combat(combat::combat(state).map(|c| c.scene.clone()));
+        self.sim.set_combat(combat::current_scene(state));
         if pointer.kind == PointerKind::Move {
             // Off the terrain too: a run of moves must end where the last one is.
             if let Some(drag) = &mut self.drag {
