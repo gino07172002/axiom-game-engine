@@ -252,11 +252,11 @@ fn plugin_player_beside(exe: &Path) -> Result<PathBuf> {
 /// Collects `C.A` for every call command (`{"kind": "call", "capability": C, "action": A}`)
 /// in `value` (bounded depth), with an object's `$resource` reference merged in as the
 /// runtime does. Data that only looks like one (other kinds) is not a call.
-fn called_actions<'w>(
-    world: &'w axiom_core::World,
+fn called_actions(
+    world: &axiom_core::World,
     value: &Value,
     out: &mut BTreeSet<String>,
-    seen: &mut BTreeSet<&'w str>,
+    seen: &mut BTreeSet<String>,
     depth: usize,
 ) {
     if depth > 32 {
@@ -282,12 +282,20 @@ fn called_actions<'w>(
             for v in map.values() {
                 called_actions(world, v, out, seen, depth + 1);
             }
-            // The resource's contents reach the callee too (a forwarder may queue a command
-            // nested in them); each resource is walked once.
-            if let Some((id, base)) = base {
-                if seen.insert(id) {
-                    for v in base.values() {
-                        called_actions(world, v, out, seen, depth + 1);
+            // The resource's fields the object does not override reach the callee too (a
+            // forwarder may queue a command nested in them). Each resource is walked once per
+            // set of overridden fields, and only where the depth bound lets it be walked.
+            if let Some((id, base)) = base.filter(|_| depth < 32) {
+                let mut key = id.to_owned();
+                for k in base.keys().filter(|k| map.contains_key(*k)) {
+                    key.push('\0');
+                    key.push_str(k);
+                }
+                if seen.insert(key) {
+                    for (k, v) in base {
+                        if !map.contains_key(k) {
+                            called_actions(world, v, out, seen, depth + 1);
+                        }
                     }
                 }
             }
@@ -2017,6 +2025,34 @@ mod tests {
                  "args":{"$resource":"behavior.program"}}]}]}),
         );
         assert!(called(&whole));
+        // Codex review round 13: a field the reference overrides is not walked (the runtime
+        // replaces it) ...
+        let mut overridden = whole.clone();
+        overridden.resources.insert(
+            "behavior.program".into(),
+            serde_json::json!({"variables":{"kind":"call","capability":"core","action":"ping"},
+                "events":{"go":{"fields":{}}},"rules":[{"id":"r","event":"go","actions":[
+                {"kind":"call","capability":"core","action":"forward",
+                 "args":{"$resource":"behavior.program","variables":{}}}]}]}),
+        );
+        assert!(!called(&overridden));
+        // ... and a reference beyond the depth bound does not hide the resource from a
+        // later direct one.
+        let mut deep_args = serde_json::json!({"$resource":"behavior.program"});
+        // At depth 32 exactly: the object is read, its children are beyond the bound.
+        for _ in 0..32 {
+            deep_args = serde_json::json!({ "n": deep_args });
+        }
+        let mut deep = whole.clone();
+        deep.resources.insert(
+            "behavior.program".into(),
+            serde_json::json!({"variables":{"kind":"call","capability":"core","action":"ping"},
+                "events":{"go":{"fields":{}}},"rules":[{"id":"r","event":"go","actions":[
+                {"kind":"call","capability":"core","action":"other","args":deep_args},
+                {"kind":"call","capability":"core","action":"forward",
+                 "args":{"$resource":"behavior.program"}}]}]}),
+        );
+        assert!(called(&deep));
         // A UI template call, named only after expansion.
         let mut templated = axiom_core::World::empty("templated");
         templated.resources.insert(

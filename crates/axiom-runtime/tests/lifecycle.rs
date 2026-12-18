@@ -801,6 +801,10 @@ fn a_snapshot_from_an_earlier_loan_never_takes_a_later_loans_value() {
     );
     assert!(error.contains("lent out"), "{error}");
     assert!(format!("{:#}", r.checkpoint().unwrap_err()).contains("lent out"));
+    // Codex review round 13: a reload would carry health over by its owner's rule only
+    // when the extension is present; refused instead of resetting it.
+    let error = format!("{:#}", r.reconcile(world(), 2).unwrap_err());
+    assert!(error.contains("lent out"), "{error}");
     let tick = r.state.tick;
     step(&mut r);
     assert_eq!(r.state.tick, tick);
@@ -931,25 +935,204 @@ fn a_rollback_in_a_despawn_hook_ends_the_batch_without_a_panic() {
     let mut roller = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
     roller.despawned = Some(despawn_rollback_hook);
     registry.extension("zz.rollback", roller);
+    // Codex review round 13: in either order (the first hook's slot is not freed in the
+    // restored state).
+    for reversed in [false, true] {
+        let mut r = WorldRuntime::new(world(), 1, registry.clone()).unwrap();
+        let template = minion(&r);
+        let before = r.state.clone();
+        let a = r.state.spawn(&template, "a".into(), [0.0; 3]).unwrap();
+        let b = r
+            .state
+            .spawn(&template, "b".into(), [1.0, 0.0, 0.0])
+            .unwrap();
+        BEFORE_DESPAWN.with(|s| *s.borrow_mut() = Some(before));
+        let ops = if reversed {
+            [StructuralOp::Despawn(b), StructuralOp::Despawn(a)]
+        } else {
+            [StructuralOp::Despawn(a), StructuralOp::Despawn(b)]
+        };
+        let error = r.state.apply_structure(&ops).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("handles are void"),
+            "{error:#}"
+        );
+        assert!(!r.state.compiled.indices.contains_key("a"));
+        assert!(!r.state.compiled.indices.contains_key("b"));
+        // The restored state is usable: no slot past its end is on its free list.
+        for id in ["c", "d", "e"] {
+            r.state.spawn(&template, id.into(), [0.0; 3]).unwrap();
+        }
+        r.assert_valid().unwrap();
+    }
+}
+
+thread_local! {
+    static BATCH_SNAPSHOT: std::cell::RefCell<Option<axiom_runtime::world::RuntimeState>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Runs before the health hook (key order): snapshots the state at `a`'s hook and restores
+/// it at `b`'s, where `a`'s health is not yet initialized in the snapshot.
+fn same_batch_snapshot_hook(state: &mut axiom_runtime::world::RuntimeState, slot: usize) {
+    match state.compiled.entities[slot].id.as_str() {
+        "a" => BATCH_SNAPSHOT.with(|s| *s.borrow_mut() = Some(state.clone())),
+        "b" => {
+            if let Some(snapshot) = BATCH_SNAPSHOT.with(|s| s.borrow_mut().take()) {
+                *state = snapshot;
+            }
+        }
+        _ => {}
+    }
+}
+/// Codex review round 13: restoring a snapshot taken earlier in the same batch is noticed
+/// (every clone has a new identity), so the batch reports it instead of succeeding with an
+/// entity whose health was never initialized.
+#[test]
+fn a_snapshot_from_the_same_batch_is_noticed() {
+    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
+    let mut registry = installed_registry();
+    let mut snap = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
+    snap.spawned = Some(same_batch_snapshot_hook);
+    registry.extension("aa.snapshot", snap);
     let mut r = WorldRuntime::new(world(), 1, registry).unwrap();
     let template = minion(&r);
-    let before = r.state.clone();
-    let a = r.state.spawn(&template, "a".into(), [0.0; 3]).unwrap();
-    let b = r
-        .state
-        .spawn(&template, "b".into(), [1.0, 0.0, 0.0])
-        .unwrap();
-    BEFORE_DESPAWN.with(|s| *s.borrow_mut() = Some(before));
     let error = r
         .state
-        .apply_structure(&[StructuralOp::Despawn(a), StructuralOp::Despawn(b)])
+        .apply_structure(&[
+            StructuralOp::Spawn {
+                template: &template,
+                id: "a".into(),
+                position: [0.0; 3],
+            },
+            StructuralOp::Spawn {
+                template: &template,
+                id: "b".into(),
+                position: [1.0, 0.0, 0.0],
+            },
+        ])
         .unwrap_err();
     assert!(
         format!("{error:#}").contains("handles are void"),
         "{error:#}"
     );
-    assert!(!r.state.compiled.indices.contains_key("a"));
-    assert!(!r.state.compiled.indices.contains_key("b"));
-    // The restored state is usable.
+}
+
+thread_local! {
+    static NESTED: std::cell::RefCell<Option<(usize, RuntimeEntityId, CompiledEntity, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// From `a`'s despawn hook: despawns `b` and spawns `c` (which would take `b`'s slot).
+fn reentrant_despawn_hook(state: &mut axiom_runtime::world::RuntimeState, slot: usize) {
+    // The entity ID is already cleared when despawn hooks run: `a` is known by its slot.
+    let Some((a, b, template, _)) = NESTED.with(|n| n.borrow().clone()) else {
+        return;
+    };
+    if slot != a {
+        return;
+    }
+    let error = match state.despawn(b) {
+        Ok(()) => match state.spawn(&template, "c".into(), [0.0; 3]) {
+            Ok(_) => String::new(),
+            Err(e) => format!("{e:#}"),
+        },
+        Err(e) => format!("{e:#}"),
+    };
+    NESTED.with(|n| n.borrow_mut().as_mut().unwrap().3 = error);
+}
+/// Codex review round 13: a despawn hook cannot change the structure the running batch
+/// validated (it would delete a replacement that took a slot of the batch).
+#[test]
+fn a_despawn_hook_cannot_restructure_the_running_batch() {
+    use axiom_runtime::extension::{ExtensionCheckpoint, ExtensionSpec};
+    let mut registry = installed_registry();
+    let mut hook = ExtensionSpec::new(|_| Ok(None), ExtensionCheckpoint::Transient);
+    hook.despawned = Some(reentrant_despawn_hook);
+    registry.extension("zz.reenter", hook);
+    let mut r = WorldRuntime::new(world(), 1, registry).unwrap();
+    let template = minion(&r);
+    let a = r.state.spawn(&template, "a".into(), [0.0; 3]).unwrap();
+    let b = r
+        .state
+        .spawn(&template, "b".into(), [1.0, 0.0, 0.0])
+        .unwrap();
+    NESTED.with(|n| *n.borrow_mut() = Some((a.slot as usize, b, template.clone(), String::new())));
+    r.state
+        .apply_structure(&[StructuralOp::Despawn(a), StructuralOp::Despawn(b)])
+        .unwrap();
+    let error = NESTED.with(|n| n.borrow().as_ref().unwrap().3.clone());
+    assert!(error.contains("inside a despawn hook"), "{error}");
+    for id in ["a", "b", "c"] {
+        assert!(!r.state.compiled.indices.contains_key(id), "{id}");
+    }
+    r.assert_valid().unwrap();
+    // Outside the batch, structural changes work again.
     r.state.spawn(&template, "c".into(), [0.0; 3]).unwrap();
+}
+
+static NEEDS_RAN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static REPLACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// At `begin_tick`: restores, during a second health loan, a snapshot taken in a first one.
+struct Replacer;
+impl axiom_runtime::world::RuntimeSystem for Replacer {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn step(&mut self, _: &mut axiom_runtime::world::RuntimeState, _: &ActionMap) {}
+    fn begin_tick(&mut self, state: &mut axiom_runtime::world::RuntimeState) {
+        if !REPLACE.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let during = state
+            .with_extension(health::KEY, |_: &mut HealthColumn, s| s.clone())
+            .unwrap();
+        state.with_extension(health::KEY, |_: &mut HealthColumn, s| *s = during.clone());
+    }
+}
+/// Requires health (as a system that checked it at `world_ready` may).
+struct Needs;
+impl axiom_runtime::world::RuntimeSystem for Needs {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn step(&mut self, state: &mut axiom_runtime::world::RuntimeState, _: &ActionMap) {
+        state.extension::<HealthColumn>(health::KEY).unwrap();
+        NEEDS_RAN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+/// Codex review round 13: a state made incomplete during a tick runs no further system
+/// callback in that tick (a later system would run without the extension).
+#[test]
+fn a_loan_mismatch_during_a_tick_stops_the_tick() {
+    let mut registry = installed_registry();
+    for (id, phase) in [("test.replace", 0), ("test.needs", 1)] {
+        registry.authoring.systems.insert(
+            id.into(),
+            axiom_core::SystemDescriptor {
+                id: id.into(),
+                capability: "core".into(),
+                phase,
+                reads: vec![],
+                writes: vec![],
+                after: vec![],
+            },
+        );
+    }
+    registry.factories.insert("test.replace".into(), |_| {
+        Ok(Box::new(Replacer) as Box<dyn axiom_runtime::world::RuntimeSystem>)
+    });
+    registry.factories.insert("test.needs".into(), |_| {
+        Ok(Box::new(Needs) as Box<dyn axiom_runtime::world::RuntimeSystem>)
+    });
+    let mut w = world();
+    w.systems.insert(0, "test.needs".into());
+    w.systems.insert(0, "test.replace".into());
+    let mut r = WorldRuntime::new(w, 1, registry).unwrap();
+    // Control: without the replacement the system runs.
+    step(&mut r);
+    assert_eq!(NEEDS_RAN.load(std::sync::atomic::Ordering::SeqCst), 1);
+    REPLACE.store(true, std::sync::atomic::Ordering::SeqCst);
+    step(&mut r);
+    assert_eq!(NEEDS_RAN.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let fault = r.state.events.fault.clone().expect("a fault");
+    assert!(fault.to_string().contains("extension_lent"), "{fault}");
 }

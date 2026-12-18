@@ -417,3 +417,19 @@ P1-9(spawn 後再 despawn 留下的空 slot 讓世界不能存檔)屬於 SAVE-02
 反向檢查:5 個全部 KILLED。
 
 完整 gate:fmt、clippy 乾淨,**1432 / 0 / 7**(`target/engine-sep/review/test-r12.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。
+
+第十三輪審查(`9c93193`,`target/engine-sep/review/codex-13.md`):5 個 P0、2 個 P1。前三輪在「callback 換掉整個狀態」這一類情況逐案修補沒有收斂,這輪改成通用機制:每個 `RuntimeState` 有 identity,clone 時換新,換掉狀態一定偵測得到,偵測到就明確錯誤或 fault。
+
+| # | 問題 | 修正 | 測試 |
+|---|---|---|---|
+| P0 | despawn hook 回滾後,retire 仍把 slot 放進還原後狀態的 free list,下一次 spawn 越界 panic(既有問題) | retire 每個 hook 後比對 identity,不同就不放 free list 並回傳錯誤 | `lifecycle.rs::a_rollback_in_a_despawn_hook_ends_the_batch_without_a_panic`(兩種順序、連續三次 spawn、`assert_valid`) |
+| P0 | 借出不符的狀態熱更新時,health 的 transfer 被略過,生命值重設(第十二輪造成) | 有借出中 extension 的狀態拒絕 `reconcile` | `lifecycle.rs::a_snapshot_from_an_earlier_loan_never_takes_a_later_loans_value` |
+| P0 | tick 中途(`begin_tick`)造成借出不符,之後的 system 在 fault 檢查前執行,unwrap 時 panic(第十二輪造成) | `with_extension` 留下標記時立即設 fault;`begin_tick`、`step`、`resolve_tick`、`commit_tick` 每個 system 前檢查 `incomplete()` | `lifecycle.rs::a_loan_mismatch_during_a_tick_stops_the_tick` |
+| P0 | 同一批次內拍的快照帶著相同 batch token 與 handle,還原後檢查通過,前一個 entity 沒有生命值(既有問題) | identity 取代 batch token:快照的 identity 一定不同 | `lifecycle.rs::a_snapshot_from_the_same_batch_is_noticed` |
+| P0 | despawn hook 裡 despawn 另一個批次成員並 spawn 到它的 slot,外層批次刪掉替代實體(既有問題) | despawn hook 執行期間,spawn/despawn 一律拒絕 | `lifecycle.rs::a_despawn_hook_cannot_restructure_the_running_batch` |
+| P1 | 深度上限處的 `$resource` 參照把 resource 標記成已掃,之後的直接參照不再掃描(第十二輪造成) | 只有真的會掃子節點時才標記 | `packaging.rs::game_file_lists_only_the_plugins_the_content_uses` |
+| P1 | 參照物件覆寫的 resource 欄位仍被掃描,多要求外掛(第十二輪造成) | 不掃被覆寫的欄位;已掃標記包含覆寫的欄位名 | 同上 |
+
+反向檢查:8 個全部 KILLED。其中 `r13incomplete`、`r13fault`、`r13depth` 第一次是 SURVIVED:前兩個是 runner 的判讀錯誤(平行測試的 panic 訊息插進 `... FAILED` 那一行,regex 沒抓到;改成也看 `test result: FAILED`,這個錯誤只會把 KILLED 誤判成 SURVIVED),第三個是測試把參照放在深度 40(超過上限根本不會讀),改成剛好在深度 32 後 KILLED。tick 測試加了對照步驟(不換狀態時 system 有執行)。
+
+完整 gate:fmt、clippy 乾淨,**1435 / 0 / 7**(`target/engine-sep/review/test-r13.log`);依賴邊界三組 exit 0;外部外掛 fixture 10/10。

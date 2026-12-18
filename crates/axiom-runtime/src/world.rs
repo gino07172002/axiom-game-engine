@@ -145,6 +145,19 @@ pub(crate) fn compose_matrices(
     }
     out
 }
+/// See `RuntimeState::identity`.
+struct Identity(u64);
+impl Identity {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+impl Clone for Identity {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
 #[derive(Clone)]
 pub struct RuntimeState {
     pub registry: Registry,
@@ -171,9 +184,13 @@ pub struct RuntimeState {
     free_slots: Vec<usize>,
     /// Bumped by every spawn and despawn.
     structure: u64,
-    /// The structural batch whose spawn hooks are running on this state (process-unique;
-    /// 0 = none). A state a hook put in its place (a snapshot) carries another one.
-    batch: u64,
+    /// Process-unique; every clone gets a new one, so a callback that puts another state in
+    /// place (a snapshot) is detected.
+    identity: Identity,
+    /// The `identity` of this state while a structural batch runs its despawn hooks (0 =
+    /// none): structural changes are refused then. A clone has another identity, so a
+    /// snapshot taken meanwhile is not left refusing.
+    despawn_hooks: u64,
     /// Entities dynamically disabled via `core.set_enabled` (preserved across `sync_scenes`).
     pub disabled_entities: BTreeSet<String>,
     control_suppression: Vec<u8>,
@@ -264,7 +281,22 @@ impl RuntimeState {
             .map(|value| f(value, self));
         // Back where this loan's marker stands (see `Extensions::give_back`).
         self.extensions.give_back(key, token, slot);
+        if self.extensions.is_lent(key) && self.events.fault.is_none() {
+            // `f` put in place a snapshot taken during another loan: its value of this
+            // extension is not known. The world stops (`incomplete`) instead of running on.
+            self.events.fault = Some(axiom_core::error_response(&Diagnostic::error(
+                "extension_lent",
+                format!("/extensions/{key}"),
+                format!("runtime extension {key} is lent out (state restored from a snapshot taken inside with_extension)"),
+            )));
+        }
         result
+    }
+    /// Whether this state lacks a lent-out extension (restored from a snapshot taken inside
+    /// `with_extension`): it faulted and runs no further system callback. Cheap when no
+    /// fault is set.
+    pub fn incomplete(&self) -> bool {
+        self.events.fault.is_some() && self.extensions.lent().is_some()
     }
     /// Whether this world has extension `key` (whatever its type).
     pub fn has_extension(&self, key: &str) -> bool {
@@ -462,6 +494,10 @@ impl RuntimeState {
             );
         }
         ensure!(
+            self.despawn_hooks != self.identity.0,
+            "spawn and despawn are refused inside a despawn hook: the running batch validated its slots"
+        );
+        ensure!(
             ops.len() <= MAX_STRUCTURAL_OPS,
             "structural batch too large ({} > {MAX_STRUCTURAL_OPS})",
             ops.len()
@@ -553,14 +589,14 @@ impl RuntimeState {
         ensure!(cameras <= MAX_CAMERAS, "runtime camera budget exceeded");
         // Validated: from here on nothing is refused, unless a slot hook puts another state in
         // place (a snapshot): the batch is not in that state, so it stops and reports it.
-        static BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let token = BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let outer = std::mem::replace(&mut self.batch, token);
+        let me = self.identity.0;
         let replaced = "a slot hook replaced the runtime state during a structural batch: the batch is not applied to it and its handles are void";
+        self.despawn_hooks = me;
         for slot in retiring {
-            self.retire(slot);
-            ensure!(self.batch == token, "{replaced}");
+            let kept = self.retire(slot, me);
+            ensure!(kept, "{replaced}");
         }
+        self.despawn_hooks = 0;
         // Every spawned ID is indexed at the slot it will take before any row is filled, so a
         // typed reference (authored or a schema default) to an entity spawned later in the
         // same batch resolves: the result does not depend on the order of the operations.
@@ -598,10 +634,9 @@ impl RuntimeState {
                     spawned(self, handle.slot as usize);
                 }
                 // The handles would name entities of another state (generations rewound).
-                ensure!(self.batch == token, "{replaced}");
+                ensure!(self.identity.0 == me, "{replaced}");
             }
         }
-        self.batch = outer;
         Ok(out)
     }
     /// Fills a free slot (or a new one) with a validated spawn; `apply_structure` already
@@ -656,8 +691,9 @@ impl RuntimeState {
         }
         Ok(runtime_id)
     }
-    /// Empties a validated despawn's slot and frees it for reuse.
-    fn retire(&mut self, slot: usize) {
+    /// Empties a validated despawn's slot and frees it for reuse. `false` if a despawn hook
+    /// put another state in place (state `me` is gone; nothing more is done to the new one).
+    fn retire(&mut self, slot: usize, me: u64) -> bool {
         let id = std::mem::take(&mut self.compiled.entities[slot].id);
         self.compiled.indices.remove(&id);
         self.disabled_entities.remove(&id);
@@ -675,9 +711,13 @@ impl RuntimeState {
         for hooks in self.slot_hooks.clone() {
             if let Some(despawned) = hooks.despawned {
                 despawned(self, slot);
+                if self.identity.0 != me {
+                    return false;
+                }
             }
         }
         self.free_slots.push(slot);
+        true
     }
     /// Whether `slot` is free: its entity was despawned and no spawn reused it yet.
     pub fn is_retired(&self, slot: usize) -> bool {
@@ -727,7 +767,8 @@ impl RuntimeState {
             slot_hooks: Vec::new(),
             free_slots: Vec::new(),
             structure: 0,
-            batch: 0,
+            identity: Identity::new(),
+            despawn_hooks: 0,
             disabled_entities: BTreeSet::new(),
             control_suppression: vec![0; compiled.len()],
             scene_active_override: None,
@@ -3009,6 +3050,11 @@ impl WorldRuntime {
         rev: i64,
         prepare: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<()> {
+        if let Some(key) = self.state.extensions.lent() {
+            anyhow::bail!(
+                "cannot reload while runtime extension {key} is lent out: its state would not carry over"
+            );
+        }
         let started = std::time::Instant::now();
         self.requested_rev = rev;
         // Built and adopted on this thread: nothing spawns in between, no headroom needed.
@@ -3279,8 +3325,8 @@ impl WorldRuntime {
             return;
         }
         if let Some(key) = self.state.extensions.lent() {
-            // Restored from a snapshot taken while the extension was lent out: its state is
-            // not in this one. Stop explicitly instead of running without it.
+            // Restored (outside a loan) from a snapshot taken while the extension was lent
+            // out: its state is not in this one. Stop explicitly instead of running without it.
             self.state.events.fault = Some(axiom_core::error_response(&Diagnostic::error(
                 "extension_lent",
                 format!("/extensions/{key}"),
@@ -3310,6 +3356,9 @@ impl WorldRuntime {
             } else {
                 &empty
             };
+            if self.state.incomplete() {
+                return;
+            }
             if self.state.contexts.as_ref().is_some_and(|c| !c.routes(id)) {
                 system.input_lost();
             }
@@ -3325,9 +3374,15 @@ impl WorldRuntime {
             }
         }
         for (_, system) in &mut self.systems {
+            if self.state.incomplete() {
+                return;
+            }
             system.resolve_tick(&mut self.state);
         }
         for (_, system) in &mut self.systems {
+            if self.state.incomplete() {
+                return;
+            }
             system.commit_tick(&mut self.state);
         }
         let routed = |state: &RuntimeState, systems: &[(String, Box<dyn RuntimeSystem>)]| {
@@ -4221,6 +4276,9 @@ fn begin_tick(
         }
     }
     for (_, system) in systems {
+        if state.incomplete() {
+            return;
+        }
         system.begin_tick(state);
     }
 }
