@@ -61,6 +61,9 @@ pub struct UiHost {
     /// The overlay has been drawn at least once: before that nothing is visible, so no press
     /// may be taken.
     drawn: bool,
+    /// The device the session's GPU resources were made on (Axiom UI keeps them, keyed only by
+    /// format, and cannot move them to another device: GAPS G-18).
+    device: Option<wgpu::Device>,
     /// When the last frame was presented.
     last_present: Option<std::time::Instant>,
     /// Frames and wall-clock seconds of the current readout window.
@@ -92,6 +95,7 @@ impl UiHost {
             last: [-1.0; 2],
             laid_out: false,
             drawn: false,
+            device: None,
             last_present: None,
             frames: 0,
             window_s: 0.0,
@@ -264,6 +268,13 @@ impl UiHost {
         scale: f32,
         dt_ms: f64,
     ) -> Result<u32> {
+        match &self.device {
+            Some(bound) => anyhow::ensure!(
+                bound == device,
+                "this Axiom UI host draws on another GPU device; create a new host for this one"
+            ),
+            None => self.device = Some(device.clone()),
+        }
         let viewport = UiViewport::full(width, height, scale);
         self.scale = viewport.scale_factor;
         let stats = self
@@ -316,7 +327,12 @@ mod tests {
     fn the_readout_sits_in_the_top_left_corner() {
         let host = laid_out(1.0);
         let r = host.session.layout_rect("fps_chip").unwrap();
-        assert!(r.x < 40.0 && r.y < 40.0, "{r:?}");
+        // Wholly inside the 1280x720 window, starting near its top-left corner.
+        assert!(
+            (0.0..40.0).contains(&r.x) && (0.0..40.0).contains(&r.y),
+            "{r:?}"
+        );
+        assert!(r.x + r.w <= 1280.0 && r.y + r.h <= 720.0, "{r:?}");
         assert!(r.w > 100.0 && r.h > 10.0, "{r:?}");
     }
 
