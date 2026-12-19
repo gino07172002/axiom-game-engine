@@ -891,9 +891,21 @@ impl Renderer {
     }
 
     /// Draws the world views, then `game` (the game interface of the editor's Game tab, from its
-    /// own egui context), the main interface, and finally `overlay` (Axiom UI, with the
-    /// window's scale factor and the frame time in milliseconds) on top.
+    /// own egui context) and finally the main interface on top.
     pub fn render(
+        &mut self,
+        snapshot: &RenderFrame,
+        ctx: &egui::Context,
+        output: egui::FullOutput,
+        game: Option<(&egui::Context, egui::FullOutput)>,
+        screenshot: Option<&Path>,
+    ) -> Result<bool> {
+        self.render_with_overlay(snapshot, ctx, output, game, None, screenshot)
+    }
+
+    /// [`Renderer::render`], then `overlay` (Axiom UI, with the window's scale factor and the
+    /// frame time in milliseconds) on top of everything.
+    pub fn render_with_overlay(
         &mut self,
         snapshot: &RenderFrame,
         ctx: &egui::Context,

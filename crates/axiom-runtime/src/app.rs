@@ -4281,7 +4281,7 @@ impl App {
         self.renderer.as_mut().unwrap().unlit_view =
             self.editor.as_ref().and_then(|e| e.unlit_view());
         let render_started = Instant::now();
-        let rendered = self.renderer.as_mut().unwrap().render(
+        let rendered = self.renderer.as_mut().unwrap().render_with_overlay(
             &frame,
             &ctx,
             output,
