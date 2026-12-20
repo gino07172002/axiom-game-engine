@@ -1079,6 +1079,14 @@ impl App {
                         return false;
                     }
                 }
+                // egui windows (the developer console) can be dragged under the readout: a
+                // press on one is egui's, with its release.
+                if *state == ElementState::Pressed && self.egui_under_pointer() {
+                    if let Err(error) = self.ui_host.as_mut().unwrap().yield_press() {
+                        self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+                    }
+                    return false;
+                }
                 if *state == ElementState::Pressed {
                     Pointer::Down
                 } else {
@@ -1095,6 +1103,17 @@ impl App {
                 false
             }
         }
+    }
+
+    /// An egui window or area (not the background layer that panels and the HUD painter use)
+    /// is under the pointer, as of egui's last frame, which saw every move. Same rule as
+    /// `camera_pointer_to_game`.
+    fn egui_under_pointer(&self) -> bool {
+        let [x, y] = self.ui_host_cursor;
+        let pos = egui::pos2(x, y) / self.ctx.pixels_per_point();
+        self.ctx
+            .layer_id_at(pos)
+            .is_some_and(|layer| layer.order != egui::Order::Background)
     }
 
     /// Window changes the Axiom UI host follows: a new size or scale lays it out again at once
@@ -5186,6 +5205,55 @@ mod tests {
         app.ui_host_pointer(&moved(640.0, 360.0));
         assert!(!app.ui_host_pointer(&left(true)));
         assert!(!app.ui_host_pointer(&left(false)));
+        // An egui window dragged under the readout: a press on its widgets is egui's, and so is
+        // the release; the readout does not toggle.
+        let hover = |ctx: &egui::Context| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                events: vec![egui::Event::PointerMoved(egui::pos2(cx, cy))],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::Window::new("console")
+                    .fixed_pos(egui::Pos2::ZERO)
+                    .fixed_size(egui::vec2(400.0, 200.0))
+                    .show(ctx, |ui| ui.label("under the readout"));
+            });
+        };
+        app.ui_host_pointer(&moved(cx, cy));
+        hover(&app.ctx);
+        hover(&app.ctx);
+        let before = detail(&app);
+        assert!(app.egui_under_pointer());
+        assert!(!app.ui_host_pointer(&left(true)));
+        assert!(!app.ui_host_pointer(&left(false)));
+        assert_eq!(detail(&app), before);
+        // A background panel under the readout (play-mode HUDs fill the screen) is not a
+        // window: the readout still takes its click.
+        app.ctx = egui::Context::default();
+        let panel = |ctx: &egui::Context| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                events: vec![egui::Event::PointerMoved(egui::pos2(cx, cy))],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| ui.label("title"));
+            });
+        };
+        panel(&app.ctx);
+        panel(&app.ctx);
+        assert!(!app.egui_under_pointer());
+        assert!(app.ui_host_pointer(&left(true)));
+        assert!(app.ui_host_pointer(&left(false)));
+        assert_ne!(detail(&app), before);
+        app.ui_host_pointer(&moved(640.0, 360.0));
         // Touch and pen are not the overlay's (M1 limitation; see PLAN.md): they go on to egui
         // and the game as before, even over the readout.
         assert!(

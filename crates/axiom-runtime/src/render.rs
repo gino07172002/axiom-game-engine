@@ -2327,16 +2327,7 @@ impl Renderer {
             self.queue
                 .submit(extra.drain(..).chain(std::iter::once(encoder.finish())));
             stats.ui_draw_calls += host
-                .render(
-                    &self.device,
-                    &self.queue,
-                    &frame.texture,
-                    self.config.format,
-                    self.config.width,
-                    self.config.height,
-                    scale,
-                    dt_ms,
-                )
+                .render(&self.device, &self.queue, &frame.texture, scale, dt_ms)
                 .context("Axiom UI overlay")?;
             encoder = self
                 .device

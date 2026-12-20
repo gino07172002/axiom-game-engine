@@ -254,17 +254,15 @@ impl UiHost {
         ))
     }
 
-    /// Draws the session over `target` (a finished frame of `format`), compositing over what
-    /// is there. Submits its own command buffer (Axiom UI GAPS G-1).
+    /// Draws the session over `target` (a finished frame; its size and format are the
+    /// target's own), compositing over what is there. A target that cannot be drawn on (no
+    /// render-attachment usage, layered or multisampled) is refused, not drawn. Submits its own command buffer (Axiom UI GAPS G-1).
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         target: &wgpu::Texture,
-        format: wgpu::TextureFormat,
-        width: u32,
-        height: u32,
         scale: f32,
         dt_ms: f64,
     ) -> Result<u32> {
@@ -275,6 +273,19 @@ impl UiHost {
             ),
             None => self.device = Some(device.clone()),
         }
+        anyhow::ensure!(
+            target
+                .usage()
+                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT),
+            "the Axiom UI overlay needs a render-attachment target"
+        );
+        anyhow::ensure!(
+            target.dimension() == wgpu::TextureDimension::D2
+                && target.depth_or_array_layers() == 1
+                && target.sample_count() == 1,
+            "the Axiom UI overlay draws on one single-sampled 2D layer"
+        );
+        let (width, height, format) = (target.width(), target.height(), target.format());
         let viewport = UiViewport::full(width, height, scale);
         self.scale = viewport.scale_factor;
         let stats = self
@@ -513,5 +524,52 @@ mod tests {
     fn nothing_is_taken_before_the_first_layout() {
         let mut host = UiHost::fps_hud().unwrap();
         assert!(!host.pointer(Pointer::Down, 10.0, 10.0).unwrap());
+    }
+
+    /// On a machine with a GPU: the overlay draws on whatever frame it is given, at that
+    /// frame's size (a smaller one after a larger one), and refuses one it cannot draw on.
+    #[test]
+    fn draws_at_the_target_size_and_refuses_targets_it_cannot_draw_on() {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default(), None)).unwrap();
+        let target = |width: u32, height: u32, usage: wgpu::TextureUsages| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("overlay target"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let drawable = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let mut host = UiHost::fps_hud().unwrap();
+        host.layout(1280, 720, 1.0).unwrap();
+        assert!(
+            host.render(&device, &queue, &target(1280, 720, drawable), 1.0, 16.0)
+                .unwrap()
+                > 0
+        );
+        assert!(
+            host.render(&device, &queue, &target(640, 360, drawable), 1.0, 16.0)
+                .unwrap()
+                > 0
+        );
+        let sampled = target(640, 360, wgpu::TextureUsages::TEXTURE_BINDING);
+        assert!(host.render(&device, &queue, &sampled, 1.0, 16.0).is_err());
+        device.poll(wgpu::Maintain::Wait);
     }
 }

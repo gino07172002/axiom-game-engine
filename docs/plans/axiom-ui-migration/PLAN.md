@@ -231,4 +231,10 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
 - Codex 審查第 8 輪(`codex-m1-8.md`,0 P0、1 P1、1 P2),已修:
   - P1:同一個 `UiHost` 換到另一個 GPU device 繪製會 panic(Axiom UI 只依 format 快取 GPU 資源,G-18)。app 裡 host 與 renderer 在同一處一起建立,不會發生;但 `UiHost` 是公開型別,改成記住 device,換 device 時回傳可復原的錯誤。沒有自動化測試(要兩個 GPU device)。
   - P2:左上角的版面測試會接受畫在畫面外的讀數。改成檢查整個矩形都在視窗內。
+- Codex 審查第 9 輪(`codex-m1-9.md`,1 P0、1 P1),已修:
+  - P0:開發者主控台(egui 視窗)拖到左上角時,讀數蓋住的主控台按鈕點不到,點擊會切換讀數。改成游標下若有 egui 視窗或 Area(非 Background 層;與 `camera_pointer_to_game` 同一條規則),按下與其放開都給 egui。讀數仍畫在 egui 之上,所以重疊時畫面上看到讀數、點到的卻是 egui;M1 接受,M4 統一兩邊的上下順序。
+  - 第一版用 egui 的 hovered 集合判斷,單元測試過了,但實機發現連只感應 hover 的面板背景都算進去,讀數變成點不到。改用圖層判斷,並加上「背景面板下讀數仍可點」的測試(把舊規則放回去時這個測試會失敗)。
+  - P1:`UiHost::render` 的寬高與 format 由呼叫端傳入,傳錯時 wgpu 的 scissor 驗證會 panic。改為從目標 texture 讀取,不能繪製的目標(沒有 RENDER_ATTACHMENT、多層或多重取樣)回傳錯誤。新增 GPU 測試:先大後小的目標都能畫、取樣用 texture 被拒;沒有 GPU 時跳過。
+  - 實機(FPS Play,隔離 DB):點讀數顯示幀時間、再點收起(`target/ui-m1/r9_click1.png`、`r9_click2.png`)。測試工具注意:視窗在前景時,張貼的移動與按下之間若有延遲,真實游標的移動會插進來;第二次點擊若貼在同一個像素,winit 不送 `CursorMoved`(上面第 7 輪 backlog 第一項),所以第二次改點相鄰像素。
+  - C 槽清出空間後,第 8 輪的完整閘門通過(1461/0/7,B1–B3、fixture 10/10);卡住的 vram 測試是 C 槽滿造成的。
 - 新缺口:G-14(嵌入也帶進桌面平台依賴)、G-15(沒有不派送事件的命中查詢)、G-16(點過的按鈕保留焦點框)、G-17(每次繪製重建 GPU buffer)、G-18(GPU 資源不能換 device);G-5 已繞過。
