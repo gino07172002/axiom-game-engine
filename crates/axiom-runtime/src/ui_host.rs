@@ -269,7 +269,7 @@ impl UiHost {
 
     /// Draws the session over `target` (a finished frame; its size and format are the
     /// target's own), compositing over what is there. A target that cannot be drawn on (no
-    /// render-attachment usage, layered, multisampled, or not 8-bit RGBA/BGRA) is refused, not
+    /// render-attachment usage, layered, multisampled, mipmapped, or not 8-bit RGBA/BGRA) is refused, not
     /// drawn. Clicks are taken only once a frame has been drawn. Submits its own command buffer (Axiom UI GAPS G-1).
     #[allow(clippy::too_many_arguments)]
     pub fn render(
@@ -280,12 +280,11 @@ impl UiHost {
         scale: f32,
         dt_ms: f64,
     ) -> Result<u32> {
-        match &self.device {
-            Some(bound) => anyhow::ensure!(
+        if let Some(bound) = &self.device {
+            anyhow::ensure!(
                 bound == device,
                 "this Axiom UI host draws on another GPU device; create a new host for this one"
-            ),
-            None => self.device = Some(device.clone()),
+            );
         }
         anyhow::ensure!(
             target
@@ -296,14 +295,20 @@ impl UiHost {
         anyhow::ensure!(
             target.dimension() == wgpu::TextureDimension::D2
                 && target.depth_or_array_layers() == 1
-                && target.sample_count() == 1,
-            "the Axiom UI overlay draws on one single-sampled 2D layer"
+                && target.sample_count() == 1
+                && target.mip_level_count() == 1,
+            "the Axiom UI overlay draws on one single-sampled 2D layer without mip levels"
         );
         anyhow::ensure!(
             Self::draws_on(target.format()),
             "the Axiom UI overlay draws only on 8-bit RGBA/BGRA targets, not {:?}",
             target.format()
         );
+        // Only a target that passed the checks binds the host to its device (Axiom UI creates
+        // its GPU resources on the first draw).
+        if self.device.is_none() {
+            self.device = Some(device.clone());
+        }
         let (width, height, format) = (target.width(), target.height(), target.format());
         let viewport = UiViewport::full(width, height, scale);
         self.scale = viewport.scale_factor;
@@ -561,7 +566,7 @@ mod tests {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default(), None)).unwrap();
         const SCENE: [u8; 4] = [10, 20, 30, 255];
-        let target = |width: u32, height: u32, format, usage| {
+        let mipmapped = |width: u32, height: u32, format, usage, mip_level_count| {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("overlay target"),
                 size: wgpu::Extent3d {
@@ -569,7 +574,7 @@ mod tests {
                     height,
                     depth_or_array_layers: 1,
                 },
-                mip_level_count: 1,
+                mip_level_count,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
@@ -591,6 +596,8 @@ mod tests {
             }
             texture
         };
+        let target =
+            |width: u32, height: u32, format, usage| mipmapped(width, height, format, usage, 1);
         // Width × 4 bytes is a multiple of 256 for the sizes used here.
         let read_back = |texture: &wgpu::Texture| -> Vec<u8> {
             let (width, height) = (texture.width(), texture.height());
@@ -660,6 +667,54 @@ mod tests {
             wgpu::TextureUsages::RENDER_ATTACHMENT,
         );
         assert!(host.render(&device, &queue, &hdr, 1.0, 16.0).is_err());
+        let mips = mipmapped(640, 360, rgba, wgpu::TextureUsages::RENDER_ATTACHMENT, 2);
+        assert!(host.render(&device, &queue, &mips, 1.0, 16.0).is_err());
+        // The sRGB BGRA surface Windows (DX12/Vulkan) prefers is drawn the same way.
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        ] {
+            assert!(UiHost::draws_on(format), "{format:?}");
+        }
+        let mut bgra_host = UiHost::fps_hud().unwrap();
+        bgra_host.layout(1280, 720, 1.0).unwrap();
+        let bgra = target(1280, 720, wgpu::TextureFormat::Bgra8UnormSrgb, frame);
+        assert!(bgra_host.render(&device, &queue, &bgra, 1.0, 16.0).unwrap() > 0);
+        let bytes = read_back(&bgra);
+        assert_ne!(pixel(&bytes, 1280, cx, cy), SCENE);
+        assert_eq!(pixel(&bytes, 1280, 1000.0, 600.0), SCENE);
+        // Once it has drawn, a host stays on its device; a refused first draw binds nothing.
+        let (other, other_queue) =
+            pollster::block_on(adapter.request_device(&Default::default(), None)).unwrap();
+        let elsewhere = other.create_texture(&wgpu::TextureDescriptor {
+            label: Some("other device target"),
+            size: wgpu::Extent3d {
+                width: 640,
+                height: 360,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: rgba,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        assert!(host
+            .render(&other, &other_queue, &elsewhere, 1.0, 16.0)
+            .is_err());
+        let mut fresh = UiHost::fps_hud().unwrap();
+        fresh.layout(640, 360, 1.0).unwrap();
+        assert!(fresh.render(&device, &queue, &hdr, 1.0, 16.0).is_err());
+        assert!(
+            fresh
+                .render(&other, &other_queue, &elsewhere, 1.0, 16.0)
+                .unwrap()
+                > 0
+        );
         device.poll(wgpu::Maintain::Wait);
+        other.poll(wgpu::Maintain::Wait);
     }
 }

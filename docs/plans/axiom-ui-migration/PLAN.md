@@ -242,4 +242,9 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
   - P1:沒有測試檢查「畫過才能點」。GPU 測試改為:排版後、繪製前點讀數不被拿走;繪製後點擊會切換讀數。
   - P1:GPU 測試只看 draw call 數,清掉整個畫面也會過。目標先填已知顏色,繪製後讀回像素:讀數位置的顏色改變、其他位置保持原色(大、小兩個目標都檢查)。
   - 三項都做過 mutation 檢查(拿掉 `drawn = true`、拿掉 format 檢查、傳入清除色),都會讓測試失敗。
+- Codex 審查第 11 輪(`codex-m1-11.md`,0 P0、3 P1),已修:
+  - P1:有多個 mip level 的目標通過檢查後,Axiom UI 建立的預設 view 涵蓋所有層級,wgpu 拒絕當 render attachment 而 panic。改為要求 `mip_level_count() == 1`。
+  - P1:第一次繪製因目標被拒而回傳錯誤時,host 仍記下了 device,之後換 device 的正常繪製會被拒。改為目標通過檢查後才綁定 device。
+  - P1:GPU 測試沒有涵蓋 Windows 偏好的 `Bgra8UnormSrgb` surface。測試加上四種 format 的 `draws_on` 與 `Bgra8UnormSrgb` 的繪製與像素讀回;並用同一個 adapter 的第二個 device 補上第 8 輪 device 檢查的測試(拿掉檢查時 wgpu 會 panic)。
+  - 四項 mutation(拿掉 mip 檢查、先綁 device 再檢查、拿掉 `Bgra8UnormSrgb`、拿掉 device 檢查)都會讓測試失敗。
 - 新缺口:G-14(嵌入也帶進桌面平台依賴)、G-15(沒有不派送事件的命中查詢)、G-16(點過的按鈕保留焦點框)、G-17(每次繪製重建 GPU buffer)、G-18(GPU 資源不能換 device);G-5 已繞過。
