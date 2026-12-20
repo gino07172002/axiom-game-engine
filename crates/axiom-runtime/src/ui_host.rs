@@ -744,11 +744,25 @@ mod tests {
         }
         let mut bgra_host = UiHost::fps_hud().unwrap();
         bgra_host.layout(1280, 720, 1.0).unwrap();
+        for i in 0..=20u32 {
+            bgra_host.presented(start + std::time::Duration::from_millis(16) * i);
+        }
         let bgra = target(1280, 720, wgpu::TextureFormat::Bgra8UnormSrgb, frame);
         assert!(bgra_host.render(&device, &queue, &bgra, 1.0, 16.0).unwrap() > 0);
         let bytes = read_back(&bgra);
         assert_ne!(pixel(&bytes, 1280, cx, cy), SCENE);
         assert_eq!(pixel(&bytes, 1280, 1000.0, 600.0), SCENE);
+        // Its label is drawn too: it changes with a click, as on the RGBA target.
+        assert!(bgra_host.pointer(Pointer::Down, cx, cy).unwrap());
+        assert!(bgra_host.pointer(Pointer::Up, cx, cy).unwrap());
+        let bgra_again = target(1280, 720, wgpu::TextureFormat::Bgra8UnormSrgb, frame);
+        assert!(
+            bgra_host
+                .render(&device, &queue, &bgra_again, 1.0, 16.0)
+                .unwrap()
+                > 0
+        );
+        assert_ne!(chip(&read_back(&bgra_again)), chip(&bytes));
         // At 200 % (a high-DPI window) the readout is drawn twice as large: a point past its 1×
         // right edge, still inside the 2× chip, is covered.
         let mut hidpi = UiHost::fps_hud().unwrap();

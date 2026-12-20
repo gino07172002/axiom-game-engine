@@ -5271,12 +5271,17 @@ mod tests {
                 id: 1,
             }))
         );
-        // Other buttons are never the overlay's.
-        assert!(!app.ui_host_pointer(&WindowEvent::MouseInput {
-            device_id,
-            state: ElementState::Pressed,
-            button: MouseButton::Right,
-        }));
+        // Other buttons are never the overlay's, even on the readout, and do not toggle it.
+        app.ui_host_pointer(&moved(cx, cy));
+        let before = detail(&app);
+        for state in [ElementState::Pressed, ElementState::Released] {
+            assert!(!app.ui_host_pointer(&WindowEvent::MouseInput {
+                device_id,
+                state,
+                button: MouseButton::Right,
+            }));
+        }
+        assert_eq!(detail(&app), before);
         // Without a host nothing is taken.
         app.ui_host = None;
         assert!(!app.ui_host_pointer(&left(true)));
