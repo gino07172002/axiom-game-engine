@@ -247,4 +247,8 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
   - P1:第一次繪製因目標被拒而回傳錯誤時,host 仍記下了 device,之後換 device 的正常繪製會被拒。改為目標通過檢查後才綁定 device。
   - P1:GPU 測試沒有涵蓋 Windows 偏好的 `Bgra8UnormSrgb` surface。測試加上四種 format 的 `draws_on` 與 `Bgra8UnormSrgb` 的繪製與像素讀回;並用同一個 adapter 的第二個 device 補上第 8 輪 device 檢查的測試(拿掉檢查時 wgpu 會 panic)。
   - 四項 mutation(拿掉 mip 檢查、先綁 device 再檢查、拿掉 `Bgra8UnormSrgb`、拿掉 device 檢查)都會讓測試失敗。
+- Codex 審查第 12 輪(`codex-m1-12.md`,0 P0、3 P1):
+  - P1(未改,附量測):`resumed` 同步建立 session,Axiom UI 在建立時載入系統字型。本機量測(debug):`UiHost::fps_hud()` 3.2–7.0 ms、第一次排版 0.1–0.4 ms,在 16 ms 預算內,而且同一段啟動流程本來就同步建立 renderer 與 shader。Windows 不在 `C:\Windows` 時會改成掃描整個字型目錄,這條路徑沒有量測;記為 G-20,M2 起有多個 session 時再處理共用或背景載入。
+  - P1(未改):沒有自動化測試檢查 renderer 的提交順序(畫讀數之後才複製 grab/截圖)。`Renderer` 需要真的視窗與 surface,和已接受的視窗接線一樣只能實機驗證;每一輪的實機截圖(`r9_click1.png` 等)都是經由 loopback 截圖取得,畫面裡有讀數也有底下的場景,證明順序正確。
+  - P1(已修):較小目標只檢查 draw call 數;沒有多層與 MSAA 目標的測試。小目標改為讀回像素(讀數有畫、其他位置保持原色),並加上 2 層與 4× MSAA 目標必須回傳錯誤的測試(GPU 不支援 4× 時跳過 MSAA 這一項;本機有執行)。拿掉層數或取樣數檢查的 mutation 都會讓 wgpu panic、測試失敗。
 - 新缺口:G-14(嵌入也帶進桌面平台依賴)、G-15(沒有不派送事件的命中查詢)、G-16(點過的按鈕保留焦點框)、G-17(每次繪製重建 GPU buffer)、G-18(GPU 資源不能換 device);G-5 已繞過。

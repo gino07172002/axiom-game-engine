@@ -657,7 +657,17 @@ mod tests {
         assert!(host.detail());
         let small = target(640, 360, rgba, frame);
         assert!(host.render(&device, &queue, &small, 1.0, 16.0).unwrap() > 0);
-        assert_eq!(pixel(&read_back(&small), 640, 600.0, 340.0), SCENE);
+        let bytes = read_back(&small);
+        assert_ne!(
+            pixel(&bytes, 640, cx, cy),
+            SCENE,
+            "the readout is drawn on the smaller frame"
+        );
+        assert_eq!(
+            pixel(&bytes, 640, 600.0, 340.0),
+            SCENE,
+            "and the rest of it is kept"
+        );
         let sampled = target(640, 360, rgba, wgpu::TextureUsages::TEXTURE_BINDING);
         assert!(host.render(&device, &queue, &sampled, 1.0, 16.0).is_err());
         let hdr = target(
@@ -669,6 +679,34 @@ mod tests {
         assert!(host.render(&device, &queue, &hdr, 1.0, 16.0).is_err());
         let mips = mipmapped(640, 360, rgba, wgpu::TextureUsages::RENDER_ATTACHMENT, 2);
         assert!(host.render(&device, &queue, &mips, 1.0, 16.0).is_err());
+        let unusual = |layers: u32, sample_count: u32| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("unusual target"),
+                size: wgpu::Extent3d {
+                    width: 640,
+                    height: 360,
+                    depth_or_array_layers: layers,
+                },
+                mip_level_count: 1,
+                sample_count,
+                dimension: wgpu::TextureDimension::D2,
+                format: rgba,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        };
+        assert!(host
+            .render(&device, &queue, &unusual(2, 1), 1.0, 16.0)
+            .is_err());
+        if adapter
+            .get_texture_format_features(rgba)
+            .flags
+            .sample_count_supported(4)
+        {
+            assert!(host
+                .render(&device, &queue, &unusual(1, 4), 1.0, 16.0)
+                .is_err());
+        }
         // The sRGB BGRA surface Windows (DX12/Vulkan) prefers is drawn the same way.
         for format in [
             wgpu::TextureFormat::Rgba8Unorm,
