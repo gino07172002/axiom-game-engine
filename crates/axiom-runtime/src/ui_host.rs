@@ -642,9 +642,25 @@ mod tests {
         // Laid out but not drawn yet: a click on the readout's place is left to the game.
         assert!(!host.pointer(Pointer::Down, cx, cy).unwrap());
         assert!(!host.pointer(Pointer::Up, cx, cy).unwrap());
+        // A completed window of 60 Hz presents: the readout has a rate to show.
+        let start = std::time::Instant::now();
+        for i in 0..=20u32 {
+            host.presented(start + std::time::Duration::from_millis(16) * i);
+        }
+        assert!(host.readout().starts_with("FPS 6"), "{}", host.readout());
+        // The chip's pixels (its label included), to compare after the click.
+        let chip = |bytes: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            for y in (cy - 10.0) as u32..(cy + 10.0) as u32 {
+                let row = ((y * 1280 + (cx - 80.0) as u32) * 4) as usize;
+                out.extend_from_slice(&bytes[row..row + 160 * 4]);
+            }
+            out
+        };
         let big = target(1280, 720, rgba, frame);
         assert!(host.render(&device, &queue, &big, 1.0, 16.0).unwrap() > 0);
         let bytes = read_back(&big);
+        let short_label = chip(&bytes);
         assert_ne!(pixel(&bytes, 1280, cx, cy), SCENE, "the readout is drawn");
         assert_eq!(
             pixel(&bytes, 1280, 1000.0, 600.0),
@@ -655,6 +671,14 @@ mod tests {
         assert!(host.pointer(Pointer::Down, cx, cy).unwrap());
         assert!(host.pointer(Pointer::Up, cx, cy).unwrap());
         assert!(host.detail());
+        // The click shows in the drawn label, not only in the session state.
+        let again = target(1280, 720, rgba, frame);
+        assert!(host.render(&device, &queue, &again, 1.0, 16.0).unwrap() > 0);
+        assert_ne!(
+            chip(&read_back(&again)),
+            short_label,
+            "the drawn label changes with the frame time shown"
+        );
         let small = target(640, 360, rgba, frame);
         assert!(host.render(&device, &queue, &small, 1.0, 16.0).unwrap() > 0);
         let bytes = read_back(&small);
