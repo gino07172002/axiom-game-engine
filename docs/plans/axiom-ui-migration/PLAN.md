@@ -254,4 +254,8 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
 - Codex 審查第 13 輪(`codex-m1-13.md`,0 P0、1 P1、1 P2):
   - P1(已修):GPU 測試沒有檢查畫出來的文字;讀數改成固定文字時測試仍會過。測試先送入一段 60 Hz 的 present 讓讀數有數字,點擊前後各畫一次(第二次畫在新的目標上),要求讀數範圍內的像素不同;把 `@hud.fps` 換成固定文字的 mutation 會讓測試失敗。
   - P2(backlog → M2):`two-cameras` 等世界在開發 Play 時,左上角讀數蓋住引擎狀態列的 `AXIOM / WORLD IR v2` 標籤。與已記錄的「讀數和內容 HUD 標題重疊」同一類,M2 把 HUD 移到 Axiom UI 時一起安排位置。
+- Codex 審查第 14 輪(`codex-m1-14.md`,0 P0、1 P1、2 P2):
+  - P1(已修):GPU 測試都用 1× 繪製,把 render 的縮放寫死成 1× 也會過。加上 2× 繪製,檢查超出 1× 範圍、但在 2× 讀數內的像素有畫到;寫死 1× 的 mutation 會讓測試失敗。
+  - P2(backlog → M4):`render_with_overlay` 在讀數回傳錯誤(host 綁在另一個 device)時,egui 已提交但兩個 texture 釋放清單沒處理就返回。app 的 host 與 renderer 同一處建立,不會發生;M4 整理 overlay 錯誤處理時讓整幀照常收尾。
+  - P2(已記錄):Vulkan 在取得 swapchain 之後若過期,wgpu 不回報 present 失敗,讀數仍算這一幀。`UiHost::presented` 的說明改為「計算已送出 present 的幀」。
 - 新缺口:G-14(嵌入也帶進桌面平台依賴)、G-15(沒有不派送事件的命中查詢)、G-16(點過的按鈕保留焦點框)、G-17(每次繪製重建 GPU buffer)、G-18(GPU 資源不能換 device);G-5 已繞過。

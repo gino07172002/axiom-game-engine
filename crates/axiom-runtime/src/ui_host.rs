@@ -116,7 +116,9 @@ impl UiHost {
     /// A frame was presented at `now`. The readout measures wall-clock time between presents,
     /// so a slow present (waiting for the surface) and attempts that presented nothing count
     /// in full, in the window they belong to. It changes when a [`READOUT_PERIOD_S`] window
-    /// completes.
+    /// completes. A frame counts once it is submitted for presentation: wgpu does not report a
+    /// present the swapchain rejected afterwards (Vulkan out-of-date), so the rate is of
+    /// submitted frames.
     pub fn presented(&mut self, now: std::time::Instant) {
         let Some(last) = self.last_present.replace(now) else {
             return;
@@ -746,6 +748,26 @@ mod tests {
         assert!(bgra_host.render(&device, &queue, &bgra, 1.0, 16.0).unwrap() > 0);
         let bytes = read_back(&bgra);
         assert_ne!(pixel(&bytes, 1280, cx, cy), SCENE);
+        assert_eq!(pixel(&bytes, 1280, 1000.0, 600.0), SCENE);
+        // At 200 % (a high-DPI window) the readout is drawn twice as large: a point past its 1×
+        // right edge, still inside the 2× chip, is covered.
+        let mut hidpi = UiHost::fps_hud().unwrap();
+        hidpi.layout(1280, 720, 2.0).unwrap();
+        let (hx, hy) = hidpi.target_centre("fps_chip").unwrap();
+        let one_x_right_edge = cx + 85.0;
+        let probe = hx + 120.0;
+        assert!(
+            probe > one_x_right_edge + 40.0,
+            "{probe} vs {one_x_right_edge}"
+        );
+        let wide = target(1280, 720, rgba, frame);
+        assert!(hidpi.render(&device, &queue, &wide, 2.0, 16.0).unwrap() > 0);
+        let bytes = read_back(&wide);
+        assert_ne!(
+            pixel(&bytes, 1280, probe, hy),
+            SCENE,
+            "the chip is drawn at 2×"
+        );
         assert_eq!(pixel(&bytes, 1280, 1000.0, 600.0), SCENE);
         // Once it has drawn, a host stays on its device; a refused first draw binds nothing.
         let (other, other_queue) =
