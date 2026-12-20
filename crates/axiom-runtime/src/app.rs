@@ -4508,8 +4508,14 @@ impl ApplicationHandler for App {
                 None,
             ));
             // A development Play window (not the editor, not a shipped player, not a headless
-            // capture) shows the Axiom UI frame-rate readout.
-            if self.editor.is_none() && !self.ui.player && !headless {
+            // capture) shows the Axiom UI frame-rate readout, on a surface it can draw on (a
+            // window without an 8-bit RGBA/BGRA surface goes without it rather than failing
+            // every frame).
+            if self.editor.is_none()
+                && !self.ui.player
+                && !headless
+                && crate::ui_host::UiHost::draws_on(renderer.config.format)
+            {
                 let size = window.inner_size();
                 let mut host = crate::ui_host::UiHost::fps_hud()?;
                 host.layout(size.width, size.height, window.scale_factor() as f32)?;

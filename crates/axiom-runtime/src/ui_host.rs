@@ -254,9 +254,23 @@ impl UiHost {
         ))
     }
 
+    /// The overlay can draw on targets of `format`. Axiom UI fills its fallback texture with
+    /// four bytes in the target's format (GAPS G-19), so only 8-bit RGBA/BGRA targets are
+    /// safe; the sRGB window surfaces the renderer prefers are among them.
+    pub fn draws_on(format: wgpu::TextureFormat) -> bool {
+        matches!(
+            format,
+            wgpu::TextureFormat::Rgba8Unorm
+                | wgpu::TextureFormat::Rgba8UnormSrgb
+                | wgpu::TextureFormat::Bgra8Unorm
+                | wgpu::TextureFormat::Bgra8UnormSrgb
+        )
+    }
+
     /// Draws the session over `target` (a finished frame; its size and format are the
     /// target's own), compositing over what is there. A target that cannot be drawn on (no
-    /// render-attachment usage, layered or multisampled) is refused, not drawn. Submits its own command buffer (Axiom UI GAPS G-1).
+    /// render-attachment usage, layered, multisampled, or not 8-bit RGBA/BGRA) is refused, not
+    /// drawn. Clicks are taken only once a frame has been drawn. Submits its own command buffer (Axiom UI GAPS G-1).
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -284,6 +298,11 @@ impl UiHost {
                 && target.depth_or_array_layers() == 1
                 && target.sample_count() == 1,
             "the Axiom UI overlay draws on one single-sampled 2D layer"
+        );
+        anyhow::ensure!(
+            Self::draws_on(target.format()),
+            "the Axiom UI overlay draws only on 8-bit RGBA/BGRA targets, not {:?}",
+            target.format()
         );
         let (width, height, format) = (target.width(), target.height(), target.format());
         let viewport = UiViewport::full(width, height, scale);
@@ -527,9 +546,11 @@ mod tests {
     }
 
     /// On a machine with a GPU: the overlay draws on whatever frame it is given, at that
-    /// frame's size (a smaller one after a larger one), and refuses one it cannot draw on.
+    /// frame's size (a smaller one after a larger one), over what is already there (the rest
+    /// of the frame is kept), takes clicks only once it has drawn, and refuses targets it
+    /// cannot draw on.
     #[test]
-    fn draws_at_the_target_size_and_refuses_targets_it_cannot_draw_on() {
+    fn draws_over_the_target_at_its_size_and_refuses_targets_it_cannot_draw_on() {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let Some(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
@@ -539,8 +560,9 @@ mod tests {
         };
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default(), None)).unwrap();
-        let target = |width: u32, height: u32, usage: wgpu::TextureUsages| {
-            device.create_texture(&wgpu::TextureDescriptor {
+        const SCENE: [u8; 4] = [10, 20, 30, 255];
+        let target = |width: u32, height: u32, format, usage| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("overlay target"),
                 size: wgpu::Extent3d {
                     width,
@@ -550,26 +572,94 @@ mod tests {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                format,
                 usage,
                 view_formats: &[],
-            })
+            });
+            if usage.contains(wgpu::TextureUsages::COPY_DST) {
+                let texels = SCENE.repeat((width * height) as usize);
+                queue.write_texture(
+                    texture.as_image_copy(),
+                    &texels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: Some(height),
+                    },
+                    texture.size(),
+                );
+            }
+            texture
         };
-        let drawable = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        // Width × 4 bytes is a multiple of 256 for the sizes used here.
+        let read_back = |texture: &wgpu::Texture| -> Vec<u8> {
+            let (width, height) = (texture.width(), texture.height());
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("overlay read-back"),
+                size: u64::from(width * height * 4),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: Some(height),
+                    },
+                },
+                texture.size(),
+            );
+            queue.submit([encoder.finish()]);
+            buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::Maintain::Wait);
+            let bytes = buffer.slice(..).get_mapped_range().to_vec();
+            bytes
+        };
+        let pixel = |bytes: &[u8], width: u32, x: f32, y: f32| -> [u8; 4] {
+            let at = ((y as u32 * width + x as u32) * 4) as usize;
+            bytes[at..at + 4].try_into().unwrap()
+        };
+        let frame = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST;
+        let rgba = wgpu::TextureFormat::Rgba8Unorm;
         let mut host = UiHost::fps_hud().unwrap();
         host.layout(1280, 720, 1.0).unwrap();
-        assert!(
-            host.render(&device, &queue, &target(1280, 720, drawable), 1.0, 16.0)
-                .unwrap()
-                > 0
+        let (cx, cy) = host.target_centre("fps_chip").unwrap();
+        // Laid out but not drawn yet: a click on the readout's place is left to the game.
+        assert!(!host.pointer(Pointer::Down, cx, cy).unwrap());
+        assert!(!host.pointer(Pointer::Up, cx, cy).unwrap());
+        let big = target(1280, 720, rgba, frame);
+        assert!(host.render(&device, &queue, &big, 1.0, 16.0).unwrap() > 0);
+        let bytes = read_back(&big);
+        assert_ne!(pixel(&bytes, 1280, cx, cy), SCENE, "the readout is drawn");
+        assert_eq!(
+            pixel(&bytes, 1280, 1000.0, 600.0),
+            SCENE,
+            "the rest of the frame is kept"
         );
-        assert!(
-            host.render(&device, &queue, &target(640, 360, drawable), 1.0, 16.0)
-                .unwrap()
-                > 0
-        );
-        let sampled = target(640, 360, wgpu::TextureUsages::TEXTURE_BINDING);
+        // Drawn: the readout now takes its click.
+        assert!(host.pointer(Pointer::Down, cx, cy).unwrap());
+        assert!(host.pointer(Pointer::Up, cx, cy).unwrap());
+        assert!(host.detail());
+        let small = target(640, 360, rgba, frame);
+        assert!(host.render(&device, &queue, &small, 1.0, 16.0).unwrap() > 0);
+        assert_eq!(pixel(&read_back(&small), 640, 600.0, 340.0), SCENE);
+        let sampled = target(640, 360, rgba, wgpu::TextureUsages::TEXTURE_BINDING);
         assert!(host.render(&device, &queue, &sampled, 1.0, 16.0).is_err());
+        let hdr = target(
+            640,
+            360,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        assert!(host.render(&device, &queue, &hdr, 1.0, 16.0).is_err());
         device.poll(wgpu::Maintain::Wait);
     }
 }

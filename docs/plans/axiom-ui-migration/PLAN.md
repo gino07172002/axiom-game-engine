@@ -237,4 +237,9 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
   - P1:`UiHost::render` 的寬高與 format 由呼叫端傳入,傳錯時 wgpu 的 scissor 驗證會 panic。改為從目標 texture 讀取,不能繪製的目標(沒有 RENDER_ATTACHMENT、多層或多重取樣)回傳錯誤。新增 GPU 測試:先大後小的目標都能畫、取樣用 texture 被拒;沒有 GPU 時跳過。
   - 實機(FPS Play,隔離 DB):點讀數顯示幀時間、再點收起(`target/ui-m1/r9_click1.png`、`r9_click2.png`)。測試工具注意:視窗在前景時,張貼的移動與按下之間若有延遲,真實游標的移動會插進來;第二次點擊若貼在同一個像素,winit 不送 `CursorMoved`(上面第 7 輪 backlog 第一項),所以第二次改點相鄰像素。
   - C 槽清出空間後,第 8 輪的完整閘門通過(1461/0/7,B1–B3、fixture 10/10);卡住的 vram 測試是 C 槽滿造成的。
+- Codex 審查第 10 輪(`codex-m1-10.md`,0 P0、3 P1;都在第 9 輪新加的程式與測試),已修:
+  - P1:HDR(`Rgba16Float`)等目標通過檢查後,Axiom UI 的備用 texture 固定上傳 4 個位元組而 panic(新缺口 G-19)。新增 `UiHost::draws_on(format)`,只接受 8-bit RGBA/BGRA;app 只在視窗 surface 屬於這幾種時建立讀數(renderer 優先選 sRGB surface,都在其中),不會每幀出錯。
+  - P1:沒有測試檢查「畫過才能點」。GPU 測試改為:排版後、繪製前點讀數不被拿走;繪製後點擊會切換讀數。
+  - P1:GPU 測試只看 draw call 數,清掉整個畫面也會過。目標先填已知顏色,繪製後讀回像素:讀數位置的顏色改變、其他位置保持原色(大、小兩個目標都檢查)。
+  - 三項都做過 mutation 檢查(拿掉 `drawn = true`、拿掉 format 檢查、傳入清除色),都會讓測試失敗。
 - 新缺口:G-14(嵌入也帶進桌面平台依賴)、G-15(沒有不派送事件的命中查詢)、G-16(點過的按鈕保留焦點框)、G-17(每次繪製重建 GPU buffer)、G-18(GPU 資源不能換 device);G-5 已繞過。
