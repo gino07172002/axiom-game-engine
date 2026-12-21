@@ -21,9 +21,11 @@ ttf-parser = "0.25"
 egui-wgpu = "0.31"
 egui-winit = "0.31"
 egui_dock = "=0.16.0"
-# Axiom UI (D:\Axiom_UI), pinned to a commit: a path dependency would build that checkout's
-# uncommitted work (docs/plans/axiom-ui-migration/GAPS.md G-3).
-axiom-ui = { git = "file:///D:/Axiom_UI", rev = "e4077bd" }
+# Axiom UI, fetched by Cargo from its public repository like the crates above and pinned to one
+# commit (a path dependency on a local checkout would build its uncommitted work, GAPS.md G-3).
+axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", rev = "e4077bdb2e0a4e782e6c43945dd84a62398265b2" }
+# ui.document lowering for the content HUD (plan M2); same pinned commit as axiom-ui.
+axiom-ui-axiom-adapter = { git = "https://github.com/gino07172002/Axiom_UI", rev = "e4077bdb2e0a4e782e6c43945dd84a62398265b2" }
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 png = "0.17"

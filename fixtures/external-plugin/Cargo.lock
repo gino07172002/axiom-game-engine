@@ -203,6 +203,7 @@ dependencies = [
  "axiom-animation",
  "axiom-core",
  "axiom-ui",
+ "axiom-ui-axiom-adapter",
  "bytemuck",
  "egui",
  "egui-wgpu",
@@ -227,7 +228,7 @@ dependencies = [
 [[package]]
 name = "axiom-ui"
 version = "0.1.0"
-source = "git+file:///D:/Axiom_UI?rev=e4077bd#e4077bdb2e0a4e782e6c43945dd84a62398265b2"
+source = "git+https://github.com/gino07172002/Axiom_UI?rev=e4077bdb2e0a4e782e6c43945dd84a62398265b2#e4077bdb2e0a4e782e6c43945dd84a62398265b2"
 dependencies = [
  "anyhow",
  "axiom-ui-authoring",
@@ -243,7 +244,7 @@ dependencies = [
 [[package]]
 name = "axiom-ui-authoring"
 version = "0.1.0"
-source = "git+file:///D:/Axiom_UI?rev=e4077bd#e4077bdb2e0a4e782e6c43945dd84a62398265b2"
+source = "git+https://github.com/gino07172002/Axiom_UI?rev=e4077bdb2e0a4e782e6c43945dd84a62398265b2#e4077bdb2e0a4e782e6c43945dd84a62398265b2"
 dependencies = [
  "axiom-ui-core",
  "indexmap",
@@ -254,9 +255,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "axiom-ui-axiom-adapter"
+version = "0.1.0"
+source = "git+https://github.com/gino07172002/Axiom_UI?rev=e4077bdb2e0a4e782e6c43945dd84a62398265b2#e4077bdb2e0a4e782e6c43945dd84a62398265b2"
+dependencies = [
+ "axiom-ui-authoring",
+ "axiom-ui-core",
+ "axiom-ui-widgets",
+ "indexmap",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "axiom-ui-core"
 version = "0.1.0"
-source = "git+file:///D:/Axiom_UI?rev=e4077bd#e4077bdb2e0a4e782e6c43945dd84a62398265b2"
+source = "git+https://github.com/gino07172002/Axiom_UI?rev=e4077bdb2e0a4e782e6c43945dd84a62398265b2#e4077bdb2e0a4e782e6c43945dd84a62398265b2"
 dependencies = [
  "bitflags 2.13.2",
  "glam",
@@ -272,7 +287,7 @@ dependencies = [
 [[package]]
 name = "axiom-ui-platform"
 version = "0.1.0"
-source = "git+file:///D:/Axiom_UI?rev=e4077bd#e4077bdb2e0a4e782e6c43945dd84a62398265b2"
+source = "git+https://github.com/gino07172002/Axiom_UI?rev=e4077bdb2e0a4e782e6c43945dd84a62398265b2#e4077bdb2e0a4e782e6c43945dd84a62398265b2"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -290,7 +305,7 @@ dependencies = [
 [[package]]
 name = "axiom-ui-render"
 version = "0.1.0"
-source = "git+file:///D:/Axiom_UI?rev=e4077bd#e4077bdb2e0a4e782e6c43945dd84a62398265b2"
+source = "git+https://github.com/gino07172002/Axiom_UI?rev=e4077bdb2e0a4e782e6c43945dd84a62398265b2#e4077bdb2e0a4e782e6c43945dd84a62398265b2"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -314,7 +329,7 @@ dependencies = [
 [[package]]
 name = "axiom-ui-widgets"
 version = "0.1.0"
-source = "git+file:///D:/Axiom_UI?rev=e4077bd#e4077bdb2e0a4e782e6c43945dd84a62398265b2"
+source = "git+https://github.com/gino07172002/Axiom_UI?rev=e4077bdb2e0a4e782e6c43945dd84a62398265b2#e4077bdb2e0a4e782e6c43945dd84a62398265b2"
 dependencies = [
  "axiom-ui-authoring",
  "axiom-ui-core",

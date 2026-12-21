@@ -131,6 +131,10 @@ struct App {
     /// Interface drawn with Axiom UI over the frame (the frame-rate readout of a development
     /// Play window), and the last cursor position in window pixels for its input routing.
     ui_host: Option<crate::ui_host::UiHost>,
+    /// The `ui.document` HUD drawn by Axiom UI (plan M2) in a window without the editor.
+    content_hud: Option<crate::content_hud::ContentHud>,
+    /// Clicks on the content HUD since the last frame, run with the frame's egui actions.
+    hud_actions: Vec<Action>,
     ui_host_cursor: [f32; 2],
     orbit_drag: bool,
     receipts: axiom_core::retry::SessionReceipts,
@@ -983,6 +987,8 @@ impl App {
             mouse_down: false,
             pointer_px: None,
             ui_host: None,
+            content_hud: None,
+            hud_actions: Vec::new(),
             ui_host_cursor: [0.0; 2],
             orbit_drag: false,
             wheel: 0.0,
@@ -1047,7 +1053,7 @@ impl App {
     /// egui nor the game may see it (`ui_host::UiHost::pointer` has the rule).
     fn ui_host_pointer(&mut self, event: &WindowEvent) -> bool {
         use crate::ui_host::Pointer;
-        if self.ui_host.is_none() {
+        if self.ui_host.is_none() && self.content_hud.is_none() {
             return false;
         }
         let kind = match event {
@@ -1066,25 +1072,32 @@ impl App {
                 // game's, with their releases, and a click on the overlay that was under way
                 // when the game captured the pointer runs nothing (its release is still taken).
                 if self.captured {
-                    let host = self.ui_host.as_mut().unwrap();
-                    let result = if *state == ElementState::Pressed {
-                        host.yield_press()
-                    } else {
-                        host.cancel()
-                    };
-                    if let Err(error) = result {
-                        self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+                    let pressed = *state == ElementState::Pressed;
+                    if let Some(host) = &mut self.ui_host {
+                        let result = if pressed {
+                            host.yield_press()
+                        } else {
+                            host.cancel()
+                        };
+                        if let Err(error) = result {
+                            self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+                        }
                     }
-                    if *state == ElementState::Pressed {
+                    if let Some(hud) = &mut self.content_hud {
+                        if pressed {
+                            hud.yield_press();
+                        } else {
+                            hud.cancel();
+                        }
+                    }
+                    if pressed {
                         return false;
                     }
                 }
-                // egui windows (the developer console) can be dragged under the readout: a
-                // press on one is egui's, with its release.
+                // egui windows (the developer console) can be dragged over the Axiom UI
+                // surfaces: a press on one is egui's, with its release.
                 if *state == ElementState::Pressed && self.egui_under_pointer() {
-                    if let Err(error) = self.ui_host.as_mut().unwrap().yield_press() {
-                        self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
-                    }
+                    self.yield_press_to_others();
                     return false;
                 }
                 if *state == ElementState::Pressed {
@@ -1096,12 +1109,78 @@ impl App {
             _ => return false,
         };
         let [x, y] = self.ui_host_cursor;
-        match self.ui_host.as_mut().unwrap().pointer(kind, x, y) {
-            Ok(taken) => taken,
-            Err(error) => {
+        // The readout is drawn over the content HUD, so it is asked first; a press it takes is
+        // not the HUD's, and the release of that press neither.
+        let mut taken = false;
+        if let Some(host) = &mut self.ui_host {
+            taken = host.pointer(kind, x, y).unwrap_or_else(|error| {
                 self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
                 false
+            });
+        }
+        if let Some(hud) = &mut self.content_hud {
+            if taken && kind == Pointer::Down {
+                hud.yield_press();
+            } else if !taken {
+                let (hud_taken, action) = hud.pointer(kind, x, y);
+                taken = hud_taken;
+                self.hud_actions.extend(action);
             }
+        }
+        taken
+    }
+
+    /// Brings the content HUD up to date with the game for a window of `width` × `height`
+    /// physical pixels at `scale`.
+    fn prepare_content_hud(&mut self, width: u32, height: u32, scale: f32) -> Result<()> {
+        prepare_content_hud(
+            &mut self.content_hud,
+            &self.runtime,
+            &self.ui,
+            [width, height],
+            scale,
+        )
+    }
+
+    /// A key for the content HUD: while a modal page is open, the arrow keys and Tab move the
+    /// focus among its buttons and Enter / Space run the focused one (`bound_ui::draw`, which
+    /// takes these keys without modifiers). The game still sees the key, as with egui.
+    fn content_hud_key(&mut self, key: KeyCode) {
+        use crate::content_hud::Nav;
+        let Some(hud) = &mut self.content_hud else {
+            return;
+        };
+        let modified = [
+            KeyCode::ShiftLeft,
+            KeyCode::ShiftRight,
+            KeyCode::ControlLeft,
+            KeyCode::ControlRight,
+            KeyCode::AltLeft,
+            KeyCode::AltRight,
+            KeyCode::SuperLeft,
+            KeyCode::SuperRight,
+        ]
+        .iter()
+        .any(|k| self.keys.contains(k));
+        let nav = match key {
+            _ if modified => return,
+            KeyCode::ArrowDown | KeyCode::ArrowRight | KeyCode::Tab => Nav::Next,
+            KeyCode::ArrowUp | KeyCode::ArrowLeft => Nav::Prev,
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => Nav::Activate,
+            _ => return,
+        };
+        self.hud_actions.extend(hud.key(nav));
+    }
+
+    /// A press went to egui: neither Axiom UI surface owns its release.
+    fn yield_press_to_others(&mut self) {
+        if let Some(host) = &mut self.ui_host {
+            if let Err(error) = host.yield_press() {
+                self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+            }
+        }
+        if let Some(hud) = &mut self.content_hud {
+            hud.yield_press();
         }
     }
 
@@ -1120,6 +1199,34 @@ impl App {
     /// (its hit areas must match what the next frame shows), focus loss cancels a taken press,
     /// and the cursor leaving ends hover.
     fn ui_host_window(&mut self, event: &WindowEvent) {
+        if let Some(hud) = &mut self.content_hud {
+            if matches!(
+                event,
+                WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. }
+            ) {
+                hud.cancel();
+            }
+        }
+        // The content HUD's hit areas follow the new size at once, like the readout's.
+        let resized = match event {
+            WindowEvent::Resized(size) => self
+                .window
+                .as_ref()
+                .map(|window| (*size, window.scale_factor() as f32)),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => self
+                .window
+                .as_ref()
+                .map(|window| (window.inner_size(), *scale_factor as f32)),
+            _ => None,
+        };
+        if let Some((size, scale)) = resized {
+            if let Err(error) = self.prepare_content_hud(size.width, size.height, scale) {
+                self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+            }
+        }
+        if matches!(event, WindowEvent::CursorLeft { .. }) && self.ui_host.is_none() {
+            self.ui_host_cursor = [-1.0; 2];
+        }
         let Some(host) = &mut self.ui_host else {
             return;
         };
@@ -2158,7 +2265,9 @@ impl App {
                 .insert("editor".into(), editor.observation());
         }
         // Only documents with panels: their layout is what AI agents check (plan M3).
-        if !self.ui.layout.panels.is_empty() {
+        if let Some(layout) = self.content_hud.as_ref().and_then(|hud| hud.ui_layout()) {
+            observation.metrics.insert("ui_layout".into(), layout);
+        } else if !self.ui.layout.panels.is_empty() {
             if let Some(layout) = self.runtime.ui_layout_observation(&self.ui) {
                 observation.metrics.insert("ui_layout".into(), layout);
             }
@@ -2707,6 +2816,9 @@ impl App {
     /// even if the capture ends before the release (its release stays the overlay's), and
     /// hover ends.
     fn ui_host_capture_started(&mut self) {
+        if let Some(hud) = &mut self.content_hud {
+            hud.cancel();
+        }
         if let Some(host) = &mut self.ui_host {
             if let Err(error) = host.leave() {
                 self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
@@ -4004,6 +4116,7 @@ impl App {
             event_loop.exit();
             return Ok(());
         }
+        actions.append(&mut self.hud_actions);
         for action in actions {
             match action {
                 Action::Gameplay(command) => {
@@ -4299,12 +4412,31 @@ impl App {
         }
         self.renderer.as_mut().unwrap().unlit_view =
             self.editor.as_ref().and_then(|e| e.unlit_view());
+        if self.content_hud.is_some() {
+            let config = &self.renderer.as_ref().unwrap().config;
+            let (width, height) = (config.width, config.height);
+            if let Err(error) = prepare_content_hud(
+                &mut self.content_hud,
+                &self.runtime,
+                &self.ui,
+                [width, height],
+                window.scale_factor() as f32,
+            ) {
+                // The content stays playable: egui draws its HUD from now on.
+                eprintln!("Axiom UI content HUD disabled, egui draws it: {error:#}");
+                self.content_hud = None;
+                self.ui.content_hud = false;
+            }
+        }
         let render_started = Instant::now();
         let rendered = self.renderer.as_mut().unwrap().render_with_overlay(
             &frame,
             &ctx,
             output,
             game_ctx.as_ref().zip(game_output),
+            self.content_hud
+                .as_mut()
+                .map(|hud| (hud, window.scale_factor() as f32)),
             self.ui_host.as_mut().map(|host| {
                 (
                     host,
@@ -4437,6 +4569,33 @@ impl App {
     }
 }
 
+/// Brings `hud` (if any) up to date with the game of `runtime` and the session state of `ui`
+/// for a window of `size` physical pixels at `scale`.
+fn prepare_content_hud(
+    hud: &mut Option<crate::content_hud::ContentHud>,
+    runtime: &WorldRuntime,
+    ui: &UiState,
+    size: [u32; 2],
+    scale: f32,
+) -> Result<()> {
+    let Some(hud) = hud else {
+        return Ok(());
+    };
+    let input = crate::content_hud::HudInput {
+        live: ui.playing && !ui.console,
+        playing: ui.playing,
+        player: ui.player,
+        output: ui.output.last().map(String::as_str),
+    };
+    hud.prepare(
+        runtime.state().gameplay.as_ref(),
+        size[0],
+        size[1],
+        scale,
+        input,
+    )
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -4520,6 +4679,12 @@ impl ApplicationHandler for App {
                 let mut host = crate::ui_host::UiHost::fps_hud()?;
                 host.layout(size.width, size.height, window.scale_factor() as f32)?;
                 self.ui_host = Some(host);
+            }
+            // Without the editor (development Play, shipped player, headless capture) Axiom UI
+            // draws the `ui.document` HUD; the editor keeps egui's until its Game view moves.
+            if self.editor.is_none() && crate::ui_host::UiHost::draws_on(renderer.config.format) {
+                self.content_hud = Some(crate::content_hud::ContentHud::new());
+                self.ui.content_hud = true;
             }
             self.window = Some(window);
             self.renderer = Some(renderer);
@@ -4614,6 +4779,9 @@ impl ApplicationHandler for App {
                             self.keys.remove(&key);
                         }
                         return;
+                    }
+                    if down {
+                        self.content_hud_key(key);
                     }
                     if down && !event.repeat {
                         if key == KeyCode::F2 && !self.ui.player {

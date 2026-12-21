@@ -14,6 +14,7 @@ pub mod branding;
 pub mod bridge;
 pub mod camera_rig;
 pub mod checkpoint;
+pub mod content_hud;
 mod editor;
 pub mod events;
 pub mod extension;

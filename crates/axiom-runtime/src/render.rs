@@ -900,17 +900,20 @@ impl Renderer {
         game: Option<(&egui::Context, egui::FullOutput)>,
         screenshot: Option<&Path>,
     ) -> Result<bool> {
-        self.render_with_overlay(snapshot, ctx, output, game, None, screenshot)
+        self.render_with_overlay(snapshot, ctx, output, game, None, None, screenshot)
     }
 
-    /// [`Renderer::render`], then `overlay` (Axiom UI, with the window's scale factor and the
-    /// frame time in milliseconds) on top of everything.
+    /// [`Renderer::render`], then the Axiom UI `content` HUD (with the window's scale factor)
+    /// and `overlay` (with the scale factor and the frame time in milliseconds) on top of
+    /// everything.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_with_overlay(
         &mut self,
         snapshot: &RenderFrame,
         ctx: &egui::Context,
         output: egui::FullOutput,
         game: Option<(&egui::Context, egui::FullOutput)>,
+        content: Option<(&mut crate::content_hud::ContentHud, f32)>,
         overlay: Option<(&mut crate::ui_host::UiHost, f32, f64)>,
         screenshot: Option<&Path>,
     ) -> Result<bool> {
@@ -2321,14 +2324,22 @@ impl Renderer {
         }
         self.timer
             .mark(&mut encoder, crate::gpu_timing::Section::Ui);
-        if let Some((host, scale, dt_ms)) = overlay {
-            // Axiom UI records and submits its own command buffer (GAPS G-1): what is recorded
-            // so far goes first, and the read-backs below go in a new encoder after it.
+        if content.is_some() || overlay.is_some() {
+            // Axiom UI records and submits its own command buffers (GAPS G-1): what is recorded
+            // so far goes first, then the content HUD, then the readout over it, and the
+            // read-backs below go in a new encoder after them.
             self.queue
                 .submit(extra.drain(..).chain(std::iter::once(encoder.finish())));
-            stats.ui_draw_calls += host
-                .render(&self.device, &self.queue, &frame.texture, scale, dt_ms)
-                .context("Axiom UI overlay")?;
+            if let Some((hud, scale)) = content {
+                stats.ui_draw_calls += hud
+                    .render(&self.device, &self.queue, &frame.texture, scale)
+                    .context("Axiom UI content HUD")?;
+            }
+            if let Some((host, scale, dt_ms)) = overlay {
+                stats.ui_draw_calls += host
+                    .render(&self.device, &self.queue, &frame.texture, scale, dt_ms)
+                    .context("Axiom UI overlay")?;
+            }
             encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {

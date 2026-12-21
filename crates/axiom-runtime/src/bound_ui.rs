@@ -1127,7 +1127,7 @@ fn styled(text: String, size: f32, color: Option<Color32>, strong: bool) -> Rich
 
 /// An engine UI string (plan U1): the catalog's `key` (`axiom.save` …) in the current locale
 /// when the document has it, else the built-in bilingual text.
-fn chrome(g: &Gameplay, key: &str, default: &str) -> String {
+pub(crate) fn chrome(g: &Gameplay, key: &str, default: &str) -> String {
     let text = g.text(key);
     if text == key {
         default.to_owned()
@@ -1186,7 +1186,7 @@ fn choice_buttons(
 // ---------------------------------------------------------------------------------------
 
 /// Whether a widget sits in one of the document's panels.
-fn in_panel(doc: &axiom_core::gameplay::UiDocument, w: &BoundWidget) -> bool {
+pub(crate) fn in_panel(doc: &axiom_core::gameplay::UiDocument, w: &BoundWidget) -> bool {
     let id = widget_id(w);
     doc.panels
         .iter()

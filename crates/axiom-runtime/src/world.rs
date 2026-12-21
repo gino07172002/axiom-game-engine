@@ -3874,7 +3874,7 @@ impl WorldRuntime {
                     .map(String::as_str),
             );
         }
-        if let Some(g) = &self.state.gameplay {
+        if let Some(g) = self.state.gameplay.as_ref().filter(|_| !ui.content_hud) {
             let fx = self
                 .system::<crate::ui_effects::UiEffects>()
                 .map(|s| s as &dyn crate::ui_effects::EffectVisuals);

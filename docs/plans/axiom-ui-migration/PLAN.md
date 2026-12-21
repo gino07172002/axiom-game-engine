@@ -27,7 +27,7 @@
 ### 約束
 
 - AGENTS.md 的全部規則仍然有效,只有 egui 那一條按使用者決定修改:headless/editor parity、transaction、hot reload、scenario 重播、存檔相容、16 ms 主執行緒預算、不在熱路徑每幀配置、量測前不宣稱效能。
-- `D:\Axiom_UI` 唯讀。以 path 依賴引用,版本固定在一個 commit(見決策 #1)。
+- `D:\Axiom_UI` 唯讀。以 git 依賴引用(GitHub `gino07172002/Axiom_UI`),版本固定在一個 commit(見決策 #1)。
 - 共用版本已對齊:wgpu 24、winit 0.30、glam 0.29。
 - 引擎的 `ui.document`(v1/v2)是內容格式,**不改格式**;換的是它的執行與繪製後端。
 - 生成的內容與既有存檔不得因為換 UI 而失效。
@@ -186,7 +186,7 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
 - 實機驗證(`target/ui-m1/`,隔離 QA 資料庫,FPS 內容):`before.png` 讀數在左上角;以 Win32 `PostMessage` 送點擊後 `after2.png` 變成「FPS 70 · 14.3 ms」,再點 `after3.png` 切回。同一個執行檔關掉疊層(暫時的環境變數開關,驗證後已移除)與開著疊層各送一次 Enter,兩邊都進入遊戲(`ab_nohost_enter.png`、`host_enter.png`),egui 的介面照常運作。送到「ENTER SIMULATION」按鈕的 `PostMessage` 點擊在兩種情況下都沒有反應,是送訊息的方式不被那個按鈕接受,不是這次的改動造成。
 - 未量測:疊層在引擎裡的每幀成本(S1 的獨立量測是 p50 0.54 ms,debug)。不宣稱效能數字。
 - 已知:遊戲進行中讀數壓在內容 HUD 左上角的標題上(`host_enter.png`),M2 換掉內容 HUD 時一併處理位置。
-- **待決**:依賴的網址是 `file:///D:/Axiom_UI`,只有這台機器建置得了;GitHub CI 與其他機器抓不到,這個分支推上去 CI 會失敗。推送或合併前要改成可存取的網址(例如 Axiom UI 的 GitHub repo,同一個 rev),這需要使用者決定。
+- ~~**待決**:依賴的網址是 `file:///D:/Axiom_UI`,只有這台機器建置得了。~~ 已解決(M2,使用者要求比照 egui 的引用方式):改成 Cargo 從 GitHub 公開 repo 抓取,`git = "https://github.com/gino07172002/Axiom_UI"`,rev 是同一個 commit 的完整 SHA `e4077bdb2e0a4e782e6c43945dd84a62398265b2`。不登入即可 `ls-remote`;`Cargo.lock` 已無 `file:///`;`ui_host`/`content_hud` 的 17 個測試(含 GPU 繪製)用 GitHub 來源通過。和 egui 的差別:egui 用 crates.io 版本號,Axiom UI 沒發布到 crates.io,所以用 git + 固定 rev;升級時只改 rev。
 - Codex 審查第 1 輪(`target/ui-m1/review/codex-m1-1.md`,1 P0、2 P1、3 P2),已修:
   - P0:被拿走的按下若沒有等到放開(在視窗外放開、失去焦點、遊戲鎖定滑鼠時又按下),下一次給遊戲的按下的放開會被疊層吞掉(RTS 拖曳選取卡住)。改成每次按下都重新決定歸屬;`UiHost::cancel`(送 `pointercancel`,不執行命令)在失去焦點與滑鼠鎖定時的按下時呼叫。
   - P1:DPI/大小改變後,命中區要等下一次成功繪製才更新。`App::ui_host_window` 在 `Resized`、`ScaleFactorChanged` 時立即重新排版。

@@ -1,0 +1,1634 @@
+//! The content HUD (`ui.document`) drawn by Axiom UI (plan M2): the engine's document is
+//! converted once per content into the adapter's schema, lowered to a display list from a
+//! snapshot of the gameplay state whenever that snapshot (or the window) changes, and drawn over
+//! the frame after egui.
+//!
+//! What the egui HUD draws besides the document's widgets (`bound_ui::draw`: session controls,
+//! the default interaction prompt, the fault and the last output line) is added to the
+//! converted document as widgets and panels of its own, with IDs under [`EXTRA`].
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use axiom_core::gameplay::{BoundSlider, BoundText, BoundWidget, CompiledGameplay, RuntimeCommand};
+use axiom_ui::{
+    wgpu, AxiomWgpuRenderer, Color, DisplayCmd, DisplayList, FontSystem, ResourceHandle, Shape,
+    StrokeStyle, UiViewport,
+};
+use axiom_ui_axiom_adapter as adapter;
+
+use crate::bound_ui::PreparedImage;
+use crate::gameplay::Gameplay;
+use crate::ui::Action;
+use crate::ui_host::Pointer;
+
+/// Prefix of the IDs of the widgets, panels, variables and panel style the HUD adds.
+const EXTRA: &str = "axiom.hud.";
+const SESSION: &str = "axiom.hud.session";
+const DEV: &str = "axiom.hud.dev";
+const LOCALE: &str = "axiom.hud.locale.";
+const SAVE: &str = "axiom.hud.save";
+const LOAD: &str = "axiom.hud.load";
+const PAUSED: &str = "axiom.hud.paused";
+const PROMPT_PANEL: &str = "axiom.hud.prompt_panel";
+const PROMPT: &str = "axiom.hud.prompt";
+const FAULT: &str = "axiom.hud.fault";
+const OUTPUT: &str = "axiom.hud.output";
+const BACKDROP: &str = "axiom.hud.backdrop";
+
+/// Focus ring of a keyboard-focused button (`bound_ui`'s `FOCUS`).
+const FOCUS: Color = Color::rgba(255, 214, 102, 255);
+
+/// The engine's `ui.document` in the adapter's schema (the two are kept field-compatible; a
+/// document the adapter cannot read is an error, never a partial HUD).
+pub fn adapter_document(doc: &axiom_core::gameplay::UiDocument) -> Result<adapter::UiDocument> {
+    let value = serde_json::to_value(doc).context("serialize ui.document")?;
+    serde_json::from_value(value).context("ui.document is not readable by the Axiom UI adapter")
+}
+
+/// The family name a font file declares (typographic family first, as the font database
+/// matches it), or none when it has no readable one.
+fn font_family(bytes: &[u8]) -> Option<String> {
+    let face = ttf_parser::Face::parse(bytes, 0).ok()?;
+    let names = face.names();
+    [
+        ttf_parser::name_id::TYPOGRAPHIC_FAMILY,
+        ttf_parser::name_id::FAMILY,
+    ]
+    .into_iter()
+    .find_map(|id| {
+        names
+            .into_iter()
+            .filter(|n| n.name_id == id && n.is_unicode())
+            .find_map(|n| n.to_string())
+    })
+}
+
+/// The gameplay state the document shows. Texts the engine resolves itself (speaker, line,
+/// choices, prompt) are given resolved, so they read exactly as the egui HUD shows them.
+pub fn snapshot(g: &Gameplay, doc: &adapter::UiDocument) -> adapter::UiRuntimeSnapshot {
+    let c = &g.compiled;
+    let node = g.node.map(|n| &c.nodes[n]);
+    let scalar = |v: &axiom_core::gameplay::Scalar| match v {
+        axiom_core::gameplay::Scalar::Bool(b) => adapter::Scalar::Bool(*b),
+        axiom_core::gameplay::Scalar::Int(i) => adapter::Scalar::Int(*i),
+        axiom_core::gameplay::Scalar::Number(n) => adapter::Scalar::Number(*n),
+        axiom_core::gameplay::Scalar::Text(t) => adapter::Scalar::Text(t.clone()),
+    };
+    adapter::UiRuntimeSnapshot {
+        locale: g.locale.clone().unwrap_or_else(|| doc.locale.clone()),
+        variables: c
+            .variables
+            .iter()
+            .zip(&g.values)
+            .map(|(id, v)| (id.clone(), scalar(v)))
+            .collect(),
+        speaker: node.map_or(String::new(), |n| g.text(&n.speaker)),
+        line: node.map_or(String::new(), |n| g.text(&n.text)),
+        ending: g.ending.clone(),
+        prompt: g.prompt.as_ref().map(|p| g.prompt_text(p)),
+        choices: g
+            .choices()
+            .into_iter()
+            .map(|ch| (ch.id.clone(), g.text(&ch.text)))
+            .collect(),
+        open_pages: g.pages.clone(),
+        active_node: node.map_or(String::new(), |n| n.id.clone()),
+        slider_values: c
+            .widgets
+            .iter()
+            .filter_map(|w| match w {
+                BoundWidget::Slider(s) => Some((s.id.clone(), g.slider_value(s))),
+                _ => None,
+            })
+            .collect(),
+        settings: BTreeMap::new(),
+        // The adapter keys reads by entity and field only (GAPS G-27): a `param` read is
+        // indistinguishable from another `param` read of the same entity.
+        animation_reads: c
+            .animation_reads
+            .iter()
+            .zip(&g.animation)
+            .filter_map(|(read, v)| {
+                let field = serde_json::to_value(read.field).ok()?;
+                Some(((read.entity.clone(), field.as_str()?.to_owned()), scalar(v)))
+            })
+            .collect(),
+    }
+}
+
+fn text_widget(id: &str, binding: adapter::TextBinding) -> adapter::Widget {
+    adapter::Widget::Text {
+        id: id.to_owned(),
+        binding,
+        when: adapter::Condition::default(),
+    }
+}
+
+/// A button whose click the HUD routes itself ([`ContentHud::build_targets`]); the adapter
+/// only draws it, so its command is never run (the adapter has no host commands: GAPS G-32).
+fn host_button(id: String, text: &str, action: &str) -> adapter::Widget {
+    adapter::Widget::Button {
+        id,
+        text: text.to_owned(),
+        command: adapter::RuntimeCommand::Call {
+            capability: "axiom.host".into(),
+            action: action.into(),
+            args: serde_json::Value::Null,
+        },
+        when: adapter::Condition::default(),
+    }
+}
+
+fn panel(id: &str, anchor: adapter::Region, offset: [f32; 2]) -> adapter::UiPanel {
+    adapter::UiPanel {
+        id: id.to_owned(),
+        anchor,
+        offset,
+        width: None,
+        height: None,
+        layout: adapter::PanelLayout::Column,
+        columns: None,
+        gap: None,
+        z: None,
+        style: None,
+        children: Vec::new(),
+    }
+}
+
+/// Adds to `doc` (converted from `g`'s document, or an empty one when `authored` is false)
+/// what the egui HUD draws besides the document's widgets (`bound_ui::draw`). Returns the
+/// default prompt's panel: the caller adds it only while a prompt is shown, since a panel draws
+/// its backdrop even when its text is empty.
+fn add_extras(
+    doc: &mut adapter::UiDocument,
+    g: &Gameplay,
+    authored: bool,
+) -> Option<adapter::UiPanel> {
+    use adapter::{Region, TextBinding, TextStyle};
+    let backdrop = || adapter::PanelStyle {
+        fill: Some([12, 16, 24, 205]),
+        corner: Some(8.0),
+        padding: Some(10.0),
+        frame: None,
+    };
+    // The egui HUD's dark frame behind its floating areas.
+    let mut uses_backdrop = false;
+    let core = g.compiled.ui.as_ref().filter(|_| authored);
+    if let Some(core) = core.filter(|d| d.session_controls) {
+        let mut widgets = vec![text_widget(DEV, TextBinding::Variable { id: DEV.into() })];
+        doc.styles.insert(DEV.into(), TextStyle::Label);
+        for locale in core.catalogs.keys() {
+            widgets.push(adapter::Widget::Button {
+                id: format!("{LOCALE}{locale}"),
+                text: locale.clone(),
+                command: adapter::RuntimeCommand::Locale {
+                    locale: locale.clone(),
+                },
+                when: adapter::Condition::default(),
+            });
+        }
+        widgets.push(host_button(SAVE.into(), "axiom.save", "save"));
+        widgets.push(host_button(LOAD.into(), "axiom.load", "load"));
+        widgets.push(text_widget(
+            PAUSED,
+            TextBinding::Variable { id: PAUSED.into() },
+        ));
+        // Save / load read as `bound_ui::chrome` gives them: the catalog's text, else the
+        // built-in one.
+        if doc.catalogs.is_empty() {
+            doc.catalogs.insert(doc.locale.clone(), BTreeMap::new());
+        }
+        for catalog in doc.catalogs.values_mut() {
+            for (key, default) in [("axiom.save", "SAVE / 存檔"), ("axiom.load", "LOAD / 讀檔")]
+            {
+                catalog
+                    .entry(key.to_owned())
+                    .or_insert_with(|| default.to_owned());
+            }
+        }
+        if doc.regions.values().any(|r| *r == Region::TopRight) {
+            // The document has a top-right region: the controls join it, first.
+            for w in &widgets {
+                doc.regions.insert(w.id().to_owned(), Region::TopRight);
+            }
+            doc.widgets.splice(0..0, widgets);
+        } else {
+            let mut session = panel(SESSION, Region::TopRight, [-14.0, 14.0]);
+            session.layout = adapter::PanelLayout::Row;
+            session.gap = Some(6.0);
+            session.style = Some(BACKDROP.into());
+            session.children = widgets.iter().map(|w| w.id().to_owned()).collect();
+            uses_backdrop = true;
+            doc.panels.push(session);
+            doc.widgets.extend(widgets);
+        }
+    }
+    let authored_prompt = g
+        .compiled
+        .widgets
+        .iter()
+        .any(|w| matches!(w, BoundWidget::Text(_, BoundText::Prompt, _)));
+    let prompt = (!authored_prompt).then(|| {
+        doc.widgets
+            .push(text_widget(PROMPT, TextBinding::Prompt {}));
+        let mut prompt = panel(PROMPT_PANEL, Region::Center, [0.0, 110.0]);
+        prompt.children = vec![PROMPT.into()];
+        match doc.theme.as_ref().and_then(|t| t.prompt.clone()) {
+            Some(themed) => {
+                if let Some(class) = themed.class {
+                    doc.classes.insert(PROMPT.into(), class);
+                }
+                prompt.style = themed.style;
+            }
+            None => {
+                doc.styles.insert(PROMPT.into(), TextStyle::Value);
+                prompt.style = Some(BACKDROP.into());
+                uses_backdrop = true;
+            }
+        }
+        prompt
+    });
+    if let Some(core) = core {
+        doc.widgets.push(text_widget(
+            FAULT,
+            TextBinding::Variable { id: FAULT.into() },
+        ));
+        doc.styles.insert(FAULT.into(), TextStyle::Banner);
+        // The egui HUD shows the last output line in its bottom document panel only.
+        let placed = |w: &BoundWidget| {
+            core.regions
+                .contains_key(axiom_core::gameplay::bound_widget_id(w))
+                || crate::bound_ui::in_panel(core, w)
+        };
+        let bottom = (core.regions.is_empty() && core.panels.is_empty())
+            || g.compiled.widgets.iter().any(|w| !placed(w));
+        if bottom {
+            doc.widgets.push(text_widget(
+                OUTPUT,
+                TextBinding::Variable { id: OUTPUT.into() },
+            ));
+            doc.styles.insert(OUTPUT.into(), TextStyle::Muted);
+        }
+    }
+    if uses_backdrop {
+        doc.theme
+            .get_or_insert_with(Default::default)
+            .panel
+            .insert(BACKDROP.into(), backdrop());
+    }
+    prompt
+}
+
+/// What the HUD shows besides the gameplay state, from the host.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HudInput<'a> {
+    /// The game runs and the console is closed: buttons, choices and sliders can be used.
+    pub live: bool,
+    /// The game runs (otherwise the session controls say it is paused).
+    pub playing: bool,
+    /// The shipped player: no developer label in the session controls.
+    pub player: bool,
+    /// The host's last output line.
+    pub output: Option<&'a str>,
+}
+
+/// A keyboard move of the focus among the buttons of an open modal page (`bound_ui::draw`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nav {
+    Next,
+    Prev,
+    Activate,
+}
+
+/// The GPU side, made on the device and for the format of the target it draws on.
+struct Gpu {
+    device: wgpu::Device,
+    format: wgpu::TextureFormat,
+    renderer: AxiomWgpuRenderer,
+    /// Images of the document on this renderer.
+    uploaded: Vec<ResourceHandle>,
+}
+
+/// What a target does when used.
+#[derive(Clone, Debug)]
+enum Run {
+    Command(RuntimeCommand),
+    Save,
+    Load,
+    /// Dragging sets a draft; the release sends one `slide` when it differs from `committed`.
+    Slide {
+        slider: Box<BoundSlider>,
+        committed: f64,
+    },
+}
+
+impl Run {
+    fn action(&self) -> Option<Action> {
+        match self {
+            Run::Command(c) => Some(Action::Gameplay(c.clone())),
+            Run::Save => Some(Action::Save),
+            Run::Load => Some(Action::Load),
+            Run::Slide { .. } => None,
+        }
+    }
+}
+
+/// A button, choice or slider of the drawn HUD, in logical window coordinates.
+struct Target {
+    /// `button/<id>`, `choice/<id>` or `slider/<id>`: a click is a press and a release on the
+    /// same target.
+    key: String,
+    rect: [f32; 4],
+    /// What using it does; none while it cannot be used (the game is paused, the console is
+    /// open, its condition is false, or a modal page above it is open).
+    run: Option<Run>,
+    /// A usable button of the top modal page: the keyboard can focus it.
+    focusable: bool,
+}
+
+/// A slider being dragged.
+struct Drag {
+    rect: [f32; 4],
+    slider: Box<BoundSlider>,
+    committed: f64,
+    value: f64,
+}
+
+impl Drag {
+    /// The value under logical `x` on the slider's track (its full width, as the adapter draws
+    /// it), snapped like a `slide` command.
+    fn at(&self, x: f32) -> f64 {
+        let s = &self.slider;
+        let frac = ((x - self.rect[0]) / self.rect[2].max(1.0)).clamp(0.0, 1.0) as f64;
+        s.snap(s.min + frac * (s.max - s.min))
+            .unwrap_or(self.committed)
+    }
+}
+
+fn contains(r: &[f32; 4], x: f32, y: f32) -> bool {
+    x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]
+}
+
+/// Rectangles of the choice buttons inside the `Choices` widget at `rect`, as the adapter
+/// splits it (`lowering.rs`, the `Widget::Choices` arm of `draw_widget`): the observation
+/// has only the widget's rectangle (GAPS G-28).
+fn choice_rects(rect: [f32; 4], n: usize, scale: f32) -> impl Iterator<Item = [f32; 4]> {
+    let gap = 6.0 * scale;
+    let rows = n.max(1) as f32;
+    let height = ((rect[3] - gap * (rows - 1.0)) / rows).max(28.0 * scale);
+    (0..n).map(move |i| {
+        [
+            rect[0],
+            rect[1] + i as f32 * (height + gap),
+            rect[2],
+            height,
+        ]
+    })
+}
+
+/// Whether `panel` (or the widget it holds) belongs to `page`: its root panel is one of the
+/// page's. Parents come from the observation; a cycle there ends the walk.
+fn on_page<'a>(
+    observation: &'a adapter::LayoutObservation,
+    page: &axiom_core::ui_theme::UiPage,
+    mut panel: Option<&'a str>,
+) -> bool {
+    for _ in 0..=observation.panels.len() {
+        let Some(id) = panel else { return false };
+        if page.panels.iter().any(|p| p == id) {
+            return true;
+        }
+        panel = observation
+            .panels
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.parent.as_deref());
+    }
+    false
+}
+
+/// A `ui.document` HUD drawn by Axiom UI. It takes the presses that land on it the way
+/// [`crate::ui_host::UiHost`] does: the release of a taken press is taken wherever it lands, the
+/// release of any other press never is, and moves are never taken.
+pub struct ContentHud {
+    /// The compiled gameplay `doc` was converted from, and how many of its content fonts and
+    /// images were ready then (they are read off the main thread and can arrive later).
+    source: Option<(Arc<CompiledGameplay>, usize, usize)>,
+    doc: Option<adapter::UiDocument>,
+    /// The default prompt's panel, added to `doc` only to lower it while a prompt is shown.
+    prompt_panel: Option<adapter::UiPanel>,
+    snapshot: adapter::UiRuntimeSnapshot,
+    /// Logical window size the list was lowered for, and window pixels per logical unit.
+    viewport: [f32; 2],
+    scale: f32,
+    list: Option<DisplayList>,
+    /// The last command of `list` is the focus ring.
+    ring: bool,
+    observation: Option<adapter::LayoutObservation>,
+    fonts: FontSystem,
+    /// Content font files already in `fonts`.
+    font_paths: Vec<String>,
+    /// The document's images by ID with their handles, and the generation of those handles
+    /// (one per conversion, so a handle of an older content never names a newer image).
+    textures: BTreeMap<String, adapter::UploadedTextureInfo>,
+    images: Vec<(ResourceHandle, Arc<PreparedImage>)>,
+    generation: u32,
+    gpu: Option<Gpu>,
+    /// Buttons, choices and sliders of the last lowering, and whether they were built for a
+    /// running game.
+    targets: Vec<Target>,
+    targets_live: bool,
+    /// Rectangles a press is taken on (panels, regions and widgets), logical coordinates.
+    areas: Vec<[f32; 4]>,
+    /// A modal page is open: its scrim covers the window, so every press is the HUD's.
+    modal: bool,
+    /// Key of the keyboard-focused button of the top modal page.
+    focus: Option<String>,
+    /// The list has been drawn: before that nothing is visible, so no press is taken.
+    drawn: bool,
+    /// The release that comes next belongs to the HUD (its press was taken).
+    owns_release: bool,
+    /// Key of the target the taken press landed on, until it is released or cancelled.
+    pressed: Option<String>,
+    /// The slider the taken press landed on, until it is released or cancelled.
+    drag: Option<Drag>,
+}
+
+impl ContentHud {
+    pub fn new() -> Self {
+        Self {
+            source: None,
+            doc: None,
+            prompt_panel: None,
+            snapshot: adapter::UiRuntimeSnapshot::default(),
+            viewport: [0.0; 2],
+            scale: 1.0,
+            list: None,
+            ring: false,
+            observation: None,
+            fonts: FontSystem::with_system_defaults(),
+            font_paths: Vec::new(),
+            textures: BTreeMap::new(),
+            images: Vec::new(),
+            generation: 0,
+            gpu: None,
+            targets: Vec::new(),
+            targets_live: false,
+            areas: Vec::new(),
+            modal: false,
+            focus: None,
+            drawn: false,
+            owns_release: false,
+            pressed: None,
+            drag: None,
+        }
+    }
+
+    /// Brings the display list and the targets up to date with `g` for a window of `width` ×
+    /// `height` physical pixels at `scale`. Without gameplay nothing is drawn or taken; without
+    /// a document only the default prompt is drawn.
+    pub fn prepare(
+        &mut self,
+        g: Option<&Gameplay>,
+        width: u32,
+        height: u32,
+        scale: f32,
+        input: HudInput,
+    ) -> Result<()> {
+        let Some(g) = g else {
+            self.source = None;
+            self.doc = None;
+            self.prompt_panel = None;
+            self.list = None;
+            self.ring = false;
+            self.observation = None;
+            self.targets.clear();
+            self.areas.clear();
+            self.modal = false;
+            self.focus = None;
+            self.drawn = false;
+            self.drag = None;
+            return Ok(());
+        };
+        let current = self.source.as_ref().is_some_and(|(c, fonts, images)| {
+            Arc::ptr_eq(c, &g.compiled) && *fonts == g.fonts.len() && *images == g.images.len()
+        });
+        if !current {
+            let mut doc = self.convert(g)?;
+            self.prompt_panel = add_extras(&mut doc, g, g.compiled.ui.is_some());
+            self.doc = Some(doc);
+            self.source = Some((g.compiled.clone(), g.fonts.len(), g.images.len()));
+            self.list = None;
+            self.drag = None;
+        }
+        let window = UiViewport::full(width, height, scale);
+        self.scale = window.scale_factor;
+        let viewport = window.logical_size;
+        let mut snapshot = snapshot(g, self.doc.as_ref().unwrap());
+        let text = |s: String| adapter::Scalar::Text(s);
+        let extras = [
+            (
+                DEV,
+                if input.player {
+                    String::new()
+                } else {
+                    "AXIOM / NARRATIVE".into()
+                },
+            ),
+            (
+                PAUSED,
+                if input.playing {
+                    String::new()
+                } else {
+                    crate::bound_ui::chrome(g, "axiom.paused", "PAUSED / 按 RUN 繼續")
+                },
+            ),
+            (
+                FAULT,
+                g.fault.as_ref().map(|f| f.to_string()).unwrap_or_default(),
+            ),
+            (OUTPUT, input.output.unwrap_or_default().to_owned()),
+        ];
+        for (id, value) in extras {
+            snapshot.variables.insert(id.to_owned(), text(value));
+        }
+        if let Some(drag) = &self.drag {
+            snapshot
+                .slider_values
+                .insert(drag.slider.id.clone(), drag.value);
+        }
+        if self.list.is_some() && snapshot == self.snapshot && viewport == self.viewport {
+            if input.live != self.targets_live {
+                self.build_targets(g, input.live);
+            }
+            return Ok(());
+        }
+        let doc = self.doc.as_mut().unwrap();
+        let prompted = snapshot.prompt.is_some() && self.prompt_panel.is_some();
+        if prompted {
+            doc.panels.push(self.prompt_panel.clone().unwrap());
+        }
+        let lowered = adapter::lower_to_display_list(doc, &snapshot, viewport, &self.textures)
+            .context("lower ui.document");
+        if prompted {
+            doc.panels.pop();
+        }
+        let (list, observation) = lowered?;
+        self.snapshot = snapshot;
+        self.viewport = viewport;
+        self.list = Some(list);
+        self.ring = false;
+        self.observation = Some(observation);
+        self.build_targets(g, input.live);
+        Ok(())
+    }
+
+    /// The targets of the last lowering with what using each does, under the rules of the
+    /// egui HUD (`bound_ui.rs`): buttons, choices and sliders do nothing while the game is
+    /// paused or the console is open, and under an open modal page only that page's buttons
+    /// can be used (its scrim covers the rest).
+    fn build_targets(&mut self, g: &Gameplay, live: bool) {
+        self.targets.clear();
+        self.areas.clear();
+        self.targets_live = live;
+        let Some(observation) = &self.observation else {
+            return;
+        };
+        let top = g.compiled.ui.as_ref().and_then(|doc| {
+            g.pages
+                .iter()
+                .rev()
+                .find_map(|open| doc.pages.get(open).filter(|page| page.modal))
+        });
+        self.modal = top.is_some();
+        let on_top = |panel: Option<&str>| top.is_none_or(|top| on_page(observation, top, panel));
+        let node = g.node.map(|n| &g.compiled.nodes[n]);
+        for w in &observation.widgets {
+            let usable = on_top(w.panel.as_deref());
+            if let Some(rest) = w.id.strip_prefix(EXTRA) {
+                // The session controls work while paused, as the egui HUD's do.
+                let run = match rest {
+                    "save" => Some(Run::Save),
+                    "load" => Some(Run::Load),
+                    _ => rest.strip_prefix("locale.").map(|locale| {
+                        Run::Command(RuntimeCommand::Locale {
+                            locale: locale.to_owned(),
+                        })
+                    }),
+                };
+                if let Some(run) = run {
+                    self.targets.push(Target {
+                        key: format!("button/{}", w.id),
+                        rect: w.rect,
+                        run: usable.then_some(run),
+                        focusable: false,
+                    });
+                }
+                continue;
+            }
+            let Some(widget) = g
+                .compiled
+                .widgets
+                .iter()
+                .find(|b| axiom_core::gameplay::bound_widget_id(b) == w.id)
+            else {
+                continue;
+            };
+            match widget {
+                BoundWidget::Button(id, _, command, when) => {
+                    let run =
+                        (live && usable && g.test(when)).then(|| Run::Command(command.clone()));
+                    self.targets.push(Target {
+                        key: format!("button/{id}"),
+                        rect: w.rect,
+                        focusable: top.is_some() && run.is_some(),
+                        run,
+                    });
+                }
+                BoundWidget::Choices(_) => {
+                    let choices = g.choices();
+                    let rects = choice_rects(w.rect, choices.len(), observation.scale);
+                    for (choice, rect) in choices.into_iter().zip(rects) {
+                        self.targets.push(Target {
+                            key: format!("choice/{}", choice.id),
+                            rect,
+                            run: node.filter(|_| live && usable).map(|n| {
+                                Run::Command(RuntimeCommand::Choose {
+                                    node: n.id.clone(),
+                                    choice: choice.id.clone(),
+                                })
+                            }),
+                            focusable: false,
+                        });
+                    }
+                }
+                BoundWidget::Slider(s) => self.targets.push(Target {
+                    key: format!("slider/{}", s.id),
+                    rect: w.rect,
+                    run: (live && usable && g.test(&s.when)).then(|| Run::Slide {
+                        slider: s.clone(),
+                        committed: g.slider_value(s),
+                    }),
+                    focusable: false,
+                }),
+                _ => {}
+            }
+        }
+        // The default prompt is not interactive (the egui HUD's is not either): presses on
+        // it go on to the game.
+        let shown = |id: &str| id != PROMPT_PANEL && id != PROMPT;
+        let rects = observation
+            .regions
+            .iter()
+            .map(|r| r.rect)
+            .chain(
+                observation
+                    .panels
+                    .iter()
+                    .filter(|p| shown(&p.id))
+                    .map(|p| p.rect),
+            )
+            .chain(
+                observation
+                    .widgets
+                    .iter()
+                    .filter(|w| shown(&w.id))
+                    .map(|w| w.rect),
+            );
+        self.areas.extend(rects);
+        // Focus stays on its button while that can be focused, else moves to the first.
+        let focusables = || self.targets.iter().filter(|t| t.focusable);
+        let kept = self
+            .focus
+            .take()
+            .filter(|key| focusables().any(|t| &t.key == key));
+        self.focus = kept.or_else(|| focusables().next().map(|t| t.key.clone()));
+        self.place_ring();
+    }
+
+    /// Draws the focus ring around the focused button (replacing the last one).
+    fn place_ring(&mut self) {
+        let Some(list) = &mut self.list else {
+            return;
+        };
+        if std::mem::take(&mut self.ring) {
+            list.commands.pop();
+        }
+        let rect = self
+            .focus
+            .as_ref()
+            .and_then(|key| self.targets.iter().find(|t| &t.key == key))
+            .map(|t| t.rect);
+        if let Some([x, y, w, h]) = rect {
+            let scale = self.observation.as_ref().map_or(1.0, |o| o.scale);
+            let pad = 2.0 * scale;
+            list.commands.push(DisplayCmd::DrawGeometry {
+                shape: Shape::Rect {
+                    x: x - pad,
+                    y: y - pad,
+                    w: w + pad * 2.0,
+                    h: h + pad * 2.0,
+                    radius: 4.0 * scale,
+                },
+                fill: None,
+                stroke: Some(StrokeStyle {
+                    color: FOCUS,
+                    width: 2.0 * scale,
+                }),
+                shadow: None,
+                antialias: true,
+            });
+            self.ring = true;
+        }
+    }
+
+    /// A key while a modal page is open: moves the focus among its usable buttons (wrapping)
+    /// or runs the focused one. Without a modal page nothing happens.
+    pub fn key(&mut self, nav: Nav) -> Option<Action> {
+        if !self.modal || !self.drawn {
+            return None;
+        }
+        let focusables: Vec<usize> = (0..self.targets.len())
+            .filter(|&i| self.targets[i].focusable)
+            .collect();
+        let at = self
+            .focus
+            .as_ref()
+            .and_then(|key| focusables.iter().position(|&i| &self.targets[i].key == key));
+        let n = focusables.len() as i32;
+        match (nav, at) {
+            (_, None) if n == 0 => None,
+            (Nav::Activate, Some(at)) => self.targets[focusables[at]]
+                .run
+                .as_ref()
+                .and_then(Run::action),
+            (Nav::Activate, None) => None,
+            (_, at) => {
+                let step = if nav == Nav::Next { 1 } else { -1 };
+                let next = at.map_or(0, |at| (at as i32 + step).rem_euclid(n) as usize);
+                self.focus = Some(self.targets[focusables[next]].key.clone());
+                self.place_ring();
+                None
+            }
+        }
+    }
+
+    /// Whether a press at `(x, y)` physical window pixels lands on the drawn HUD.
+    pub fn claims(&self, x: f32, y: f32) -> bool {
+        if !self.drawn || self.list.is_none() {
+            return false;
+        }
+        let (x, y) = (x / self.scale, y / self.scale);
+        self.modal || self.areas.iter().any(|r| contains(r, x, y))
+    }
+
+    fn target_at(&self, x: f32, y: f32) -> Option<&Target> {
+        let (x, y) = (x / self.scale, y / self.scale);
+        // Later targets are drawn over earlier ones.
+        self.targets.iter().rev().find(|t| contains(&t.rect, x, y))
+    }
+
+    /// Routes one pointer event at `(x, y)` physical window pixels: whether the HUD took it
+    /// (nothing else may see it then), and the action of a completed click or drag. Moves are
+    /// never taken; one moves the slider being dragged.
+    pub fn pointer(&mut self, kind: Pointer, x: f32, y: f32) -> (bool, Option<Action>) {
+        match kind {
+            Pointer::Move => {
+                if let Some(drag) = &mut self.drag {
+                    drag.value = drag.at(x / self.scale);
+                }
+                (false, None)
+            }
+            Pointer::Down => {
+                let take = self.claims(x, y);
+                self.owns_release = take;
+                self.pressed = None;
+                self.drag = None;
+                let target = self.target_at(x, y).filter(|_| take);
+                match target.map(|t| (&t.run, t)) {
+                    Some((Some(Run::Slide { slider, committed }), t)) => {
+                        let mut drag = Drag {
+                            rect: t.rect,
+                            slider: slider.clone(),
+                            committed: *committed,
+                            value: *committed,
+                        };
+                        drag.value = drag.at(x / self.scale);
+                        self.drag = Some(drag);
+                    }
+                    Some((_, t)) => self.pressed = Some(t.key.clone()),
+                    None => {}
+                }
+                (take, None)
+            }
+            Pointer::Up => {
+                let take = std::mem::take(&mut self.owns_release);
+                let pressed = self.pressed.take();
+                if let Some(drag) = self.drag.take() {
+                    let slide = (take && drag.value != drag.committed).then(|| {
+                        Action::Gameplay(RuntimeCommand::Slide {
+                            widget: drag.slider.id.clone(),
+                            value: drag.value,
+                        })
+                    });
+                    return (take, slide);
+                }
+                let action = pressed
+                    .and_then(|key| self.target_at(x, y).filter(|t| t.key == key))
+                    .and_then(|t| t.run.as_ref())
+                    .and_then(Run::action);
+                (take, action.filter(|_| take))
+            }
+        }
+    }
+
+    /// A press that egui, the game or the readout got instead: the next release is not the
+    /// HUD's.
+    pub fn yield_press(&mut self) {
+        self.owns_release = false;
+        self.pressed = None;
+        self.drag = None;
+    }
+
+    /// Drops a pending click or drag without running it (focus lost, pointer captured, cursor
+    /// left the window). The release that follows, if any, is still taken.
+    pub fn cancel(&mut self) {
+        self.pressed = None;
+        self.drag = None;
+    }
+
+    /// The document of `g` in the adapter's schema (an empty one without a document), its
+    /// theme fonts named by the family the font files declare: Axiom UI looks fonts up by that
+    /// name, not by the document's font ID (GAPS G-22). A font that is not ready yet keeps its
+    /// ID (drawn with the default font). Gives the document's prepared images new handles.
+    fn convert(&mut self, g: &Gameplay) -> Result<adapter::UiDocument> {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.textures.clear();
+        self.images.clear();
+        let Some(core) = &g.compiled.ui else {
+            let empty = serde_json::json!({
+                "session_controls": false, "locale": "en", "catalogs": {}, "widgets": []
+            });
+            return serde_json::from_value(empty).context("empty ui.document");
+        };
+        let mut doc = core.clone();
+        let mut families = BTreeMap::new();
+        for (id, font) in &g.fonts {
+            let Some(family) = font_family(&font.bytes) else {
+                continue;
+            };
+            if !self.font_paths.contains(&font.path) {
+                self.fonts
+                    .load_font_bytes(&family, font.bytes.to_vec())
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| format!("load font {}", font.path))?;
+                self.font_paths.push(font.path.clone());
+            }
+            families.insert(id.clone(), family);
+        }
+        if let Some(theme) = &mut doc.theme {
+            let fonts = theme
+                .text
+                .values_mut()
+                .map(|c| &mut c.font)
+                .chain(theme.button.values_mut().map(|c| &mut c.font));
+            for font in fonts {
+                if let Some(family) = font.as_ref().and_then(|id| families.get(id)) {
+                    *font = Some(family.clone());
+                }
+            }
+        }
+        for (i, (id, image)) in g.images.iter().enumerate() {
+            let handle = ResourceHandle::new(i as u32 + 1, self.generation);
+            let [w, h] = image.image.size;
+            self.textures.insert(
+                id.clone(),
+                adapter::UploadedTextureInfo {
+                    handle,
+                    width: w as f32,
+                    height: h as f32,
+                },
+            );
+            self.images.push((handle, image.clone()));
+        }
+        adapter_document(&doc)
+    }
+
+    /// The layout of the last lowering, in logical window coordinates.
+    pub fn observation(&self) -> Option<&adapter::LayoutObservation> {
+        self.observation.as_ref()
+    }
+
+    /// `observe`'s `ui_layout` (plan M3): the last layout of the document's own panels and
+    /// widgets in window pixels, as the egui HUD reported it; none unless the document placed a
+    /// panel.
+    pub fn ui_layout(&self) -> Option<serde_json::Value> {
+        let mut observation = self.observation.clone()?;
+        observation.panels.retain(|p| !p.id.starts_with(EXTRA));
+        observation.widgets.retain(|w| !w.id.starts_with(EXTRA));
+        if observation.panels.is_empty() {
+            return None;
+        }
+        let px = |v: &mut f32| *v = (*v * self.scale * 10.0).round() / 10.0;
+        observation.screen.iter_mut().for_each(px);
+        let rects = observation
+            .regions
+            .iter_mut()
+            .map(|r| &mut r.rect)
+            .chain(observation.panels.iter_mut().map(|p| &mut p.rect))
+            .chain(observation.widgets.iter_mut().map(|w| &mut w.rect));
+        for rect in rects {
+            rect.iter_mut().for_each(px);
+        }
+        for d in &mut observation.diagnostics {
+            if let adapter::UiLayoutDiagnostic::UiOffscreen { rect, .. } = d {
+                rect.iter_mut().for_each(px);
+            }
+        }
+        serde_json::to_value(observation).ok()
+    }
+
+    /// Draws the HUD over `target` (a finished frame), compositing over what is there. A
+    /// target the overlay cannot draw on is refused ([`crate::ui_host::check_target`]).
+    /// Submits its own command buffer (Axiom UI GAPS G-1).
+    pub fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::Texture,
+        scale: f32,
+    ) -> Result<u32> {
+        let Some(list) = &self.list else {
+            return Ok(0);
+        };
+        crate::ui_host::check_target(target)?;
+        let format = target.format();
+        // The renderer's resources belong to one device and format; another one gets a new
+        // renderer (this HUD owns its renderer, unlike a session: GAPS G-18).
+        if !self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| &gpu.device == device && gpu.format == format)
+        {
+            self.gpu = Some(Gpu {
+                device: device.clone(),
+                format,
+                renderer: AxiomWgpuRenderer::new(device, queue, format),
+                uploaded: Vec::new(),
+            });
+        }
+        let gpu = self.gpu.as_mut().unwrap();
+        // Images of an older content are released; new ones are uploaded once.
+        let images = &self.images;
+        gpu.uploaded.retain(|handle| {
+            let keep = images.iter().any(|(h, _)| h == handle);
+            if !keep {
+                gpu.renderer.release_texture(*handle);
+            }
+            keep
+        });
+        for (handle, image) in images {
+            if gpu.uploaded.contains(handle) {
+                continue;
+            }
+            let [w, h] = image.image.size;
+            // Axiom UI draws images with straight alpha; egui keeps them premultiplied.
+            let rgba: Vec<u8> = image
+                .image
+                .pixels
+                .iter()
+                .flat_map(|c| c.to_srgba_unmultiplied())
+                .collect();
+            gpu.renderer
+                .upload_rgba_texture(device, queue, *handle, w as u32, h as u32, &rgba);
+            gpu.uploaded.push(*handle);
+        }
+        let viewport = UiViewport::full(target.width(), target.height(), scale);
+        let stats = gpu
+            .renderer
+            .render_to_texture(device, queue, target, viewport, list, &self.fonts, None)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .context("draw ui.document")?;
+        self.drawn = true;
+        Ok(stats.draw_calls)
+    }
+}
+
+impl Default for ContentHud {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::{ActionMap, WorldRuntime};
+
+    fn pack(name: &str) -> WorldRuntime {
+        let world = axiom_core::ContentPackage::load(
+            format!("{}/../../content/{name}", env!("CARGO_MANIFEST_DIR")),
+            &crate::installed_registry().authoring,
+        )
+        .unwrap()
+        .world;
+        let mut r = WorldRuntime::new(world, 1, crate::installed_registry()).unwrap();
+        r.step(&ActionMap::default());
+        r
+    }
+
+    fn input(live: bool) -> HudInput<'static> {
+        HudInput {
+            live,
+            playing: live,
+            player: false,
+            output: None,
+        }
+    }
+
+    /// The HUD of `r` laid out for a 1280 × 720 window at scale 1, treated as drawn.
+    fn hud(r: &WorldRuntime, live: bool) -> ContentHud {
+        let mut hud = ContentHud::new();
+        hud.prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(live))
+            .unwrap();
+        hud.drawn = true;
+        hud
+    }
+
+    fn centre(hud: &ContentHud, key: &str) -> (f32, f32) {
+        let t = hud
+            .targets
+            .iter()
+            .find(|t| t.key == key)
+            .unwrap_or_else(|| panic!("no target {key}"));
+        (t.rect[0] + t.rect[2] / 2.0, t.rect[1] + t.rect[3] / 2.0)
+    }
+
+    /// Press and release at `at` and `to`: (press taken, release taken, command run).
+    fn click(
+        hud: &mut ContentHud,
+        at: (f32, f32),
+        to: (f32, f32),
+    ) -> (bool, bool, Option<RuntimeCommand>) {
+        let (down, none) = hud.pointer(Pointer::Down, at.0, at.1);
+        assert!(none.is_none(), "a press runs nothing");
+        let (up, action) = hud.pointer(Pointer::Up, to.0, to.1);
+        let command = action.map(|a| match a {
+            Action::Gameplay(c) => c,
+            _ => panic!("the HUD only runs gameplay commands"),
+        });
+        (down, up, command)
+    }
+
+    /// A click on each ADV choice runs the `choose` command the egui HUD runs for it; paused,
+    /// the same click is taken but runs nothing; a press that moves to another choice before
+    /// its release runs nothing; a press beside the HUD is not taken.
+    #[test]
+    fn clicks_on_the_adv_choices_run_their_choose_command() {
+        let mut r = pack("adv");
+        let (node, choices) = {
+            let g = r.state().gameplay.as_ref().unwrap();
+            let node = g.compiled.nodes[g.node.unwrap()].id.clone();
+            let ids: Vec<String> = g.choices().iter().map(|c| c.id.clone()).collect();
+            (node, ids)
+        };
+        assert!(choices.len() >= 2, "the ADV start offers two choices");
+        let mut paused = hud(&r, false);
+        let at = centre(&paused, &format!("choice/{}", choices[0]));
+        assert_eq!(click(&mut paused, at, at), (true, true, None));
+
+        let mut h = hud(&r, true);
+        for id in &choices {
+            let at = centre(&h, &format!("choice/{id}"));
+            let expected = RuntimeCommand::Choose {
+                node: node.clone(),
+                choice: id.clone(),
+            };
+            assert_eq!(click(&mut h, at, at), (true, true, Some(expected)));
+        }
+        let first = centre(&h, &format!("choice/{}", choices[0]));
+        let second = centre(&h, &format!("choice/{}", choices[1]));
+        assert_eq!(click(&mut h, first, second), (true, true, None));
+        assert_eq!(click(&mut h, (2.0, 2.0), first), (false, false, None));
+
+        // Not drawn yet: nothing is visible, nothing is taken.
+        h.drawn = false;
+        assert_eq!(click(&mut h, first, first), (false, false, None));
+
+        // The chosen command moves the story on; the next lowering offers the next node.
+        r.command(&RuntimeCommand::Choose {
+            node,
+            choice: choices[0].clone(),
+        })
+        .unwrap();
+        h.prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(true))
+            .unwrap();
+        assert!(
+            !h.targets
+                .iter()
+                .any(|t| t.key == format!("choice/{}", choices[0])),
+            "the first node's choices are gone"
+        );
+    }
+
+    /// The choice rectangles the HUD computes (GAPS G-28) are the button backgrounds the adapter
+    /// draws for the choices, and hold their labels, at scale 1 and 2.
+    #[test]
+    fn choice_targets_are_the_drawn_choice_buttons() {
+        let r = pack("adv");
+        let g = r.state().gameplay.as_ref().unwrap();
+        for scale in [1.0, 2.0] {
+            let mut h = ContentHud::new();
+            h.prepare(Some(g), 1280, 720, scale, input(true)).unwrap();
+            let list = h.list.as_ref().unwrap();
+            let backgrounds: Vec<[f32; 4]> = list
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    axiom_ui::DisplayCmd::DrawGeometry {
+                        shape: axiom_ui::Shape::Rect { x, y, w, h, .. },
+                        ..
+                    } => Some([*x, *y, *w, *h]),
+                    _ => None,
+                })
+                .collect();
+            let choices = g.choices();
+            assert!(choices.len() >= 2);
+            for choice in choices {
+                let label = g.text(&choice.text);
+                let t = h
+                    .targets
+                    .iter()
+                    .find(|t| t.key == format!("choice/{}", choice.id))
+                    .unwrap();
+                // The observation rounds to tenths of a pixel.
+                let same = |b: &[f32; 4]| (0..4).all(|i| (b[i] - t.rect[i]).abs() <= 0.1);
+                assert!(
+                    backgrounds.iter().any(same),
+                    "no button drawn at {:?} (scale {scale})",
+                    t.rect
+                );
+                let (x, y) = list
+                    .commands
+                    .iter()
+                    .find_map(|c| match c {
+                        axiom_ui::DisplayCmd::DrawGlyphRun { text, x, y, .. } if *text == label => {
+                            Some((*x, *y))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("label {label} not drawn"));
+                assert!(
+                    contains(&t.rect, x, y),
+                    "{label} at {x},{y} outside {:?}",
+                    t.rect
+                );
+            }
+        }
+    }
+
+    /// Under an open modal page every press is the HUD's, and only the page's buttons run.
+    #[test]
+    fn under_a_modal_page_only_its_buttons_run() {
+        let mut r = pack("axiom-town");
+        r.command(&RuntimeCommand::Open {
+            page: "pause".into(),
+        })
+        .unwrap();
+        let mut h = hud(&r, true);
+        assert!(
+            h.claims(2.0, 2.0),
+            "the scrim takes presses outside the page"
+        );
+        let doc = r
+            .state()
+            .gameplay
+            .as_ref()
+            .unwrap()
+            .compiled
+            .ui
+            .clone()
+            .unwrap();
+        let page = &doc.pages["pause"];
+        let observation = h.observation.clone().unwrap();
+        let mut on_page_buttons = 0;
+        for t in &h.targets {
+            let id = t
+                .key
+                .trim_start_matches("button/")
+                .trim_start_matches("choice/");
+            let panel = observation
+                .widgets
+                .iter()
+                .find(|w| w.id == id)
+                .and_then(|w| w.panel.as_deref());
+            let inside = t.key.starts_with("button/") && on_page(&observation, page, panel);
+            assert_eq!(t.run.is_some(), inside, "{}", t.key);
+            on_page_buttons += usize::from(inside);
+        }
+        assert!(on_page_buttons >= 2, "the pause page has buttons");
+        let resume = centre(&h, "button/pause_resume");
+        let (down, up, command) = click(&mut h, resume, resume);
+        assert!(down && up && command.is_some(), "pause_resume runs");
+    }
+
+    /// Press and release at `at` and `to`: (press taken, release taken, action run).
+    fn click_action(
+        hud: &mut ContentHud,
+        at: (f32, f32),
+        to: (f32, f32),
+    ) -> (bool, bool, Option<Action>) {
+        let (down, none) = hud.pointer(Pointer::Down, at.0, at.1);
+        assert!(none.is_none(), "a press runs nothing");
+        let (up, action) = hud.pointer(Pointer::Up, to.0, to.1);
+        (down, up, action)
+    }
+
+    fn glyphs(hud: &ContentHud) -> Vec<String> {
+        hud.list
+            .as_ref()
+            .unwrap()
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                axiom_ui::DisplayCmd::DrawGlyphRun { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `g` with `prompt` shown, and without its document when `document` is false.
+    fn prompted(g: &Gameplay, document: bool) -> Gameplay {
+        let mut g = g.clone();
+        g.prompt = Some(crate::gameplay::Prompt {
+            key: "E".into(),
+            text: "Open the gate".into(),
+        });
+        if !document {
+            let mut c = (*g.compiled).clone();
+            c.ui = None;
+            c.widgets.clear();
+            g.compiled = Arc::new(c);
+            g.images.clear();
+            g.fonts.clear();
+        }
+        g
+    }
+
+    /// Dragging a settings slider moves its knob with the pointer and sends one `slide` on the
+    /// release, snapped to its step, wherever the release lands; a release at the committed
+    /// value, a cancelled drag and a drag while paused send nothing.
+    #[test]
+    fn dragging_a_slider_sends_one_slide_on_release() {
+        let mut r = pack("axiom-town");
+        r.command(&RuntimeCommand::Open {
+            page: "settings".into(),
+        })
+        .unwrap();
+        let g = r.state().gameplay.as_ref().unwrap();
+        let slider = g
+            .compiled
+            .widgets
+            .iter()
+            .find_map(|w| match w {
+                BoundWidget::Slider(s) if s.id == "settings_master" => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let committed = g.slider_value(&slider);
+        let mut h = hud(&r, true);
+        let t = h
+            .targets
+            .iter()
+            .find(|t| t.key == "slider/settings_master")
+            .unwrap();
+        assert!(matches!(t.run, Some(Run::Slide { .. })), "usable");
+        let [x, y, w, height] = t.rect;
+        let mid = y + height / 2.0;
+        let along = |frac: f64| x + w * frac as f32;
+        let target = if committed > 0.5 { 0.25 } else { 0.75 };
+
+        let (down, _) = h.pointer(Pointer::Down, along(0.1), mid);
+        assert!(down);
+        assert!(matches!(
+            h.pointer(Pointer::Move, along(target), mid),
+            (false, None)
+        ));
+        h.prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(true))
+            .unwrap();
+        let expected = slider
+            .snap(slider.min + target * (slider.max - slider.min))
+            .unwrap();
+        assert_eq!(
+            h.snapshot.slider_values["settings_master"], expected,
+            "the knob shows the draft"
+        );
+        let (up, action) = h.pointer(Pointer::Up, 3.0, 3.0);
+        assert!(up, "the release of a taken press is taken anywhere");
+        match action {
+            Some(Action::Gameplay(RuntimeCommand::Slide { widget, value })) => {
+                assert_eq!((widget.as_str(), value), ("settings_master", expected));
+            }
+            _ => panic!("one slide on the release"),
+        }
+
+        // Released where it started: the committed value, nothing to send.
+        let frac = (committed - slider.min) / (slider.max - slider.min);
+        h.pointer(Pointer::Down, along(frac), mid);
+        assert!(h.pointer(Pointer::Up, along(frac), mid).1.is_none());
+        // Cancelled (focus lost) before the release.
+        h.pointer(Pointer::Down, along(0.1), mid);
+        h.pointer(Pointer::Move, along(target), mid);
+        h.cancel();
+        assert!(matches!(
+            h.pointer(Pointer::Up, along(target), mid),
+            (true, None)
+        ));
+
+        let mut paused = hud(&r, false);
+        paused.pointer(Pointer::Down, along(0.1), mid);
+        paused.pointer(Pointer::Move, along(target), mid);
+        assert!(matches!(
+            paused.pointer(Pointer::Up, along(target), mid),
+            (true, None)
+        ));
+    }
+
+    /// The session controls of a document that keeps them: locale buttons, save and load run
+    /// what the egui HUD's run, also while paused; the paused label shows only while paused and
+    /// the developer label never in the shipped player.
+    #[test]
+    fn session_controls_switch_locale_save_and_load() {
+        let r = pack("adv");
+        let g = r.state().gameplay.as_ref().unwrap();
+        let doc = g.compiled.ui.as_ref().unwrap();
+        assert!(doc.session_controls && doc.catalogs.len() >= 2);
+        let mut h = hud(&r, false);
+        let save = centre(&h, "button/axiom.hud.save");
+        assert!(matches!(
+            click_action(&mut h, save, save),
+            (true, true, Some(Action::Save))
+        ));
+        let load = centre(&h, "button/axiom.hud.load");
+        assert!(matches!(
+            click_action(&mut h, load, load),
+            (true, true, Some(Action::Load))
+        ));
+        for locale in doc.catalogs.keys() {
+            let at = centre(&h, &format!("button/axiom.hud.locale.{locale}"));
+            match click_action(&mut h, at, at) {
+                (true, true, Some(Action::Gameplay(RuntimeCommand::Locale { locale: l }))) => {
+                    assert_eq!(&l, locale)
+                }
+                _ => panic!("locale {locale}"),
+            }
+        }
+        let paused = crate::bound_ui::chrome(g, "axiom.paused", "PAUSED / 按 RUN 繼續");
+        let labels = glyphs(&h);
+        for text in [
+            crate::bound_ui::chrome(g, "axiom.save", "SAVE / 存檔"),
+            crate::bound_ui::chrome(g, "axiom.load", "LOAD / 讀檔"),
+            paused.clone(),
+            "AXIOM / NARRATIVE".into(),
+        ] {
+            assert!(labels.contains(&text), "{text} not drawn in {labels:?}");
+        }
+        let mut player = ContentHud::new();
+        player
+            .prepare(
+                Some(g),
+                1280,
+                720,
+                1.0,
+                HudInput {
+                    live: true,
+                    playing: true,
+                    player: true,
+                    output: Some("last line"),
+                },
+            )
+            .unwrap();
+        let labels = glyphs(&player);
+        assert!(!labels.contains(&paused) && !labels.iter().any(|l| l == "AXIOM / NARRATIVE"));
+        assert!(
+            labels.iter().any(|l| l == "last line"),
+            "the last output line"
+        );
+    }
+
+    /// Without an authored prompt widget the HUD shows the interaction prompt in its own panel,
+    /// also for content without a document; the prompt takes no press and is not part of
+    /// `ui_layout`, and its panel is gone with the prompt.
+    #[test]
+    fn the_default_prompt_shows_without_taking_presses() {
+        let r = pack("adv");
+        let base = r.state().gameplay.as_ref().unwrap();
+        for document in [true, false] {
+            let g = prompted(base, document);
+            let mut h = ContentHud::new();
+            h.prepare(Some(&g), 1280, 720, 1.0, input(true)).unwrap();
+            h.drawn = true;
+            let text = g.prompt_text(g.prompt.as_ref().unwrap());
+            assert!(glyphs(&h).contains(&text), "prompt drawn ({document})");
+            let rect = h.observation().unwrap().panel_rect(PROMPT_PANEL).unwrap();
+            let text_rect = h.observation().unwrap().widget_rect(PROMPT).unwrap();
+            assert!(
+                !h.areas.contains(&rect) && !h.areas.contains(&text_rect),
+                "the prompt is not interactive ({document})"
+            );
+            if !document {
+                // Nothing else is drawn: a press on the prompt goes on to the game.
+                let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+                assert!(!h.claims(x, y));
+                assert!(h.ui_layout().is_none());
+            }
+            let mut gone = g.clone();
+            gone.prompt = None;
+            h.prepare(Some(&gone), 1280, 720, 1.0, input(true)).unwrap();
+            assert!(!h.observation().unwrap().has_panel(PROMPT_PANEL));
+        }
+    }
+
+    /// Under a modal page the keys move the focus among its usable buttons, wrapping, and run
+    /// the focused one; the focus ring is drawn around it. Without a modal page keys do nothing.
+    #[test]
+    fn keys_move_the_focus_on_a_modal_page() {
+        let mut r = pack("axiom-town");
+        let mut free = hud(&r, true);
+        assert_eq!(free.focus, None);
+        assert!(free.key(Nav::Activate).is_none() && free.key(Nav::Next).is_none());
+
+        r.command(&RuntimeCommand::Open {
+            page: "pause".into(),
+        })
+        .unwrap();
+        let mut h = hud(&r, true);
+        let focusable: Vec<String> = h
+            .targets
+            .iter()
+            .filter(|t| t.focusable)
+            .map(|t| t.key.clone())
+            .collect();
+        assert!(focusable.len() >= 3, "{focusable:?}");
+        let ring = |h: &ContentHud| match h.list.as_ref().unwrap().commands.last() {
+            Some(axiom_ui::DisplayCmd::DrawGeometry {
+                shape: axiom_ui::Shape::Rect { x, y, w, h: rh, .. },
+                fill: None,
+                stroke: Some(_),
+                ..
+            }) => [*x, *y, *w, *rh],
+            _ => panic!("no focus ring"),
+        };
+        let rect =
+            |h: &ContentHud, key: &str| h.targets.iter().find(|t| t.key == key).unwrap().rect;
+        assert_eq!(h.focus.as_deref(), Some(focusable[0].as_str()));
+        let around = |r: [f32; 4], f: [f32; 4]| f[0] < r[0] && f[1] < r[1] && f[2] > r[2];
+        assert!(around(rect(&h, &focusable[0]), ring(&h)));
+        h.key(Nav::Next);
+        assert_eq!(h.focus.as_deref(), Some(focusable[1].as_str()));
+        assert!(around(rect(&h, &focusable[1]), ring(&h)));
+        let rings = h
+            .list
+            .as_ref()
+            .unwrap()
+            .commands
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    axiom_ui::DisplayCmd::DrawGeometry {
+                        fill: None,
+                        stroke: Some(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(rings, 1, "one focus ring");
+        h.key(Nav::Prev);
+        h.key(Nav::Prev);
+        assert_eq!(
+            h.focus.as_deref(),
+            focusable.last().map(String::as_str),
+            "wraps"
+        );
+        h.key(Nav::Next);
+        let expected = match &h
+            .targets
+            .iter()
+            .find(|t| t.key == focusable[0])
+            .unwrap()
+            .run
+        {
+            Some(Run::Command(c)) => c.clone(),
+            _ => panic!("a page button runs a command"),
+        };
+        match h.key(Nav::Activate) {
+            Some(Action::Gameplay(c)) => assert_eq!(c, expected),
+            _ => panic!("Enter runs the focused button"),
+        }
+        // Paused: nothing on the page can be used, so nothing is focused.
+        let paused = hud(&r, false);
+        assert_eq!(paused.focus, None);
+    }
+
+    /// The choices of a dialogue under an open modal page cannot be chosen (the page's scrim
+    /// covers them).
+    #[test]
+    fn choices_under_a_modal_page_do_nothing() {
+        let r = pack("adv");
+        let mut g = r.state().gameplay.as_ref().unwrap().clone();
+        let mut c = (*g.compiled).clone();
+        let doc = c.ui.as_mut().unwrap();
+        doc.panels.push(
+            serde_json::from_value(serde_json::json!({"id": "menu", "anchor": "center"})).unwrap(),
+        );
+        doc.pages.insert(
+            "menu".into(),
+            serde_json::from_value(serde_json::json!({"panels": ["menu"]})).unwrap(),
+        );
+        g.compiled = Arc::new(c);
+        g.pages = vec!["menu".into()];
+        let mut h = ContentHud::new();
+        h.prepare(Some(&g), 1280, 720, 1.0, input(true)).unwrap();
+        let choices: Vec<&Target> = h
+            .targets
+            .iter()
+            .filter(|t| t.key.starts_with("choice/"))
+            .collect();
+        assert!(!choices.is_empty());
+        assert!(choices.iter().all(|t| t.run.is_none()));
+    }
+
+    /// The document's images are lowered as textured draws with the handles the HUD uploads
+    /// them under (a placeholder box without them).
+    #[test]
+    fn images_are_drawn_from_their_uploaded_textures() {
+        let r = pack("adv");
+        let g = r.state().gameplay.as_ref().unwrap();
+        assert!(!g.images.is_empty(), "adv has an image");
+        let mut h = ContentHud::new();
+        h.prepare(Some(g), 1280, 720, 1.0, input(true)).unwrap();
+        assert_eq!(h.images.len(), g.images.len());
+        let drawn: Vec<ResourceHandle> = h
+            .list
+            .as_ref()
+            .unwrap()
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                axiom_ui::DisplayCmd::DrawImage { texture, .. } => Some(*texture),
+                _ => None,
+            })
+            .collect();
+        assert!(!drawn.is_empty(), "an image is drawn");
+        for handle in drawn {
+            assert!(h.images.iter().any(|(h, _)| *h == handle));
+        }
+    }
+
+    /// `ui_layout` reports the document's own panels and widgets, not the HUD's additions.
+    #[test]
+    fn ui_layout_leaves_out_the_hud_additions() {
+        let r = pack("axiom-town");
+        let h = hud(&r, true);
+        assert!(h.observation().unwrap().has_panel(SESSION));
+        let layout = h.ui_layout().unwrap().to_string();
+        assert!(!layout.contains(EXTRA), "{layout}");
+        assert!(layout.contains("\"tracker\""));
+    }
+
+    /// Every shipped content pack with a `ui.document` converts to the adapter's schema and
+    /// lowers to a display list.
+    #[test]
+    fn every_shipped_ui_document_converts_and_lowers() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../content");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path().join("world.json");
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let world: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let Some(doc) = world.pointer("/resources/ui.document") else {
+                continue;
+            };
+            let doc: axiom_core::gameplay::UiDocument = serde_json::from_value(doc.clone())
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let converted =
+                adapter_document(&doc).unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
+            let snapshot = adapter::UiRuntimeSnapshot::for_document(&converted);
+            adapter::lower_to_display_list(
+                &converted,
+                &snapshot,
+                [1280.0, 720.0],
+                &BTreeMap::new(),
+            )
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            seen += 1;
+        }
+        assert!(seen >= 9, "only {seen} content packs with a ui.document");
+    }
+}

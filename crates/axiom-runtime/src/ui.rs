@@ -38,6 +38,8 @@ pub struct UiState {
     pub fonts_ready: bool,
     /// Game HUD layout of the last frame (plan M3, `observe` `ui_layout`).
     pub layout: crate::bound_ui::UiLayout,
+    /// The `ui.document` HUD is drawn by Axiom UI (`content_hud`, plan M2), not by egui.
+    pub content_hud: bool,
     /// Panel layer transform applied to the `targets` drawn inside it (layout -> screen).
     pub target_transform: egui::emath::TSTransform,
     /// Reused per-frame buffers of the panel pass (internal; public so `UiState { .., ..Default::default() }` works outside the crate).

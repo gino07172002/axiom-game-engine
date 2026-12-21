@@ -288,24 +288,7 @@ impl UiHost {
                 "this Axiom UI host draws on another GPU device; create a new host for this one"
             );
         }
-        anyhow::ensure!(
-            target
-                .usage()
-                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT),
-            "the Axiom UI overlay needs a render-attachment target"
-        );
-        anyhow::ensure!(
-            target.dimension() == wgpu::TextureDimension::D2
-                && target.depth_or_array_layers() == 1
-                && target.sample_count() == 1
-                && target.mip_level_count() == 1,
-            "the Axiom UI overlay draws on one single-sampled 2D layer without mip levels"
-        );
-        anyhow::ensure!(
-            Self::draws_on(target.format()),
-            "the Axiom UI overlay draws only on 8-bit RGBA/BGRA targets, not {:?}",
-            target.format()
-        );
+        check_target(target)?;
         // Only a target that passed the checks binds the host to its device (Axiom UI creates
         // its GPU resources on the first draw).
         if self.device.is_none() {
@@ -321,6 +304,30 @@ impl UiHost {
         self.drawn = true;
         Ok(stats.draw_calls)
     }
+}
+
+/// Refuses a target Axiom UI cannot draw on: no render-attachment usage, layered, multisampled,
+/// mipmapped, or not 8-bit RGBA/BGRA ([`UiHost::draws_on`]).
+pub(crate) fn check_target(target: &wgpu::Texture) -> Result<()> {
+    anyhow::ensure!(
+        target
+            .usage()
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT),
+        "the Axiom UI overlay needs a render-attachment target"
+    );
+    anyhow::ensure!(
+        target.dimension() == wgpu::TextureDimension::D2
+            && target.depth_or_array_layers() == 1
+            && target.sample_count() == 1
+            && target.mip_level_count() == 1,
+        "the Axiom UI overlay draws on one single-sampled 2D layer without mip levels"
+    );
+    anyhow::ensure!(
+        UiHost::draws_on(target.format()),
+        "the Axiom UI overlay draws only on 8-bit RGBA/BGRA targets, not {:?}",
+        target.format()
+    );
+    Ok(())
 }
 
 #[cfg(test)]
