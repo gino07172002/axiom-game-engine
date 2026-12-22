@@ -297,3 +297,8 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
     - 熱重載改過的字型檔會換成新字型(G-54)。
     - 手把測試改走 `pad_menu_input` 的路由(`pad_menu_levels`)。
   - 不修,併入 M4 輸入分流 backlog:觸控(P1)。M1 第 5 輪已查明 Windows 觸控同時送出滑鼠事件,所以 HUD 仍收得到點擊;只送 `Touch`、不模擬滑鼠的平台點不到 HUD。未以觸控裝置實測。
+- Codex 審查第 3 輪(`target/ui-m2/review/codex-m2-3.md`,0 P0、7 P1):
+  - 已修:點擊以畫面上那份 HUD 所屬的世界為準(世界已換、畫面還沒換時的點擊丟棄);點滑桿的標籤不再改數值,只有軌道與滑塊可拖;發行版可用 Tab/Shift+Tab 選按鈕與選項、Enter/Space 執行、Esc 或點擊取消焦點(egui 原本就能用鍵盤選 ADV 選項);HUD 按住時退回 egui,放開仍不會傳給遊戲;手把測試實際從暫停頁開到設定頁。
+  - 不修:同一個根 panel 內,後畫的子 panel 蓋住按鈕時按鈕仍可點。egui 的巢狀 panel 也在同一個 layer(`bound_ui.rs` 的 `panel_body`),行為相同。
+  - 不修:headless 擷取遇到退回 egui 時,重拍的是下一個模擬步。取不到 surface 時的重拍原本就是這樣,`--smoke-frames` 不保證模擬步數。
+  - 已知差異:滑桿不能用鍵盤調整(egui 可以),記在 G-26。

@@ -26,7 +26,7 @@
 | A6 重要 | 沒有可見子項的 panel 不畫;可給安全區(inset),而且縮放仍依整個視窗計算 | axiom-town 沒有空方塊;開發列下方的 HUD 不縮小。宿主拿掉 `park` 與 `below` | G-34、G-38 |
 | A7 重要 | 支援 `session_controls`、`flow`、預設互動提示;按鈕可帶宿主動作名稱 | 宿主不必把這些當成假 widget 塞進文件 | G-23、G-32、G-34 |
 | A8 重要 | 字型 ID 對照:`load_font_bytes` 的 family 參數要生效;同一個 family 再載入時可替換,或能移除字型 | 內容自帶字型可用 `ui.document` 的字型 ID 指定;熱重載改過的字型檔後立刻看到新字形,不必重建字型系統與 renderer | G-22、G-54 |
-| A9 次要 | modal 頁的焦點順序與鍵盤導覽 | 方向鍵、Tab、Enter 的行為由 adapter 決定,宿主只轉送 | G-26 |
+| A9 次要 | 焦點順序與鍵盤導覽(modal 頁,以及沒有 modal 頁時的按鈕、選項、滑桿) | 方向鍵、Tab、Enter 的行為由 adapter 決定,宿主只轉送;滑桿可用方向鍵調整 | G-26 |
 | A10 次要 | animation read 的鍵加 param;文字可標成「已解好」、不再在地化;圖片資源由 adapter 或 renderer 管理;沒變時不重新 lowering;開啟頁面的 panel 也要檢查重疊;九宮格邊距大於圖片時縮小邊距而不是拒絕整份清單;淡入淡出的字幕套用 `caption_class` 的字型與陰影 | 見各條目 | G-27、G-30、G-8、G-37、G-25、G-51、G-52、G-53 |
 
 ### B. 繪製與嵌入(M3 起每個畫面都會用到)
@@ -105,7 +105,7 @@
 | G-23 | adapter 的 `UiDocument` 有 `session_controls` 與 `flow` 欄位,`lower_to_display_list` 卻不使用:不畫存檔/讀檔/語系按鈕,未放置的 widget 一律直排(`flow: true` 應該由左到右換行);也不畫沒綁定 `{kind: prompt}` 時的預設互動提示 | M2 勘查(讀碼:`uidoc.rs` 有欄位,`lowering.rs` 無引用;引擎 `bound_ui.rs` 的 `session_controls`、`Flow::Wrap`、預設 prompt) | 卡(這些要宿主另外畫) | 宿主把這些當成文件自己的 widget 與 panel 加進轉換後的文件(ID 前綴 `axiom.hud.`;M2 切片 3,`content_hud.rs` 的 `add_extras`):存讀檔/語系按鈕在右上角一排(egui 在有底部面板時放在面板頂端)、預設 prompt 在畫面中央下方、錯誤與最後一行輸出在底部面板;`flow` 仍未支援。建議 lowering 支援這兩個欄位與預設 prompt | 已繞過(`flow` 除外) |
 | G-24 | 進度條的 `flash`(低於門檻時閃爍,`ProgressFlash`)在 adapter 的 schema 裡,但 lowering 沒有畫 | M2 勘查(讀碼:`lowering.rs` 無 flash;引擎 `bound_ui.rs` 997–1017 依時間閃爍) | 小(血條低時不閃) | 宿主無法事後補(同 G-21,沒有每個 widget 的指令範圍);降級顯示不閃;建議 snapshot 帶時間、lowering 支援 flash | 已證實(讀碼) |
 | G-25 | `lower_to_display_list` 每次呼叫都重新展開模板、驗證、排版、配置一份新的 DisplayList,沒有增量或快取 API | M2 設計(讀碼:函式開頭 `expand_templates` + `validate_expanded`) | 卡(違反引擎「熱路徑不每幀配置」的規則) | 宿主在 snapshot 與視窗大小沒變時重用上一幀結果;實際成本待量測 | 待證實(量測) |
-| G-26 | display list 路徑沒有鍵盤導覽:modal page 的方向鍵/Tab 切換焦點、Enter/Space 觸發都要宿主自己做(G-2 的互動缺口的鍵盤部分) | M2 勘查(引擎 `bound_ui.rs` 的 modal 焦點規則) | 卡 | 宿主依 observation 的按鈕順序實作焦點循環並自己畫焦點框(G-7、G-36;M2 切片 3,實機:axiom-town 暫停頁 ↓ 後 Enter 開啟設定頁);建議 adapter 提供焦點順序與導覽 | 已繞過 |
+| G-26 | display list 路徑沒有鍵盤導覽:modal page 的方向鍵/Tab 切換焦點、Enter/Space 觸發都要宿主自己做(G-2 的互動缺口的鍵盤部分) | M2 勘查(引擎 `bound_ui.rs` 的 modal 焦點規則) | 卡 | 宿主依 observation 的按鈕順序實作焦點循環並自己畫焦點框(G-7、G-36;M2 切片 3,實機:axiom-town 暫停頁 ↓ 後 Enter 開啟設定頁);建議 adapter 提供焦點順序與導覽。M2 審查第 3 輪補上沒有 modal 頁時的 Tab/Enter;滑桿仍不能用鍵盤調整(egui 可以) | 已繞過(滑桿除外) |
 | G-27 | `UiRuntimeSnapshot::animation_reads` 以 (實體, 欄位) 為鍵,沒有 `param`:同一實體的兩個 `param` 讀取(不同參數)會互相覆蓋,條件的結果可能和引擎不同 | M2 切片 1(讀碼:`lowering.rs` 的 `eval_operand` 只用 entity 與 field;引擎 `AnimationRead` 有 `param`) | 小(目前沒有出貨內容在 HUD 條件裡讀 param) | 引擎照填,同鍵後者覆蓋;建議鍵加上 param | 已證實(讀碼) |
 | G-28 | `Choices` widget 在 `LayoutObservation` 只有一個整體矩形,每個選項按鈕的矩形不回報;宿主做點擊判定時要照抄 lowering 裡的分割公式(間距 6、最小高度 28,乘縮放) | M2 切片 1(讀碼:`lowering.rs` 約 1069–1077 行) | 卡(公式一改,點擊就會對不上) | 宿主照抄公式並用測試釘住;建議 observation 回報每個選項的矩形 | 已證實(讀碼) |
 | G-29 | snapshot 沒有「互動停用」狀態,lowering 也不讀 theme 按鈕類別的 disabled 外觀:遊戲暫停或開著 console 時,egui 把按鈕與選項畫成停用(灰),Axiom UI 照常畫成可按 | M2 切片 1 實機截圖(`target/ui-m2/before/start.png` 對 `after/start.png`,ADV 暫停中);讀碼:`lowering.rs` 無 disabled | 卡(看起來能按其實不能) | 待定:宿主無法事後改單一按鈕外觀(同 G-21);可能的做法是暫停時不讓點、在 adapter 支援前接受外觀差異。建議 snapshot 加 `interactive: bool` 並畫 disabled 外觀 | 已證實 |

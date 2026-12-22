@@ -392,11 +392,15 @@ pub struct HudInput<'a> {
     pub top: f32,
 }
 
-/// A keyboard move of the focus among the buttons of an open modal page (`bound_ui::draw`).
+/// A keyboard move of the focus among the buttons of an open modal page (`bound_ui::draw`), or
+/// without one among all buttons and choices: there nothing is focused until Tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Nav {
     Next,
     Prev,
+    /// [`Nav::Next`] and [`Nav::Prev`] that also start the focus where there is none.
+    Tab,
+    BackTab,
     Activate,
 }
 
@@ -456,7 +460,8 @@ struct Target {
     /// What using it does; none while it cannot be used (the game is paused, the console is
     /// open, its condition is false, or a modal page above it is open).
     run: Option<Run>,
-    /// A usable button of the top modal page: the keyboard can focus it.
+    /// The keyboard can focus it: a usable button of the top modal page, or any usable button or
+    /// choice while no modal page is open.
     focusable: bool,
 }
 
@@ -498,6 +503,13 @@ fn choice_rects(rect: [f32; 4], n: usize, scale: f32) -> impl Iterator<Item = [f
             height,
         ]
     })
+}
+
+/// Where a press on the `Slider` widget at `rect` grabs it: its track and knob, not the label
+/// above them (the adapter's `Widget::Slider` arm of `draw_widget`; GAPS G-35).
+fn slider_track(rect: [f32; 4], scale: f32) -> [f32; 4] {
+    let label = 18.0 * scale;
+    [rect[0], rect[1] + label, rect[2], rect[3] - label]
 }
 
 /// Whether `panel` (or the widget it holds) belongs to `page`: its root panel is one of the
@@ -592,6 +604,8 @@ fn below(
 /// [`crate::ui_host::UiHost`] does: the release of a taken press is taken wherever it lands, the
 /// release of any other press never is, and moves are never taken.
 pub struct ContentHud {
+    /// The world the HUD shows, by the host's number for it: what a click on it belongs to.
+    pub(crate) world: u64,
     /// The compiled gameplay `doc` was converted from, and how many of its content fonts and
     /// images were ready then (they are read off the main thread and can arrive later).
     source: Option<(Arc<CompiledGameplay>, usize, usize)>,
@@ -634,7 +648,7 @@ pub struct ContentHud {
     areas: Vec<([f32; 4], usize)>,
     /// A modal page is open: its scrim covers the window, so every press is the HUD's.
     modal: bool,
-    /// Key of the keyboard-focused button of the top modal page.
+    /// Key of the keyboard-focused target.
     focus: Option<String>,
     /// The list has been drawn: before that nothing is visible, so no press is taken.
     drawn: bool,
@@ -652,6 +666,7 @@ pub struct ContentHud {
 impl ContentHud {
     pub fn new() -> Self {
         Self {
+            world: 0,
             source: None,
             doc: None,
             prompt_panel: None,
@@ -916,7 +931,7 @@ impl ContentHud {
                         rect: w.rect,
                         surface,
                         run: usable.then_some(run),
-                        focusable: false,
+                        focusable: usable && top.is_none(),
                     });
                 }
                 continue;
@@ -937,7 +952,7 @@ impl ContentHud {
                         key: format!("button/{id}"),
                         rect: w.rect,
                         surface,
-                        focusable: top.is_some() && run.is_some(),
+                        focusable: run.is_some(),
                         run,
                     });
                 }
@@ -955,13 +970,13 @@ impl ContentHud {
                                     choice: choice.id.clone(),
                                 })
                             }),
-                            focusable: false,
+                            focusable: live && usable && top.is_none(),
                         });
                     }
                 }
                 BoundWidget::Slider(s) => self.targets.push(Target {
                     key: format!("slider/{}", s.id),
-                    rect: w.rect,
+                    rect: slider_track(w.rect, observation.scale),
                     surface,
                     run: (live && usable && g.test(&s.when)).then(|| Run::Slide {
                         slider: s.clone(),
@@ -1020,13 +1035,15 @@ impl ContentHud {
                 _ => None,
             });
         }
-        // Focus stays on its button while that can be focused, else moves to the first.
+        // Focus stays on its button while that can be focused, else moves to the first one of a
+        // modal page.
         let focusables = || self.targets.iter().filter(|t| t.focusable);
         let kept = self
             .focus
             .take()
             .filter(|key| focusables().any(|t| &t.key == key));
-        self.focus = kept.or_else(|| focusables().next().map(|t| t.key.clone()));
+        let first = || focusables().next().filter(|_| self.modal);
+        self.focus = kept.or_else(|| first().map(|t| t.key.clone()));
         self.place_ring();
     }
 
@@ -1066,10 +1083,18 @@ impl ContentHud {
         }
     }
 
-    /// A key while a modal page is open: moves the focus among its usable buttons (wrapping)
-    /// or runs the focused one. Without a modal page nothing happens.
+    /// Takes the keyboard focus off the HUD; an open modal page keeps its own.
+    pub fn blur(&mut self) {
+        if !self.modal && self.focus.take().is_some() {
+            self.place_ring();
+        }
+    }
+
+    /// A key: moves the focus among the targets it can be on (wrapping) or runs the focused one.
+    /// Without a modal page nothing happens until Tab gives the HUD the focus.
     pub fn key(&mut self, nav: Nav) -> Option<Action> {
-        if !self.modal || !self.drawn {
+        let starts = self.modal || matches!(nav, Nav::Tab | Nav::BackTab);
+        if !self.drawn || (self.focus.is_none() && !starts) {
             return None;
         }
         let focusables: Vec<usize> = (0..self.targets.len())
@@ -1088,8 +1113,13 @@ impl ContentHud {
                 .and_then(Run::action),
             (Nav::Activate, None) => None,
             (_, at) => {
-                let step = if nav == Nav::Next { 1 } else { -1 };
-                let next = at.map_or(0, |at| (at as i32 + step).rem_euclid(n) as usize);
+                let step = if matches!(nav, Nav::Next | Nav::Tab) {
+                    1
+                } else {
+                    -1
+                };
+                let start = if nav == Nav::BackTab { n - 1 } else { 0 };
+                let next = at.map_or(start, |at| (at as i32 + step).rem_euclid(n)) as usize;
                 self.focus = Some(self.targets[focusables[next]].key.clone());
                 self.place_ring();
                 None
@@ -1116,6 +1146,11 @@ impl ContentHud {
             .iter()
             .filter_map(|t| t.run.as_ref())
             .any(|run| run.gives(action))
+    }
+
+    /// The release that comes next belongs to the HUD.
+    pub fn owns_release(&self) -> bool {
+        self.owns_release
     }
 
     /// Whether a press at `(x, y)` physical window pixels lands on the drawn HUD.
@@ -1153,6 +1188,7 @@ impl ContentHud {
             Pointer::Down => {
                 let take = self.claims(x, y);
                 self.owns_release = take;
+                self.blur();
                 self.pressed = None;
                 self.drag = None;
                 let target = self.target_at(x, y).filter(|_| take);
@@ -2112,6 +2148,25 @@ mod tests {
             _ => panic!("one slide on the release"),
         }
 
+        // On the label above the track: the HUD's, but it sets nothing.
+        let widget = h.observation().unwrap().widget_rect("settings_master");
+        let label = widget.unwrap()[1] + 8.0;
+        assert!(h.pointer(Pointer::Down, along(0.1), label).0);
+        assert!(h.drag.is_none());
+        assert!(matches!(
+            h.pointer(Pointer::Up, along(0.1), label),
+            (true, None)
+        ));
+        // The grab area holds the knob the adapter draws.
+        let knob = h.list.as_ref().unwrap().commands.iter().any(|c| match c {
+            DisplayCmd::DrawGeometry {
+                shape: Shape::Circle { x: cx, y: cy, r },
+                ..
+            } => *cx >= x - 0.1 && *cx <= x + w + 0.1 && *cy - r >= y && *cy + r <= y + height,
+            _ => false,
+        });
+        assert!(knob, "the knob is inside the grab area");
+
         // Released where it started: the committed value, nothing to send.
         let frac = (committed - slider.min) / (slider.max - slider.min);
         h.pointer(Pointer::Down, along(frac), mid);
@@ -2180,6 +2235,47 @@ mod tests {
         h.prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(true))
             .unwrap();
         assert!(matches!(h.pointer(Pointer::Up, 5.0, 5.0), (true, None)));
+    }
+
+    /// Without a modal page, Tab gives the HUD the focus and Enter runs the focused choice; until
+    /// then, after a press and after Escape the keys are the game's alone.
+    #[test]
+    fn tab_and_enter_choose_an_adv_choice() {
+        let r = pack("adv");
+        let g = r.state().gameplay.as_ref().unwrap();
+        let mut h = hud(&r, true);
+        for nav in [Nav::Activate, Nav::Next, Nav::Prev] {
+            assert!(h.key(nav).is_none() && h.focus.is_none());
+        }
+        let second = &g.choices()[1].id;
+        let key = format!("choice/{second}");
+        let count = h.targets.len();
+        for _ in 0..count {
+            h.key(Nav::Tab);
+            if h.focus.as_ref() == Some(&key) {
+                break;
+            }
+        }
+        assert!(h.ring, "the focus shows");
+        match h.key(Nav::Activate) {
+            Some(Action::Gameplay(RuntimeCommand::Choose { choice, .. })) => {
+                assert_eq!(&choice, second);
+            }
+            _ => panic!("Enter runs the focused choice"),
+        }
+        h.blur();
+        assert!(!h.ring && h.key(Nav::Activate).is_none());
+        h.key(Nav::BackTab);
+        let last = h.targets.iter().rfind(|t| t.focusable).unwrap().key.clone();
+        assert_eq!(h.focus, Some(last));
+        h.pointer(Pointer::Down, 2.0, 2.0);
+        assert!(h.focus.is_none(), "a press elsewhere takes the focus off");
+        // Paused, a choice cannot be used.
+        let mut paused = hud(&r, false);
+        for _ in 0..count {
+            paused.key(Nav::Tab);
+            assert_ne!(paused.focus.as_ref(), Some(&key));
+        }
     }
 
     /// An action waits for the frame to run: it is allowed only while the HUD as it is then

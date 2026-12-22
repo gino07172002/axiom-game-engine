@@ -133,6 +133,8 @@ struct App {
     ui_host: Option<crate::ui_host::UiHost>,
     /// The `ui.document` HUD drawn by Axiom UI (plan M2) in a window without the editor.
     content_hud: Option<crate::content_hud::ContentHud>,
+    /// The release of a press the content HUD took is still to come though egui draws it now.
+    hud_release: bool,
     /// Clicks on the content HUD since the last frame, run with the frame's egui actions.
     /// They run one per frame ([`Self::take_hud_action`]), each with the world it was made in.
     hud_actions: std::collections::VecDeque<(u64, Action)>,
@@ -990,6 +992,7 @@ impl App {
             ui_host: None,
             content_hud: None,
             hud_actions: Default::default(),
+            hud_release: false,
             ui_host_cursor: [0.0; 2],
             orbit_drag: false,
             wheel: 0.0,
@@ -1054,6 +1057,16 @@ impl App {
     /// egui nor the game may see it (`ui_host::UiHost::pointer` has the rule).
     fn ui_host_pointer(&mut self, event: &WindowEvent) -> bool {
         use crate::ui_host::Pointer;
+        if let WindowEvent::MouseInput {
+            state,
+            button: MouseButton::Left,
+            ..
+        } = event
+        {
+            if std::mem::take(&mut self.hud_release) && *state == ElementState::Released {
+                return true;
+            }
+        }
         if self.ui_host.is_none() && self.content_hud.is_none() {
             return false;
         }
@@ -1145,15 +1158,22 @@ impl App {
 
     /// A key for the content HUD: while a modal page is open, the arrow keys and Tab move the
     /// focus among its buttons and Enter / Space run the focused one (`bound_ui::draw`, which
-    /// takes these keys without modifiers). The game still sees the key, as with egui.
+    /// takes these keys without modifiers). Without one, Tab first gives the HUD the focus and
+    /// Escape takes it back; in development Play Tab is the console's. The game still sees the
+    /// key, as with egui.
     fn content_hud_key(&mut self, key: KeyCode) {
         use crate::content_hud::Nav;
+        // Typing in the console is not the HUD's.
+        if self.ui.console {
+            return;
+        }
         let Some(hud) = &mut self.content_hud else {
             return;
         };
+        let shift = [KeyCode::ShiftLeft, KeyCode::ShiftRight]
+            .iter()
+            .any(|k| self.keys.contains(k));
         let modified = [
-            KeyCode::ShiftLeft,
-            KeyCode::ShiftRight,
             KeyCode::ControlLeft,
             KeyCode::ControlRight,
             KeyCode::AltLeft,
@@ -1165,6 +1185,10 @@ impl App {
         .any(|k| self.keys.contains(k));
         let nav = match key {
             _ if modified => return,
+            KeyCode::Tab if self.ui.player && shift => Nav::BackTab,
+            KeyCode::Tab if self.ui.player => Nav::Tab,
+            KeyCode::Escape => return hud.blur(),
+            _ if shift => return,
             KeyCode::ArrowDown | KeyCode::ArrowRight | KeyCode::Tab => Nav::Next,
             KeyCode::ArrowUp | KeyCode::ArrowLeft => Nav::Prev,
             KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => Nav::Activate,
@@ -1189,8 +1213,10 @@ impl App {
     }
 
     fn queue_hud_action(&mut self, action: Option<Action>) {
-        let world = self.runtime.world_instance_id();
-        self.hud_actions.extend(action.map(|a| (world, a)));
+        // The world on screen: another one can be active already, and not drawn yet.
+        if let (Some(hud), Some(action)) = (&self.content_hud, action) {
+            self.hud_actions.push_back((hud.world, action));
+        }
     }
 
     /// The next thing the content HUD's clicks, drags and keys gave that the HUD can still do,
@@ -1230,7 +1256,10 @@ impl App {
     /// playable.
     fn drop_content_hud(&mut self, error: &anyhow::Error) {
         eprintln!("Axiom UI content HUD disabled, egui draws it: {error:#}");
-        self.content_hud = None;
+        self.hud_release = self
+            .content_hud
+            .take()
+            .is_some_and(|hud| hud.owns_release());
         self.hud_actions.clear();
         self.ui.content_hud = false;
     }
@@ -4684,7 +4713,9 @@ fn prepare_content_hud(
         size[1],
         scale,
         input,
-    )
+    )?;
+    hud.world = runtime.world_instance_id();
+    Ok(())
 }
 
 impl ApplicationHandler for App {
@@ -5462,6 +5493,32 @@ mod tests {
         assert_eq!(commands[0], commands[2], "up moved it back");
         assert!(app.take_hud_action([1280, 720], 1.0).is_none());
 
+        // Run as the frame runs them, Down and A open the settings page, whose buttons are next.
+        press(&mut app, "PadDpadDown");
+        press(&mut app, "PadA");
+        let command = match app.take_hud_action([1280, 720], 1.0) {
+            Some(Action::Gameplay(c)) => c,
+            _ => panic!("a page button runs a command"),
+        };
+        app.runtime.command(&command).unwrap();
+        let page = |app: &App| {
+            app.runtime
+                .state
+                .gameplay
+                .as_ref()
+                .unwrap()
+                .pages
+                .last()
+                .cloned()
+        };
+        assert_eq!(page(&app).as_deref(), Some("settings"));
+        app.prepare_content_hud(1280, 720, 1.0).unwrap();
+        press(&mut app, "PadA");
+        match app.take_hud_action([1280, 720], 1.0) {
+            Some(Action::Gameplay(c)) => assert!(!commands.contains(&c), "{c:?}"),
+            _ => panic!("the settings page has the focus"),
+        }
+
         press(&mut app, "PadA");
         app.ui.console = true;
         assert!(app.take_hud_action([1280, 720], 1.0).is_none());
@@ -5472,8 +5529,62 @@ mod tests {
         );
     }
 
+    /// Keys reach the HUD in the shipped player: Tab and Enter choose in ADV. While the console is
+    /// open they do not, and in development Play Tab does not start the focus.
+    #[test]
+    fn a_player_chooses_with_the_keyboard() {
+        let mut app = play_app("adv");
+        app.content_hud_key(KeyCode::Tab);
+        app.content_hud_key(KeyCode::Enter);
+        assert!(app.take_hud_action([1280, 720], 1.0).is_none());
+        app.ui.player = true;
+        let mut chosen = false;
+        for _ in 0..8 {
+            app.content_hud_key(KeyCode::Tab);
+            app.content_hud_key(KeyCode::Enter);
+            let action = app.take_hud_action([1280, 720], 1.0);
+            if let Some(Action::Gameplay(c @ axiom_core::gameplay::RuntimeCommand::Choose { .. })) =
+                action
+            {
+                app.runtime.command(&c).unwrap();
+                chosen = true;
+                break;
+            }
+        }
+        assert!(chosen, "a choice is reached and run");
+        app.prepare_content_hud(1280, 720, 1.0).unwrap();
+        app.content_hud_key(KeyCode::Tab);
+        app.ui.console = true;
+        app.content_hud_key(KeyCode::Enter);
+        assert!(app.hud_actions.is_empty(), "typed in the console");
+        app.ui.console = false;
+        app.content_hud_key(KeyCode::Escape);
+        app.content_hud_key(KeyCode::Enter);
+        assert!(app.hud_actions.is_empty(), "Escape takes the focus off");
+    }
+
+    /// When egui takes over drawing the HUD while a press on it is held, the release is still
+    /// not the game's; the next click is.
+    #[test]
+    fn a_held_hud_press_keeps_its_release_when_egui_takes_over() {
+        let mut app = play_app("adv");
+        let hud = app.content_hud.as_ref().unwrap();
+        let (x, y) = hud.target_centre("button/axiom.hud.save").unwrap();
+        app.ui_host_cursor = [x, y];
+        let left = |state| WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state,
+            button: MouseButton::Left,
+        };
+        assert!(app.ui_host_pointer(&left(ElementState::Pressed)));
+        app.drop_content_hud(&anyhow::anyhow!("test"));
+        assert!(app.ui_host_pointer(&left(ElementState::Released)));
+        assert!(!app.ui_host_pointer(&left(ElementState::Pressed)));
+        assert!(!app.ui_host_pointer(&left(ElementState::Released)));
+    }
+
     /// A click waiting for its frame runs in the world it was made in only: another world with
-    /// the same control does not get it.
+    /// the same control does not get it, nor a click on the old world's HUD still on screen.
     #[test]
     fn a_waiting_hud_click_does_not_reach_another_world() {
         let mut app = play_app("adv");
@@ -5499,6 +5610,12 @@ mod tests {
         save(&mut app);
         let action = app.take_hud_action([1280, 720], 1.0);
         assert!(matches!(action, Some(Action::Save)), "its own click runs");
+        app.runtime = play_app("adv").runtime;
+        save(&mut app);
+        assert!(
+            app.take_hud_action([1280, 720], 1.0).is_none(),
+            "clicked on the HUD of the world before"
+        );
     }
 
     #[test]

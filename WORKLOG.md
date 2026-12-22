@@ -1,14 +1,16 @@
 # WORKLOG
 
-## 2026-12-22 — Claude (Opus 5.6) — Axiom UI M2: Codex review rounds 1–2 (branch `engine-separation`, local only, never pushed)
+## 2026-12-22 — Claude (Opus 5.6) — Axiom UI M2: Codex review rounds 1–3 (branch `engine-separation`, local only, never pushed)
 
-**Done:** round 1 fixes `7ca3283`; round 2 fixes in the commit that adds this entry (details per finding in PLAN.md, new gap G-54). Skipped under the record-and-skip rule: G-50, G-51. Touch stays in the M4 input backlog.
+**Done:** round 1 fixes `7ca3283`; round 2 fixes `4a77c06`; round 3 fixes in the commit after it (details per finding in PLAN.md, new gap G-54). Skipped under the record-and-skip rule: G-50, G-51. Touch stays in the M4 input backlog.
 
-**Verification (debug):** gate 1495/0/7, fmt, clippy, B1–B3, fixture 10/10; 5 new tests, mutations 9/9 caught; `scripts/m1-smoke-test.ps1` exit 0 (`artifacts/m1-20261222-225819-626`); headless capture of a document that falls back to egui inspected.
+**Verification (debug), round 3:** gate 1498/0/7, fmt, clippy, B1–B3, fixture 10/10; mutations 11/11 caught; `scripts/m1-smoke-test.ps1` exit 0 (`artifacts/m1-20261223-002655-982`, `arrival.png` inspected).
 
-**Not verified:** the headless panic of round 2 P0 did not reproduce here; a loopback screenshot that meets a failing HUD frame, right click / wheel / gamepad in a live window, and touch hardware were not tried.
+**Verification (debug), round 2:** gate 1495/0/7, fmt, clippy, B1–B3, fixture 10/10; 5 new tests, mutations 9/9 caught; `scripts/m1-smoke-test.ps1` exit 0 (`artifacts/m1-20261222-225819-626`); headless capture of a document that falls back to egui inspected.
 
-**Next:** Codex round 3; close M2 when only test-gap P1s remain (ask the user), then delete `target/ui-m2/before/`. The user is improving Axiom UI from the GAPS list.
+**Not verified:** the headless panic of round 2 P0 did not reproduce here; a loopback screenshot that meets a failing HUD frame, right click / wheel / gamepad / keyboard focus in a live window, and touch hardware were not tried.
+
+**Next:** Codex round 4; close M2 when only test-gap P1s remain (ask the user), then delete `target/ui-m2/before/`. The user is improving Axiom UI from the GAPS list.
 
 ## 2026-12-22 — Claude (Opus 5.6) — Axiom UI M2 slice 5 and the to-do list for Axiom UI (branch `engine-separation`, local only, never pushed)
 
