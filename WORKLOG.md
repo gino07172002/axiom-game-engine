@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2026-12-22 — Claude (Opus 5.5) — Axiom UI M2 slices 1–4: content HUD drawn by Axiom UI (branch `engine-separation`, local only, never pushed)
+
+**Done:** `e64e0ac` slices 1–3 (`crates/axiom-runtime/src/content_hud.rs`: `ui.document` HUD lowered by the adapter and drawn by Axiom UI; host-side clicks, sliders, session controls, default prompt, images, modal keyboard focus). `15aaf34` slice 4: `observe.ui_layout` matches the egui HUD (scale in window px, region-only docs, `top_right` session region, no `document` region), empty root panels hidden, pages under the top modal hidden, HUD laid out below the dev bar (`UiState::hud_top`). Axiom UI is a git dependency pinned to `e4077bdb…`. GAPS now G-1…G-40. Work notes: `target/ui-m2/m2.rigor.md` (not committed).
+
+**Verification (debug):** gate 1479/0/7, fmt, clippy, B1–B3, fixture 10/10; A4 parity test `crates/axiom-runtime/tests/content_hud_layout.rs`; mutations slice 3 11/11, slice 4 11/11; live: ADV ending/save/load/locale, town settings slider drag, town dev Play below the bar (`target/ui-m2/after/s4_town.png`).
+
+**User decisions:** G-21 effects and G-40 region layout: degrade + record. **New rule (2026-12-22): anything Axiom UI cannot do is recorded in GAPS and skipped, no host emulation; the user will improve Axiom UI and ask us to come back.** G-34/G-38 host workarounds predate the rule and are marked "已繞過(待 Axiom UI 後移除)".
+
+**Next:** slice 5 (headless captures, `scripts/m1-smoke-test.ps1` A5, release measurement of HUD prepare/render cost and the per-frame snapshot allocation), then Codex review (gpt-6.2-sol high), PLAN 修訂補記, close M2. Known open: RTS/street regions are 280 px columns (G-40, `s4_rts.png`); FPS readout overlaps the dev bar and HUD title; unproven early drag failures in the first live run (suspected posted-input artefact).
+
+**Gotchas:** `m2_live.ps1 -Phase start` never returns when its output is piped: run it in the background with output to /dev/null. The egui baseline exe is `target/ui-m2/before/axiom.exe` (delete when M2 closes). Compact chrome (street, rts) has no top bar, so `hud_top` is 0 there.
+
 ## 2026-12-20 — Claude (Opus 5.5) — Axiom UI M1 closed: Codex rounds 9–15 (branch `engine-separation`, local only, never pushed)
 
 **Done:** owner freed drive C:, which unblocked the gate (the hanging `vram` test was the full disk; it passes now). Codex rounds 9–15 handled in `ba20b63` (r9: an egui window under the readout takes the press; `UiHost::render` reads size/format from the target), `b981097` (r10: `UiHost::draws_on` — 8-bit RGBA/BGRA only, readout created only on such a surface; G-19), `e0e1dbf` (r11: no mipmapped targets; device bound only after the checks), `33849cf` (r12: layered/MSAA refusals; startup font loading measured 3.2–7.0 ms debug instead of moved, G-20), `58031a0` (r13), `e2abd75` (r14: 2× draw), `4f37b77` (r15 + **M1 closed by owner decision**: rounds 10–15 had no P0, only test-gap P1s, all fixed). Backlog: M2 (readout overlaps content HUD and the dev status strip), M4 (pointer edges, overlay error before egui texture frees, egui/Axiom UI stacking order).
