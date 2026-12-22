@@ -36,6 +36,9 @@ const PROMPT: &str = "axiom.hud.prompt";
 const FAULT: &str = "axiom.hud.fault";
 const OUTPUT: &str = "axiom.hud.output";
 const BACKDROP: &str = "axiom.hud.backdrop";
+/// Variables holding the engine's screen fade amount and caption.
+const FADE: &str = "axiom.hud.fade";
+const FADE_CAPTION: &str = "axiom.hud.fade_caption";
 /// The page that holds the root panels left out of a lowering (never open).
 const HIDDEN: &str = "axiom.hud.hidden";
 
@@ -274,6 +277,44 @@ fn add_extras(
             .insert(BACKDROP.into(), backdrop());
     }
     prompt
+}
+
+/// Refuses a document that uses an ID under [`EXTRA`]: the HUD could not tell its own controls
+/// from the author's (an authored `axiom.hud.save` must run its own command). The host falls
+/// back to the egui HUD, which has no such IDs.
+fn check_reserved(g: &Gameplay) -> Result<()> {
+    let Some(doc) = &g.compiled.ui else {
+        return Ok(());
+    };
+    let widgets = g
+        .compiled
+        .widgets
+        .iter()
+        .map(axiom_core::gameplay::bound_widget_id);
+    let styles = doc.theme.iter().flat_map(|t| t.panel.keys());
+    let ids = widgets
+        .chain(doc.panels.iter().map(|p| p.id.as_str()))
+        .chain(doc.pages.keys().map(String::as_str))
+        .chain(g.compiled.variables.iter().map(String::as_str))
+        .chain(styles.map(String::as_str));
+    for id in ids {
+        anyhow::ensure!(
+            !id.starts_with(EXTRA),
+            "ui.document ID {id} is under {EXTRA}, which the Axiom UI HUD keeps for its own controls"
+        );
+    }
+    Ok(())
+}
+
+/// Whether `list` draws the image `handle`.
+fn draws_image(commands: &[DisplayCmd], handle: ResourceHandle) -> bool {
+    commands.iter().any(|c| match c {
+        DisplayCmd::Group { children, .. }
+        | DisplayCmd::Clip { children, .. }
+        | DisplayCmd::Layer { children, .. } => draws_image(children, handle),
+        DisplayCmd::DrawImage { texture, .. } => *texture == handle,
+        _ => false,
+    })
 }
 
 /// Whether the egui HUD draws its bottom document panel for `core`: the document places no
@@ -526,11 +567,12 @@ pub struct ContentHud {
     fonts: FontSystem,
     /// Content font files already in `fonts`.
     font_paths: Vec<String>,
-    /// The document's images by ID with their handles, and the generation of those handles
-    /// (one per conversion, so a handle of an older content never names a newer image).
+    /// The document's images by ID with their handles, and the last handle given out. An image
+    /// with the same file and bytes keeps its handle (and its upload) across conversions; a
+    /// handle never names another image.
     textures: BTreeMap<String, adapter::UploadedTextureInfo>,
     images: Vec<(ResourceHandle, Arc<PreparedImage>)>,
-    generation: u32,
+    last_image: u32,
     gpu: Option<Gpu>,
     /// Buttons, choices and sliders of the last lowering, and whether they were built for a
     /// running game.
@@ -550,6 +592,8 @@ pub struct ContentHud {
     pressed: Option<String>,
     /// The slider the taken press landed on, until it is released or cancelled.
     drag: Option<Drag>,
+    /// Why the last draw failed, until the host takes it.
+    failure: Option<anyhow::Error>,
 }
 
 impl ContentHud {
@@ -572,7 +616,7 @@ impl ContentHud {
             font_paths: Vec::new(),
             textures: BTreeMap::new(),
             images: Vec::new(),
-            generation: 0,
+            last_image: 0,
             gpu: None,
             targets: Vec::new(),
             targets_live: false,
@@ -583,6 +627,29 @@ impl ContentHud {
             owns_release: false,
             pressed: None,
             drag: None,
+            failure: None,
+        }
+    }
+
+    /// Why the last [`Self::render_or_fail`] drew nothing, once.
+    pub fn take_failure(&mut self) -> Option<anyhow::Error> {
+        self.failure.take()
+    }
+
+    /// [`Self::render`], keeping an error for [`Self::take_failure`]. Draw calls made.
+    pub fn render_or_fail(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::Texture,
+        scale: f32,
+    ) -> u32 {
+        match self.render(device, queue, target, scale) {
+            Ok(calls) => calls,
+            Err(error) => {
+                self.failure = Some(error);
+                0
+            }
         }
     }
 
@@ -616,6 +683,7 @@ impl ContentHud {
             Arc::ptr_eq(c, &g.compiled) && *fonts == g.fonts.len() && *images == g.images.len()
         });
         if !current {
+            check_reserved(g)?;
             let mut doc = self.convert(g)?;
             self.prompt_panel = add_extras(&mut doc, g, g.compiled.ui.is_some());
             self.session_region = g
@@ -676,6 +744,15 @@ impl ContentHud {
         ];
         for (id, value) in extras {
             snapshot.variables.insert(id.to_owned(), text(value));
+        }
+        if let Some((_, amount, caption)) = g.screen_fade() {
+            // The engine's amount: a timed fade is part way while its variable is at the end.
+            snapshot
+                .variables
+                .insert(FADE.into(), adapter::Scalar::Number(amount));
+            snapshot
+                .variables
+                .insert(FADE_CAPTION.into(), text(caption.unwrap_or("").to_owned()));
         }
         if let Some(drag) = &self.drag {
             snapshot
@@ -852,6 +929,21 @@ impl ContentHud {
                     .map(|w| w.rect),
             );
         self.areas.extend(rects);
+        // A drag goes on only while its slider can be used, on the track as it is now (its
+        // page can close, the game pause or the window resize under it).
+        if let Some(drag) = self.drag.take() {
+            self.drag = self.targets.iter().find_map(|t| match &t.run {
+                Some(Run::Slide { slider, committed }) if slider.id == drag.slider.id => {
+                    Some(Drag {
+                        rect: t.rect,
+                        slider: slider.clone(),
+                        committed: *committed,
+                        value: drag.value,
+                    })
+                }
+                _ => None,
+            });
+        }
         // Focus stays on its button while that can be focused, else moves to the first.
         let focusables = || self.targets.iter().filter(|t| t.focusable);
         let kept = self
@@ -927,6 +1019,35 @@ impl ContentHud {
                 None
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_drawn(&mut self) {
+        self.drawn = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn target_centre(&self, key: &str) -> Option<(f32, f32)> {
+        let t = self.targets.iter().find(|t| t.key == key)?;
+        let [x, y, w, h] = t.rect.map(|v| v * self.scale);
+        Some((x + w / 2.0, y + h / 2.0))
+    }
+
+    /// Whether using the HUD as last prepared can still give `action`: a click waits for the
+    /// frame to run, and the game can be paused, replaced or on another page by then.
+    pub fn allows(&self, action: &Action) -> bool {
+        self.targets
+            .iter()
+            .filter_map(|t| t.run.as_ref())
+            .any(|run| match (run, action) {
+                (Run::Save, Action::Save) | (Run::Load, Action::Load) => true,
+                (Run::Command(a), Action::Gameplay(b)) => a == b,
+                (
+                    Run::Slide { slider, .. },
+                    Action::Gameplay(RuntimeCommand::Slide { widget, .. }),
+                ) => slider.id == *widget,
+                _ => false,
+            })
     }
 
     /// Whether a press at `(x, y)` physical window pixels lands on the drawn HUD.
@@ -1018,9 +1139,8 @@ impl ContentHud {
     /// name, not by the document's font ID (GAPS G-22). A font that is not ready yet keeps its
     /// ID (drawn with the default font). Gives the document's prepared images new handles.
     fn convert(&mut self, g: &Gameplay) -> Result<adapter::UiDocument> {
-        self.generation = self.generation.wrapping_add(1).max(1);
         self.textures.clear();
-        self.images.clear();
+        let old = std::mem::take(&mut self.images);
         let Some(core) = &g.compiled.ui else {
             let empty = serde_json::json!({
                 "session_controls": false, "locale": "en", "catalogs": {}, "widgets": []
@@ -1028,6 +1148,13 @@ impl ContentHud {
             return serde_json::from_value(empty).context("empty ui.document");
         };
         let mut doc = core.clone();
+        if let Some(fade) = &mut doc.fade {
+            // The engine resolves the fade (direction, timing, caption text).
+            fade.variable = FADE.into();
+            fade.direction = axiom_core::gameplay::FadeDirection::ToColor;
+            fade.caption = None;
+            fade.caption_variable = Some(FADE_CAPTION.into());
+        }
         let mut families = BTreeMap::new();
         for (id, font) in &g.fonts {
             let Some(family) = font_family(&font.bytes) else {
@@ -1054,8 +1181,15 @@ impl ContentHud {
                 }
             }
         }
-        for (i, (id, image)) in g.images.iter().enumerate() {
-            let handle = ResourceHandle::new(i as u32 + 1, self.generation);
+        for (id, image) in &g.images {
+            let kept = old.iter().find(|(_, o)| o.key == image.key);
+            let handle = kept.map_or_else(
+                || {
+                    self.last_image += 1;
+                    ResourceHandle::new(self.last_image, 1)
+                },
+                |(handle, _)| *handle,
+            );
             let [w, h] = image.image.size;
             self.textures.insert(
                 id.clone(),
@@ -1192,7 +1326,8 @@ impl ContentHud {
             });
         }
         let gpu = self.gpu.as_mut().unwrap();
-        // Images of an older content are released; new ones are uploaded once.
+        // Images of an older content are released; an image is uploaded once, when it is first
+        // drawn (one on a page that never opens costs nothing).
         let images = &self.images;
         gpu.uploaded.retain(|handle| {
             let keep = images.iter().any(|(h, _)| h == handle);
@@ -1202,7 +1337,7 @@ impl ContentHud {
             keep
         });
         for (handle, image) in images {
-            if gpu.uploaded.contains(handle) {
+            if gpu.uploaded.contains(handle) || !draws_image(&list.commands, *handle) {
                 continue;
             }
             let [w, h] = image.image.size;
@@ -1769,6 +1904,244 @@ mod tests {
             paused.pointer(Pointer::Up, along(target), mid),
             (true, None)
         ));
+    }
+
+    fn town(edit: impl FnOnce(&mut serde_json::Value)) -> WorldRuntime {
+        let registry = crate::installed_registry();
+        let mut world = axiom_core::ContentPackage::load(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/axiom-town"),
+            &registry.authoring,
+        )
+        .unwrap()
+        .world;
+        edit(world.resources.get_mut("ui.document").unwrap());
+        WorldRuntime::new(world, 1, registry).unwrap()
+    }
+
+    /// A page that closes (or a game that pauses) under a drag ends it: the release is still
+    /// the HUD's and sends nothing. A resize moves the track under it.
+    #[test]
+    fn a_drag_ends_with_its_slider_and_follows_a_resize() {
+        let settings = || RuntimeCommand::Open {
+            page: "settings".into(),
+        };
+        let mut r = pack("axiom-town");
+        r.command(&settings()).unwrap();
+        let track = |h: &ContentHud| {
+            let key = "slider/settings_master";
+            h.targets.iter().find(|t| t.key == key).unwrap().rect
+        };
+        let start = |h: &mut ContentHud| {
+            let [x, y, w, height] = track(h);
+            assert!(h.pointer(Pointer::Down, x + w * 0.1, y + height / 2.0).0);
+            assert!(h.drag.is_some());
+        };
+        let mut h = hud(&r, true);
+        start(&mut h);
+        h.prepare(r.state().gameplay.as_ref(), 1600, 900, 1.0, input(true))
+            .unwrap();
+        assert_eq!(h.drag.as_ref().unwrap().rect, track(&h), "the new track");
+
+        h.prepare(r.state().gameplay.as_ref(), 1600, 900, 1.0, input(false))
+            .unwrap();
+        assert!(matches!(h.pointer(Pointer::Up, 5.0, 5.0), (true, None)));
+
+        let mut h = hud(&r, true);
+        start(&mut h);
+        r.command(&RuntimeCommand::Close { page: None }).unwrap();
+        h.prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(true))
+            .unwrap();
+        assert!(matches!(h.pointer(Pointer::Up, 5.0, 5.0), (true, None)));
+    }
+
+    /// An action waits for the frame to run: it is allowed only while the HUD as it is then
+    /// could still give it.
+    #[test]
+    fn a_waiting_action_is_dropped_when_the_hud_can_no_longer_give_it() {
+        let mut r = pack("adv");
+        let g = r.state().gameplay.as_ref().unwrap();
+        let mut h = hud(&r, true);
+        let at = centre(&h, &format!("choice/{}", g.choices()[0].id));
+        h.pointer(Pointer::Down, at.0, at.1);
+        let action = h.pointer(Pointer::Up, at.0, at.1).1.unwrap();
+        assert!(h.allows(&action) && h.allows(&Action::Save));
+        h.prepare(Some(g), 1280, 720, 1.0, input(false)).unwrap();
+        assert!(!h.allows(&action), "paused");
+        assert!(h.allows(&Action::Save), "saving works while paused");
+        let Action::Gameplay(command) = &action else {
+            panic!("a choice runs a command")
+        };
+        r.command(command).unwrap();
+        h.prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(true))
+            .unwrap();
+        assert!(!h.allows(&action), "the story moved on");
+
+        let mut r = pack("axiom-town");
+        r.command(&RuntimeCommand::Open {
+            page: "settings".into(),
+        })
+        .unwrap();
+        let mut h = hud(&r, true);
+        let slide = Action::Gameplay(RuntimeCommand::Slide {
+            widget: "settings_master".into(),
+            value: 0.5,
+        });
+        assert!(h.allows(&slide));
+        assert!(!h.allows(&Action::Save), "under a modal page");
+        r.command(&RuntimeCommand::Close { page: None }).unwrap();
+        h.prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(true))
+            .unwrap();
+        assert!(!h.allows(&slide), "its page closed");
+    }
+
+    /// An authored ID that could pass for a control of the HUD is refused (the host then draws
+    /// the egui HUD, where the button runs its own command).
+    #[test]
+    fn an_authored_id_under_the_hud_prefix_is_refused() {
+        let r = town(|doc| {
+            doc["widgets"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "kind": "button", "id": SAVE, "text": "settings_master",
+                    "command": {"kind": "open", "page": "settings"}
+                }));
+            let panel = &mut doc["panels"][0]["children"];
+            panel.as_array_mut().unwrap().push(SAVE.into());
+        });
+        let mut h = ContentHud::new();
+        let error = h
+            .prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(true))
+            .unwrap_err();
+        assert!(error.to_string().contains(SAVE), "{error:#}");
+    }
+
+    /// A timed fade is drawn at the engine's amount, not at its variable's value.
+    #[test]
+    fn a_timed_fade_is_drawn_part_way() {
+        let mut r = town(|doc| {
+            doc["fade"] = serde_json::json!({
+                "variable": "coins", "ticks": 4, "color": [1, 2, 3, 200], "direction": "from_color"
+            });
+        });
+        let curtain = |r: &WorldRuntime| {
+            let h = hud(r, true);
+            let alpha = h
+                .list
+                .as_ref()
+                .unwrap()
+                .commands
+                .iter()
+                .find_map(|c| match c {
+                    DisplayCmd::DrawGeometry {
+                        fill: Some(axiom_ui::PaintFill::Solid(c)),
+                        ..
+                    } if (c.r, c.g, c.b) == (1, 2, 3) => Some(c.a),
+                    _ => None,
+                });
+            alpha
+        };
+        assert_eq!(curtain(&r), None, "20 coins: fully clear");
+        let g = r.state.gameplay.as_mut().unwrap();
+        let coins = g.compiled.variables.iter().position(|v| v == "coins");
+        g.values[coins.unwrap()] = axiom_core::gameplay::Scalar::Int(0);
+        r.step(&ActionMap::default());
+        assert_eq!(curtain(&r), Some(50), "a quarter of 200 after 1 of 4 steps");
+    }
+
+    /// At 2 window pixels per logical unit, window coordinates reach the choice drawn there.
+    #[test]
+    fn a_click_in_window_pixels_reaches_the_choice_at_scale_2() {
+        let r = pack("adv");
+        let g = r.state().gameplay.as_ref().unwrap();
+        let mut h = ContentHud::new();
+        h.prepare(Some(g), 2560, 1440, 2.0, input(true)).unwrap();
+        h.mark_drawn();
+        let choice = g.choices()[1].id.clone();
+        let logical = centre(&h, &format!("choice/{choice}"));
+        let at = (logical.0 * 2.0, logical.1 * 2.0);
+        match click(&mut h, at, at) {
+            (true, true, Some(RuntimeCommand::Choose { choice: c, .. })) => assert_eq!(c, choice),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An image keeps its handle while its file is the same, so it is not uploaded again, and
+    /// an image that nothing draws is not uploaded at all.
+    #[test]
+    fn images_keep_their_handles_and_only_drawn_ones_count() {
+        let mut r = pack("adv");
+        crate::bound_ui::prepare_assets(r.state.gameplay.as_mut()).unwrap();
+        let mut h = hud(&r, true);
+        assert_eq!(h.images.len(), 1, "the station picture");
+        let first = h.images[0].0;
+        assert!(draws_image(&h.list.as_ref().unwrap().commands, first));
+        assert!(!draws_image(
+            &h.list.as_ref().unwrap().commands,
+            ResourceHandle::new(first.id + 1, 1)
+        ));
+        h.source = None;
+        h.prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(true))
+            .unwrap();
+        assert_eq!(h.images[0].0, first, "the same file");
+        let g = r.state.gameplay.as_mut().unwrap();
+        for image in g.images.values_mut() {
+            Arc::make_mut(image).key.push('x');
+        }
+        h.source = None;
+        h.prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(true))
+            .unwrap();
+        assert_ne!(h.images[0].0, first, "another file");
+    }
+
+    /// On a machine with a GPU: a frame image whose slices are wider than it (valid content the
+    /// egui HUD draws) cannot be drawn by Axiom UI; the HUD keeps the error for the host
+    /// instead of failing the frame.
+    #[test]
+    fn a_hud_that_cannot_be_drawn_reports_it_instead_of_failing() {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let Some(gpu) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(gpu.request_device(&Default::default(), None)).unwrap();
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("content HUD target"),
+            size: wgpu::Extent3d {
+                width: 1280,
+                height: 720,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let mut r = pack("adv");
+        crate::bound_ui::prepare_assets(r.state.gameplay.as_mut()).unwrap();
+        let mut h = hud(&r, true);
+        assert!(h.render_or_fail(&device, &queue, &target, 1.0) > 0);
+        assert!(h.take_failure().is_none());
+        for c in &mut h.list.as_mut().unwrap().commands {
+            if let DisplayCmd::DrawImage {
+                nine_slice,
+                src_rect,
+                ..
+            } = c
+            {
+                let slices = serde_json::json!({"margins": [src_rect.w as u16, 0, 1, 0]});
+                *nine_slice = serde_json::from_value(slices).unwrap();
+            }
+        }
+        assert_eq!(h.render_or_fail(&device, &queue, &target, 1.0), 0);
+        let error = format!("{:#}", h.take_failure().expect("the error is kept"));
+        assert!(error.contains("nine_slice"), "{error}");
+        assert!(h.take_failure().is_none(), "taken once");
     }
 
     /// The session controls of a document that keeps them: locale buttons, save and load run

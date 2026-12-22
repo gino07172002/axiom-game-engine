@@ -21,12 +21,13 @@
 | A2 必要 | 文字高度依實際折行計算,用和繪製相同的字型量測;未放置 widget 的底部面板可用全寬 | ADV 英文存檔的對話折成兩行時,下一個 widget 往下讓;observation 的矩形包住全部文字 | G-41、G-39 |
 | A3 必要 | 互動狀態與外觀:snapshot 可給 hovered、pressed、focused、disabled、selected 的 widget(選項要能指到單一選項),依主題畫 | 按鈕滑過、按下、鍵盤焦點看得出來;暫停時按鈕變灰;目前語系的按鈕有標示 | G-7、G-29、G-33、G-36 |
 | A4 必要 | 命中查詢:給座標,回傳可互動的 widget、選項索引,以及滑桿該位置的數值 | 宿主不必照抄選項分割公式與滑桿軌道公式 | G-2、G-28、G-35 |
+| A11 必要 | 底部面板(未放置的 widget)超過視窗高度時可以捲動,滾輪與觀察到的矩形跟著捲動位置 | 800×480 視窗、16 個選項時,每個選項都捲得到、點得到 | G-50 |
 | A5 重要 | 每個 widget 的透明度、位移、縮放,以及顯示數字覆寫;進度條低值閃爍 | fade、slide、scale、pulse、shake、number roll、flash 都能播放;number roll 只改該 widget 顯示的數字,不影響條件 | G-21、G-24 |
 | A6 重要 | 沒有可見子項的 panel 不畫;可給安全區(inset),而且縮放仍依整個視窗計算 | axiom-town 沒有空方塊;開發列下方的 HUD 不縮小。宿主拿掉 `park` 與 `below` | G-34、G-38 |
 | A7 重要 | 支援 `session_controls`、`flow`、預設互動提示;按鈕可帶宿主動作名稱 | 宿主不必把這些當成假 widget 塞進文件 | G-23、G-32、G-34 |
 | A8 重要 | 字型 ID 對照:`load_font_bytes` 的 family 參數要生效 | 內容自帶字型可用 `ui.document` 的字型 ID 指定 | G-22 |
 | A9 次要 | modal 頁的焦點順序與鍵盤導覽 | 方向鍵、Tab、Enter 的行為由 adapter 決定,宿主只轉送 | G-26 |
-| A10 次要 | animation read 的鍵加 param;文字可標成「已解好」、不再在地化;圖片資源由 adapter 或 renderer 管理;沒變時不重新 lowering | 見各條目 | G-27、G-30、G-8、G-37、G-25 |
+| A10 次要 | animation read 的鍵加 param;文字可標成「已解好」、不再在地化;圖片資源由 adapter 或 renderer 管理;沒變時不重新 lowering;開啟頁面的 panel 也要檢查重疊;九宮格邊距大於圖片時縮小邊距而不是拒絕整份清單;淡入淡出的字幕套用 `caption_class` 的字型與陰影 | 見各條目 | G-27、G-30、G-8、G-37、G-25、G-51、G-52、G-53 |
 
 ### B. 繪製與嵌入(M3 起每個畫面都會用到)
 
@@ -64,7 +65,7 @@
 
 ### 建議順序
 
-1. 先做 **A1–A4 與 B1**:RTS、ADV 的 HUD 才恢復可用,M3 的外掛 HUD 也用得到 B1、B2。
+1. 先做 **A1–A4、A11 與 B1**:RTS、ADV 的 HUD 才恢復可用,M3 的外掛 HUD 也用得到 B1、B2。
 2. 接著 **B2–B6 與 C1–C6**:沒有這些,M4 之後的編輯器會缺功能。
 3. 其餘可以和 M3 之後的遷移同時進行。
 
@@ -128,3 +129,7 @@
 | G-47 | `ContextMenu` 是一層 `options` 字串:沒有子選單、快捷鍵文字、停用或勾選;右鍵只送出名稱固定的 `context_menu` action,位置要宿主自己處理 | `60d7866` 讀碼(`standard_widgets.rs`) | 卡 | 建議選單項目改成有結構的資料,並提供在游標處開啟 | 待證實 |
 | G-48 | 沒有可收合區塊(Collapsing/Accordion) | `60d7866` 全庫搜尋;現有編輯器 8 處 `CollapsingHeader` | 小(可用按鈕加 `visible` 綁定代替) | 建議提供會記住狀態的收合元件 | 待證實 |
 | G-49 | `TextArea` 的語法上色以整行為單位(`syntax_line_color`),不能逐字上色或標示錯誤位置 | `60d7866` 讀碼(`standard_widgets.rs`);現有 Shader 編輯器用 egui 的 `code_editor` 與自訂 `layouter` | 卡 | undo/redo、行號與搜尋標示已經有;建議接受逐段的顏色與底線 | 待證實 |
+| G-50 | adapter 的底部面板沒有捲動,也沒有高度上限:內容比視窗高時往上長出視窗,上面的項目看不到也點不到(egui 是視窗高 87% 內的 `ScrollArea`) | M2 Codex 審查第 1 輪(對照 `bound_ui.rs` 的 `bound_document` 與 `content_hud.rs` 的 lowering);出貨內容 `content/adv` 在 1280×720 沒有遇到 | 做不到(小視窗或選項多的對話,可能選不到選項) | 依使用者規則記錄後跳過 | 待 Axiom UI |
+| G-51 | 重疊診斷排除屬於頁面的根 panel,開啟中的頁面裡兩個 panel 重疊時 `ui_layout` 不回報 | M2 Codex 審查第 1 輪(讀碼:`compute_layout_diagnostics` 的 `page_owned_panels`) | 小(AI 檢查版面時看不到) | 依使用者規則記錄後跳過 | 待 Axiom UI |
+| G-52 | 九宮格左右(或上下)邊距相加大於來源圖片時,renderer 拒絕整份清單(`invalid_nine_slice`);這種內容能通過引擎驗證,egui 也畫得出來 | M2 Codex 審查第 1 輪(讀碼:`preflight_cmds`;以 GPU 測試重現) | 小 | 畫不出來時整份 HUD 退回 egui,遊戲不會結束(`ContentHud::render_or_fail`) | 已繞過 |
+| G-53 | 淡入淡出的字幕固定用 `sans` 字型置中,忽略 `caption_class` 的字型與陰影;進度直接取變數,不支援 `ticks` 的漸變 | M2 Codex 審查第 1 輪(讀碼:`lowering.rs` 的 ScreenFade) | 小 | 漸變由引擎算好後以變數傳入(`axiom.hud.fade`);字型與陰影接受差異 | 已繞過(字型、陰影除外) |

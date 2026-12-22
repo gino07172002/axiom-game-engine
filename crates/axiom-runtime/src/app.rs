@@ -1172,6 +1172,56 @@ impl App {
         self.hud_actions.extend(hud.key(nav));
     }
 
+    /// A gamepad menu button, as the key it stands for: the D-pad moves the focus among a modal
+    /// page's buttons and A runs the focused one.
+    fn content_hud_pad(&mut self, key: egui::Key) {
+        use crate::content_hud::Nav;
+        if let Some(hud) = &mut self.content_hud {
+            self.hud_actions.extend(hud.key(match key {
+                egui::Key::Enter => Nav::Activate,
+                egui::Key::ArrowUp | egui::Key::ArrowLeft => Nav::Prev,
+                _ => Nav::Next,
+            }));
+        }
+    }
+
+    /// Runs what the content HUD's clicks, drags and keys gave since the last frame, dropping
+    /// what the HUD can no longer do (the console opened, the game paused or was replaced, a
+    /// page closed in between).
+    fn take_hud_actions(&mut self, size: [u32; 2], scale: f32) -> Vec<Action> {
+        if self.hud_actions.is_empty() {
+            return Vec::new();
+        }
+        let mut actions = std::mem::take(&mut self.hud_actions);
+        if let Err(error) = self.prepare_content_hud(size[0], size[1], scale) {
+            self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+            return Vec::new();
+        }
+        let hud = self.content_hud.as_ref();
+        actions.retain(|action| hud.is_some_and(|hud| hud.allows(action)));
+        actions
+    }
+
+    /// The pointer is over the drawn content HUD: other buttons and the wheel are the HUD's
+    /// there too (egui's areas took them), though it does nothing with them.
+    fn over_content_hud(&self) -> bool {
+        let [x, y] = self.ui_host_cursor;
+        !self.captured
+            && self
+                .content_hud
+                .as_ref()
+                .is_some_and(|hud| hud.claims(x, y))
+    }
+
+    /// The content HUD cannot be drawn: egui draws it from now on, so the content stays
+    /// playable.
+    fn drop_content_hud(&mut self, error: &anyhow::Error) {
+        eprintln!("Axiom UI content HUD disabled, egui draws it: {error:#}");
+        self.content_hud = None;
+        self.hud_actions.clear();
+        self.ui.content_hud = false;
+    }
+
     /// A press went to egui: neither Axiom UI surface owns its release.
     fn yield_press_to_others(&mut self) {
         if let Some(host) = &mut self.ui_host {
@@ -1960,7 +2010,7 @@ impl App {
         if self.play_in_tab() {
             self.editor.as_ref().is_some_and(|e| e.game.hovered)
         } else {
-            !consumed
+            !consumed && !self.over_content_hud()
         }
     }
 
@@ -2533,6 +2583,7 @@ impl App {
         ];
         for (k, key) in keys.into_iter().enumerate() {
             if pressed[k] {
+                self.content_hud_pad(key);
                 raw.events.push(egui::Event::Key {
                     key,
                     physical_key: None,
@@ -4116,7 +4167,13 @@ impl App {
             event_loop.exit();
             return Ok(());
         }
-        actions.append(&mut self.hud_actions);
+        if let Some(config) = self
+            .renderer
+            .as_ref()
+            .map(|r| [r.config.width, r.config.height])
+        {
+            actions.extend(self.take_hud_actions(config, window.scale_factor() as f32));
+        }
         for action in actions {
             match action {
                 Action::Gameplay(command) => {
@@ -4341,7 +4398,8 @@ impl App {
             self.options.screenshot.as_deref()
         } else {
             None
-        };
+        }
+        .map(std::path::Path::to_path_buf);
         phases.mark("actions_history_audio");
         let frame = if self.chrome() {
             self.editor
@@ -4422,12 +4480,15 @@ impl App {
                 [width, height],
                 window.scale_factor() as f32,
             ) {
-                // The content stays playable: egui draws its HUD from now on.
-                eprintln!("Axiom UI content HUD disabled, egui draws it: {error:#}");
-                self.content_hud = None;
-                self.ui.content_hud = false;
+                self.drop_content_hud(&error);
+                if capture_path.is_some() {
+                    // egui's pass of this frame left the HUD out: capture the next one.
+                    self.frames -= 1;
+                    return Ok(());
+                }
             }
         }
+        let capturing = capture_path.is_some();
         let render_started = Instant::now();
         let rendered = self.renderer.as_mut().unwrap().render_with_overlay(
             &frame,
@@ -4444,7 +4505,7 @@ impl App {
                     f64::from(elapsed) * 1000.0,
                 )
             }),
-            capture_path,
+            capture_path.as_deref(),
         )?;
         if !in_flight && self.renderer.as_ref().unwrap().grab_in_flight() {
             // The whole frame (normal rendering + recording the copy), once per screenshot.
@@ -4456,6 +4517,14 @@ impl App {
         if !rendered {
             self.frames -= 1;
             return Ok(());
+        }
+        if let Some(error) = self.content_hud.as_mut().and_then(|hud| hud.take_failure()) {
+            self.drop_content_hud(&error);
+            if capturing {
+                // The capture has no HUD: take it again with egui's.
+                self.frames -= 1;
+                return Ok(());
+            }
         }
         if let Some(host) = &mut self.ui_host {
             // The readout shows wall-clock time between presents, not the capped simulation
@@ -5297,6 +5366,80 @@ mod tests {
             .unwrap()
             .live_target(app.runtime.state.tick)
             .is_none());
+    }
+
+    fn play_app(pack: &str) -> App {
+        let registry = crate::installed_registry();
+        let world = axiom_core::ContentPackage::load(
+            format!("{}/../../content/{pack}", env!("CARGO_MANIFEST_DIR")),
+            &registry.authoring,
+        )
+        .unwrap()
+        .world;
+        let store = Store::memory_with(registry.authoring.clone(), world).unwrap();
+        let mut app = App::new(RunOptions::default(), registry, store).unwrap();
+        app.ui.playing = true;
+        app.focused = true;
+        app.content_hud = Some(crate::content_hud::ContentHud::new());
+        app.runtime.step(&ActionMap::default());
+        app.prepare_content_hud(1280, 720, 1.0).unwrap();
+        app.content_hud.as_mut().unwrap().mark_drawn();
+        app
+    }
+
+    /// Over the content HUD the wheel, the orbit button and the secondary button are not the
+    /// game's; beside it they are.
+    #[test]
+    fn pointer_buttons_over_the_content_hud_are_not_the_games() {
+        let mut app = play_app("adv");
+        let hud = app.content_hud.as_ref().unwrap();
+        let key = "button/axiom.hud.save";
+        let (x, y) = hud.target_centre(key).unwrap();
+        app.ui_host_cursor = [x, y];
+        assert!(!app.pointer_to_game(false));
+        app.camera_pointer_wheel(1.0, false);
+        assert_eq!(app.wheel, 0.0);
+        app.ui_host_cursor = [4.0, 360.0];
+        assert!(app.pointer_to_game(false));
+        app.camera_pointer_wheel(1.0, false);
+        assert_eq!(app.wheel, 1.0);
+        assert!(!app.pointer_to_game(true), "egui's stays egui's");
+        // A captured pointer has no place on screen.
+        app.ui_host_cursor = [x, y];
+        app.captured = true;
+        assert!(app.pointer_to_game(false));
+    }
+
+    /// The gamepad's D-pad and A reach the buttons of a modal page, and what they run is
+    /// dropped when the console opens before the frame runs it.
+    #[test]
+    fn a_gamepad_uses_the_content_huds_modal_page() {
+        let mut app = play_app("axiom-town");
+        let open = axiom_core::gameplay::RuntimeCommand::Open {
+            page: "pause".into(),
+        };
+        app.runtime.command(&open).unwrap();
+        app.prepare_content_hud(1280, 720, 1.0).unwrap();
+        app.content_hud_pad(egui::Key::Enter);
+        app.content_hud_pad(egui::Key::ArrowDown);
+        app.content_hud_pad(egui::Key::Enter);
+        app.content_hud_pad(egui::Key::ArrowUp);
+        app.content_hud_pad(egui::Key::Enter);
+        let commands: Vec<_> = app
+            .take_hud_actions([1280, 720], 1.0)
+            .into_iter()
+            .map(|a| match a {
+                Action::Gameplay(c) => c,
+                _ => panic!("page buttons run commands"),
+            })
+            .collect();
+        assert_eq!(commands.len(), 3);
+        assert_ne!(commands[0], commands[1], "down moved the focus");
+        assert_eq!(commands[0], commands[2], "up moved it back");
+
+        app.content_hud_pad(egui::Key::Enter);
+        app.ui.console = true;
+        assert!(app.take_hud_actions([1280, 720], 1.0).is_empty());
     }
 
     #[test]

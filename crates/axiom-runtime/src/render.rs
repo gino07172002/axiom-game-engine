@@ -2331,9 +2331,10 @@ impl Renderer {
             self.queue
                 .submit(extra.drain(..).chain(std::iter::once(encoder.finish())));
             if let Some((hud, scale)) = content {
-                stats.ui_draw_calls += hud
-                    .render(&self.device, &self.queue, &frame.texture, scale)
-                    .context("Axiom UI content HUD")?;
+                // A HUD that cannot be drawn does not end the game: it keeps the error, and
+                // the host goes back to the egui HUD.
+                stats.ui_draw_calls +=
+                    hud.render_or_fail(&self.device, &self.queue, &frame.texture, scale);
             }
             if let Some((host, scale, dt_ms)) = overlay {
                 stats.ui_draw_calls += host

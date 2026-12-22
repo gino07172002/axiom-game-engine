@@ -281,3 +281,8 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
 - 量測(release,1280×720,`examples/content_hud_bench.rs`):宿主的 prepare 畫面沒變時 0.004 ms;Axiom UI 的 render 每幀 CPU 1.25–1.76 ms、約 2000–3300 次配置(egui 的 pass + tessellate 0.07–0.15 ms、171–476 次,不含 egui 的 GPU 上傳與繪製,階段不同,不能直接當倍數比),在 16 ms 預算內,細節見 G-17。
 - 新缺口:G-21–G-41(其中 G-40、G-41 待 Axiom UI)。
 - backlog:FPS 讀數蓋住開發列與 HUD 左上的標題,四個角落都已有 HUD,移到 M3 外掛 HUD 重做時統一安排;英文長句重疊(G-41)、RTS region(G-40)等 Axiom UI 修好後回來做。
+- Codex 審查第 1 輪(`target/ui-m2/review/codex-m2-1.md`,7 P0、6 P1):
+  - 已修:renderer 拒絕清單時退回 egui,不再結束遊戲(擷取時重拍一張);作者用了 `axiom.hud.` 開頭的 ID 時退回 egui,不會誤觸存檔;手把方向鍵與 A 可操作 modal 頁;右鍵、中鍵、滾輪落在 HUD 上時不再傳給遊戲;頁面關閉或暫停時取消滑桿拖曳,改變視窗大小時軌道跟著更新;定時的淡入淡出照引擎算出的進度畫;等待執行的點擊在執行前重新確認 HUD 仍允許;圖片依內容沿用 handle,只上傳有畫到的;補 2× 縮放的實際點擊測試。
+  - 依使用者規則記錄、跳過:底部面板不能捲動(P0,G-50)、頁面內 panel 的重疊診斷(P1,G-51)。
+  - 併入既有的 M4 輸入分流 backlog:命中區在 present 之前就更新(P1,M1 第 5–7 輪已列)、內容 HUD 畫在 egui console 之上但按下時 console 優先(P1,M1 結案時列的「上下順序統一」)。
+  - 圖片第一次畫到時,整張的 alpha 轉換與上傳仍在主執行緒,沒有分幀;大圖的成本未量測。
