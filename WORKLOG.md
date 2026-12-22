@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-22 — Claude (Opus 5.6) — Axiom UI M2 slice 5 and the to-do list for Axiom UI (branch `engine-separation`, local only, never pushed)
+
+**Done:** M1 smoke (A5) run on the Axiom UI HUD; `examples/content_hud_bench.rs` (CPU time and allocations of `ContentHud`); PLAN "M2 內容 HUD" entry; GAPS starts with a prioritized "待實作清單" with acceptance conditions (G-1…G-49; G-42…G-49 are editor needs found by reading Axiom UI `60d7866`, not hit yet).
+
+**Verification:** debug gate 1481/0/7, fmt, clippy, B1–B3, fixture 10/10; `scripts/m1-smoke-test.ps1` exit 0 (`artifacts/m1-20261222-191325-787`), 4 screenshots inspected. Release bench numbers in G-17.
+
+**User decision (2026-12-22):** the user improves Axiom UI first, from the GAPS list. When they give a commit: bump the pinned rev, check each item, remove the G-34/G-38 workarounds. Axiom UI `60d7866` is newer than our pin `e4077bd` but does not change the adapter or the wgpu renderer.
+
+**Next:** Codex review of M2 (`a40ed27..HEAD`, gpt-6.2-sol high), fix, close M2, delete `target/ui-m2/before/`. Known open: wrapped text overlaps (G-41, English ADV), RTS regions (G-40), number roll shows the final value (G-21), FPS readout position (moved to M3: every corner already holds a HUD).
+
 ## 2026-12-22 — Claude (Opus 5.5) — Axiom UI M2 slices 1–4: content HUD drawn by Axiom UI (branch `engine-separation`, local only, never pushed)
 
 **Done:** `e64e0ac` slices 1–3 (`crates/axiom-runtime/src/content_hud.rs`: `ui.document` HUD lowered by the adapter and drawn by Axiom UI; host-side clicks, sliders, session controls, default prompt, images, modal keyboard focus). `15aaf34` slice 4: `observe.ui_layout` matches the egui HUD (scale in window px, region-only docs, `top_right` session region, no `document` region), empty root panels hidden, pages under the top modal hidden, HUD laid out below the dev bar (`UiState::hud_top`). Axiom UI is a git dependency pinned to `e4077bdb…`. GAPS now G-1…G-40. Work notes: `target/ui-m2/m2.rigor.md` (not committed).

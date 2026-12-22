@@ -264,3 +264,20 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
   - 第 10–15 輪的 P1 全部是新加測試的覆蓋缺口或少見的目標格式,沒有再找到讀數行為本身的錯誤。
 - **M1 結案(使用者決定,2026-12-20)**:審查到第 15 輪為止。第 10–15 輪沒有 P0,P1 都是新加測試的缺口或少見的目標格式(都已修並做 mutation 檢查);完整閘門(1462/0/7、B1–B3、fixture 10/10)與實機點擊切換都通過。沒有一輪回報「零 P0/P1」;使用者選擇在此結案,不再追求。backlog:M2(讀數位置與內容 HUD/狀態列重疊)、M4(指標邊界情況、overlay 錯誤時的 egui texture 收尾、上下順序統一)。
 - 新缺口:G-14(嵌入也帶進桌面平台依賴)、G-15(沒有不派送事件的命中查詢)、G-16(點過的按鈕保留焦點框)、G-17(每次繪製重建 GPU buffer)、G-18(GPU 資源不能換 device);G-5 已繞過。
+
+### M2 內容 HUD(2026-12-20 – 12-22,審查前)
+
+- 做法:`content_hud.rs` 的 `ContentHud` 把 `ui.document` 轉成 adapter 的文件(依內容快取),每幀組 snapshot,有變才 `lower_to_display_list`,在 egui 之後、FPS 讀數之前畫上去;點擊、滑桿、modal 的鍵盤焦點由宿主依 observation 的矩形判定,執行與 egui 相同的命令。只在沒有編輯器時使用(開發 Play、player、無視窗擷取);編輯器的 Game 分頁與 UI Editor 畫布仍是 egui(M4、UI Editor 批次)。prepare 失敗時退回 egui。
+- 驗收:
+  - A1:ADV 用滑鼠點到結局(`target/ui-m2/after/b1_*.png`,observe `ending: "rescue"`)。
+  - A2:axiom-town 暫停頁 → 設定頁 → 拖曳總音量(observe `audio.master` 0.80 → 0.25 → 0.65)。
+  - A3:ADV 存檔、選項、讀檔回到原節點;語系切換。
+  - A4:`tests/content_hud_layout.rs` 對照 egui 的 `ui_layout`(7 個場景 × 兩種視窗 × 兩種縮放,根 panel 中心最多差 3.99%);比對規則與不比的部分見測試檔與 GAPS G-39、G-40。
+  - A5:`scripts/m1-smoke-test.ps1`(含 M0)通過,截圖由 Axiom UI 畫。
+- 決定:
+  - effects 降級顯示最終狀態(使用者,2026-12-20,G-21);number roll 也不做(改 variables 會連條件一起變,G-21)。
+  - region 寬度與換行排列:先降級並記錄(使用者,2026-12-22,G-40;RTS、street 的 HUD 難用)。
+  - 使用者規則(2026-12-22):Axiom UI 做不到的先記錄在 GAPS、跳過,不在宿主模擬,等 Axiom UI 修好再回來做。規則之前完成的 G-34(隱藏空 panel)、G-38(開發列下方排版)繞法保留,標成「待 Axiom UI 後移除」。
+- 量測(release,1280×720,`examples/content_hud_bench.rs`):宿主的 prepare 畫面沒變時 0.004 ms;Axiom UI 的 render 每幀 CPU 1.25–1.76 ms、約 2000–3300 次配置(egui 的 pass + tessellate 0.07–0.15 ms、171–476 次,不含 egui 的 GPU 上傳與繪製,階段不同,不能直接當倍數比),在 16 ms 預算內,細節見 G-17。
+- 新缺口:G-21–G-41(其中 G-40、G-41 待 Axiom UI)。
+- backlog:FPS 讀數蓋住開發列與 HUD 左上的標題,四個角落都已有 HUD,移到 M3 外掛 HUD 重做時統一安排;英文長句重疊(G-41)、RTS region(G-40)等 Axiom UI 修好後回來做。
