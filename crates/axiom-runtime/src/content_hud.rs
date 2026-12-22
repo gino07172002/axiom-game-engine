@@ -1289,8 +1289,8 @@ impl ContentHud {
         self.drag = None;
     }
 
-    /// Drops a pending click or drag without running it (focus lost, pointer captured, cursor
-    /// left the window). The release that follows, if any, is still taken.
+    /// Drops a pending click or drag without running it (focus lost, pointer
+    /// captured). The release that follows, if any, is still taken.
     pub fn cancel(&mut self) {
         self.pressed = None;
         self.drag = None;

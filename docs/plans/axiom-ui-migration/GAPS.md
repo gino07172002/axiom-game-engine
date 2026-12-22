@@ -28,6 +28,7 @@
 | A8 重要 | 字型 ID 對照:`load_font_bytes` 的 family 參數要生效;同一個 family 再載入時可替換,或能移除字型 | 內容自帶字型可用 `ui.document` 的字型 ID 指定;熱重載改過的字型檔後立刻看到新字形,不必重建字型系統與 renderer | G-22、G-54 |
 | A9 次要 | 焦點順序與鍵盤導覽(modal 頁,以及沒有 modal 頁時的按鈕、選項、滑桿) | 方向鍵、Tab、Enter 的行為由 adapter 決定,宿主只轉送;滑桿可用方向鍵調整 | G-26 |
 | A12 次要 | 非 modal 頁的面板和底層面板一起依 `z` 排序 | `z` 較高的底層面板畫在非 modal 頁之上;modal 頁仍在最上層 | G-55 |
+| A13 次要 | 條件比較:兩邊都是整數時以 `i64` 比較 | `9007199254740992 >= 9007199254740993` 為假 | G-56 |
 | A10 次要 | animation read 的鍵加 param;文字可標成「已解好」、不再在地化;圖片資源由 adapter 或 renderer 管理;沒變時不重新 lowering;開啟頁面的 panel 也要檢查重疊;九宮格邊距大於圖片時縮小邊距而不是拒絕整份清單;淡入淡出的字幕套用 `caption_class` 的字型與陰影 | 見各條目 | G-27、G-30、G-8、G-37、G-25、G-51、G-52、G-53 |
 
 ### B. 繪製與嵌入(M3 起每個畫面都會用到)
@@ -136,3 +137,4 @@
 | G-53 | 淡入淡出的字幕固定用 `sans` 字型置中,忽略 `caption_class` 的字型與陰影;進度直接取變數,不支援 `ticks` 的漸變 | M2 Codex 審查第 1 輪(讀碼:`lowering.rs` 的 ScreenFade) | 小 | 漸變由引擎算好後以變數傳入(`axiom.hud.fade`);字型與陰影接受差異 | 已繞過(字型、陰影除外) |
 | G-54 | `FontSystem` 只能加入字型,不能移除或替換;重載改過的字型檔時,同一個 family 會同時有新舊兩份,選到哪一份不確定 | M2 Codex 審查第 2 輪(讀碼:`text.rs` 的 `load_font_bytes`) | 小 | 宿主在字型內容改變時重建 `FontSystem` 與 renderer(只在熱重載字型時發生;重建時間未量測) | 已繞過 |
 | G-55 | 開啟中的非 modal 頁一律畫在底層面板與 region 之後,面板的 `z` 只在同一頁內比較;egui 把它們和底層面板一起依 `z` 排 | M2 Codex 審查第 5 輪(讀碼:adapter `lowering.rs` 的 `base_roots` 與 `open_pages`) | 小 | 無,依規則跳過。出貨內容沒有非 modal 頁;建議 adapter 把非 modal 頁的根面板併入底層一起依 `z` 排序,modal 頁才疊在上面 | 待 Axiom UI |
+| G-56 | 條件的大小比較先把兩邊轉成 `f64`,超過 2^53 的整數會比錯;引擎以 `i64` 比整數 | M2 Codex 審查第 6 輪(讀碼:adapter `lowering.rs` 的條件比較、引擎 `gameplay.rs` 的 `Test::Ge`) | 小 | 無,依規則跳過;只影響超過約 9×10^15 的整數 | 待 Axiom UI |

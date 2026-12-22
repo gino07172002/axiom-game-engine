@@ -1,8 +1,10 @@
 # WORKLOG
 
-## 2026-12-22 — Claude (Opus 5.6) — Axiom UI M2: Codex review rounds 1–5 (branch `engine-separation`, local only, never pushed)
+## 2026-12-22 — Claude (Opus 5.6) — Axiom UI M2: Codex review rounds 1–6 (branch `engine-separation`, local only, never pushed)
 
-**Done:** round 1 fixes `7ca3283`; round 2 fixes `4a77c06`; round 3 fixes `fe197ea`; round 4 fixes `d25c10e`; round 5 fixes in the commit after it (details per finding in PLAN.md, new gaps G-54, G-55). Skipped under the record-and-skip rule: G-50, G-51, G-55. Touch stays in the M4 input backlog.
+**Done:** round 1 fixes `7ca3283`; round 2 fixes `4a77c06`; round 3 fixes `fe197ea`; round 4 fixes `d25c10e`; round 5 fixes `49d2123`; round 6 fixes in the commit after it (details per finding in PLAN.md, new gaps G-54–G-56). Skipped under the record-and-skip rule: G-50, G-51, G-55, G-56. Touch stays in the M4 input backlog.
+
+**Verification (debug), round 6:** gate 1504/0/7, fmt, clippy, B1–B3, fixture 10/10; mutations 3/3 caught; `scripts/m1-smoke-test.ps1` exit 0 (`artifacts/m1-20261223-043432-893`, `before-key.png` inspected). Not tested automatically: "egui actions first" in the frame loop.
 
 **Verification (debug), round 5:** gate 1503/0/7, fmt, clippy, B1–B3, fixture 10/10; mutations 7/7 caught; `scripts/m1-smoke-test.ps1` exit 0 (`artifacts/m1-20261223-031205-090`).
 

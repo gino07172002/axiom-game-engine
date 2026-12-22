@@ -1310,11 +1310,9 @@ impl App {
     /// (its hit areas must match what the next frame shows), focus loss cancels a taken press,
     /// and the cursor leaving ends hover.
     fn ui_host_window(&mut self, event: &WindowEvent) {
+        // The cursor can leave and come back with the button held: a slider goes on (egui's do).
         if let Some(hud) = &mut self.content_hud {
-            if matches!(
-                event,
-                WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. }
-            ) {
+            if matches!(event, WindowEvent::Focused(false)) {
                 hud.cancel();
             }
         }
@@ -4237,7 +4235,11 @@ impl App {
             .as_ref()
             .map(|r| [r.config.width, r.config.height])
         {
-            actions.extend(self.take_hud_action(config, window.scale_factor() as f32));
+            // What egui gave runs first and can replace the game (Restart): the HUD's waits for
+            // the next frame, which checks it against what is there then.
+            if actions.is_empty() {
+                actions.extend(self.take_hud_action(config, window.scale_factor() as f32));
+            }
         }
         for action in actions {
             match action {
@@ -5604,8 +5606,30 @@ mod tests {
         assert!(app.content_hud_key(KeyCode::Space, false, true));
         assert_eq!(app.hud_actions.len(), 1, "a held key runs it once");
         app.hud_actions.clear();
-        // egui takes a press: the keyboard goes with it.
-        app.yield_press_to_others();
+        // A click on egui's resume button: the keyboard goes with it.
+        app.ui.playing = false;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let ctx = app.ctx.clone();
+            let _ = ctx.run(input, |ctx| {
+                crate::ui::draw_generic(ctx, app.runtime.state(), &mut app.ui);
+            });
+        }
+        app.ui_host_cursor = [640.0, 28.0];
+        for state in [ElementState::Pressed, ElementState::Released] {
+            assert!(!app.ui_host_pointer(&WindowEvent::MouseInput {
+                device_id: winit::event::DeviceId::dummy(),
+                state,
+                button: MouseButton::Left,
+            }));
+        }
+        app.ui.playing = true;
         assert!(!app.content_hud_key(KeyCode::Space, false, false));
         assert!(app.hud_actions.is_empty(), "the HUD lost the focus");
         app.content_hud_key(KeyCode::Tab, false, false);
@@ -5616,6 +5640,41 @@ mod tests {
         app.content_hud_key(KeyCode::Escape, false, false);
         app.content_hud_key(KeyCode::Enter, false, false);
         assert!(app.hud_actions.is_empty(), "Escape takes the focus off");
+    }
+
+    /// A slider dragged out of the window and back goes on; losing the window's focus ends it.
+    #[test]
+    fn a_slider_drag_survives_the_cursor_leaving_the_window() {
+        let mut app = play_app("axiom-town");
+        let open = axiom_core::gameplay::RuntimeCommand::Open {
+            page: "settings".into(),
+        };
+        app.runtime.command(&open).unwrap();
+        let device_id = winit::event::DeviceId::dummy();
+        let left = |state| WindowEvent::MouseInput {
+            device_id,
+            state,
+            button: MouseButton::Left,
+        };
+        for (event, slides) in [
+            (WindowEvent::CursorLeft { device_id }, 1),
+            (WindowEvent::Focused(false), 0),
+        ] {
+            app.prepare_content_hud(1280, 720, 1.0).unwrap();
+            let hud = app.content_hud.as_mut().unwrap();
+            hud.mark_drawn();
+            let (x, y) = hud.target_centre("slider/settings_master").unwrap();
+            app.ui_host_cursor = [x, y];
+            assert!(app.ui_host_pointer(&left(ElementState::Pressed)));
+            app.ui_host_window(&event);
+            app.ui_host_pointer(&WindowEvent::CursorMoved {
+                device_id,
+                position: winit::dpi::PhysicalPosition::new(f64::from(x) - 60.0, f64::from(y)),
+            });
+            assert!(app.ui_host_pointer(&left(ElementState::Released)));
+            assert_eq!(app.hud_actions.len(), slides);
+            app.hud_actions.clear();
+        }
     }
 
     /// Two quick uses of a page's Close button close that page only, though the page under it has
