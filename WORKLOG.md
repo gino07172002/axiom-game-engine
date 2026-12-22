@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-22 — Claude (Opus 5.6) — Axiom UI M2: Codex review rounds 1–2 (branch `engine-separation`, local only, never pushed)
+
+**Done:** round 1 fixes `7ca3283`; round 2 fixes in the commit that adds this entry (details per finding in PLAN.md, new gap G-54). Skipped under the record-and-skip rule: G-50, G-51. Touch stays in the M4 input backlog.
+
+**Verification (debug):** gate 1495/0/7, fmt, clippy, B1–B3, fixture 10/10; 5 new tests, mutations 9/9 caught; `scripts/m1-smoke-test.ps1` exit 0 (`artifacts/m1-20261222-225819-626`); headless capture of a document that falls back to egui inspected.
+
+**Not verified:** the headless panic of round 2 P0 did not reproduce here; a loopback screenshot that meets a failing HUD frame, right click / wheel / gamepad in a live window, and touch hardware were not tried.
+
+**Next:** Codex round 3; close M2 when only test-gap P1s remain (ask the user), then delete `target/ui-m2/before/`. The user is improving Axiom UI from the GAPS list.
+
 ## 2026-12-22 — Claude (Opus 5.6) — Axiom UI M2 slice 5 and the to-do list for Axiom UI (branch `engine-separation`, local only, never pushed)
 
 **Done:** M1 smoke (A5) run on the Axiom UI HUD; `examples/content_hud_bench.rs` (CPU time and allocations of `ContentHud`); PLAN "M2 內容 HUD" entry; GAPS starts with a prioritized "待實作清單" with acceptance conditions (G-1…G-49; G-42…G-49 are editor needs found by reading Axiom UI `60d7866`, not hit yet).

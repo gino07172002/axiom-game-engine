@@ -431,6 +431,18 @@ impl Run {
             Run::Slide { .. } => None,
         }
     }
+
+    /// Whether using this can give `action` (a slider gives any value of its own).
+    fn gives(&self, action: &Action) -> bool {
+        match (self, action) {
+            (Run::Save, Action::Save) | (Run::Load, Action::Load) => true,
+            (Run::Command(a), Action::Gameplay(b)) => a == b,
+            (Run::Slide { slider, .. }, Action::Gameplay(RuntimeCommand::Slide { widget, .. })) => {
+                slider.id == *widget
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A button, choice or slider of the drawn HUD, in logical window coordinates.
@@ -439,6 +451,8 @@ struct Target {
     /// same target.
     key: String,
     rect: [f32; 4],
+    /// The surface it is drawn on ([`surface`]).
+    surface: usize,
     /// What using it does; none while it cannot be used (the game is paused, the console is
     /// open, its condition is false, or a modal page above it is open).
     run: Option<Run>,
@@ -507,6 +521,42 @@ fn on_page<'a>(
     false
 }
 
+/// The place in the paint order of the root panel or region that holds a widget or panel of the
+/// last lowering (higher is drawn later): `panel` is the panel holding it, or itself. The
+/// adapter draws the root panels, then the regions, then the panels of open pages.
+fn surface(
+    observation: &adapter::LayoutObservation,
+    doc: &adapter::UiDocument,
+    id: &str,
+    panel: Option<&str>,
+) -> usize {
+    let panels = &observation.panels;
+    let find = |id: &str| panels.iter().position(|p| p.id == id);
+    let Some(mut root) = panel.and_then(find) else {
+        let region = doc
+            .regions
+            .get(id)
+            .and_then(|r| serde_json::to_value(r).ok());
+        let name = region.as_ref().and_then(|r| r.as_str());
+        let regions = &observation.regions;
+        let at = regions
+            .iter()
+            .position(|r| r.region == name.unwrap_or("document"));
+        return panels.len() + at.unwrap_or(0);
+    };
+    for _ in 0..panels.len() {
+        match panels[root].parent.as_deref().and_then(find) {
+            Some(parent) => root = parent,
+            None => break,
+        }
+    }
+    let paged = |page: &adapter::UiPage| page.panels.contains(&panels[root].id);
+    if doc.pages.values().any(paged) {
+        root += panels.len() + observation.regions.len();
+    }
+    root
+}
+
 /// Moves a list lowered for the window below its top `top` logical pixels down by `top`, into
 /// a window `height` logical pixels high (Axiom UI has no inset to lay out in: GAPS G-38).
 fn below(
@@ -565,8 +615,9 @@ pub struct ContentHud {
     ring: bool,
     observation: Option<adapter::LayoutObservation>,
     fonts: FontSystem,
-    /// Content font files already in `fonts`.
-    font_paths: Vec<String>,
+    /// Content fonts in `fonts`: the family each file declares, and the engine's name for the
+    /// file's bytes.
+    loaded_fonts: Vec<(String, egui::FontFamily)>,
     /// The document's images by ID with their handles, and the last handle given out. An image
     /// with the same file and bytes keeps its handle (and its upload) across conversions; a
     /// handle never names another image.
@@ -578,8 +629,9 @@ pub struct ContentHud {
     /// running game.
     targets: Vec<Target>,
     targets_live: bool,
-    /// Rectangles a press is taken on (panels, regions and widgets), logical coordinates.
-    areas: Vec<[f32; 4]>,
+    /// Rectangles a press is taken on (panels, regions and widgets), logical coordinates, each
+    /// with its surface ([`surface`]).
+    areas: Vec<([f32; 4], usize)>,
     /// A modal page is open: its scrim covers the window, so every press is the HUD's.
     modal: bool,
     /// Key of the keyboard-focused button of the top modal page.
@@ -588,8 +640,9 @@ pub struct ContentHud {
     drawn: bool,
     /// The release that comes next belongs to the HUD (its press was taken).
     owns_release: bool,
-    /// Key of the target the taken press landed on, until it is released or cancelled.
-    pressed: Option<String>,
+    /// Key of the target the taken press landed on and what a click on it does, until it is
+    /// released, cancelled or can no longer do that.
+    pressed: Option<(String, Action)>,
     /// The slider the taken press landed on, until it is released or cancelled.
     drag: Option<Drag>,
     /// Why the last draw failed, until the host takes it.
@@ -613,7 +666,7 @@ impl ContentHud {
             ring: false,
             observation: None,
             fonts: FontSystem::with_system_defaults(),
-            font_paths: Vec::new(),
+            loaded_fonts: Vec::new(),
             textures: BTreeMap::new(),
             images: Vec::new(),
             last_image: 0,
@@ -629,6 +682,11 @@ impl ContentHud {
             drag: None,
             failure: None,
         }
+    }
+
+    /// The last [`Self::render_or_fail`] drew nothing, and the host has not taken why yet.
+    pub fn failed(&self) -> bool {
+        self.failure.is_some()
     }
 
     /// Why the last [`Self::render_or_fail`] drew nothing, once.
@@ -676,6 +734,7 @@ impl ContentHud {
             self.modal = false;
             self.focus = None;
             self.drawn = false;
+            self.pressed = None;
             self.drag = None;
             return Ok(());
         };
@@ -694,6 +753,7 @@ impl ContentHud {
             self.doc = Some(doc);
             self.source = Some((g.compiled.clone(), g.fonts.len(), g.images.len()));
             self.list = None;
+            self.pressed = None;
             self.drag = None;
         }
         let window = UiViewport::full(width, height, scale);
@@ -824,7 +884,7 @@ impl ContentHud {
         self.targets.clear();
         self.areas.clear();
         self.targets_live = live;
-        let Some(observation) = &self.observation else {
+        let (Some(observation), Some(doc)) = (&self.observation, &self.doc) else {
             return;
         };
         let top = g.compiled.ui.as_ref().and_then(|doc| {
@@ -838,6 +898,7 @@ impl ContentHud {
         let node = g.node.map(|n| &g.compiled.nodes[n]);
         for w in &observation.widgets {
             let usable = on_top(w.panel.as_deref());
+            let surface = surface(observation, doc, &w.id, w.panel.as_deref());
             if let Some(rest) = w.id.strip_prefix(EXTRA) {
                 // The session controls work while paused, as the egui HUD's do.
                 let run = match rest {
@@ -853,6 +914,7 @@ impl ContentHud {
                     self.targets.push(Target {
                         key: format!("button/{}", w.id),
                         rect: w.rect,
+                        surface,
                         run: usable.then_some(run),
                         focusable: false,
                     });
@@ -874,6 +936,7 @@ impl ContentHud {
                     self.targets.push(Target {
                         key: format!("button/{id}"),
                         rect: w.rect,
+                        surface,
                         focusable: top.is_some() && run.is_some(),
                         run,
                     });
@@ -885,6 +948,7 @@ impl ContentHud {
                         self.targets.push(Target {
                             key: format!("choice/{}", choice.id),
                             rect,
+                            surface,
                             run: node.filter(|_| live && usable).map(|n| {
                                 Run::Command(RuntimeCommand::Choose {
                                     node: n.id.clone(),
@@ -898,6 +962,7 @@ impl ContentHud {
                 BoundWidget::Slider(s) => self.targets.push(Target {
                     key: format!("slider/{}", s.id),
                     rect: w.rect,
+                    surface,
                     run: (live && usable && g.test(&s.when)).then(|| Run::Slide {
                         slider: s.clone(),
                         committed: g.slider_value(s),
@@ -910,25 +975,36 @@ impl ContentHud {
         // The default prompt is not interactive (the egui HUD's is not either): presses on
         // it go on to the game.
         let shown = |id: &str| id != PROMPT_PANEL && id != PROMPT;
-        let rects = observation
-            .regions
+        let after_panels = observation.panels.len();
+        let regions = observation.regions.iter().enumerate();
+        self.areas
+            .extend(regions.map(|(i, r)| (r.rect, after_panels + i)));
+        let panels = observation
+            .panels
             .iter()
-            .map(|r| r.rect)
-            .chain(
-                observation
-                    .panels
-                    .iter()
-                    .filter(|p| shown(&p.id))
-                    .map(|p| p.rect),
-            )
-            .chain(
-                observation
-                    .widgets
-                    .iter()
-                    .filter(|w| shown(&w.id))
-                    .map(|w| w.rect),
+            .map(|p| (&p.id, Some(&p.id), p.rect));
+        let widgets = observation
+            .widgets
+            .iter()
+            .map(|w| (&w.id, w.panel.as_ref(), w.rect));
+        self.areas
+            .extend(
+                panels
+                    .chain(widgets)
+                    .filter(|(id, ..)| shown(id))
+                    .map(|(id, panel, rect)| {
+                        let on = surface(observation, doc, id, panel.map(String::as_str));
+                        (rect, on)
+                    }),
             );
-        self.areas.extend(rects);
+        // A press goes on only while its target still does what it did when pressed.
+        if let Some((key, action)) = self.pressed.take() {
+            let same =
+                |t: &Target| t.key == key && t.run.as_ref().is_some_and(|r| r.gives(&action));
+            if self.targets.iter().any(same) {
+                self.pressed = Some((key, action));
+            }
+        }
         // A drag goes on only while its slider can be used, on the track as it is now (its
         // page can close, the game pause or the window resize under it).
         if let Some(drag) = self.drag.take() {
@@ -1039,15 +1115,7 @@ impl ContentHud {
         self.targets
             .iter()
             .filter_map(|t| t.run.as_ref())
-            .any(|run| match (run, action) {
-                (Run::Save, Action::Save) | (Run::Load, Action::Load) => true,
-                (Run::Command(a), Action::Gameplay(b)) => a == b,
-                (
-                    Run::Slide { slider, .. },
-                    Action::Gameplay(RuntimeCommand::Slide { widget, .. }),
-                ) => slider.id == *widget,
-                _ => false,
-            })
+            .any(|run| run.gives(action))
     }
 
     /// Whether a press at `(x, y)` physical window pixels lands on the drawn HUD.
@@ -1056,13 +1124,19 @@ impl ContentHud {
             return false;
         }
         let (x, y) = (x / self.scale, y / self.scale);
-        self.modal || self.areas.iter().any(|r| contains(r, x, y))
+        self.modal || self.areas.iter().any(|(r, _)| contains(r, x, y))
     }
 
     fn target_at(&self, x: f32, y: f32) -> Option<&Target> {
         let (x, y) = (x / self.scale, y / self.scale);
-        // Later targets are drawn over earlier ones.
-        self.targets.iter().rev().find(|t| contains(&t.rect, x, y))
+        // Only the topmost surface there gets the press, also where it has no target (egui's
+        // areas do the same); on it, later targets are drawn over earlier ones.
+        let on = |(r, _): &&([f32; 4], usize)| contains(r, x, y);
+        let top = self.areas.iter().filter(on).map(|(_, s)| *s).max()?;
+        self.targets
+            .iter()
+            .rev()
+            .find(|t| t.surface == top && contains(&t.rect, x, y))
     }
 
     /// Routes one pointer event at `(x, y)` physical window pixels: whether the HUD took it
@@ -1093,7 +1167,12 @@ impl ContentHud {
                         drag.value = drag.at(x / self.scale);
                         self.drag = Some(drag);
                     }
-                    Some((_, t)) => self.pressed = Some(t.key.clone()),
+                    // A target that does nothing now does not start a click: it could do
+                    // something by the release.
+                    Some((run, t)) => {
+                        let action = run.as_ref().and_then(Run::action);
+                        self.pressed = action.map(|a| (t.key.clone(), a));
+                    }
                     None => {}
                 }
                 (take, None)
@@ -1111,10 +1190,9 @@ impl ContentHud {
                     return (take, slide);
                 }
                 let action = pressed
-                    .and_then(|key| self.target_at(x, y).filter(|t| t.key == key))
-                    .and_then(|t| t.run.as_ref())
-                    .and_then(Run::action);
-                (take, action.filter(|_| take))
+                    .filter(|(key, _)| take && self.target_at(x, y).is_some_and(|t| &t.key == key))
+                    .map(|(_, action)| action);
+                (take, action)
             }
         }
     }
@@ -1156,16 +1234,30 @@ impl ContentHud {
             fade.caption_variable = Some(FADE_CAPTION.into());
         }
         let mut families = BTreeMap::new();
-        for (id, font) in &g.fonts {
-            let Some(family) = font_family(&font.bytes) else {
-                continue;
-            };
-            if !self.font_paths.contains(&font.path) {
+        let content_fonts: Vec<_> = g
+            .fonts
+            .iter()
+            .filter_map(|(id, font)| Some((id, font, font_family(&font.bytes)?)))
+            .collect();
+        // A changed file declares the family of the one it replaces, and a font system cannot
+        // drop a font (GAPS G-54): start a new one. The renderer's glyphs belong to the old one.
+        let replaced = self.loaded_fonts.iter().any(|(family, key)| {
+            content_fonts.iter().any(|(_, _, f)| f == family)
+                && !content_fonts.iter().any(|(_, font, _)| font.family == *key)
+        });
+        if replaced {
+            self.fonts = FontSystem::with_system_defaults();
+            self.loaded_fonts.clear();
+            self.gpu = None;
+        }
+        for (id, font, family) in content_fonts {
+            if !self.loaded_fonts.iter().any(|(_, key)| *key == font.family) {
                 self.fonts
                     .load_font_bytes(&family, font.bytes.to_vec())
                     .map_err(anyhow::Error::msg)
                     .with_context(|| format!("load font {}", font.path))?;
-                self.font_paths.push(font.path.clone());
+                self.loaded_fonts
+                    .push((family.clone(), font.family.clone()));
             }
             families.insert(id.clone(), family);
         }
@@ -1787,7 +1879,7 @@ mod tests {
         let o = h.observation.as_ref().unwrap();
         assert_eq!(o.screen, [1280.0, 720.0]);
         assert!(h.targets.iter().all(|t| t.rect[1] >= top));
-        assert!(h.areas.iter().all(|a| a[1] >= top));
+        assert!(h.areas.iter().all(|(a, _)| a[1] >= top));
         let tracker = o.panel_rect("tracker").unwrap();
         // Its offset of 10 is scaled to the window below the bar.
         assert!(tracker[1] > top + 9.0, "{tracker:?}");
@@ -1825,6 +1917,142 @@ mod tests {
             g.fonts.clear();
         }
         g
+    }
+
+    /// A press on a choice that cannot be used starts no click, even when it can be used by the
+    /// release; and one that stops being usable while held runs nothing either.
+    #[test]
+    fn a_press_runs_only_what_its_target_did_when_pressed() {
+        let r = pack("adv");
+        let g = r.state().gameplay.as_ref().unwrap();
+        let key = format!("choice/{}", g.choices()[0].id);
+        let live = |h: &mut ContentHud, live: bool| {
+            h.prepare(Some(g), 1280, 720, 1.0, input(live)).unwrap();
+        };
+        let mut h = hud(&r, false);
+        let (x, y) = centre(&h, &key);
+        assert!(h.pointer(Pointer::Down, x, y).0);
+        live(&mut h, true);
+        let (taken, action) = h.pointer(Pointer::Up, x, y);
+        assert!(taken && action.is_none(), "pressed while paused");
+        // Held through a pause.
+        let (x, y) = centre(&h, &key);
+        assert!(h.pointer(Pointer::Down, x, y).0);
+        live(&mut h, false);
+        live(&mut h, true);
+        let (taken, action) = h.pointer(Pointer::Up, x, y);
+        assert!(taken && action.is_none(), "paused in between");
+        assert!(click(&mut h, (x, y), (x, y)).2.is_some());
+        // The same button now runs another command.
+        assert!(h.pointer(Pointer::Down, x, y).0);
+        let mut other = prompted(g, true);
+        other.prompt = None;
+        let mut c = (*other.compiled).clone();
+        c.nodes[g.node.unwrap()].id.push('2');
+        other.compiled = Arc::new(c);
+        h.source.as_mut().unwrap().0 = other.compiled.clone();
+        h.targets_live = false;
+        h.prepare(Some(&other), 1280, 720, 1.0, input(true))
+            .unwrap();
+        let (taken, action) = h.pointer(Pointer::Up, x, y);
+        assert!(taken && action.is_none(), "another node's choice");
+    }
+
+    /// A panel or region drawn over a button takes the button's clicks, whatever it holds.
+    #[test]
+    fn what_is_drawn_over_a_button_takes_its_clicks() {
+        let r = pack("adv");
+        let base = r.state().gameplay.as_ref().unwrap();
+        let id_of = |choices: bool| {
+            let found = base.compiled.widgets.iter().find(|w| match w {
+                BoundWidget::Choices(_) => choices,
+                BoundWidget::Text(..) => !choices,
+                _ => false,
+            });
+            axiom_core::gameplay::bound_widget_id(found.unwrap()).to_owned()
+        };
+        let (choices, text) = (id_of(true), id_of(false));
+        // Whether a click on the first choice runs it, with the text placed by `place`.
+        let runs = |place: &dyn Fn(&mut serde_json::Value)| {
+            let mut g = prompted(base, true);
+            g.prompt = None;
+            let mut c = (*g.compiled).clone();
+            let mut doc = serde_json::to_value(c.ui.as_ref().unwrap()).unwrap();
+            doc["panels"] = serde_json::json!([
+                {"id": "under", "anchor": "center", "width": 400, "children": [choices]},
+            ]);
+            place(&mut doc);
+            c.ui = Some(serde_json::from_value(doc).unwrap());
+            g.compiled = Arc::new(c);
+            let mut h = ContentHud::new();
+            h.prepare(Some(&g), 1280, 720, 1.0, input(true)).unwrap();
+            h.drawn = true;
+            let at = centre(&h, &format!("choice/{}", g.choices()[0].id));
+            let (down, up, command) = click(&mut h, at, at);
+            assert!(down && up);
+            command.is_some()
+        };
+        let panel = |z: i32| {
+            let text = text.clone();
+            move |doc: &mut serde_json::Value| {
+                doc["panels"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({
+                        "id": "over", "anchor": "center", "width": 500, "height": 300, "z": z,
+                        "children": [text],
+                    }));
+            }
+        };
+        assert!(!runs(&panel(1)), "a panel over the button");
+        assert!(runs(&panel(-1)), "a panel under the button");
+        // Nested: the panel that holds the button's panel is drawn over the text's.
+        let nested =
+            |doc: &mut serde_json::Value| {
+                panel(1)(doc);
+                doc["panels"].as_array_mut().unwrap().push(serde_json::json!({
+                "id": "top", "anchor": "center", "width": 420, "z": 2, "children": ["under"],
+            }));
+            };
+        assert!(runs(&nested), "a panel in a panel over the text's");
+        let region = |doc: &mut serde_json::Value| {
+            doc["panels"][0]["z"] = 5.into();
+            doc["regions"] = serde_json::json!({ text.as_str(): "center" });
+        };
+        assert!(!runs(&region), "regions are drawn over panels");
+    }
+
+    /// A changed font file replaces the font of its family instead of joining or missing it.
+    #[test]
+    fn a_changed_font_file_replaces_the_loaded_one() {
+        let mut r = pack("axiom-town");
+        crate::bound_ui::prepare_assets(r.state.gameplay.as_mut()).unwrap();
+        let mut h = hud(&r, true);
+        let count = h.fonts.font_count();
+        let loaded = h.loaded_fonts.clone();
+        assert_eq!(loaded.len(), 1);
+        // The same file again keeps the font system.
+        h.source = None;
+        h.prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(true))
+            .unwrap();
+        assert_eq!(h.fonts.font_count(), count);
+        let g = r.state.gameplay.as_mut().unwrap();
+        for font in g.fonts.values_mut() {
+            let mut bytes = (*font.bytes).clone();
+            bytes.extend([0; 4]);
+            *font = Arc::new(crate::bound_ui::PreparedFont {
+                path: font.path.clone(),
+                bytes: Arc::new(bytes),
+                family: egui::FontFamily::Name("ui:changed".into()),
+            });
+        }
+        h.source = None;
+        h.prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(true))
+            .unwrap();
+        assert_eq!(h.loaded_fonts.len(), 1);
+        assert_eq!(h.loaded_fonts[0].0, loaded[0].0, "the same family");
+        assert_ne!(h.loaded_fonts[0].1, loaded[0].1, "the new file");
+        assert_eq!(h.fonts.font_count(), count, "the old face is gone");
     }
 
     /// Dragging a settings slider moves its knob with the pointer and sends one `slide` on the
@@ -2224,7 +2452,7 @@ mod tests {
             let rect = h.observation().unwrap().panel_rect(PROMPT_PANEL).unwrap();
             let text_rect = h.observation().unwrap().widget_rect(PROMPT).unwrap();
             assert!(
-                !h.areas.contains(&rect) && !h.areas.contains(&text_rect),
+                !h.areas.iter().any(|(a, _)| *a == rect || *a == text_rect),
                 "the prompt is not interactive ({document})"
             );
             if !document {

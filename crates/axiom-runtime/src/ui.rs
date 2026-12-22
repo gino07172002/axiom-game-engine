@@ -40,8 +40,9 @@ pub struct UiState {
     pub layout: crate::bound_ui::UiLayout,
     /// The `ui.document` HUD is drawn by Axiom UI (`content_hud`, plan M2), not by egui.
     pub content_hud: bool,
-    /// Logical pixels egui's chrome took at the top of the window in the last frame drawn with
-    /// `content_hud` (the Axiom UI HUD is laid out below them).
+    /// Window pixels egui's chrome took at the top of the window in the last frame drawn with
+    /// `content_hud` (the Axiom UI HUD is laid out below them). Not egui points: egui's zoom
+    /// (Ctrl +) changes those, and the Axiom UI HUD does not follow it.
     pub hud_top: f32,
     /// Panel layer transform applied to the `targets` drawn inside it (layout -> screen).
     pub target_transform: egui::emath::TSTransform,

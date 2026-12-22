@@ -134,7 +134,8 @@ struct App {
     /// The `ui.document` HUD drawn by Axiom UI (plan M2) in a window without the editor.
     content_hud: Option<crate::content_hud::ContentHud>,
     /// Clicks on the content HUD since the last frame, run with the frame's egui actions.
-    hud_actions: Vec<Action>,
+    /// They run one per frame ([`Self::take_hud_action`]), each with the world it was made in.
+    hud_actions: std::collections::VecDeque<(u64, Action)>,
     ui_host_cursor: [f32; 2],
     orbit_drag: bool,
     receipts: axiom_core::retry::SessionReceipts,
@@ -988,7 +989,7 @@ impl App {
             pointer_px: None,
             ui_host: None,
             content_hud: None,
-            hud_actions: Vec::new(),
+            hud_actions: Default::default(),
             ui_host_cursor: [0.0; 2],
             orbit_drag: false,
             wheel: 0.0,
@@ -1124,7 +1125,7 @@ impl App {
             } else if !taken {
                 let (hud_taken, action) = hud.pointer(kind, x, y);
                 taken = hud_taken;
-                self.hud_actions.extend(action);
+                self.queue_hud_action(action);
             }
         }
         taken
@@ -1169,7 +1170,8 @@ impl App {
             KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => Nav::Activate,
             _ => return,
         };
-        self.hud_actions.extend(hud.key(nav));
+        let action = hud.key(nav);
+        self.queue_hud_action(action);
     }
 
     /// A gamepad menu button, as the key it stands for: the D-pad moves the focus among a modal
@@ -1177,29 +1179,40 @@ impl App {
     fn content_hud_pad(&mut self, key: egui::Key) {
         use crate::content_hud::Nav;
         if let Some(hud) = &mut self.content_hud {
-            self.hud_actions.extend(hud.key(match key {
+            let action = hud.key(match key {
                 egui::Key::Enter => Nav::Activate,
                 egui::Key::ArrowUp | egui::Key::ArrowLeft => Nav::Prev,
                 _ => Nav::Next,
-            }));
+            });
+            self.queue_hud_action(action);
         }
     }
 
-    /// Runs what the content HUD's clicks, drags and keys gave since the last frame, dropping
-    /// what the HUD can no longer do (the console opened, the game paused or was replaced, a
-    /// page closed in between).
-    fn take_hud_actions(&mut self, size: [u32; 2], scale: f32) -> Vec<Action> {
+    fn queue_hud_action(&mut self, action: Option<Action>) {
+        let world = self.runtime.world_instance_id();
+        self.hud_actions.extend(action.map(|a| (world, a)));
+    }
+
+    /// The next thing the content HUD's clicks, drags and keys gave that the HUD can still do,
+    /// dropping what it cannot (the console opened, the game paused or was replaced, a page
+    /// closed in between). One per frame: running it can change what the next one may do.
+    fn take_hud_action(&mut self, size: [u32; 2], scale: f32) -> Option<Action> {
         if self.hud_actions.is_empty() {
-            return Vec::new();
+            return None;
         }
-        let mut actions = std::mem::take(&mut self.hud_actions);
         if let Err(error) = self.prepare_content_hud(size[0], size[1], scale) {
             self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
-            return Vec::new();
+            self.hud_actions.clear();
+            return None;
         }
-        let hud = self.content_hud.as_ref();
-        actions.retain(|action| hud.is_some_and(|hud| hud.allows(action)));
-        actions
+        let now = self.runtime.world_instance_id();
+        while let Some((world, action)) = self.hud_actions.pop_front() {
+            let hud = self.content_hud.as_ref();
+            if world == now && hud.is_some_and(|hud| hud.allows(&action)) {
+                return Some(action);
+            }
+        }
+        None
     }
 
     /// The pointer is over the drawn content HUD: other buttons and the wheel are the HUD's
@@ -2555,6 +2568,12 @@ impl App {
         if !self.gamepads.enabled() {
             return;
         }
+        let levels = self.gamepads.poll().levels(0.5);
+        self.pad_menu_levels(&levels, raw);
+    }
+
+    /// [`Self::pad_menu_input`] for the levels of `axiom_core::PAD_INPUTS`.
+    fn pad_menu_levels(&mut self, levels: &[f32], raw: &mut egui::RawInput) {
         const NAMES: [&str; 7] = [
             "PadDpadUp",
             "PadDpadDown",
@@ -2564,7 +2583,6 @@ impl App {
             "PadB",
             "PadStart",
         ];
-        let levels = self.gamepads.poll().levels(0.5);
         let mut pressed = [false; 7];
         for (k, name) in NAMES.iter().enumerate() {
             let down = axiom_core::PAD_INPUTS
@@ -4172,7 +4190,7 @@ impl App {
             .as_ref()
             .map(|r| [r.config.width, r.config.height])
         {
-            actions.extend(self.take_hud_actions(config, window.scale_factor() as f32));
+            actions.extend(self.take_hud_action(config, window.scale_factor() as f32));
         }
         for action in actions {
             match action {
@@ -4392,7 +4410,7 @@ impl App {
             }
         }
         // Only the final `--smoke-frames` frame or a ready camera-script shot reads back synchronously.
-        let capture_path = if let Some((_, ref path, _)) = script_capture {
+        let mut capture_path = if let Some((_, ref path, _)) = script_capture {
             Some(path.as_path())
         } else if final_frame {
             self.options.screenshot.as_deref()
@@ -4470,6 +4488,11 @@ impl App {
         }
         self.renderer.as_mut().unwrap().unlit_view =
             self.editor.as_ref().and_then(|e| e.unlit_view());
+        // egui's pass of this frame left the HUD out, so when the HUD turns out not to draw, the
+        // captures wait for the next frame. This one is still rendered: egui's texture updates
+        // are in it.
+        let mut retake = false;
+        let mut held_grab = false;
         if self.content_hud.is_some() {
             let config = &self.renderer.as_ref().unwrap().config;
             let (width, height) = (config.width, config.height);
@@ -4481,11 +4504,8 @@ impl App {
                 window.scale_factor() as f32,
             ) {
                 self.drop_content_hud(&error);
-                if capture_path.is_some() {
-                    // egui's pass of this frame left the HUD out: capture the next one.
-                    self.frames -= 1;
-                    return Ok(());
-                }
+                retake = capture_path.take().is_some();
+                held_grab = std::mem::take(&mut self.renderer.as_mut().unwrap().grab);
             }
         }
         let capturing = capture_path.is_some();
@@ -4507,6 +4527,7 @@ impl App {
             }),
             capture_path.as_deref(),
         )?;
+        self.renderer.as_mut().unwrap().grab |= held_grab;
         if !in_flight && self.renderer.as_ref().unwrap().grab_in_flight() {
             // The whole frame (normal rendering + recording the copy), once per screenshot.
             eprintln!(
@@ -4520,11 +4541,11 @@ impl App {
         }
         if let Some(error) = self.content_hud.as_mut().and_then(|hud| hud.take_failure()) {
             self.drop_content_hud(&error);
-            if capturing {
-                // The capture has no HUD: take it again with egui's.
-                self.frames -= 1;
-                return Ok(());
-            }
+            retake |= capturing;
+        }
+        if retake {
+            self.frames -= 1;
+            return Ok(());
         }
         if let Some(host) = &mut self.ui_host {
             // The readout shows wall-clock time between presents, not the capped simulation
@@ -4655,7 +4676,7 @@ fn prepare_content_hud(
         playing: ui.playing,
         player: ui.player,
         output: ui.output.last().map(String::as_str),
-        top: ui.hud_top,
+        top: ui.hud_top / scale,
     };
     hud.prepare(
         runtime.state().gameplay.as_ref(),
@@ -5420,26 +5441,64 @@ mod tests {
         };
         app.runtime.command(&open).unwrap();
         app.prepare_content_hud(1280, 720, 1.0).unwrap();
-        app.content_hud_pad(egui::Key::Enter);
-        app.content_hud_pad(egui::Key::ArrowDown);
-        app.content_hud_pad(egui::Key::Enter);
-        app.content_hud_pad(egui::Key::ArrowUp);
-        app.content_hud_pad(egui::Key::Enter);
-        let commands: Vec<_> = app
-            .take_hud_actions([1280, 720], 1.0)
-            .into_iter()
-            .map(|a| match a {
-                Action::Gameplay(c) => c,
-                _ => panic!("page buttons run commands"),
-            })
-            .collect();
-        assert_eq!(commands.len(), 3);
+        // A press and release of a named button, through the frame's gamepad routing.
+        let press = |app: &mut App, name: &str| {
+            let at = axiom_core::PAD_INPUTS.iter().position(|n| *n == name);
+            let mut levels = [0.0; axiom_core::PAD_INPUTS.len()];
+            levels[at.unwrap()] = 1.0;
+            let mut raw = egui::RawInput::default();
+            app.pad_menu_levels(&levels, &mut raw);
+            app.pad_menu_levels(&[0.0; axiom_core::PAD_INPUTS.len()], &mut raw);
+        };
+        for name in ["PadA", "PadDpadDown", "PadA", "PadDpadUp", "PadA"] {
+            press(&mut app, name);
+        }
+        let mut next = || match app.take_hud_action([1280, 720], 1.0) {
+            Some(Action::Gameplay(c)) => c,
+            _ => panic!("page buttons run commands"),
+        };
+        let commands = [next(), next(), next()];
         assert_ne!(commands[0], commands[1], "down moved the focus");
         assert_eq!(commands[0], commands[2], "up moved it back");
+        assert!(app.take_hud_action([1280, 720], 1.0).is_none());
 
-        app.content_hud_pad(egui::Key::Enter);
+        press(&mut app, "PadA");
         app.ui.console = true;
-        assert!(app.take_hud_actions([1280, 720], 1.0).is_empty());
+        assert!(app.take_hud_action([1280, 720], 1.0).is_none());
+        app.ui.console = false;
+        assert!(
+            app.take_hud_action([1280, 720], 1.0).is_none(),
+            "dropped, not kept for later"
+        );
+    }
+
+    /// A click waiting for its frame runs in the world it was made in only: another world with
+    /// the same control does not get it.
+    #[test]
+    fn a_waiting_hud_click_does_not_reach_another_world() {
+        let mut app = play_app("adv");
+        let save = |app: &mut App| {
+            let hud = app.content_hud.as_ref().unwrap();
+            let (x, y) = hud.target_centre("button/axiom.hud.save").unwrap();
+            app.ui_host_cursor = [x, y];
+            for state in [ElementState::Pressed, ElementState::Released] {
+                assert!(app.ui_host_pointer(&WindowEvent::MouseInput {
+                    device_id: winit::event::DeviceId::dummy(),
+                    state,
+                    button: MouseButton::Left,
+                }));
+            }
+        };
+        save(&mut app);
+        let action = app.take_hud_action([1280, 720], 1.0);
+        assert!(matches!(action, Some(Action::Save)));
+        save(&mut app);
+        app.runtime = play_app("axiom-town").runtime;
+        assert!(app.take_hud_action([1280, 720], 1.0).is_none());
+        app.content_hud.as_mut().unwrap().mark_drawn();
+        save(&mut app);
+        let action = app.take_hud_action([1280, 720], 1.0);
+        assert!(matches!(action, Some(Action::Save)), "its own click runs");
     }
 
     #[test]

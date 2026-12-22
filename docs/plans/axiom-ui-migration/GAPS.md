@@ -25,7 +25,7 @@
 | A5 重要 | 每個 widget 的透明度、位移、縮放,以及顯示數字覆寫;進度條低值閃爍 | fade、slide、scale、pulse、shake、number roll、flash 都能播放;number roll 只改該 widget 顯示的數字,不影響條件 | G-21、G-24 |
 | A6 重要 | 沒有可見子項的 panel 不畫;可給安全區(inset),而且縮放仍依整個視窗計算 | axiom-town 沒有空方塊;開發列下方的 HUD 不縮小。宿主拿掉 `park` 與 `below` | G-34、G-38 |
 | A7 重要 | 支援 `session_controls`、`flow`、預設互動提示;按鈕可帶宿主動作名稱 | 宿主不必把這些當成假 widget 塞進文件 | G-23、G-32、G-34 |
-| A8 重要 | 字型 ID 對照:`load_font_bytes` 的 family 參數要生效 | 內容自帶字型可用 `ui.document` 的字型 ID 指定 | G-22 |
+| A8 重要 | 字型 ID 對照:`load_font_bytes` 的 family 參數要生效;同一個 family 再載入時可替換,或能移除字型 | 內容自帶字型可用 `ui.document` 的字型 ID 指定;熱重載改過的字型檔後立刻看到新字形,不必重建字型系統與 renderer | G-22、G-54 |
 | A9 次要 | modal 頁的焦點順序與鍵盤導覽 | 方向鍵、Tab、Enter 的行為由 adapter 決定,宿主只轉送 | G-26 |
 | A10 次要 | animation read 的鍵加 param;文字可標成「已解好」、不再在地化;圖片資源由 adapter 或 renderer 管理;沒變時不重新 lowering;開啟頁面的 panel 也要檢查重疊;九宮格邊距大於圖片時縮小邊距而不是拒絕整份清單;淡入淡出的字幕套用 `caption_class` 的字型與陰影 | 見各條目 | G-27、G-30、G-8、G-37、G-25、G-51、G-52、G-53 |
 
@@ -133,3 +133,4 @@
 | G-51 | 重疊診斷排除屬於頁面的根 panel,開啟中的頁面裡兩個 panel 重疊時 `ui_layout` 不回報 | M2 Codex 審查第 1 輪(讀碼:`compute_layout_diagnostics` 的 `page_owned_panels`) | 小(AI 檢查版面時看不到) | 依使用者規則記錄後跳過 | 待 Axiom UI |
 | G-52 | 九宮格左右(或上下)邊距相加大於來源圖片時,renderer 拒絕整份清單(`invalid_nine_slice`);這種內容能通過引擎驗證,egui 也畫得出來 | M2 Codex 審查第 1 輪(讀碼:`preflight_cmds`;以 GPU 測試重現) | 小 | 畫不出來時整份 HUD 退回 egui,遊戲不會結束(`ContentHud::render_or_fail`) | 已繞過 |
 | G-53 | 淡入淡出的字幕固定用 `sans` 字型置中,忽略 `caption_class` 的字型與陰影;進度直接取變數,不支援 `ticks` 的漸變 | M2 Codex 審查第 1 輪(讀碼:`lowering.rs` 的 ScreenFade) | 小 | 漸變由引擎算好後以變數傳入(`axiom.hud.fade`);字型與陰影接受差異 | 已繞過(字型、陰影除外) |
+| G-54 | `FontSystem` 只能加入字型,不能移除或替換;重載改過的字型檔時,同一個 family 會同時有新舊兩份,選到哪一份不確定 | M2 Codex 審查第 2 輪(讀碼:`text.rs` 的 `load_font_bytes`) | 小 | 宿主在字型內容改變時重建 `FontSystem` 與 renderer(只在熱重載字型時發生;重建時間未量測) | 已繞過 |

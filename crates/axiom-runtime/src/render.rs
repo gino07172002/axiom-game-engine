@@ -2324,6 +2324,7 @@ impl Renderer {
         }
         self.timer
             .mark(&mut encoder, crate::gpu_timing::Section::Ui);
+        let mut hud_failed = false;
         if content.is_some() || overlay.is_some() {
             // Axiom UI records and submits its own command buffers (GAPS G-1): what is recorded
             // so far goes first, then the content HUD, then the readout over it, and the
@@ -2335,6 +2336,7 @@ impl Renderer {
                 // the host goes back to the egui HUD.
                 stats.ui_draw_calls +=
                     hud.render_or_fail(&self.device, &self.queue, &frame.texture, scale);
+                hud_failed = hud.failed();
             }
             if let Some((host, scale, dt_ms)) = overlay {
                 stats.ui_draw_calls += host
@@ -2350,7 +2352,9 @@ impl Renderer {
         // Editor / loopback screenshot: copied into its own buffer and mapped asynchronously
         // (`take_grab` picks it up on a later frame), so the main thread never waits for the
         // GPU. One read-back in flight at a time; a `--screenshot` frame grabs on the next one.
+        // A frame whose HUD could not be drawn is not what was asked for: the grab waits.
         let grab = screenshot.is_none()
+            && !hud_failed
             && self.can_capture
             && self.grab_readback.is_none()
             && std::mem::take(&mut self.grab);

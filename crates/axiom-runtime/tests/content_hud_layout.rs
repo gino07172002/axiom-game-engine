@@ -56,7 +56,7 @@ fn egui_layout(r: &WorldRuntime, size: [f32; 2], scale: f32, player: bool) -> (O
     let layout = r.ui_layout_observation(&ui);
     ui.content_hud = true;
     frame(&mut ui);
-    (layout, ui.hud_top)
+    (layout, ui.hud_top / scale)
 }
 
 fn hud_layout(
@@ -258,4 +258,37 @@ fn in_development_play_the_hud_is_laid_out_below_the_bar() {
         }
         same_layout(&format!("{scene} development"), old, new, false);
     }
+}
+
+/// egui's zoom (Ctrl +) makes the development bar taller on screen: what the HUD is told is its
+/// height in window pixels, not in egui points.
+#[test]
+fn the_development_bar_is_measured_in_window_pixels_under_egui_zoom() {
+    let r = runtime(world("adv"));
+    let bar = |zoom: f32| {
+        let ctx = egui::Context::default();
+        ctx.set_zoom_factor(zoom);
+        let mut ui = UiState {
+            playing: true,
+            content_hud: true,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(1280.0, 720.0) / zoom,
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let _ = r.draw_ui(ctx, &mut ui);
+            });
+        }
+        assert_eq!(ctx.pixels_per_point(), zoom);
+        ui.hud_top
+    };
+    let (plain, zoomed) = (bar(1.0), bar(2.0));
+    assert!(plain > 10.0, "{plain}");
+    assert!((zoomed - plain * 2.0).abs() <= 2.0, "{plain} {zoomed}");
 }

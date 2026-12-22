@@ -2083,6 +2083,10 @@ fn lerp_env(
 /// exists to measure what the engine's own copies cost (`WorldRuntime::copy_state`).
 pub struct StateCopy(#[allow(dead_code)] RuntimeState);
 impl WorldRuntime {
+    /// Unique per world and Restart; kept across content reloads of the same world.
+    pub(crate) fn world_instance_id(&self) -> u64 {
+        self.world_instance_id
+    }
     /// The runtime state. Code outside the engine reads it here and changes it only through
     /// the methods below (Codex review round 15): no API hands out a `&mut RuntimeState`
     /// except a callback's own, so no code can put one runtime's state in place of another's.
@@ -3875,7 +3879,8 @@ impl WorldRuntime {
             );
         }
         if ui.content_hud {
-            ui.hud_top = (ctx.available_rect().top() - ctx.screen_rect().top()).max(0.0);
+            let points = ctx.available_rect().top() - ctx.screen_rect().top();
+            ui.hud_top = points.max(0.0) * ctx.pixels_per_point();
         }
         if let Some(g) = self.state.gameplay.as_ref().filter(|_| !ui.content_hud) {
             let fx = self
