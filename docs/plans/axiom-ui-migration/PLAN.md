@@ -302,3 +302,12 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
   - 不修:同一個根 panel 內,後畫的子 panel 蓋住按鈕時按鈕仍可點。egui 的巢狀 panel 也在同一個 layer(`bound_ui.rs` 的 `panel_body`),行為相同。
   - 不修:headless 擷取遇到退回 egui 時,重拍的是下一個模擬步。取不到 surface 時的重拍原本就是這樣,`--smoke-frames` 不保證模擬步數。
   - 已知差異:滑桿不能用鍵盤調整(egui 可以),記在 G-26。
+- Codex 審查第 4 輪(`target/ui-m2/review/codex-m2-4.md`,0 P0、6 P1、1 P2):
+  - 已修:
+    - HUD 用掉的按鍵與手把鍵不再給 egui,一個鍵不會同時觸發兩邊的按鈕。發行版暫停時 HUD 若有可選的按鈕,Tab 就到不了 egui 的「PAUSED · ESC」按鈕;Esc 或 Enter 仍可繼續遊戲。
+    - 視窗取得焦點時 winit 合成的按鍵不觸發 HUD(與 egui-winit 相同)。
+    - 排隊中的操作也記下所屬的內容版本,熱重載後丟棄。
+    - 在 modal 頁之後開的非 modal 頁,畫在 modal 頁下方,不再蓋住它的按鈕。
+    - 兩個 choices widget 顯示同一組選項時,Tab 能逐一走過。
+    - P2:滑塊在軌道兩端超出的那一半也能拖。
+  - 不修:按下後拖開再拖回,或按住很久才放開,在同一顆按鈕上放開仍算點擊。這是一般視窗按鈕的行為;egui 會因移動超過 6 點或超過 0.8 秒而不算點擊。列為已知差異。

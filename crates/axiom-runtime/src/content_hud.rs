@@ -451,10 +451,13 @@ impl Run {
 
 /// A button, choice or slider of the drawn HUD, in logical window coordinates.
 struct Target {
-    /// `button/<id>`, `choice/<id>` or `slider/<id>`: a click is a press and a release on the
-    /// same target.
+    /// `button/<id>`, `choice/<widget>/<id>` (two widgets can show the same choices) or
+    /// `slider/<id>`: a click is a press and a release on the same target.
     key: String,
     rect: [f32; 4],
+    /// How far a press beside `rect` still lands on it: half a slider's knob hangs over the end
+    /// of its track.
+    reach: f32,
     /// The surface it is drawn on ([`surface`]).
     surface: usize,
     /// What using it does; none while it cannot be used (the game is paused, the console is
@@ -463,6 +466,13 @@ struct Target {
     /// The keyboard can focus it: a usable button of the top modal page, or any usable button or
     /// choice while no modal page is open.
     focusable: bool,
+}
+
+impl Target {
+    fn hit(&self, x: f32, y: f32) -> bool {
+        let [left, top, w, h] = self.rect;
+        contains(&[left - self.reach, top, w + self.reach * 2.0, h], x, y)
+    }
 }
 
 /// A slider being dragged.
@@ -606,6 +616,9 @@ fn below(
 pub struct ContentHud {
     /// The world the HUD shows, by the host's number for it: what a click on it belongs to.
     pub(crate) world: u64,
+    /// Counts the compiled contents shown: a click belongs to the one it was made on (a reload
+    /// can bind the same control to something else).
+    pub(crate) generation: u64,
     /// The compiled gameplay `doc` was converted from, and how many of its content fonts and
     /// images were ready then (they are read off the main thread and can arrive later).
     source: Option<(Arc<CompiledGameplay>, usize, usize)>,
@@ -667,6 +680,7 @@ impl ContentHud {
     pub fn new() -> Self {
         Self {
             world: 0,
+            generation: 0,
             source: None,
             doc: None,
             prompt_panel: None,
@@ -757,6 +771,11 @@ impl ContentHud {
             Arc::ptr_eq(c, &g.compiled) && *fonts == g.fonts.len() && *images == g.images.len()
         });
         if !current {
+            let same =
+                |(c, ..): &(Arc<CompiledGameplay>, usize, usize)| Arc::ptr_eq(c, &g.compiled);
+            if !self.source.as_ref().is_some_and(same) {
+                self.generation += 1;
+            }
             check_reserved(g)?;
             let mut doc = self.convert(g)?;
             self.prompt_panel = add_extras(&mut doc, g, g.compiled.ui.is_some());
@@ -781,7 +800,8 @@ impl ContentHud {
         };
         let mut snapshot = snapshot(g, self.doc.as_ref().unwrap());
         // Pages opened below the top modal page are not drawn while it is open (`bound_ui`:
-        // a settings page opened from the pause menu replaces it on screen).
+        // a settings page opened from the pause menu replaces it on screen); the modal page is
+        // drawn over the ones opened after it, which its scrim dims with the rest.
         if let Some(doc) = &g.compiled.ui {
             if let Some(at) = g
                 .pages
@@ -789,6 +809,7 @@ impl ContentHud {
                 .rposition(|open| doc.pages.get(open).is_some_and(|p| p.modal))
             {
                 snapshot.open_pages.drain(..at);
+                snapshot.open_pages.rotate_left(1);
             }
         }
         let mut hidden = std::mem::take(&mut self.spare);
@@ -929,6 +950,7 @@ impl ContentHud {
                     self.targets.push(Target {
                         key: format!("button/{}", w.id),
                         rect: w.rect,
+                        reach: 0.0,
                         surface,
                         run: usable.then_some(run),
                         focusable: usable && top.is_none(),
@@ -951,6 +973,7 @@ impl ContentHud {
                     self.targets.push(Target {
                         key: format!("button/{id}"),
                         rect: w.rect,
+                        reach: 0.0,
                         surface,
                         focusable: run.is_some(),
                         run,
@@ -961,8 +984,9 @@ impl ContentHud {
                     let rects = choice_rects(w.rect, choices.len(), observation.scale);
                     for (choice, rect) in choices.into_iter().zip(rects) {
                         self.targets.push(Target {
-                            key: format!("choice/{}", choice.id),
+                            key: format!("choice/{}/{}", w.id, choice.id),
                             rect,
+                            reach: 0.0,
                             surface,
                             run: node.filter(|_| live && usable).map(|n| {
                                 Run::Command(RuntimeCommand::Choose {
@@ -977,6 +1001,7 @@ impl ContentHud {
                 BoundWidget::Slider(s) => self.targets.push(Target {
                     key: format!("slider/{}", s.id),
                     rect: slider_track(w.rect, observation.scale),
+                    reach: 6.0 * observation.scale,
                     surface,
                     run: (live && usable && g.test(&s.when)).then(|| Run::Slide {
                         slider: s.clone(),
@@ -1090,6 +1115,11 @@ impl ContentHud {
         }
     }
 
+    /// The HUD has the keyboard focus: the keys [`Self::key`] takes are its own.
+    pub fn focused(&self) -> bool {
+        self.drawn && self.focus.is_some()
+    }
+
     /// A key: moves the focus among the targets it can be on (wrapping) or runs the focused one.
     /// Without a modal page nothing happens until Tab gives the HUD the focus.
     pub fn key(&mut self, nav: Nav) -> Option<Action> {
@@ -1171,7 +1201,7 @@ impl ContentHud {
         self.targets
             .iter()
             .rev()
-            .find(|t| t.surface == top && contains(&t.rect, x, y))
+            .find(|t| t.surface == top && t.hit(x, y))
     }
 
     /// Routes one pointer event at `(x, y)` physical window pixels: whether the HUD took it
@@ -1558,6 +1588,13 @@ mod tests {
         (down, up, command)
     }
 
+    /// The key of the target of the choice `id`.
+    fn choice_key(h: &ContentHud, id: &str) -> String {
+        let end = format!("/{id}");
+        let is = |t: &&Target| t.key.starts_with("choice/") && t.key.ends_with(&end);
+        h.targets.iter().find(is).unwrap().key.clone()
+    }
+
     /// A click on each ADV choice runs the `choose` command the egui HUD runs for it; paused,
     /// the same click is taken but runs nothing; a press that moves to another choice before
     /// its release runs nothing; a press beside the HUD is not taken.
@@ -1572,20 +1609,20 @@ mod tests {
         };
         assert!(choices.len() >= 2, "the ADV start offers two choices");
         let mut paused = hud(&r, false);
-        let at = centre(&paused, &format!("choice/{}", choices[0]));
+        let at = centre(&paused, &choice_key(&paused, &choices[0]));
         assert_eq!(click(&mut paused, at, at), (true, true, None));
 
         let mut h = hud(&r, true);
         for id in &choices {
-            let at = centre(&h, &format!("choice/{id}"));
+            let at = centre(&h, &choice_key(&h, id));
             let expected = RuntimeCommand::Choose {
                 node: node.clone(),
                 choice: id.clone(),
             };
             assert_eq!(click(&mut h, at, at), (true, true, Some(expected)));
         }
-        let first = centre(&h, &format!("choice/{}", choices[0]));
-        let second = centre(&h, &format!("choice/{}", choices[1]));
+        let first = centre(&h, &choice_key(&h, &choices[0]));
+        let second = centre(&h, &choice_key(&h, &choices[1]));
         assert_eq!(click(&mut h, first, second), (true, true, None));
         assert_eq!(click(&mut h, (2.0, 2.0), first), (false, false, None));
 
@@ -1604,7 +1641,7 @@ mod tests {
         assert!(
             !h.targets
                 .iter()
-                .any(|t| t.key == format!("choice/{}", choices[0])),
+                .any(|t| t.key.ends_with(&format!("/{}", choices[0]))),
             "the first node's choices are gone"
         );
     }
@@ -1637,7 +1674,7 @@ mod tests {
                 let t = h
                     .targets
                     .iter()
-                    .find(|t| t.key == format!("choice/{}", choice.id))
+                    .find(|t| t.key == choice_key(&h, &choice.id))
                     .unwrap();
                 // The observation rounds to tenths of a pixel.
                 let same = |b: &[f32; 4]| (0..4).all(|i| (b[i] - t.rect[i]).abs() <= 0.1);
@@ -1961,7 +1998,7 @@ mod tests {
     fn a_press_runs_only_what_its_target_did_when_pressed() {
         let r = pack("adv");
         let g = r.state().gameplay.as_ref().unwrap();
-        let key = format!("choice/{}", g.choices()[0].id);
+        let key = choice_key(&hud(&r, true), &g.choices()[0].id);
         let live = |h: &mut ContentHud, live: bool| {
             h.prepare(Some(g), 1280, 720, 1.0, input(live)).unwrap();
         };
@@ -2023,7 +2060,7 @@ mod tests {
             let mut h = ContentHud::new();
             h.prepare(Some(&g), 1280, 720, 1.0, input(true)).unwrap();
             h.drawn = true;
-            let at = centre(&h, &format!("choice/{}", g.choices()[0].id));
+            let at = centre(&h, &choice_key(&h, &g.choices()[0].id));
             let (down, up, command) = click(&mut h, at, at);
             assert!(down && up);
             command.is_some()
@@ -2148,6 +2185,16 @@ mod tests {
             _ => panic!("one slide on the release"),
         }
 
+        // Both halves of the knob at either end of the track start a drag.
+        for (end, value) in [(x, slider.min), (x + w, slider.max)] {
+            for side in [-5.0, 5.0] {
+                assert!(h.pointer(Pointer::Down, end + side, mid).0);
+                assert_eq!(h.drag.as_ref().map(|d| d.value), Some(value), "{side}");
+                h.cancel();
+                h.pointer(Pointer::Up, end, mid);
+            }
+        }
+
         // On the label above the track: the HUD's, but it sets nothing.
         let widget = h.observation().unwrap().widget_rect("settings_master");
         let label = widget.unwrap()[1] + 8.0;
@@ -2248,7 +2295,7 @@ mod tests {
             assert!(h.key(nav).is_none() && h.focus.is_none());
         }
         let second = &g.choices()[1].id;
-        let key = format!("choice/{second}");
+        let key = choice_key(&h, second);
         let count = h.targets.len();
         for _ in 0..count {
             h.key(Nav::Tab);
@@ -2278,6 +2325,65 @@ mod tests {
         }
     }
 
+    /// Two widgets that show the same choices are separate stops for Tab.
+    #[test]
+    fn tab_passes_two_widgets_with_the_same_choices() {
+        let r = pack("adv");
+        let mut g = r.state().gameplay.as_ref().unwrap().clone();
+        let mut c = (*g.compiled).clone();
+        c.widgets.push(BoundWidget::Choices("again".into()));
+        let doc = c.ui.as_mut().unwrap();
+        doc.widgets.push(
+            serde_json::from_value(serde_json::json!({"kind": "choices", "id": "again"})).unwrap(),
+        );
+        g.compiled = Arc::new(c);
+        let mut h = ContentHud::new();
+        h.prepare(Some(&g), 1280, 720, 1.0, input(true)).unwrap();
+        h.drawn = true;
+        let count = h.targets.iter().filter(|t| t.focusable).count();
+        let choices = h.targets.iter().filter(|t| t.key.starts_with("choice/"));
+        assert_eq!(choices.count(), g.choices().len() * 2);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..count {
+            h.key(Nav::Tab);
+            seen.insert(h.focus.clone().unwrap());
+        }
+        assert_eq!(seen.len(), count, "every button once");
+    }
+
+    /// A page opened after a modal one is drawn under it and does not cover its buttons.
+    #[test]
+    fn a_page_opened_over_a_modal_page_stays_under_it() {
+        let mut r = town(|doc| {
+            doc["panels"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "id": "help", "anchor": "center", "width": 1200, "height": 680, "z": 9,
+                    "children": ["help_text"],
+                }));
+            doc["widgets"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "kind": "text", "id": "help_text", "binding": {"kind": "key", "id": "title"},
+                }));
+            doc["pages"]["help"] = serde_json::json!({"panels": ["help"], "modal": false});
+        });
+        for page in ["pause", "help"] {
+            r.command(&RuntimeCommand::Open { page: page.into() })
+                .unwrap();
+        }
+        let mut h = hud(&r, true);
+        let panels = &h.observation().unwrap().panels;
+        let at = |id: &str| panels.iter().position(|p| p.id == id).unwrap();
+        let g = r.state().gameplay.as_ref().unwrap();
+        let pause = &g.compiled.ui.as_ref().unwrap().pages["pause"].panels[0];
+        assert!(at("help") < at(pause), "drawn first");
+        let resume = centre(&h, "button/pause_resume");
+        assert!(click(&mut h, resume, resume).2.is_some());
+    }
+
     /// An action waits for the frame to run: it is allowed only while the HUD as it is then
     /// could still give it.
     #[test]
@@ -2285,7 +2391,7 @@ mod tests {
         let mut r = pack("adv");
         let g = r.state().gameplay.as_ref().unwrap();
         let mut h = hud(&r, true);
-        let at = centre(&h, &format!("choice/{}", g.choices()[0].id));
+        let at = centre(&h, &choice_key(&h, &g.choices()[0].id));
         h.pointer(Pointer::Down, at.0, at.1);
         let action = h.pointer(Pointer::Up, at.0, at.1).1.unwrap();
         assert!(h.allows(&action) && h.allows(&Action::Save));
@@ -2382,7 +2488,7 @@ mod tests {
         h.prepare(Some(g), 2560, 1440, 2.0, input(true)).unwrap();
         h.mark_drawn();
         let choice = g.choices()[1].id.clone();
-        let logical = centre(&h, &format!("choice/{choice}"));
+        let logical = centre(&h, &choice_key(&h, &choice));
         let at = (logical.0 * 2.0, logical.1 * 2.0);
         match click(&mut h, at, at) {
             (true, true, Some(RuntimeCommand::Choose { choice: c, .. })) => assert_eq!(c, choice),

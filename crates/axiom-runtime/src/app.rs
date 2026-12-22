@@ -136,8 +136,9 @@ struct App {
     /// The release of a press the content HUD took is still to come though egui draws it now.
     hud_release: bool,
     /// Clicks on the content HUD since the last frame, run with the frame's egui actions.
-    /// They run one per frame ([`Self::take_hud_action`]), each with the world it was made in.
-    hud_actions: std::collections::VecDeque<(u64, Action)>,
+    /// They run one per frame ([`Self::take_hud_action`]), each with the world
+    /// and the content (the HUD's generation) it was made in.
+    hud_actions: std::collections::VecDeque<(u64, u64, Action)>,
     ui_host_cursor: [f32; 2],
     orbit_drag: bool,
     receipts: axiom_core::retry::SessionReceipts,
@@ -1160,15 +1161,17 @@ impl App {
     /// focus among its buttons and Enter / Space run the focused one (`bound_ui::draw`, which
     /// takes these keys without modifiers). Without one, Tab first gives the HUD the focus and
     /// Escape takes it back; in development Play Tab is the console's. The game still sees the
-    /// key, as with egui.
-    fn content_hud_key(&mut self, key: KeyCode) {
+    /// key, as with egui. `true`: the HUD used it, and egui may not (one key would run a button
+    /// of each). `synthetic` presses (a key already down when the window gets the focus) are
+    /// nobody's, as in egui.
+    fn content_hud_key(&mut self, key: KeyCode, synthetic: bool) -> bool {
         use crate::content_hud::Nav;
         // Typing in the console is not the HUD's.
-        if self.ui.console {
-            return;
+        if self.ui.console || synthetic {
+            return false;
         }
         let Some(hud) = &mut self.content_hud else {
-            return;
+            return false;
         };
         let shift = [KeyCode::ShiftLeft, KeyCode::ShiftRight]
             .iter()
@@ -1184,38 +1187,47 @@ impl App {
         .iter()
         .any(|k| self.keys.contains(k));
         let nav = match key {
-            _ if modified => return,
+            _ if modified => return false,
             KeyCode::Tab if self.ui.player && shift => Nav::BackTab,
             KeyCode::Tab if self.ui.player => Nav::Tab,
-            KeyCode::Escape => return hud.blur(),
-            _ if shift => return,
+            KeyCode::Escape => {
+                hud.blur();
+                return false;
+            }
+            _ if shift => return false,
             KeyCode::ArrowDown | KeyCode::ArrowRight | KeyCode::Tab => Nav::Next,
             KeyCode::ArrowUp | KeyCode::ArrowLeft => Nav::Prev,
             KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => Nav::Activate,
-            _ => return,
+            _ => return false,
         };
         let action = hud.key(nav);
+        let used = hud.focused();
         self.queue_hud_action(action);
+        used
     }
 
     /// A gamepad menu button, as the key it stands for: the D-pad moves the focus among a modal
-    /// page's buttons and A runs the focused one.
-    fn content_hud_pad(&mut self, key: egui::Key) {
+    /// page's buttons and A runs the focused one. `true`: the HUD used it, not egui.
+    fn content_hud_pad(&mut self, key: egui::Key) -> bool {
         use crate::content_hud::Nav;
+        let mut used = false;
         if let Some(hud) = &mut self.content_hud {
             let action = hud.key(match key {
                 egui::Key::Enter => Nav::Activate,
                 egui::Key::ArrowUp | egui::Key::ArrowLeft => Nav::Prev,
                 _ => Nav::Next,
             });
+            used = hud.focused();
             self.queue_hud_action(action);
         }
+        used
     }
 
     fn queue_hud_action(&mut self, action: Option<Action>) {
         // The world on screen: another one can be active already, and not drawn yet.
         if let (Some(hud), Some(action)) = (&self.content_hud, action) {
-            self.hud_actions.push_back((hud.world, action));
+            self.hud_actions
+                .push_back((hud.world, hud.generation, action));
         }
     }
 
@@ -1232,9 +1244,12 @@ impl App {
             return None;
         }
         let now = self.runtime.world_instance_id();
-        while let Some((world, action)) = self.hud_actions.pop_front() {
+        while let Some((world, content, action)) = self.hud_actions.pop_front() {
             let hud = self.content_hud.as_ref();
-            if world == now && hud.is_some_and(|hud| hud.allows(&action)) {
+            let can = |hud: &crate::content_hud::ContentHud| {
+                hud.generation == content && hud.allows(&action)
+            };
+            if world == now && hud.is_some_and(can) {
                 return Some(action);
             }
         }
@@ -2629,8 +2644,7 @@ impl App {
             egui::Key::Enter,
         ];
         for (k, key) in keys.into_iter().enumerate() {
-            if pressed[k] {
-                self.content_hud_pad(key);
+            if pressed[k] && !self.content_hud_pad(key) {
                 raw.events.push(egui::Event::Key {
                     key,
                     physical_key: None,
@@ -4827,7 +4841,20 @@ impl ApplicationHandler for App {
             }
             return;
         }
-        let consumed = if let (Some(egui), Some(window)) = (&mut self.egui_state, &self.window) {
+        let hud_key = match &event {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } if event.state == ElementState::Pressed => match event.physical_key {
+                PhysicalKey::Code(key) => self.content_hud_key(key, *is_synthetic),
+                _ => false,
+            },
+            _ => false,
+        };
+        let consumed = if hud_key {
+            true
+        } else if let (Some(egui), Some(window)) = (&mut self.egui_state, &self.window) {
             egui.on_window_event(window, &event).consumed
         } else {
             false
@@ -4901,9 +4928,6 @@ impl ApplicationHandler for App {
                             self.keys.remove(&key);
                         }
                         return;
-                    }
-                    if down {
-                        self.content_hud_key(key);
                     }
                     if down && !event.repeat {
                         if key == KeyCode::F2 && !self.ui.player {
@@ -5479,6 +5503,7 @@ mod tests {
             levels[at.unwrap()] = 1.0;
             let mut raw = egui::RawInput::default();
             app.pad_menu_levels(&levels, &mut raw);
+            assert!(raw.events.is_empty(), "the HUD used it, not egui too");
             app.pad_menu_levels(&[0.0; axiom_core::PAD_INPUTS.len()], &mut raw);
         };
         for name in ["PadA", "PadDpadDown", "PadA", "PadDpadUp", "PadA"] {
@@ -5534,14 +5559,14 @@ mod tests {
     #[test]
     fn a_player_chooses_with_the_keyboard() {
         let mut app = play_app("adv");
-        app.content_hud_key(KeyCode::Tab);
-        app.content_hud_key(KeyCode::Enter);
+        app.content_hud_key(KeyCode::Tab, false);
+        app.content_hud_key(KeyCode::Enter, false);
         assert!(app.take_hud_action([1280, 720], 1.0).is_none());
         app.ui.player = true;
         let mut chosen = false;
         for _ in 0..8 {
-            app.content_hud_key(KeyCode::Tab);
-            app.content_hud_key(KeyCode::Enter);
+            app.content_hud_key(KeyCode::Tab, false);
+            app.content_hud_key(KeyCode::Enter, false);
             let action = app.take_hud_action([1280, 720], 1.0);
             if let Some(Action::Gameplay(c @ axiom_core::gameplay::RuntimeCommand::Choose { .. })) =
                 action
@@ -5553,14 +5578,56 @@ mod tests {
         }
         assert!(chosen, "a choice is reached and run");
         app.prepare_content_hud(1280, 720, 1.0).unwrap();
-        app.content_hud_key(KeyCode::Tab);
+        app.content_hud.as_mut().unwrap().blur();
+        assert!(
+            !app.content_hud_key(KeyCode::Space, false),
+            "egui's while the HUD has no focus"
+        );
+        assert!(!app.content_hud_key(KeyCode::Tab, true), "not a real press");
+        assert!(app.content_hud_key(KeyCode::Tab, false), "not egui's too");
+        assert!(!app.content_hud_key(KeyCode::Space, true));
+        assert!(
+            app.hud_actions.is_empty(),
+            "held while the window got the focus"
+        );
+        assert!(app.content_hud_key(KeyCode::Space, false));
+        assert_eq!(app.hud_actions.len(), 1);
+        app.hud_actions.clear();
         app.ui.console = true;
-        app.content_hud_key(KeyCode::Enter);
+        app.content_hud_key(KeyCode::Enter, false);
         assert!(app.hud_actions.is_empty(), "typed in the console");
         app.ui.console = false;
-        app.content_hud_key(KeyCode::Escape);
-        app.content_hud_key(KeyCode::Enter);
+        app.content_hud_key(KeyCode::Escape, false);
+        app.content_hud_key(KeyCode::Enter, false);
         assert!(app.hud_actions.is_empty(), "Escape takes the focus off");
+    }
+
+    /// A click waiting for its frame is dropped when a reload changes the content of the same
+    /// world: the control can do something else now.
+    #[test]
+    fn a_waiting_hud_click_does_not_reach_reloaded_content() {
+        let mut app = play_app("adv");
+        let hud = app.content_hud.as_ref().unwrap();
+        let (x, y) = hud.target_centre("button/axiom.hud.save").unwrap();
+        for reload in [false, true] {
+            app.ui_host_cursor = [x, y];
+            for state in [ElementState::Pressed, ElementState::Released] {
+                app.ui_host_pointer(&WindowEvent::MouseInput {
+                    device_id: winit::event::DeviceId::dummy(),
+                    state,
+                    button: MouseButton::Left,
+                });
+            }
+            assert_eq!(app.hud_actions.len(), 1);
+            if reload {
+                let world = app.runtime.world_instance_id();
+                let g = app.runtime.state.gameplay.as_mut().unwrap();
+                g.compiled = std::sync::Arc::new((*g.compiled).clone());
+                assert_eq!(app.runtime.world_instance_id(), world);
+            }
+            let action = app.take_hud_action([1280, 720], 1.0);
+            assert_eq!(action.is_none(), reload);
+        }
     }
 
     /// When egui takes over drawing the HUD while a press on it is held, the release is still
