@@ -1,0 +1,261 @@
+//! Axiom UI migration M2 (acceptance A4): `observe`'s `ui_layout` of the content HUD drawn by
+//! Axiom UI against the egui HUD it replaces, on the same scenes. Both report the same regions,
+//! panels (with their parents), panel widgets, scale, screen and diagnostics; rectangles differ
+//! by text measurement (Axiom UI estimates label widths), so only their places are compared.
+use axiom_core::gameplay::RuntimeCommand;
+use axiom_core::{ContentPackage, World};
+use axiom_official::installed_registry;
+use axiom_runtime::content_hud::{ContentHud, HudInput};
+use axiom_runtime::{ui::UiState, ActionMap, WorldRuntime};
+use egui::{Pos2, Rect, Vec2};
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+fn world(content: &str) -> World {
+    ContentPackage::load(
+        format!("{}/../../content/{content}", env!("CARGO_MANIFEST_DIR")),
+        &installed_registry().authoring,
+    )
+    .unwrap()
+    .world
+}
+
+fn runtime(world: World) -> WorldRuntime {
+    let mut r = WorldRuntime::new(world, 1, installed_registry()).unwrap();
+    r.step(&ActionMap::default());
+    r
+}
+
+fn open(r: &mut WorldRuntime, page: &str) {
+    r.command(&RuntimeCommand::Open { page: page.into() })
+        .unwrap();
+}
+
+/// The egui HUD's `ui_layout` for a window of `size` logical pixels at `scale` window pixels per
+/// logical pixel, and the logical pixels its chrome takes at the top.
+fn egui_layout(r: &WorldRuntime, size: [f32; 2], scale: f32, player: bool) -> (Option<Value>, f32) {
+    let ctx = egui::Context::default();
+    let mut ui = UiState {
+        playing: true,
+        player,
+        ..Default::default()
+    };
+    let frame = |ui: &mut UiState| {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::from(size))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            ctx.set_pixels_per_point(scale);
+            let _ = r.draw_ui(ctx, ui);
+        });
+    };
+    for _ in 0..3 {
+        frame(&mut ui);
+    }
+    let layout = r.ui_layout_observation(&ui);
+    ui.content_hud = true;
+    frame(&mut ui);
+    (layout, ui.hud_top)
+}
+
+fn hud_layout(
+    r: &WorldRuntime,
+    size: [f32; 2],
+    scale: f32,
+    player: bool,
+    top: f32,
+) -> Option<Value> {
+    let mut hud = ContentHud::new();
+    hud.prepare(
+        r.state().gameplay.as_ref(),
+        (size[0] * scale).round() as u32,
+        (size[1] * scale).round() as u32,
+        scale,
+        HudInput {
+            live: true,
+            playing: true,
+            player,
+            output: None,
+            top,
+        },
+    )
+    .unwrap();
+    hud.ui_layout()
+}
+
+fn ids(layout: &Value, list: &str, keys: &[&str]) -> Vec<String> {
+    layout[list]
+        .as_array()
+        .unwrap()
+        .iter()
+        // A widget egui lays out empty (no choices to show) is not drawn by Axiom UI.
+        .filter(|e| list != "widgets" || e["rect"][2] != 0.0 && e["rect"][3] != 0.0)
+        .map(|e| {
+            keys.iter()
+                .map(|k| e[*k].to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+fn centre(layout: &Value, list: &str, key: &str, id: &str) -> [f64; 2] {
+    let e = layout[list]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e[key] == id)
+        .unwrap();
+    let r: [f64; 4] = serde_json::from_value(e["rect"].clone()).unwrap();
+    [r[0] + r[2] / 2.0, r[1] + r[3] / 2.0]
+}
+
+/// Compares the two layouts of `scene` (their scales too when `scaled`); returns the largest
+/// distance between the centres of a root panel as a fraction of the screen. A child panel's
+/// place adds up the heights of the widgets before it, which differ; regions are columns 280
+/// pixels wide in Axiom UI, where egui lays some out in wrapped rows (GAPS G-40).
+fn same_layout(scene: &str, old: Option<Value>, new: Option<Value>, scaled: bool) -> f64 {
+    let (old, new) = match (old, new) {
+        (None, None) => return 0.0,
+        (Some(old), Some(new)) => (old, new),
+        (old, new) => panic!("{scene}: egui {old:?}, Axiom UI {new:?}"),
+    };
+    let say = || format!("{scene}\negui     {old}\naxiom ui {new}");
+    assert_eq!(old["screen"], new["screen"], "{}", say());
+    assert!(
+        !scaled || (old["scale"].as_f64().unwrap() - new["scale"].as_f64().unwrap()).abs() <= 0.001,
+        "{}",
+        say()
+    );
+    assert_eq!(
+        ids(&old, "regions", &["region"]),
+        ids(&new, "regions", &["region"]),
+        "{}",
+        say()
+    );
+    assert_eq!(
+        ids(&old, "panels", &["id", "parent"]),
+        ids(&new, "panels", &["id", "parent"]),
+        "{}",
+        say()
+    );
+    let widgets = |l: &Value| -> BTreeSet<String> {
+        ids(l, "widgets", &["id", "panel"]).into_iter().collect()
+    };
+    assert_eq!(widgets(&old), widgets(&new), "{}", say());
+    // Diagnostics about widgets depend on their rectangles: Axiom UI's span their column or grid
+    // cell, egui's fit the text (GAPS G-39).
+    let diagnostics = |l: &Value| -> BTreeSet<String> {
+        l["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| format!("{} {} {}", d["code"], d["id"], d["ids"]))
+            .filter(|d| !d.contains("widget:"))
+            .collect()
+    };
+    assert_eq!(diagnostics(&old), diagnostics(&new), "{}", say());
+    let screen: [f64; 2] = serde_json::from_value(old["screen"].clone()).unwrap();
+    let mut worst: f64 = 0.0;
+    for e in old["panels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["parent"].is_null())
+    {
+        let id = e["id"].as_str().unwrap();
+        let [ax, ay] = centre(&old, "panels", "id", id);
+        let [bx, by] = centre(&new, "panels", "id", id);
+        let d = ((ax - bx) / screen[0])
+            .abs()
+            .max(((ay - by) / screen[1]).abs());
+        assert!(
+            d < 0.1,
+            "panel {id} moved by {d:.3} of the screen\n{}",
+            say()
+        );
+        worst = worst.max(d);
+    }
+    worst
+}
+
+/// The scenes compared: the town HUD (panels, a modal page, a page opened over it, overlapping
+/// and off-screen panels), two region documents and a document without regions or panels.
+fn scenes() -> Vec<(&'static str, WorldRuntime)> {
+    let town = || runtime(world("axiom-town"));
+    let mut pause = town();
+    open(&mut pause, "pause");
+    let mut settings = town();
+    open(&mut settings, "pause");
+    open(&mut settings, "settings");
+    let mut crowded = world("axiom-town");
+    let doc = crowded.resources.get_mut("ui.document").unwrap();
+    let emotes = doc["panels"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["id"] == "emotes")
+        .unwrap();
+    emotes["anchor"] = serde_json::json!("bottom");
+    emotes["offset"] = serde_json::json!([0, -20]);
+    emotes["width"] = serde_json::json!(4000);
+    vec![
+        ("town", town()),
+        ("town pause", pause),
+        ("town settings over pause", settings),
+        ("town crowded", runtime(crowded)),
+        ("street", runtime(world("street"))),
+        ("rts", runtime(world("rts"))),
+        ("adv", runtime(world("adv"))),
+    ]
+}
+
+#[test]
+fn the_axiom_ui_hud_reports_the_layout_the_egui_hud_did() {
+    let mut worst = vec![];
+    for (scene, r) in scenes() {
+        for scale in [1.0, 1.5] {
+            for size in [[1280.0, 720.0], [1600.0, 900.0]] {
+                let (old, top) = egui_layout(&r, size, scale, true);
+                assert_eq!(top, 0.0, "the shipped player has no chrome");
+                let new = hud_layout(&r, size, scale, true, 0.0);
+                let name = format!("{scene} {size:?} x{scale}");
+                worst.push((same_layout(&name, old, new, true), name));
+            }
+        }
+    }
+    worst.sort_by(|a, b| a.0.total_cmp(&b.0));
+    println!("largest centre moves: {:?}", &worst[worst.len() - 3..]);
+}
+
+/// In development Play the HUD sits below the development bar, as the egui HUD does
+/// (GAPS G-38): nothing it draws or reports is above the bar. Axiom UI scales a document with a
+/// reference size to the window below the bar, egui to the whole window, so the scales differ.
+#[test]
+fn in_development_play_the_hud_is_laid_out_below_the_bar() {
+    for (scene, r) in scenes() {
+        let (old, top) = egui_layout(&r, [1280.0, 720.0], 1.0, false);
+        // Compact chrome (street, rts) floats its buttons over the window instead of a bar.
+        let compact = matches!(scene, "street" | "rts");
+        assert_eq!(
+            top > 10.0,
+            !compact,
+            "{scene}: the development bar takes {top}"
+        );
+        let new = hud_layout(&r, [1280.0, 720.0], 1.0, false, top);
+        let Some(layout) = &new else {
+            assert!(old.is_none(), "{scene}");
+            continue;
+        };
+        for list in ["regions", "panels", "widgets"] {
+            for e in layout[list].as_array().unwrap() {
+                assert!(
+                    e["rect"][1].as_f64().unwrap() >= f64::from(top) - 0.05,
+                    "{scene}: {e} is under the bar ({top})"
+                );
+            }
+        }
+        same_layout(&format!("{scene} development"), old, new, false);
+    }
+}

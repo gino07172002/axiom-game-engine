@@ -13,8 +13,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use axiom_core::gameplay::{BoundSlider, BoundText, BoundWidget, CompiledGameplay, RuntimeCommand};
 use axiom_ui::{
-    wgpu, AxiomWgpuRenderer, Color, DisplayCmd, DisplayList, FontSystem, ResourceHandle, Shape,
-    StrokeStyle, UiViewport,
+    wgpu, Affine2D, AxiomWgpuRenderer, Color, DisplayCmd, DisplayList, FontSystem, ResourceHandle,
+    Shape, StrokeStyle, UiViewport,
 };
 use axiom_ui_axiom_adapter as adapter;
 
@@ -36,6 +36,8 @@ const PROMPT: &str = "axiom.hud.prompt";
 const FAULT: &str = "axiom.hud.fault";
 const OUTPUT: &str = "axiom.hud.output";
 const BACKDROP: &str = "axiom.hud.backdrop";
+/// The page that holds the root panels left out of a lowering (never open).
+const HIDDEN: &str = "axiom.hud.hidden";
 
 /// Focus ring of a keyboard-focused button (`bound_ui`'s `FOCUS`).
 const FOCUS: Color = Color::rgba(255, 214, 102, 255);
@@ -257,14 +259,7 @@ fn add_extras(
         ));
         doc.styles.insert(FAULT.into(), TextStyle::Banner);
         // The egui HUD shows the last output line in its bottom document panel only.
-        let placed = |w: &BoundWidget| {
-            core.regions
-                .contains_key(axiom_core::gameplay::bound_widget_id(w))
-                || crate::bound_ui::in_panel(core, w)
-        };
-        let bottom = (core.regions.is_empty() && core.panels.is_empty())
-            || g.compiled.widgets.iter().any(|w| !placed(w));
-        if bottom {
+        if bottom_panel(core, g) {
             doc.widgets.push(text_widget(
                 OUTPUT,
                 TextBinding::Variable { id: OUTPUT.into() },
@@ -281,6 +276,65 @@ fn add_extras(
     prompt
 }
 
+/// Whether the egui HUD draws its bottom document panel for `core`: the document places no
+/// widget in a region or panel, or leaves one out (`bound_ui::draw`). Without it the session
+/// controls sit in the top-right region.
+fn bottom_panel(core: &axiom_core::gameplay::UiDocument, g: &Gameplay) -> bool {
+    let placed = |w: &BoundWidget| {
+        core.regions
+            .contains_key(axiom_core::gameplay::bound_widget_id(w))
+            || crate::bound_ui::in_panel(core, w)
+    };
+    (core.regions.is_empty() && core.panels.is_empty())
+        || g.compiled.widgets.iter().any(|w| !placed(w))
+}
+
+/// Puts `panels` on a closed page for one lowering, so the adapter leaves them out (it draws a
+/// panel even when nothing in it is visible: GAPS G-34): a page of their own while the document
+/// has room for one, else a closed page of the document. Returns how to undo it, none when
+/// nothing was done.
+fn park(
+    doc: &mut adapter::UiDocument,
+    open: &[String],
+    panels: impl Iterator<Item = String>,
+) -> Option<(String, Option<usize>)> {
+    let mut panels = panels.peekable();
+    panels.peek()?;
+    if doc.pages.len() < adapter::uidoc::MAX_PAGES && !doc.pages.contains_key(HIDDEN) {
+        doc.pages.insert(
+            HIDDEN.into(),
+            adapter::UiPage {
+                panels: panels.collect(),
+                modal: false,
+                pause: false,
+                escape: false,
+            },
+        );
+        return Some((HIDDEN.into(), None));
+    }
+    let (key, page) = doc
+        .pages
+        .iter_mut()
+        .find(|(key, _)| !open.iter().any(|o| o == *key))?;
+    let len = page.panels.len();
+    page.panels.extend(panels);
+    Some((key.clone(), Some(len)))
+}
+
+fn unpark(doc: &mut adapter::UiDocument, parked: Option<(String, Option<usize>)>) {
+    match parked {
+        Some((key, None)) => {
+            doc.pages.remove(&key);
+        }
+        Some((key, Some(len))) => {
+            if let Some(page) = doc.pages.get_mut(&key) {
+                page.panels.truncate(len);
+            }
+        }
+        None => {}
+    }
+}
+
 /// What the HUD shows besides the gameplay state, from the host.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HudInput<'a> {
@@ -292,6 +346,9 @@ pub struct HudInput<'a> {
     pub player: bool,
     /// The host's last output line.
     pub output: Option<&'a str>,
+    /// Logical pixels the host's chrome (the development bar) takes at the top of the window:
+    /// the HUD is laid out in the window below it, as the egui HUD is (GAPS G-38).
+    pub top: f32,
 }
 
 /// A keyboard move of the focus among the buttons of an open modal page (`bound_ui::draw`).
@@ -409,6 +466,37 @@ fn on_page<'a>(
     false
 }
 
+/// Moves a list lowered for the window below its top `top` logical pixels down by `top`, into
+/// a window `height` logical pixels high (Axiom UI has no inset to lay out in: GAPS G-38).
+fn below(
+    list: &mut DisplayList,
+    observation: &mut adapter::LayoutObservation,
+    top: f32,
+    height: f32,
+) {
+    let children = std::mem::take(&mut list.commands);
+    list.commands.push(DisplayCmd::Group {
+        matrix: Affine2D::translate(0.0, top),
+        children,
+    });
+    list.viewport_height = height;
+    observation.screen[1] = (height * 10.0).round() / 10.0;
+    let rects = observation
+        .regions
+        .iter_mut()
+        .map(|r| &mut r.rect)
+        .chain(observation.panels.iter_mut().map(|p| &mut p.rect))
+        .chain(observation.widgets.iter_mut().map(|w| &mut w.rect));
+    for rect in rects {
+        rect[1] += top;
+    }
+    for d in &mut observation.diagnostics {
+        if let adapter::UiLayoutDiagnostic::UiOffscreen { rect, .. } = d {
+            rect[1] += top;
+        }
+    }
+}
+
 /// A `ui.document` HUD drawn by Axiom UI. It takes the presses that land on it the way
 /// [`crate::ui_host::UiHost`] does: the release of a taken press is taken wherever it lands, the
 /// release of any other press never is, and moves are never taken.
@@ -420,9 +508,17 @@ pub struct ContentHud {
     /// The default prompt's panel, added to `doc` only to lower it while a prompt is shown.
     prompt_panel: Option<adapter::UiPanel>,
     snapshot: adapter::UiRuntimeSnapshot,
-    /// Logical window size the list was lowered for, and window pixels per logical unit.
+    /// Logical window size the list was lowered for, the logical pixels at its top it was laid
+    /// out below, and window pixels per logical unit.
     viewport: [f32; 2],
+    top: f32,
     scale: f32,
+    /// The root panels (indices in the document) the last lowering left out because nothing in
+    /// them is visible (the egui HUD skips them), and a buffer for the next ones.
+    hidden: Vec<usize>,
+    spare: Vec<usize>,
+    /// The session controls stand for the egui HUD's top-right region in `ui_layout`.
+    session_region: bool,
     list: Option<DisplayList>,
     /// The last command of `list` is the focus ring.
     ring: bool,
@@ -464,7 +560,11 @@ impl ContentHud {
             prompt_panel: None,
             snapshot: adapter::UiRuntimeSnapshot::default(),
             viewport: [0.0; 2],
+            top: 0.0,
             scale: 1.0,
+            hidden: Vec::new(),
+            spare: Vec::new(),
+            session_region: false,
             list: None,
             ring: false,
             observation: None,
@@ -518,6 +618,11 @@ impl ContentHud {
         if !current {
             let mut doc = self.convert(g)?;
             self.prompt_panel = add_extras(&mut doc, g, g.compiled.ui.is_some());
+            self.session_region = g
+                .compiled
+                .ui
+                .as_ref()
+                .is_some_and(|core| core.session_controls && !bottom_panel(core, g));
             self.doc = Some(doc);
             self.source = Some((g.compiled.clone(), g.fonts.len(), g.images.len()));
             self.list = None;
@@ -526,7 +631,25 @@ impl ContentHud {
         let window = UiViewport::full(width, height, scale);
         self.scale = window.scale_factor;
         let viewport = window.logical_size;
+        let top = if input.top.is_finite() {
+            input.top.clamp(0.0, (viewport[1] - 1.0).max(0.0))
+        } else {
+            0.0
+        };
         let mut snapshot = snapshot(g, self.doc.as_ref().unwrap());
+        // Pages opened below the top modal page are not drawn while it is open (`bound_ui`:
+        // a settings page opened from the pause menu replaces it on screen).
+        if let Some(doc) = &g.compiled.ui {
+            if let Some(at) = g
+                .pages
+                .iter()
+                .rposition(|open| doc.pages.get(open).is_some_and(|p| p.modal))
+            {
+                snapshot.open_pages.drain(..at);
+            }
+        }
+        let mut hidden = std::mem::take(&mut self.spare);
+        crate::bound_ui::empty_root_panels(g, &mut hidden);
         let text = |s: String| adapter::Scalar::Text(s);
         let extras = [
             (
@@ -559,7 +682,13 @@ impl ContentHud {
                 .slider_values
                 .insert(drag.slider.id.clone(), drag.value);
         }
-        if self.list.is_some() && snapshot == self.snapshot && viewport == self.viewport {
+        if self.list.is_some()
+            && snapshot == self.snapshot
+            && viewport == self.viewport
+            && top == self.top
+            && hidden == self.hidden
+        {
+            self.spare = hidden;
             if input.live != self.targets_live {
                 self.build_targets(g, input.live);
             }
@@ -570,14 +699,39 @@ impl ContentHud {
         if prompted {
             doc.panels.push(self.prompt_panel.clone().unwrap());
         }
-        let lowered = adapter::lower_to_display_list(doc, &snapshot, viewport, &self.textures)
-            .context("lower ui.document");
+        let core = g.compiled.ui.as_ref();
+        let parked = park(
+            doc,
+            &snapshot.open_pages,
+            hidden
+                .iter()
+                .filter_map(|&i| core.map(|core| core.panels[i].id.clone())),
+        );
+        let lowered = adapter::lower_to_display_list(
+            doc,
+            &snapshot,
+            [viewport[0], viewport[1] - top],
+            &self.textures,
+        )
+        .context("lower ui.document");
+        unpark(doc, parked);
         if prompted {
             doc.panels.pop();
         }
-        let (list, observation) = lowered?;
+        let (mut list, mut observation) = match lowered {
+            Ok(lowered) => lowered,
+            Err(error) => {
+                self.spare = hidden;
+                return Err(error);
+            }
+        };
+        if top > 0.0 {
+            below(&mut list, &mut observation, top, viewport[1]);
+        }
+        self.spare = std::mem::replace(&mut self.hidden, hidden);
         self.snapshot = snapshot;
         self.viewport = viewport;
+        self.top = top;
         self.list = Some(list);
         self.ring = false;
         self.observation = Some(observation);
@@ -921,16 +1075,74 @@ impl ContentHud {
         self.observation.as_ref()
     }
 
-    /// `observe`'s `ui_layout` (plan M3): the last layout of the document's own panels and
-    /// widgets in window pixels, as the egui HUD reported it; none unless the document placed a
-    /// panel.
+    /// `observe`'s `ui_layout` (plan M3) in window pixels, as the egui HUD reports it
+    /// (`bound_ui::layout_observation`): the document's regions, its panels and the widgets in
+    /// them, and the session controls as the top-right region where the egui HUD puts them there;
+    /// not the bottom document panel, the widgets outside panels or the HUD's other additions.
+    /// None when no region or panel is drawn.
     pub fn ui_layout(&self) -> Option<serde_json::Value> {
         let mut observation = self.observation.clone()?;
+        let session = observation
+            .panels
+            .iter()
+            .find(|p| self.session_region && p.id == SESSION)
+            .map(|p| p.rect);
         observation.panels.retain(|p| !p.id.starts_with(EXTRA));
-        observation.widgets.retain(|w| !w.id.starts_with(EXTRA));
-        if observation.panels.is_empty() {
+        observation
+            .widgets
+            .retain(|w| w.panel.is_some() && !w.id.starts_with(EXTRA));
+        observation.regions.retain(|r| r.region != "document");
+        let session_name = format!("panel:{SESSION}");
+        if let Some(rect) = session {
+            // Regions in the egui HUD's order (`Region`'s).
+            let order = |name: &str| {
+                serde_json::from_value::<axiom_core::gameplay::Region>(name.into()).ok()
+            };
+            let at = observation
+                .regions
+                .iter()
+                .position(|r| order(&r.region) > order("top_right"))
+                .unwrap_or(observation.regions.len());
+            observation.regions.insert(
+                at,
+                adapter::ObservedRegion {
+                    region: "top_right".into(),
+                    rect,
+                },
+            );
+            for d in &mut observation.diagnostics {
+                let ids: &mut [String] = match d {
+                    adapter::UiLayoutDiagnostic::UiOffscreen { id, .. } => std::slice::from_mut(id),
+                    adapter::UiLayoutDiagnostic::UiOverlap { ids } => ids,
+                };
+                for id in ids.iter_mut().filter(|id| **id == session_name) {
+                    *id = "region:top_right".into();
+                }
+            }
+        }
+        if observation.panels.is_empty() && observation.regions.is_empty() {
             return None;
         }
+        // Diagnostics about what is left out go with it.
+        let named: std::collections::BTreeSet<String> = observation
+            .regions
+            .iter()
+            .map(|r| format!("region:{}", r.region))
+            .chain(observation.panels.iter().map(|p| format!("panel:{}", p.id)))
+            .chain(
+                observation
+                    .widgets
+                    .iter()
+                    .map(|w| format!("widget:{}", w.id)),
+            )
+            .collect();
+        observation.diagnostics.retain(|d| match d {
+            adapter::UiLayoutDiagnostic::UiOffscreen { id, .. } => named.contains(id),
+            adapter::UiLayoutDiagnostic::UiOverlap { ids } => {
+                ids.iter().all(|id| named.contains(id))
+            }
+        });
+        observation.scale = (observation.scale * self.scale * 1000.0).round() / 1000.0;
         let px = |v: &mut f32| *v = (*v * self.scale * 10.0).round() / 10.0;
         observation.screen.iter_mut().for_each(px);
         let rects = observation
@@ -1045,6 +1257,7 @@ mod tests {
             playing: live,
             player: false,
             output: None,
+            top: 0.0,
         }
     }
 
@@ -1259,6 +1472,208 @@ mod tests {
             .collect()
     }
 
+    fn panels(hud: &ContentHud) -> Vec<&str> {
+        let o = hud.observation.as_ref().unwrap();
+        o.panels.iter().map(|p| p.id.as_str()).collect()
+    }
+
+    /// A root panel with nothing visible in it is not drawn (the egui HUD skips it) until it has
+    /// something to show; the document keeps its pages.
+    #[test]
+    fn empty_root_panels_are_left_out_until_they_show_something() {
+        let r = pack("axiom-town");
+        let g = r.state().gameplay.as_ref().unwrap();
+        assert!(g.prompt.is_none());
+        let mut h = hud(&r, true);
+        let pages = h.doc.as_ref().unwrap().pages.len();
+        assert!(!panels(&h).contains(&"prompt_bar"), "{:?}", panels(&h));
+        assert!(panels(&h).contains(&"tracker"));
+        let shown = prompted(g, true);
+        h.prepare(Some(&shown), 1280, 720, 1.0, input(true))
+            .unwrap();
+        assert!(panels(&h).contains(&"prompt_bar"), "{:?}", panels(&h));
+        h.prepare(Some(g), 1280, 720, 1.0, input(true)).unwrap();
+        assert!(!panels(&h).contains(&"prompt_bar"));
+        let doc = h.doc.as_ref().unwrap();
+        assert_eq!(doc.pages.len(), pages);
+        assert!(!doc.pages.contains_key(HIDDEN));
+    }
+
+    /// A change of the hidden panels alone lays the HUD out again.
+    #[test]
+    fn a_change_of_the_hidden_panels_lays_the_hud_out_again() {
+        let r = pack("axiom-town");
+        let mut h = hud(&r, true);
+        assert!(!h.hidden.is_empty(), "prompt_bar is hidden");
+        h.hidden.clear();
+        h.observation.as_mut().unwrap().panels.clear();
+        h.prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(true))
+            .unwrap();
+        assert!(panels(&h).contains(&"tracker"), "laid out again");
+        assert!(!h.hidden.is_empty());
+    }
+
+    /// `ui_layout` drops the diagnostics about what it leaves out (the bottom document region,
+    /// widgets outside panels, the HUD's additions) and keeps the others.
+    #[test]
+    fn ui_layout_drops_diagnostics_about_what_it_leaves_out() {
+        use adapter::UiLayoutDiagnostic as D;
+        let r = pack("axiom-town");
+        let mut h = hud(&r, true);
+        let o = h.observation.as_mut().unwrap();
+        o.regions.push(adapter::ObservedRegion {
+            region: "document".into(),
+            rect: [0.0, 600.0, 1280.0, 120.0],
+        });
+        o.widgets.push(adapter::ObservedWidget {
+            id: "loose".into(),
+            panel: None,
+            rect: [-50.0, 0.0, 10.0, 10.0],
+        });
+        o.diagnostics = vec![
+            D::UiOverlap {
+                ids: ["region:document".into(), "panel:dialog".into()],
+            },
+            D::UiOffscreen {
+                id: "widget:loose".into(),
+                rect: [-50.0, 0.0, 10.0, 10.0],
+            },
+            D::UiOverlap {
+                ids: [format!("widget:{SAVE}"), "widget:title".into()],
+            },
+            D::UiOverlap {
+                ids: ["panel:tracker".into(), "panel:dialog".into()],
+            },
+        ];
+        let layout = h.ui_layout().unwrap();
+        assert_eq!(
+            layout["diagnostics"],
+            serde_json::json!([{"code": "ui_overlap", "ids": ["panel:tracker", "panel:dialog"]}])
+        );
+    }
+
+    /// Hidden panels go on a page of their own while the document has room for one, else on a
+    /// closed page of the document; with every page open nothing is hidden. Undoing restores
+    /// the document.
+    #[test]
+    fn hidden_panels_go_on_a_closed_page() {
+        let r = pack("axiom-town");
+        let core = r
+            .state()
+            .gameplay
+            .as_ref()
+            .unwrap()
+            .compiled
+            .ui
+            .clone()
+            .unwrap();
+        let mut doc = adapter_document(&core).unwrap();
+        let before = doc.clone();
+        let parked = park(&mut doc, &[], ["tracker".to_owned()].into_iter());
+        assert_eq!(parked, Some((HIDDEN.to_owned(), None)));
+        assert_eq!(doc.pages[HIDDEN].panels, ["tracker"]);
+        unpark(&mut doc, parked);
+        assert_eq!(doc, before);
+        assert_eq!(park(&mut doc, &[], std::iter::empty()), None);
+
+        let mut k = 0;
+        while doc.pages.len() < adapter::uidoc::MAX_PAGES {
+            doc.pages.insert(
+                format!("extra{k}"),
+                adapter::UiPage {
+                    panels: vec![],
+                    modal: false,
+                    pause: false,
+                    escape: false,
+                },
+            );
+            k += 1;
+        }
+        let full = doc.clone();
+        let mut open: Vec<String> = doc.pages.keys().cloned().collect();
+        let closed = open.remove(1);
+        let len = doc.pages[&closed].panels.len();
+        let parked = park(&mut doc, &open, ["tracker".to_owned()].into_iter());
+        assert_eq!(parked, Some((closed.clone(), Some(len))));
+        assert_eq!(doc.pages[&closed].panels.last().unwrap(), "tracker");
+        unpark(&mut doc, parked);
+        assert_eq!(doc, full);
+        open.push(closed);
+        assert_eq!(
+            park(&mut doc, &open, ["tracker".to_owned()].into_iter()),
+            None
+        );
+        assert_eq!(doc, full);
+    }
+
+    /// While a modal page is open, a page opened before it is not drawn and its buttons do
+    /// nothing (the settings page opened from the pause menu replaces it on screen).
+    #[test]
+    fn a_page_under_the_top_modal_page_is_not_drawn() {
+        let mut r = pack("axiom-town");
+        for page in ["pause", "settings"] {
+            r.command(&RuntimeCommand::Open { page: page.into() })
+                .unwrap();
+        }
+        let h = hud(&r, true);
+        assert!(panels(&h).contains(&"settings_menu"), "{:?}", panels(&h));
+        assert!(!panels(&h).contains(&"pause_menu"), "{:?}", panels(&h));
+        assert!(!h.targets.iter().any(|t| t.key == "button/pause_resume"));
+        assert!(h.targets.iter().any(|t| t.key == "button/settings_back"));
+    }
+
+    /// Below a development bar the whole HUD moves down: the list is drawn under the bar, every
+    /// target and area is below it, the screen stays the window and a click runs the button
+    /// drawn there.
+    #[test]
+    fn below_a_bar_the_hud_and_its_targets_move_down() {
+        let mut r = pack("axiom-town");
+        r.command(&RuntimeCommand::Open {
+            page: "pause".into(),
+        })
+        .unwrap();
+        let mut h = ContentHud::new();
+        let top = 30.0;
+        h.prepare(
+            r.state().gameplay.as_ref(),
+            1280,
+            720,
+            1.0,
+            HudInput { top, ..input(true) },
+        )
+        .unwrap();
+        h.drawn = true;
+        let list = h.list.as_ref().unwrap();
+        assert!(matches!(
+            &list.commands[0],
+            DisplayCmd::Group { matrix, .. } if *matrix == Affine2D::translate(0.0, top)
+        ));
+        assert_eq!(list.viewport_height, 720.0);
+        let o = h.observation.as_ref().unwrap();
+        assert_eq!(o.screen, [1280.0, 720.0]);
+        assert!(h.targets.iter().all(|t| t.rect[1] >= top));
+        assert!(h.areas.iter().all(|a| a[1] >= top));
+        let tracker = o.panel_rect("tracker").unwrap();
+        // Its offset of 10 is scaled to the window below the bar.
+        assert!(tracker[1] > top + 9.0, "{tracker:?}");
+        let resume = centre(&h, "button/pause_resume");
+        let (down, up, command) = click(&mut h, resume, resume);
+        assert!(down && up && command.is_some());
+        // A bar taller than the window is cut to it.
+        h.prepare(
+            r.state().gameplay.as_ref(),
+            1280,
+            720,
+            1.0,
+            HudInput {
+                top: 5000.0,
+                ..input(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(h.top, 719.0);
+    }
+
     /// `g` with `prompt` shown, and without its document when `document` is false.
     fn prompted(g: &Gameplay, document: bool) -> Gameplay {
         let mut g = g.clone();
@@ -1407,6 +1822,7 @@ mod tests {
                     playing: true,
                     player: true,
                     output: Some("last line"),
+                    top: 0.0,
                 },
             )
             .unwrap();

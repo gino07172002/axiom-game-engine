@@ -12,7 +12,7 @@
 2. **每個 widget 可套效果**(G-21、G-24):lowering 依 widget 包 `Layer`(opacity)與 `Group`(matrix),或接受每個 widget 的 transform/opacity 覆寫;支援進度條 flash。沒有它,HUD 的特效只能降級。
 3. **字型**(G-22、G-20):`load_font_bytes` 登記別名(或 adapter 接受字型 ID→family 對照);字型資料庫可由宿主提供、在多個 session 間共用,並可背景載入。
 4. **GPU 資源與裝置**(G-1、G-17、G-18、G-19、G-4、G-13):可傳入宿主的 encoder;buffer 重用;快取鍵加入 device 或提供釋放/重建;備用 texture 依 format 產生;首幀預熱 API。
-5. **lowering 完整度與成本**(G-23、G-25、G-8):支援 `session_controls`、`flow`、預設 prompt;增量/快取 lowering;圖片可由 adapter 管理上傳。
+5. **lowering 完整度與成本**(G-23、G-25、G-8、G-34、G-38、G-40):支援 `session_controls`、`flow`、預設 prompt;region 的寬度與換行排列;沒有可見子項的 panel 不畫;inset;增量/快取 lowering;圖片可由 adapter 管理上傳。
 6. **嵌入與平台**(G-14、G-5、G-15、G-16):桌面依賴改成 feature;嵌入不需要 `Window` 根節點;不派送事件的命中查詢;點擊後焦點框行為可設定。
 7. **清單與表格**(G-9–G-12):虛擬化、增量更新、迴圈內固定 ID、逐列樣式。
 8. **發佈**(G-3、G-6):打 tag/發佈版本;文件與已提交 API 一致。
@@ -20,7 +20,9 @@
 ## 欄位
 
 - **影響**:做不到(功能或效果拿不掉就無法完成)、卡(做得到但要繞,成本或品質變差)、小(不便)。
-- **狀態**:待證實、已證實、已繞過(寫明怎麼繞)、上游已修(寫明 Axiom UI commit)。
+- **狀態**:待證實、已證實、已繞過(寫明怎麼繞)、待 Axiom UI(跳過,等 Axiom UI 支援後回來做)、上游已修(寫明 Axiom UI commit)。
+
+依使用者決定(2026-12-22):Axiom UI 做不到的功能先記在這裡然後跳過,不在宿主另做模擬;使用者改好 Axiom UI 後再回來做。標成「已繞過(待 Axiom UI 後移除)」的是在這之前做的宿主繞法。
 
 ## 紀錄
 
@@ -59,8 +61,10 @@
 | G-31 | 顯示清單沒有變也要整份重畫:`AxiomWgpuRenderer::render_to_texture` 每次都重新排字、細分圖形、上傳頂點並提交,沒有「清單沒變就重用上一幀 GPU 資料」的 API;內容 HUD 每幀都要重畫(畫面每幀都由 3D 重畫) | M2 切片 2 實機量測(`content/adv`,1805×950、縮放 1.5,debug 執行檔,Axiom UI 各 crate 依 `profile.dev.package."*"` 為 opt-level 2):清單不變時 `render_to_texture` 每幀 2–4 ms,偶有 5–9 ms,一次 39 ms;重新排版 `lower_to_display_list` 只在狀態變時跑,0.06–0.27 ms;首次畫新字 88 個字形上傳 9.8 ms | 卡(16 ms 預算的 1/8–1/4 給一個靜態 HUD) | 宿主只在 snapshot 或視窗變時重新 lowering(已做);繪製本身無法省。release 數字待量。建議 renderer 快取上一幀的細分結果與頂點緩衝,清單相同時只重送 draw call | 已證實(量測,debug) |
 | G-32 | 按鈕的命令只能是遊戲命令(`RuntimeCommand`),沒有宿主動作(存檔、讀檔、退出):宿主加進文件的按鈕要填一個不會被執行的假命令,再用 ID 自己判定點擊 | M2 切片 3(`content_hud.rs` 的 `host_button`) | 小 | 填 `call axiom.host save/load`,點擊由宿主依 ID 對應 `Action::Save`/`Load`;建議 widget 可帶宿主動作名稱 | 已繞過 |
 | G-33 | 按鈕沒有「選取中」狀態:egui 的語系按鈕用 selectable label 標出目前語系,Axiom UI 的語系按鈕看不出哪個是目前的 | M2 切片 3(讀碼:`Widget::Button` 與 `draw_button_visual` 無 selected) | 小 | 接受外觀差異;建議 snapshot 或 widget 加 `selected` | 已證實(讀碼) |
-| G-34 | 宿主無法把內容放進 adapter 自己合成的區塊(底部 `legacy_bottom_panel`、region 面板),也無法決定它們的順序;模板展開的 widget 一律排在文件 widget 之後;沒有可見子項的 panel 仍畫背景 | M2 切片 3(讀碼:`lowering.rs` 的合成 panel、`layout_and_draw_panel` 先畫底再算子項) | 卡 | 存讀檔一排改放右上角自己的 panel(文件已有右上 region 時加入該 region);預設 prompt 的 panel 只在有 prompt 時臨時加進文件再 lowering;建議 adapter 讓宿主指定插入位置、沒有可見子項時不畫 panel | 已繞過 |
+| G-34 | 宿主無法把內容放進 adapter 自己合成的區塊(底部 `legacy_bottom_panel`、region 面板),也無法決定它們的順序;模板展開的 widget 一律排在文件 widget 之後;沒有可見子項的 panel 仍畫背景 | M2 切片 3(讀碼:`lowering.rs` 的合成 panel、`layout_and_draw_panel` 先畫底再算子項) | 卡 | 存讀檔一排改放右上角自己的 panel(文件已有右上 region 時加入該 region);預設 prompt 的 panel 只在有 prompt 時臨時加進文件再 lowering;沒有可見子項的根 panel(egui 的 `panel_visible` 規則)每次 lowering 前暫時放到一個不開的頁面(文件頁數已滿時借一個關閉的頁面),lowering 後還原(切片 4,`content_hud.rs` 的 `park`;頁面的 panel 與巢狀子 panel 沒有處理)。Axiom UI 支援後應拿掉這個繞法。建議 adapter 讓宿主指定插入位置、沒有可見子項時不畫 panel | 已繞過(待 Axiom UI 後移除) |
 | G-35 | 滑桿沒有拖曳或「位置→數值」的支援:宿主要自己依 observation 的 widget 矩形換算(adapter 把軌道畫成整個寬度),拖曳中的草稿值也要放進 `slider_values` 才看得到;標籤固定 `{:.2}` 格式,不看 step/整數 | M2 切片 3(讀碼:`lowering.rs` 的 `Widget::Slider` 繪製;`content_hud.rs` 的 `Drag::at`) | 卡(換算公式一改,拖曳就會對不上) | 宿主照抄軌道公式並用測試釘住(拖到 25%/75% 得到 snap 後的值);建議 observation 回報軌道矩形或 adapter 提供 `value_at(widget, x)` | 已繞過 |
 | G-36 | 沒有焦點外觀:宿主自己在清單最後加一個描邊矩形當焦點框;egui 對有主題的按鈕改畫 hover 外觀,這裡做不到(同 G-7) | M2 切片 3(`content_hud.rs` 的 `place_ring`) | 小 | 宿主畫焦點框;建議 snapshot 加 `focused` 並依主題畫 | 已繞過 |
 | G-37 | 圖片要宿主自己配 `ResourceHandle`、上傳、在換內容時釋放,沒有 handle 配置器;上傳只吃直通(非預乘)alpha,egui 的 `ColorImage` 是預乘,要再轉一次 | M2 切片 3(讀碼:`upload_rgba_texture`、image pipeline 用 `ALPHA_BLENDING`;`content_hud.rs` 的 `render`) | 小 | 宿主每次轉換文件換一代 handle(generation),繪製前上傳缺的、釋放舊的;建議 adapter 或 renderer 管理圖片資源 | 已繞過 |
-| G-38 | lowering 沒有安全區/內縮(inset):視窗頂端被宿主的開發列佔住時,錨定在頂端的 panel 與 region 仍貼著視窗邊緣畫,蓋到開發列;egui 路徑會把頂端 region 往下移開(`bound_ui.rs` 的 `s.top + 10`) | M2 切片 3 實機截圖(`target/ui-m2/after/t1_pause.png`:axiom-town 左上 tracker 與右上存讀檔一排壓到開發列;只影響開發 Play,shipped player 沒有開發列) | 小 | 待做:宿主以較矮的 viewport lowering 再用 `Group` 平移整份清單,或接受;建議 `lower_to_display_list` 接受 inset | 已證實 |
+| G-38 | lowering 沒有安全區/內縮(inset):視窗頂端被宿主的開發列佔住時,錨定在頂端的 panel 與 region 仍貼著視窗邊緣畫,蓋到開發列;egui 路徑會把頂端 region 往下移開(`bound_ui.rs` 的 `s.top + 10`) | M2 切片 3 實機截圖(`target/ui-m2/after/t1_pause.png`:axiom-town 左上 tracker 與右上存讀檔一排壓到開發列;只影響開發 Play,shipped player 沒有開發列) | 小 | 宿主以「視窗高度減開發列」的 viewport lowering,再把整份清單包進 `Group` 往下平移,observation 的矩形一起平移(切片 4,`content_hud.rs` 的 `below`;開發列高度由 egui 那一幀的 `available_rect` 量得,`UiState::hud_top`)。副作用:有 `theme.reference` 的文件依較矮的區域算縮放(720p 下約 0.969,egui 依整個視窗),置中的 panel 置中在開發列下方的區域;只在開發 Play。Axiom UI 支援 inset 後應改用它。建議 `lower_to_display_list` 接受 inset(縮放仍依整個視窗) | 已繞過(待 Axiom UI 後移除) |
+| G-39 | observation 裡文字與按鈕的 widget 矩形是整欄寬(或整個 grid 格子),不是文字實際的寬度;egui 回報的是排出來的大小。`ui_layout` 的 widget 矩形因此和 egui 不同,widget 之間的 `ui_overlap`、widget 的 `ui_offscreen` 診斷也跟著不同(例:axiom-town 把 emotes 疊到對話框上時多報 `widget:line`/`widget:emote_pose` 重疊;開發 Play 下少報兩個 emote 出界) | M2 切片 4 兩條路徑對照(`crates/axiom-runtime/tests/content_hud_layout.rs`) | 小 | 對照測試只比 region 與 panel 的診斷,widget 的不比;建議 observation 回報內容的實際大小(或另給 content rect) | 已證實 |
+| G-40 | region 一律畫成寬 280 的直欄:沒有 egui 各 region 的最大寬度(上 760、下 900、左右 240 等),也沒有 `top`/`bottom`/`left`/`right` 由左到右換行排列(`bound_ui.rs` 的 `anchor`、`Flow::Wrap`);Axiom UI 的版面也沒有會換行的 row。RTS 的頂部與底部列因此變成畫面中間高 330–340 的直欄 | M2 切片 4 兩條路徑對照(rts 1280×720:egui 頂部 497×43、底部 503×69;Axiom UI 兩個都是 280 寬、341 與 328 高;實機 `target/ui-m2/after/s4_rts.png`:頂部列成為畫面中央的長直欄,最後一項被底部按鈕蓋住,底部提示文字被切掉) | 卡(RTS、street 的 HUD 難用) | 使用者決定先降級並記錄,不在宿主模擬(2026-12-22);對照測試不比 region 的位置。建議 adapter 依 region 套用 egui 的寬度與排列,並提供會換行的 row 版面 | 待 Axiom UI |

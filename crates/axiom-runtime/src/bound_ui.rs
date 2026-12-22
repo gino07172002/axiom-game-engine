@@ -1336,24 +1336,43 @@ fn is_root(doc: &axiom_core::gameplay::UiDocument, i: usize) -> bool {
 }
 
 /// Whether any widget in the panel (or its child panels) would draw.
-fn panel_visible(pc: &PanelCtx, i: usize, depth: usize) -> bool {
+fn panel_visible(
+    g: &Gameplay,
+    doc: &axiom_core::gameplay::UiDocument,
+    fx: Option<&dyn EffectVisuals>,
+    i: usize,
+    depth: usize,
+) -> bool {
     depth <= axiom_core::ui_theme::MAX_PANEL_DEPTH
-        && pc.doc.panels[i]
+        && doc.panels[i]
             .children
             .iter()
-            .any(|c| match panel_index(pc.doc, c) {
-                Some(j) => j != i && panel_visible(pc, j, depth + 1),
-                None => {
-                    pc.g.compiled
-                        .widgets
-                        .iter()
-                        .enumerate()
-                        .find(|(_, w)| widget_id(w) == c)
-                        .is_some_and(|(k, w)| {
-                            widget_visible(pc.g, w) || pc.fx.is_some_and(|f| f.visual(k).forced)
-                        })
-                }
+            .any(|c| match panel_index(doc, c) {
+                Some(j) => j != i && panel_visible(g, doc, fx, j, depth + 1),
+                None => g
+                    .compiled
+                    .widgets
+                    .iter()
+                    .enumerate()
+                    .find(|(_, w)| widget_id(w) == c)
+                    .is_some_and(|(k, w)| {
+                        widget_visible(g, w) || fx.is_some_and(|f| f.visual(k).forced)
+                    }),
             })
+}
+
+/// Indices of the root panels outside every page that the HUD leaves out because nothing in
+/// them would draw (without effect visuals), into `out` (cleared first).
+pub(crate) fn empty_root_panels(g: &Gameplay, out: &mut Vec<usize>) {
+    out.clear();
+    let Some(doc) = &g.compiled.ui else {
+        return;
+    };
+    out.extend((0..doc.panels.len()).filter(|&i| {
+        is_root(doc, i)
+            && page_of(doc, &doc.panels[i].id).is_none()
+            && !panel_visible(g, doc, None, i, 1)
+    }));
 }
 
 /// The page (plan M6) that shows root panel `id`, if any.
@@ -1447,7 +1466,7 @@ fn draw_panels(
             }
         }
         let on_top = page.is_some() && page == modal;
-        if !panel_visible(&pc, i, 1) {
+        if !panel_visible(pc.g, pc.doc, pc.fx, i, 1) {
             continue;
         }
         let (align, _, _, _) = anchor(panel.anchor);
@@ -1571,7 +1590,7 @@ fn panel_body(
         }
         let mut child = |ui: &mut egui::Ui, c: &str, mode: Flow| {
             if let Some(j) = panel_index(pc.doc, c) {
-                if j != i && panel_visible(pc, j, depth + 1) {
+                if j != i && panel_visible(pc.g, pc.doc, pc.fx, j, depth + 1) {
                     ui.push_id(c, |ui| {
                         panel_body(ui, pc, state, actions, widgets, panels, j, depth + 1)
                     });

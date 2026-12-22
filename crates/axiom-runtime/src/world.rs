@@ -3874,6 +3874,9 @@ impl WorldRuntime {
                     .map(String::as_str),
             );
         }
+        if ui.content_hud {
+            ui.hud_top = (ctx.available_rect().top() - ctx.screen_rect().top()).max(0.0);
+        }
         if let Some(g) = self.state.gameplay.as_ref().filter(|_| !ui.content_hud) {
             let fx = self
                 .system::<crate::ui_effects::UiEffects>()

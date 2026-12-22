@@ -4586,6 +4586,7 @@ fn prepare_content_hud(
         playing: ui.playing,
         player: ui.player,
         output: ui.output.last().map(String::as_str),
+        top: ui.hud_top,
     };
     hud.prepare(
         runtime.state().gameplay.as_ref(),
