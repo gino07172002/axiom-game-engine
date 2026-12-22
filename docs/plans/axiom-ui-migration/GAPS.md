@@ -26,6 +26,7 @@
 | A6 重要 | 沒有可見子項的 panel 不畫;可給安全區(inset),而且縮放仍依整個視窗計算 | axiom-town 沒有空方塊;開發列下方的 HUD 不縮小。宿主拿掉 `park` 與 `below` | G-34、G-38 |
 | A7 重要 | 支援 `session_controls`、`flow`、預設互動提示;按鈕可帶宿主動作名稱 | 宿主不必把這些當成假 widget 塞進文件 | G-23、G-32、G-34 |
 | A8 重要 | 字型 ID 對照:`load_font_bytes` 的 family 參數要生效;同一個 family 再載入時可替換,或能移除字型 | 內容自帶字型可用 `ui.document` 的字型 ID 指定;熱重載改過的字型檔後立刻看到新字形,不必重建字型系統與 renderer | G-22、G-54 |
+| A14 重要 | 統一 `DrawGlyphRun` 的 `y`:adapter 與 renderer 都當基線,或都當中線 | 按鈕、選項與進度條的文字垂直置中;`0%` 不貼到進度條底邊 | G-57 |
 | A9 次要 | 焦點順序與鍵盤導覽(modal 頁,以及沒有 modal 頁時的按鈕、選項、滑桿) | 方向鍵、Tab、Enter 的行為由 adapter 決定,宿主只轉送;滑桿可用方向鍵調整 | G-26 |
 | A12 次要 | 非 modal 頁的面板和底層面板一起依 `z` 排序 | `z` 較高的底層面板畫在非 modal 頁之上;modal 頁仍在最上層 | G-55 |
 | A13 次要 | 條件比較:兩邊都是整數時以 `i64` 比較 | `9007199254740992 >= 9007199254740993` 為假 | G-56 |
@@ -138,3 +139,4 @@
 | G-54 | `FontSystem` 只能加入字型,不能移除或替換;重載改過的字型檔時,同一個 family 會同時有新舊兩份,選到哪一份不確定 | M2 Codex 審查第 2 輪(讀碼:`text.rs` 的 `load_font_bytes`) | 小 | 宿主在字型內容改變時重建 `FontSystem` 與 renderer(只在熱重載字型時發生;重建時間未量測) | 已繞過 |
 | G-55 | 開啟中的非 modal 頁一律畫在底層面板與 region 之後,面板的 `z` 只在同一頁內比較;egui 把它們和底層面板一起依 `z` 排 | M2 Codex 審查第 5 輪(讀碼:adapter `lowering.rs` 的 `base_roots` 與 `open_pages`) | 小 | 無,依規則跳過。出貨內容沒有非 modal 頁;建議 adapter 把非 modal 頁的根面板併入底層一起依 `z` 排序,modal 頁才疊在上面 | 待 Axiom UI |
 | G-56 | 條件的大小比較先把兩邊轉成 `f64`,超過 2^53 的整數會比錯;引擎以 `i64` 比整數 | M2 Codex 審查第 6 輪(讀碼:adapter `lowering.rs` 的條件比較、引擎 `gameplay.rs` 的 `Test::Ge`) | 小 | 無,依規則跳過;只影響超過約 9×10^15 的整數 | 待 Axiom UI |
+| G-57 | 文字畫得偏低:adapter 給的 `y` 是基線(按鈕 `(h + size * 0.72) / 2`、文字 `size * 0.92`、進度條 `h * 0.72`),renderer 卻當成中線,再往下加 `ascent * 0.35` | M2 第 6 輪 smoke 截圖(`artifacts/m1-20261223-043432-893/before-key.png`:按鈕文字偏下、進度條的 `0%` 貼到底邊;讀碼:adapter `lowering.rs`、`wgpu_renderer.rs` 與 `cpu_ref.rs` 的 `baseline_y`) | 中 | 無,依規則跳過。滑桿等以中線給 `y` 的地方要一起核對 | 待 Axiom UI |

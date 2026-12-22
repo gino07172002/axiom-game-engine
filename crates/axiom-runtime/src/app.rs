@@ -5606,12 +5606,17 @@ mod tests {
         assert!(app.content_hud_key(KeyCode::Space, false, true));
         assert_eq!(app.hud_actions.len(), 1, "a held key runs it once");
         app.hud_actions.clear();
-        // A click on egui's resume button: the keyboard goes with it.
+        // A click on egui's resume button where it covers one of the HUD's: egui's, and the
+        // keyboard goes with it. (egui's screen is placed so that they meet.)
         app.ui.playing = false;
+        let hud = app.content_hud.as_mut().unwrap();
+        hud.mark_drawn();
+        let (x, y) = hud.target_centre("button/axiom.hud.save").unwrap();
+        assert!(hud.claims(x, y) && hud.focused());
         for _ in 0..2 {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
+                    egui::pos2(x - 640.0, y - 28.0),
                     egui::vec2(1280.0, 720.0),
                 )),
                 ..Default::default()
@@ -5621,7 +5626,7 @@ mod tests {
                 crate::ui::draw_generic(ctx, app.runtime.state(), &mut app.ui);
             });
         }
-        app.ui_host_cursor = [640.0, 28.0];
+        app.ui_host_cursor = [x, y];
         for state in [ElementState::Pressed, ElementState::Released] {
             assert!(!app.ui_host_pointer(&WindowEvent::MouseInput {
                 device_id: winit::event::DeviceId::dummy(),
@@ -5629,6 +5634,7 @@ mod tests {
                 button: MouseButton::Left,
             }));
         }
+        assert!(app.hud_actions.is_empty(), "the HUD's button is under it");
         app.ui.playing = true;
         assert!(!app.content_hud_key(KeyCode::Space, false, false));
         assert!(app.hud_actions.is_empty(), "the HUD lost the focus");
@@ -5656,9 +5662,9 @@ mod tests {
             state,
             button: MouseButton::Left,
         };
-        for (event, slides) in [
-            (WindowEvent::CursorLeft { device_id }, 1),
-            (WindowEvent::Focused(false), 0),
+        for (event, goes_on) in [
+            (WindowEvent::CursorLeft { device_id }, true),
+            (WindowEvent::Focused(false), false),
         ] {
             app.prepare_content_hud(1280, 720, 1.0).unwrap();
             let hud = app.content_hud.as_mut().unwrap();
@@ -5669,11 +5675,18 @@ mod tests {
             app.ui_host_window(&event);
             app.ui_host_pointer(&WindowEvent::CursorMoved {
                 device_id,
-                position: winit::dpi::PhysicalPosition::new(f64::from(x) - 60.0, f64::from(y)),
+                position: winit::dpi::PhysicalPosition::new(1.0, f64::from(y)),
             });
             assert!(app.ui_host_pointer(&left(ElementState::Released)));
-            assert_eq!(app.hud_actions.len(), slides);
-            app.hud_actions.clear();
+            // The press at the middle of the track gave 0.5; coming back left of it gives 0.
+            let slid = app.hud_actions.drain(..).map(|(.., action)| match action {
+                Action::Gameplay(axiom_core::gameplay::RuntimeCommand::Slide { value, .. }) => {
+                    value
+                }
+                _ => panic!("a slide"),
+            });
+            let expected: &[f64] = if goes_on { &[0.0] } else { &[] };
+            assert_eq!(slid.collect::<Vec<_>>(), expected);
         }
     }
 

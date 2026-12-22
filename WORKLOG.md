@@ -1,8 +1,12 @@
 # WORKLOG
 
-## 2026-12-22 — Claude (Opus 5.6) — Axiom UI M2: Codex review rounds 1–6 (branch `engine-separation`, local only, never pushed)
+## 2026-12-22 — Claude (Opus 5.6) — Axiom UI M2: Codex review rounds 1–7 (branch `engine-separation`, local only, never pushed)
 
-**Done:** round 1 fixes `7ca3283`; round 2 fixes `4a77c06`; round 3 fixes `fe197ea`; round 4 fixes `d25c10e`; round 5 fixes `49d2123`; round 6 fixes in the commit after it (details per finding in PLAN.md, new gaps G-54–G-56). Skipped under the record-and-skip rule: G-50, G-51, G-55, G-56. Touch stays in the M4 input backlog.
+**Done:** round 1 fixes `7ca3283`; round 2 fixes `4a77c06`; round 3 fixes `fe197ea`; round 4 fixes `d25c10e`; round 5 fixes `49d2123`; round 6 fixes `db0d954`; round 7 fixes in the commit after it (details per finding in PLAN.md, new gaps G-54–G-57; G-57 is text drawn too low, seen in the round 6 smoke screenshot). Skipped under the record-and-skip rule: G-50, G-51, G-55, G-56, G-57. Touch stays in the M4 input backlog.
+
+**Next:** the user decides whether M2 closes after round 7 (0 P0; the round 7 fixes have not been reviewed by Codex). On closing: record it in PLAN.md, delete `target/ui-m2/before/`, start M3 or bump Axiom UI when the user gives a commit.
+
+**Verification (debug), round 7:** gate 1504/0/7, fmt, clippy, B1–B3, fixture 10/10; mutations 5/5 caught; `scripts/m1-smoke-test.ps1` exit 0 (`artifacts/m1-20261223-054530-480`, no screenshot inspected).
 
 **Verification (debug), round 6:** gate 1504/0/7, fmt, clippy, B1–B3, fixture 10/10; mutations 3/3 caught; `scripts/m1-smoke-test.ps1` exit 0 (`artifacts/m1-20261223-043432-893`, `before-key.png` inspected). Not tested automatically: "egui actions first" in the frame loop.
 

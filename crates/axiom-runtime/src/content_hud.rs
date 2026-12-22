@@ -860,7 +860,11 @@ impl ContentHud {
                 .variables
                 .insert(FADE_CAPTION.into(), text(caption.unwrap_or("").to_owned()));
         }
+        // The snapshot shows the dragged value, so it hides a setting that something else
+        // changed meanwhile: the release compares with the setting as it is now.
+        let mut moved = false;
         if let Some(drag) = &self.drag {
+            moved = drag.committed != g.slider_value(&drag.slider);
             snapshot
                 .slider_values
                 .insert(drag.slider.id.clone(), drag.value);
@@ -872,7 +876,7 @@ impl ContentHud {
             && hidden == self.hidden
         {
             self.spare = hidden;
-            if input.live != self.targets_live {
+            if input.live != self.targets_live || moved {
                 self.build_targets(g, input.live);
             }
             return Ok(());
@@ -2226,6 +2230,28 @@ mod tests {
         let frac = (committed - slider.min) / (slider.max - slider.min);
         h.pointer(Pointer::Down, along(frac), mid);
         assert!(h.pointer(Pointer::Up, along(frac), mid).1.is_none());
+        // Something else changes the setting under a drag held still: the release still sends
+        // the value shown.
+        h.pointer(Pointer::Down, along(frac), mid);
+        h.pointer(Pointer::Move, along(target), mid);
+        h.prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(true))
+            .unwrap();
+        h.pointer(Pointer::Move, along(frac), mid);
+        h.prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(true))
+            .unwrap();
+        r.command(&RuntimeCommand::Slide {
+            widget: slider.id.clone(),
+            value: expected,
+        })
+        .unwrap();
+        h.prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(true))
+            .unwrap();
+        match h.pointer(Pointer::Up, along(frac), mid).1 {
+            Some(Action::Gameplay(RuntimeCommand::Slide { value, .. })) => {
+                assert_eq!(value, committed);
+            }
+            _ => panic!("the setting is not at the value shown any more"),
+        }
         // Cancelled (focus lost) before the release.
         h.pointer(Pointer::Down, along(0.1), mid);
         h.pointer(Pointer::Move, along(target), mid);
