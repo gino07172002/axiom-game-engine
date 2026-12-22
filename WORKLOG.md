@@ -1,8 +1,10 @@
 # WORKLOG
 
-## 2026-12-22 — Claude (Opus 5.6) — Axiom UI M2: Codex review rounds 1–4 (branch `engine-separation`, local only, never pushed)
+## 2026-12-22 — Claude (Opus 5.6) — Axiom UI M2: Codex review rounds 1–5 (branch `engine-separation`, local only, never pushed)
 
-**Done:** round 1 fixes `7ca3283`; round 2 fixes `4a77c06`; round 3 fixes `fe197ea`; round 4 fixes in the commit after it (details per finding in PLAN.md, new gap G-54). Skipped under the record-and-skip rule: G-50, G-51. Touch stays in the M4 input backlog.
+**Done:** round 1 fixes `7ca3283`; round 2 fixes `4a77c06`; round 3 fixes `fe197ea`; round 4 fixes `d25c10e`; round 5 fixes in the commit after it (details per finding in PLAN.md, new gaps G-54, G-55). Skipped under the record-and-skip rule: G-50, G-51, G-55. Touch stays in the M4 input backlog.
+
+**Verification (debug), round 5:** gate 1503/0/7, fmt, clippy, B1–B3, fixture 10/10; mutations 7/7 caught; `scripts/m1-smoke-test.ps1` exit 0 (`artifacts/m1-20261223-031205-090`).
 
 **Verification (debug), round 4:** gate 1501/0/7, fmt, clippy, B1–B3, fixture 10/10; mutations 7/7 caught; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261223-015320-634`, `english.png` inspected). A first smoke run failed because it was started from Git Bash, where the console encoding is `shift_jis` and the script misreads the UTF-8 CLI output: start it from PowerShell with a UTF-8 console. The wiring in `window_event` (key given to the HUD before egui, `is_synthetic`) has no automated test, only the helper it calls.
 
@@ -12,7 +14,7 @@
 
 **Not verified:** the headless panic of round 2 P0 did not reproduce here; a loopback screenshot that meets a failing HUD frame, right click / wheel / gamepad / keyboard focus in a live window, and touch hardware were not tried.
 
-**Next:** Codex round 5; close M2 when only test-gap P1s remain (ask the user), then delete `target/ui-m2/before/`. The user is improving Axiom UI from the GAPS list.
+**Next:** Codex round 6; close M2 when only test-gap P1s remain (ask the user), then delete `target/ui-m2/before/`. The user is improving Axiom UI from the GAPS list.
 
 ## 2026-12-22 — Claude (Opus 5.6) — Axiom UI M2 slice 5 and the to-do list for Axiom UI (branch `engine-separation`, local only, never pushed)
 

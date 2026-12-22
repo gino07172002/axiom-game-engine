@@ -451,13 +451,12 @@ impl Run {
 
 /// A button, choice or slider of the drawn HUD, in logical window coordinates.
 struct Target {
-    /// `button/<id>`, `choice/<widget>/<id>` (two widgets can show the same choices) or
-    /// `slider/<id>`: a click is a press and a release on the same target.
+    /// `button/<id>`, `choice/<n>/<widget>/<id>` (two widgets can show the same choices; IDs can
+    /// hold a slash, so `n` is the length of the widget's) or `slider/<id>`: a click is a press and a release on the same target.
     key: String,
     rect: [f32; 4],
-    /// How far a press beside `rect` still lands on it: half a slider's knob hangs over the end
-    /// of its track.
-    reach: f32,
+    /// Radius of a slider's knob: at an end of the track half of it hangs over `rect`.
+    knob: f32,
     /// The surface it is drawn on ([`surface`]).
     surface: usize,
     /// What using it does; none while it cannot be used (the game is paused, the console is
@@ -471,7 +470,15 @@ struct Target {
 impl Target {
     fn hit(&self, x: f32, y: f32) -> bool {
         let [left, top, w, h] = self.rect;
-        contains(&[left - self.reach, top, w + self.reach * 2.0, h], x, y)
+        let on_knob = || {
+            let Some(Run::Slide { slider, committed }) = &self.run else {
+                return false;
+            };
+            let span = (slider.max - slider.min).max(f64::EPSILON);
+            let at = left + w * ((committed - slider.min) / span).clamp(0.0, 1.0) as f32;
+            contains(&[at - self.knob, top, self.knob * 2.0, h], x, y)
+        };
+        contains(&self.rect, x, y) || on_knob()
     }
 }
 
@@ -670,6 +677,8 @@ pub struct ContentHud {
     /// Key of the target the taken press landed on and what a click on it does, until it is
     /// released, cancelled or can no longer do that.
     pressed: Option<(String, Action)>,
+    /// Key of the target that gave the last action ([`Self::pointer`], [`Self::key`]).
+    pub(crate) used: String,
     /// The slider the taken press landed on, until it is released or cancelled.
     drag: Option<Drag>,
     /// Why the last draw failed, until the host takes it.
@@ -708,6 +717,7 @@ impl ContentHud {
             drawn: false,
             owns_release: false,
             pressed: None,
+            used: String::new(),
             drag: None,
             failure: None,
         }
@@ -950,7 +960,7 @@ impl ContentHud {
                     self.targets.push(Target {
                         key: format!("button/{}", w.id),
                         rect: w.rect,
-                        reach: 0.0,
+                        knob: 0.0,
                         surface,
                         run: usable.then_some(run),
                         focusable: usable && top.is_none(),
@@ -973,7 +983,7 @@ impl ContentHud {
                     self.targets.push(Target {
                         key: format!("button/{id}"),
                         rect: w.rect,
-                        reach: 0.0,
+                        knob: 0.0,
                         surface,
                         focusable: run.is_some(),
                         run,
@@ -984,9 +994,9 @@ impl ContentHud {
                     let rects = choice_rects(w.rect, choices.len(), observation.scale);
                     for (choice, rect) in choices.into_iter().zip(rects) {
                         self.targets.push(Target {
-                            key: format!("choice/{}/{}", w.id, choice.id),
+                            key: format!("choice/{}/{}/{}", w.id.len(), w.id, choice.id),
                             rect,
-                            reach: 0.0,
+                            knob: 0.0,
                             surface,
                             run: node.filter(|_| live && usable).map(|n| {
                                 Run::Command(RuntimeCommand::Choose {
@@ -1001,7 +1011,7 @@ impl ContentHud {
                 BoundWidget::Slider(s) => self.targets.push(Target {
                     key: format!("slider/{}", s.id),
                     rect: slider_track(w.rect, observation.scale),
-                    reach: 6.0 * observation.scale,
+                    knob: 6.0 * observation.scale,
                     surface,
                     run: (live && usable && g.test(&s.when)).then(|| Run::Slide {
                         slider: s.clone(),
@@ -1137,10 +1147,11 @@ impl ContentHud {
         let n = focusables.len() as i32;
         match (nav, at) {
             (_, None) if n == 0 => None,
-            (Nav::Activate, Some(at)) => self.targets[focusables[at]]
-                .run
-                .as_ref()
-                .and_then(Run::action),
+            (Nav::Activate, Some(at)) => {
+                let target = &self.targets[focusables[at]];
+                self.used.clone_from(&target.key);
+                target.run.as_ref().and_then(Run::action)
+            }
             (Nav::Activate, None) => None,
             (_, at) => {
                 let step = if matches!(nav, Nav::Next | Nav::Tab) {
@@ -1169,11 +1180,13 @@ impl ContentHud {
         Some((x + w / 2.0, y + h / 2.0))
     }
 
-    /// Whether using the HUD as last prepared can still give `action`: a click waits for the
-    /// frame to run, and the game can be paused, replaced or on another page by then.
-    pub fn allows(&self, action: &Action) -> bool {
+    /// Whether using the target `key` of the HUD as last prepared can still give `action`: a
+    /// click waits for the frame to run, and the game can be paused, replaced or on another page
+    /// (with a button of its own for the same command) by then.
+    pub fn allows(&self, key: &str, action: &Action) -> bool {
         self.targets
             .iter()
+            .filter(|t| t.key == key)
             .filter_map(|t| t.run.as_ref())
             .any(|run| run.gives(action))
     }
@@ -1247,6 +1260,7 @@ impl ContentHud {
                 let take = std::mem::take(&mut self.owns_release);
                 let pressed = self.pressed.take();
                 if let Some(drag) = self.drag.take() {
+                    self.used = format!("slider/{}", drag.slider.id);
                     let slide = (take && drag.value != drag.committed).then(|| {
                         Action::Gameplay(RuntimeCommand::Slide {
                             widget: drag.slider.id.clone(),
@@ -1255,17 +1269,21 @@ impl ContentHud {
                     });
                     return (take, slide);
                 }
-                let action = pressed
-                    .filter(|(key, _)| take && self.target_at(x, y).is_some_and(|t| &t.key == key))
-                    .map(|(_, action)| action);
+                let clicked = pressed
+                    .filter(|(key, _)| take && self.target_at(x, y).is_some_and(|t| &t.key == key));
+                let action = clicked.map(|(key, action)| {
+                    self.used = key;
+                    action
+                });
                 (take, action)
             }
         }
     }
 
     /// A press that egui, the game or the readout got instead: the next release is not the
-    /// HUD's.
+    /// HUD's, nor is the keyboard any more.
     pub fn yield_press(&mut self) {
+        self.blur();
         self.owns_release = false;
         self.pressed = None;
         self.drag = None;
@@ -2185,16 +2203,6 @@ mod tests {
             _ => panic!("one slide on the release"),
         }
 
-        // Both halves of the knob at either end of the track start a drag.
-        for (end, value) in [(x, slider.min), (x + w, slider.max)] {
-            for side in [-5.0, 5.0] {
-                assert!(h.pointer(Pointer::Down, end + side, mid).0);
-                assert_eq!(h.drag.as_ref().map(|d| d.value), Some(value), "{side}");
-                h.cancel();
-                h.pointer(Pointer::Up, end, mid);
-            }
-        }
-
         // On the label above the track: the HUD's, but it sets nothing.
         let widget = h.observation().unwrap().widget_rect("settings_master");
         let label = widget.unwrap()[1] + 8.0;
@@ -2246,6 +2254,47 @@ mod tests {
         .world;
         edit(world.resources.get_mut("ui.document").unwrap());
         WorldRuntime::new(world, 1, registry).unwrap()
+    }
+
+    /// Both halves of the knob start a drag where it is; the space past the other end of the
+    /// track does not.
+    #[test]
+    fn a_slider_is_grabbed_by_its_track_and_its_whole_knob() {
+        let mut r = pack("axiom-town");
+        r.command(&RuntimeCommand::Open {
+            page: "settings".into(),
+        })
+        .unwrap();
+        for value in [0.0, 1.0] {
+            r.command(&RuntimeCommand::Slide {
+                widget: "settings_master".into(),
+                value,
+            })
+            .unwrap();
+            let mut h = hud(&r, true);
+            let key = "slider/settings_master";
+            let t = h.targets.iter().find(|t| t.key == key).unwrap();
+            let Some(Run::Slide { committed, .. }) = &t.run else {
+                panic!("usable")
+            };
+            assert_eq!(*committed, value, "the slider goes from 0 to 1");
+            let [x, y, w, height] = t.rect;
+            let (at, other, out) = if value == 0.0 {
+                (x, x + w, 5.0)
+            } else {
+                (x + w, x, -5.0)
+            };
+            let mut grabs = |px: f32| {
+                assert!(h.pointer(Pointer::Down, px, y + height / 2.0).0);
+                let grabbed = h.drag.is_some();
+                h.cancel();
+                h.pointer(Pointer::Up, px, y);
+                grabbed
+            };
+            assert!(grabs(at + 5.0) && grabs(at - 5.0), "the knob at {value}");
+            assert!(grabs(other - out), "the track");
+            assert!(!grabs(other + out), "past the track at {value}");
+        }
     }
 
     /// A page that closes (or a game that pauses) under a drag ends it: the release is still
@@ -2325,16 +2374,25 @@ mod tests {
         }
     }
 
-    /// Two widgets that show the same choices are separate stops for Tab.
+    /// Two widgets that show the same choices are separate stops for Tab, also where joining
+    /// their IDs with the choices' would give the same text.
     #[test]
     fn tab_passes_two_widgets_with_the_same_choices() {
         let r = pack("adv");
         let mut g = r.state().gameplay.as_ref().unwrap().clone();
         let mut c = (*g.compiled).clone();
-        c.widgets.push(BoundWidget::Choices("again".into()));
+        let choices = &mut c.nodes[g.node.unwrap()].choices;
+        choices[0].id = "x/y".into();
+        choices[1].id = "y".into();
+        let first = c.widgets.iter().find_map(|w| match w {
+            BoundWidget::Choices(id) => Some(id.clone()),
+            _ => None,
+        });
+        let again = format!("{}/x", first.unwrap());
+        c.widgets.push(BoundWidget::Choices(again.clone()));
         let doc = c.ui.as_mut().unwrap();
         doc.widgets.push(
-            serde_json::from_value(serde_json::json!({"kind": "choices", "id": "again"})).unwrap(),
+            serde_json::from_value(serde_json::json!({"kind": "choices", "id": again})).unwrap(),
         );
         g.compiled = Arc::new(c);
         let mut h = ContentHud::new();
@@ -2394,17 +2452,19 @@ mod tests {
         let at = centre(&h, &choice_key(&h, &g.choices()[0].id));
         h.pointer(Pointer::Down, at.0, at.1);
         let action = h.pointer(Pointer::Up, at.0, at.1).1.unwrap();
-        assert!(h.allows(&action) && h.allows(&Action::Save));
+        let (key, save) = (h.used.clone(), "button/axiom.hud.save");
+        assert!(h.allows(&key, &action) && h.allows(save, &Action::Save));
+        assert!(!h.allows(save, &action), "another button's");
         h.prepare(Some(g), 1280, 720, 1.0, input(false)).unwrap();
-        assert!(!h.allows(&action), "paused");
-        assert!(h.allows(&Action::Save), "saving works while paused");
+        assert!(!h.allows(&key, &action), "paused");
+        assert!(h.allows(save, &Action::Save), "saving works while paused");
         let Action::Gameplay(command) = &action else {
             panic!("a choice runs a command")
         };
         r.command(command).unwrap();
         h.prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(true))
             .unwrap();
-        assert!(!h.allows(&action), "the story moved on");
+        assert!(!h.allows(&key, &action), "the story moved on");
 
         let mut r = pack("axiom-town");
         r.command(&RuntimeCommand::Open {
@@ -2416,12 +2476,13 @@ mod tests {
             widget: "settings_master".into(),
             value: 0.5,
         });
-        assert!(h.allows(&slide));
-        assert!(!h.allows(&Action::Save), "under a modal page");
+        let key = "slider/settings_master";
+        assert!(h.allows(key, &slide));
+        assert!(!h.allows(save, &Action::Save), "under a modal page");
         r.command(&RuntimeCommand::Close { page: None }).unwrap();
         h.prepare(r.state().gameplay.as_ref(), 1280, 720, 1.0, input(true))
             .unwrap();
-        assert!(!h.allows(&slide), "its page closed");
+        assert!(!h.allows(key, &slide), "its page closed");
     }
 
     /// An authored ID that could pass for a control of the HUD is refused (the host then draws
