@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-23 — Claude (Opus 5.6) — Axiom UI upgraded to `282369f`, content HUD uses its new features (branch `engine-separation`, local only, never pushed)
+
+**Done:** pin `e4077bd` → `282369f` (tag `v0.10.0-m10c`, `default-features = false`); `content_hud.rs` rewritten onto the adapter's session bar, marks, effects, scroll, safe inset, font measuring and hit targets; the G-34/G-38 host workarounds are gone; GAPS statuses updated, its top list now holds only what is missing (E1–E5). Test helper `writer_app` removes a stale `editor-prefs.json` (Windows reused a process id, which failed the gate once).
+
+**Verification (debug):** gate `cargo test --workspace` 1509/0/7, clippy, B1–B3, fixture 10/10; after it only the test `a_long_line_takes_the_height_it_wraps_to` and formatting changed: fmt and clippy rerun, exit 0; `cargo test -p axiom-runtime` failed once in `bridge::tests::fragmented_tcp_request_and_atomic_round_trip` (file not changed here, panic message not kept, cause unknown) and passed completely on the next run (`target/ui-m2/rt9.log`). Mutations 11/11 caught (`measure` survived twice until that test compared the measured width). `scripts/m1-smoke-test.ps1` exit 0 (`artifacts/m1-20261223-095154-226`, `english.png` and `before-key.png` inspected). Release bench in PLAN and G-17/G-61.
+
+**Not verified:** keyboard, gamepad, right click and wheel in a live window; the fade over the dev bar; touch. The upgrade has not been reviewed by Codex yet.
+
+**Next:** Codex round 8. G-58 (bold text wraps: RTS "150" reads "15/0") waits for a small Axiom UI fix; then bump the pin again and ask the user to close M2 (then delete `target/ui-m2/before/`). M3 adopts `hit_test`, `encode_to_view`, `prepare` and shared fonts.
+
 ## 2026-12-22 — Claude (Opus 5.6) — Axiom UI M2: Codex review rounds 1–7 (branch `engine-separation`, local only, never pushed)
 
 **Done:** round 1 fixes `7ca3283`; round 2 fixes `4a77c06`; round 3 fixes `fe197ea`; round 4 fixes `d25c10e`; round 5 fixes `49d2123`; round 6 fixes `db0d954`; round 7 fixes in the commit after it (details per finding in PLAN.md, new gaps G-54–G-57; G-57 is text drawn too low, seen in the round 6 smoke screenshot). Skipped under the record-and-skip rule: G-50, G-51, G-55, G-56, G-57. Touch stays in the M4 input backlog.

@@ -11,9 +11,9 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 
 ## 未發行(Axiom UI 遷移 M1)
 
-- **新增**:模組 `axiom_runtime::ui_host`(`UiHost`):以 Axiom UI(`D:\Axiom_UI`,git 依賴固定在 `e4077bd`)繪製、疊在每一幀最上層的介面,並集中決定哪些滑鼠輸入給它。開發用的 Play 視窗(非編輯器、非發行版玩家程式、非 headless 擷取)左上角多了一個 FPS 讀數,點一下切換是否顯示幀時間。
+- **新增**:模組 `axiom_runtime::ui_host`(`UiHost`):以 Axiom UI(`D:\Axiom_UI`,git 依賴固定在 `282369f`,tag `v0.10.0-m10c`)繪製、疊在每一幀最上層的介面,並集中決定哪些滑鼠輸入給它。開發用的 Play 視窗(非編輯器、非發行版玩家程式、非 headless 擷取)左上角多了一個 FPS 讀數,點一下切換是否顯示幀時間。
 - **新增**:`Renderer::render_with_overlay`,比 `Renderer::render` 多一個 `overlay: Option<(&mut UiHost, f32, f64)>` 參數(縮放比例與幀時間毫秒),把疊層畫在最上層。`Renderer::render` 的簽名不變。
-- 依賴:`axiom-runtime` 現在會編譯 Axiom UI 的全部 crate(含 `rfd`、`arboard`、`cosmic-text`,見 `docs/plans/axiom-ui-migration/GAPS.md` G-14)。
+- 依賴:`axiom-runtime` 現在會編譯 Axiom UI(含 `cosmic-text`;`desktop` feature 關閉,不含 `rfd`、`arboard`)。
 - 外掛 API 沒有變更。
 
 ## 未發行(引擎／玩法解耦 M6)

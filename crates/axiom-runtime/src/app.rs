@@ -1148,13 +1148,31 @@ impl App {
     /// Brings the content HUD up to date with the game for a window of `width` × `height`
     /// physical pixels at `scale`.
     fn prepare_content_hud(&mut self, width: u32, height: u32, scale: f32) -> Result<()> {
-        prepare_content_hud(
-            &mut self.content_hud,
-            &self.runtime,
-            &self.ui,
-            [width, height],
-            scale,
-        )
+        let cursor = self.hud_cursor();
+        let Some(hud) = &mut self.content_hud else {
+            return Ok(());
+        };
+        let effects = self.runtime.system::<crate::ui_effects::UiEffects>();
+        let input = crate::content_hud::HudInput {
+            live: self.ui.playing && !self.ui.console,
+            output: self.ui.output.last().map(String::as_str),
+            top: self.ui.hud_top / scale,
+            cursor,
+            time: self.ctx.input(|i| i.time),
+            fx: effects.map(|fx| fx as &dyn crate::ui_effects::EffectVisuals),
+        };
+        let gameplay = self.runtime.state().gameplay.as_ref();
+        hud.prepare(gameplay, width, height, scale, input)?;
+        hud.world = self.runtime.world_instance_id();
+        Ok(())
+    }
+
+    /// Where the mouse points at the content HUD: nowhere while the game holds it, outside the
+    /// window or over an egui window.
+    fn hud_cursor(&self) -> Option<[f32; 2]> {
+        let [x, y] = self.ui_host_cursor;
+        let points = !self.captured && x >= 0.0 && y >= 0.0 && !self.egui_under_pointer();
+        points.then_some([x, y])
     }
 
     /// A key for the content HUD: while a modal page is open, the arrow keys and Tab move the
@@ -1225,6 +1243,14 @@ impl App {
             self.queue_hud_action(action);
         }
         used
+    }
+
+    /// The wheel scrolls the HUD's bottom panel (the camera does not get it there:
+    /// [`Self::over_content_hud`]).
+    fn content_hud_wheel(&mut self, notches: f32) {
+        if let (Some([x, y]), Some(hud)) = (self.hud_cursor(), &mut self.content_hud) {
+            hud.wheel(notches, x, y);
+        }
     }
 
     fn queue_hud_action(&mut self, action: Option<Action>) {
@@ -4545,13 +4571,8 @@ impl App {
         if self.content_hud.is_some() {
             let config = &self.renderer.as_ref().unwrap().config;
             let (width, height) = (config.width, config.height);
-            if let Err(error) = prepare_content_hud(
-                &mut self.content_hud,
-                &self.runtime,
-                &self.ui,
-                [width, height],
-                window.scale_factor() as f32,
-            ) {
+            let scale = window.scale_factor() as f32;
+            if let Err(error) = self.prepare_content_hud(width, height, scale) {
                 self.drop_content_hud(&error);
                 retake = capture_path.take().is_some();
                 held_grab = std::mem::take(&mut self.renderer.as_mut().unwrap().grab);
@@ -4710,34 +4731,6 @@ impl App {
 
 /// Brings `hud` (if any) up to date with the game of `runtime` and the session state of `ui`
 /// for a window of `size` physical pixels at `scale`.
-fn prepare_content_hud(
-    hud: &mut Option<crate::content_hud::ContentHud>,
-    runtime: &WorldRuntime,
-    ui: &UiState,
-    size: [u32; 2],
-    scale: f32,
-) -> Result<()> {
-    let Some(hud) = hud else {
-        return Ok(());
-    };
-    let input = crate::content_hud::HudInput {
-        live: ui.playing && !ui.console,
-        playing: ui.playing,
-        player: ui.player,
-        output: ui.output.last().map(String::as_str),
-        top: ui.hud_top / scale,
-    };
-    hud.prepare(
-        runtime.state().gameplay.as_ref(),
-        size[0],
-        size[1],
-        scale,
-        input,
-    )?;
-    hud.world = runtime.world_instance_id();
-    Ok(())
-}
-
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -4901,13 +4894,14 @@ impl ApplicationHandler for App {
                 button: MouseButton::Middle,
                 ..
             } => self.camera_pointer_button(state == ElementState::Pressed, consumed),
-            WindowEvent::MouseWheel { delta, .. } => self.camera_pointer_wheel(
-                match delta {
+            WindowEvent::MouseWheel { delta, .. } => {
+                let notches = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y,
                     winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 50.0,
-                },
-                consumed,
-            ),
+                };
+                self.content_hud_wheel(notches);
+                self.camera_pointer_wheel(notches, consumed);
+            }
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 if let Some(r) = &mut self.renderer {
@@ -5475,7 +5469,7 @@ mod tests {
     fn pointer_buttons_over_the_content_hud_are_not_the_games() {
         let mut app = play_app("adv");
         let hud = app.content_hud.as_ref().unwrap();
-        let key = "button/axiom.hud.save";
+        let key = "button/axiom.session.save";
         let (x, y) = hud.target_centre(key).unwrap();
         app.ui_host_cursor = [x, y];
         assert!(!app.pointer_to_game(false));
@@ -5611,7 +5605,7 @@ mod tests {
         app.ui.playing = false;
         let hud = app.content_hud.as_mut().unwrap();
         hud.mark_drawn();
-        let (x, y) = hud.target_centre("button/axiom.hud.save").unwrap();
+        let (x, y) = hud.target_centre("button/axiom.session.save").unwrap();
         assert!(hud.claims(x, y) && hud.focused());
         for _ in 0..2 {
             let input = egui::RawInput {
@@ -5646,6 +5640,36 @@ mod tests {
         app.content_hud_key(KeyCode::Escape, false, false);
         app.content_hud_key(KeyCode::Enter, false, false);
         assert!(app.hud_actions.is_empty(), "Escape takes the focus off");
+    }
+
+    /// The wheel over the HUD's bottom panel scrolls it, not while the game holds the mouse; the
+    /// button under the mouse is the one drawn as hovered.
+    #[test]
+    fn the_wheel_and_the_mouse_reach_the_content_hud() {
+        let mut app = play_app("adv");
+        app.ui.hud_top = 0.0;
+        app.prepare_content_hud(800, 300, 1.0).unwrap();
+        app.ui_host_cursor = [400.0, 250.0];
+        let scrolled = |app: &mut App| {
+            app.content_hud_wheel(-1.0);
+            app.prepare_content_hud(800, 300, 1.0).unwrap();
+            let hud = app.content_hud.as_ref().unwrap();
+            let bottom = hud.observation().unwrap().bottom_scroll.as_ref();
+            bottom.expect("more than fits").scroll_y
+        };
+        app.captured = true;
+        assert_eq!(scrolled(&mut app), 0.0);
+        app.captured = false;
+        assert!(scrolled(&mut app) > 0.0);
+
+        app.prepare_content_hud(1280, 720, 1.0).unwrap();
+        let hud = app.content_hud.as_ref().unwrap();
+        let (x, y) = hud.target_centre("button/axiom.session.save").unwrap();
+        let hovered = |app: &App| app.content_hud.as_ref().unwrap().hovered();
+        assert_eq!(hovered(&app), None);
+        app.ui_host_cursor = [x, y];
+        app.prepare_content_hud(1280, 720, 1.0).unwrap();
+        assert_eq!(hovered(&app).as_deref(), Some("axiom.session.save"));
     }
 
     /// A slider dragged out of the window and back goes on; losing the window's focus ends it.
@@ -5727,7 +5751,7 @@ mod tests {
     fn a_waiting_hud_click_does_not_reach_reloaded_content() {
         let mut app = play_app("adv");
         let hud = app.content_hud.as_ref().unwrap();
-        let (x, y) = hud.target_centre("button/axiom.hud.save").unwrap();
+        let (x, y) = hud.target_centre("button/axiom.session.save").unwrap();
         for reload in [false, true] {
             app.ui_host_cursor = [x, y];
             for state in [ElementState::Pressed, ElementState::Released] {
@@ -5755,7 +5779,7 @@ mod tests {
     fn a_held_hud_press_keeps_its_release_when_egui_takes_over() {
         let mut app = play_app("adv");
         let hud = app.content_hud.as_ref().unwrap();
-        let (x, y) = hud.target_centre("button/axiom.hud.save").unwrap();
+        let (x, y) = hud.target_centre("button/axiom.session.save").unwrap();
         app.ui_host_cursor = [x, y];
         let left = |state| WindowEvent::MouseInput {
             device_id: winit::event::DeviceId::dummy(),
@@ -5776,7 +5800,7 @@ mod tests {
         let mut app = play_app("adv");
         let save = |app: &mut App| {
             let hud = app.content_hud.as_ref().unwrap();
-            let (x, y) = hud.target_centre("button/axiom.hud.save").unwrap();
+            let (x, y) = hud.target_centre("button/axiom.session.save").unwrap();
             app.ui_host_cursor = [x, y];
             for state in [ElementState::Pressed, ElementState::Released] {
                 assert!(app.ui_host_pointer(&WindowEvent::MouseInput {
@@ -6301,6 +6325,8 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
         }
+        // The directory is named after the process id, which Windows reuses.
+        let _ = std::fs::remove_file(db.with_extension("editor-prefs.json"));
         let world =
             serde_json::from_str(include_str!("../../../content/two-cameras/world.json")).unwrap();
         let registry = crate::installed_registry();

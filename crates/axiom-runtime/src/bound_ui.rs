@@ -1361,20 +1361,6 @@ fn panel_visible(
             })
 }
 
-/// Indices of the root panels outside every page that the HUD leaves out because nothing in
-/// them would draw (without effect visuals), into `out` (cleared first).
-pub(crate) fn empty_root_panels(g: &Gameplay, out: &mut Vec<usize>) {
-    out.clear();
-    let Some(doc) = &g.compiled.ui else {
-        return;
-    };
-    out.extend((0..doc.panels.len()).filter(|&i| {
-        is_root(doc, i)
-            && page_of(doc, &doc.panels[i].id).is_none()
-            && !panel_visible(g, doc, None, i, 1)
-    }));
-}
-
 /// The page (plan M6) that shows root panel `id`, if any.
 fn page_of<'a>(doc: &'a axiom_core::gameplay::UiDocument, id: &str) -> Option<&'a str> {
     doc.pages

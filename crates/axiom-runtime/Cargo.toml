@@ -23,9 +23,10 @@ egui-winit = "0.31"
 egui_dock = "=0.16.0"
 # Axiom UI, fetched by Cargo from its public repository like the crates above and pinned to one
 # commit (a path dependency on a local checkout would build its uncommitted work, GAPS.md G-3).
-axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", rev = "e4077bdb2e0a4e782e6c43945dd84a62398265b2" }
+# Without `desktop`: its window, clipboard and file dialogs are not used here.
+axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", rev = "282369ff5a4fae4e74b08ae747924fb6738f71ed", default-features = false }
 # ui.document lowering for the content HUD (plan M2); same pinned commit as axiom-ui.
-axiom-ui-axiom-adapter = { git = "https://github.com/gino07172002/Axiom_UI", rev = "e4077bdb2e0a4e782e6c43945dd84a62398265b2" }
+axiom-ui-axiom-adapter = { git = "https://github.com/gino07172002/Axiom_UI", rev = "282369ff5a4fae4e74b08ae747924fb6738f71ed" }
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 png = "0.17"

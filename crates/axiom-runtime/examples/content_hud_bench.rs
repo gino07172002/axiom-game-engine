@@ -62,10 +62,8 @@ fn runtime(content: &str) -> WorldRuntime {
 fn input(output: Option<&str>) -> HudInput<'_> {
     HudInput {
         live: true,
-        playing: true,
-        player: false,
         output,
-        top: 0.0,
+        ..Default::default()
     }
 }
 
