@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2026-12-23 — Claude (Opus 5.6) — Axiom UI upgraded to `dbfb6be` (branch `engine-separation`, local only, never pushed)
+
+**Done:** pin `282369f` → `dbfb6be` (tag `v0.10.0-m10d`); host uses the new status text, focus order, scroll-to-focus, slider step and stacking order; the page filter (G-59) and the fixed label widths (G-64) are gone. GAPS: the reported 11 items checked one by one; new G-67 (session buttons measured at 13 px, drawn at 14: "SAVE / 存檔" still wraps in ADV).
+
+**Verification (debug):** gate 1524/0/7, fmt, clippy, B1–B3, fixture 10/10; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261223-224814-186`); screenshots of adv, axiom-town, rts, street, action inspected (`target/ui-m3/dbf/`); mutations 7/8 caught, the eighth was equivalent code, removed afterwards (then fmt, clippy and the content HUD tests rerun). Release bench: numbers in G-61.
+
+**Not verified:** G-56 only read; `render_to_texture` (G-63) not used by the engine; keyboard, gamepad, right click, wheel, touch in a live window.
+
+**Next:** Codex round 10 over `1118805..HEAD`; ask the user to close M2; then M3 slice 2.
+
+**Gotchas:** D: was completely full (0 GB); the gate failed at linking. `target/debug/incremental` alone held over 30 GB. Check free space before a gate.
+
 ## 2026-12-23 — Claude (Opus 5.6) — Codex review round 9 and M3 slice 1: action HUD (branch `engine-separation`, local only, never pushed)
 
 **Done:** round 9 (0 P0, 5 P1): fixed modifiers held before the window had focus, compact buttons clickable under a modal page, and `render_with_overlay` made `pub(crate)`; refuted: minimized redraw, and scrolled-out widgets taking clicks (the adapter never reports them; first "fixed" with clipping, removed after a test showed it did nothing). M3 slice 1: `axiom_runtime::plugin_hud` (trait `Hud`, `PluginHuds`), `RuntimeSystem::hud`, the action plugin's HUD in AUL. The egui `LegacyHud` stays beside it until M4 (editor Game tab). The user approved starting M3 before M2 closes.

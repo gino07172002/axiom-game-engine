@@ -1228,6 +1228,7 @@ impl App {
         let effects = self.runtime.system::<crate::ui_effects::UiEffects>();
         let input = crate::content_hud::HudInput {
             live: self.ui.playing && !self.ui.console,
+            paused: !self.ui.playing,
             output: self.ui.output.last().map(String::as_str),
             top: self.ui.hud_top / scale,
             cursor,
@@ -1277,8 +1278,10 @@ impl App {
                 return false;
             }
             _ if shift => return false,
-            KeyCode::ArrowDown | KeyCode::ArrowRight | KeyCode::Tab => Nav::Next,
-            KeyCode::ArrowUp | KeyCode::ArrowLeft => Nav::Prev,
+            KeyCode::ArrowDown | KeyCode::Tab => Nav::Next,
+            KeyCode::ArrowUp => Nav::Prev,
+            KeyCode::ArrowLeft => Nav::Left,
+            KeyCode::ArrowRight => Nav::Right,
             KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => Nav::Activate,
             _ => return false,
         };
@@ -1299,7 +1302,9 @@ impl App {
         if let Some(hud) = &mut self.content_hud {
             let action = hud.key(match key {
                 egui::Key::Enter => Nav::Activate,
-                egui::Key::ArrowUp | egui::Key::ArrowLeft => Nav::Prev,
+                egui::Key::ArrowUp => Nav::Prev,
+                egui::Key::ArrowLeft => Nav::Left,
+                egui::Key::ArrowRight => Nav::Right,
                 _ => Nav::Next,
             });
             used = hud.focused();

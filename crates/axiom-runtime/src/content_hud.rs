@@ -169,6 +169,8 @@ fn draws_image(commands: &[DisplayCmd], handle: ResourceHandle) -> bool {
 pub struct HudInput<'a> {
     /// The game runs and the console is closed: buttons, choices and sliders can be used.
     pub live: bool,
+    /// The game is stopped: the session controls say so.
+    pub paused: bool,
     /// The host's last output line.
     pub output: Option<&'a str>,
     /// Logical pixels the host's chrome (the development bar) takes at the top of the window:
@@ -191,6 +193,8 @@ struct Shown {
     fade: Option<adapter::ScreenFadeOverride>,
     fault: Option<String>,
     output: Option<String>,
+    /// Beside the session controls: that the game is paused.
+    status: Option<String>,
     live: bool,
     /// Only while something pulses: otherwise the HUD does not depend on it.
     time: f64,
@@ -209,8 +213,8 @@ struct Marks {
     focused: Option<String>,
 }
 
-/// A keyboard move of the focus among the buttons of an open modal page (`bound_ui::draw`), or
-/// without one among all buttons and choices: there nothing is focused until Tab.
+/// A keyboard move of the focus among the controls of an open modal page (`bound_ui::draw`), or
+/// without one among all controls: there nothing is focused until Tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Nav {
     Next,
@@ -218,6 +222,9 @@ pub enum Nav {
     /// [`Nav::Next`] and [`Nav::Prev`] that also start the focus where there is none.
     Tab,
     BackTab,
+    /// On a slider: a step down or up. Elsewhere [`Nav::Prev`] and [`Nav::Next`].
+    Left,
+    Right,
     Activate,
 }
 
@@ -282,8 +289,10 @@ struct Target {
     /// open, its condition is false, or a modal page above it is open).
     run: Option<Run>,
     /// The keyboard can focus it: a usable button of the top modal page, or any usable button or
-    /// choice while no modal page is open.
+    /// choice while no modal page is open. Sliders too.
     focusable: bool,
+    /// Place among the focusable ones.
+    order: usize,
 }
 
 impl Target {
@@ -299,6 +308,38 @@ impl Target {
         };
         contains(&self.rect, x, y) || on_knob()
     }
+}
+
+/// The key and the use of the control of `widget` (its choice `choice`); no use while its
+/// condition is false. None: it is not a control.
+fn control(
+    g: &Gameplay,
+    widget: &BoundWidget,
+    choice: Option<&str>,
+) -> Option<(String, Option<Run>)> {
+    Some(match (widget, choice) {
+        (BoundWidget::Button(id, _, command, when), None) => (
+            format!("button/{id}"),
+            g.test(when).then(|| Run::Command(command.clone())),
+        ),
+        (BoundWidget::Choices(id), Some(choice)) => (
+            format!("choice/{}/{id}/{choice}", id.len()),
+            g.node.map(|n| {
+                Run::Command(RuntimeCommand::Choose {
+                    node: g.compiled.nodes[n].id.clone(),
+                    choice: choice.to_owned(),
+                })
+            }),
+        ),
+        (BoundWidget::Slider(s), None) => (
+            format!("slider/{}", s.id),
+            g.test(&s.when).then(|| Run::Slide {
+                slider: s.clone(),
+                committed: g.slider_value(s),
+            }),
+        ),
+        _ => return None,
+    })
 }
 
 /// A slider being dragged.
@@ -347,8 +388,8 @@ fn on_page<'a>(
 
 /// The place in the paint order of the root panel or region that holds a widget or panel of the
 /// last lowering (higher is drawn later): `panel` is the panel holding it, or itself. The
-/// adapter draws the root panels (with those of open pages, by `z`), then the regions and the
-/// bottom panel, then the open modal page.
+/// adapter draws the bottom panel, then the root panels (with those of open pages, by `z`), then
+/// the regions, then the top modal page.
 fn surface(
     observation: &adapter::LayoutObservation,
     doc: &adapter::UiDocument,
@@ -369,7 +410,7 @@ fn surface(
             // The session controls are in the bottom panel, or without one at the top right.
             None => at("document").or_else(|| at("top_right")),
         };
-        return panels.len() + region.unwrap_or(0);
+        return region.map_or(0, |at| region_surface(observation, at));
     };
     for _ in 0..panels.len() {
         match panels[root].parent.as_deref().and_then(find) {
@@ -381,7 +422,17 @@ fn surface(
     if modal && doc.pages.values().any(paged) {
         root += panels.len() + observation.regions.len();
     }
-    root
+    root + 1
+}
+
+/// The surface of region `at` of the observation: the bottom document panel is under every
+/// panel, the others are over them.
+fn region_surface(observation: &adapter::LayoutObservation, at: usize) -> usize {
+    if observation.regions[at].region == "document" {
+        0
+    } else {
+        observation.panels.len() + at + 1
+    }
 }
 
 /// A `ui.document` HUD drawn by Axiom UI. It takes the presses that land on it the way
@@ -553,14 +604,6 @@ impl ContentHud {
             0.0
         };
         let mut snapshot = snapshot(g, &self.doc.as_ref().unwrap().expanded);
-        // Pages opened after the top modal page are left out: the egui HUD draws them under its
-        // scrim, the adapter would draw them over the page (GAPS G-59).
-        if let Some(doc) = &g.compiled.ui {
-            let modal = |open: &String| doc.pages.get(open).is_some_and(|p| p.modal);
-            if let Some(at) = g.pages.iter().rposition(modal) {
-                snapshot.open_pages.truncate(at + 1);
-            }
-        }
         let effects = widget_effects(g, input.fx);
         // The drag shows its value in the snapshot, so it hides a setting that something else
         // changed meanwhile: the release compares with the setting as it is now.
@@ -593,6 +636,9 @@ impl ContentHud {
             }),
             fault: g.fault.as_ref().filter(|_| document).map(|f| f.to_string()),
             output: input.output.filter(|_| document).map(str::to_owned),
+            status: (g.compiled.ui.as_ref())
+                .filter(|doc| input.paused && doc.session_controls)
+                .map(|_| crate::bound_ui::chrome(g, "axiom.paused", "PAUSED / 按 RUN 繼續")),
             live: input.live,
             viewport,
             top,
@@ -653,6 +699,7 @@ impl ContentHud {
             strict_locale_fallback: true,
             fault: shown.fault.clone(),
             last_output: shown.output.clone(),
+            session_status_text: shown.status.clone(),
             screen_fade: shown.fade.clone(),
             bottom_scroll_y: shown.scroll,
             ..Default::default()
@@ -690,7 +737,6 @@ impl ContentHud {
         });
         self.modal = top.is_some();
         let on_top = |panel: Option<&str>| top.is_none_or(|top| on_page(observation, top, panel));
-        let node = g.node.map(|n| &g.compiled.nodes[n]);
         let modal = self.modal;
         for hit in &observation.hit_targets {
             use adapter::HitTargetKind as Kind;
@@ -708,6 +754,7 @@ impl ContentHud {
                 surface: surface(observation, doc, modal, &hit.widget_id, panel),
                 run: None,
                 focusable: false,
+                order: 0,
             };
             if let Kind::SessionControl { action, .. } = &hit.kind {
                 // They work while paused, as the egui HUD's do.
@@ -732,44 +779,71 @@ impl ContentHud {
                 .widgets
                 .iter()
                 .find(|b| axiom_core::gameplay::bound_widget_id(b) == hit.widget_id);
-            match (&hit.kind, widget) {
-                (Kind::Button { .. }, Some(BoundWidget::Button(_, _, command, when))) => {
-                    target.run = (usable && g.test(when)).then(|| Run::Command(command.clone()));
-                    target.focusable = target.run.is_some();
-                }
-                (Kind::Choice { choice_id, .. }, Some(BoundWidget::Choices(id))) => {
-                    target.key = format!("choice/{}/{id}/{choice_id}", id.len());
-                    target.run = node.filter(|_| usable).map(|n| {
-                        Run::Command(RuntimeCommand::Choose {
-                            node: n.id.clone(),
-                            choice: choice_id.clone(),
-                        })
-                    });
-                    target.focusable = usable && !modal;
-                }
-                (Kind::Slider { track_rect, .. }, Some(BoundWidget::Slider(s))) => {
-                    // Grabbed by its track and knob, not by the label above them.
-                    let [x, y, w, _] = *track_rect;
-                    let top = (y - 4.0 * observation.scale).max(hit.rect[1]);
-                    let bottom = hit.rect[1] + hit.rect[3];
-                    target.key = format!("slider/{}", s.id);
-                    target.rect = [x, top, w, (bottom - top).max(0.0)];
-                    target.knob = 6.0 * observation.scale;
-                    target.run = (usable && g.test(&s.when)).then(|| Run::Slide {
-                        slider: s.clone(),
-                        committed: g.slider_value(s),
-                    });
-                }
-                _ => continue,
+            let choice = match &hit.kind {
+                Kind::Choice { choice_id, .. } => Some(choice_id.as_str()),
+                _ => None,
+            };
+            let Some((key, run)) = widget.and_then(|w| control(g, w, choice)) else {
+                continue;
+            };
+            target.key = key;
+            if let Kind::Slider { track_rect, .. } = &hit.kind {
+                // Grabbed by its track and knob, not by the label above them.
+                let [x, y, w, _] = *track_rect;
+                let top = (y - 4.0 * observation.scale).max(hit.rect[1]);
+                let bottom = hit.rect[1] + hit.rect[3];
+                target.rect = [x, top, w, (bottom - top).max(0.0)];
+                target.knob = 6.0 * observation.scale;
             }
+            target.run = run.filter(|_| usable);
+            target.focusable = target.run.is_some();
             self.targets.push(target);
+        }
+        // Controls scrolled out of the bottom panel are not drawn, but the keyboard reaches them.
+        let choices = g.choices();
+        for id in &observation.focus_order {
+            if !live || modal || self.targets.iter().any(|t| &t.id == id) {
+                continue;
+            }
+            let named = |id: &str| {
+                let is = |b: &&BoundWidget| axiom_core::gameplay::bound_widget_id(b) == id;
+                g.compiled.widgets.iter().find(is)
+            };
+            let of_choice = || {
+                let (widget, at) = id.strip_prefix("choice:")?.rsplit_once(':')?;
+                let choice = choices.get(at.parse::<usize>().ok()?)?;
+                Some((named(widget)?, Some(choice.id.as_str())))
+            };
+            let Some((widget, choice)) = named(id).map(|w| (w, None)).or_else(of_choice) else {
+                continue;
+            };
+            let Some((key, Some(run))) = control(g, widget, choice) else {
+                continue;
+            };
+            self.targets.push(Target {
+                key,
+                id: id.clone(),
+                rect: [0.0; 4],
+                knob: 0.0,
+                surface: 0,
+                run: Some(run),
+                focusable: true,
+                order: 0,
+            });
+        }
+        // The session controls are not in the adapter's order: they come first.
+        for target in &mut self.targets {
+            let at = observation
+                .focus_order
+                .iter()
+                .position(|id| id == &target.id);
+            target.order = at.map_or(0, |at| at + 1);
         }
         // The default prompt is not in the observation: it is not interactive (the egui HUD's
         // is not either), so presses on it go on to the game.
-        let after_panels = observation.panels.len();
         let regions = observation.regions.iter().enumerate();
         self.areas
-            .extend(regions.map(|(i, r)| (r.rect, after_panels + i)));
+            .extend(regions.map(|(i, r)| (r.rect, region_surface(observation, i))));
         let panels = observation
             .panels
             .iter()
@@ -806,14 +880,18 @@ impl ContentHud {
                 _ => None,
             });
         }
-        // Focus stays on its button while that can be focused, else moves to the first one of a
-        // modal page.
+        // Focus stays on its control while that can be focused, else moves to the first button of
+        // a modal page (a page of sliders only: the first of those).
         let focusables = || self.targets.iter().filter(|t| t.focusable);
         let kept = self
             .focus
             .take()
             .filter(|key| focusables().any(|t| &t.key == key));
-        let first = || focusables().next().filter(|_| self.modal);
+        let slides = |t: &&Target| matches!(t.run, Some(Run::Slide { .. }));
+        let first = || {
+            let first = focusables().min_by_key(|t| (slides(t), t.order));
+            first.filter(|_| self.modal)
+        };
         self.focus = kept.or_else(|| first().map(|t| t.key.clone()));
     }
 
@@ -838,12 +916,7 @@ impl ContentHud {
         let Some(observation) = &self.observation else {
             return;
         };
-        let bottom = observation
-            .regions
-            .iter()
-            .position(|r| r.region == "document");
-        let bottom = bottom.map(|at| observation.panels.len() + at);
-        if bottom.is_some() && self.surface_at(x, y) == bottom {
+        if observation.region_rect("document").is_some() && self.surface_at(x, y) == Some(0) {
             if let Some(to) = observation.scroll_bottom_by(self.scroll, points) {
                 self.scroll = to;
             }
@@ -855,16 +928,22 @@ impl ContentHud {
         self.drawn && self.focus.is_some()
     }
 
-    /// A key: moves the focus among the targets it can be on (wrapping) or runs the focused one.
+    fn slides(&self, target: usize) -> bool {
+        matches!(self.targets[target].run, Some(Run::Slide { .. }))
+    }
+
+    /// A key: moves the focus among the targets it can be on (wrapping), runs the focused one
+    /// or moves the focused slider. What the bottom panel has scrolled out is scrolled into view.
     /// Without a modal page nothing happens until Tab gives the HUD the focus.
     pub fn key(&mut self, nav: Nav) -> Option<Action> {
         let starts = self.modal || matches!(nav, Nav::Tab | Nav::BackTab);
         if !self.drawn || (self.focus.is_none() && !starts) {
             return None;
         }
-        let focusables: Vec<usize> = (0..self.targets.len())
+        let mut focusables: Vec<usize> = (0..self.targets.len())
             .filter(|&i| self.targets[i].focusable)
             .collect();
+        focusables.sort_by_key(|&i| self.targets[i].order);
         let at = self
             .focus
             .as_ref()
@@ -878,15 +957,36 @@ impl ContentHud {
                 target.run.as_ref().and_then(Run::action)
             }
             (Nav::Activate, None) => None,
+            (Nav::Left | Nav::Right, Some(at)) if self.slides(focusables[at]) => {
+                let target = &self.targets[focusables[at]];
+                let Some(Run::Slide { slider, committed }) = &target.run else {
+                    return None;
+                };
+                let step = if nav == Nav::Right { 1 } else { -1 };
+                let observation = self.observation.as_ref()?;
+                let value = observation.slider_step(&target.id, *committed, step)?;
+                self.used.clone_from(&target.key);
+                (value != *committed).then(|| {
+                    Action::Gameplay(RuntimeCommand::Slide {
+                        widget: slider.id.clone(),
+                        value,
+                    })
+                })
+            }
             (_, at) => {
-                let step = if matches!(nav, Nav::Next | Nav::Tab) {
+                let step = if matches!(nav, Nav::Next | Nav::Tab | Nav::Right) {
                     1
                 } else {
                     -1
                 };
                 let start = if nav == Nav::BackTab { n - 1 } else { 0 };
                 let next = at.map_or(start, |at| (at as i32 + step).rem_euclid(n)) as usize;
-                self.focus = Some(self.targets[focusables[next]].key.clone());
+                let target = &self.targets[focusables[next]];
+                self.focus = Some(target.key.clone());
+                let observation = self.observation.as_ref();
+                let shown =
+                    observation.and_then(|o| o.scroll_bottom_to_focus(self.scroll, &target.id));
+                self.scroll = shown.unwrap_or(self.scroll);
                 None
             }
         }
@@ -1117,6 +1217,7 @@ impl ContentHud {
         // The adapter's own additions, not part of the engine's `ui_layout`.
         observation.hit_targets.clear();
         observation.focus_order.clear();
+        observation.focus_commands.clear();
         observation.bottom_scroll = None;
         for w in &mut observation.widgets {
             w.content_rect = None;
@@ -2057,6 +2158,103 @@ mod tests {
         }
     }
 
+    /// The left and right arrows move a focused slider by its step, and stop at its ends.
+    #[test]
+    fn arrows_move_a_focused_slider() {
+        let mut r = pack("axiom-town");
+        for page in ["pause", "settings"] {
+            r.command(&RuntimeCommand::Open { page: page.into() })
+                .unwrap();
+        }
+        let slides = |r: &mut WorldRuntime, h: &mut ContentHud, nav: Nav| -> Option<f64> {
+            again(h, r.state().gameplay.as_ref().unwrap(), input(true));
+            let action = h.key(nav)?;
+            assert!(h.allows(&h.used.clone(), &action));
+            let Action::Gameplay(command) = action else {
+                panic!("a slider slides")
+            };
+            r.command(&command).unwrap();
+            match command {
+                RuntimeCommand::Slide { widget, value } => {
+                    assert_eq!(widget, "settings_master");
+                    Some(value)
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let mut h = hud(&r, true);
+        assert!(
+            h.focus.as_ref().unwrap().starts_with("button/"),
+            "a button first"
+        );
+        for _ in 0..h.targets.len() {
+            if h.focus.as_deref() != Some("slider/settings_master") {
+                h.key(Nav::Next);
+            }
+        }
+        assert_eq!(h.focus.as_deref(), Some("slider/settings_master"));
+        while slides(&mut r, &mut h, Nav::Left).is_some() {}
+        let slider = r.state().gameplay.as_ref().unwrap();
+        let slider = slider.slider("settings_master").unwrap().clone();
+        let up: Vec<f64> = std::iter::from_fn(|| slides(&mut r, &mut h, Nav::Right)).collect();
+        assert!(up.len() > 1 && up.windows(2).all(|w| w[0] < w[1]), "{up:?}");
+        assert_eq!(*up.last().unwrap(), slider.max);
+        assert_eq!(h.focus.as_deref(), Some("slider/settings_master"));
+    }
+
+    /// The session controls say that the game is paused, in the content's words.
+    #[test]
+    fn the_session_controls_say_the_game_is_paused() {
+        let r = pack("adv");
+        let g = r.state().gameplay.as_ref().unwrap();
+        let words = crate::bound_ui::chrome(g, "axiom.paused", "PAUSED / 按 RUN 繼續");
+        let mut h = hud(&r, true);
+        for paused in [true, false] {
+            again(
+                &mut h,
+                g,
+                HudInput {
+                    paused,
+                    ..input(!paused)
+                },
+            );
+            assert_eq!(glyphs(&h).contains(&words), paused);
+        }
+    }
+
+    /// A root panel over the bottom document panel covers it and takes its clicks.
+    #[test]
+    fn a_root_panel_covers_the_bottom_panel() {
+        let mut world = axiom_core::ContentPackage::load(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/adv"),
+            &crate::installed_registry().authoring,
+        )
+        .unwrap()
+        .world;
+        let doc = world.resources.get_mut("ui.document").unwrap();
+        doc["panels"] = serde_json::json!([{
+            "id": "over", "anchor": "bottom", "width": 900, "height": 600, "children": ["over_save"],
+        }]);
+        doc["widgets"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "kind": "button", "id": "over_save", "text": "title",
+                "command": {"kind": "locale", "locale": "en"},
+            }));
+        let mut r = WorldRuntime::new(world, 1, crate::installed_registry()).unwrap();
+        r.step(&ActionMap::default());
+        let mut h = hud(&r, true);
+        let g = r.state().gameplay.as_ref().unwrap();
+        let choice = centre(&h, &choice_key(&h, &g.choices()[0].id));
+        assert_eq!(click(&mut h, choice, choice), (true, true, None));
+        let over = centre(&h, "button/over_save");
+        assert!(matches!(
+            click(&mut h, over, over).2,
+            Some(RuntimeCommand::Locale { .. })
+        ));
+    }
+
     /// Two widgets that show the same choices are separate stops for Tab, also where joining
     /// their IDs with the choices' would give the same text.
     #[test]
@@ -2092,8 +2290,7 @@ mod tests {
         assert_eq!(seen.len(), count, "every button once");
     }
 
-    /// A page opened after a modal one does not cover its buttons: it is left out (egui draws it
-    /// under the scrim: GAPS G-59).
+    /// A page opened after a modal one is drawn under its scrim and does not cover its buttons.
     #[test]
     fn a_page_opened_over_a_modal_page_does_not_cover_it() {
         let mut r = town(|doc| {
@@ -2117,7 +2314,7 @@ mod tests {
                 .unwrap();
         }
         let mut h = hud(&r, true);
-        assert!(!panels(&h).contains(&"help"), "{:?}", panels(&h));
+        assert!(panels(&h).contains(&"help"), "{:?}", panels(&h));
         let resume = centre(&h, "button/pause_resume");
         assert!(click(&mut h, resume, resume).2.is_some());
     }
@@ -2629,7 +2826,8 @@ mod tests {
         assert_eq!(h.scroll, 0.0, "not over the panel");
         let mut run = std::collections::BTreeSet::new();
         for _ in 0..60 {
-            let keys: Vec<String> = h.targets.iter().map(|t| t.key.clone()).collect();
+            let drawn = h.targets.iter().filter(|t| t.rect[3] > 0.0);
+            let keys: Vec<String> = drawn.map(|t| t.key.clone()).collect();
             for key in keys.iter().filter(|k| k.starts_with("choice/")) {
                 let at = centre(&h, key);
                 match click(&mut h, at, at).2 {
@@ -2658,6 +2856,27 @@ mod tests {
         }
         low(&mut h);
         assert_eq!(h.scroll, 0.0, "and at the top");
+        // Tab reaches every choice, also those scrolled out, and scrolls to it; Enter runs it.
+        let mut run = std::collections::BTreeSet::new();
+        for _ in 0..h.targets.iter().filter(|t| t.focusable).count() {
+            h.key(Nav::Tab);
+            low(&mut h);
+            let focus = h.focus.clone().unwrap();
+            if !focus.starts_with("choice/") {
+                continue;
+            }
+            let target = h.targets.iter().find(|t| t.key == focus).unwrap();
+            assert!(
+                target.rect[3] > 20.0,
+                "{focus} is in view: {:?}",
+                target.rect
+            );
+            match h.key(Nav::Activate) {
+                Some(Action::Gameplay(RuntimeCommand::Choose { choice, .. })) => run.insert(choice),
+                _ => panic!("Enter runs {focus}"),
+            };
+        }
+        assert_eq!(run.len(), 16, "{run:?}");
         // In a window where all fits there is nothing to scroll.
         h.prepare(Some(&g), 1600, 1600, 1.0, input(true)).unwrap();
         h.wheel(-WHEEL, 800.0, 1500.0);
@@ -2770,7 +2989,6 @@ mod tests {
 
     /// No window is too low for the HUD.
     #[test]
-    #[ignore = "waits for Axiom UI (GAPS G-62): the scrollbar's thumb panics in a low window"]
     fn a_window_of_any_height_lays_out() {
         let r = pack("adv");
         for height in (1..=400).rev() {

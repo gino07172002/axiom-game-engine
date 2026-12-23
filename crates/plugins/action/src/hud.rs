@@ -17,16 +17,16 @@ Window #root "" pointer_events=none:
       Text #title @title font=27 color=#e7f1f0
       Stack w=195 h=18:
         Progress w=195 h=18 radius=9 min=0 max=1 value=@health color=#205f52
-        Text #health @health_text x=4 w=187 h=18 font=13 color=#e7f1f0
+        Text #health @health_text font=13 color=#e7f1f0
       Stack w=195 h=18:
         Progress w=195 h=18 radius=9 min=0 max=1 value=@stamina color=#45a987
-        Text @stamina_text x=4 w=187 h=18 font=13 color=#e7f1f0
+        Text @stamina_text font=13 color=#e7f1f0
       Text #ability @ability font=13 color=#e7f1f0 visible=@acting
       Text #lock @lock font=13 color=#e7f1f0
       Text #victory "COURT CLEARED" font=23 color=#f7b870 visible=@victory
       Stack #target w=195 h=18 visible=@targeting:
         Progress w=195 h=18 radius=9 min=0 max=1 value=@target color=#b75e3e
-        Text @target_text x=4 w=187 h=18 font=13 color=#e7f1f0
+        Text @target_text font=13 color=#e7f1f0
       Text #defeat "FALLEN · Restart to retry" font=22 color=#f7b870 visible=@defeated
     Column #controls anchor=bottom offset=0,-20 pad=12 gap=12 bg=#000000cd pointer_events=auto visible=@controls:
       Text @help font=13 color=#e7f1f0
