@@ -68,6 +68,15 @@ impl HudValues<'_> {
     }
 }
 
+/// The control that gave a command: which HUD it is on, its ID there, and whether the pointer
+/// could use it then (one that never can, such as the text on a control, is not asked again).
+#[derive(Clone, Default)]
+pub(crate) struct Control {
+    build: u64,
+    id: String,
+    usable: bool,
+}
+
 struct Entry {
     /// The system's ID in the world's schedule.
     system: String,
@@ -100,10 +109,35 @@ pub struct PluginHuds {
     gesture: Option<String>,
     /// The system whose HUD has the keyboard.
     focus: Option<String>,
-    /// The control that gave the last command.
-    used: String,
+    /// The control last pressed, or run with a key: what a command comes from.
+    used: Control,
     builds: u64,
     failure: Option<anyhow::Error>,
+}
+
+impl Entry {
+    fn control(&self, id: String) -> Control {
+        Control {
+            build: self.build,
+            usable: self.usable(&id),
+            id,
+        }
+    }
+
+    /// `id` is laid out: a hidden widget has an empty rectangle.
+    fn has(&self, id: &str) -> bool {
+        let rect = self.session.layout_rect(id);
+        rect.is_some_and(|r| r.w > 0.0 && r.h > 0.0)
+    }
+
+    /// The pointer over the middle of `id` can use it.
+    fn usable(&self, id: &str) -> bool {
+        let Some(r) = self.session.layout_rect(id) else {
+            return false;
+        };
+        let hit = (self.session).hit_test(1, r.x + r.w / 2.0, r.y + r.h / 2.0);
+        hit.is_some_and(|hit| hit.interactive && hit.author_id == id)
+    }
 }
 
 impl Default for PluginHuds {
@@ -119,7 +153,7 @@ impl Default for PluginHuds {
             owns_release: false,
             gesture: None,
             focus: None,
-            used: String::new(),
+            used: Control::default(),
             builds: 0,
             failure: None,
         }
@@ -174,6 +208,14 @@ impl PluginHuds {
         let gone = |system: &String| !self.entries.iter().any(|e| e.shown && &e.system == system);
         if self.gesture.as_ref().is_some_and(gone) {
             self.cancel();
+        }
+        // Nor does the focus wait on a control that is hidden for one that comes back.
+        let holds = |system: &String| {
+            let entry = self.entries.iter().find(|e| e.shown && &e.system == system);
+            entry.is_some_and(|e| e.session.focused_id(1).is_some_and(|id| e.has(id)))
+        };
+        if self.focus.as_ref().is_some_and(|system| !holds(system)) {
+            self.blur();
         }
         Ok(())
     }
@@ -256,6 +298,11 @@ impl PluginHuds {
                     self.gesture = Some(self.entries[at].system.clone());
                     // A press that was cancelled can have given one already (`on press`).
                     self.entries[at].commands.borrow_mut().clear();
+                    // Whatever the gesture gives, on the press or the release, is this one's.
+                    let on = [x / self.scale, y / self.scale];
+                    let hit = self.entries[at].session.hit_test(1, on[0], on[1]);
+                    let id = hit.map(|hit| hit.author_id).unwrap_or_default();
+                    self.used = self.entries[at].control(id);
                     self.send(at, "pointerdown")?;
                 }
                 Ok((at.is_some(), None))
@@ -269,9 +316,6 @@ impl PluginHuds {
                     return Ok((taken, None));
                 };
                 self.last = [x, y];
-                let on = [x / self.scale, y / self.scale];
-                let hit = self.entries[at].session.hit_test(1, on[0], on[1]);
-                self.used = hit.map(|hit| hit.author_id).unwrap_or_default();
                 self.send(at, "pointerup")?;
                 let command = self.command(at);
                 Ok((true, command.map(|c| (system, c))))
@@ -330,17 +374,17 @@ impl PluginHuds {
         }
     }
 
-    /// The control that gave the last command: which HUD it is on, and its ID there.
-    pub(crate) fn control(&self, system: &str) -> Option<(u64, String)> {
-        let entry = self.entries.iter().find(|e| e.system == system)?;
-        Some((entry.build, self.used.clone()))
+    /// The control that gave the last command.
+    pub(crate) fn control(&self) -> Control {
+        self.used.clone()
     }
 
     /// Whether a command `control` of `system`'s HUD gave earlier may still run: that HUD is
-    /// shown, and the control on it.
-    pub(crate) fn allows(&self, system: &str, (build, id): &(u64, String)) -> bool {
-        let same = |e: &Entry| e.system == system && e.build == *build;
-        self.entries.iter().any(same) && self.rect(system, id).is_some()
+    /// shown, and the control on it and not disabled.
+    pub(crate) fn allows(&self, system: &str, control: &Control) -> bool {
+        let same = |e: &&Entry| e.shown && e.system == system && e.build == control.build;
+        let entry = self.entries.iter().find(same);
+        entry.is_some_and(|e| e.has(&control.id) && (!control.usable || e.usable(&control.id)))
     }
 
     /// A HUD has the keyboard: Enter and Space are its own.
@@ -377,7 +421,7 @@ impl PluginHuds {
                 let Some((at, control)) = on else {
                     return Ok((false, None));
                 };
-                self.used = control;
+                self.used = self.entries[at].control(control);
                 self.entries[at].commands.borrow_mut().clear();
                 self.press_key(at, "Enter", false)?;
                 let system = self.entries[at].system.clone();
@@ -694,6 +738,19 @@ mod tests {
         assert!(huds.key(Nav::Tab).unwrap().0);
         prepare(&mut huds, &world(|_| {}), 1.0);
         assert_eq!(enter(&mut huds), None);
+        // Nor does the HUD itself when it was hidden meanwhile, in the same world.
+        let mut reloaded = world(|_| {});
+        prepare(&mut huds, &reloaded, 1.0);
+        assert!(huds.key(Nav::Tab).unwrap().0);
+        let shown = reloaded.state().compiled.source.clone();
+        let mut off = shown.clone();
+        off.resources.get_mut("action.session").unwrap()["hud"] = serde_json::json!(false);
+        reloaded.reconcile(off, 2).unwrap();
+        prepare(&mut huds, &reloaded, 1.0);
+        assert!(!huds.focused());
+        reloaded.reconcile(shown, 3).unwrap();
+        prepare(&mut huds, &reloaded, 1.0);
+        assert_eq!(enter(&mut huds), None);
         // A HUD without buttons on screen has nothing to focus.
         let hidden = world(|w| {
             w.resources.get_mut("action.session").unwrap()["hud"] = serde_json::json!(false);
@@ -705,6 +762,74 @@ mod tests {
         for nav in [Nav::Tab, Nav::BackTab, Nav::Activate] {
             assert_eq!(huds.key(nav).unwrap(), (false, None));
         }
+    }
+
+    /// A command waiting to run is the pressed control's, and runs only while that one can be used.
+    #[test]
+    fn a_waiting_command_needs_its_own_control() {
+        struct Two;
+        impl Hud for Two {
+            fn document(&self) -> Cow<'_, str> {
+                "use Studio
+
+Window #root \"\" pointer_events=none:
+  Column anchor=top-left offset=20,20 gap=12 pointer_events=auto:
+    Button #a \"A\" w=80 h=22 visible=@on disabled=@off -> a
+    Button #b \"B\" w=80 h=22 -> b
+"
+                .into()
+            }
+            fn update(&self, _: &RuntimeState, _: &HudView, _: &mut HudValues) -> bool {
+                true
+            }
+        }
+        let mut huds = PluginHuds::default();
+        huds.entry(0, ID, &Two).unwrap();
+        huds.mark_drawn();
+        let set = |huds: &mut PluginHuds, on: bool, off: bool| {
+            let entry = &mut huds.entries[0];
+            entry.session.set_state("on", on);
+            entry.session.set_state("off", off);
+            let size = [1280.0, 720.0];
+            entry
+                .session
+                .resolve_display_list(size[0], size[1], 0.0)
+                .unwrap();
+            entry.shown = true;
+        };
+        set(&mut huds, true, false);
+        let at = centre(&huds, "a");
+        assert_eq!(click(&mut huds, at).unwrap().1, "a");
+        let control = huds.control();
+        assert!(huds.allows(ID, &control));
+        set(&mut huds, true, true);
+        assert!(!huds.allows(ID, &control), "disabled");
+        // Something the pointer never could use itself has to be there only.
+        let text = Control {
+            usable: false,
+            ..control.clone()
+        };
+        assert!(huds.allows(ID, &text));
+        set(&mut huds, false, false);
+        assert!(!huds.allows(ID, &control), "hidden");
+        assert!(!huds.allows(ID, &text), "hidden");
+        set(&mut huds, true, false);
+        assert!(huds.allows(ID, &control), "usable again");
+        // By key as well.
+        assert!(huds.key(Nav::Tab).unwrap().0);
+        assert_eq!(huds.key(Nav::Activate).unwrap().1.unwrap().1, "a");
+        let control = huds.control();
+        set(&mut huds, true, true);
+        assert!(!huds.allows(ID, &control));
+        set(&mut huds, true, false);
+
+        // Given on the press (`on press`), let go over another button.
+        assert!(huds.pointer(Pointer::Down, at.0, at.1).unwrap().0);
+        huds.entries[0].commands.borrow_mut().push("a".into());
+        set(&mut huds, false, false);
+        let (x, y) = centre(&huds, "b");
+        assert_eq!(huds.pointer(Pointer::Up, x, y).unwrap().1.unwrap().1, "a");
+        assert!(!huds.allows(ID, &huds.control()), "not b's");
     }
 
     /// With two HUDs Tab goes from the last button of one to the first of the other, and

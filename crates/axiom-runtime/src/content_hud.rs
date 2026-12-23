@@ -444,8 +444,6 @@ pub struct ContentHud {
     /// Counts the compiled contents shown: a click belongs to the one it was made on (a reload
     /// can bind the same control to something else).
     pub(crate) generation: u64,
-    /// A slider and the value keys or a drag gave that is still to be run ([`Self::settle`]).
-    stepped: Option<(String, f64)>,
     /// The compiled gameplay `doc` was converted from, and how many of its content fonts and
     /// images were ready then (they are read off the main thread and can arrive later).
     source: Option<(Arc<CompiledGameplay>, usize, usize)>,
@@ -498,7 +496,6 @@ impl ContentHud {
         Self {
             world: 0,
             generation: 0,
-            stepped: None,
             source: None,
             doc: None,
             shown: Shown::default(),
@@ -597,7 +594,6 @@ impl ContentHud {
             self.list = None;
             self.pressed = None;
             self.drag = None;
-            self.stepped = None;
         }
         let window = UiViewport::full(width, height, scale);
         self.scale = window.scale_factor;
@@ -933,19 +929,15 @@ impl ContentHud {
         self.drawn && self.focus.is_some()
     }
 
-    /// No action of this HUD waits any more: slider keys go on from the settings.
-    pub fn settle(&mut self) {
-        self.stepped = None;
-    }
-
     fn slides(&self, target: usize) -> bool {
         matches!(self.targets[target].run, Some(Run::Slide { .. }))
     }
 
     /// A key: moves the focus among the targets it can be on (wrapping), runs the focused one
     /// or moves the focused slider. What the bottom panel has scrolled out is scrolled into view.
-    /// Without a modal page nothing happens until Tab gives the HUD the focus.
-    pub fn key(&mut self, nav: Nav) -> Option<Action> {
+    /// Without a modal page nothing happens until Tab gives the HUD the focus. `waiting` is the
+    /// value a slider gets from what is still to run: its keys go on from there.
+    pub fn key(&mut self, nav: Nav, waiting: impl Fn(&str) -> Option<f64>) -> Option<Action> {
         let starts = self.modal || matches!(nav, Nav::Tab | Nav::BackTab);
         if !self.drawn || (self.focus.is_none() && !starts) {
             return None;
@@ -972,10 +964,9 @@ impl ContentHud {
                 let Some(Run::Slide { slider, committed }) = &target.run else {
                     return None;
                 };
-                // Keys before their frame add up. The authored bounds, not the drawn track: the
+                // The authored bounds, not the drawn track: the
                 // slider can still be scrolled out of view.
-                let waiting = self.stepped.as_ref().filter(|(id, _)| *id == slider.id);
-                let from = waiting.map_or(*committed, |(_, value)| *value);
+                let from = waiting(&slider.id).unwrap_or(*committed);
                 let unit = if slider.integer {
                     1.0
                 } else {
@@ -985,7 +976,6 @@ impl ContentHud {
                 let step = if nav == Nav::Right { step } else { -step };
                 let value = slider.snap(from + step).ok()?;
                 self.used.clone_from(&target.key);
-                self.stepped = Some((slider.id.clone(), value));
                 (value != from).then(|| {
                     Action::Gameplay(RuntimeCommand::Slide {
                         widget: slider.id.clone(),
@@ -1122,7 +1112,6 @@ impl ContentHud {
                 if let Some(drag) = self.drag.take() {
                     self.used = format!("slider/{}", drag.slider.id);
                     let slide = (take && drag.value != drag.committed).then(|| {
-                        self.stepped = Some((drag.slider.id.clone(), drag.value));
                         Action::Gameplay(RuntimeCommand::Slide {
                             widget: drag.slider.id.clone(),
                             value: drag.value,
@@ -2149,20 +2138,20 @@ mod tests {
         let g = r.state().gameplay.as_ref().unwrap();
         let mut h = hud(&r, true);
         for nav in [Nav::Activate, Nav::Next, Nav::Prev] {
-            assert!(h.key(nav).is_none() && h.focus.is_none());
+            assert!(h.key(nav, |_| None).is_none() && h.focus.is_none());
         }
         let second = &g.choices()[1].id;
         let key = choice_key(&h, second);
         let count = h.targets.len();
         for _ in 0..count {
-            h.key(Nav::Tab);
+            h.key(Nav::Tab, |_| None);
             if h.focus.as_ref() == Some(&key) {
                 break;
             }
         }
         again(&mut h, g, input(true));
         assert_eq!(rings(&h).len(), 1, "the focus shows");
-        match h.key(Nav::Activate) {
+        match h.key(Nav::Activate, |_| None) {
             Some(Action::Gameplay(RuntimeCommand::Choose { choice, .. })) => {
                 assert_eq!(&choice, second);
             }
@@ -2170,8 +2159,8 @@ mod tests {
         }
         h.blur();
         again(&mut h, g, input(true));
-        assert!(rings(&h).is_empty() && h.key(Nav::Activate).is_none());
-        h.key(Nav::BackTab);
+        assert!(rings(&h).is_empty() && h.key(Nav::Activate, |_| None).is_none());
+        h.key(Nav::BackTab, |_| None);
         let last = h.targets.iter().rfind(|t| t.focusable).unwrap().key.clone();
         assert_eq!(h.focus, Some(last));
         h.pointer(Pointer::Down, 2.0, 2.0);
@@ -2179,7 +2168,7 @@ mod tests {
         // Paused, a choice cannot be used.
         let mut paused = hud(&r, false);
         for _ in 0..count {
-            paused.key(Nav::Tab);
+            paused.key(Nav::Tab, |_| None);
             assert_ne!(paused.focus.as_ref(), Some(&key));
         }
     }
@@ -2194,7 +2183,7 @@ mod tests {
         }
         let slides = |r: &mut WorldRuntime, h: &mut ContentHud, nav: Nav| -> Option<f64> {
             again(h, r.state().gameplay.as_ref().unwrap(), input(true));
-            let action = h.key(nav)?;
+            let action = h.key(nav, |_| None)?;
             assert!(h.allows(&h.used.clone(), &action));
             let Action::Gameplay(command) = action else {
                 panic!("a slider slides")
@@ -2215,7 +2204,7 @@ mod tests {
         );
         for _ in 0..h.targets.len() {
             if h.focus.as_deref() != Some("slider/settings_master") {
-                h.key(Nav::Next);
+                h.key(Nav::Next, |_| None);
             }
         }
         assert_eq!(h.focus.as_deref(), Some("slider/settings_master"));
@@ -2310,7 +2299,7 @@ mod tests {
         assert_eq!(choices.count(), g.choices().len() * 2);
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..count {
-            h.key(Nav::Tab);
+            h.key(Nav::Tab, |_| None);
             seen.insert(h.focus.clone().unwrap());
         }
         assert_eq!(seen.len(), count, "every button once");
@@ -2635,7 +2624,9 @@ mod tests {
         let mut r = pack("axiom-town");
         let mut free = hud(&r, true);
         assert_eq!(free.focus, None);
-        assert!(free.key(Nav::Activate).is_none() && free.key(Nav::Next).is_none());
+        assert!(
+            free.key(Nav::Activate, |_| None).is_none() && free.key(Nav::Next, |_| None).is_none()
+        );
 
         r.command(&RuntimeCommand::Open {
             page: "pause".into(),
@@ -2657,7 +2648,7 @@ mod tests {
             h.shown.marks.focused.as_deref(),
             focusable[0].strip_prefix("button/")
         );
-        h.key(Nav::Next);
+        h.key(Nav::Next, |_| None);
         assert_eq!(h.focus.as_deref(), Some(focusable[1].as_str()));
         again(&mut h, g, input(true));
         assert_eq!(
@@ -2665,14 +2656,14 @@ mod tests {
             focusable[1].strip_prefix("button/")
         );
         assert_ne!(looks(&h), first, "the focus shows");
-        h.key(Nav::Prev);
-        h.key(Nav::Prev);
+        h.key(Nav::Prev, |_| None);
+        h.key(Nav::Prev, |_| None);
         assert_eq!(
             h.focus.as_deref(),
             focusable.last().map(String::as_str),
             "wraps"
         );
-        h.key(Nav::Next);
+        h.key(Nav::Next, |_| None);
         let expected = match &h
             .targets
             .iter()
@@ -2683,7 +2674,7 @@ mod tests {
             Some(Run::Command(c)) => c.clone(),
             _ => panic!("a page button runs a command"),
         };
-        match h.key(Nav::Activate) {
+        match h.key(Nav::Activate, |_| None) {
             Some(Action::Gameplay(c)) => assert_eq!(c, expected),
             _ => panic!("Enter runs the focused button"),
         }
@@ -2885,7 +2876,7 @@ mod tests {
         // Tab reaches every choice, also those scrolled out, and scrolls to it; Enter runs it.
         let mut run = std::collections::BTreeSet::new();
         for _ in 0..h.targets.iter().filter(|t| t.focusable).count() {
-            h.key(Nav::Tab);
+            h.key(Nav::Tab, |_| None);
             low(&mut h);
             let focus = h.focus.clone().unwrap();
             if !focus.starts_with("choice/") {
@@ -2897,7 +2888,7 @@ mod tests {
                 "{focus} is in view: {:?}",
                 target.rect
             );
-            match h.key(Nav::Activate) {
+            match h.key(Nav::Activate, |_| None) {
                 Some(Action::Gameplay(RuntimeCommand::Choose { choice, .. })) => run.insert(choice),
                 _ => panic!("Enter runs {focus}"),
             };
@@ -2957,7 +2948,7 @@ mod tests {
         assert_eq!(track(&h)[2], 0.0, "still scrolled out");
         let from = g.slider_value(g.slider("volume").unwrap());
         h.focus_on("slider/volume");
-        match h.key(Nav::Left) {
+        match h.key(Nav::Left, |_| None) {
             Some(Action::Gameplay(RuntimeCommand::Slide { value, .. })) => {
                 assert!((value - (from - 0.05)).abs() < 1e-6, "{value}");
             }

@@ -139,12 +139,11 @@ struct App {
     /// under the content HUD, and the actions of clicks on them since the last frame, each with
     /// the world it was made in and the system it is for.
     plugin_huds: Option<crate::plugin_hud::PluginHuds>,
-    #[allow(clippy::type_complexity)]
-    plugin_actions: std::collections::VecDeque<(u64, (u64, String), String, String)>,
+    plugin_actions: std::collections::VecDeque<(u64, crate::plugin_hud::Control, String, String)>,
     /// Clicks on the content HUD since the last frame, run with the frame's egui actions.
     /// They run one per frame ([`Self::take_hud_action`]), each with the world
     /// and the content (the HUD's generation) it was made in and the key of its target.
-    hud_actions: std::collections::VecDeque<(u64, u64, String, Action)>,
+    hud_actions: HudActions,
     ui_host_cursor: [f32; 2],
     orbit_drag: bool,
     receipts: axiom_core::retry::SessionReceipts,
@@ -883,6 +882,29 @@ pub fn measure_edit_live(
     Ok(samples)
 }
 
+type HudActions = std::collections::VecDeque<(u64, u64, String, Action)>;
+
+/// The value each slider of `hud` gets from the actions still to run, for
+/// [`crate::content_hud::ContentHud::key`].
+fn waiting_slides<'a>(
+    actions: &'a HudActions,
+    hud: &crate::content_hud::ContentHud,
+) -> impl Fn(&str) -> Option<f64> + 'a {
+    use axiom_core::gameplay::RuntimeCommand::Slide;
+    let shown = (hud.world, hud.generation);
+    move |slider| {
+        let mut newest = actions.iter().rev();
+        newest.find_map(|(world, content, _, action)| match action {
+            Action::Gameplay(Slide { widget, value })
+                if widget == slider && (*world, *content) == shown =>
+            {
+                Some(*value)
+            }
+            _ => None,
+        })
+    }
+}
+
 impl App {
     fn new(options: RunOptions, registry: RuntimeRegistry, mut store: Store) -> Result<Self> {
         // Commits on this connection (and the editor writer's) come from the person at the
@@ -1193,10 +1215,8 @@ impl App {
 
     fn queue_plugin_action(&mut self, command: Option<(String, String)>) {
         if let (Some(huds), Some((system, command))) = (&self.plugin_huds, command) {
-            if let Some(control) = huds.control(&system) {
-                let made = (huds.world, control, system, command);
-                self.plugin_actions.push_back(made);
-            }
+            let made = (huds.world, huds.control(), system, command);
+            self.plugin_actions.push_back(made);
         }
     }
 
@@ -1230,12 +1250,13 @@ impl App {
         let now = self.runtime.world_instance_id();
         while let Some((world, control, system, command)) = self.plugin_actions.pop_front() {
             let huds = self.plugin_huds.as_ref();
-            if !huds.is_some_and(|huds| huds.allows(&system, &control)) {
+            // Another world's system is not even asked what the command does.
+            if world != now || !huds.is_some_and(|huds| huds.allows(&system, &control)) {
                 continue;
             }
             let hud = self.runtime.huds().find(|(id, _)| *id == system);
             let action = hud.and_then(|(_, hud)| hud.action(&command));
-            if world == now && action.is_some() {
+            if action.is_some() {
                 return action;
             }
         }
@@ -1324,7 +1345,7 @@ impl App {
         if repeat && nav == Nav::Activate {
             return hud.focused();
         }
-        let action = hud.key(nav);
+        let action = hud.key(nav, waiting_slides(&self.hud_actions, hud));
         let used = hud.focused();
         self.queue_hud_action(action);
         used
@@ -1377,13 +1398,14 @@ impl App {
         use crate::content_hud::Nav;
         let mut used = false;
         if let Some(hud) = &mut self.content_hud {
-            let action = hud.key(match key {
+            let nav = match key {
                 egui::Key::Enter => Nav::Activate,
                 egui::Key::ArrowUp => Nav::Prev,
                 egui::Key::ArrowLeft => Nav::Left,
                 egui::Key::ArrowRight => Nav::Right,
                 _ => Nav::Next,
-            });
+            };
+            let action = hud.key(nav, waiting_slides(&self.hud_actions, hud));
             used = hud.focused();
             self.queue_hud_action(action);
         }
@@ -1432,9 +1454,6 @@ impl App {
     /// closed in between). One per frame: running it can change what the next one may do.
     fn take_hud_action(&mut self, size: [u32; 2], scale: f32) -> Option<Action> {
         if self.hud_actions.is_empty() {
-            if let Some(hud) = &mut self.content_hud {
-                hud.settle();
-            }
             return None;
         }
         if let Err(error) = self.prepare_content_hud(size[0], size[1], scale) {
@@ -6250,6 +6269,31 @@ mod tests {
             "{}",
             value(&app)
         );
+        // Two sliders in turn: each goes on from its own value.
+        let other = |app: &App| {
+            let g = app.runtime.state().gameplay.as_ref().unwrap();
+            g.slider_value(g.slider("settings_music").unwrap())
+        };
+        app.runtime.command(&set).unwrap();
+        let music = axiom_core::gameplay::RuntimeCommand::Slide {
+            widget: "settings_music".into(),
+            value: 0.5,
+        };
+        app.runtime.command(&music).unwrap();
+        app.prepare_content_hud(1280, 720, 1.0).unwrap();
+        for slider in ["settings_master", "settings_music", "settings_master"] {
+            let hud = app.content_hud.as_mut().unwrap();
+            hud.focus_on(&format!("slider/{slider}"));
+            assert!(app.content_hud_pad(egui::Key::ArrowRight));
+        }
+        while let Some(action) = app.take_hud_action([1280, 720], 1.0) {
+            let Action::Gameplay(command) = action else {
+                panic!("a slide")
+            };
+            app.runtime.command(&command).unwrap();
+        }
+        assert!((value(&app) - 0.5 - 2.0 * step).abs() < 1e-6);
+        assert!((other(&app) - 0.5 - step).abs() < 1e-6);
         // What already ran does not: something else changed the setting since.
         app.runtime.command(&set).unwrap();
         app.prepare_content_hud(1280, 720, 1.0).unwrap();

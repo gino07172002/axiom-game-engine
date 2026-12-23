@@ -12,7 +12,9 @@
 
 **Codex round 11** (1 P0, 6 P1): all valid, all fixed with tests (list in PLAN); self-review added one more (a key right after a drag in the same frame). Mutations 10/10 caught (one only after a missing test was added). Gate (debug) 1529/0/7, fmt, clippy, B1–B3, fixture 10/10; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261224-021942-468`, no screenshot inspected). Keyboard paths are tested by calling the handlers, not in a live window.
 
-**Next:** Codex round 12 over the round 11 fixes; ask the user to close M2; clean the intermediate build files (user's wish, keep the exes); then M3 slice 2.
+**Codex round 12** (0 P0, 6 P1, 1 P2): 5 P1 fixed (list in PLAN), 1 P1 left to M4 (Tab does not reach egui's pause button in the shipped player; Esc resumes), P2 to backlog. Mutations 6/6 caught (one only after a missing assertion was added; after it only that test changed: fmt, clippy and the HUD tests rerun). Gate (debug) 1530/0/7, fmt, clippy, B1–B3, fixture 10/10; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261224-031124-436`, no screenshot inspected). Not tested automatically: the world check before a plugin is asked for its action.
+
+**Next:** Codex round 13 over the round 12 fixes; ask the user to close M2; clean the intermediate build files (user's wish, keep the exes); then M3 slice 2.
 
 **Gotchas:** D: was completely full (0 GB); the gate failed at linking. `target/debug/incremental` alone held over 30 GB. Check free space before a gate. 2026-12-23: all intermediate build files deleted at the user's request (29 → 144 GB free); build with `CARGO_INCREMENTAL=0` to keep them small.
 
