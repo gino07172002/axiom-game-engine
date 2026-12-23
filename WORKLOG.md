@@ -16,7 +16,9 @@
 
 **Codex round 13** (0 P0, 7 P1): 5 fixed with tests, 1 half ours (press ownership on a handler error; the rest is Axiom UI gap G-70), 1 to backlog (two sliders on one setting in one frame); list in PLAN. Mutations 6/6 caught. Gate (debug) 1533/0/7, fmt, clippy, B1–B3, fixture passed (a first run had 1 failure, `ibl::tests::round6_strict_headless_disabled_recovered_and_prewarm_isolation`; `ibl.rs` not changed, probably its process-wide 16-entry cache shared with parallel tests, cause not proven); `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261224-042047-242`, no screenshot inspected).
 
-**Next:** Codex round 14 over the round 13 fixes; ask the user to close M2; clean the intermediate build files (user's wish, keep the exes); then M3 slice 2.
+**Codex round 14** (0 P0, 5 P1; 1 reachable in shipped content): that one fixed with a test (a press held over a reload); 4 hypothetical ones to backlog (PLAN). Mutation 1/1 caught. Gate (debug) 1533/0/7, fmt, clippy, B1–B3, fixture passed (a first run failed: the runtime unit test process died with an access violation inside `vulkan-1.dll`, the system Vulkan loader, right after `hdr_build::tests::detached_post_worker_blocks_overlap_through_gpu_cleanup_and_complete_timeout_succeeds` failed; neither file changed, cause not found; log `target/ui-m3/gate14-crash.log`); `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261224-050055-932`, no screenshot inspected).
+
+**Next:** ask the user whether another review round is wanted; ask the user to close M2; clean the intermediate build files (user's wish, keep the exes); then M3 slice 2.
 
 **Gotchas:** D: was completely full (0 GB); the gate failed at linking. `target/debug/incremental` alone held over 30 GB. Check free space before a gate. 2026-12-23: all intermediate build files deleted at the user's request (29 → 144 GB free); build with `CARGO_INCREMENTAL=0` to keep them small.
 

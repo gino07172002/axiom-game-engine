@@ -6063,8 +6063,14 @@ mod tests {
         assert_eq!(app.plugin_actions.len(), 1);
         let same = app.runtime.state().compiled.source.clone();
         let rev = app.runtime.rev;
-        app.runtime.reconcile(same, rev + 1).unwrap();
+        app.runtime.reconcile(same.clone(), rev + 1).unwrap();
         assert!(app.take_plugin_action([1280, 720], 1.0).is_none());
+        // Nor does one held over it; its release is still the HUD's.
+        assert!(button(&mut app, ElementState::Pressed));
+        app.runtime.reconcile(same, rev + 2).unwrap();
+        app.prepare_plugin_huds(1280, 720, 1.0).unwrap();
+        assert!(button(&mut app, ElementState::Released));
+        assert!(app.plugin_actions.is_empty());
         button(&mut app, ElementState::Pressed);
         button(&mut app, ElementState::Released);
         assert!(app.take_plugin_action([1280, 720], 1.0).is_some());

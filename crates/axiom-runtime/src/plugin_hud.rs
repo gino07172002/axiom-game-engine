@@ -193,7 +193,11 @@ impl PluginHuds {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        self.rev = runtime.rev;
+        if runtime.rev != self.rev {
+            // A reload can start the system anew: a press made before it does nothing after.
+            self.cancel();
+            self.rev = runtime.rev;
+        }
         let world = runtime.world_instance_id();
         if world != self.world {
             // A click under way and the focus were made on the world that is gone.
