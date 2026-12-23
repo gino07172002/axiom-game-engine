@@ -27,7 +27,7 @@ use crate::ui_host::Pointer;
 /// Prefix of the IDs of the adapter's session controls (save, load and locale buttons).
 const SESSION: &str = "axiom.session.";
 /// Logical pixels one wheel notch scrolls the bottom panel by (egui's).
-const WHEEL: f32 = 40.0;
+pub(crate) const WHEEL: f32 = 40.0;
 
 /// The engine's `ui.document` in the adapter's schema (the two are kept field-compatible; a
 /// document the adapter cannot read is an error, never a partial HUD).
@@ -509,6 +509,9 @@ impl ContentHud {
         scale: f32,
         input: HudInput,
     ) -> Result<()> {
+        if width == 0 || height == 0 {
+            return Ok(()); // A minimized window: what was laid out stays for when it is back.
+        }
         let Some(g) = g else {
             self.source = None;
             self.doc = None;
@@ -822,9 +825,9 @@ impl ContentHud {
     }
 
     /// Scrolls the bottom panel when it is what shows at `(x, y)` physical window pixels and has
-    /// more than fits (`notches` > 0: up).
-    pub fn wheel(&mut self, notches: f32, x: f32, y: f32) {
-        if self.modal || !notches.is_finite() || !self.claims(x, y) {
+    /// more than fits, by `points` logical pixels (> 0: up).
+    pub fn wheel(&mut self, points: f32, x: f32, y: f32) {
+        if self.modal || !points.is_finite() || !self.claims(x, y) {
             return;
         }
         let Some(observation) = &self.observation else {
@@ -836,7 +839,7 @@ impl ContentHud {
             .position(|r| r.region == "document");
         let bottom = bottom.map(|at| observation.panels.len() + at);
         if bottom.is_some() && self.surface_at(x, y) == bottom {
-            if let Some(to) = observation.scroll_bottom_by(self.scroll, notches * WHEEL) {
+            if let Some(to) = observation.scroll_bottom_by(self.scroll, points) {
                 self.scroll = to;
             }
         }
@@ -1212,11 +1215,29 @@ impl ContentHud {
             gpu.uploaded.push(*handle);
         }
         let viewport = UiViewport::full(target.width(), target.height(), scale);
+        // Without the target's texture a fading widget is blended straight onto it: a window's
+        // surface need not allow copies from it.
+        let view = target.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("content HUD"),
+        });
         let stats = gpu
             .renderer
-            .render_to_texture(device, queue, target, viewport, list, &self.fonts, None)
+            .encode_to_view(
+                device,
+                queue,
+                &mut encoder,
+                &view,
+                None,
+                viewport,
+                list,
+                &self.fonts,
+                None,
+                None,
+            )
             .map_err(|e| anyhow::anyhow!("{e}"))
             .context("draw ui.document")?;
+        queue.submit([encoder.finish()]);
         self.drawn = true;
         Ok(stats.draw_calls)
     }
@@ -2272,6 +2293,26 @@ mod tests {
         let mut h = hud(&r, true);
         assert!(h.render_or_fail(&device, &queue, &target, 1.0) > 0);
         assert!(h.take_failure().is_none());
+        // A fading widget too, though nothing can be copied from this target (a window's surface
+        // need not allow it).
+        let g = r.state().gameplay.as_ref().unwrap();
+        let fx = Fx(
+            0,
+            crate::ui_effects::Visual {
+                alpha: 0.5,
+                ..crate::ui_effects::Visual::IDENTITY
+            },
+        );
+        let fading = HudInput {
+            fx: Some(&fx),
+            ..input(true)
+        };
+        again(&mut h, g, fading);
+        let layer = |c: &DisplayCmd| matches!(c, DisplayCmd::Layer { .. });
+        assert!(h.list.as_ref().unwrap().commands.iter().any(layer));
+        assert!(h.render_or_fail(&device, &queue, &target, 1.0) > 0);
+        assert!(h.take_failure().is_none());
+        again(&mut h, g, input(true));
         for c in &mut h.list.as_mut().unwrap().commands {
             if let DisplayCmd::DrawImage { src_rect, .. } = c {
                 src_rect.w += 100.0;
@@ -2579,7 +2620,7 @@ mod tests {
         };
         low(&mut h);
         h.drawn = true;
-        h.wheel(-1.0, 2.0, 2.0);
+        h.wheel(-WHEEL, 2.0, 2.0);
         assert_eq!(h.scroll, 0.0, "not over the panel");
         let mut run = std::collections::BTreeSet::new();
         for _ in 0..60 {
@@ -2591,23 +2632,139 @@ mod tests {
                     other => panic!("{key} at {at:?}: {other:?}"),
                 };
             }
-            h.wheel(-1.0, 400.0, 400.0);
+            h.wheel(-WHEEL, 400.0, 400.0);
             low(&mut h);
         }
         assert_eq!(run.len(), 16, "{run:?}");
         let end = h.scroll;
-        h.wheel(-1.0, 400.0, 400.0);
+        h.wheel(-WHEEL, 400.0, 400.0);
         low(&mut h);
         assert_eq!(h.scroll, end, "stops at the end");
         for _ in 0..60 {
-            h.wheel(1.0, 400.0, 400.0);
+            h.wheel(WHEEL, 400.0, 400.0);
         }
         low(&mut h);
         assert_eq!(h.scroll, 0.0, "and at the top");
         // In a window where all fits there is nothing to scroll.
         h.prepare(Some(&g), 1600, 1600, 1.0, input(true)).unwrap();
-        h.wheel(-1.0, 800.0, 1500.0);
+        h.wheel(-WHEEL, 800.0, 1500.0);
         assert_eq!(h.scroll, 0.0);
+    }
+
+    /// Windows gives a minimized window no size: the layout stays as it was.
+    #[test]
+    fn a_minimized_window_keeps_the_layout() {
+        let r = pack("adv");
+        let mut h = hud(&r, true);
+        let before = h.list.clone();
+        for (width, height) in [(0, 0), (1280, 0), (0, 720)] {
+            h.prepare(r.state().gameplay.as_ref(), width, height, 1.0, input(true))
+                .unwrap();
+            assert!(h.list.is_some() && h.list == before);
+        }
+    }
+
+    /// On a machine with a GPU: a widget that fades while it slides is drawn where it slides to,
+    /// not cut off at its place in the layout.
+    #[test]
+    fn a_fading_widget_is_drawn_where_it_slides_to() {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let Some(gpu) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(gpu.request_device(&Default::default(), None)).unwrap();
+        let mut r = pack("adv");
+        crate::bound_ui::prepare_assets(r.state.gameplay.as_mut()).unwrap();
+        let g = r.state().gameplay.as_ref().unwrap();
+        let widgets = &g.compiled.widgets;
+        let choices = widgets
+            .iter()
+            .position(|w| matches!(w, BoundWidget::Choices(_)))
+            .unwrap();
+        let mut h = hud(&r, true);
+        let mut pixels = |alpha: f32, offset: [f32; 2]| -> Vec<u8> {
+            let fx = Fx(
+                choices,
+                crate::ui_effects::Visual {
+                    alpha,
+                    offset,
+                    ..crate::ui_effects::Visual::IDENTITY
+                },
+            );
+            let input = HudInput {
+                fx: Some(&fx),
+                ..input(true)
+            };
+            again(&mut h, g, input);
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("content HUD target"),
+                size: wgpu::Extent3d {
+                    width: 1280,
+                    height: 720,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            h.render(&device, &queue, &target, 1.0).unwrap();
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("content HUD read-back"),
+                size: 1280 * 720 * 4,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(1280 * 4),
+                        rows_per_image: Some(720),
+                    },
+                },
+                target.size(),
+            );
+            queue.submit([encoder.finish()]);
+            buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::Maintain::Wait);
+            let bytes = buffer.slice(..).get_mapped_range().to_vec();
+            bytes
+        };
+        let differ = |a: &[u8], b: &[u8]| {
+            let far = |(a, b): &(&u8, &u8)| a.abs_diff(**b) > 24;
+            a.iter().zip(b).filter(far).count()
+        };
+        let slid = [0.0, -300.0];
+        let opaque = pixels(1.0, slid);
+        let moved = differ(&opaque, &pixels(1.0, [0.0, 0.0]));
+        assert!(moved > 1000, "the slide shows: {moved}");
+        // Nearly opaque, so it is blended as a layer but looks the same.
+        let faded = differ(&opaque, &pixels(0.99, slid));
+        assert!(faded < moved / 100, "{faded} of {moved}");
+    }
+
+    /// No window is too low for the HUD.
+    #[test]
+    #[ignore = "waits for Axiom UI (GAPS G-62): the scrollbar's thumb panics in a low window"]
+    fn a_window_of_any_height_lays_out() {
+        let r = pack("adv");
+        for height in (1..=400).rev() {
+            let mut h = ContentHud::new();
+            h.prepare(r.state().gameplay.as_ref(), 1280, height, 1.0, input(true))
+                .unwrap_or_else(|e| panic!("{height}: {e:#}"));
+        }
     }
 
     struct Fx(usize, crate::ui_effects::Visual);

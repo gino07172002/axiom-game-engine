@@ -1247,9 +1247,26 @@ impl App {
 
     /// The wheel scrolls the HUD's bottom panel (the camera does not get it there:
     /// [`Self::over_content_hud`]).
-    fn content_hud_wheel(&mut self, notches: f32) {
+    /// A wheel step is a line of egui's; a touchpad gives physical pixels. With Ctrl (zoom) or
+    /// Shift (sideways) it scrolls nothing, as in egui.
+    fn content_hud_wheel(&mut self, delta: winit::event::MouseScrollDelta, scale: f32) {
+        let points = match delta {
+            winit::event::MouseScrollDelta::LineDelta(_, y) => y * crate::content_hud::WHEEL,
+            winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / scale,
+        };
+        let modified = [
+            KeyCode::ControlLeft,
+            KeyCode::ControlRight,
+            KeyCode::ShiftLeft,
+            KeyCode::ShiftRight,
+        ]
+        .iter()
+        .any(|k| self.keys.contains(k));
+        if modified {
+            return;
+        }
         if let (Some([x, y]), Some(hud)) = (self.hud_cursor(), &mut self.content_hud) {
-            hud.wheel(notches, x, y);
+            hud.wheel(points, x, y);
         }
     }
 
@@ -4899,7 +4916,11 @@ impl ApplicationHandler for App {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y,
                     winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 50.0,
                 };
-                self.content_hud_wheel(notches);
+                let scale = self
+                    .window
+                    .as_ref()
+                    .map_or(1.0, |w| w.scale_factor() as f32);
+                self.content_hud_wheel(delta, scale);
                 self.camera_pointer_wheel(notches, consumed);
             }
             WindowEvent::CloseRequested => event_loop.exit(),
@@ -5650,17 +5671,32 @@ mod tests {
         app.ui.hud_top = 0.0;
         app.prepare_content_hud(800, 300, 1.0).unwrap();
         app.ui_host_cursor = [400.0, 250.0];
-        let scrolled = |app: &mut App| {
-            app.content_hud_wheel(-1.0);
+        use winit::event::MouseScrollDelta as Delta;
+        let mut delta = (Delta::LineDelta(0.0, -1.0), 1.0);
+        let scrolled = |app: &mut App, (delta, scale): (Delta, f32)| {
+            app.content_hud
+                .as_mut()
+                .unwrap()
+                .wheel(1000.0, 400.0, 250.0);
+            app.content_hud_wheel(delta, scale);
             app.prepare_content_hud(800, 300, 1.0).unwrap();
             let hud = app.content_hud.as_ref().unwrap();
             let bottom = hud.observation().unwrap().bottom_scroll.as_ref();
             bottom.expect("more than fits").scroll_y
         };
         app.captured = true;
-        assert_eq!(scrolled(&mut app), 0.0);
+        assert_eq!(scrolled(&mut app, delta), 0.0);
         app.captured = false;
-        assert!(scrolled(&mut app) > 0.0);
+        assert_eq!(scrolled(&mut app, delta), 40.0);
+        app.keys.insert(KeyCode::ControlLeft);
+        assert_eq!(scrolled(&mut app, delta), 0.0, "Ctrl + wheel zooms");
+        app.keys.clear();
+        // 60 physical pixels of a touchpad at 200 %.
+        delta = (
+            Delta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -60.0)),
+            2.0,
+        );
+        assert_eq!(scrolled(&mut app, delta), 30.0);
 
         app.prepare_content_hud(1280, 720, 1.0).unwrap();
         let hud = app.content_hud.as_ref().unwrap();

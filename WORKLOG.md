@@ -6,9 +6,11 @@
 
 **Verification (debug):** gate `cargo test --workspace` 1509/0/7, clippy, B1–B3, fixture 10/10; after it only the test `a_long_line_takes_the_height_it_wraps_to` and formatting changed: fmt and clippy rerun, exit 0; `cargo test -p axiom-runtime` failed once in `bridge::tests::fragmented_tcp_request_and_atomic_round_trip` (file not changed here, panic message not kept, cause unknown) and passed completely on the next run (`target/ui-m2/rt9.log`). Mutations 11/11 caught (`measure` survived twice until that test compared the measured width). `scripts/m1-smoke-test.ps1` exit 0 (`artifacts/m1-20261223-095154-226`, `english.png` and `before-key.png` inspected). Release bench in PLAN and G-17/G-61.
 
-**Not verified:** keyboard, gamepad, right click and wheel in a live window; the fade over the dev bar; touch. The upgrade has not been reviewed by Codex yet.
+**Not verified:** keyboard, gamepad, right click and wheel in a live window; the fade over the dev bar; touch. The round 8 fixes have not been reviewed by Codex.
 
-**Next:** Codex round 8. G-58 (bold text wraps: RTS "150" reads "15/0") waits for a small Axiom UI fix; then bump the pin again and ask the user to close M2 (then delete `target/ui-m2/before/`). M3 adopts `hit_test`, `encode_to_view`, `prepare` and shared fonts.
+**Codex round 8** (2 P0, 2 P1, 1 P2): fixed the render-only surface P0, the clipped fade + slide, the wheel units and Ctrl/Shift, and layout of a minimized window; mutations 4/4 caught. Skipped: G-62, a panic inside Axiom UI in a very low window (test written, `#[ignore]`). Gate 1511/0/8, fmt, clippy, B1–B3, fixture 10/10; `scripts/m1-smoke-test.ps1` exit 0 (`artifacts/m1-20261223-113436-504`, no screenshot inspected).
+
+**Next:** G-62 (crash) and G-58 (bold text wraps: RTS "150" reads "15/0") wait for small Axiom UI fixes; then bump the pin again and ask the user to close M2 (then delete `target/ui-m2/before/`). M3 adopts `hit_test`, `encode_to_view`, `prepare` and shared fonts.
 
 ## 2026-12-22 — Claude (Opus 5.6) — Axiom UI M2: Codex review rounds 1–7 (branch `engine-separation`, local only, never pushed)
 
