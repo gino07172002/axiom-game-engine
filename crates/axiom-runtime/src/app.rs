@@ -139,7 +139,8 @@ struct App {
     /// under the content HUD, and the actions of clicks on them since the last frame, each with
     /// the world it was made in and the system it is for.
     plugin_huds: Option<crate::plugin_hud::PluginHuds>,
-    plugin_actions: std::collections::VecDeque<(u64, u64, String, String)>,
+    #[allow(clippy::type_complexity)]
+    plugin_actions: std::collections::VecDeque<(u64, (u64, String), String, String)>,
     /// Clicks on the content HUD since the last frame, run with the frame's egui actions.
     /// They run one per frame ([`Self::take_hud_action`]), each with the world
     /// and the content (the HUD's generation) it was made in and the key of its target.
@@ -1192,8 +1193,8 @@ impl App {
 
     fn queue_plugin_action(&mut self, command: Option<(String, String)>) {
         if let (Some(huds), Some((system, command))) = (&self.plugin_huds, command) {
-            if let Some(build) = huds.build(&system) {
-                let made = (huds.world, build, system, command);
+            if let Some(control) = huds.control(&system) {
+                let made = (huds.world, control, system, command);
                 self.plugin_actions.push_back(made);
             }
         }
@@ -1227,9 +1228,9 @@ impl App {
             return None;
         }
         let now = self.runtime.world_instance_id();
-        while let Some((world, build, system, command)) = self.plugin_actions.pop_front() {
-            let shown = self.plugin_huds.as_ref().and_then(|h| h.build(&system));
-            if shown != Some(build) {
+        while let Some((world, control, system, command)) = self.plugin_actions.pop_front() {
+            let huds = self.plugin_huds.as_ref();
+            if !huds.is_some_and(|huds| huds.allows(&system, &control)) {
                 continue;
             }
             let hud = self.runtime.huds().find(|(id, _)| *id == system);
@@ -1431,6 +1432,9 @@ impl App {
     /// closed in between). One per frame: running it can change what the next one may do.
     fn take_hud_action(&mut self, size: [u32; 2], scale: f32) -> Option<Action> {
         if self.hud_actions.is_empty() {
+            if let Some(hud) = &mut self.content_hud {
+                hud.settle();
+            }
             return None;
         }
         if let Err(error) = self.prepare_content_hud(size[0], size[1], scale) {
@@ -6018,7 +6022,25 @@ mod tests {
         app.runtime.reconcile(hidden, 2).unwrap();
         assert_eq!(app.runtime.world_instance_id(), id);
         assert!(app.take_plugin_action([1280, 720], 1.0).is_none());
-        app.runtime.reconcile(shown, 3).unwrap();
+        app.runtime.reconcile(shown.clone(), 3).unwrap();
+        app.prepare_plugin_huds(1280, 720, 1.0).unwrap();
+
+        // Nor when it hides only the button: a document of the content's own brings its buttons.
+        button(&mut app, ElementState::Pressed);
+        button(&mut app, ElementState::Released);
+        assert_eq!(app.plugin_actions.len(), 1);
+        let mut own = shown.clone();
+        let doc = serde_json::json!({"locale": "en", "catalogs": {"en": {}}, "widgets": []});
+        own.resources.insert("ui.document".into(), doc);
+        own.resources
+            .insert("behavior.program".into(), serde_json::json!({}));
+        own.capabilities
+            .extend(["ui", "behavior"].map(|c| (c.into(), 1)));
+        own.systems.push("behavior.execute".into());
+        app.runtime.reconcile(own, 4).unwrap();
+        assert!(app.take_plugin_action([1280, 720], 1.0).is_none());
+        assert!(app.plugin_huds.as_ref().unwrap().shows());
+        app.runtime.reconcile(shown, 5).unwrap();
         app.prepare_plugin_huds(1280, 720, 1.0).unwrap();
 
         // A click waiting when the world is replaced runs nothing.
@@ -6069,6 +6091,50 @@ mod tests {
         app.prepare_content_hud(1280, 720, 1.0).unwrap();
         assert!(app.content_hud.as_ref().unwrap().modal());
         assert!(!app.egui_under_pointer(), "the page's");
+
+        // The buttons themselves: a press before the page opened does not click under it.
+        app.ui.content_hud = true;
+        let mut restarts = |open: bool| {
+            let page = "pause".to_owned();
+            let close = axiom_core::gameplay::RuntimeCommand::Close { page: None };
+            let _ = app.runtime.command(&close);
+            let ctx = egui::Context::default();
+            let frame = |app: &mut App, events: Vec<egui::Event>| {
+                let mut raw = input();
+                raw.events = events;
+                let mut actions = vec![];
+                let mut found = None;
+                let out = ctx.run(raw, |ctx| {
+                    actions = crate::ui::draw_compact(ctx, app.runtime.state(), &mut app.ui);
+                });
+                for shape in &out.shapes {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        if text.galley.text() == "RESTART" {
+                            found = Some(text.visual_bounding_rect().center());
+                        }
+                    }
+                }
+                (actions, found)
+            };
+            frame(&mut app, vec![]);
+            let at = frame(&mut app, vec![]).1.expect("a RESTART button");
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+            frame(&mut app, vec![press(true)]);
+            if open {
+                let open = axiom_core::gameplay::RuntimeCommand::Open { page };
+                app.runtime.command(&open).unwrap();
+            }
+            let (actions, _) = frame(&mut app, vec![press(false)]);
+            actions.iter().any(|a| matches!(a, Action::Restart))
+        };
+        assert!(restarts(false));
+        assert!(!restarts(true));
     }
 
     /// A slider dragged out of the window and back goes on; losing the window's focus ends it.
@@ -6138,6 +6204,8 @@ mod tests {
         let run = |app: &mut App, presses: usize| {
             for _ in 0..presses {
                 assert!(app.content_hud_key(KeyCode::ArrowRight, false, false));
+                // A resize lays the HUD out in between.
+                app.prepare_content_hud(1280, 700, 1.0).unwrap();
             }
             let action = app.take_hud_action([1280, 720], 1.0);
             let Some(Action::Gameplay(command)) = action else {
@@ -6156,6 +6224,37 @@ mod tests {
             "{}",
             value(&app)
         );
+        // A drag that is still to run counts too.
+        use crate::ui_host::Pointer;
+        let hud = app.content_hud.as_mut().unwrap();
+        let (x, y) = hud.target_centre("slider/settings_master").unwrap();
+        hud.pointer(Pointer::Down, x, y);
+        hud.pointer(Pointer::Move, x - 60.0, y);
+        let (_, action) = hud.pointer(Pointer::Up, x - 60.0, y);
+        let Some(Action::Gameplay(axiom_core::gameplay::RuntimeCommand::Slide {
+            value: dragged,
+            ..
+        })) = &action
+        else {
+            panic!("a slide")
+        };
+        let dragged = *dragged;
+        app.queue_hud_action(action);
+        app.content_hud
+            .as_mut()
+            .unwrap()
+            .focus_on("slider/settings_master");
+        run(&mut app, 1);
+        assert!(
+            (value(&app) - dragged - step).abs() < 1e-6,
+            "{}",
+            value(&app)
+        );
+        // What already ran does not: something else changed the setting since.
+        app.runtime.command(&set).unwrap();
+        app.prepare_content_hud(1280, 720, 1.0).unwrap();
+        run(&mut app, 1);
+        assert!((value(&app) - 0.5 - step).abs() < 1e-6, "{}", value(&app));
     }
 
     /// Two quick uses of a page's Close button close that page only, though the page under it has

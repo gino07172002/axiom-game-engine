@@ -444,8 +444,8 @@ pub struct ContentHud {
     /// Counts the compiled contents shown: a click belongs to the one it was made on (a reload
     /// can bind the same control to something else).
     pub(crate) generation: u64,
-    /// Keys moved a slider's target past the setting: the next frame reads it again.
-    stepped: bool,
+    /// A slider and the value keys or a drag gave that is still to be run ([`Self::settle`]).
+    stepped: Option<(String, f64)>,
     /// The compiled gameplay `doc` was converted from, and how many of its content fonts and
     /// images were ready then (they are read off the main thread and can arrive later).
     source: Option<(Arc<CompiledGameplay>, usize, usize)>,
@@ -498,7 +498,7 @@ impl ContentHud {
         Self {
             world: 0,
             generation: 0,
-            stepped: false,
+            stepped: None,
             source: None,
             doc: None,
             shown: Shown::default(),
@@ -597,6 +597,7 @@ impl ContentHud {
             self.list = None;
             self.pressed = None;
             self.drag = None;
+            self.stepped = None;
         }
         let window = UiViewport::full(width, height, scale);
         self.scale = window.scale_factor;
@@ -610,9 +611,9 @@ impl ContentHud {
         let effects = widget_effects(g, input.fx);
         // The drag shows its value in the snapshot, so it hides a setting that something else
         // changed meanwhile: the release compares with the setting as it is now.
-        let mut moved = std::mem::take(&mut self.stepped);
+        let mut moved = false;
         if let Some(drag) = &self.drag {
-            moved |= drag.committed != g.slider_value(&drag.slider);
+            moved = drag.committed != g.slider_value(&drag.slider);
             snapshot
                 .slider_values
                 .insert(drag.slider.id.clone(), drag.value);
@@ -932,6 +933,11 @@ impl ContentHud {
         self.drawn && self.focus.is_some()
     }
 
+    /// No action of this HUD waits any more: slider keys go on from the settings.
+    pub fn settle(&mut self) {
+        self.stepped = None;
+    }
+
     fn slides(&self, target: usize) -> bool {
         matches!(self.targets[target].run, Some(Run::Slide { .. }))
     }
@@ -962,17 +968,25 @@ impl ContentHud {
             }
             (Nav::Activate, None) => None,
             (Nav::Left | Nav::Right, Some(at)) if self.slides(focusables[at]) => {
-                let target = &mut self.targets[focusables[at]];
-                let Some(Run::Slide { slider, committed }) = &mut target.run else {
+                let target = &self.targets[focusables[at]];
+                let Some(Run::Slide { slider, committed }) = &target.run else {
                     return None;
                 };
-                let step = if nav == Nav::Right { 1 } else { -1 };
-                let observation = self.observation.as_ref()?;
-                let value = observation.slider_step(&target.id, *committed, step)?;
+                // Keys before their frame add up. The authored bounds, not the drawn track: the
+                // slider can still be scrolled out of view.
+                let waiting = self.stepped.as_ref().filter(|(id, _)| *id == slider.id);
+                let from = waiting.map_or(*committed, |(_, value)| *value);
+                let unit = if slider.integer {
+                    1.0
+                } else {
+                    (slider.max - slider.min) / 20.0
+                };
+                let step = slider.step.unwrap_or(unit);
+                let step = if nav == Nav::Right { step } else { -step };
+                let value = slider.snap(from + step).ok()?;
                 self.used.clone_from(&target.key);
-                // The next key before this one runs goes on from here.
-                self.stepped = true;
-                (std::mem::replace(committed, value) != value).then(|| {
+                self.stepped = Some((slider.id.clone(), value));
+                (value != from).then(|| {
                     Action::Gameplay(RuntimeCommand::Slide {
                         widget: slider.id.clone(),
                         value,
@@ -1108,6 +1122,7 @@ impl ContentHud {
                 if let Some(drag) = self.drag.take() {
                     self.used = format!("slider/{}", drag.slider.id);
                     let slide = (take && drag.value != drag.committed).then(|| {
+                        self.stepped = Some((drag.slider.id.clone(), drag.value));
                         Action::Gameplay(RuntimeCommand::Slide {
                             widget: drag.slider.id.clone(),
                             value: drag.value,
@@ -2935,6 +2950,19 @@ mod tests {
         h.pointer(Pointer::Move, x + 1.0, y);
         let value = h.drag.as_ref().unwrap().value;
         assert!((value - 0.5).abs() < 0.051, "{value}");
+        h.cancel();
+
+        // Reached with Tab there, its keys work before it is scrolled into view.
+        low(&mut h);
+        assert_eq!(track(&h)[2], 0.0, "still scrolled out");
+        let from = g.slider_value(g.slider("volume").unwrap());
+        h.focus_on("slider/volume");
+        match h.key(Nav::Left) {
+            Some(Action::Gameplay(RuntimeCommand::Slide { value, .. })) => {
+                assert!((value - (from - 0.05)).abs() < 1e-6, "{value}");
+            }
+            _ => panic!("a slide"),
+        }
     }
 
     /// Windows gives a minimized window no size: the layout stays as it was.

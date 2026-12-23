@@ -98,8 +98,10 @@ pub struct PluginHuds {
     owns_release: bool,
     /// The system whose HUD has a press that its release would complete.
     gesture: Option<String>,
-    /// The system whose HUD has the keyboard, and the widget Tab reached first on it.
-    focus: Option<(String, String)>,
+    /// The system whose HUD has the keyboard.
+    focus: Option<String>,
+    /// The control that gave the last command.
+    used: String,
     builds: u64,
     failure: Option<anyhow::Error>,
 }
@@ -117,6 +119,7 @@ impl Default for PluginHuds {
             owns_release: false,
             gesture: None,
             focus: None,
+            used: String::new(),
             builds: 0,
             failure: None,
         }
@@ -139,8 +142,9 @@ impl PluginHuds {
         }
         let world = runtime.world_instance_id();
         if world != self.world {
-            // A click under way was made on the world that is gone.
+            // A click under way and the focus were made on the world that is gone.
             self.cancel();
+            self.blur();
             self.world = world;
         }
         let viewport = UiViewport::full(width, height, scale);
@@ -265,6 +269,9 @@ impl PluginHuds {
                     return Ok((taken, None));
                 };
                 self.last = [x, y];
+                let on = [x / self.scale, y / self.scale];
+                let hit = self.entries[at].session.hit_test(1, on[0], on[1]);
+                self.used = hit.map(|hit| hit.author_id).unwrap_or_default();
                 self.send(at, "pointerup")?;
                 let command = self.command(at);
                 Ok((true, command.map(|c| (system, c))))
@@ -323,10 +330,17 @@ impl PluginHuds {
         }
     }
 
-    /// Which HUD of `system` is shown: a command waiting to run belongs to that one only.
-    pub fn build(&self, system: &str) -> Option<u64> {
-        let shown = |e: &&Entry| e.shown && e.system == system;
-        self.entries.iter().find(shown).map(|e| e.build)
+    /// The control that gave the last command: which HUD it is on, and its ID there.
+    pub(crate) fn control(&self, system: &str) -> Option<(u64, String)> {
+        let entry = self.entries.iter().find(|e| e.system == system)?;
+        Some((entry.build, self.used.clone()))
+    }
+
+    /// Whether a command `control` of `system`'s HUD gave earlier may still run: that HUD is
+    /// shown, and the control on it.
+    pub(crate) fn allows(&self, system: &str, (build, id): &(u64, String)) -> bool {
+        let same = |e: &Entry| e.system == system && e.build == *build;
+        self.entries.iter().any(same) && self.rect(system, id).is_some()
     }
 
     /// A HUD has the keyboard: Enter and Space are its own.
@@ -336,7 +350,7 @@ impl PluginHuds {
 
     /// Takes the keyboard off the HUDs.
     pub fn blur(&mut self) {
-        if let Some((system, _)) = self.focus.take() {
+        if let Some(system) = self.focus.take() {
             if let Some(entry) = self.entries.iter_mut().find(|e| e.system == system) {
                 entry.session.set_focus(1, None, false);
             }
@@ -348,7 +362,7 @@ impl PluginHuds {
     /// command it gave and the system that gives it.
     pub fn key(&mut self, nav: Nav) -> Result<(bool, Option<(String, String)>)> {
         let at = (self.focus.as_ref())
-            .and_then(|(s, _)| self.entries.iter().position(|e| e.shown && &e.system == s));
+            .and_then(|s| self.entries.iter().position(|e| e.shown && &e.system == s));
         if !self.drawn {
             return Ok((false, None));
         }
@@ -356,10 +370,14 @@ impl PluginHuds {
             Nav::Tab => false,
             Nav::BackTab => true,
             Nav::Activate => {
-                let Some(at) = at.filter(|&at| self.entries[at].session.focused_id(1).is_some())
-                else {
+                let on = at.and_then(|at| {
+                    let control = self.entries[at].session.focused_id(1)?;
+                    Some((at, control.to_owned()))
+                });
+                let Some((at, control)) = on else {
                     return Ok((false, None));
                 };
+                self.used = control;
                 self.entries[at].commands.borrow_mut().clear();
                 self.press_key(at, "Enter", false)?;
                 let system = self.entries[at].system.clone();
@@ -368,32 +386,33 @@ impl PluginHuds {
             _ => return Ok((false, None)),
         };
         let n = self.entries.len();
-        let mut inside = at.is_some();
+        let mut inside = at;
         let mut at = at.unwrap_or(if reverse { n.saturating_sub(1) } else { 0 });
         for _ in 0..=n {
             if self.entries.get(at).is_some_and(|e| e.shown) {
-                if !inside {
-                    // A click leaves its button focused there: start at the end.
-                    self.entries[at].session.set_focus(1, None, false);
+                // A click leaves its button focused in the session: that is not a place to go on
+                // from. The last control in this direction is the first one from the other end.
+                let from = self.entries[at].session.focused_id(1).map(str::to_owned);
+                let from = from.filter(|_| inside == Some(at));
+                self.entries[at].session.set_focus(1, None, false);
+                let mut leaves = false;
+                if let Some(from) = from {
+                    self.press_key(at, "Tab", !reverse)?;
+                    let session = &mut self.entries[at].session;
+                    leaves = session.focused_id(1) == Some(&from);
+                    session.set_focus(1, (!leaves).then_some(&from), true);
                 }
-                self.press_key(at, "Tab", reverse)?;
-                let entry = &mut self.entries[at];
-                let now = entry.session.focused_id(1).map(str::to_owned);
-                match (now, &self.focus) {
-                    // All of this HUD's were visited: the next one's turn.
-                    (Some(now), Some((_, first))) if inside && &now == first => {}
-                    (Some(now), _) => {
-                        if !inside {
-                            self.focus = Some((entry.system.clone(), now));
-                        }
+                if !leaves {
+                    self.press_key(at, "Tab", reverse)?;
+                    let entry = &self.entries[at];
+                    if entry.session.focused_id(1).is_some() {
+                        self.focus = Some(entry.system.clone());
                         return Ok((true, None));
                     }
-                    (None, _) => {}
                 }
-                entry.session.set_focus(1, None, false);
             }
-            inside = false;
-            at = if reverse { at + n - 1 } else { at + 1 } % n.max(1);
+            inside = None;
+            at = if reverse { at + n.max(1) - 1 } else { at + 1 } % n.max(1);
         }
         self.focus = None;
         Ok((false, None))
@@ -671,12 +690,54 @@ mod tests {
         }
         huds.pointer(Pointer::Down, 640.0, 300.0).unwrap();
         assert_eq!(enter(&mut huds), None);
+        // Another world with the same HUD does not inherit the focus.
+        assert!(huds.key(Nav::Tab).unwrap().0);
+        prepare(&mut huds, &world(|_| {}), 1.0);
+        assert_eq!(enter(&mut huds), None);
         // A HUD without buttons on screen has nothing to focus.
         let hidden = world(|w| {
             w.resources.get_mut("action.session").unwrap()["hud"] = serde_json::json!(false);
         });
         prepare(&mut huds, &hidden, 1.0);
         assert_eq!(huds.key(Nav::Tab).unwrap(), (false, None));
+        // Nor have no HUDs at all, after some were drawn.
+        huds.entries.clear();
+        for nav in [Nav::Tab, Nav::BackTab, Nav::Activate] {
+            assert_eq!(huds.key(nav).unwrap(), (false, None));
+        }
+    }
+
+    /// With two HUDs Tab goes from the last button of one to the first of the other, and
+    /// Shift+Tab the same way back, over the ends.
+    #[test]
+    fn tab_goes_through_two_huds_both_ways() {
+        let runtime = world(|_| {});
+        let mut huds = huds(&runtime, 1.0);
+        let hud = runtime.huds().next().unwrap().1;
+        huds.entry(1, "second", hud).unwrap();
+        let second = &mut huds.entries[1];
+        second.session.set_state("controls", true);
+        second
+            .session
+            .resolve_display_list(1280.0, 720.0, 0.0)
+            .unwrap();
+        second.shown = true;
+        let mut visit = |nav: Nav| {
+            assert!(huds.key(nav).unwrap().0);
+            let (system, command) = huds.key(Nav::Activate).unwrap().1.unwrap();
+            (system == ID, command)
+        };
+        let ring: Vec<(bool, String)> = [true, false]
+            .into_iter()
+            .flat_map(|first| ["attack", "dodge", "lock"].map(|c| (first, c.to_owned())))
+            .collect();
+        for at in 0..8 {
+            assert_eq!(visit(Nav::Tab), ring[at % 6], "{at}");
+        }
+        // At the second button of the first HUD now.
+        for back in 1..8 {
+            assert_eq!(visit(Nav::BackTab), ring[(7 + 6 - back) % 6], "-{back}");
+        }
     }
 
     #[test]

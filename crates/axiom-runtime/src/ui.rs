@@ -208,7 +208,7 @@ fn draw_player(
 
 /// Game-style chrome (`ui.document.chrome: "compact"`): a small session pill in the top-right
 /// corner instead of the full-width debug bar. Console and pause behave the same.
-fn draw_compact(
+pub(crate) fn draw_compact(
     ctx: &egui::Context,
     state: &crate::world::RuntimeState,
     ui: &mut UiState,
@@ -225,6 +225,11 @@ fn draw_compact(
                 .show(p, |p| {
                     p.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                     p.horizontal(|p| {
+                        // Under the scrim of a modal page, which egui does not draw then.
+                        let covered = |g| ui.content_hud && crate::bound_ui::modal_open(g);
+                        if state.gameplay.as_ref().is_some_and(covered) {
+                            p.disable();
+                        }
                         let small = |t: &str| RichText::new(t).size(13.0);
                         if !ui.playing {
                             p.label(RichText::new("PAUSED").size(13.0).color(MINT));

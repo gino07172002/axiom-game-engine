@@ -1369,6 +1369,12 @@ fn page_of<'a>(doc: &'a axiom_core::gameplay::UiDocument, id: &str) -> Option<&'
         .map(|(k, _)| k.as_str())
 }
 
+/// A modal page of the document is open.
+pub(crate) fn modal_open(g: &Gameplay) -> bool {
+    let doc = g.compiled.ui.as_ref();
+    doc.is_some_and(|doc| top_modal(doc, g).is_some())
+}
+
 /// The top open modal page, if any.
 fn top_modal<'a>(doc: &'a axiom_core::gameplay::UiDocument, g: &Gameplay) -> Option<&'a str> {
     g.pages.iter().rev().find_map(|open| {
