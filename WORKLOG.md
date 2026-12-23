@@ -8,9 +8,11 @@
 
 **Not verified:** G-56 only read; `render_to_texture` (G-63) not used by the engine; keyboard, gamepad, right click, wheel, touch in a live window.
 
-**Next:** Codex round 10 over `1118805..HEAD`; ask the user to close M2; then M3 slice 2.
+**Codex round 10** (1 P0, 7 P1, 1 P2): 6 P1 fixed with tests (mutations 9/10 caught, the tenth was redundant code, removed); recorded as Axiom UI gaps G-68 (panic in a very short `ScrollView`, no HUD uses one) and G-69; declined: Tab reaches a covered choice (same in egui). Gate (debug) 1528/0/7, fmt, clippy, B1–B3, fixture 10/10; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261224-011138-259`, no screenshot inspected).
 
-**Gotchas:** D: was completely full (0 GB); the gate failed at linking. `target/debug/incremental` alone held over 30 GB. Check free space before a gate.
+**Next:** Codex round 11 over the round 10 fixes; ask the user to close M2; then M3 slice 2.
+
+**Gotchas:** D: was completely full (0 GB); the gate failed at linking. `target/debug/incremental` alone held over 30 GB. Check free space before a gate. 2026-12-23: all intermediate build files deleted at the user's request (29 → 144 GB free); build with `CARGO_INCREMENTAL=0` to keep them small.
 
 ## 2026-12-23 — Claude (Opus 5.6) — Codex review round 9 and M3 slice 1: action HUD (branch `engine-separation`, local only, never pushed)
 

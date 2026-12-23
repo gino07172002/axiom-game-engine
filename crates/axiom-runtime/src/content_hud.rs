@@ -444,6 +444,8 @@ pub struct ContentHud {
     /// Counts the compiled contents shown: a click belongs to the one it was made on (a reload
     /// can bind the same control to something else).
     pub(crate) generation: u64,
+    /// Keys moved a slider's target past the setting: the next frame reads it again.
+    stepped: bool,
     /// The compiled gameplay `doc` was converted from, and how many of its content fonts and
     /// images were ready then (they are read off the main thread and can arrive later).
     source: Option<(Arc<CompiledGameplay>, usize, usize)>,
@@ -496,6 +498,7 @@ impl ContentHud {
         Self {
             world: 0,
             generation: 0,
+            stepped: false,
             source: None,
             doc: None,
             shown: Shown::default(),
@@ -607,9 +610,9 @@ impl ContentHud {
         let effects = widget_effects(g, input.fx);
         // The drag shows its value in the snapshot, so it hides a setting that something else
         // changed meanwhile: the release compares with the setting as it is now.
-        let mut moved = false;
+        let mut moved = std::mem::take(&mut self.stepped);
         if let Some(drag) = &self.drag {
-            moved = drag.committed != g.slider_value(&drag.slider);
+            moved |= drag.committed != g.slider_value(&drag.slider);
             snapshot
                 .slider_values
                 .insert(drag.slider.id.clone(), drag.value);
@@ -871,7 +874,8 @@ impl ContentHud {
             self.drag = self.targets.iter().find_map(|t| match &t.run {
                 Some(Run::Slide { slider, committed }) if slider.id == drag.slider.id => {
                     Some(Drag {
-                        rect: t.rect,
+                        // Scrolled out of the bottom panel it has no track: the last one stays.
+                        rect: if t.rect[2] > 0.0 { t.rect } else { drag.rect },
                         slider: slider.clone(),
                         committed: *committed,
                         value: drag.value,
@@ -958,15 +962,17 @@ impl ContentHud {
             }
             (Nav::Activate, None) => None,
             (Nav::Left | Nav::Right, Some(at)) if self.slides(focusables[at]) => {
-                let target = &self.targets[focusables[at]];
-                let Some(Run::Slide { slider, committed }) = &target.run else {
+                let target = &mut self.targets[focusables[at]];
+                let Some(Run::Slide { slider, committed }) = &mut target.run else {
                     return None;
                 };
                 let step = if nav == Nav::Right { 1 } else { -1 };
                 let observation = self.observation.as_ref()?;
                 let value = observation.slider_step(&target.id, *committed, step)?;
                 self.used.clone_from(&target.key);
-                (value != *committed).then(|| {
+                // The next key before this one runs goes on from here.
+                self.stepped = true;
+                (std::mem::replace(committed, value) != value).then(|| {
                     Action::Gameplay(RuntimeCommand::Slide {
                         widget: slider.id.clone(),
                         value,
@@ -995,6 +1001,11 @@ impl ContentHud {
     #[cfg(test)]
     pub(crate) fn hovered(&self) -> Option<String> {
         self.shown.marks.hovered.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focus_on(&mut self, key: &str) {
+        self.focus = Some(key.to_owned());
     }
 
     #[cfg(test)]
@@ -2881,6 +2892,49 @@ mod tests {
         h.prepare(Some(&g), 1600, 1600, 1.0, input(true)).unwrap();
         h.wheel(-WHEEL, 800.0, 1500.0);
         assert_eq!(h.scroll, 0.0);
+    }
+
+    /// A slider dragged while the wheel scrolls it out of the bottom panel keeps following the
+    /// mouse along its track.
+    #[test]
+    fn a_dragged_slider_scrolled_out_of_view_keeps_its_value() {
+        let mut world = axiom_core::ContentPackage::load(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/adv"),
+            &crate::installed_registry().authoring,
+        )
+        .unwrap()
+        .world;
+        let widgets = &mut world.resources.get_mut("ui.document").unwrap()["widgets"];
+        widgets.as_array_mut().unwrap().insert(
+            0,
+            serde_json::json!({
+                "kind": "slider", "id": "volume", "text": "title", "min": 0, "max": 1,
+                "step": 0.05, "command": {"kind": "setting", "key": "audio.master"},
+            }),
+        );
+        let mut r = WorldRuntime::new(world, 1, crate::installed_registry()).unwrap();
+        r.step(&ActionMap::default());
+        let g = r.state().gameplay.as_ref().unwrap();
+        let mut h = ContentHud::new();
+        let low = |h: &mut ContentHud| {
+            h.prepare(Some(g), 800, 300, 1.0, input(true)).unwrap();
+        };
+        low(&mut h);
+        h.drawn = true;
+        let (x, y) = centre(&h, "slider/volume");
+        assert!(h.pointer(Pointer::Down, x, y).0);
+        let track = |h: &ContentHud| {
+            let slider = h.targets.iter().find(|t| t.key == "slider/volume");
+            slider.unwrap().rect
+        };
+        for _ in 0..40 {
+            h.wheel(-WHEEL, x, y);
+            low(&mut h);
+        }
+        assert_eq!(track(&h)[2], 0.0, "scrolled out");
+        h.pointer(Pointer::Move, x + 1.0, y);
+        let value = h.drag.as_ref().unwrap().value;
+        assert!((value - 0.5).abs() < 0.051, "{value}");
     }
 
     /// Windows gives a minimized window no size: the layout stays as it was.

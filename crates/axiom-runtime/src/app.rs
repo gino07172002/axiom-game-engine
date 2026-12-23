@@ -139,7 +139,7 @@ struct App {
     /// under the content HUD, and the actions of clicks on them since the last frame, each with
     /// the world it was made in and the system it is for.
     plugin_huds: Option<crate::plugin_hud::PluginHuds>,
-    plugin_actions: std::collections::VecDeque<(u64, String, String)>,
+    plugin_actions: std::collections::VecDeque<(u64, u64, String, String)>,
     /// Clicks on the content HUD since the last frame, run with the frame's egui actions.
     /// They run one per frame ([`Self::take_hud_action`]), each with the world
     /// and the content (the HUD's generation) it was made in and the key of its target.
@@ -1168,9 +1168,7 @@ impl App {
                 match huds.pointer(kind, x, y) {
                     Ok((hud_taken, command)) => {
                         taken = hud_taken;
-                        if let Some((system, command)) = command {
-                            self.plugin_actions.push_back((huds.world, system, command));
-                        }
+                        self.queue_plugin_action(command);
                     }
                     Err(error) => self.ui.output.push(format!("ERROR  Axiom UI: {error:#}")),
                 }
@@ -1192,12 +1190,48 @@ impl App {
         huds.prepare(&self.runtime, view, width, height, scale)
     }
 
-    /// The next thing a click on a plugin's HUD does. A click made on another world, or on the
-    /// HUD of a system that no longer takes input, does nothing. One per frame, like
-    /// [`Self::take_hud_action`].
-    fn take_plugin_action(&mut self) -> Option<Action> {
+    fn queue_plugin_action(&mut self, command: Option<(String, String)>) {
+        if let (Some(huds), Some((system, command))) = (&self.plugin_huds, command) {
+            if let Some(build) = huds.build(&system) {
+                let made = (huds.world, build, system, command);
+                self.plugin_actions.push_back(made);
+            }
+        }
+    }
+
+    /// A modal page covers the plugins' HUDs: a click or key on them does nothing any more (a
+    /// press they took keeps its release).
+    fn cover_plugin_huds(&mut self) {
+        if self.content_hud.as_ref().is_some_and(|hud| hud.modal()) {
+            if let Some(huds) = &mut self.plugin_huds {
+                huds.cancel();
+                huds.blur();
+            }
+            self.plugin_actions.clear();
+        }
+    }
+
+    /// The next thing a click or key on a plugin's HUD does. One made on another world, or on a
+    /// HUD that is gone, hidden, replaced (a reload) or covered now, does nothing. One per
+    /// frame, like [`Self::take_hud_action`].
+    fn take_plugin_action(&mut self, size: [u32; 2], scale: f32) -> Option<Action> {
+        if self.plugin_actions.is_empty() {
+            return None;
+        }
+        let ready = self
+            .prepare_content_hud(size[0], size[1], scale)
+            .and_then(|()| self.prepare_plugin_huds(size[0], size[1], scale));
+        if let Err(error) = ready {
+            self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+            self.plugin_actions.clear();
+            return None;
+        }
         let now = self.runtime.world_instance_id();
-        while let Some((world, system, command)) = self.plugin_actions.pop_front() {
+        while let Some((world, build, system, command)) = self.plugin_actions.pop_front() {
+            let shown = self.plugin_huds.as_ref().and_then(|h| h.build(&system));
+            if shown != Some(build) {
+                continue;
+            }
             let hud = self.runtime.huds().find(|(id, _)| *id == system);
             let action = hud.and_then(|(_, hud)| hud.action(&command));
             if world == now && action.is_some() {
@@ -1238,6 +1272,7 @@ impl App {
         let gameplay = self.runtime.state().gameplay.as_ref();
         hud.prepare(gameplay, width, height, scale, input)?;
         hud.world = self.runtime.world_instance_id();
+        self.cover_plugin_huds();
         Ok(())
     }
 
@@ -1294,6 +1329,47 @@ impl App {
         used
     }
 
+    /// A key the content HUD did not use, for the plugins' HUDs: in the shipped player Tab moves
+    /// the focus through their buttons and Enter / Space run the focused one, as in egui. Under
+    /// a modal page they get none. `true` and `repeat` as in [`Self::content_hud_key`].
+    fn plugin_hud_key(&mut self, key: KeyCode, synthetic: bool, repeat: bool) -> bool {
+        use crate::content_hud::Nav;
+        let covered = self.content_hud.as_ref().is_some_and(|hud| hud.modal());
+        let Some(huds) = &mut self.plugin_huds else {
+            return false;
+        };
+        let held = self.modifiers;
+        let modified = held.control_key() || held.alt_key() || held.super_key();
+        if self.ui.console || !self.ui.player || synthetic || modified || covered {
+            return false;
+        }
+        let nav = match key {
+            KeyCode::Tab if held.shift_key() => Nav::BackTab,
+            KeyCode::Tab => Nav::Tab,
+            KeyCode::Escape => {
+                huds.blur();
+                return false;
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space if !held.shift_key() => {
+                Nav::Activate
+            }
+            _ => return false,
+        };
+        if repeat && nav == Nav::Activate {
+            return huds.focused();
+        }
+        match huds.key(nav) {
+            Ok((used, command)) => {
+                self.queue_plugin_action(command);
+                used
+            }
+            Err(error) => {
+                self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+                false
+            }
+        }
+    }
+
     /// A gamepad menu button, as the key it stands for: the D-pad moves the focus among a modal
     /// page's buttons and A runs the focused one. `true`: the HUD used it, not egui.
     fn content_hud_pad(&mut self, key: egui::Key) -> bool {
@@ -1333,6 +1409,18 @@ impl App {
     fn queue_hud_action(&mut self, action: Option<Action>) {
         // The world on screen: another one can be active already, and not drawn yet.
         if let (Some(hud), Some(action)) = (&self.content_hud, action) {
+            // Each step of a held slider key gives the whole value: only the last one counts.
+            if let Some((world, content, key, waiting)) = self.hud_actions.back_mut() {
+                use axiom_core::gameplay::RuntimeCommand::Slide;
+                let slides = |a: &Action| matches!(a, Action::Gameplay(Slide { .. }));
+                if (*world, *content, &*key) == (hud.world, hud.generation, &hud.used)
+                    && slides(waiting)
+                    && slides(&action)
+                {
+                    *waiting = action;
+                    return;
+                }
+            }
             self.hud_actions
                 .push_back((hud.world, hud.generation, hud.used.clone(), action));
         }
@@ -4378,7 +4466,8 @@ impl App {
                 actions.extend(self.take_hud_action(config, window.scale_factor() as f32));
             }
             if actions.is_empty() {
-                actions.extend(self.take_plugin_action());
+                let scale = window.scale_factor() as f32;
+                actions.extend(self.take_plugin_action(config, scale));
             }
         }
         for action in actions {
@@ -4983,7 +5072,11 @@ impl ApplicationHandler for App {
                 is_synthetic,
                 ..
             } if event.state == ElementState::Pressed => match event.physical_key {
-                PhysicalKey::Code(key) => self.content_hud_key(key, *is_synthetic, event.repeat),
+                PhysicalKey::Code(key) => {
+                    let (synthetic, repeat) = (*is_synthetic, event.repeat);
+                    self.content_hud_key(key, synthetic, repeat)
+                        || self.plugin_hud_key(key, synthetic, repeat)
+                }
                 _ => false,
             },
             _ => false,
@@ -5861,17 +5954,17 @@ mod tests {
         assert!(app.over_content_hud() && !app.pointer_to_game(false));
         assert!(button(&mut app, ElementState::Pressed));
         assert!(
-            app.take_plugin_action().is_none(),
+            app.take_plugin_action([1280, 720], 1.0).is_none(),
             "nothing before the release"
         );
         assert!(button(&mut app, ElementState::Released));
-        match app.take_plugin_action() {
+        match app.take_plugin_action([1280, 720], 1.0) {
             Some(Action::Gameplay(axiom_core::gameplay::RuntimeCommand::Call {
                 action, ..
             })) => assert_eq!(action, "lock"),
             _ => panic!("the lock command"),
         }
-        assert!(app.take_plugin_action().is_none());
+        assert!(app.take_plugin_action([1280, 720], 1.0).is_none());
 
         // The status text is the game's to click through; a captured pointer is the game's.
         let cursor = app.ui_host_cursor;
@@ -5884,14 +5977,56 @@ mod tests {
         assert!(!button(&mut app, ElementState::Pressed));
         assert!(!button(&mut app, ElementState::Released));
         app.captured = false;
-        assert!(app.take_plugin_action().is_none());
+        assert!(app.take_plugin_action([1280, 720], 1.0).is_none());
+
+        // Enter on the button Tab reached does the same, in the shipped player only.
+        assert!(!app.plugin_hud_key(KeyCode::Tab, false, false));
+        app.ui.player = true;
+        assert!(app.plugin_hud_key(KeyCode::Tab, false, false));
+        assert!(app.plugin_hud_key(KeyCode::Enter, false, false));
+        assert!(app.plugin_hud_key(KeyCode::Enter, false, true), "held");
+        assert_eq!(app.plugin_actions.len(), 1);
+        assert!(app.take_plugin_action([1280, 720], 1.0).is_some());
+        app.ui.player = false;
+
+        // A modal page that opens over a held press drops it, and what waits; the release is
+        // still the HUD's.
+        button(&mut app, ElementState::Pressed);
+        button(&mut app, ElementState::Released);
+        button(&mut app, ElementState::Pressed);
+        let own = app.content_hud.take();
+        let mut town = play_app("axiom-town");
+        let open = axiom_core::gameplay::RuntimeCommand::Open {
+            page: "pause".into(),
+        };
+        town.runtime.command(&open).unwrap();
+        town.prepare_content_hud(1280, 720, 1.0).unwrap();
+        app.content_hud = town.content_hud.take();
+        app.cover_plugin_huds();
+        app.content_hud = own;
+        assert!(button(&mut app, ElementState::Released));
+        assert!(app.plugin_actions.is_empty());
+
+        // A click waiting when a reload of the same world hides the HUD runs nothing.
+        button(&mut app, ElementState::Pressed);
+        button(&mut app, ElementState::Released);
+        assert_eq!(app.plugin_actions.len(), 1);
+        let id = app.runtime.world_instance_id();
+        let shown = app.runtime.state().compiled.source.clone();
+        let mut hidden = shown.clone();
+        hidden.resources.get_mut("action.session").unwrap()["hud"] = serde_json::json!(false);
+        app.runtime.reconcile(hidden, 2).unwrap();
+        assert_eq!(app.runtime.world_instance_id(), id);
+        assert!(app.take_plugin_action([1280, 720], 1.0).is_none());
+        app.runtime.reconcile(shown, 3).unwrap();
+        app.prepare_plugin_huds(1280, 720, 1.0).unwrap();
 
         // A click waiting when the world is replaced runs nothing.
         button(&mut app, ElementState::Pressed);
         button(&mut app, ElementState::Released);
         assert_eq!(app.plugin_actions.len(), 1);
         app.plugin_actions[0].0 += 1;
-        assert!(app.take_plugin_action().is_none());
+        assert!(app.take_plugin_action([1280, 720], 1.0).is_none());
 
         assert!(button(&mut app, ElementState::Pressed));
         app.drop_plugin_huds(&anyhow::anyhow!("no GPU"));
@@ -5976,6 +6111,51 @@ mod tests {
             let expected: &[f64] = if goes_on { &[0.0] } else { &[] };
             assert_eq!(slid.collect::<Vec<_>>(), expected);
         }
+    }
+
+    /// Presses of an arrow key before the frame that runs them add up.
+    #[test]
+    fn quick_slider_keys_add_up() {
+        let mut app = play_app("axiom-town");
+        for page in ["pause", "settings"] {
+            let open = axiom_core::gameplay::RuntimeCommand::Open { page: page.into() };
+            app.runtime.command(&open).unwrap();
+        }
+        app.prepare_content_hud(1280, 720, 1.0).unwrap();
+        let value = |app: &App| {
+            let g = app.runtime.state().gameplay.as_ref().unwrap();
+            g.slider_value(g.slider("settings_master").unwrap())
+        };
+        let set = axiom_core::gameplay::RuntimeCommand::Slide {
+            widget: "settings_master".into(),
+            value: 0.5,
+        };
+        app.runtime.command(&set).unwrap();
+        app.prepare_content_hud(1280, 720, 1.0).unwrap();
+        let hud = app.content_hud.as_mut().unwrap();
+        hud.mark_drawn();
+        hud.focus_on("slider/settings_master");
+        let run = |app: &mut App, presses: usize| {
+            for _ in 0..presses {
+                assert!(app.content_hud_key(KeyCode::ArrowRight, false, false));
+            }
+            let action = app.take_hud_action([1280, 720], 1.0);
+            let Some(Action::Gameplay(command)) = action else {
+                panic!("a slide")
+            };
+            app.runtime.command(&command).unwrap();
+            assert!(app.take_hud_action([1280, 720], 1.0).is_none(), "one");
+            app.prepare_content_hud(1280, 720, 1.0).unwrap();
+        };
+        run(&mut app, 1);
+        let step = value(&app) - 0.5;
+        assert!(step > 0.0);
+        run(&mut app, 3);
+        assert!(
+            (value(&app) - 0.5 - 4.0 * step).abs() < 1e-6,
+            "{}",
+            value(&app)
+        );
     }
 
     /// Two quick uses of a page's Close button close that page only, though the page under it has

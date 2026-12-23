@@ -9,12 +9,15 @@
 //! of any other press never is, and moves are never taken (the rule of [`crate::ui_host`]).
 
 use crate::{
+    content_hud::Nav,
     ui::Action,
     ui_host::{check_target, Pointer},
     world::{RuntimeState, WorldRuntime},
 };
 use anyhow::{Context, Result};
-use axiom_ui::{wgpu, App, FontSystem, PointerButton, UiSession, UiViewport};
+use axiom_ui::{
+    wgpu, App, FontSystem, KeyModifiers, PointerButton, UiKeyEvent, UiSession, UiViewport,
+};
 use std::{borrow::Cow, cell::RefCell, fmt::Write, rc::Rc, sync::Arc};
 
 /// What a HUD may know about its host.
@@ -68,6 +71,8 @@ impl HudValues<'_> {
 struct Entry {
     /// The system's ID in the world's schedule.
     system: String,
+    /// Its number among all HUDs built: a new document is another HUD.
+    build: u64,
     document: String,
     session: UiSession,
     /// Commands the session gave since they were last taken.
@@ -93,6 +98,9 @@ pub struct PluginHuds {
     owns_release: bool,
     /// The system whose HUD has a press that its release would complete.
     gesture: Option<String>,
+    /// The system whose HUD has the keyboard, and the widget Tab reached first on it.
+    focus: Option<(String, String)>,
+    builds: u64,
     failure: Option<anyhow::Error>,
 }
 
@@ -108,6 +116,8 @@ impl Default for PluginHuds {
             drawn: false,
             owns_release: false,
             gesture: None,
+            focus: None,
+            builds: 0,
             failure: None,
         }
     }
@@ -176,6 +186,7 @@ impl PluginHuds {
         if self.gesture.as_deref() == Some(system) {
             self.gesture = None;
         }
+        self.builds += 1;
         let fonts = self
             .fonts
             .get_or_insert_with(|| Arc::new(FontSystem::with_system_defaults()));
@@ -188,6 +199,7 @@ impl PluginHuds {
             .into_session()?;
         self.entries.push(Entry {
             system: system.to_owned(),
+            build: self.builds,
             document: document.into_owned(),
             session,
             commands,
@@ -232,11 +244,14 @@ impl PluginHuds {
             }
             Pointer::Down => {
                 self.cancel();
+                self.blur();
                 let at = self.at(x, y);
                 self.owns_release = at.is_some();
                 if let Some(at) = at {
                     self.last = [x, y];
                     self.gesture = Some(self.entries[at].system.clone());
+                    // A press that was cancelled can have given one already (`on press`).
+                    self.entries[at].commands.borrow_mut().clear();
                     self.send(at, "pointerdown")?;
                 }
                 Ok((at.is_some(), None))
@@ -251,10 +266,15 @@ impl PluginHuds {
                 };
                 self.last = [x, y];
                 self.send(at, "pointerup")?;
-                let command = std::mem::take(&mut *self.entries[at].commands.borrow_mut()).pop();
+                let command = self.command(at);
                 Ok((true, command.map(|c| (system, c))))
             }
         }
+    }
+
+    /// The command the input just sent gave.
+    fn command(&mut self, at: usize) -> Option<String> {
+        std::mem::take(&mut *self.entries[at].commands.borrow_mut()).pop()
     }
 
     /// Only the topmost HUD under the pointer shows hover.
@@ -290,6 +310,7 @@ impl PluginHuds {
     /// HUDs'.
     pub fn yield_press(&mut self) {
         self.cancel();
+        self.blur();
         self.owns_release = false;
     }
 
@@ -300,6 +321,92 @@ impl PluginHuds {
                 self.entries[at].session.cancel_pointer_on_surface(1);
             }
         }
+    }
+
+    /// Which HUD of `system` is shown: a command waiting to run belongs to that one only.
+    pub fn build(&self, system: &str) -> Option<u64> {
+        let shown = |e: &&Entry| e.shown && e.system == system;
+        self.entries.iter().find(shown).map(|e| e.build)
+    }
+
+    /// A HUD has the keyboard: Enter and Space are its own.
+    pub fn focused(&self) -> bool {
+        self.drawn && self.focus.is_some()
+    }
+
+    /// Takes the keyboard off the HUDs.
+    pub fn blur(&mut self) {
+        if let Some((system, _)) = self.focus.take() {
+            if let Some(entry) = self.entries.iter_mut().find(|e| e.system == system) {
+                entry.session.set_focus(1, None, false);
+            }
+        }
+    }
+
+    /// A key: Tab and Shift+Tab move the focus through the HUDs' controls, one HUD after the
+    /// other, and Enter or Space run the focused one. `true`: a HUD used it; with it, the
+    /// command it gave and the system that gives it.
+    pub fn key(&mut self, nav: Nav) -> Result<(bool, Option<(String, String)>)> {
+        let at = (self.focus.as_ref())
+            .and_then(|(s, _)| self.entries.iter().position(|e| e.shown && &e.system == s));
+        if !self.drawn {
+            return Ok((false, None));
+        }
+        let reverse = match nav {
+            Nav::Tab => false,
+            Nav::BackTab => true,
+            Nav::Activate => {
+                let Some(at) = at.filter(|&at| self.entries[at].session.focused_id(1).is_some())
+                else {
+                    return Ok((false, None));
+                };
+                self.entries[at].commands.borrow_mut().clear();
+                self.press_key(at, "Enter", false)?;
+                let system = self.entries[at].system.clone();
+                return Ok((true, self.command(at).map(|c| (system, c))));
+            }
+            _ => return Ok((false, None)),
+        };
+        let n = self.entries.len();
+        let mut inside = at.is_some();
+        let mut at = at.unwrap_or(if reverse { n.saturating_sub(1) } else { 0 });
+        for _ in 0..=n {
+            if self.entries.get(at).is_some_and(|e| e.shown) {
+                if !inside {
+                    // A click leaves its button focused there: start at the end.
+                    self.entries[at].session.set_focus(1, None, false);
+                }
+                self.press_key(at, "Tab", reverse)?;
+                let entry = &mut self.entries[at];
+                let now = entry.session.focused_id(1).map(str::to_owned);
+                match (now, &self.focus) {
+                    // All of this HUD's were visited: the next one's turn.
+                    (Some(now), Some((_, first))) if inside && &now == first => {}
+                    (Some(now), _) => {
+                        if !inside {
+                            self.focus = Some((entry.system.clone(), now));
+                        }
+                        return Ok((true, None));
+                    }
+                    (None, _) => {}
+                }
+                entry.session.set_focus(1, None, false);
+            }
+            inside = false;
+            at = if reverse { at + n - 1 } else { at + 1 } % n.max(1);
+        }
+        self.focus = None;
+        Ok((false, None))
+    }
+
+    fn press_key(&mut self, at: usize, key: &str, shift: bool) -> Result<()> {
+        let mut event = UiKeyEvent::press(key);
+        event.modifiers = KeyModifiers {
+            shift,
+            ..Default::default()
+        };
+        self.entries[at].session.key_event_on_surface(1, &event)?;
+        Ok(())
     }
 
     /// The pointer left the window: hover ends.
@@ -513,6 +620,63 @@ mod tests {
         assert!(huds.pointer(Pointer::Down, x, y).unwrap().0);
         prepare(&mut huds, &world(|_| {}), 1.0);
         assert_eq!(huds.pointer(Pointer::Up, x, y).unwrap(), (true, None));
+    }
+
+    /// What a press gave before it was cancelled does not come with the next click.
+    #[test]
+    fn a_cancelled_press_leaves_no_command_behind() {
+        let runtime = world(|_| {});
+        let mut huds = huds(&runtime, 1.0);
+        let (x, y) = centre(&huds, "attack");
+        assert!(huds.pointer(Pointer::Down, x, y).unwrap().0);
+        // As a document's `on press` does.
+        let given = |huds: &PluginHuds| {
+            let mut commands = huds.entries[0].commands.borrow_mut();
+            commands.push("attack".into());
+        };
+        given(&huds);
+        huds.cancel();
+        let [x, y, ..] = huds.rect(ID, "controls").unwrap();
+        assert_eq!(huds.pointer(Pointer::Up, x + 3.0, y + 3.0).unwrap().1, None);
+        given(&huds);
+        assert_eq!(click(&mut huds, (x + 3.0, y + 3.0)), None);
+    }
+
+    /// Tab goes through the buttons and round again, Shift+Tab back; Enter runs the focused one.
+    /// Without Tab, after a click and after a press elsewhere, Enter is not the HUD's.
+    #[test]
+    fn tab_and_enter_run_the_buttons() {
+        let runtime = world(|_| {});
+        let mut huds = huds(&runtime, 1.0);
+        let enter = |huds: &mut PluginHuds| {
+            let (used, command) = huds.key(Nav::Activate).unwrap();
+            assert_eq!(used, command.is_some());
+            command.map(|(system, command)| {
+                assert_eq!(system, ID);
+                command
+            })
+        };
+        assert_eq!(enter(&mut huds), None);
+        let at = centre(&huds, "dodge");
+        assert!(click(&mut huds, at).is_some());
+        assert_eq!(enter(&mut huds), None, "a click gives no focus");
+        for command in ["attack", "dodge", "lock", "attack"] {
+            assert!(huds.key(Nav::Tab).unwrap().0);
+            prepare(&mut huds, &runtime, 1.0);
+            assert_eq!(enter(&mut huds).as_deref(), Some(command));
+        }
+        for command in ["lock", "dodge"] {
+            assert!(huds.key(Nav::BackTab).unwrap().0);
+            assert_eq!(enter(&mut huds).as_deref(), Some(command));
+        }
+        huds.pointer(Pointer::Down, 640.0, 300.0).unwrap();
+        assert_eq!(enter(&mut huds), None);
+        // A HUD without buttons on screen has nothing to focus.
+        let hidden = world(|w| {
+            w.resources.get_mut("action.session").unwrap()["hud"] = serde_json::json!(false);
+        });
+        prepare(&mut huds, &hidden, 1.0);
+        assert_eq!(huds.key(Nav::Tab).unwrap(), (false, None));
     }
 
     #[test]
