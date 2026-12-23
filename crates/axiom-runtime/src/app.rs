@@ -135,6 +135,11 @@ struct App {
     content_hud: Option<crate::content_hud::ContentHud>,
     /// The release of a press the content HUD took is still to come though egui draws it now.
     hud_release: bool,
+    /// The HUDs of gameplay systems drawn by Axiom UI (plan M3) in a window without the editor,
+    /// under the content HUD, and the actions of clicks on them since the last frame, each with
+    /// the world it was made in and the system it is for.
+    plugin_huds: Option<crate::plugin_hud::PluginHuds>,
+    plugin_actions: std::collections::VecDeque<(u64, String, String)>,
     /// Clicks on the content HUD since the last frame, run with the frame's egui actions.
     /// They run one per frame ([`Self::take_hud_action`]), each with the world
     /// and the content (the HUD's generation) it was made in and the key of its target.
@@ -155,6 +160,9 @@ struct App {
     ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
     keys: HashSet<KeyCode>,
+    /// Modifier keys as the system reports them: a key held while the window got the focus is
+    /// in here and not in `keys`.
+    modifiers: winit::keyboard::ModifiersState,
     mouse_down: bool,
     /// Mouse wheel notches over the game not yet stepped (+ = away from the user). Each fixed
     /// step consumes one as the pseudo key `WheelUp` / `WheelDown` (input.bindings axes).
@@ -988,12 +996,15 @@ impl App {
             ctx,
             egui_state: None,
             keys: HashSet::new(),
+            modifiers: Default::default(),
             mouse_down: false,
             pointer_px: None,
             ui_host: None,
             content_hud: None,
             hud_actions: Default::default(),
             hud_release: false,
+            plugin_huds: None,
+            plugin_actions: Default::default(),
             ui_host_cursor: [0.0; 2],
             orbit_drag: false,
             wheel: 0.0,
@@ -1068,7 +1079,7 @@ impl App {
                 return true;
             }
         }
-        if self.ui_host.is_none() && self.content_hud.is_none() {
+        if self.ui_host.is_none() && self.content_hud.is_none() && self.plugin_huds.is_none() {
             return false;
         }
         let kind = match event {
@@ -1103,6 +1114,13 @@ impl App {
                             hud.yield_press();
                         } else {
                             hud.cancel();
+                        }
+                    }
+                    if let Some(huds) = &mut self.plugin_huds {
+                        if pressed {
+                            huds.yield_press();
+                        } else {
+                            huds.cancel();
                         }
                     }
                     if pressed {
@@ -1142,7 +1160,62 @@ impl App {
                 self.queue_hud_action(action);
             }
         }
+        // The plugins' HUDs are under the content HUD.
+        if let Some(huds) = &mut self.plugin_huds {
+            if taken && kind == Pointer::Down {
+                huds.yield_press();
+            } else if !taken {
+                match huds.pointer(kind, x, y) {
+                    Ok((hud_taken, command)) => {
+                        taken = hud_taken;
+                        if let Some((system, command)) = command {
+                            self.plugin_actions.push_back((huds.world, system, command));
+                        }
+                    }
+                    Err(error) => self.ui.output.push(format!("ERROR  Axiom UI: {error:#}")),
+                }
+            }
+        }
         taken
+    }
+
+    /// Brings the plugins' HUDs up to date with the game for a window of `width` × `height`
+    /// physical pixels at `scale`.
+    fn prepare_plugin_huds(&mut self, width: u32, height: u32, scale: f32) -> Result<()> {
+        let Some(huds) = &mut self.plugin_huds else {
+            return Ok(());
+        };
+        let view = crate::plugin_hud::HudView {
+            playing: self.ui.playing,
+            player: self.ui.player,
+        };
+        huds.prepare(&self.runtime, view, width, height, scale)
+    }
+
+    /// The next thing a click on a plugin's HUD does. A click made on another world, or on the
+    /// HUD of a system that no longer takes input, does nothing. One per frame, like
+    /// [`Self::take_hud_action`].
+    fn take_plugin_action(&mut self) -> Option<Action> {
+        let now = self.runtime.world_instance_id();
+        while let Some((world, system, command)) = self.plugin_actions.pop_front() {
+            let hud = self.runtime.huds().find(|(id, _)| *id == system);
+            let action = hud.and_then(|(_, hud)| hud.action(&command));
+            if world == now && action.is_some() {
+                return action;
+            }
+        }
+        None
+    }
+
+    /// The plugins' HUDs cannot be drawn: egui draws them from now on.
+    fn drop_plugin_huds(&mut self, error: &anyhow::Error) {
+        eprintln!("Axiom UI plugin HUDs disabled, egui draws them: {error:#}");
+        self.hud_release |= self
+            .plugin_huds
+            .take()
+            .is_some_and(|huds| huds.owns_release());
+        self.plugin_actions.clear();
+        self.ui.plugin_hud = false;
     }
 
     /// Brings the content HUD up to date with the game for a window of `width` × `height`
@@ -1192,19 +1265,9 @@ impl App {
         let Some(hud) = &mut self.content_hud else {
             return false;
         };
-        let shift = [KeyCode::ShiftLeft, KeyCode::ShiftRight]
-            .iter()
-            .any(|k| self.keys.contains(k));
-        let modified = [
-            KeyCode::ControlLeft,
-            KeyCode::ControlRight,
-            KeyCode::AltLeft,
-            KeyCode::AltRight,
-            KeyCode::SuperLeft,
-            KeyCode::SuperRight,
-        ]
-        .iter()
-        .any(|k| self.keys.contains(k));
+        let held = self.modifiers;
+        let shift = held.shift_key();
+        let modified = held.control_key() || held.alt_key() || held.super_key();
         let nav = match key {
             _ if modified => return false,
             KeyCode::Tab if self.ui.player && shift => Nav::BackTab,
@@ -1254,15 +1317,7 @@ impl App {
             winit::event::MouseScrollDelta::LineDelta(_, y) => y * crate::content_hud::WHEEL,
             winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / scale,
         };
-        let modified = [
-            KeyCode::ControlLeft,
-            KeyCode::ControlRight,
-            KeyCode::ShiftLeft,
-            KeyCode::ShiftRight,
-        ]
-        .iter()
-        .any(|k| self.keys.contains(k));
-        if modified {
+        if self.modifiers.control_key() || self.modifiers.shift_key() {
             return;
         }
         if let (Some([x, y]), Some(hud)) = (self.hud_cursor(), &mut self.content_hud) {
@@ -1308,17 +1363,21 @@ impl App {
     fn over_content_hud(&self) -> bool {
         let [x, y] = self.ui_host_cursor;
         !self.captured
-            && self
+            && (self
                 .content_hud
                 .as_ref()
                 .is_some_and(|hud| hud.claims(x, y))
+                || self
+                    .plugin_huds
+                    .as_ref()
+                    .is_some_and(|huds| huds.claims(x, y)))
     }
 
     /// The content HUD cannot be drawn: egui draws it from now on, so the content stays
     /// playable.
     fn drop_content_hud(&mut self, error: &anyhow::Error) {
         eprintln!("Axiom UI content HUD disabled, egui draws it: {error:#}");
-        self.hud_release = self
+        self.hud_release |= self
             .content_hud
             .take()
             .is_some_and(|hud| hud.owns_release());
@@ -1336,6 +1395,9 @@ impl App {
         if let Some(hud) = &mut self.content_hud {
             hud.yield_press();
         }
+        if let Some(huds) = &mut self.plugin_huds {
+            huds.yield_press();
+        }
     }
 
     /// An egui window or area (not the background layer that panels and the HUD painter use)
@@ -1344,9 +1406,14 @@ impl App {
     fn egui_under_pointer(&self) -> bool {
         let [x, y] = self.ui_host_cursor;
         let pos = egui::pos2(x, y) / self.ctx.pixels_per_point();
+        // The scrim of a modal page covers the session buttons, as egui's did.
+        let covered = |layer: egui::LayerId| {
+            layer.id == egui::Id::new(crate::ui::COMPACT_SESSION)
+                && self.content_hud.as_ref().is_some_and(|hud| hud.modal())
+        };
         self.ctx
             .layer_id_at(pos)
-            .is_some_and(|layer| layer.order != egui::Order::Background)
+            .is_some_and(|layer| layer.order != egui::Order::Background && !covered(layer))
     }
 
     /// Window changes the Axiom UI host follows: a new size or scale lays it out again at once
@@ -1359,7 +1426,20 @@ impl App {
                 hud.cancel();
             }
         }
-        // The content HUD's hit areas follow the new size at once, like the readout's.
+        if let Some(huds) = &mut self.plugin_huds {
+            let result = match event {
+                WindowEvent::Focused(false) => {
+                    huds.cancel();
+                    Ok(())
+                }
+                WindowEvent::CursorLeft { .. } => huds.leave(),
+                _ => Ok(()),
+            };
+            if let Err(error) = result {
+                self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+            }
+        }
+        // The HUDs' hit areas follow the new size at once, like the readout's.
         let resized = match event {
             WindowEvent::Resized(size) => self
                 .window
@@ -1373,6 +1453,9 @@ impl App {
         };
         if let Some((size, scale)) = resized {
             if let Err(error) = self.prepare_content_hud(size.width, size.height, scale) {
+                self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+            }
+            if let Err(error) = self.prepare_plugin_huds(size.width, size.height, scale) {
                 self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
             }
         }
@@ -2976,6 +3059,12 @@ impl App {
         if let Some(hud) = &mut self.content_hud {
             hud.cancel();
         }
+        if let Some(huds) = &mut self.plugin_huds {
+            huds.cancel();
+            if let Err(error) = huds.leave() {
+                self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+            }
+        }
         if let Some(host) = &mut self.ui_host {
             if let Err(error) = host.leave() {
                 self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
@@ -4283,6 +4372,9 @@ impl App {
             if actions.is_empty() {
                 actions.extend(self.take_hud_action(config, window.scale_factor() as f32));
             }
+            if actions.is_empty() {
+                actions.extend(self.take_plugin_action());
+            }
         }
         for action in actions {
             match action {
@@ -4595,6 +4687,16 @@ impl App {
                 held_grab = std::mem::take(&mut self.renderer.as_mut().unwrap().grab);
             }
         }
+        if self.plugin_huds.is_some() {
+            let config = &self.renderer.as_ref().unwrap().config;
+            let (width, height) = (config.width, config.height);
+            let scale = window.scale_factor() as f32;
+            if let Err(error) = self.prepare_plugin_huds(width, height, scale) {
+                self.drop_plugin_huds(&error);
+                retake |= capture_path.take().is_some();
+                held_grab |= std::mem::take(&mut self.renderer.as_mut().unwrap().grab);
+            }
+        }
         let capturing = capture_path.is_some();
         let render_started = Instant::now();
         let rendered = self.renderer.as_mut().unwrap().render_with_overlay(
@@ -4602,6 +4704,13 @@ impl App {
             &ctx,
             output,
             game_ctx.as_ref().zip(game_output),
+            self.plugin_huds.as_mut().map(|huds| {
+                (
+                    huds,
+                    window.scale_factor() as f32,
+                    f64::from(elapsed) * 1000.0,
+                )
+            }),
             self.content_hud
                 .as_mut()
                 .map(|hud| (hud, window.scale_factor() as f32)),
@@ -4628,6 +4737,10 @@ impl App {
         }
         if let Some(error) = self.content_hud.as_mut().and_then(|hud| hud.take_failure()) {
             self.drop_content_hud(&error);
+            retake |= capturing;
+        }
+        if let Some(error) = self.plugin_huds.as_mut().and_then(|h| h.take_failure()) {
+            self.drop_plugin_huds(&error);
             retake |= capturing;
         }
         if retake {
@@ -4837,6 +4950,8 @@ impl ApplicationHandler for App {
             if self.editor.is_none() && crate::ui_host::UiHost::draws_on(renderer.config.format) {
                 self.content_hud = Some(crate::content_hud::ContentHud::new());
                 self.ui.content_hud = true;
+                self.plugin_huds = Some(Default::default());
+                self.ui.plugin_hud = true;
             }
             self.window = Some(window);
             self.renderer = Some(renderer);
@@ -4930,6 +5045,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Focused(value) => self.window_focus(value),
+            WindowEvent::ModifiersChanged(held) => self.modifiers = held.state(),
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     let down = event.state == ElementState::Pressed;
@@ -5688,9 +5804,15 @@ mod tests {
         assert_eq!(scrolled(&mut app, delta), 0.0);
         app.captured = false;
         assert_eq!(scrolled(&mut app, delta), 40.0);
-        app.keys.insert(KeyCode::ControlLeft);
-        assert_eq!(scrolled(&mut app, delta), 0.0, "Ctrl + wheel zooms");
-        app.keys.clear();
+        // Held since before the window had the focus: no key press came.
+        for held in [
+            winit::keyboard::ModifiersState::CONTROL,
+            winit::keyboard::ModifiersState::SHIFT,
+        ] {
+            app.modifiers = held;
+            assert_eq!(scrolled(&mut app, delta), 0.0, "{held:?} + wheel");
+        }
+        app.modifiers = Default::default();
         // 60 physical pixels of a touchpad at 200 %.
         delta = (
             Delta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -60.0)),
@@ -5706,6 +5828,107 @@ mod tests {
         app.ui_host_cursor = [x, y];
         app.prepare_content_hud(1280, 720, 1.0).unwrap();
         assert_eq!(hovered(&app).as_deref(), Some("axiom.session.save"));
+    }
+
+    /// A click on a system's HUD runs its action on the next frame, once, and is not the game's;
+    /// when the HUDs can no longer be drawn, egui takes over and the release still to come is
+    /// not the game's either.
+    #[test]
+    fn a_click_on_a_plugin_hud_runs_its_action_and_stays_off_the_game() {
+        let mut app = play_app("action");
+        app.plugin_huds = Some(Default::default());
+        app.ui.plugin_hud = true;
+        app.prepare_plugin_huds(1280, 720, 1.0).unwrap();
+        app.plugin_huds.as_mut().unwrap().mark_drawn();
+        let rect = |app: &App, id: &str| {
+            let huds = app.plugin_huds.as_ref().unwrap();
+            huds.rect("action.simulate", id).unwrap()
+        };
+        let button = |app: &mut App, state: ElementState| {
+            app.ui_host_pointer(&WindowEvent::MouseInput {
+                device_id: winit::event::DeviceId::dummy(),
+                state,
+                button: MouseButton::Left,
+            })
+        };
+        let [x, y, w, h] = rect(&app, "lock_button");
+        app.ui_host_cursor = [x + w / 2.0, y + h / 2.0];
+        assert!(app.over_content_hud() && !app.pointer_to_game(false));
+        assert!(button(&mut app, ElementState::Pressed));
+        assert!(
+            app.take_plugin_action().is_none(),
+            "nothing before the release"
+        );
+        assert!(button(&mut app, ElementState::Released));
+        match app.take_plugin_action() {
+            Some(Action::Gameplay(axiom_core::gameplay::RuntimeCommand::Call {
+                action, ..
+            })) => assert_eq!(action, "lock"),
+            _ => panic!("the lock command"),
+        }
+        assert!(app.take_plugin_action().is_none());
+
+        // The status text is the game's to click through; a captured pointer is the game's.
+        let cursor = app.ui_host_cursor;
+        let [x, y, ..] = rect(&app, "title");
+        app.ui_host_cursor = [x + 10.0, y + 10.0];
+        assert!(!button(&mut app, ElementState::Pressed));
+        assert!(!button(&mut app, ElementState::Released));
+        app.ui_host_cursor = cursor;
+        app.captured = true;
+        assert!(!button(&mut app, ElementState::Pressed));
+        assert!(!button(&mut app, ElementState::Released));
+        app.captured = false;
+        assert!(app.take_plugin_action().is_none());
+
+        // A click waiting when the world is replaced runs nothing.
+        button(&mut app, ElementState::Pressed);
+        button(&mut app, ElementState::Released);
+        assert_eq!(app.plugin_actions.len(), 1);
+        app.plugin_actions[0].0 += 1;
+        assert!(app.take_plugin_action().is_none());
+
+        assert!(button(&mut app, ElementState::Pressed));
+        app.drop_plugin_huds(&anyhow::anyhow!("no GPU"));
+        assert!(!app.ui.plugin_hud, "egui draws the HUD again");
+        assert!(button(&mut app, ElementState::Released));
+        assert!(!button(&mut app, ElementState::Released));
+    }
+
+    /// The scrim of a modal page covers the compact session buttons (Restart): a press there is
+    /// the page's. Without a page it is the button's.
+    #[test]
+    fn a_modal_page_covers_the_compact_session_buttons() {
+        let mut app = play_app("axiom-town");
+        let at = egui::pos2(1240.0, 20.0);
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let ctx = app.ctx.clone();
+            let _ = ctx.run(input(), |ctx| {
+                egui::Area::new(egui::Id::new(crate::ui::COMPACT_SESSION))
+                    .anchor(egui::Align2::RIGHT_TOP, [-10.0, 10.0])
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        ui.add_sized([200.0, 30.0], egui::Button::new("RESTART"))
+                    });
+            });
+        }
+        app.ui_host_cursor = [at.x, at.y];
+        assert!(app.egui_under_pointer(), "the button's");
+        app.runtime
+            .command(&axiom_core::gameplay::RuntimeCommand::Open {
+                page: "pause".into(),
+            })
+            .unwrap();
+        app.prepare_content_hud(1280, 720, 1.0).unwrap();
+        assert!(app.content_hud.as_ref().unwrap().modal());
+        assert!(!app.egui_under_pointer(), "the page's");
     }
 
     /// A slider dragged out of the window and back goes on; losing the window's focus ends it.

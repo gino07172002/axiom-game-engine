@@ -351,3 +351,24 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
     - 查第一個 P0 時發現:最小化的視窗大小是 0,也會排版。現在保留原本的版面。
   - 依使用者規則記錄、跳過:P0,視窗很矮時 Axiom UI 的捲軸計算會 panic(G-62;ADV 低於 88 邏輯像素)。M2 結案前要等 Axiom UI 修好。
   - P2 轉 backlog:看不到的進度條(例如頁面已關)達到閃爍門檻時,HUD 仍每幀重新排版(約 1 ms,release)。
+- Codex 審查第 9 輪(`target/ui-m2/review/codex-m2-9.md`,0 P0、5 P1):
+  - 已修,都有測試:
+    - 視窗取得焦點前就按住的 Ctrl/Shift 沒有算進去。改用系統回報的修飾鍵狀態。
+    - compact 工具列(RESTART 等)在 modal 頁的遮罩下仍可點,會重開遊戲。現在點擊歸 modal 頁。
+    - `Renderer::render_with_overlay` 改成 crate 內部函式,之後增減圖層不影響外部;它沒有進過任何發佈的 tag。
+  - 不成立:「捲出底部面板的元件會吃掉面板上方的點擊」。adapter 不回報底部面板內的元件矩形,宿主的點擊範圍只有面板本身;補了測試。
+  - 不成立:「最小化後重畫會用別的尺寸排版」。renderer 在大小為 0 時保留最小化前的尺寸,重排結果相同。
+
+### M3 外掛 HUD
+
+使用者同意在 M2 結案前先開工(2026-12-23;M2 等 G-58、G-62)。
+
+- **介面**(`axiom_runtime::plugin_hud`):系統實作 `Hud` 並由 `RuntimeSystem::hud` 回傳。`document` 給 AUL、`update` 每幀寫入綁定的值並決定顯示與否、`action` 把文件的 `-> 命令` 對應到引擎的 `Action`。
+  - 對決策 #3 的修正:介面不出現 Axiom UI 的型別,外掛 crate **不需要**依賴 `axiom-ui`。
+  - `PluginHuds` 持有各系統的 session(共用一份字型)、版面、滑鼠分流與繪製;畫在內容 HUD 之下。點擊用 `UiSession::hit_test` 判斷,全部 HUD 錄進同一個 command encoder。
+  - 畫不出來時整批退回 egui,與內容 HUD 相同。
+- **範圍修正**:`LegacyHud` 到 M4 才刪除。編輯器的 Game 分頁仍由 egui 畫,M3 先刪的話那裡會沒有外掛 HUD。M3 期間每個外掛同時保留兩種 HUD。
+- **第 1 片:action**(完成)。對照圖 `target/ui-m3/action-egui.png`、`action-axiom.png`。
+  - 量測(release,1280×720,3 次):`prepare` 畫面沒變時 0.002 ms、0 次配置;每幀重新排版 0.83–0.84 ms、4235 次配置;`render` 每幀 CPU 0.08–0.11 ms、67 次配置;第一次 `prepare`(載入字型、建 session)7.1–8.5 ms。
+- **下一片要先決定的事**:跟著世界物件走的標記(nameplate、RTS 血條與小地圖、FPS 準星與敵人血條、showcase 的展台標籤)數量每幀在變,AUL 加狀態不適合。需要一個由宿主提供、同樣不露出後端型別的繪圖介面。
+- 新缺口:G-64(自動寬度的 `Text` 折行,必要)、G-65、G-66。

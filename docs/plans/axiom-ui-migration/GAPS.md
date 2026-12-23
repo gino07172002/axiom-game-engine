@@ -17,6 +17,7 @@
 |---|---|---|---|
 | E0 必要(當機) | 捲軸滑塊的最小高度不可大於可捲動區的高度 | ADV 在 1280×1 到 1280×400 的每個高度都排得出來(測試 `a_window_of_any_height_lays_out`,目前 `#[ignore]`) | G-62 |
 | E1 必要 | 量文字時要帶字重,和繪製用同一個字重 | RTS 的「150」、標題、「SAVE / 存檔」都是一行 | G-58 |
+| E1b 必要(AUL 的 HUD) | `Text` 的自然寬度要包含繪製時扣掉的左右內距(或讓內距可設為 0) | 沒寫 `w` 的 `Text` 放在 `Stack` 或 `Row` 裡是一行;`pad=0` 時文字貼齊左緣 | G-64 |
 | E2 次要 | 條件比較:兩邊都是整數時以 `i64` 比較 | `9007199254740992 >= 9007199254740993` 為假 | G-56 |
 | E3 次要 | 疊放順序:底部面板在根 panel 之下;modal 頁永遠在最上層 | 根 panel 蓋得住底部面板;modal 頁之後開的頁面不蓋住它 | G-59 |
 | E4 次要 | 存讀檔列可放宿主文字、語系名稱照原樣;鍵盤焦點走得到捲動範圍外的選項並捲到它;滑桿可用鍵盤調整 | 見各條目 | G-60、G-26 |
@@ -100,3 +101,6 @@ B 組(`encode_to_view`、`prepare`、`hit_test`、`release_gpu_resources`、共�
 | G-61 | 重新排版變慢:adapter 每次 `lower` 都對每段文字建新的 cosmic-text buffer 排字(`text.rs` 的 `measure_text`),結果不快取。`e4077bd` 用估算寬度,快但不準(G-41) | 升級到 `282369f` 時量測(release,閒置,3 次):每幀重新排版的 `prepare` 0.80 ms(adv)/ 1.33–1.34 ms(axiom-town),配置 2452 / 4702 次、0.59 / 1.13 MB;`e4077bd` 是 0.05 / 0.16 ms。變慢的原因是讀碼推論,沒有 profile | 小(在 16 ms 預算內;只有內容改變、進度條閃爍或特效進行中的幀才付) | 宿主只在狀態改變時重新排版(已做) | 待 Axiom UI(建議以「文字、字型、大小、字重、寬度」為鍵快取量測結果) |
 | G-62 | 視窗很矮時 `lower` 會 panic:`lowering.rs` 的 `thumb_h … .clamp(22.0 * scale, scroll_vp.h)`,可捲動區低於 22 × 縮放時下限大於上限 | Codex M2 審查第 8 輪指出;重現(debug):ADV 1280×87(邏輯像素)panic `min > max … min = 22.0, max = 21.69`,88 以上正常。`fit_width` 且參考尺寸小的文件(縮放大)在較高的視窗也會 | 做不到(遊戲當掉;要把視窗拉到很矮才會遇到) | 依使用者規則記錄後跳過,不在宿主繞。最小化(大小為 0)由宿主不排版處理。建議改成 `.clamp((22.0 * scale).min(scroll_vp.h), scroll_vp.h)` | 待 Axiom UI |
 | G-63 | `render_to_texture` 把淡出中的元件以「版面上的矩形」裁切,元件同時位移時會被切掉;而且要從目標 texture 複製,目標沒有 `COPY_SRC` 就是 wgpu 驗證錯誤 | Codex M2 審查第 8 輪指出(讀碼);把繞法拿掉時測試 `a_fading_widget_is_drawn_where_it_slides_to`、`a_hud_that_cannot_be_drawn_reports_it_instead_of_failing` 失敗 | 卡 | 宿主改用 `encode_to_view`、不給 backdrop:純透明度的圖層直接疊上去,不複製也不裁切 | 已解決(改用 `encode_to_view`;`render_to_texture` 本身未修) |
+| G-64 | AUL 的 `Text` 沒寫寬度時一定折行:版面量的是「文字寬 + 作者設的 padding」(`layout.rs` 的 `measure_node`),繪製時(`pipeline.rs`)卻固定從左右各扣 8 px,可用寬度少 16 px。這個內距也不能關掉 | M3 試做 action 外掛的 HUD(`target/ui-m3/action-axiom.png` 第一版):血條上的「HP 100/100」折成「HP」「100/100」,狀態列文字比進度條多縮 8 px | 卡(`Column` 會把子項拉寬,所以看不出來;`Stack`、`Row` 會中) | 依使用者規則記錄。血條的寬度本來就固定,標籤寫明寬度;縮排的 8 px 接受差異。建議量測時加上同樣的 16 px,或改用 `padding` 屬性(預設 8) | 待 Axiom UI |
+| G-65 | `Button` 的寬度用「字數 × 字級 × 0.62 + 28」估算,不用真字型量測 | 同上:「attack [MouseLeft]」的按鈕比文字寬很多,控制列比 egui 版寬約五成 | 小(外觀) | 接受差異。建議用 `text_measurer` 量 | 待 Axiom UI |
+| G-66 | `Progress` 的填色固定是漸層(往右變亮),不能指定純色,也沒有文字欄位 | 同上 | 小(外觀) | 接受漸層;文字用 `Stack` 疊一個 `Text` | 待 Axiom UI |

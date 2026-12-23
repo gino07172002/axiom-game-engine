@@ -1,5 +1,6 @@
 //! Native Action adapter. Input, HUD and replay use registered capability commands.
 mod combat;
+mod hud;
 mod navigation;
 
 use anyhow::{ensure, Context, Result};
@@ -826,6 +827,18 @@ impl RuntimeSystem for ActionSystem {
     fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> {
         Some(self)
     }
+    fn hud(&self) -> Option<&dyn axiom_runtime::plugin_hud::Hud> {
+        Some(self)
+    }
+}
+
+/// A button of the HUD.
+fn call(action: &str) -> Action {
+    Action::Gameplay(RuntimeCommand::Call {
+        capability: "action".into(),
+        action: action.into(),
+        args: json!({}),
+    })
 }
 
 /// Writes a controller's health into the column of the plugin that owns `core.health`.
@@ -970,11 +983,7 @@ impl axiom_runtime::legacy_hud::LegacyHud for ActionSystem {
                                         .unwrap_or(&self.buttons[name])
                                 );
                                 if ui.button(label).clicked() {
-                                    actions.push(Action::Gameplay(RuntimeCommand::Call {
-                                        capability: "action".into(),
-                                        action: name.into(),
-                                        args: json!({}),
-                                    }));
+                                    actions.push(call(name));
                                 }
                             }
                         });

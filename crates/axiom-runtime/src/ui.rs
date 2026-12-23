@@ -3,6 +3,9 @@ use egui::{Align2, Color32, RichText, Stroke, Vec2};
 const MINT: Color32 = Color32::from_rgb(102, 245, 205);
 const WHITE: Color32 = Color32::from_rgb(231, 241, 240);
 
+/// The area of the compact session buttons ([`draw_compact`]).
+pub(crate) const COMPACT_SESSION: &str = "compact_session";
+
 #[derive(Default)]
 pub struct UiState {
     /// Current logical widget targets, usable by accessibility and native UI tests.
@@ -40,6 +43,8 @@ pub struct UiState {
     pub layout: crate::bound_ui::UiLayout,
     /// The `ui.document` HUD is drawn by Axiom UI (`content_hud`, plan M2), not by egui.
     pub content_hud: bool,
+    /// Systems with a `plugin_hud::Hud` have it drawn by Axiom UI (plan M3), not by egui.
+    pub plugin_hud: bool,
     /// Window pixels egui's chrome took at the top of the window in the last frame drawn with
     /// `content_hud` (the Axiom UI HUD is laid out below them). Not egui points: egui's zoom
     /// (Ctrl +) changes those, and the Axiom UI HUD does not follow it.
@@ -209,7 +214,7 @@ fn draw_compact(
     ui: &mut UiState,
 ) -> Vec<Action> {
     let mut actions = vec![];
-    egui::Area::new(egui::Id::new("compact_session"))
+    egui::Area::new(egui::Id::new(COMPACT_SESSION))
         .anchor(Align2::RIGHT_TOP, [-10.0, 10.0])
         .order(egui::Order::Foreground)
         .show(ctx, |p| {

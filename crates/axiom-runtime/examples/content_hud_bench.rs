@@ -15,6 +15,7 @@
 use axiom_core::ContentPackage;
 use axiom_official::installed_registry;
 use axiom_runtime::content_hud::{ContentHud, HudInput};
+use axiom_runtime::plugin_hud::{HudView, PluginHuds};
 use axiom_runtime::{ui::UiState, ActionMap, WorldRuntime};
 use egui::{Pos2, Rect, Vec2};
 use serde_json::{json, Value};
@@ -167,6 +168,41 @@ fn scene(content: &str, gpu: Option<&(wgpu::Device, wgpu::Queue, wgpu::Texture)>
     })
 }
 
+/// The same stages for a system's HUD (plan M3): `content/action`, whose HUD Axiom UI draws from
+/// an AUL document. `relayout` switches between a world with a target locked and one without.
+fn plugin(gpu: Option<&(wgpu::Device, wgpu::Queue, wgpu::Texture)>) -> Value {
+    let free = runtime("action");
+    let mut locked = runtime("action");
+    locked
+        .command(&axiom_core::gameplay::RuntimeCommand::Call {
+            capability: "action".into(),
+            action: "lock".into(),
+            args: json!({}),
+        })
+        .unwrap();
+    locked.step(&ActionMap::default());
+    let view = HudView {
+        playing: true,
+        player: false,
+    };
+    let mut huds = PluginHuds::default();
+    let start = Instant::now();
+    huds.prepare(&free, view, SIZE[0], SIZE[1], 1.0).unwrap();
+    let first_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let steady = measure(|_| huds.prepare(&free, view, SIZE[0], SIZE[1], 1.0).unwrap());
+    let relayout = measure(|k| {
+        let world = if k % 2 == 0 { &locked } else { &free };
+        huds.prepare(world, view, SIZE[0], SIZE[1], 1.0).unwrap();
+    });
+    let render_cpu = gpu.map(|(device, queue, target)| {
+        measure(|_| {
+            huds.render_or_fail(device, queue, target, 1.0, 16.0);
+            assert!(!huds.failed());
+        })
+    });
+    json!({"first_prepare_ms": first_ms, "steady": steady, "relayout": relayout, "render_cpu": render_cpu})
+}
+
 fn main() {
     let gpu = gpu();
     println!(
@@ -176,6 +212,7 @@ fn main() {
             "window": SIZE, "frames": FRAMES, "gpu": gpu.is_some(),
             "adv": scene("adv", gpu.as_ref()),
             "axiom_town": scene("axiom-town", gpu.as_ref()),
+            "action_plugin": plugin(gpu.as_ref()),
         })
     );
 }

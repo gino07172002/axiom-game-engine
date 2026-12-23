@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2026-12-23 — Claude (Opus 5.6) — Codex review round 9 and M3 slice 1: action HUD (branch `engine-separation`, local only, never pushed)
+
+**Done:** round 9 (0 P0, 5 P1): fixed modifiers held before the window had focus, compact buttons clickable under a modal page, and `render_with_overlay` made `pub(crate)`; refuted: minimized redraw, and scrolled-out widgets taking clicks (the adapter never reports them; first "fixed" with clipping, removed after a test showed it did nothing). M3 slice 1: `axiom_runtime::plugin_hud` (trait `Hud`, `PluginHuds`), `RuntimeSystem::hud`, the action plugin's HUD in AUL. The egui `LegacyHud` stays beside it until M4 (editor Game tab). The user approved starting M3 before M2 closes.
+
+**Verification (debug):** gate fmt, clippy, B1–B3 exit 0, fixture 10/10, tests 1519 passed / **1 failed** / 8 ignored: `bridge::tests::a_trickling_unterminated_request_cannot_hold_the_bridge` (shutdown waited 2.0 s, limit 1.5 s wall clock, machine under gate load; `bridge.rs` not changed; run alone 4 times: passes). Mutations: 10 of 10 caught (nine in an earlier run where another test also failed for its own reason; each of the nine was caught by a different test as well). `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261223-210755-985`, no screenshot inspected). Real executable: action HUD screenshots inspected (`target/ui-m3/action-axiom.png`), 13 attacks over loopback, `action-functional` scenario ok.
+
+**Not verified:** keyboard, gamepad, right click, wheel, touch in a live window; `scripts/m3-smoke-test.ps1` (needs PowerShell 7, not installed); combat smoke. Not reviewed by Codex yet.
+
+**Next:** Axiom UI `dbfb6be` (tag `v0.10.0-m10d`, announced by the user) — scripts `target/ui-m3/up1.cjs`, `up2.cjs`; then Codex round 10, ask the user to close M2, then M3 slice 2 (a backend-free interface for world-anchored marks first).
+
+**Gotchas:** stopping `target/ui-m3/mut.cjs` leaves its current mutation in the source; run `target/ui-m3/chk.cjs` afterwards.
+
 ## 2026-12-23 — Claude (Opus 5.6) — Axiom UI upgraded to `282369f`, content HUD uses its new features (branch `engine-separation`, local only, never pushed)
 
 **Done:** pin `e4077bd` → `282369f` (tag `v0.10.0-m10c`, `default-features = false`); `content_hud.rs` rewritten onto the adapter's session bar, marks, effects, scroll, safe inset, font measuring and hit targets; the G-34/G-38 host workarounds are gone; GAPS statuses updated, its top list now holds only what is missing (E1–E5). Test helper `writer_app` removes a stale `editor-prefs.json` (Windows reused a process id, which failed the gate once).

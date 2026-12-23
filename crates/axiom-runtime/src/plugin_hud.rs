@@ -1,0 +1,590 @@
+//! HUDs of gameplay systems, drawn by Axiom UI (plan M3; replaces `legacy_hud::LegacyHud`).
+//!
+//! A system implements [`Hud`]: it gives an AUL document, writes the values the document binds
+//! once per frame, and says what each of the document's commands does. It names no UI backend:
+//! [`PluginHuds`] owns the Axiom UI sessions, lays them out, routes the mouse and draws.
+//!
+//! A press is taken when it lands on something the document draws that does not have
+//! `pointer_events=none`; the release of a taken press is taken wherever it lands, the release
+//! of any other press never is, and moves are never taken (the rule of [`crate::ui_host`]).
+
+use crate::{
+    ui::Action,
+    ui_host::{check_target, Pointer},
+    world::{RuntimeState, WorldRuntime},
+};
+use anyhow::{Context, Result};
+use axiom_ui::{wgpu, App, FontSystem, PointerButton, UiSession, UiViewport};
+use std::{borrow::Cow, cell::RefCell, fmt::Write, rc::Rc, sync::Arc};
+
+/// What a HUD may know about its host.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HudView {
+    pub playing: bool,
+    /// Shipped-game chrome: no developer hints.
+    pub player: bool,
+}
+
+/// A system's HUD. Return it from [`crate::world::RuntimeSystem::hud`].
+pub trait Hud {
+    /// The AUL document. A different text than last frame's builds the HUD anew, so keep what
+    /// changes during play in values.
+    fn document(&self) -> Cow<'_, str>;
+    /// Writes the values the document binds (`@path`). `false`: the HUD is not shown.
+    fn update(&self, state: &RuntimeState, view: &HudView, values: &mut HudValues) -> bool;
+    /// What the document's `-> command` does.
+    fn action(&self, _command: &str) -> Option<Action> {
+        None
+    }
+}
+
+/// The bound values of one HUD. Writing a value it already has changes nothing.
+pub struct HudValues<'a> {
+    session: &'a mut UiSession,
+    scratch: &'a mut String,
+}
+
+impl HudValues<'_> {
+    pub fn text(&mut self, path: &str, value: impl std::fmt::Display) {
+        self.scratch.clear();
+        // Writing to a String fails only when the value's own Display does.
+        let _ = write!(self.scratch, "{value}");
+        if self.session.state_str(path) != Some(self.scratch.as_str()) {
+            self.session.set_state(path, self.scratch.as_str());
+        }
+    }
+    pub fn number(&mut self, path: &str, value: f64) {
+        if self.session.state_f64(path) != Some(value) {
+            self.session.set_state(path, value);
+        }
+    }
+    pub fn flag(&mut self, path: &str, value: bool) {
+        if self.session.state_bool(path) != Some(value) {
+            self.session.set_state(path, value);
+        }
+    }
+}
+
+struct Entry {
+    /// The system's ID in the world's schedule.
+    system: String,
+    document: String,
+    session: UiSession,
+    /// Commands the session gave since they were last taken.
+    commands: Rc<RefCell<Vec<String>>>,
+    shown: bool,
+    /// Logical window size of the last layout.
+    size: [f32; 2],
+}
+
+/// The HUDs of the systems of one world, in schedule order (later ones are on top).
+pub struct PluginHuds {
+    /// The world the HUDs show: what a click on them belongs to.
+    pub(crate) world: u64,
+    entries: Vec<Entry>,
+    fonts: Option<Arc<FontSystem>>,
+    scratch: String,
+    scale: f32,
+    /// Last pointer position given to the sessions, in window pixels.
+    last: [f32; 2],
+    /// The HUDs have been drawn: before that nothing is visible, so no press is taken.
+    drawn: bool,
+    /// The release that comes next belongs to the HUDs (its press was taken).
+    owns_release: bool,
+    /// The system whose HUD has a press that its release would complete.
+    gesture: Option<String>,
+    failure: Option<anyhow::Error>,
+}
+
+impl Default for PluginHuds {
+    fn default() -> Self {
+        Self {
+            world: 0,
+            entries: Vec::new(),
+            fonts: None,
+            scratch: String::new(),
+            scale: 1.0,
+            last: [-1.0; 2],
+            drawn: false,
+            owns_release: false,
+            gesture: None,
+            failure: None,
+        }
+    }
+}
+
+impl PluginHuds {
+    /// Brings the HUDs up to date with `runtime` for a window of `width` × `height` physical
+    /// pixels at `scale`. A minimized window (no pixels) keeps its layout.
+    pub fn prepare(
+        &mut self,
+        runtime: &WorldRuntime,
+        view: HudView,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> Result<()> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let world = runtime.world_instance_id();
+        if world != self.world {
+            // A click under way was made on the world that is gone.
+            self.cancel();
+            self.world = world;
+        }
+        let viewport = UiViewport::full(width, height, scale);
+        self.scale = viewport.scale_factor;
+        let [w, h] = viewport.logical_size;
+        let mut count = 0;
+        for (system, hud) in runtime.huds() {
+            self.entry(count, system, hud)
+                .with_context(|| format!("HUD of {system}"))?;
+            let entry = &mut self.entries[count];
+            entry.shown = hud.update(
+                runtime.state(),
+                &view,
+                &mut HudValues {
+                    session: &mut entry.session,
+                    scratch: &mut self.scratch,
+                },
+            );
+            // Hit areas follow the values and the size at once.
+            if entry.shown && (entry.session.needs_repaint() || entry.size != [w, h]) {
+                entry.session.resolve_display_list(w, h, 0.0)?;
+                entry.size = [w, h];
+            }
+            count += 1;
+        }
+        self.entries.truncate(count);
+        let gone = |system: &String| !self.entries.iter().any(|e| e.shown && &e.system == system);
+        if self.gesture.as_ref().is_some_and(gone) {
+            self.cancel();
+        }
+        Ok(())
+    }
+
+    /// Makes entry `at` the HUD of `system` with its present document.
+    fn entry(&mut self, at: usize, system: &str, hud: &dyn Hud) -> Result<()> {
+        let document = hud.document();
+        let same = |e: &Entry| e.system == system && e.document == document;
+        if self.entries.get(at).is_some_and(same) {
+            return Ok(());
+        }
+        // The systems before this one are in place, so what is here is stale from here on.
+        self.entries.truncate(at);
+        if self.gesture.as_deref() == Some(system) {
+            self.gesture = None;
+        }
+        let fonts = self
+            .fonts
+            .get_or_insert_with(|| Arc::new(FontSystem::with_system_defaults()));
+        let commands = Rc::new(RefCell::new(Vec::new()));
+        let given = commands.clone();
+        let session = App::new()
+            .fonts(fonts.clone())
+            .load_aul(document.as_ref())
+            .command("*", move |c| given.borrow_mut().push(c.action.name.clone()))
+            .into_session()?;
+        self.entries.push(Entry {
+            system: system.to_owned(),
+            document: document.into_owned(),
+            session,
+            commands,
+            shown: false,
+            size: [0.0; 2],
+        });
+        Ok(())
+    }
+
+    /// The shown HUD under a point (window pixels), topmost first.
+    fn at(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.drawn {
+            return None;
+        }
+        let (x, y) = (x / self.scale, y / self.scale);
+        self.entries.iter().rposition(|e| {
+            e.shown
+                && e.session
+                    .hit_test(1, x, y)
+                    .is_some_and(|hit| hit.blocks_pointer)
+        })
+    }
+
+    /// Whether a HUD takes the pointer at a point (window pixels).
+    pub fn claims(&self, x: f32, y: f32) -> bool {
+        self.at(x, y).is_some()
+    }
+
+    /// Routes one event of the left button at `(x, y)` window pixels. `true`: a HUD took it, and
+    /// nothing else may see it; with it, the command it gave and the system that gives it.
+    pub fn pointer(
+        &mut self,
+        kind: Pointer,
+        x: f32,
+        y: f32,
+    ) -> Result<(bool, Option<(String, String)>)> {
+        match kind {
+            Pointer::Move => {
+                self.last = [x, y];
+                self.hover()?;
+                Ok((false, None))
+            }
+            Pointer::Down => {
+                self.cancel();
+                let at = self.at(x, y);
+                self.owns_release = at.is_some();
+                if let Some(at) = at {
+                    self.last = [x, y];
+                    self.gesture = Some(self.entries[at].system.clone());
+                    self.send(at, "pointerdown")?;
+                }
+                Ok((at.is_some(), None))
+            }
+            Pointer::Up => {
+                let taken = std::mem::take(&mut self.owns_release);
+                let system = self.gesture.take().filter(|_| taken);
+                let Some((at, system)) = system
+                    .and_then(|s| Some((self.entries.iter().position(|e| e.system == s)?, s)))
+                else {
+                    return Ok((taken, None));
+                };
+                self.last = [x, y];
+                self.send(at, "pointerup")?;
+                let command = std::mem::take(&mut *self.entries[at].commands.borrow_mut()).pop();
+                Ok((true, command.map(|c| (system, c))))
+            }
+        }
+    }
+
+    /// Only the topmost HUD under the pointer shows hover.
+    fn hover(&mut self) -> Result<()> {
+        let [x, y] = self.last;
+        let top = self.at(x, y);
+        for at in 0..self.entries.len() {
+            let pressed = self.gesture.as_ref() == Some(&self.entries[at].system);
+            if Some(at) == top || pressed {
+                self.send(at, "pointermove")?;
+            } else {
+                self.entries[at].session.pointer_event(
+                    1,
+                    "pointermove",
+                    PointerButton::Left,
+                    -1.0,
+                    -1.0,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, at: usize, kind: &str) -> Result<()> {
+        let (x, y) = (self.last[0] / self.scale, self.last[1] / self.scale);
+        self.entries[at]
+            .session
+            .pointer_event(1, kind, PointerButton::Left, x, y)?;
+        Ok(())
+    }
+
+    /// A press that went elsewhere: any gesture is cancelled and the next release is not the
+    /// HUDs'.
+    pub fn yield_press(&mut self) {
+        self.cancel();
+        self.owns_release = false;
+    }
+
+    /// Drops a press under way without running its command. Its release is still taken.
+    pub fn cancel(&mut self) {
+        if let Some(system) = self.gesture.take() {
+            if let Some(at) = self.entries.iter().position(|e| e.system == system) {
+                self.entries[at].session.cancel_pointer_on_surface(1);
+            }
+        }
+    }
+
+    /// The pointer left the window: hover ends.
+    pub fn leave(&mut self) -> Result<()> {
+        self.last = [-1.0; 2];
+        self.hover()
+    }
+
+    /// The release that comes next belongs to a HUD.
+    pub fn owns_release(&self) -> bool {
+        self.owns_release
+    }
+
+    /// Something is on screen.
+    pub fn shows(&self) -> bool {
+        self.entries.iter().any(|e| e.shown)
+    }
+
+    /// The last draw failed, and the host has not taken why yet.
+    pub fn failed(&self) -> bool {
+        self.failure.is_some()
+    }
+
+    pub fn take_failure(&mut self) -> Option<anyhow::Error> {
+        self.failure.take()
+    }
+
+    /// Draws the HUDs over `target` (a finished frame). A failure is kept for the host
+    /// ([`Self::take_failure`]) instead of ending the game. Returns the draw calls.
+    pub fn render_or_fail(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::Texture,
+        scale: f32,
+        dt_ms: f64,
+    ) -> u32 {
+        match self.render(device, queue, target, scale, dt_ms) {
+            Ok(draws) => draws,
+            Err(error) => {
+                self.failure = Some(error);
+                0
+            }
+        }
+    }
+
+    fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::Texture,
+        scale: f32,
+        dt_ms: f64,
+    ) -> Result<u32> {
+        if !self.shows() {
+            return Ok(0);
+        }
+        check_target(target)?;
+        let viewport = UiViewport::full(target.width(), target.height(), scale);
+        let view = target.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("plugin HUDs"),
+        });
+        let mut draws = 0;
+        for entry in self.entries.iter_mut().filter(|e| e.shown) {
+            draws += entry
+                .session
+                .encode_to_view(
+                    device,
+                    queue,
+                    &mut encoder,
+                    &view,
+                    None,
+                    target.format(),
+                    viewport,
+                    dt_ms,
+                    None,
+                    None,
+                )
+                .with_context(|| format!("HUD of {}", entry.system))?
+                .draw_calls;
+        }
+        queue.submit([encoder.finish()]);
+        self.drawn = true;
+        Ok(draws)
+    }
+
+    /// Tests without a GPU: treat the HUDs as drawn.
+    #[cfg(test)]
+    pub(crate) fn mark_drawn(&mut self) {
+        self.drawn = true;
+    }
+
+    /// Where a widget of `system`'s HUD is, `[x, y, w, h]` in window pixels (tests and tools).
+    pub fn rect(&self, system: &str, id: &str) -> Option<[f32; 4]> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.shown && e.system == system)?;
+        let r = entry.session.layout_rect(id)?;
+        // A hidden widget has an empty one.
+        (r.w > 0.0 && r.h > 0.0).then(|| [r.x, r.y, r.w, r.h].map(|v| v * self.scale))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::ActionMap;
+    use axiom_core::gameplay::RuntimeCommand;
+
+    const ID: &str = "action.simulate";
+
+    fn world(edit: impl FnOnce(&mut axiom_core::World)) -> WorldRuntime {
+        let registry = crate::installed_registry();
+        let mut world = axiom_core::ContentPackage::load(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/action"),
+            &registry.authoring,
+        )
+        .unwrap()
+        .world;
+        edit(&mut world);
+        let mut runtime = WorldRuntime::new(world, 1, registry).unwrap();
+        runtime.step(&ActionMap::default());
+        runtime
+    }
+
+    fn huds(runtime: &WorldRuntime, scale: f32) -> PluginHuds {
+        let mut huds = PluginHuds::default();
+        prepare(&mut huds, runtime, scale);
+        huds.mark_drawn();
+        huds
+    }
+
+    fn prepare(huds: &mut PluginHuds, runtime: &WorldRuntime, scale: f32) {
+        let [w, h] = [1280.0, 720.0].map(|v| (v * scale) as u32);
+        huds.prepare(runtime, HudView::default(), w, h, scale)
+            .unwrap();
+    }
+
+    fn centre(huds: &PluginHuds, id: &str) -> (f32, f32) {
+        let [x, y, w, h] = huds.rect(ID, id).unwrap_or_else(|| panic!("{id} laid out"));
+        (x + w / 2.0, y + h / 2.0)
+    }
+
+    fn click(huds: &mut PluginHuds, (x, y): (f32, f32)) -> Option<(String, String)> {
+        assert!(huds.pointer(Pointer::Down, x, y).unwrap().0);
+        let (taken, command) = huds.pointer(Pointer::Up, x, y).unwrap();
+        assert!(taken);
+        command
+    }
+
+    #[test]
+    fn each_button_gives_its_action_at_any_scale() {
+        let runtime = world(|_| {});
+        for scale in [1.0, 2.0] {
+            let mut huds = huds(&runtime, scale);
+            for (id, name) in [
+                ("attack", "attack"),
+                ("dodge", "dodge"),
+                ("lock_button", "lock"),
+            ] {
+                let at = centre(&huds, id);
+                let (system, command) = click(&mut huds, at).expect("a command");
+                assert_eq!(system, ID);
+                let hud = runtime.huds().find(|(id, _)| *id == system).unwrap().1;
+                match hud.action(&command) {
+                    Some(Action::Gameplay(RuntimeCommand::Call {
+                        capability, action, ..
+                    })) => assert_eq!((capability.as_str(), action.as_str()), ("action", name)),
+                    _ => panic!("{id} calls the action system"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_status_lets_presses_through_and_the_control_panel_does_not() {
+        let runtime = world(|_| {});
+        let mut huds = huds(&runtime, 1.0);
+        for id in ["status", "title", "health"] {
+            let (x, y) = centre(&huds, id);
+            assert!(!huds.claims(x, y), "{id}");
+            assert_eq!(huds.pointer(Pointer::Down, x, y).unwrap(), (false, None));
+            assert_eq!(huds.pointer(Pointer::Up, x, y).unwrap(), (false, None));
+        }
+        assert!(!huds.claims(640.0, 360.0));
+        // Beside the buttons, on the panel: taken, but nothing runs.
+        let [x, y, ..] = huds.rect(ID, "controls").unwrap();
+        assert_eq!(click(&mut huds, (x + 3.0, y + 3.0)), None);
+    }
+
+    #[test]
+    fn a_press_let_go_elsewhere_or_cancelled_runs_nothing() {
+        let runtime = world(|_| {});
+        let mut huds = huds(&runtime, 1.0);
+        let (x, y) = centre(&huds, "attack");
+        assert!(huds.pointer(Pointer::Down, x, y).unwrap().0);
+        assert_eq!(
+            huds.pointer(Pointer::Up, 640.0, 300.0).unwrap(),
+            (true, None),
+            "the release of a taken press is taken"
+        );
+        assert!(huds.pointer(Pointer::Down, x, y).unwrap().0);
+        huds.cancel();
+        assert_eq!(huds.pointer(Pointer::Up, x, y).unwrap(), (true, None));
+        assert!(huds.pointer(Pointer::Down, x, y).unwrap().0);
+        huds.yield_press();
+        assert_eq!(huds.pointer(Pointer::Up, x, y).unwrap(), (false, None));
+        // A replaced world drops the click made on the old one.
+        assert!(huds.pointer(Pointer::Down, x, y).unwrap().0);
+        prepare(&mut huds, &world(|_| {}), 1.0);
+        assert_eq!(huds.pointer(Pointer::Up, x, y).unwrap(), (true, None));
+    }
+
+    #[test]
+    fn values_follow_the_game_and_hide_what_does_not_apply() {
+        let mut runtime = world(|_| {});
+        let mut huds = huds(&runtime, 1.0);
+        let text = |huds: &PluginHuds, path: &str| {
+            let text = huds.entries[0].session.state_str(path);
+            text.unwrap().to_owned()
+        };
+        assert_eq!(text(&huds, "title"), "Ember Court");
+        assert_eq!(text(&huds, "lock"), "LOCK · free");
+        for id in ["target", "victory", "defeat", "ability"] {
+            assert!(huds.rect(ID, id).is_none(), "{id} is hidden");
+        }
+        let at = centre(&huds, "lock_button");
+        let (_, command) = click(&mut huds, at).unwrap();
+        let action = runtime.huds().next().unwrap().1.action(&command);
+        let Some(Action::Gameplay(command)) = action else {
+            panic!("a command")
+        };
+        runtime.command(&command).unwrap();
+        runtime.step(&ActionMap::default());
+        prepare(&mut huds, &runtime, 1.0);
+        assert_ne!(text(&huds, "lock"), "LOCK · free");
+        assert!(huds.rect(ID, "target").is_some(), "the target's bar shows");
+    }
+
+    #[test]
+    fn unchanged_values_lay_nothing_out_again() {
+        let runtime = world(|_| {});
+        let mut huds = huds(&runtime, 1.0);
+        let frames = huds.entries[0].session.engine.counters.total_frames;
+        prepare(&mut huds, &runtime, 1.0);
+        assert_eq!(huds.entries[0].session.engine.counters.total_frames, frames);
+    }
+
+    #[test]
+    fn a_system_that_hides_its_hud_takes_no_press() {
+        let hidden = world(|w| {
+            w.resources.get_mut("action.session").unwrap()["hud"] = serde_json::json!(false);
+        });
+        // Shown first, so there is a layout that must stop counting.
+        let mut huds = huds(&world(|_| {}), 1.0);
+        let [x, y, w, h] = huds.rect(ID, "controls").unwrap();
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        assert!(huds.claims(x, y));
+        prepare(&mut huds, &hidden, 1.0);
+        assert!(!huds.shows());
+        assert!(!huds.claims(x, y));
+        // With a ui.document of its own the content brings the buttons.
+        let own = world(|w| {
+            let doc = serde_json::json!({"locale":"en","catalogs":{"en":{}},"widgets":[]});
+            w.resources.insert("ui.document".into(), doc);
+            w.resources
+                .insert("behavior.program".into(), serde_json::json!({}));
+            w.capabilities
+                .extend(["ui", "behavior"].map(|c| (c.into(), 1)));
+            w.systems.push("behavior.execute".into());
+        });
+        prepare(&mut huds, &own, 1.0);
+        assert!(huds.shows());
+        assert_eq!(huds.rect(ID, "controls"), None);
+    }
+
+    #[test]
+    fn a_minimized_window_keeps_the_layout() {
+        let runtime = world(|_| {});
+        let mut huds = huds(&runtime, 1.0);
+        let before = huds.rect(ID, "controls");
+        huds.prepare(&runtime, HudView::default(), 0, 0, 1.0)
+            .unwrap();
+        assert_eq!(huds.rect(ID, "controls"), before);
+    }
+}

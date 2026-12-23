@@ -1137,6 +1137,11 @@ pub trait RuntimeSystem: Any + Send {
     fn legacy_hud(&self) -> Option<&dyn crate::legacy_hud::LegacyHud> {
         None
     }
+    /// The system's HUD (`plugin_hud::Hud`). Until the editor's Game view draws these (plan
+    /// M4), a system also keeps its `legacy_hud` for it; every other host draws this one.
+    fn hud(&self) -> Option<&dyn crate::plugin_hud::Hud> {
+        None
+    }
     fn pointer(&mut self, _dx: f32, _dy: f32) {}
     /// Use a middle-button drag for relative pointer input in the host.
     fn pointer_drag(&self) -> bool {
@@ -3850,11 +3855,25 @@ impl WorldRuntime {
         crate::bound_ui::layout_observation(self.state.gameplay.as_ref()?, &ui.layout)
     }
 
+    /// The HUDs of the systems that take input now, with the systems' IDs, in schedule order.
+    pub fn huds(&self) -> impl Iterator<Item = (&str, &dyn crate::plugin_hud::Hud)> {
+        self.systems.iter().filter_map(|(id, system)| {
+            let routed = self.state.contexts.as_ref().is_none_or(|c| c.routes(id));
+            system
+                .hud()
+                .filter(|_| routed)
+                .map(|hud| (id.as_str(), hud))
+        })
+    }
+
     pub fn draw_ui(&self, ctx: &egui::Context, ui: &mut UiState) -> Vec<Action> {
         let mut actions = vec![];
         let mut drawn = false;
         for (id, system) in &self.systems {
             if self.state.contexts.as_ref().is_some_and(|c| !c.routes(id)) {
+                continue;
+            }
+            if ui.plugin_hud && system.hud().is_some() {
                 continue;
             }
             if let Some(a) = system

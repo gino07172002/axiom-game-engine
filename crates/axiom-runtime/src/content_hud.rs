@@ -817,6 +817,11 @@ impl ContentHud {
         self.focus = kept.or_else(|| first().map(|t| t.key.clone()));
     }
 
+    /// A modal page is open: its scrim covers the window.
+    pub(crate) fn modal(&self) -> bool {
+        self.modal
+    }
+
     /// Takes the keyboard focus off the HUD; an open modal page keeps its own.
     pub fn blur(&mut self) {
         if !self.modal {
@@ -2634,9 +2639,17 @@ mod tests {
             }
             h.wheel(-WHEEL, 400.0, 400.0);
             low(&mut h);
+            // Choices scrolled out of the panel leave the space above it to the game.
+            let panel = h.observation().unwrap().region_rect("document").unwrap();
+            assert!(panel[1] > 20.0);
+            for y in 0..panel[1] as u32 {
+                assert!(!h.claims(400.0, y as f32), "{y}");
+            }
+            assert!(h.claims(400.0, panel[1] + 10.0));
         }
         assert_eq!(run.len(), 16, "{run:?}");
         let end = h.scroll;
+        assert!(end > 20.0);
         h.wheel(-WHEEL, 400.0, 400.0);
         low(&mut h);
         assert_eq!(h.scroll, end, "stops at the end");
