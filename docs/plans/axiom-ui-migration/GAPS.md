@@ -17,6 +17,7 @@
 |---|---|---|---|
 | F0 必要(當機) | 各元件捲軸滑塊的最小長度不可大於軌道長度(同 G-62,換成 AUL 元件) | 很矮或很窄的 `ScrollView`(例如 `h=20 scroll_bars=vertical`)、清單、表格都排得出來 | G-68 |
 | F1 次要 | 存讀檔列的按鈕,量寬度與繪製用同一個字級與左右留白 | ADV 的「SAVE / 存檔」「LOAD / 讀檔」是一行 | G-67 |
+| F2 次要 | `App`/`UiSession` 可以設定 AUL 處理式能 `emit` 哪些命令(或 `.command` 登記過的就允許) | `on press:` 裡的 `emit a` 會送到 `.command("*", …)`,不回 `permission_denied` | G-70 |
 
 ### 上游已加、引擎還沒接上的
 
@@ -102,3 +103,4 @@ B 組(`encode_to_view`、`prepare`、`hit_test`、`release_gpu_resources`、共�
 | G-67 | 存讀檔列的按鈕以 13 px 量文字、左右各留 8(`measure_session_bar`、`draw_session_bar`),卻以 14 px 繪製、可用寬度左右各扣 6(`draw_button_visual_state`)。文字寬超過約 52 邏輯像素就塞不下而折行 | 升級到 `dbfb6be` 後的截圖 `target/ui-m3/dbf/adv.png`:「SAVE / 存檔」「LOAD / 讀檔」的「檔」掉到第二行。原因是讀碼(`lowering.rs`)。上游的回歸測試只以 13 px 量,所以沒抓到 | 小(看得懂,但字被切掉一半) | 依使用者規則記錄後跳過。建議兩處共用同一組字級與留白,並測試「量到的寬度」大於等於「實際繪製那一行需要的寬度」 | 待 Axiom UI |
 | G-68 | AUL 的捲動元件太矮或太窄時 panic:`standard_widgets.rs` 的滑塊用 `.clamp(22.0, track_h)`(約 4011、4042 行)、`.clamp(24.0, h - 8.0)`(約 3045、6175 行)、`.clamp(24.0, track_w)`(約 3064 行),軌道比下限短時下限大於上限 | Codex 第 10 輪審查指出,讀碼確認(`dbfb6be`);沒有執行重現。panic 發生在排版中,宿主退回 egui 的機制接不到 | 做不到(遊戲當掉);目前沒有任何 HUD 使用捲動元件 | 依使用者規則記錄後跳過;在修好之前,外掛的 HUD 不用 `ScrollView`。建議下限改成 `(22.0).min(track)` | 待 Axiom UI |
 | G-69 | `UiSession::encode_to_view` 每次都向 `resolve_display_list` 取一份新的 `DisplayList`,畫面沒變也深層複製;沒有借用上一份的繪製 API | Codex 第 10 輪審查指出(讀碼);量測(release):action HUD 靜止時 `render` 每幀 65 次配置、12.8 KB、CPU 0.06–0.09 ms | 小 | 接受。建議 session 內部保留上一份清單,沒變就借用 | 待 Axiom UI |
+| G-70 | `UiSession`/`App` 沒有設定 `CommandPermissions` 的 API,預設清單是空的,所以 AUL 裡 `on press:` 之類的處理式寫 `emit 名稱` 一律失敗(`permission_denied`);只有 `-> 命令` 能送出 | Codex 第 13 輪審查指出,測試 `a_press_whose_handler_fails_is_still_the_huds` 確認(`dbfb6be`) | 小(目前沒有 HUD 使用) | 依使用者規則記錄後跳過;外掛的 HUD 用 `-> 命令`。建議 `App` 加上允許的命令清單,或把 `.command(..)` 登記過的名稱視為允許 | 待 Axiom UI |

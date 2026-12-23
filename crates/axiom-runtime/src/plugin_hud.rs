@@ -68,13 +68,14 @@ impl HudValues<'_> {
     }
 }
 
-/// The control that gave a command: which HUD it is on, its ID there, and whether the pointer
-/// could use it then (one that never can, such as the text on a control, is not asked again).
+/// The control that gave a command: which HUD it is on, its ID there, and where on it (0..1) the
+/// pointer could use it then (one that never can, such as the text on a control, is not asked
+/// again).
 #[derive(Clone, Default)]
 pub(crate) struct Control {
     build: u64,
     id: String,
-    usable: bool,
+    usable: Option<[f32; 2]>,
 }
 
 struct Entry {
@@ -95,6 +96,8 @@ struct Entry {
 pub struct PluginHuds {
     /// The world the HUDs show: what a click on them belongs to.
     pub(crate) world: u64,
+    /// The revision of that world they show.
+    pub(crate) rev: i64,
     entries: Vec<Entry>,
     fonts: Option<Arc<FontSystem>>,
     scratch: String,
@@ -109,19 +112,33 @@ pub struct PluginHuds {
     gesture: Option<String>,
     /// The system whose HUD has the keyboard.
     focus: Option<String>,
-    /// The control last pressed, or run with a key: what a command comes from.
+    /// The control under the press of `gesture`: what that gives is this one's.
+    pressed: Control,
+    /// The control that gave the last command.
     used: Control,
     builds: u64,
     failure: Option<anyhow::Error>,
 }
 
 impl Entry {
-    fn control(&self, id: String) -> Control {
+    /// `id`, used at `on` (0..1 of its rectangle).
+    fn control(&self, id: String, on: [f32; 2]) -> Control {
         Control {
             build: self.build,
-            usable: self.usable(&id),
+            usable: self.usable(&id, on).then_some(on),
             id,
         }
+    }
+
+    /// The control at a point of the window (logical).
+    fn control_at(&self, x: f32, y: f32) -> Control {
+        let hit = self.session.hit_test(1, x, y);
+        let id = hit.map(|hit| hit.author_id).unwrap_or_default();
+        let on = match self.session.layout_rect(&id) {
+            Some(r) if r.w > 0.0 && r.h > 0.0 => [(x - r.x) / r.w, (y - r.y) / r.h],
+            _ => [0.5; 2],
+        };
+        self.control(id, on)
     }
 
     /// `id` is laid out: a hidden widget has an empty rectangle.
@@ -130,12 +147,12 @@ impl Entry {
         rect.is_some_and(|r| r.w > 0.0 && r.h > 0.0)
     }
 
-    /// The pointer over the middle of `id` can use it.
-    fn usable(&self, id: &str) -> bool {
+    /// The pointer at `on` (0..1) of `id` can use it.
+    fn usable(&self, id: &str, on: [f32; 2]) -> bool {
         let Some(r) = self.session.layout_rect(id) else {
             return false;
         };
-        let hit = (self.session).hit_test(1, r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let hit = (self.session).hit_test(1, r.x + r.w * on[0], r.y + r.h * on[1]);
         hit.is_some_and(|hit| hit.interactive && hit.author_id == id)
     }
 }
@@ -144,6 +161,7 @@ impl Default for PluginHuds {
     fn default() -> Self {
         Self {
             world: 0,
+            rev: 0,
             entries: Vec::new(),
             fonts: None,
             scratch: String::new(),
@@ -153,6 +171,7 @@ impl Default for PluginHuds {
             owns_release: false,
             gesture: None,
             focus: None,
+            pressed: Control::default(),
             used: Control::default(),
             builds: 0,
             failure: None,
@@ -174,6 +193,7 @@ impl PluginHuds {
         if width == 0 || height == 0 {
             return Ok(());
         }
+        self.rev = runtime.rev;
         let world = runtime.world_instance_id();
         if world != self.world {
             // A click under way and the focus were made on the world that is gone.
@@ -299,10 +319,7 @@ impl PluginHuds {
                     // A press that was cancelled can have given one already (`on press`).
                     self.entries[at].commands.borrow_mut().clear();
                     // Whatever the gesture gives, on the press or the release, is this one's.
-                    let on = [x / self.scale, y / self.scale];
-                    let hit = self.entries[at].session.hit_test(1, on[0], on[1]);
-                    let id = hit.map(|hit| hit.author_id).unwrap_or_default();
-                    self.used = self.entries[at].control(id);
+                    self.pressed = self.entries[at].control_at(x / self.scale, y / self.scale);
                     self.send(at, "pointerdown")?;
                 }
                 Ok((at.is_some(), None))
@@ -316,6 +333,12 @@ impl PluginHuds {
                     return Ok((taken, None));
                 };
                 self.last = [x, y];
+                // Another HUD came up over it meanwhile: no click under that one.
+                if self.at(x, y).is_some_and(|top| top > at) {
+                    self.entries[at].session.cancel_pointer_on_surface(1);
+                    return Ok((true, None));
+                }
+                self.used = std::mem::take(&mut self.pressed);
                 self.send(at, "pointerup")?;
                 let command = self.command(at);
                 Ok((true, command.map(|c| (system, c))))
@@ -384,7 +407,8 @@ impl PluginHuds {
     pub(crate) fn allows(&self, system: &str, control: &Control) -> bool {
         let same = |e: &&Entry| e.shown && e.system == system && e.build == control.build;
         let entry = self.entries.iter().find(same);
-        entry.is_some_and(|e| e.has(&control.id) && (!control.usable || e.usable(&control.id)))
+        let usable = |e: &Entry| control.usable.is_none_or(|on| e.usable(&control.id, on));
+        entry.is_some_and(|e| e.has(&control.id) && usable(e))
     }
 
     /// A HUD has the keyboard: Enter and Space are its own.
@@ -421,7 +445,7 @@ impl PluginHuds {
                 let Some((at, control)) = on else {
                     return Ok((false, None));
                 };
-                self.used = self.entries[at].control(control);
+                self.used = self.entries[at].control(control, [0.5; 2]);
                 self.entries[at].commands.borrow_mut().clear();
                 self.press_key(at, "Enter", false)?;
                 let system = self.entries[at].system.clone();
@@ -806,7 +830,7 @@ Window #root \"\" pointer_events=none:
         assert!(!huds.allows(ID, &control), "disabled");
         // Something the pointer never could use itself has to be there only.
         let text = Control {
-            usable: false,
+            usable: None,
             ..control.clone()
         };
         assert!(huds.allows(ID, &text));
@@ -830,6 +854,106 @@ Window #root \"\" pointer_events=none:
         let (x, y) = centre(&huds, "b");
         assert_eq!(huds.pointer(Pointer::Up, x, y).unwrap().1.unwrap().1, "a");
         assert!(!huds.allows(ID, &huds.control()), "not b's");
+        set(&mut huds, true, false);
+
+        // A key on the other button while the mouse holds this one: each keeps its own.
+        assert!(huds.pointer(Pointer::Down, at.0, at.1).unwrap().0);
+        for _ in 0..2 {
+            assert!(huds.key(Nav::Tab).unwrap().0);
+        }
+        assert_eq!(huds.key(Nav::Activate).unwrap().1.unwrap().1, "b");
+        assert_eq!(huds.control().id, "b");
+        assert_eq!(
+            huds.pointer(Pointer::Up, at.0, at.1).unwrap().1.unwrap().1,
+            "a"
+        );
+        assert_eq!(huds.control().id, "a");
+
+        // Another HUD that comes up over a held button gets no click through it.
+        assert!(huds.pointer(Pointer::Down, at.0, at.1).unwrap().0);
+        huds.entry(1, "over", &Two).unwrap();
+        let over = &mut huds.entries[1];
+        over.session.set_state("on", true);
+        over.session
+            .resolve_display_list(1280.0, 720.0, 0.0)
+            .unwrap();
+        over.shown = true;
+        assert_eq!(huds.pointer(Pointer::Up, at.0, at.1).unwrap(), (true, None));
+    }
+
+    /// A button whose middle is covered is asked again where it was pressed.
+    #[test]
+    fn a_partly_covered_button_is_checked_where_it_was_pressed() {
+        struct Covered;
+        impl Hud for Covered {
+            fn document(&self) -> Cow<'_, str> {
+                "use Studio
+
+Window #root \"\" pointer_events=none:
+  Stack fill:
+    Button #a \"A\" anchor=top-left offset=20,20 w=200 h=22 pointer_events=auto disabled=@off -> a
+    Button #b \"B\" anchor=top-left offset=100,20 w=120 h=22 pointer_events=auto -> b
+"
+                .into()
+            }
+            fn update(&self, _: &RuntimeState, _: &HudView, _: &mut HudValues) -> bool {
+                true
+            }
+        }
+        let mut huds = PluginHuds::default();
+        huds.entry(0, ID, &Covered).unwrap();
+        huds.mark_drawn();
+        for off in [false, true] {
+            let entry = &mut huds.entries[0];
+            entry.session.set_state("off", off);
+            entry
+                .session
+                .resolve_display_list(1280.0, 720.0, 0.0)
+                .unwrap();
+            entry.shown = true;
+            if !off {
+                let [x, y, w, h] = huds.rect(ID, "a").unwrap();
+                let middle = huds.entries[0].control_at(x + w / 2.0, y + h / 2.0);
+                assert_eq!(middle.id, "b", "covered");
+                assert_eq!(click(&mut huds, (x + 10.0, y + h / 2.0)).unwrap().1, "a");
+            }
+            assert_eq!(huds.allows(ID, &huds.control()), !off);
+        }
+    }
+
+    /// Axiom UI refuses an authored `emit` (GAPS G-70). The press stays the HUD's all the same.
+    #[test]
+    fn a_press_whose_handler_fails_is_still_the_huds() {
+        struct Emits;
+        impl Hud for Emits {
+            fn document(&self) -> Cow<'_, str> {
+                "use Studio
+
+Window #root \"\" pointer_events=none:
+  Box #a anchor=top-left offset=20,20 w=80 h=22 pointer_events=auto:
+    on press:
+      emit a
+"
+                .into()
+            }
+            fn update(&self, _: &RuntimeState, _: &HudView, _: &mut HudValues) -> bool {
+                true
+            }
+        }
+        let mut huds = PluginHuds::default();
+        huds.entry(0, ID, &Emits).unwrap();
+        huds.mark_drawn();
+        let entry = &mut huds.entries[0];
+        entry
+            .session
+            .resolve_display_list(1280.0, 720.0, 0.0)
+            .unwrap();
+        entry.shown = true;
+        let (x, y) = centre(&huds, "a");
+        let error = huds.pointer(Pointer::Down, x, y).unwrap_err();
+        assert!(format!("{error:#}").contains("not permitted"), "{error:#}");
+        assert!(huds.owns_release());
+        assert_eq!(huds.pointer(Pointer::Up, x, y).unwrap(), (true, None));
     }
 
     /// With two HUDs Tab goes from the last button of one to the first of the other, and

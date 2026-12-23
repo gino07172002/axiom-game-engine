@@ -139,7 +139,8 @@ struct App {
     /// under the content HUD, and the actions of clicks on them since the last frame, each with
     /// the world it was made in and the system it is for.
     plugin_huds: Option<crate::plugin_hud::PluginHuds>,
-    plugin_actions: std::collections::VecDeque<(u64, crate::plugin_hud::Control, String, String)>,
+    plugin_actions:
+        std::collections::VecDeque<((u64, i64), crate::plugin_hud::Control, String, String)>,
     /// Clicks on the content HUD since the last frame, run with the frame's egui actions.
     /// They run one per frame ([`Self::take_hud_action`]), each with the world
     /// and the content (the HUD's generation) it was made in and the key of its target.
@@ -1185,6 +1186,11 @@ impl App {
         }
         // The plugins' HUDs are under the content HUD.
         if let Some(huds) = &mut self.plugin_huds {
+            let owned = huds.owns_release();
+            let covered = |hud: &crate::content_hud::ContentHud| hud.claims(x, y);
+            if kind == Pointer::Up && self.content_hud.as_ref().is_some_and(covered) {
+                huds.cancel();
+            }
             if taken && kind == Pointer::Down {
                 huds.yield_press();
             } else if !taken {
@@ -1193,7 +1199,15 @@ impl App {
                         taken = hud_taken;
                         self.queue_plugin_action(command);
                     }
-                    Err(error) => self.ui.output.push(format!("ERROR  Axiom UI: {error:#}")),
+                    Err(error) => {
+                        // Whose it is does not change: egui gets no half of a click.
+                        taken = match kind {
+                            Pointer::Down => huds.owns_release(),
+                            Pointer::Up => owned,
+                            Pointer::Move => false,
+                        };
+                        self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+                    }
                 }
             }
         }
@@ -1215,7 +1229,7 @@ impl App {
 
     fn queue_plugin_action(&mut self, command: Option<(String, String)>) {
         if let (Some(huds), Some((system, command))) = (&self.plugin_huds, command) {
-            let made = (huds.world, huds.control(), system, command);
+            let made = ((huds.world, huds.rev), huds.control(), system, command);
             self.plugin_actions.push_back(made);
         }
     }
@@ -1247,10 +1261,11 @@ impl App {
             self.plugin_actions.clear();
             return None;
         }
-        let now = self.runtime.world_instance_id();
+        let now = (self.runtime.world_instance_id(), self.runtime.rev);
         while let Some((world, control, system, command)) = self.plugin_actions.pop_front() {
             let huds = self.plugin_huds.as_ref();
-            // Another world's system is not even asked what the command does.
+            // Another world's system, or one a reload may have started anew, is not even asked
+            // what the command does.
             if world != now || !huds.is_some_and(|huds| huds.allows(&system, &control)) {
                 continue;
             }
@@ -6030,6 +6045,30 @@ mod tests {
         assert!(button(&mut app, ElementState::Released));
         assert!(app.plugin_actions.is_empty());
 
+        // So does a page that covers it before the release, though nothing was drawn since.
+        button(&mut app, ElementState::Pressed);
+        let mut page = play_app("axiom-town");
+        page.runtime.command(&open).unwrap();
+        page.prepare_content_hud(1280, 720, 1.0).unwrap();
+        page.content_hud.as_mut().unwrap().mark_drawn();
+        let own = std::mem::replace(&mut app.content_hud, page.content_hud.take());
+        assert!(button(&mut app, ElementState::Released));
+        app.content_hud = own;
+        assert!(app.plugin_actions.is_empty());
+
+        // A click made before a reload of the same world does not run after it: the system may
+        // have started anew.
+        button(&mut app, ElementState::Pressed);
+        button(&mut app, ElementState::Released);
+        assert_eq!(app.plugin_actions.len(), 1);
+        let same = app.runtime.state().compiled.source.clone();
+        let rev = app.runtime.rev;
+        app.runtime.reconcile(same, rev + 1).unwrap();
+        assert!(app.take_plugin_action([1280, 720], 1.0).is_none());
+        button(&mut app, ElementState::Pressed);
+        button(&mut app, ElementState::Released);
+        assert!(app.take_plugin_action([1280, 720], 1.0).is_some());
+
         // A click waiting when a reload of the same world hides the HUD runs nothing.
         button(&mut app, ElementState::Pressed);
         button(&mut app, ElementState::Released);
@@ -6038,10 +6077,10 @@ mod tests {
         let shown = app.runtime.state().compiled.source.clone();
         let mut hidden = shown.clone();
         hidden.resources.get_mut("action.session").unwrap()["hud"] = serde_json::json!(false);
-        app.runtime.reconcile(hidden, 2).unwrap();
+        app.runtime.reconcile(hidden, 12).unwrap();
         assert_eq!(app.runtime.world_instance_id(), id);
         assert!(app.take_plugin_action([1280, 720], 1.0).is_none());
-        app.runtime.reconcile(shown.clone(), 3).unwrap();
+        app.runtime.reconcile(shown.clone(), 13).unwrap();
         app.prepare_plugin_huds(1280, 720, 1.0).unwrap();
 
         // Nor when it hides only the button: a document of the content's own brings its buttons.
@@ -6056,17 +6095,17 @@ mod tests {
         own.capabilities
             .extend(["ui", "behavior"].map(|c| (c.into(), 1)));
         own.systems.push("behavior.execute".into());
-        app.runtime.reconcile(own, 4).unwrap();
+        app.runtime.reconcile(own, 14).unwrap();
         assert!(app.take_plugin_action([1280, 720], 1.0).is_none());
         assert!(app.plugin_huds.as_ref().unwrap().shows());
-        app.runtime.reconcile(shown, 5).unwrap();
+        app.runtime.reconcile(shown, 15).unwrap();
         app.prepare_plugin_huds(1280, 720, 1.0).unwrap();
 
         // A click waiting when the world is replaced runs nothing.
         button(&mut app, ElementState::Pressed);
         button(&mut app, ElementState::Released);
         assert_eq!(app.plugin_actions.len(), 1);
-        app.plugin_actions[0].0 += 1;
+        app.plugin_actions[0].0 .0 += 1;
         assert!(app.take_plugin_action([1280, 720], 1.0).is_none());
 
         assert!(button(&mut app, ElementState::Pressed));

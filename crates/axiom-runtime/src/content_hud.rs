@@ -882,7 +882,7 @@ impl ContentHud {
             });
         }
         // Focus stays on its control while that can be focused, else moves to the first button of
-        // a modal page (a page of sliders only: the first of those).
+        // a modal page (a page without: its first choice, else its first slider).
         let focusables = || self.targets.iter().filter(|t| t.focusable);
         let kept = self
             .focus
@@ -890,7 +890,8 @@ impl ContentHud {
             .filter(|key| focusables().any(|t| &t.key == key));
         let slides = |t: &&Target| matches!(t.run, Some(Run::Slide { .. }));
         let first = || {
-            let first = focusables().min_by_key(|t| (slides(t), t.order));
+            let button = |t: &&Target| t.key.starts_with("button/");
+            let first = focusables().min_by_key(|t| (!button(t), slides(t), t.order));
             first.filter(|_| self.modal)
         };
         self.focus = kept.or_else(|| first().map(|t| t.key.clone()));
@@ -2709,6 +2710,40 @@ mod tests {
             .collect();
         assert!(!choices.is_empty());
         assert!(choices.iter().all(|t| t.run.is_none()));
+    }
+
+    /// A modal page opens with the focus on a button, not on a choice above it: Enter must not
+    /// choose what nobody pointed at.
+    #[test]
+    fn a_modal_page_starts_on_a_button_before_its_choices() {
+        let mut world = pack("adv").state().compiled.source.clone();
+        let doc = world.resources.get_mut("ui.document").unwrap();
+        for widget in [
+            serde_json::json!({"kind": "choices", "id": "menu_choices"}),
+            serde_json::json!({
+                "kind": "button", "id": "menu_close", "text": "title",
+                "command": {"kind": "close"},
+            }),
+        ] {
+            doc["widgets"].as_array_mut().unwrap().push(widget);
+        }
+        doc["panels"] = serde_json::json!([{
+            "id": "menu", "anchor": "center", "width": 400, "height": 400,
+            "children": ["menu_choices", "menu_close"],
+        }]);
+        doc["pages"] = serde_json::json!({"menu": {"panels": ["menu"]}});
+        let mut r = WorldRuntime::new(world, 1, crate::installed_registry()).unwrap();
+        r.step(&ActionMap::default());
+        r.command(&RuntimeCommand::Open {
+            page: "menu".into(),
+        })
+        .unwrap();
+        let mut h = hud(&r, true);
+        let choice = |t: &&Target| t.focusable && t.key.starts_with("choice/");
+        assert!(h.targets.iter().find(choice).is_some());
+        assert_eq!(h.focus.as_deref(), Some("button/menu_close"));
+        h.key(Nav::Prev, |_| None);
+        assert!(h.focus.as_ref().unwrap().starts_with("choice/"), "above it");
     }
 
     /// The document's images are lowered as textured draws with the handles the HUD uploads
