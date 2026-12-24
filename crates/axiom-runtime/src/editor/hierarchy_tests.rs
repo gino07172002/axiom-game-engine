@@ -43,6 +43,12 @@ impl Harness {
             .get(key)
             .unwrap_or_else(|| panic!("{key} not drawn; have {:?}", self.editor.rects.keys()))
     }
+    /// Clicks `label` in the menu the panel asked for.
+    fn pick(&mut self, label: &str) -> Vec<Action> {
+        let mut bars = super::bars::drive::Driver::new(&self.editor);
+        assert!(bars.open_panel_menu(&mut self.editor), "no menu");
+        bars.pick_open(&mut self.editor, label)
+    }
     /// Press and release `button` at `at` over two frames; returns the actions of both.
     fn click(&mut self, at: Pos2, button: PointerButton) -> Vec<Action> {
         let press = |pressed| Event::PointerButton {
@@ -102,9 +108,7 @@ fn context_menu_rename_commits_cjk_label() {
     // Right-click selects the row and opens the context menu.
     h.click(row, PointerButton::Secondary);
     assert_eq!(h.editor.selected.as_deref(), Some("stage/crate"));
-    h.frame(vec![]);
-    let rename = h.rect("menu:edit.rename").center();
-    assert!(h.click(rename, PointerButton::Primary).is_empty());
+    assert!(h.pick("Rename").is_empty());
     assert!(
         h.editor.renaming.is_some(),
         "Rename starts the inline editor"
@@ -281,8 +285,7 @@ fn context_menu_create_child_and_prefab_and_select_children() {
     let row = h.rect("label:stage/rack").center();
     h.click(row, PointerButton::Secondary);
     h.frame(vec![]);
-    let select = h.rect("menu:edit.select_children").center();
-    assert!(h.click(select, PointerButton::Primary).is_empty());
+    assert!(h.pick("Select Children").is_empty());
     assert_eq!(h.editor.selection(), ["stage/rack", "stage/rack/cargo"]);
     h.frame(vec![]);
     let row = h.rect("label:stage/beacon").center();
@@ -293,8 +296,7 @@ fn context_menu_create_child_and_prefab_and_select_children() {
         "right-click on an unselected row selects it"
     );
     h.frame(vec![]);
-    let prefab = h.rect("menu:object.create_prefab").center();
-    let actions = h.click(prefab, PointerButton::Primary);
+    let actions = h.pick("Create Prefab From Selection");
     assert_eq!(
         json(edits(&actions)),
         json(
@@ -389,8 +391,319 @@ fn sakura_plaza_is_a_folder_tree_of_groups() {
     let fold = h.rect("fold:env").center();
     h.click(fold, PointerButton::Primary);
     assert!(h.editor.collapsed.contains("env"));
-    h.editor.rects.clear();
     h.frame(vec![]);
     assert!(h.editor.rects.contains_key("row:env"));
     assert!(!h.editor.rects.contains_key("row:env/props"));
+}
+
+fn press(at: Pos2, button: PointerButton, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos: at,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn a_toolbar_button_and_a_menu_are_for_the_selection_they_were_opened_on() {
+    let left = PointerButton::Primary;
+    let mut h = Harness::new(lab());
+    h.editor.select(Some("stage/crate".into()));
+    h.frame(vec![]);
+    let delete = h.rect("hierarchy:edit.delete").center();
+    h.frame(vec![Event::PointerMoved(delete), press(delete, left, true)]);
+    h.editor.select(Some("stage/beacon".into()));
+    h.frame(vec![]);
+    assert!(h.frame(vec![press(delete, left, false)]).is_empty());
+    assert_eq!(edits(&h.click(delete, left)).len(), 1, "pressed anew");
+    // A right click on one of several selected objects keeps them all.
+    h.editor.extra.insert("stage/crate".into());
+    h.frame(vec![]);
+    let both = h.editor.selection();
+    let row = h.rect("label:stage/crate").center();
+    h.click(row, PointerButton::Secondary);
+    assert_eq!(h.editor.selection(), both);
+    assert_eq!(both.len(), 2);
+    h.editor.extra.clear();
+    h.frame(vec![]);
+    // The menu of a row closes when something else is selected.
+    let row = h.rect("label:stage/beacon").center();
+    h.click(row, PointerButton::Secondary);
+    let mut bars = super::bars::drive::Driver::new(&h.editor);
+    assert!(bars.open_panel_menu(&mut h.editor));
+    assert!(bars.check_panel_menu(&h.editor, &h.ctx));
+    h.editor.select(Some("stage/crate".into()));
+    h.frame(vec![]);
+    bars.frame(&h.editor);
+    assert!(!bars.check_panel_menu(&h.editor, &h.ctx));
+}
+
+#[test]
+fn rows_are_picked_by_what_they_are_and_folded_by_their_arrow() {
+    let left = PointerButton::Primary;
+    let mut h = Harness::new(lab());
+    h.frame(vec![]);
+    let crate_row = h.rect("label:stage/crate").center();
+    assert!(h.click(crate_row, left).is_empty());
+    assert_eq!(h.editor.selected.as_deref(), Some("stage/crate"));
+    // With Ctrl one more.
+    let beacon = h.rect("label:stage/beacon").center();
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let button = |pressed| Event::PointerButton {
+        pos: beacon,
+        button: left,
+        pressed,
+        modifiers: ctrl,
+    };
+    let runtime = &h.runtime;
+    for events in [
+        vec![Event::PointerMoved(beacon), button(true)],
+        vec![button(false)],
+    ] {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 760.0))),
+            events,
+            modifiers: ctrl,
+            ..Default::default()
+        };
+        let _ = h.ctx.run(input, |ctx| {
+            h.editor.draw(ctx, runtime);
+        });
+    }
+    assert_eq!(h.editor.selection(), ["stage/crate", "stage/beacon"]);
+    // The row under the pointer is another one before the button is up: nothing is picked.
+    let rack = h.rect("label:stage/rack").center();
+    h.frame(vec![Event::PointerMoved(rack), press(rack, left, true)]);
+    let first = axiom_core::ops::Order::Before("stage/floor".into());
+    let moved = axiom_core::ops::move_entity(&lab(), "stage/camera", &first).unwrap();
+    let mut world = commit(&lab(), moved);
+    world.entities.retain(|e| e.id != "stage/beacon");
+    h.editor.update(2, world, true);
+    h.frame(vec![press(rack, left, false)]);
+    assert_ne!(h.editor.selected.as_deref(), Some("stage/camera"));
+    // The arrow folds and selects nothing.
+    let mut h = Harness::new(lab());
+    h.frame(vec![]);
+    let fold = h.rect("fold:stage/rack").center();
+    h.click(fold, left);
+    assert!(h.editor.collapsed.contains("stage/rack") && h.editor.selected.is_none());
+    assert!(!h.editor.rects.contains_key("row:stage/rack/cargo"));
+    // Selecting what is in it opens it again.
+    h.editor.select(Some("stage/rack/cargo".into()));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.editor.rects.contains_key("row:stage/rack/cargo"));
+}
+
+#[test]
+fn a_drop_on_the_count_makes_a_root_and_escape_or_the_row_itself_do_nothing() {
+    let left = PointerButton::Primary;
+    let drag = |h: &mut Harness, to: Pos2, before_up: Vec<Event>| {
+        let from = h.rect("label:stage/rack/cargo").center();
+        let mut actions = h.frame(vec![Event::PointerMoved(from), press(from, left, true)]);
+        actions.extend(h.frame(vec![Event::PointerMoved(from + vec2(0.0, 9.0))]));
+        assert!(egui::DragAndDrop::has_any_payload(&h.ctx));
+        actions.extend(h.frame(vec![Event::PointerMoved(to)]));
+        actions.extend(h.frame(before_up));
+        actions.extend(h.frame(vec![press(to, left, false)]));
+        actions.extend(h.frame(vec![]));
+        assert!(!egui::DragAndDrop::has_any_payload(&h.ctx));
+        actions
+    };
+    let mut h = Harness::new(lab());
+    h.frame(vec![]);
+    let count = h.rect("hierarchy:count").left_center() + vec2(20.0, 0.0);
+    let actions = drag(&mut h, count, vec![]);
+    assert!(matches!(
+        edits(&actions).as_slice(),
+        [Edit::Core(CoreEdit::Reparent { entity, parent: None, .. })] if entity == "stage/rack/cargo"
+    ));
+    let mut h = Harness::new(lab());
+    h.frame(vec![]);
+    let own = h.rect("label:stage/rack/cargo").center();
+    assert!(drag(&mut h, own, vec![]).is_empty());
+    let escape = Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    assert!(drag(&mut h, count, vec![escape]).is_empty());
+}
+
+#[test]
+fn scenes_are_created_switched_and_deleted_from_the_menu() {
+    let left = PointerButton::Primary;
+    let mut h = Harness::new(lab());
+    h.frame(vec![]);
+    let more = |h: &mut Harness, entry: &str| {
+        let at = h.rect("hierarchy:more").center();
+        assert!(h.click(at, left).is_empty());
+        let mut actions = h.pick(entry);
+        actions.extend(h.frame(vec![]));
+        h.frame(vec![]);
+        actions
+    };
+    assert!(more(&mut h, "New scene…").is_empty());
+    let field = h.rect("hierarchy:scene_text").center();
+    h.click(field, left);
+    h.frame(vec![Event::Text("night".into())]);
+    let actions = h.key(Key::Enter, Modifiers::NONE);
+    let created = edits(&actions);
+    assert_eq!(
+        json(created.clone()),
+        json(axiom_core::ops::create_scene(&lab(), "night", true).unwrap())
+    );
+    let world = commit(&lab(), created);
+    h.editor.update(2, world.clone(), true);
+    h.editor.scene = Some("night".into());
+    h.frame(vec![]);
+    let actions = more(&mut h, "Deactivate scene night");
+    assert_eq!(
+        json(edits(&actions)),
+        json(axiom_core::ops::set_scene_active(&world, "night", false).unwrap())
+    );
+    // Deleting asks first, and only for the scene that is shown.
+    assert!(more(&mut h, "Delete scene night").is_empty());
+    let delete = h.rect("hierarchy:scene_delete").center();
+    h.editor.scene = None;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(!h.editor.rects.contains_key("hierarchy:scene_delete"));
+    h.editor.scene = Some("night".into());
+    more(&mut h, "Delete scene night");
+    let actions = h.click(delete, left);
+    assert_eq!(
+        json(edits(&actions)),
+        json(axiom_core::ops::delete_scene(&world, "night").unwrap())
+    );
+}
+
+#[test]
+fn a_rename_is_committed_by_a_click_elsewhere_and_dropped_with_its_row() {
+    let left = PointerButton::Primary;
+    let start = || {
+        let mut h = Harness::new(lab());
+        h.editor.select(Some("stage/crate".into()));
+        h.frame(vec![]);
+        h.key(Key::F2, Modifiers::NONE);
+        h.frame(vec![]);
+        h.key(Key::A, Modifiers::CTRL | Modifiers::COMMAND);
+        h.frame(vec![Event::Text("box".into())]);
+        h
+    };
+    let mut h = start();
+    let field = h.rect("rename");
+    assert!(h.rect("row:stage/crate").contains_rect(field), "{field:?}");
+    let count = h.rect("hierarchy:count").center();
+    let mut actions = h.click(count, left);
+    actions.extend(h.frame(vec![]));
+    let renamed = axiom_core::ops::rename(&lab(), "stage/crate", "box").unwrap();
+    assert_eq!(json(edits(&actions)), json(renamed));
+    // Filtered away: there is nothing to type into, and shortcuts work again.
+    let mut h = start();
+    h.editor.search = "beacon".into();
+    assert!(h.frame(vec![]).is_empty());
+    assert!(h.editor.renaming.is_none());
+}
+
+#[test]
+fn an_idle_hierarchy_is_neither_made_nor_drawn_again() {
+    let mut h = Harness::new(lab());
+    h.editor.select(Some("stage/crate".into()));
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    h.editor.panels.mark_drawn();
+    let builds = h.editor.hierarchy.builds;
+    for _ in 0..30 {
+        assert!(h.frame(vec![]).is_empty());
+    }
+    assert!(!h.editor.panels.stale("hierarchy"));
+    assert_eq!(h.editor.hierarchy.builds, builds);
+    // What it shows changed.
+    h.editor.search = "tag:none".into();
+    h.frame(vec![]);
+    assert_eq!(h.editor.hierarchy.builds, builds + 1);
+    assert!(h.editor.panels.stale("hierarchy"));
+}
+
+/// Writes `hierarchy.png` to `AXIOM_PANEL_PNG`.
+#[test]
+fn the_hierarchy_is_drawn() {
+    let mut h = Harness::new(lab());
+    h.editor.select(Some("stage/crate".into()));
+    h.editor.extra.insert("stage/beacon".into());
+    h.editor.set_view_flag(&["stage/rack".into()], false);
+    let size = [1280, 768];
+    let name = "hierarchy";
+    let Some(pixels) = super::panel::testing::picture(&mut h.editor, &h.runtime, name, size) else {
+        return;
+    };
+    let row = h.rect("row:stage/crate");
+    let count = |c: egui::Color32| {
+        let mut count = 0;
+        for y in row.top() as usize..row.bottom() as usize {
+            for x in row.left() as usize..row.right() as usize {
+                let at = (y * 1280 + x) * 4;
+                let near = |a: u8, b: u8| a.abs_diff(b) < 4;
+                let p = &pixels[at..at + 3];
+                count += usize::from(near(p[0], c.b()) && near(p[1], c.g()) && near(p[2], c.r()));
+            }
+        }
+        count
+    };
+    assert!(count(super::theme::ACCENT_SOFT) > 1000);
+    assert!(count(super::theme::ACCENT) > 100, "the edge of the first");
+}
+
+#[test]
+fn a_command_that_does_not_fit_the_toolbar_is_in_the_menu() {
+    use super::bars::BarRun;
+    let tools = [
+        "edit.duplicate",
+        "edit.delete",
+        "edit.rename",
+        "object.group",
+        "edit.frame",
+    ];
+    let mut counts = vec![];
+    for fraction in [0.1, 0.12, 0.14, 0.16, 0.3] {
+        let mut h = Harness::new(lab());
+        let hierarchy = serde_json::json!({"tabs": ["hierarchy"], "active": 0});
+        let scene = serde_json::json!({"tabs": ["scene"], "active": 0});
+        let main =
+            serde_json::json!({"split": "h", "fraction": fraction, "a": hierarchy, "b": scene});
+        let spec = serde_json::json!({"v": 1, "main": main, "windows": []});
+        h.editor.layout.dock = Some(super::layout::from_spec(&spec).unwrap().0);
+        h.editor.select(Some("stage/crate".into()));
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let count = h.rect("hierarchy:count");
+        let more = h.rect("hierarchy:more").center();
+        h.click(more, PointerButton::Primary);
+        let menu = h.editor.panel_menu.take().expect("it opened");
+        let menu = (menu.items)(&h.editor);
+        let mut fit = 0;
+        for tool in tools {
+            let button = h.editor.rects.get(&format!("hierarchy:{tool}"));
+            let listed = menu
+                .iter()
+                .any(|item| matches!(&item.run, BarRun::Command(id, _) if *id == tool));
+            assert_ne!(button.is_some(), listed, "{tool} at {fraction}");
+            if let Some(button) = button {
+                assert!(button.right() < more.x, "{tool} at {fraction}");
+                assert!(button.width() > 15.0, "{tool} at {fraction}");
+                fit += 1;
+            }
+        }
+        assert!(more.x < count.right() + 8.0, "{more} {count}");
+        counts.push(fit);
+    }
+    assert!(
+        counts.is_sorted() && counts[0] < 5 && counts[4] == 5,
+        "{counts:?}"
+    );
 }

@@ -270,7 +270,7 @@ fn demo_step_six_drag_style_effects_and_locales_match_acl() {
     h.frame(vec![]);
     assert!(h.shows("中央廣場"));
     // Nameplate preview.
-    assert!(h.shows("Lumi"), "{:?}", h.shown);
+    assert!(h.shows("露米 ♥"), "{:?}", h.shown);
     // The preview was built once per revision, not per frame.
     let builds = h.editor.ui_editor.builds;
     for _ in 0..20 {

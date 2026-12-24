@@ -264,10 +264,8 @@ impl GraphUi {
     /// None once the graph was built anew: what they were for may be gone.
     fn menu_items(&self) -> Vec<PanelItem> {
         let item = |(label, menu): &(&str, Menu)| PanelItem {
-            label: (*label).to_owned(),
-            checked: false,
             disabled: matches!(menu, Menu::Hint),
-            run: BarRun::Pick("graph", (*label).to_owned()),
+            ..PanelItem::new(*label, BarRun::Pick("graph", (*label).to_owned()))
         };
         self.menu.iter().map(item).collect()
     }
@@ -522,6 +520,12 @@ impl Editor {
         panel: &mut Panel,
         actions: &mut Vec<Action>,
     ) -> anyhow::Result<()> {
+        let subject = |graph: &GraphUi| {
+            let mut key = Key::default();
+            key.add((&graph.machine, &graph.selected, graph.builds));
+            key.finish()
+        };
+        panel.about(subject(&self.graph));
         panel.begin(ui)?;
         for action in panel.take() {
             match action.name.as_str() {
@@ -560,6 +564,7 @@ impl Editor {
         // What was picked can have changed the graph.
         self.graph_refresh();
         panel.end(ui, None, |panel| self.write_graph_bar(&mut panel.values()))?;
+        panel.drew(subject(&self.graph));
         #[cfg(test)]
         for (key, id) in [
             ("graph:view:State machine", "machine_view"),
@@ -629,10 +634,8 @@ impl Editor {
                 GraphDoc::Animator => "graph.open_controller",
             };
             let item = |now: &str, m: &String| PanelItem {
-                label: m.clone(),
                 checked: m == now,
-                disabled: false,
-                run: BarRun::Command(command, Some(m.clone())),
+                ..PanelItem::new(m, BarRun::Command(command, Some(m.clone())))
             };
             let model = e.graph.model.iter();
             model

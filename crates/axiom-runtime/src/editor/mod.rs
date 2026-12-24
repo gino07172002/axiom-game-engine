@@ -8,6 +8,7 @@ pub(crate) mod debug;
 mod form;
 pub(crate) mod game;
 mod graph;
+mod hierarchy_panel;
 mod icons;
 pub use commands::register_topics;
 pub use thumbs::validate_thumbnails_gpu;
@@ -554,6 +555,7 @@ pub(crate) struct Editor {
     scene: Option<String>,
     collapsed: BTreeSet<String>,
     new_scene: String,
+    hierarchy: hierarchy_panel::View,
     /// Dock panels (tabs, splits, floating windows) and their persisted layout.
     layout: layout::Layout,
     /// The Scene tab was drawn this frame (else the editor view is not rendered).
@@ -582,6 +584,8 @@ pub(crate) struct Editor {
     /// The panels Axiom UI draws, and the menu one of them opens over the window.
     pub(crate) panels: panel::Panels,
     pub(crate) panel_menu: Option<panel::PanelMenu>,
+    /// The panel that opened a menu last.
+    menu_of: Option<&'static str>,
     panel_pick: Option<(&'static str, String)>,
     /// This process's video memory on the render adapter (host-supplied, every 2 s).
     pub(crate) vram: Option<crate::vram::VramReading>,
@@ -775,6 +779,7 @@ impl Editor {
             scene: None,
             collapsed: BTreeSet::new(),
             new_scene: String::new(),
+            hierarchy: Default::default(),
             layout: Default::default(),
             scene_visible: true,
             status: "Ready".into(),
@@ -794,6 +799,7 @@ impl Editor {
             bar_runs: Vec::new(),
             panels: Default::default(),
             panel_menu: None,
+            menu_of: None,
             panel_pick: None,
             vram: None,
             bridge_activity: (0, None),

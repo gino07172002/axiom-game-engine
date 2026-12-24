@@ -522,10 +522,9 @@ fn right_click_menus_hand_the_selection_to_an_agent() {
     let row = h.rect("label:stage/beacon").center();
     h.click(row, PointerButton::Secondary);
     h.frame(vec![]);
-    h.click(
-        h.rect("menu:file.copy_context").center(),
-        PointerButton::Primary,
-    );
+    let mut bars = super::bars::drive::Driver::new(&h.editor);
+    assert!(bars.open_panel_menu(&mut h.editor));
+    bars.pick_open(&mut h.editor, "Copy Context for AI");
     assert_eq!(h.editor.selected.as_deref(), Some("stage/beacon"));
     assert!(
         h.editor.status.starts_with("Copied context for 1 object"),

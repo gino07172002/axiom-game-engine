@@ -253,7 +253,7 @@ fn input_map_captures_keys_flags_conflicts_and_matches_acl() {
     // Hierarchy search box, left of its filter icon); the typed text is not a binding.
     h.click("input:key:attack:button");
     assert!(h.editor.tuning.input.capture.is_some());
-    let search = h.rect("hierarchy:filter").left_center() - vec2(80.0, 0.0);
+    let search = h.rect("hierarchy:search").center();
     h.click_at(search);
     assert!(h.frame(vec![Event::Text("x".into())]).is_empty());
     assert!(h.editor.tuning.input.capture.is_none());
@@ -971,4 +971,52 @@ fn shader_check_runs_in_the_background_and_marks_the_error_line() {
         .remote_command("shader.draft", Some(&again))
         .unwrap();
     assert!(h.editor.tuning.shader.draft.ends_with("// agent 2"));
+}
+
+#[test]
+fn a_vfx_click_is_for_the_emitter_it_was_aimed_at() {
+    let start = package("effects-tour");
+    let ids = start.resources["vfx.library"]["emitters"]
+        .as_object()
+        .unwrap();
+    let ids: Vec<String> = ids.keys().take(4).cloned().collect();
+    // An earlier emitter goes before the button is up: the row moved, the emitter is the same.
+    let mut h = Harness::sized(start.clone(), "window.vfx", vec2(1700.0, 2000.0));
+    h.editor
+        .run_command_with("vfx.select", Some(&ids[3]))
+        .unwrap();
+    h.frame(vec![]);
+    let at = h.rect(&format!("vfx:emitter:{}", ids[2])).center();
+    h.frame(vec![Event::PointerMoved(at)]);
+    h.frame(vec![press(at, true)]);
+    let mut world = start.clone();
+    let library = world.resources.get_mut("vfx.library").unwrap();
+    library["emitters"].as_object_mut().unwrap().remove(&ids[0]);
+    h.editor.update(2, world, true);
+    h.frame(vec![press(at, false)]);
+    assert_eq!(h.editor.tuning.vfx.selected.as_ref(), Some(&ids[2]));
+    // Remove key was pressed for the emitter shown then.
+    let mut h = Harness::sized(start, "window.vfx", vec2(1700.0, 2000.0));
+    for id in ["fx/01-cpu", &ids[3]] {
+        h.editor.run_command_with("vfx.select", Some(id)).unwrap();
+        h.frame(vec![]);
+        for _ in 0..2 {
+            let actions = h.click("vfx:key_add");
+            h.commit(actions);
+            h.frame(vec![]);
+        }
+    }
+    let at = h.rect("vfx:key_remove").center();
+    h.frame(vec![Event::PointerMoved(at)]);
+    h.frame(vec![press(at, true)]);
+    h.editor
+        .run_command_with("vfx.select", Some("fx/01-cpu"))
+        .unwrap();
+    h.frame(vec![]);
+    assert_eq!(h.rect("vfx:key_remove").center(), at);
+    let mut actions = h.frame(vec![press(at, false)]);
+    actions.extend(h.frame(vec![]));
+    assert!(actions.is_empty(), "{} writes", actions.len());
+    let actions = h.click("vfx:key_remove");
+    h.commit(actions);
 }

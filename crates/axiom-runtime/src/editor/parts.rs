@@ -154,17 +154,13 @@ impl Editor {
             if choices.is_empty() {
                 let run = BarRun::Pick(menu, String::new());
                 return vec![PanelItem {
-                    label: "(none)".into(),
-                    checked: false,
                     disabled: true,
-                    run,
+                    ..PanelItem::new("(none)", run)
                 }];
             }
             let item = |(label, value): &(String, String)| PanelItem {
-                label: label.clone(),
                 checked: now(editor, value),
-                disabled: false,
-                run: BarRun::Pick(menu, value.clone()),
+                ..PanelItem::new(label, BarRun::Pick(menu, value.clone()))
             };
             choices.iter().map(item).collect()
         };

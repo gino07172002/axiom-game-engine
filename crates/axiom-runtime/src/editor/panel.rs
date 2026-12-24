@@ -60,6 +60,34 @@ pub(crate) struct PanelItem {
     pub checked: bool,
     pub disabled: bool,
     pub run: BarRun,
+    pub shortcut: String,
+    /// The submenu it is in; one with the entries beside it of the same name.
+    pub group: Option<&'static str>,
+    /// A line comes before it.
+    pub line: bool,
+}
+
+impl PanelItem {
+    pub(crate) fn new(label: impl Into<String>, run: BarRun) -> Self {
+        Self {
+            label: label.into(),
+            checked: false,
+            disabled: false,
+            run,
+            shortcut: String::new(),
+            group: None,
+            line: false,
+        }
+    }
+
+    /// The registry command `id` as it is now.
+    pub(crate) fn command(editor: &Editor, id: &'static str, label: &str) -> Self {
+        Self {
+            disabled: editor.command_blocked(id).is_some(),
+            shortcut: editor.shortcut_text(id),
+            ..Self::new(label, BarRun::Command(id, None))
+        }
+    }
 }
 
 /// Pictures the host gives the panels to draw. Whoever adds one keeps it as an [`Image`]: when
@@ -163,6 +191,13 @@ pub(crate) struct Panel {
     place: egui::Rect,
     /// [`SLACK`] of a bar, 0 of a panel that fills its tab.
     slack: f32,
+    /// What of it can be seen of its place.
+    seen: egui::Rect,
+    /// What its controls act on: now, in the last picture, and in the one the held button went
+    /// down on ([`Panel::about`]).
+    subject: u64,
+    drawn: u64,
+    aimed: u64,
     /// Buttons held that went down in the panel (left, right, middle).
     held: [bool; 3],
     hovered: bool,
@@ -175,6 +210,8 @@ pub(crate) struct Panel {
     /// The egui pass it was last shown in, and the layer.
     pass: u64,
     layer: egui::LayerId,
+    /// Its name in egui's focus.
+    id: egui::Id,
     /// Drawn this frame.
     shown: bool,
     /// The texture is behind the session.
@@ -228,9 +265,9 @@ impl Panels {
         }
     }
 
-    /// Whether a text field is pressed in this frame and something typed after it: that is for
-    /// the field, although it does not have the keyboard yet.
-    pub(super) fn typed_after_a_press(&self, ctx: &egui::Context) -> bool {
+    /// The event of this frame that presses a text field, if something was typed after it: that is
+    /// for the field, although it does not have the keyboard yet.
+    pub(super) fn typed_after_a_press(&self, ctx: &egui::Context) -> Option<usize> {
         let presses = presses(ctx);
         let now = ctx.cumulative_pass_nr();
         let field = |at: &Pos2| {
@@ -242,19 +279,17 @@ impl Panels {
             });
             hit.is_some_and(|hit| matches!(&*hit.kind, "Input" | "NumberInput" | "TextArea"))
         };
-        let Some(at) = presses.iter().copied().find(field) else {
-            return false;
-        };
+        let at = presses.iter().copied().find(field)?;
         ctx.input(|i| {
             let press = |e: &Event| matches!(e, Event::PointerButton { pos, pressed: true, .. } if *pos == at);
-            let after = i.events.iter().skip_while(|e| !press(e));
+            let first = i.events.iter().position(press)?;
             let typed = |e: &Event| {
                 matches!(
                     e,
                     Event::Key { pressed: true, .. } | Event::Copy | Event::Cut | Event::Paste(_)
                 )
             };
-            after.into_iter().any(typed)
+            i.events[first..].iter().any(typed).then_some(first)
         })
     }
 
@@ -282,6 +317,12 @@ impl Panels {
     pub(crate) fn shows(&self, name: &str, ctx: &egui::Context) -> bool {
         let mut panels = self.list.iter().filter(|(n, _)| *n == name);
         panels.any(|(_, panel)| panel.pass + 1 >= ctx.cumulative_pass_nr())
+    }
+
+    /// Whether the panel `name` was shown in this pass of `ctx`.
+    pub(super) fn shown_now(&self, name: &str, ctx: &egui::Context) -> bool {
+        let mut panels = self.list.iter().filter(|(n, _)| *n == name);
+        panels.any(|(_, panel)| panel.pass == ctx.cumulative_pass_nr())
     }
 
     /// Draws the panels that changed into their textures, before egui (`egui`) shows them. One
@@ -471,6 +512,10 @@ impl Panel {
             scale,
             place: egui::Rect::NOTHING,
             slack: 0.0,
+            seen: egui::Rect::NOTHING,
+            subject: 0,
+            drawn: 0,
+            aimed: 0,
             held: [false; 3],
             hovered: false,
             keys: false,
@@ -479,6 +524,7 @@ impl Panel {
             revision: 0,
             pass: 0,
             layer: egui::LayerId::background(),
+            id: egui::Id::NULL,
             shown: false,
             stale: true,
             texture: None,
@@ -572,6 +618,22 @@ impl Panel {
         self.session.set_state("panel.revision", self.revision);
     }
 
+    /// What the panel's controls act on now (a hash), if that can change without the panel; said
+    /// before [`Panel::begin`]. A control does nothing for the picture of another subject, also
+    /// when it was pressed there and let go now. [`Panel::drew`] says what the picture shows.
+    pub(crate) fn about(&mut self, subject: u64) {
+        self.subject = subject;
+        if self.pass == 0 {
+            // No picture yet.
+            self.drawn = subject;
+        }
+    }
+
+    /// Said after [`Panel::end`].
+    pub(crate) fn drew(&mut self, subject: u64) {
+        (self.subject, self.drawn) = (subject, subject);
+    }
+
     /// The commands the input gave.
     pub(crate) fn take(&mut self) -> Vec<ActionRef> {
         std::mem::take(&mut *self.given.borrow_mut())
@@ -587,6 +649,7 @@ impl Panel {
         let max = room.max.to_vec2() * scale;
         let (min, max) = (min.ceil() / scale, max.floor() / scale);
         self.place = egui::Rect::from_min_max(min.to_pos2(), max.max(min).to_pos2());
+        self.seen = self.place.intersect(ui.clip_rect());
         let pass = ui.ctx().cumulative_pass_nr();
         if std::mem::replace(&mut self.pass, pass) + 1 < pass {
             // It was hidden: whatever was held or focused then is not any more.
@@ -594,20 +657,32 @@ impl Panel {
             self.leave();
             response.surrender_focus();
         }
-        self.layer = response.layer_id;
+        (self.layer, self.id) = (response.layer_id, response.id);
         self.input(ui, &response)
     }
 
     /// Whether what happens at `at` is for the panel: it is there, and nothing over it.
-    fn owns(&self, ctx: &egui::Context, at: Pos2) -> bool {
+    pub(super) fn owns(&self, ctx: &egui::Context, at: Pos2) -> bool {
         let top = ctx.layer_id_at(at);
         let background = self.layer.order == egui::Order::Background;
-        self.place.contains(at) && top.map_or(background, |top| top == self.layer)
+        self.seen.contains(at) && top.map_or(background, |top| top == self.layer)
     }
 
     /// A mouse button is held that went down on the panel.
     pub(crate) fn holds(&self) -> bool {
         self.held != [false; 3]
+    }
+
+    /// Gives the keyboard to the control `id`, which was laid out.
+    pub(crate) fn focus(&mut self, ctx: &egui::Context, id: &str) {
+        ctx.memory_mut(|m| m.request_focus(self.id));
+        self.keys = true;
+        self.session.set_focus(1, Some(id), false);
+    }
+
+    /// The control `id` has the keyboard.
+    pub(crate) fn has_focus(&self, id: &str) -> bool {
+        self.keys && self.session.focused_id(1) == Some(id)
     }
 
     /// Ends every press without a click.
@@ -704,7 +779,13 @@ impl Panel {
                 self.session.resolve_display_list_ref(w, h, 0.0)?;
             }
             edited |= edits;
+            let before = self.given.borrow().len();
+            let release = matches!(event, Event::PointerButton { pressed: false, .. });
             self.event(ctx, response, over, event)?;
+            let aimed = if release { self.aimed } else { self.drawn };
+            if aimed != self.subject {
+                self.given.borrow_mut().truncate(before);
+            }
         }
         if self.holds() && !ctx.input(|i| i.pointer.any_down()) {
             // Released while the panel was hidden.
@@ -770,6 +851,7 @@ impl Panel {
                         return Ok(());
                     }
                     self.held[slot] = true;
+                    self.aimed = self.drawn;
                     self.pointer("pointerdown", button, Some(*pos))?;
                     // A field takes the keyboard, anything else leaves it to the shortcuts.
                     let field = self.session.is_text_input_focused(1);
@@ -779,7 +861,10 @@ impl Panel {
                         response.surrender_focus();
                     }
                     self.keys = field;
-                } else if self.held[slot] && !over && self.place.contains(*pos) {
+                } else if self.held[slot] && self.place.contains(*pos) && {
+                    let still = ctx.input(|i| i.pointer.latest_pos()) == Some(*pos);
+                    !self.owns(ctx, *pos) || (still && !over)
+                } {
                     // Something came over the panel meanwhile.
                     self.release();
                 } else if std::mem::take(&mut self.held[slot]) {
@@ -990,6 +1075,22 @@ impl Panel {
         self.texture = Some(target);
         self.stale = false;
         Ok(stats.draw_calls)
+    }
+}
+
+/// Something was taken along out of a panel: `name` beside the pointer. It is egui's until the
+/// Scene and the Inspector, which can take it, are not.
+pub(super) fn drag_ghost(ctx: &egui::Context, name: &str) {
+    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    if let Some(at) = ctx.pointer_latest_pos() {
+        let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("panel_drag_ghost"));
+        ctx.layer_painter(layer).text(
+            at + egui::vec2(14.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            name,
+            egui::FontId::proportional(13.0),
+            theme::ACCENT,
+        );
     }
 }
 

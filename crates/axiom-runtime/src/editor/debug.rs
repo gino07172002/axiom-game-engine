@@ -1405,11 +1405,13 @@ impl Editor {
                     let items = |editor: &Editor| {
                         let all = std::iter::once(("all", None));
                         let named = Source::ALL.into_iter().map(|s| (s.name(), Some(s)));
-                        let item = |(name, value): (&str, _)| PanelItem {
-                            label: name.to_owned(),
-                            checked: editor.debug.console.source == value,
-                            disabled: false,
-                            run: BarRun::Command("console.filter", Some(format!("source={name}"))),
+                        let item = |(name, value): (&str, _)| {
+                            let filter = Some(format!("source={name}"));
+                            let run = BarRun::Command("console.filter", filter);
+                            PanelItem {
+                                checked: editor.debug.console.source == value,
+                                ..PanelItem::new(name, run)
+                            }
                         };
                         all.chain(named).map(item).collect()
                     };

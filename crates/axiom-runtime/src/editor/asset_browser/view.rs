@@ -58,8 +58,6 @@ pub(super) struct View {
     thumb: f64,
     /// The folder the breadcrumb was made for.
     crumbs: String,
-    /// The asset the details were last written for: what their buttons are about.
-    details: Option<(AssetKind, String)>,
     /// The tile whose menu is open.
     menu: Option<(AssetKind, String)>,
 }
@@ -77,7 +75,6 @@ impl Default for View {
             rename: String::new(),
             thumb: 0.0,
             crumbs: String::new(),
-            details: None,
             menu: None,
         }
     }
@@ -359,9 +356,7 @@ impl AssetBrowser {
     /// The input of a frame, as what it asks for.
     fn input(&mut self, ui: &Ui, panel: &mut Panel, intents: &mut Vec<Intent>) {
         for action in panel.take() {
-            // Another one was selected since: the button pressed was not about it.
             let selected = self.selected.clone();
-            let selected = selected.filter(|s| self.view.details.as_ref() == Some(s));
             let of_selected = |intent: fn(AssetKind, String) -> Intent| {
                 selected.clone().map(|(kind, id)| intent(kind, id))
             };
@@ -822,6 +817,8 @@ impl Editor {
         panel: &mut Panel,
         actions: &mut Vec<Action>,
     ) -> anyhow::Result<()> {
+        let subject = |b: &AssetBrowser| id_of(b.selected.as_ref().map(|(k, id)| (k.name(), id)));
+        panel.about(subject(&self.assets));
         panel.begin(ui)?;
         self.asset_rows();
         if self.assets.thumb <= 0.0 {
@@ -870,9 +867,6 @@ impl Editor {
         });
         b.thumbs.end();
         b.view.query.clone_from(&b.query);
-        if b.view.details != b.selected {
-            b.view.details.clone_from(&b.selected);
-        }
         if let Some(new) = &b.rename {
             b.view.rename.clone_from(new);
         }
@@ -881,25 +875,13 @@ impl Editor {
         b.rows = Some(rows);
         self.assets = b;
         result?;
+        panel.drew(subject(&self.assets));
         if let Some(again) = again {
             self.asset_intent(again, actions);
             ui.ctx().request_repaint();
         }
         if let Some(drag) = egui::DragAndDrop::payload::<AssetDrag>(ui.ctx()) {
-            // It leaves the panel: the name beside the pointer is egui's until the Scene and the
-            // Inspector are not.
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            if let Some(at) = ui.ctx().pointer_latest_pos() {
-                let layer =
-                    egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("asset_drag_ghost"));
-                ui.ctx().layer_painter(layer).text(
-                    at + vec2(14.0, 0.0),
-                    egui::Align2::LEFT_CENTER,
-                    &drag.id,
-                    egui::FontId::proportional(13.0),
-                    ACCENT,
-                );
-            }
+            panel::drag_ghost(ui.ctx(), &drag.id);
         }
         Ok(())
     }
@@ -959,11 +941,10 @@ impl Editor {
                 items.into_iter().map(item).collect()
             }
         };
-        let item = |(n, (label, checked, disabled)): (usize, _)| PanelItem {
-            label,
+        let item = |(n, (label, checked, disabled)): (usize, (String, _, _))| PanelItem {
             checked,
             disabled,
-            run: BarRun::Pick(menu, n.to_string()),
+            ..PanelItem::new(label, BarRun::Pick(menu, n.to_string()))
         };
         items.into_iter().enumerate().map(item).collect()
     }

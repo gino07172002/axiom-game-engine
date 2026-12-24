@@ -310,6 +310,7 @@ impl Editor {
         model: &Model,
         intents: &mut Vec<Intent>,
     ) -> anyhow::Result<()> {
+        panel.about(self.tuning.anim.subject(model));
         panel.begin(ui)?;
         let editable = !self.previewing;
         for (menu, pick) in
@@ -345,7 +346,11 @@ impl Editor {
         };
         self.anim_choose(clips, model);
         if let Some(sound) = self.take_pick("anim_event_sound") {
-            if let Some((id, index)) = self.tuning.anim.selected.clone() {
+            let a = &mut self.tuning.anim;
+            let now = a.selected.clone().zip(a.event(model).cloned());
+            // Another event can be selected since the menu was opened.
+            if let Some(((id, index), _)) = a.menu_for.take().filter(|of| now.as_ref() == Some(of))
+            {
                 intents.push(Intent::Edit(id, AbilityEventEdit::Sound { index, sound }));
             }
         }
@@ -407,6 +412,7 @@ impl Editor {
                 panel.redraw();
             }
         })?;
+        panel.drew(self.tuning.anim.subject(model));
         #[cfg(test)]
         {
             cell.get().mark(panel.rect("strip"), &mut self.rects);
@@ -500,6 +506,7 @@ impl Editor {
                 );
             }
             "event_sound" => {
+                a.menu_for = a.selected.clone().zip(a.event(model).cloned());
                 let event = a
                     .event(model)
                     .map_or(String::new(), |(_, sound)| sound.clone());
@@ -513,6 +520,13 @@ impl Editor {
 }
 
 impl AnimUi {
+    /// What the controls act on.
+    fn subject(&self, model: &Model) -> u64 {
+        let mut key = Key::default();
+        key.add((&self.entity, &self.clip, &self.ability, &self.selected));
+        key.add(self.event(model)).finish()
+    }
+
     /// The selected event.
     fn event<'a>(&self, model: &'a Model) -> Option<&'a (u32, String)> {
         let (id, index) = self.selected.as_ref()?;

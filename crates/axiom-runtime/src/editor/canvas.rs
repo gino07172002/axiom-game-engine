@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 const CLICK_REACH: f32 = 6.0;
 /// Seconds between the two clicks of a double click (egui's `max_double_click_delay`).
 const DOUBLE_CLICK: f64 = 0.3;
+/// A button held longer (seconds) makes no click: egui's limit.
+const LONGEST_CLICK: f64 = 0.8;
 
 /// What the pointer did on a canvas. A drag keeps coming while its button is held, also outside.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -128,6 +130,8 @@ pub(crate) struct Canvas {
     gestures: Vec<Gesture>,
     press: Option<Press>,
     last_click: Option<(f64, Pos2)>,
+    /// When the button that is or was last held was first seen held.
+    since: Option<f64>,
     /// Where the pointer was last seen.
     pub pointer: Pos2,
     key: Option<u64>,
@@ -164,6 +168,11 @@ impl Canvas {
             self.cancel();
         }
         let mut gestures = std::mem::take(&mut self.gestures);
+        let long = now - *self.since.get_or_insert(now) > LONGEST_CLICK;
+        if long && matches!(gestures.first(), Some(Gesture::Click { .. })) {
+            // As in egui: held that long it is no click.
+            gestures.remove(0);
+        }
         for gesture in &mut gestures {
             if let Gesture::Click { button, at, double } = gesture {
                 let before = self.last_click.take();
@@ -236,6 +245,7 @@ impl Canvas {
                 if !self.inert && self.press.as_ref().is_none_or(|p| p.button == button) =>
             {
                 self.cancel();
+                self.since = None;
                 self.press = Some(Press {
                     button,
                     from: at,
@@ -600,6 +610,23 @@ mod tests {
             send(&mut c, "pointerup", x);
             assert_eq!(c.take(now, false), [click(x, double)], "{now}");
         }
+    }
+
+    #[test]
+    fn a_long_hold_is_neither_a_click_nor_half_of_a_double_one() {
+        let mut c = Canvas::default();
+        send(&mut c, "pointerdown", 10.0);
+        assert_eq!(c.take(1.0, true), []);
+        send(&mut c, "pointerup", 10.0);
+        assert_eq!(c.take(3.0, false), []);
+        send(&mut c, "pointerdown", 10.0);
+        send(&mut c, "pointerup", 10.0);
+        let click = Gesture::Click {
+            button: LEFT,
+            at: pos2(10.0, 10.0),
+            double: false,
+        };
+        assert_eq!(c.take(3.1, false), [click]);
     }
 
     #[test]

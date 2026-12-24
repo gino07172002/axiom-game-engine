@@ -92,6 +92,7 @@ impl Editor {
         other: bool,
         actions: &mut Vec<Action>,
     ) -> anyhow::Result<()> {
+        panel.about(Key::default().add(id).finish());
         panel.begin(ui)?;
         for action in panel.take() {
             match action.name.as_str() {
@@ -147,6 +148,7 @@ impl Editor {
                 issues.iter().enumerate().map(item).collect()
             });
         })?;
+        panel.drew(Key::default().add(id).finish());
         #[cfg(test)]
         for id in ["check", "cancel", "apply", "revert", "errors", "issue"] {
             let rect = panel.rect(id);

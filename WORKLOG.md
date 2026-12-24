@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2026-12-24 — Claude (Opus 5.6) — Line B+C merged, Codex round 19 fixes, Hierarchy in Axiom UI (branch `engine-separation`, local only, never pushed)
+
+**Done:** Graphs, Animation, tween timeline, VFX, Shader and UI Editor bars merged (`1fe4e12`). Round 19 on that range (1 P0, 8 P1) fixed; list in PLAN. The Hierarchy is an Axiom UI panel (first step of M5). For panel authors: a panel whose buttons act on a selection calls `Panel::about` before `begin` and `Panel::drew` after `end`.
+
+**Blocked:** the upgrade to Axiom UI `4f198e6` (`v0.11.0-m11b`): bound `visible`, `w`, `h` or `text` changed by `set_state` no longer lead to a new layout (G-90, row R1 in GAPS); 12 tests fail. The engine stays at `c2595a0`.
+
+**Verification (debug):** in the commit after this one.
+
+**Not verified:** all of the new panels in a live window (real mouse, keyboard, input method); performance of the new panels; the long smokes (combat, duet, m2, effects) since `37f52c4`.
+
+**Next:** Codex round 20 on `1fe4e12..`this commit. Then the Inspector (`form.rs`), which needs sliders that follow their value (G-75): waits for the Axiom UI upgrade.
+
 ## 2026-12-24 — Claude (Opus 5.6) — Line A+D merged; Codex round 18 fixes (branch `engine-separation`, local only, never pushed)
 
 **Done:** Event Trace, Profiler, Build Game and Assets are Axiom UI panels (written by a subagent, merged as `45d380b`). Round 18 on that range: 1 P0 and 7 P1 fixed, the P2 to backlog (list in PLAN). New gaps G-89, G-100 to G-102.

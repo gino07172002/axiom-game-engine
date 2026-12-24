@@ -6,8 +6,6 @@ use axiom_ui::Affine2D;
 /// Between two tiles, and between their lines.
 const TILE_GAP: f32 = 8.0;
 const LINE_GAP: f32 = 6.0;
-/// How far the pointer moves with a tile held before it drags it.
-const DRAG: f32 = 6.0;
 /// Edge of the pictures.
 const PICTURE: f32 = crate::editor::thumbs::SIZE as f32;
 

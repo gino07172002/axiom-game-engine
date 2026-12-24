@@ -733,3 +733,44 @@ fn a_shortcut_typed_right_after_the_click_is_the_fields() {
         assert!(!h.run(events).is_empty(), "{elsewhere}");
     }
 }
+
+#[test]
+fn a_release_under_a_window_is_no_click_when_the_pointer_left_it_in_the_same_frame() {
+    let mut h = Harness::new();
+    let warn = h.at("console:level:warn");
+    h.run(vec![Event::PointerMoved(warn)]);
+    h.press(warn, true);
+    h.window = Some(Rect::from_center_size(warn, vec2(200.0, 60.0)));
+    h.frame();
+    h.frame();
+    let free = h.at("console:text");
+    let left = PointerButton::Primary;
+    h.run(vec![
+        Event::PointerMoved(warn),
+        button(warn, left, false),
+        Event::PointerMoved(free),
+    ]);
+    h.window = None;
+    h.frame();
+    assert_eq!(h.editor.debug.console.levels, [true; 3]);
+}
+
+#[test]
+fn a_shortcut_before_the_click_into_a_field_is_still_one() {
+    let mut h = Harness::new();
+    h.editor.selected = Some("stage/crate".into());
+    h.frame();
+    let at = h.at("console:text");
+    let left = PointerButton::Primary;
+    let actions = h.run(vec![
+        key(Key::Delete, true),
+        key(Key::Delete, false),
+        Event::PointerMoved(at),
+        button(at, left, true),
+        button(at, left, false),
+        Event::Text("x".into()),
+        key(Key::Home, true),
+    ]);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(h.text(), "x");
+}

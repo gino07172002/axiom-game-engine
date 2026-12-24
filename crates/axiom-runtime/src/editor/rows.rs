@@ -32,6 +32,22 @@ pub(crate) enum Cell {
     Swatch(Color32),
     /// The room left: what comes after it stands at the right end.
     Space,
+    /// An icon of [`TOOL`] to click; without a tint it shows while the pointer is on the row.
+    Tool(Icon, Option<Color32>),
+}
+
+/// Edge of the icon of a [`Cell::Tool`].
+pub(crate) const TOOL: f32 = 15.0;
+
+/// How far the pointer moves with a row or a tile held before it drags it.
+const DRAG: f32 = 6.0;
+
+/// Where on a row something dragged would land.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Drop {
+    Before,
+    Into,
+    After,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +89,15 @@ pub(crate) struct Rows {
     clicks: Vec<(u64, PointerButton)>,
     /// Where in its row the last click was, from the left.
     pub clicked_x: f32,
+    /// And from the right end.
+    pub clicked_right: f32,
+    /// Rows can be dragged, also out of the list.
+    pub draggable: bool,
+    /// The row the left button holds and where it went down, until it is dragged.
+    grab: Option<(u64, [f32; 2])>,
+    drags: Vec<u64>,
+    /// Where what is dragged over the list would land.
+    mark: Option<(u64, Drop)>,
     /// Where the list was scrolled to when it was last painted: what a click is aimed at.
     painted: f32,
     /// Times rows were written (tests: not per frame).
@@ -85,7 +110,11 @@ pub(crate) struct Row {
     id: u64,
     cells: Vec<Cell>,
     selected: bool,
+    /// The one of the selected rows that commands are about first.
+    current: bool,
     tip: String,
+    /// Of `laid`, what shows only under the pointer.
+    over: Vec<DisplayCmd>,
     /// The cells laid out at the top of the window, for a left edge and a width. Measuring text
     /// is most of what a row costs, and a scrolled row keeps its texts.
     laid: Vec<DisplayCmd>,
@@ -110,6 +139,10 @@ impl Row {
     }
     pub(crate) fn select(&mut self, on: bool) -> &mut Self {
         self.selected = on;
+        self
+    }
+    pub(crate) fn current(&mut self, on: bool) -> &mut Self {
+        self.current = on;
         self
     }
 }
@@ -174,7 +207,7 @@ impl Rows {
             }
             row.cells.clear();
             row.tip.clear();
-            row.selected = false;
+            (row.selected, row.current) = (false, false);
             row.laid_for = [0.0; 2];
             row.id = at as u64;
             write(at, row);
@@ -191,21 +224,39 @@ impl Rows {
         self.clicks.drain(..)
     }
 
+    /// The IDs of the rows that were taken along since this was last asked.
+    pub(crate) fn drags(&mut self) -> std::vec::Drain<'_, u64> {
+        self.drags.drain(..)
+    }
+
+    /// The row at `y` below the top of the list as it was last painted, and how far down in the
+    /// row that is (0 to 1).
+    pub(crate) fn under(&self, y: f32) -> Option<(u64, f32)> {
+        let at = (y + self.painted) / self.height.max(1.0);
+        let row = self
+            .line(at as usize)
+            .filter(|_| y >= 0.0 && y < self.view)?;
+        Some((row.id, at.fract()))
+    }
+
+    /// Shows where what is dragged would land. `true`: that changed.
+    pub(crate) fn mark(&mut self, mark: Option<(u64, Drop)>) -> bool {
+        std::mem::replace(&mut self.mark, mark) != mark
+    }
+
     /// Lets go of whatever the pointer holds.
     pub(crate) fn release(&mut self) {
+        self.grab = None;
         self.drag = None;
         self.pressed = [None; 3];
     }
 
     /// Scrolls so that `row` is on screen.
-    // For the lists the next panels bring (plan M5 to M9).
-    #[allow(dead_code)]
     pub(crate) fn reveal(&mut self, row: usize) {
         let top = row as f32 * self.height;
-        self.scroll_to(
-            self.scroll
-                .clamp(top + self.height - self.view, top.max(0.0)),
-        );
+        // One higher than the list shows its top.
+        let least = (top + self.height - self.view).min(top);
+        self.scroll_to(self.scroll.clamp(least, top));
     }
 
     fn scroll_to(&mut self, to: f32) -> bool {
@@ -215,7 +266,6 @@ impl Rows {
     }
 
     /// The place of `row` in a list at `rect`, if it is on screen.
-    #[cfg(test)]
     pub(crate) fn place(&self, rect: Rect, row: usize) -> Option<Rect> {
         let y = rect.y + row as f32 * self.height - self.scroll;
         self.key
@@ -272,6 +322,33 @@ impl RowsWidget {
 pub(super) fn color(c: Color32) -> Color {
     let [r, g, b, a] = c.to_srgba_unmultiplied();
     Color::rgba(r, g, b, a)
+}
+
+fn picture(icon: Icon, size: f32, tint: Color32, at: [f32; 2], scale: f32) -> DisplayCmd {
+    let [x, y, w, h] = texels(icon, size * scale);
+    DisplayCmd::DrawImage {
+        texture: ResourceHandle::new(super::panel::ICONS, 1),
+        src_rect: Rect::new(x, y, w, h),
+        dst_rect: Rect::new(at[0], at[1], size, size),
+        tint: color(tint),
+        nine_slice: None,
+    }
+}
+
+/// The edge of a rounded rectangle.
+fn outline(rect: Rect, radius: f32, width: f32) -> DisplayCmd {
+    let inset = width * 0.5;
+    let (w, h) = (rect.w - width, rect.h - width);
+    DisplayCmd::DrawGeometry {
+        shape: Shape::rounded_rect(rect.x + inset, rect.y + inset, w, h, radius),
+        fill: None,
+        stroke: Some(StrokeStyle {
+            color: color(super::theme::ACCENT),
+            width,
+        }),
+        shadow: None,
+        antialias: true,
+    }
 }
 
 fn block(rect: Rect, radius: f32, fill: Color32) -> DisplayCmd {
@@ -334,12 +411,19 @@ fn cell_width(m: &dyn TextMeasurer, cell: &Cell) -> f32 {
         Cell::Text(t) => wide(m, &t.text, t.size, t.mono),
         Cell::Chip(text, _) => wide(m, text, 11.0, false) + 12.0,
         Cell::Swatch(_) => 14.0,
+        Cell::Tool(..) => TOOL,
         Cell::Space => 0.0,
     }
 }
 
-/// Lays the cells of a row out in `row`.
-fn lay_out(m: &dyn TextMeasurer, scale: f32, row: Rect, cells: &[Cell], out: &mut Vec<DisplayCmd>) {
+/// Lays the cells of a row out in `row`; `over` gets what shows only under the pointer.
+fn lay_out(
+    m: &dyn TextMeasurer,
+    scale: f32,
+    row: Rect,
+    cells: &[Cell],
+    [out, over]: [&mut Vec<DisplayCmd>; 2],
+) {
     let mut x = row.x + 6.0;
     let middle = row.y + row.h * 0.5;
     for (at, cell) in cells.iter().enumerate() {
@@ -362,24 +446,32 @@ fn lay_out(m: &dyn TextMeasurer, scale: f32, row: Rect, cells: &[Cell], out: &mu
             });
         };
         let mut width = cell_width(m, cell);
-        let after = || -> f32 {
+        let after = |hidden: bool| -> f32 {
+            let counts = |c: &&Cell| hidden || !matches!(c, Cell::Tool(_, None));
             let rest = |c: &Cell| cell_width(m, c) + GAP;
-            cells[at + 1..].iter().map(rest).sum()
+            cells[at + 1..].iter().filter(counts).map(rest).sum()
         };
         match cell {
-            Cell::Icon { icon, size, tint } => out.push(DisplayCmd::DrawImage {
-                texture: ResourceHandle::new(super::panel::ICONS, 1),
-                src_rect: {
-                    let [x, y, w, h] = texels(*icon, size * scale);
-                    Rect::new(x, y, w, h)
-                },
-                dst_rect: Rect::new(x, middle - size * 0.5, *size, *size),
-                tint: color(*tint),
-                nine_slice: None,
-            }),
-            Cell::Space => width = (left - after()).max(0.0),
+            Cell::Icon { icon, size, tint } => {
+                let at = [x, middle - size * 0.5];
+                out.push(picture(*icon, *size, *tint, at, scale));
+            }
+            Cell::Tool(icon, tint) => {
+                let to = if tint.is_some() {
+                    &mut *out
+                } else {
+                    // A long text goes on under it.
+                    let back = Rect::new(x - GAP, row.y + 1.0, TOOL + GAP * 2.0, row.h - 2.0);
+                    over.push(block(back, 0.0, super::theme::CONTROL));
+                    &mut *over
+                };
+                let tint = tint.unwrap_or(super::theme::MUTED);
+                to.push(picture(*icon, TOOL, tint, [x, middle - TOOL * 0.5], scale));
+            }
+            // Back over the end of a long text for what shows only under the pointer.
+            Cell::Space => width = (left - after(true)).max((after(false) - after(true)).min(0.0)),
             Cell::Text(t) => {
-                let after = if t.cut { after() } else { 0.0 };
+                let after = if t.cut { after(false) } else { 0.0 };
                 let limit = if t.width > 0.0 { t.width } else { left - after };
                 let (text, w) = cut(m, &t.text, t.size, t.mono, limit.max(24.0).min(left));
                 if t.width == 0.0 {
@@ -444,18 +536,34 @@ impl WidgetPaintProvider for RowsWidget {
         for (at, row) in (rows.first..).zip(&mut rows.lines) {
             let y = ctx.rect.y + at as f32 * rows.height - rows.scroll;
             let place = Rect::new(ctx.rect.x, y, width, rows.height);
+            let hovered = ctx.hovered && rows.hovered == Some(at);
             if row.selected {
                 children.push(block(place, 4.0, super::theme::ACCENT_SOFT));
-            } else if ctx.hovered && rows.hovered == Some(at) {
+                if row.current {
+                    children.push(outline(place, 4.0, 1.0));
+                }
+            } else if hovered {
                 children.push(block(place, 4.0, super::theme::CONTROL));
             }
             if row.laid_for != [place.x, width] {
                 row.laid_for = [place.x, width];
                 row.laid.clear();
+                row.over.clear();
                 let top = Rect::new(place.x, 0.0, width, place.h);
-                lay_out(ctx.text_measurer, scale, top, &row.cells, &mut row.laid);
+                let out = [&mut row.laid, &mut row.over];
+                lay_out(ctx.text_measurer, scale, top, &row.cells, out);
             }
             children.extend(row.laid.iter().map(|command| lowered(command, y)));
+            if hovered {
+                children.extend(row.over.iter().map(|command| lowered(command, y)));
+            }
+            let mark = rows.mark.filter(|(id, _)| *id == row.id);
+            let edge = |y: f32| Rect::new(place.x, y - 1.0, width, 2.0);
+            children.extend(mark.map(|(_, mark)| match mark {
+                Drop::Before => block(edge(y.max(ctx.rect.y + 1.0)), 0.0, super::theme::ACCENT),
+                Drop::After => block(edge(place.bottom()), 0.0, super::theme::ACCENT),
+                Drop::Into => outline(place, 2.0, 1.5),
+            }));
         }
         children.extend(rows.bar(ctx.rect));
         let r = ctx.rect;
@@ -497,10 +605,19 @@ impl WidgetPaintProvider for RowsWidget {
                     drop(rows);
                     self.on_pointer_event(ctx, "pointermove", button, x, y);
                     ctx.dirty_paint = true;
+                } else if let Some(id) = id.filter(|_| left && rows.draggable) {
+                    rows.grab = Some((id, [x, y]));
+                    // It may be dragged out of the panel.
+                    ctx.request_capture = Some(true);
                 }
                 true
             }
             "pointermove" => {
+                let far = |(_, [px, py]): &mut (u64, [f32; 2])| (x - *px).hypot(y - *py) > DRAG;
+                if let Some((id, _)) = rows.grab.take_if(far) {
+                    rows.drags.push(id);
+                    rows.pressed[0] = None;
+                }
                 if let (Some(on), Some(thumb)) = (rows.drag, rows.thumb(ctx.rect)) {
                     let room = (ctx.rect.h - thumb.h).max(1.0);
                     let to = (y - on - ctx.rect.y) / room * rows.end();
@@ -516,6 +633,10 @@ impl WidgetPaintProvider for RowsWidget {
                 false
             }
             "pointerup" => {
+                if left && rows.draggable {
+                    rows.grab = None;
+                    ctx.request_capture = Some(false);
+                }
                 if left && rows.drag.take().is_some() {
                     ctx.request_capture = Some(false);
                     ctx.dirty_paint = true;
@@ -523,6 +644,7 @@ impl WidgetPaintProvider for RowsWidget {
                     // Released on another row, or on none: no click.
                     if id == Some(row) {
                         rows.clicked_x = x - ctx.rect.x;
+                        rows.clicked_right = rows.width(ctx.rect) - rows.clicked_x;
                         rows.clicks.push((row, button));
                     }
                 }

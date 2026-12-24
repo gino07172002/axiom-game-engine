@@ -880,3 +880,93 @@ fn fields_still_at_their_default_fold_under_an_advanced_row() {
     // Editing never writes by itself.
     assert!(h.frame(vec![]).is_empty());
 }
+
+/// A door with the clips `close` and `open`, the timeline of it shown.
+fn two_clips() -> (World, Harness) {
+    let script = "create cube id=door\ntween door clip open\ntween door clip close\n\
+                  create cube id=gate\ntween gate clip open";
+    let start = acl(&lab(), script);
+    let mut h = Harness::new(start.clone());
+    h.editor.select(Some("door".into()));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    (start, h)
+}
+
+#[test]
+fn a_tween_button_is_only_for_the_clip_it_was_pressed_on() {
+    let (start, mut h) = two_clips();
+    let remove = h.rect("tween:remove_clip").center();
+    // The clip goes while the button is held: the other one stays.
+    h.frame(vec![Event::PointerMoved(remove), press(remove, true)]);
+    let gone = acl(&start, "tween door clip close remove");
+    h.editor.update(2, gone, true);
+    let mut actions = h.frame(vec![press(remove, false)]);
+    actions.extend(h.frame(vec![]));
+    assert!(actions.is_empty(), "{} writes", actions.len());
+    // In the frame of the press too.
+    let (start, mut h) = two_clips();
+    h.editor
+        .update(2, acl(&start, "tween door clip close remove"), true);
+    let actions = h.frame(vec![
+        Event::PointerMoved(remove),
+        press(remove, true),
+        press(remove, false),
+    ]);
+    assert!(actions.is_empty(), "{} writes", actions.len());
+    // A tab clicked right after it does not turn it to the other clip.
+    let (start, mut h) = two_clips();
+    let tab = h.rect("tween:clip:open").center();
+    let actions = h.frame(vec![
+        Event::PointerMoved(remove),
+        press(remove, true),
+        press(remove, false),
+        Event::PointerMoved(tab),
+        press(tab, true),
+        press(tab, false),
+    ]);
+    h.commit(actions);
+    assert_same(&h, &start, "tween door clip close remove");
+}
+
+#[test]
+fn a_revision_of_the_clip_ends_a_key_drag_and_any_other_does_not() {
+    for (other, writes) in [
+        ("tween door key close 0 add 0.01", 0),
+        ("create cube id=elsewhere", 1),
+    ] {
+        let (start, mut h) = two_clips();
+        let from = h.rect("tween:key:0:1").center();
+        h.frame(vec![Event::PointerMoved(from), press(from, true)]);
+        h.frame(vec![Event::PointerMoved(from - vec2(40.0, 0.0))]);
+        h.editor.update(2, acl(&start, other), true);
+        let to = from - vec2(60.0, 0.0);
+        let mut actions = h.frame(vec![Event::PointerMoved(to)]);
+        actions.extend(h.frame(vec![press(to, false)]));
+        assert_eq!(actions.len(), writes, "{other}");
+    }
+}
+
+#[test]
+fn a_tween_menu_is_for_the_object_and_the_clip_it_was_opened_on() {
+    for (open, entry) in [
+        ("tween:mode", "loop"),
+        ("tween:add_track", "core.transform/scale"),
+    ] {
+        for clip in [false, true] {
+            let (_, mut h) = two_clips();
+            h.click(open);
+            let mut bars = Driver::sized(&h.editor, [1400, 1300], 1.0);
+            assert!(bars.open_panel_menu(&mut h.editor));
+            if clip {
+                h.click("tween:clip:open");
+            } else {
+                h.editor.select(Some("gate".into()));
+            }
+            h.frame(vec![]);
+            let mut actions = bars.pick_open(&mut h.editor, entry);
+            actions.extend(h.frame(vec![]));
+            assert!(actions.is_empty(), "{open}, clip {clip}");
+        }
+    }
+}

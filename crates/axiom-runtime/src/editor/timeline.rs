@@ -36,6 +36,10 @@ pub(crate) struct TweenUi {
     pub live: Option<(String, f32)>,
     /// Event typed into "Play on" (not yet bound).
     pub play_on: String,
+    /// The clip a menu of the timeline was opened for.
+    pub(super) menu: Option<String>,
+    /// The world version and a hash of what the timeline shows of it.
+    pub(super) content: Option<(u64, u64)>,
 }
 
 /// A `runtime.bindings` call that plays the timeline clip when `event` fires: binding
@@ -52,7 +56,7 @@ pub(crate) struct PlayOn {
 
 /// What the Play on row shows: the events that play the timeline clip and the declared
 /// events offered for a new one.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Bindings {
     pub plays: Vec<PlayOn>,
     pub events: Vec<String>,

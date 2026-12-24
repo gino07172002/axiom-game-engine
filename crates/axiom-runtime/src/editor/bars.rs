@@ -110,6 +110,15 @@ impl Entries {
     }
 }
 
+impl Entries {
+    fn panel_entry(&mut self, item: super::panel::PanelItem) -> TypedValue {
+        let mut entry = self.entry("popup", &item.label, item.run);
+        (entry.checked, entry.disabled) = (item.checked, item.disabled);
+        entry.shortcut = item.shortcut;
+        entry.value()
+    }
+}
+
 #[derive(Default)]
 struct Entry {
     label: String,
@@ -657,10 +666,21 @@ impl Bars {
         if let Some(name) = self.open {
             if let (PANEL, Some(menu)) = (name, &self.panel_menu) {
                 self.popup.clear();
-                for item in (menu.items)(editor) {
-                    let mut entry = self.popup.entry("popup", &item.label, item.run);
-                    (entry.checked, entry.disabled) = (item.checked, item.disabled);
-                    self.popup.items.push(entry.value());
+                let mut items = (menu.items)(editor).into_iter().peekable();
+                while let Some(item) = items.next() {
+                    if item.line {
+                        self.popup.items.push(separator());
+                    }
+                    let group = item.group;
+                    let mut entries = vec![self.popup.panel_entry(item)];
+                    let Some(name) = group else {
+                        self.popup.items.append(&mut entries);
+                        continue;
+                    };
+                    while let Some(item) = items.next_if(|item| item.group == group) {
+                        entries.push(self.popup.panel_entry(item));
+                    }
+                    self.popup.items.push(submenu(name, entries));
                 }
             } else {
                 popup_entries(editor, name, &mut self.popup);

@@ -534,3 +534,51 @@ fn the_thumbnails_come_back_on_another_device() {
         assert!((card as f32) < face.area() * 0.5, "{card}");
     }
 }
+
+#[test]
+fn a_button_of_the_details_is_for_the_asset_it_was_pressed_on() {
+    let mut h = opened();
+    h.click(h.at("asset:prefab:bench"));
+    let place = h.at("assets:place");
+    h.run(vec![Event::PointerMoved(place)]);
+    h.press(place, true);
+    let other = Some("model:axiom-short");
+    h.editor.run_command_with("asset.reveal", other).unwrap();
+    h.frame();
+    h.frame();
+    assert!(h.editor.rects.contains_key("assets:place"));
+    let up = Event::PointerButton {
+        pos: h.at("assets:place"),
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    };
+    let mut actions = h.run(vec![Event::PointerMoved(place), up]);
+    actions.extend(h.run(vec![]));
+    assert!(actions.is_empty(), "{} actions", actions.len());
+}
+
+#[test]
+fn an_entry_picked_as_the_panel_is_hidden_is_not_kept_for_later() {
+    for hidden in [false, true] {
+        let mut h = opened();
+        let mut d = Driver::new(&h.editor);
+        let at = h.at(SHORT);
+        right_click(&mut h, at);
+        assert!(d.open_panel_menu(&mut h.editor));
+        // As the window does: what was clicked runs at the end of the next frame.
+        let menu = "assets_tile";
+        let run = super::bars::BarRun::Pick(menu, "3".into());
+        h.editor.bar_runs.push(run);
+        let dock = h.editor.layout.dock.clone();
+        if hidden {
+            let spec =
+                serde_json::json!({"v":1,"main":{"tabs":["console"],"active":0},"windows":[]});
+            h.editor.layout.dock = Some(super::layout::from_spec(&spec).unwrap().0);
+        }
+        h.frame();
+        h.editor.layout.dock = dock;
+        h.frame();
+        assert_eq!(h.editor.assets.rename.is_none(), hidden);
+    }
+}

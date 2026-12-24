@@ -60,12 +60,12 @@ impl Harness {
         actions.extend(self.run(vec![press(false)]).0);
         actions
     }
-    /// Opens a drop-down, lets its popup settle on screen, then clicks `item`.
+    /// Opens the menu of a panel's button, then clicks its entry `item`.
     fn pick(&mut self, menu: &str, item: &str) -> Vec<Action> {
-        let mut actions = self.click(menu);
-        self.frame();
-        actions.extend(self.click(item));
-        actions
+        assert!(self.click(menu).is_empty());
+        let mut bars = Driver::new(&self.editor);
+        assert!(bars.open_panel_menu(&mut self.editor), "no menu");
+        bars.pick_open(&mut self.editor, item)
     }
 }
 
@@ -146,7 +146,7 @@ fn hierarchy_toolbar_runs_the_same_commands_as_the_menus() {
         edits(&reference.run_command("object.group").unwrap())
     );
     // Add ▾ Cube = object.cube.
-    let via_add = edits(&h.pick("hierarchy:add", "hierarchy:add:cube"));
+    let via_add = edits(&h.pick("hierarchy:add", "Cube"));
     assert_eq!(
         via_add,
         edits(&reference.run_command("object.cube").unwrap())

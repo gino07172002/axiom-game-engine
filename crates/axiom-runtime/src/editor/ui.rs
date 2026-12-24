@@ -1,9 +1,7 @@
 use super::icons::Icon;
 use super::{theme, viewport, Action, Dock, Draft, Editor, Tool};
 use crate::world::WorldRuntime;
-use axiom_core::{
-    merge_json, scene_edit::Hierarchy, CoreEdit, Edit, Entity, Request, Transform, World,
-};
+use axiom_core::{merge_json, CoreEdit, Edit, Entity, Request, Transform, World};
 use egui::{Color32, Frame, Layout, Margin, RichText, ScrollArea, Ui};
 use serde_json::{json, Value};
 
@@ -62,7 +60,9 @@ impl Editor {
             }
         }
         self.poll_look();
-        let text_focused = super::panel::typing(ctx) || self.panels.typed_after_a_press(ctx);
+        let text_focused = super::panel::typing(ctx);
+        // From this event on the keys are a field's.
+        let typed = self.panels.typed_after_a_press(ctx);
         // While RMB is held in the scene view, WASD/QE fly the camera instead of switching
         // tools; a box selection in progress keeps Escape for itself.
         let scene_owns_keys = self.scene_input.marquee.is_some()
@@ -86,14 +86,22 @@ impl Editor {
             && !self.keys_captured(ctx)
         {
             // Every shortcut comes from the command registry (user overrides included).
-            let pressed = ctx.input(|i| self.shortcut_commands(i));
+            let pressed = ctx.input(|i| match typed {
+                None => self.shortcut_commands(i),
+                Some(end) => {
+                    let mut before = i.clone();
+                    before.events.truncate(end);
+                    self.shortcut_commands(&before)
+                }
+            });
             for id in pressed {
                 if self.command_blocked(id).is_none() {
                     self.run_into(id, &mut actions);
                 }
             }
             // egui-winit turns Ctrl+C / Ctrl+V into Copy / Paste events, not key presses.
-            let events = ctx.input(|i| i.events.clone());
+            let mut events = ctx.input(|i| i.events.clone());
+            events.truncate(typed.unwrap_or(events.len()));
             for event in events {
                 match event {
                     egui::Event::Copy if self.selected.is_some() => {
@@ -244,7 +252,15 @@ impl Editor {
         // One that no panel took: it was hidden meanwhile.
         self.panel_pick = None;
         for run in std::mem::take(&mut self.bar_runs) {
+            // Nor one of a panel that this frame hid: it can be back in the next one.
+            let shown = |panel| self.panels.shown_now(panel, ctx);
+            if matches!(run, super::bars::BarRun::Pick(..)) && !self.menu_of.is_some_and(shown) {
+                continue;
+            }
             self.run_bar(run, &mut actions);
+        }
+        if let Some(menu) = &self.panel_menu {
+            self.menu_of = Some(menu.panel);
         }
         // Not while a button is held (dragging a separator or a window would write the
         // preferences file every frame); the change is saved on release.
@@ -498,647 +514,6 @@ impl Editor {
             None => return None,
         };
         Some(Action::Restore { rev, redo })
-    }
-
-    /// Scenes: create, and (de)activate / delete the one the Hierarchy is filtered to.
-    fn scene_menu(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        ui.label(RichText::new("SCENES").small().color(MUTED));
-        ui.add(egui::TextEdit::singleline(&mut self.new_scene).hint_text("New scene ID"));
-        let exists = self
-            .world
-            .scenes
-            .iter()
-            .any(|s| s.id == self.new_scene.trim());
-        if exists {
-            ui.label(RichText::new("Scene ID already exists").color(WARNING));
-        }
-        if ui
-            .add_enabled(
-                !self.new_scene.trim().is_empty() && !exists,
-                egui::Button::new("Create scene"),
-            )
-            .clicked()
-        {
-            let id = self.new_scene.trim().to_owned();
-            actions.extend(self.scene_create(&id));
-            self.new_scene.clear();
-        }
-        let filtered_scene = self
-            .scene
-            .as_ref()
-            .and_then(|id| self.world.scenes.iter().find(|s| &s.id == id))
-            .map(|s| (s.id.clone(), s.active));
-        let Some((scene, active)) = filtered_scene else {
-            caption(ui, "Filter to a scene to (de)activate or delete it.");
-            return;
-        };
-        let title = if active {
-            "Deactivate scene"
-        } else {
-            "Activate scene"
-        };
-        if ui.button(title).clicked() {
-            actions.extend(self.scene_set_active(&scene, !active));
-        }
-        // Two clicks: Delete scene… arms, the red button deletes.
-        let armed_id = ui.make_persistent_id(("scene_delete", &scene));
-        let mut armed = ui.data(|d| d.get_temp::<bool>(armed_id).unwrap_or(false));
-        if ui.button("Delete scene…").clicked() {
-            armed = !armed;
-        }
-        if armed {
-            caption(ui, "Removes membership. Objects are kept.");
-            if ui
-                .button(RichText::new(format!("Delete scene {scene}")).color(WARNING))
-                .clicked()
-            {
-                actions.extend(self.scene_delete(&scene));
-                armed = false;
-            }
-        }
-        ui.data_mut(|d| d.insert_temp(armed_id, armed));
-    }
-
-    fn hierarchy(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let icons = self.icons;
-        let busy = self.dirty();
-        const TOOLS: [(Icon, &str); 5] = [
-            (Icon::Duplicate, "edit.duplicate"),
-            (Icon::Delete, "edit.delete"),
-            (Icon::Rename, "edit.rename"),
-            (Icon::Group, "object.group"),
-            (Icon::Frame, "edit.frame"),
-        ];
-        ui.horizontal(|ui| {
-            // Toolbar: Add ▾ and the selection commands (registry commands, same as the
-            // menus); the "…" menu on the right. In a narrow panel Add shows only its icon
-            // and the selection commands that do not fit move into "…".
-            let step = 22.0 + ui.spacing().item_spacing.x;
-            let room = ui.available_width();
-            let compact = room < 70.0 + 12.0 + step * (TOOLS.len() as f32 + 1.0);
-            let add_width = if compact { 30.0 } else { 70.0 };
-            let fit = (((room - add_width - 12.0) / step).floor() as usize)
-                .saturating_sub(1)
-                .min(TOOLS.len());
-            let add = ui
-                .add_enabled_ui(!busy, |ui| {
-                    if compact {
-                        let image = icons.image(ui.ctx(), Icon::Add, 16.0, theme::TEXT);
-                        ui.add(egui::Button::image(image).fill(theme::ACCENT_SOFT))
-                    } else {
-                        theme::icon_text_button(
-                            ui,
-                            icons,
-                            Icon::Add,
-                            "Add",
-                            Some(theme::ACCENT_SOFT),
-                            theme::TEXT,
-                        )
-                    }
-                })
-                .inner
-                .on_hover_text("Create an object");
-            self.rects.insert("hierarchy:add".into(), add.rect);
-            let id = ui.make_persistent_id("hierarchy_add");
-            let mut preset_picked = None;
-            theme::dropdown(ui, id, &add, |ui| {
-                // The Object menu's create commands (same validators; refused while busy).
-                for (preset, cmd, label, icon) in [
-                    ("empty", "object.empty", "Empty object", Icon::Entity),
-                    ("cube", "object.cube", "Cube", Icon::Mesh),
-                    ("camera", "object.camera", "Camera", Icon::Camera),
-                    (
-                        "light.directional",
-                        "object.light_directional",
-                        "Directional light",
-                        Icon::LightDirectional,
-                    ),
-                    (
-                        "light.point",
-                        "object.light_point",
-                        "Point light",
-                        Icon::LightPoint,
-                    ),
-                    (
-                        "light.spot",
-                        "object.light_spot",
-                        "Spot light",
-                        Icon::LightSpot,
-                    ),
-                    (
-                        "light.area",
-                        "object.light_area",
-                        "Area light (approximate)",
-                        Icon::LightArea,
-                    ),
-                    (
-                        "trigger.box",
-                        "object.trigger_box",
-                        "Box trigger",
-                        Icon::Trigger,
-                    ),
-                    (
-                        "trigger.sphere",
-                        "object.trigger_sphere",
-                        "Sphere trigger",
-                        Icon::Trigger,
-                    ),
-                    ("path", "object.path", "Path", Icon::Path),
-                    (
-                        "obstacle",
-                        "object.obstacle",
-                        "Obstacle (nav.blocker)",
-                        Icon::Nav,
-                    ),
-                ] {
-                    let blocked = self.command_blocked(cmd);
-                    let image = icons.image(ui.ctx(), icon, 16.0, MUTED);
-                    let r = ui
-                        .add_enabled(
-                            blocked.is_none(),
-                            egui::Button::image_and_text(image, label).frame(false),
-                        )
-                        .on_disabled_hover_text(blocked.unwrap_or_default());
-                    self.rects.insert(format!("hierarchy:add:{preset}"), r.rect);
-                    if r.clicked() {
-                        preset_picked = Some(cmd);
-                        theme::close_dropdown(ui, id);
-                    }
-                }
-            });
-            if let Some(cmd) = preset_picked {
-                self.run_into(cmd, actions);
-            }
-            theme::divider(ui);
-            for (icon, cmd) in TOOLS.into_iter().take(fit) {
-                let blocked = self.command_blocked(cmd);
-                let title = super::commands::command(cmd).map_or(cmd, |c| c.title);
-                let tip = match blocked {
-                    Some(reason) => format!("{title} · {reason}"),
-                    None => format!("{title}  {}", self.shortcut_text(cmd)),
-                };
-                let r = ui
-                    .add_enabled_ui(blocked.is_none(), |ui| {
-                        theme::icon_button_sized(ui, icons, icon, &tip, false, 22.0)
-                    })
-                    .inner;
-                self.rects.insert(format!("hierarchy:{cmd}"), r.rect);
-                if r.clicked() {
-                    self.run_into(cmd, actions);
-                }
-            }
-            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                let more =
-                    theme::icon_button_sized(ui, icons, Icon::More, "Scenes and more", false, 22.0);
-                self.rects.insert("hierarchy:more".into(), more.rect);
-                let id = ui.make_persistent_id("hierarchy_more");
-                let mut run = None;
-                theme::dropdown(ui, id, &more, |ui| {
-                    ui.add_enabled_ui(!busy, |ui| self.scene_menu(ui, actions));
-                    ui.separator();
-                    let overflow = TOOLS.iter().skip(fit).map(|(_, cmd)| *cmd);
-                    for cmd in overflow.chain([
-                        "edit.select_children",
-                        "object.create_prefab",
-                        "edit.copy",
-                        "edit.toggle_hidden",
-                        "edit.toggle_locked",
-                    ]) {
-                        let blocked = self.command_blocked(cmd);
-                        let title = super::commands::command(cmd).map_or(cmd, |c| c.title);
-                        let r = ui
-                            .add_enabled(
-                                blocked.is_none(),
-                                egui::Button::new(title).shortcut_text(self.shortcut_text(cmd)),
-                            )
-                            .on_disabled_hover_text(blocked.unwrap_or_default());
-                        if r.clicked() {
-                            run = Some(cmd);
-                            theme::close_dropdown(ui, id);
-                        }
-                    }
-                });
-                if let Some(cmd) = run {
-                    self.run_into(cmd, actions);
-                }
-            });
-        });
-        // Search + scene filter.
-        ui.horizontal(|ui| {
-            let filter_on = self.scene.is_some();
-            let width = (ui.available_width() - 40.0).max(60.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Search…  tag: has: prefab:")
-                    .desired_width(width),
-            )
-            .on_hover_text("Space-separated filters that must all match: tag:NAME, has:COMPONENT (includes prefab-inherited), prefab:ID, or text in the ID/label");
-            let tip = match &self.scene {
-                Some(scene) => format!("Scene filter: {scene}"),
-                None => "Scene filter: all scenes".to_owned(),
-            };
-            let filter = theme::icon_button(ui, icons, Icon::Filter, &tip, filter_on);
-            self.rects.insert("hierarchy:filter".into(), filter.rect);
-            let id = ui.make_persistent_id("hierarchy_filter");
-            theme::dropdown(ui, id, &filter, |ui| {
-                ui.label(RichText::new("SHOW SCENE").small().color(MUTED));
-                let mut picked = None;
-                if ui
-                    .selectable_label(self.scene.is_none(), "All scenes")
-                    .clicked()
-                {
-                    picked = Some(None);
-                }
-                for scene in &self.world.scenes {
-                    let name = if scene.active {
-                        scene.id.clone()
-                    } else {
-                        format!("{} · inactive", scene.id)
-                    };
-                    let on = self.scene.as_deref() == Some(scene.id.as_str());
-                    let r = ui.selectable_label(on, name);
-                    self.rects.insert(format!("hierarchy:scene:{}", scene.id), r.rect);
-                    if r.clicked() {
-                        picked = Some(Some(scene.id.clone()));
-                    }
-                }
-                if let Some(scene) = picked {
-                    self.scene = scene;
-                    theme::close_dropdown(ui, id);
-                }
-            });
-        });
-        ui.separator();
-        let graph = Hierarchy::new(&self.world);
-        let term = self.search.to_lowercase();
-        let filtered = self.scene.is_some() || !term.is_empty();
-        let mut rows = Vec::new();
-        if filtered {
-            rows.extend(graph.objects.iter().filter_map(|(&id, e)| {
-                let matches = self.scene.as_deref().is_none_or(|scene| {
-                    graph
-                        .memberships
-                        .get(id)
-                        .is_some_and(|s| s.contains(&scene))
-                }) && search_matches(&self.world, e, &term);
-                matches.then_some((id, 0, false))
-            }));
-        } else {
-            if self.scroll_selection {
-                let mut parent = self.selected.as_deref();
-                while let Some(id) = parent.and_then(|id| graph.parents.get(id)).copied() {
-                    self.collapsed.remove(id);
-                    parent = Some(id);
-                }
-            }
-            let mut stack = vec![];
-            if let Some(roots) = graph.children.get(&None) {
-                stack.extend(roots.iter().rev().map(|id| (*id, 0)));
-            }
-            while let Some((id, depth)) = stack.pop() {
-                let children = graph.children.get(&Some(id));
-                rows.push((id, depth, children.is_some()));
-                if let Some(children) = children.filter(|_| !self.collapsed.contains(id)) {
-                    stack.extend(children.iter().rev().map(|id| (*id, depth + 1)));
-                }
-            }
-        }
-        // The count line is also where a dragged row is dropped to become a root object.
-        let (_, root_drop) = ui.dnd_drop_zone::<String, ()>(egui::Frame::NONE, |ui| {
-            ui.horizontal(|ui| {
-                caption(ui, format!("{} objects", rows.len()));
-                let extra = self.selection().len();
-                if extra > 1 {
-                    caption(ui, format!("· {extra} selected"));
-                }
-                caption(ui, "· drop here = root");
-            })
-            .response
-            .on_hover_text(
-                "Drag a row: onto a row = child · onto its top/bottom edge = reorder · here = root",
-            );
-        });
-        let mut reparent = root_drop.map(|id| ((*id).clone(), None));
-        let modifiers = ui.input(|i| i.modifiers);
-        let pointer = ui.input(|i| i.pointer.hover_pos());
-        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
-        // Editor-view flags (own = set on this row; effective = inherited from an ancestor too).
-        let own_hidden = self.view_flags(false).cloned().unwrap_or_default();
-        let own_locked = self.view_flags(true).cloned().unwrap_or_default();
-        let hidden = self.view_flagged(false);
-        let locked = self.view_flagged(true);
-        let mut renaming = self.renaming.take();
-        // Some(None) = cancelled, Some(Some((id, text))) = commit.
-        let mut rename_done: Option<Option<(String, String)>> = None;
-        let mut picked = None;
-        let mut secondary = None;
-        let mut toggle = None;
-        let mut flag_toggle = None;
-        let mut menu_run: Option<&'static str> = None;
-        let mut reorder = None;
-        let mut rects = std::collections::HashMap::new();
-        let mut scroll = ScrollArea::vertical()
-            .id_salt("editor_objects")
-            .auto_shrink([false, false]);
-        if std::mem::take(&mut self.scroll_selection) {
-            if let Some(i) = rows
-                .iter()
-                .position(|(id, _, _)| Some(*id) == self.selected.as_deref())
-            {
-                let height = ROW_HEIGHT + ui.spacing().item_spacing.y;
-                scroll = scroll.vertical_scroll_offset(
-                    (i as f32 * height - ui.available_height() * 0.4).max(0.0),
-                );
-            }
-        }
-        // Only the visible slice of rows is laid out (virtualized), so thousands of objects
-        // cost about the same per frame as a few dozen.
-        scroll.show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
-            for (id, depth, branch) in rows[range].iter().copied() {
-                ui.push_id(id, |ui| {
-                    let selected =
-                        self.selected.as_deref() == Some(id) || self.extra.contains(id);
-                    // Row background (selection) goes under everything drawn in the row.
-                    let background = ui.painter().add(egui::Shape::Noop);
-                    let top = ui.cursor().top();
-                    let hovered = pointer.is_some_and(|p| {
-                        ui.max_rect().x_range().contains(p.x) && (top..top + ROW_HEIGHT).contains(&p.y)
-                    });
-                    let row = ui.horizontal(|ui| {
-                        ui.set_min_height(ROW_HEIGHT);
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        ui.add_space(depth.min(7) as f32 * 12.0);
-                        let entity = graph.objects[id];
-                        if branch {
-                            let collapsed = self.collapsed.contains(id);
-                            let icon = if collapsed {
-                                Icon::ChevronRight
-                            } else {
-                                Icon::ChevronDown
-                            };
-                            let r = theme::icon_button_sized(
-                                ui,
-                                icons,
-                                icon,
-                                if collapsed { "Expand" } else { "Collapse" },
-                                false,
-                                16.0,
-                            );
-                            rects.insert(format!("fold:{id}"), r.rect);
-                            if r.clicked() {
-                                toggle = Some(id.to_owned());
-                            }
-                        } else {
-                            ui.add_space(16.0);
-                        }
-                        let (mut icon, tip) = entity_icon(&self.world, entity, branch);
-                        if icon == Icon::Folder && !self.collapsed.contains(id) && !filtered {
-                            icon = Icon::FolderOpen;
-                        }
-                        let tint = if selected { theme::TEXT } else { MUTED };
-                        let (rect, r) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                        icons.paint(ui.painter(), rect, icon, tint);
-                        r.on_hover_ui(|ui| {
-                            ui.label(tip);
-                            for (text, _) in badges(&self.world, entity) {
-                                ui.label(RichText::new(badge_meaning(text)).small());
-                            }
-                        });
-                        if let Some(r) = renaming.as_mut().filter(|r| r.id == id) {
-                            let edit = ui.add(
-                                egui::TextEdit::singleline(&mut r.text)
-                                    .id(egui::Id::new(("hierarchy_rename", id)))
-                                    .margin(egui::Margin::symmetric(4, 1))
-                                    .desired_width(ui.available_width() - 4.0),
-                            );
-                            rects.insert(format!("rename:{id}"), edit.rect);
-                            if !r.focused {
-                                edit.request_focus();
-                                r.focused = true;
-                            } else if escape {
-                                rename_done = Some(None);
-                            } else if edit.lost_focus() {
-                                // Enter, Tab or clicking elsewhere commits (as in Unity/Godot).
-                                rename_done = Some(Some((id.to_owned(), r.text.clone())));
-                            }
-                            return;
-                        }
-                        let color = if hidden.contains(id) {
-                            MUTED.gamma_multiply(0.6)
-                        } else if !graph.active(id) {
-                            MUTED
-                        } else if entity.prefab.is_some() {
-                            theme::PREFAB
-                        } else {
-                            MUTED
-                        };
-                        let label = entity.label.as_deref().unwrap_or(id);
-                        // Filtered rows are flat; show the ancestor path so context isn't lost.
-                        let crumb = if filtered {
-                            let mut chain = vec![];
-                            let mut cursor = graph.parents.get(id).copied();
-                            while let Some(p) = cursor.filter(|_| chain.len() < 2) {
-                                chain.push(graph.objects[p].label.as_deref().unwrap_or(p));
-                                cursor = graph.parents.get(p).copied();
-                            }
-                            chain.reverse();
-                            chain
-                                .iter()
-                                .map(|c| format!("{} › ", truncate(c, 10)))
-                                .collect()
-                        } else {
-                            String::new()
-                        };
-                        let shown = format!("{crumb}{}", truncate(label, 24));
-                        // One widget senses click *and* drag. (egui's `dnd_drag_source` lays a
-                        // drag-only widget over the label, and egui 0.31 then routes clicks to
-                        // nobody, so rows could not be clicked or right-clicked.)
-                        let response = ui
-                            .selectable_label(selected, RichText::new(&shown).color(color))
-                            .interact(egui::Sense::click_and_drag());
-                        if response.drag_started_by(egui::PointerButton::Primary) {
-                            egui::DragAndDrop::set_payload(ui.ctx(), id.to_owned());
-                        }
-                        if response.dragged_by(egui::PointerButton::Primary) {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                            if let Some(p) = pointer {
-                                ui.ctx()
-                                    .layer_painter(egui::LayerId::new(
-                                        egui::Order::Tooltip,
-                                        egui::Id::new("hierarchy_drag_ghost"),
-                                    ))
-                                    .text(
-                                        p + egui::vec2(14.0, 0.0),
-                                        egui::Align2::LEFT_CENTER,
-                                        &shown,
-                                        egui::FontId::proportional(13.0),
-                                        ACCENT,
-                                    );
-                            }
-                        }
-                        let response = response.on_hover_text(id);
-                        rects.insert(format!("label:{id}"), response.rect);
-                        if response.clicked() {
-                            picked = Some(id.to_owned());
-                        }
-                        if response.secondary_clicked() && !selected {
-                            secondary = Some(id.to_owned());
-                        }
-                        response.context_menu(|ui| {
-                            ui.set_min_width(220.0);
-                            let mut item = |ui: &mut Ui, cmd: &'static str, title: &str| {
-                                let blocked = self.command_blocked(cmd);
-                                let r = ui
-                                    .add_enabled(
-                                        blocked.is_none(),
-                                        egui::Button::new(title)
-                                            .shortcut_text(self.shortcut_text(cmd)),
-                                    )
-                                    .on_disabled_hover_text(blocked.unwrap_or_default());
-                                rects.insert(format!("menu:{cmd}"), r.rect);
-                                if r.clicked() {
-                                    menu_run = Some(cmd);
-                                    ui.close_menu();
-                                }
-                            };
-                            ui.menu_button("Create Child", |ui| {
-                                item(ui, "object.child_empty", "Empty");
-                                item(ui, "object.child_cube", "Cube");
-                                item(ui, "object.child_camera", "Camera");
-                            });
-                            item(ui, "edit.rename", "Rename");
-                            item(ui, "edit.duplicate", "Duplicate");
-                            item(ui, "edit.delete", "Delete");
-                            item(ui, "object.group", "Create Group");
-                            ui.separator();
-                            item(ui, "edit.copy", "Copy ID");
-                            item(ui, "file.copy_context", "Copy Context for AI");
-                            item(ui, "edit.select_children", "Select Children");
-                            item(ui, "object.create_prefab", "Create Prefab From Selection");
-                            item(ui, "edit.frame", "Focus");
-                            ui.separator();
-                            item(ui, "edit.toggle_hidden", "Hide / Show (Editor View)");
-                            item(ui, "edit.toggle_locked", "Lock / Unlock (Editor View)");
-                        });
-                        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_space(6.0);
-                            let show = selected || hovered;
-                            let lock = view_toggle(ui, icons, own_locked.contains(id), locked.contains(id), true, show)
-                                .on_hover_text("Lock / unlock in the editor view (L): not pickable or draggable in the scene view.");
-                            rects.insert(format!("lock:{id}"), lock.rect);
-                            if lock.clicked() {
-                                flag_toggle = Some((id.to_owned(), true));
-                            }
-                            let eye = view_toggle(ui, icons, own_hidden.contains(id), hidden.contains(id), false, show)
-                                .on_hover_text("Hide / show in the editor view (H). Play and content are unaffected.");
-                            rects.insert(format!("eye:{id}"), eye.rect);
-                            if eye.clicked() {
-                                flag_toggle = Some((id.to_owned(), false));
-                            }
-                        });
-                    });
-                    let rect = row.response.rect;
-                    if selected {
-                        let full = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), rect.y_range());
-                        ui.painter().set(
-                            background,
-                            egui::Shape::rect_filled(full, theme::RADIUS, theme::ACCENT_SOFT),
-                        );
-                        if self.selected.as_deref() == Some(id) {
-                            ui.painter().rect_stroke(
-                                full,
-                                theme::RADIUS,
-                                egui::Stroke::new(1.0_f32, ACCENT),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                    }
-                    rects.insert(format!("row:{id}"), rect);
-                    let zone = |y: f32| {
-                        let edge = rect.height() * 0.28;
-                        if filtered {
-                            Drop::Into
-                        } else if y < rect.top() + edge {
-                            Drop::Before
-                        } else if y > rect.bottom() - edge {
-                            Drop::After
-                        } else {
-                            Drop::Into
-                        }
-                    };
-                    if let (Some(dragged), Some(p)) =
-                        (row.response.dnd_hover_payload::<String>(), pointer)
-                    {
-                        if dragged.as_str() != id {
-                            let painter = ui.painter();
-                            let line = egui::Stroke::new(2.0_f32, ACCENT);
-                            match zone(p.y) {
-                                Drop::Before => {
-                                    painter.hline(rect.x_range(), rect.top(), line);
-                                }
-                                Drop::After => {
-                                    painter.hline(rect.x_range(), rect.bottom(), line);
-                                }
-                                Drop::Into => {
-                                    painter.rect_stroke(
-                                        rect,
-                                        2.0,
-                                        egui::Stroke::new(1.5_f32, ACCENT),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    if let Some(dragged) = row.response.dnd_release_payload::<String>() {
-                        if dragged.as_str() != id {
-                            match pointer.map_or(Drop::Into, |p| zone(p.y)) {
-                                Drop::Into => {
-                                    reparent = Some(((*dragged).clone(), Some(id.to_owned())))
-                                }
-                                Drop::Before => {
-                                    reorder = Some(((*dragged).clone(), id.to_owned(), false))
-                                }
-                                Drop::After => {
-                                    reorder = Some(((*dragged).clone(), id.to_owned(), true))
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        self.rects.extend(rects);
-        self.renaming = renaming;
-        if let Some(done) = rename_done {
-            self.renaming = None;
-            if let Some((id, text)) = done {
-                actions.extend(self.rename_entity(&id, &text));
-            }
-        }
-        if let Some(id) = toggle {
-            if !self.collapsed.remove(&id) {
-                self.collapsed.insert(id);
-            }
-        }
-        if let Some(id) = picked {
-            self.click_select(Some(id), modifiers);
-        }
-        if let Some(id) = secondary {
-            self.click_select(Some(id), egui::Modifiers::NONE);
-        }
-        if let Some((id, locked)) = flag_toggle {
-            self.set_view_flag(&[id], locked);
-        }
-        if let Some(cmd) = menu_run {
-            self.run_into(cmd, actions);
-        }
-        if let Some((entity, parent)) = reparent.filter(|_| !self.dirty()) {
-            actions.extend(self.reparent_drop(&entity, parent.as_deref()));
-        }
-        if let Some((dragged, target, after)) = reorder.filter(|_| !self.dirty()) {
-            actions.extend(self.reorder_drop(&dragged, &target, after));
-        }
     }
 
     fn inspector(
@@ -2193,7 +1568,6 @@ impl egui_dock::TabViewer for TabHost<'_> {
         let (editor, actions) = (&mut *self.editor, &mut *self.actions);
         match *tab {
             Dock::Hierarchy => {
-                ui.spacing_mut().item_spacing.y = 6.0;
                 editor.hierarchy(ui, actions);
             }
             Dock::Inspector => {
@@ -2388,16 +1762,6 @@ fn header_tab_style(global: &egui_dock::TabStyle) -> egui_dock::TabStyle {
 }
 
 /// Hierarchy row height (also the virtualization step of `show_rows`).
-const ROW_HEIGHT: f32 = 26.0;
-
-/// Where a dragged hierarchy row lands relative to the row under the pointer.
-#[derive(Clone, Copy)]
-enum Drop {
-    Before,
-    Into,
-    After,
-}
-
 fn has_component(world: &World, e: &Entity, component: &str) -> bool {
     e.components.contains_key(component)
         || e.prefab
@@ -2436,7 +1800,7 @@ pub(super) fn badges(world: &World, e: &Entity) -> Vec<(&'static str, Color32)> 
     out
 }
 
-fn badge_meaning(text: &str) -> &'static str {
+pub(super) fn badge_meaning(text: &str) -> &'static str {
     match text {
         "CAM" => "render.camera",
         "LIGHT" => "render.light (directional, point, spot or area)",
@@ -2457,47 +1821,8 @@ fn badge_meaning(text: &str) -> &'static str {
     }
 }
 
-/// Eye or padlock toggle of a Hierarchy row. `own` = flag set on this row, `inherited` = set
-/// on an ancestor. Unflagged toggles are drawn only on hovered / selected rows (`show`) but
-/// always take their place, so a click lands the same way.
-fn view_toggle(
-    ui: &mut Ui,
-    icons: super::icons::Icons,
-    own: bool,
-    inherited: bool,
-    lock: bool,
-    show: bool,
-) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 16.0), egui::Sense::click());
-    let on = own || inherited;
-    let color = if own {
-        WARNING
-    } else if inherited {
-        WARNING.gamma_multiply(0.5)
-    } else if response.hovered() {
-        theme::TEXT
-    } else if show {
-        MUTED
-    } else {
-        return response;
-    };
-    let icon = match (lock, on) {
-        (true, true) => Icon::Lock,
-        (true, false) => Icon::Unlock,
-        (false, true) => Icon::EyeOff,
-        (false, false) => Icon::Eye,
-    };
-    icons.paint(
-        ui.painter(),
-        egui::Rect::from_center_size(rect.center(), egui::vec2(15.0, 15.0)),
-        icon,
-        color,
-    );
-    response
-}
-
 /// The type icon of a Hierarchy row (most telling component first) and its tooltip.
-fn entity_icon(world: &World, e: &Entity, branch: bool) -> (Icon, &'static str) {
+pub(super) fn entity_icon(world: &World, e: &Entity, branch: bool) -> (Icon, &'static str) {
     let prefab = e.prefab.as_ref().and_then(|p| world.prefabs.get(p));
     let has = |c: &str| {
         e.components.contains_key(c) || prefab.is_some_and(|p| p.components.contains_key(c))

@@ -36,6 +36,8 @@ pub(crate) struct AnimUi {
     /// The (tick, sound) the selection should still find at its index after the next
     /// revision; another value there (an external edit shifted the events) clears it.
     selected_value: Option<(u32, String)>,
+    /// The event the sound menu was opened for, as [`Self::selected`], and its tick and sound.
+    menu_for: Option<((String, usize), (u32, String))>,
     /// Marker being dragged: (ability, index, tick).
     pub drag: Option<(String, usize, u32)>,
     /// Ability that "+ Event" adds to, and the cue it uses.

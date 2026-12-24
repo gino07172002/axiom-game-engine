@@ -442,7 +442,9 @@ impl Editor {
         self.show_panel(ui, "vfx_list", list_spec, |e, ui, panel| {
             panel.begin(ui)?;
             let clicked = panel.rows().clicks().rfind(|(_, b)| *b == LEFT);
-            let picked = clicked.and_then(|(row, _)| model.emitters.get(row as usize));
+            let id_of = |id: &str| Key::default().add(id).finish();
+            let mut emitters = model.emitters.iter();
+            let picked = clicked.and_then(|(row, _)| emitters.find(|e| id_of(&e.id) == row));
             let vfx = &mut e.tuning.vfx;
             if let Some(emitter) = picked.filter(|e| vfx.selected.as_ref() != Some(&e.id)) {
                 vfx.choose(&emitter.id);
@@ -461,7 +463,7 @@ impl Editor {
                 let changed = rows.fill(height, count, key.finish(), |at, row| {
                     let emitter = &model.emitters[at];
                     let on = vfx.selected.as_ref() == Some(&emitter.id);
-                    row.select(on);
+                    row.id(id_of(&emitter.id)).select(on);
                     row.add(Cell::Swatch(color32(emitter.values.color[0].1)));
                     row.add(Cell::Text(Text {
                         text: emitter.id.clone(),
@@ -525,6 +527,11 @@ impl Editor {
         shown: &mut Shown,
         reset: &mut bool,
     ) -> anyhow::Result<()> {
+        let subject = |vfx: &VfxUi, shown: &Shown| {
+            let mut key = vfx.key(Vec2::ZERO, shown.authored);
+            key.add(shown.name).finish()
+        };
+        panel.about(subject(&self.tuning.vfx, shown));
         panel.begin(ui)?;
         let playing = (self.previewing).then_some(super::super::commands::PLAY_BLOCKED);
         let (vfx, work) = (&mut self.tuning.vfx, &mut *shown.work);
@@ -569,7 +576,9 @@ impl Editor {
             vfx.key = vfx.key.min(work.size.len() - 1);
             vfx.stop = vfx.stop.min(work.color.len() - 1);
         }
-        let (vfx, work) = (&*vfx, &*work);
+        let vfx = &*vfx;
+        let after = subject(vfx, shown);
+        let work = &*shown.work;
         panel.end(ui, Some("board"), |panel| {
             vfx.write(&mut panel.values(), board, work, shown.authored, playing);
             let size = panel.size("board");
@@ -582,6 +591,7 @@ impl Editor {
                 panel.redraw();
             }
         })?;
+        panel.drew(after);
         #[cfg(test)]
         {
             cell.get().mark(panel.rect("board"), &mut self.rects);

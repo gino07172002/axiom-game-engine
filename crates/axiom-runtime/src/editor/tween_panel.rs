@@ -122,6 +122,13 @@ impl Strip<'_> {
 }
 
 impl TweenUi {
+    /// What the controls act on: the clip and what is in it.
+    fn subject(&self) -> u64 {
+        let mut key = Key::default();
+        key.add((&self.clip, self.key, self.content.map(|(_, hash)| hash)));
+        key.finish()
+    }
+
     /// `Some`: a key was moved to another time (track, index, time).
     fn gesture(
         &mut self,
@@ -300,19 +307,35 @@ impl Editor {
         (state, bindings, editable): (&mut TweenUi, &Bindings, bool),
         request: &mut Option<TweenRequest>,
     ) -> anyhow::Result<()> {
+        let version = self.world_version;
+        if state.content.is_none_or(|(of, _)| of != version) {
+            let mut key = Key::default();
+            key.add(format!("{:?} {clips:?} {bindings:?}", self.selected));
+            let hash = key.finish();
+            if state.content.is_some_and(|(_, old)| old != hash) {
+                // Its track and its number may be those of another key now.
+                state.drag = None;
+            }
+            state.content = Some((version, hash));
+        }
+        panel.about(state.subject());
         panel.begin(ui)?;
         if let Some(event) = typed(panel, PLAY_ON) {
             state.play_on = event.to_owned();
         }
-        if let Some(event) = self.take_pick("tween_events") {
+        // Another clip can be shown since the menu was opened.
+        let ours = state.menu.is_some() && state.menu == state.clip;
+        if let Some(event) = self.take_pick("tween_events").filter(|_| ours) {
             state.play_on = event;
         }
-        let actions = panel.take();
-        for action in &actions {
-            if action.name == "clip" {
-                state.clip = action.args.first().cloned();
-                state.key = None;
-                state.track = 0;
+        let mut actions = panel.take();
+        // What comes after another clip was picked was still aimed at the one before.
+        let tab = actions.iter().position(|action| action.name == "clip");
+        let tab = tab.and_then(|at| actions.drain(at..).next());
+        let mut next = tab.and_then(|tab| tab.args.into_iter().next());
+        if actions.is_empty() {
+            if let Some(clip) = next.take() {
+                state.show(clip);
             }
         }
         let known = |c: &String| clips.clips.contains_key(c);
@@ -355,6 +378,7 @@ impl Editor {
                 "remove_clip" => *request = Some(TweenRequest::RemoveClip(name.clone())),
                 "stop" => state.preview = false,
                 "mode" => {
+                    state.menu = Some(name.clone());
                     let modes = MODES.iter().map(|(_, n)| (n.to_string(), n.to_string()));
                     let mode = clip.mode;
                     let now = move |_: &Editor, name: &str| MODES.contains(&(mode, name));
@@ -367,11 +391,13 @@ impl Editor {
                     );
                 }
                 "events" => {
+                    state.menu = Some(name.clone());
                     let events = bindings.events.iter().map(|e| (e.clone(), e.clone()));
                     let place = ["tween", "events", "tween_events"];
                     self.drop_down(ui, panel, place, events.collect(), |_, _| false);
                 }
                 "add_track" => {
+                    state.menu = Some(name.clone());
                     let properties = PROPERTIES.iter().map(|p| (p.to_string(), p.to_string()));
                     let place = ["tween", "add_track", "tween_track"];
                     self.drop_down(ui, panel, place, properties.collect(), |_, _| false);
@@ -379,11 +405,11 @@ impl Editor {
                 _ => {}
             }
         }
-        if let Some(property) = self.take_pick("tween_track").filter(|_| editable) {
+        if let Some(property) = self.take_pick("tween_track").filter(|_| editable && ours) {
             let clip = name.clone();
             *request = Some(TweenRequest::AddTrack { clip, property });
         }
-        let picked = self.take_pick("tween_mode").filter(|_| editable);
+        let picked = self.take_pick("tween_mode").filter(|_| editable && ours);
         let mode = MODES.iter().find(|(_, n)| picked.as_deref() == Some(*n));
         if let Some((mode, _)) = mode.filter(|(m, _)| *m != clip.mode) {
             *request = Some(options(TweenClipOptions {
@@ -413,7 +439,6 @@ impl Editor {
             }
         }
         panel.end(ui, Some("strip"), |panel| {
-            let version = self.world_version;
             let of = || {
                 let mut key = Key::default();
                 key.add((version, &self.selected));
@@ -427,6 +452,11 @@ impl Editor {
                 panel.redraw();
             }
         })?;
+        panel.drew(state.subject());
+        if let Some(clip) = next {
+            state.show(clip);
+            ui.ctx().request_repaint();
+        }
         #[cfg(test)]
         {
             cell.get().mark(panel.rect("strip"), &mut self.rects);
@@ -462,6 +492,11 @@ impl Editor {
 }
 
 impl TweenUi {
+    fn show(&mut self, clip: String) {
+        self.clip = Some(clip);
+        (self.key, self.track, self.drag) = (None, 0, None);
+    }
+
     fn write(
         &self,
         v: &mut Values,
