@@ -76,6 +76,28 @@ fn the_graphs_are_drawn() {
     }
 }
 
+/// The curve, its keys and particles, and the colours of the gradient.
+#[test]
+fn the_vfx_curve_and_gradient_are_drawn() {
+    let (mut e, r) = editor("effects-tour", ["vfx", "problems"]);
+    e.run_command_with("vfx.select", Some("fx/01-cpu")).unwrap();
+    let Some(pixels) = picture(&mut e, &r, "vfx", SIZE) else {
+        return;
+    };
+    let accent = super::theme::ACCENT;
+    assert!(has(&pixels, [accent.r(), accent.g(), accent.b()]));
+    // The two colours of the checkerboard, seen through the end of the gradient.
+    let bar = e.rects["vfx:gradient"];
+    let at = |x: f32, y: f32| {
+        let i = (y as usize * SIZE[0] as usize + x as usize) * 4;
+        [pixels[i + 2], pixels[i + 1], pixels[i]]
+    };
+    let (x, y) = (bar.right() - 30.0, bar.top() + 6.0);
+    assert_ne!(at(x, y), at(x, y + 12.0));
+    let start = at(bar.left() + 10.0, y);
+    assert!(start[2] > 180 && start[0] < 60, "{start:?}");
+}
+
 /// The keys, the markers and the playhead of both timelines.
 #[test]
 fn the_timelines_are_drawn() {

@@ -28,6 +28,8 @@ pub(crate) enum Cell {
     Text(Text),
     /// A text on a rounded background.
     Chip(String, Color32),
+    /// A patch of a colour.
+    Swatch(Color32),
     /// The room left: what comes after it stands at the right end.
     Space,
 }
@@ -331,6 +333,7 @@ fn cell_width(m: &dyn TextMeasurer, cell: &Cell) -> f32 {
         Cell::Text(t) if t.width > 0.0 => t.width,
         Cell::Text(t) => wide(m, &t.text, t.size, t.mono),
         Cell::Chip(text, _) => wide(m, text, 11.0, false) + 12.0,
+        Cell::Swatch(_) => 14.0,
         Cell::Space => 0.0,
     }
 }
@@ -390,6 +393,9 @@ fn lay_out(m: &dyn TextMeasurer, scale: f32, row: Rect, cells: &[Cell], out: &mu
                 let text = out.pop();
                 out.push(block(back, 8.0, super::theme::CONTROL));
                 out.extend(text);
+            }
+            Cell::Swatch(fill) => {
+                out.push(block(Rect::new(x, middle - 7.0, 14.0, 14.0), 3.0, *fill));
             }
         }
         x += width + GAP;

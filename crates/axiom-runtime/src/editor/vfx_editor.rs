@@ -10,12 +10,15 @@
 //! keeps writing `size` / `end_size` (`ACL: vfx ID size A B` / `vfx ID color RGBA RGBA`);
 //! anything else writes the whole list (`vfx ID size_curve T:S ..` / `vfx ID gradient
 //! T:RGBA ..`). "Two-point" removes the list again (`.. none`).
-use super::icons::Icon;
+use super::canvas::CanvasCell;
 use super::tuning::mark;
 use super::{theme, Action, Dock, Editor};
 use axiom_core::ops::{self, VfxEdit, MAX_VFX_CURVE_KEYS};
-use egui::{pos2, vec2, Color32, Rect, RichText, Sense, Stroke, Ui};
+use egui::{Color32, RichText, Ui};
 use serde_json::{json, Value};
+
+#[path = "vfx_panel.rs"]
+mod panel;
 
 const CURVE_H: f32 = 120.0;
 const BAR_H: f32 = 24.0;
@@ -48,6 +51,8 @@ pub(crate) struct VfxUi {
     pub drag: Option<(usize, f64)>,
     /// Gradient stop being dragged along life.
     pub stop_drag: Option<usize>,
+    /// The curve and the gradient.
+    canvases: [CanvasCell; 2],
     cache: Option<Model>,
     /// Times the emitter list was rebuilt (tests: not per frame).
     pub builds: usize,
@@ -142,6 +147,17 @@ impl VfxUi {
     }
 }
 
+impl VfxUi {
+    fn choose(&mut self, emitter: &str) {
+        self.selected = Some(emitter.to_owned());
+        self.draft = None;
+        self.drag = None;
+        self.stop_drag = None;
+        self.key = 0;
+        self.stop = 0;
+    }
+}
+
 fn color32(c: [f64; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(
         (c[0] * 255.0) as u8,
@@ -221,13 +237,7 @@ impl Editor {
                     .is_some(),
                 "vfx.select: vfx.library has no emitter {id}"
             );
-            let vfx = &mut self.tuning.vfx;
-            vfx.selected = Some(id.to_owned());
-            vfx.draft = None;
-            vfx.drag = None;
-            vfx.stop_drag = None;
-            vfx.key = 0;
-            vfx.stop = 0;
+            self.tuning.vfx.choose(id);
         }
         Ok(())
     }
@@ -258,48 +268,12 @@ impl Editor {
             self.tuning.vfx.selected = Some(model.emitters[0].id.clone());
             self.tuning.vfx.draft = None;
         }
-        let icons = self.icons;
         // Emitter list on the left, the selected emitter beside it.
         egui::SidePanel::left("vfx_emitter_list")
             .resizable(false)
             .exact_width(210.0)
             .frame(egui::Frame::new())
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    icons.show(ui, Icon::Vfx, 16.0, theme::ACCENT);
-                    ui.label(
-                        RichText::new(format!("{} emitters", model.emitters.len()))
-                            .color(theme::TEXT),
-                    );
-                });
-                egui::ScrollArea::vertical()
-                    .id_salt("vfx_emitters")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for e in &model.emitters {
-                            let on = self.tuning.vfx.selected.as_deref() == Some(e.id.as_str());
-                            ui.horizontal(|ui| {
-                                let (r, _) =
-                                    ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                                ui.painter()
-                                    .rect_filled(r, 3.0, color32(e.values.color[0].1));
-                                let row = ui.selectable_label(
-                                    on,
-                                    RichText::new(&e.id).monospace().size(12.0),
-                                );
-                                mark!(self.rects, format!("vfx:emitter:{}", e.id), row.rect);
-                                if row.clicked() && !on {
-                                    self.tuning.vfx.selected = Some(e.id.clone());
-                                    self.tuning.vfx.draft = None;
-                                    self.tuning.vfx.drag = None;
-                                    self.tuning.vfx.stop_drag = None;
-                                    self.tuning.vfx.key = 0;
-                                    self.tuning.vfx.stop = 0;
-                                }
-                            });
-                        }
-                    });
-            });
+            .show_inside(ui, |ui| self.vfx_list(ui, &model));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(egui::Margin {
                 left: 10,
@@ -327,31 +301,15 @@ impl Editor {
             .find(|e| e.id == id)
             .expect("chosen from the model");
         let authored = &e.values;
-        // A drag whose release this widget never saw (tab hidden, focus lost) is over.
-        if ui.input(|i| !i.pointer.any_down()) {
-            self.tuning.vfx.drag = None;
-            self.tuning.vfx.stop_drag = None;
-        }
         let mut work = match &self.tuning.vfx.draft {
             Some((d, v)) if *d == id => v.clone(),
             _ => authored.clone(),
         };
-        // Immediate whole-list removals ("Two-point" buttons), written outside the draft.
-        let mut reset: Option<VfxEdit> = None;
         let editable = !self.previewing;
-        let icons = self.icons;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&e.id).strong().color(theme::TEXT));
-            theme::chip(ui, e.summary.as_str(), theme::MUTED);
-            if self.tuning.vfx.draft.is_some() {
-                theme::chip(ui, "editing…", theme::WARNING);
-            }
-        });
-        ui.add_space(4.0);
         // Side by side when the tab is wide enough, else stacked.
         let wide = ui.available_width() >= 2.0 * 300.0 + 24.0;
         let width = if wide {
-            ((ui.available_width() - 24.0) / 2.0).min(640.0)
+            ((ui.available_width() - 26.0) / 2.0).floor().min(640.0)
         } else {
             ui.available_width().clamp(220.0, 640.0)
         };
@@ -361,180 +319,27 @@ impl Editor {
             egui::Layout::top_down(egui::Align::Min)
         };
         let vfx = &mut self.tuning.vfx;
-        let rects = &mut self.rects;
         vfx.key = vfx.key.min(work.size.len() - 1);
         vfx.stop = vfx.stop.min(work.color.len() - 1);
-        ui.add_enabled_ui(editable, |ui| {
-            ui.with_layout(layout, |ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(width);
-                    // Size over life.
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("SIZE OVER LIFE")
-                                .size(11.0)
-                                .color(theme::MUTED),
-                        );
-                        theme::chip(
-                            ui,
-                            if work.size_curve {
-                                format!("curve · {} keys", work.size.len())
-                            } else {
-                                "two-point".to_owned()
-                            },
-                            theme::MUTED,
-                        );
-                    });
-                    let (rect, response) =
-                        ui.allocate_exact_size(vec2(width, CURVE_H), Sense::click_and_drag());
-                    mark!(rects, "vfx:curve".into(), rect);
-                    let inner = rect.shrink2(vec2(14.0, 10.0));
-                    let peak = work.size.iter().map(|k| k[1]).fold(0.0, f64::max);
-                    let ymax = vfx
-                        .drag
-                        .map_or_else(|| (peak * 1.6).clamp(0.2, 4.0), |(_, y)| y);
-                    let to_screen = |t: f64, v: f64| {
-                        pos2(
-                            inner.left() + t as f32 * inner.width(),
-                            inner.bottom() - (v / ymax) as f32 * inner.height(),
-                        )
-                    };
-                    let from_screen = |p: egui::Pos2| {
-                        (
-                            ((p.x - inner.left()) / inner.width()) as f64,
-                            ((inner.bottom() - p.y) / inner.height()) as f64 * ymax,
-                        )
-                    };
-                    let handles: Vec<egui::Pos2> =
-                        work.size.iter().map(|k| to_screen(k[0], k[1])).collect();
-                    let near = |p: egui::Pos2| {
-                        handles.iter().position(|h| {
-                            (h.x - p.x).abs() <= 3.0 * HANDLE && (h.y - p.y).abs() <= 3.0 * HANDLE
-                        })
-                    };
-                    if response.double_clicked() && editable {
-                        if let Some(p) = response.interact_pointer_pos() {
-                            let (t, v) = from_screen(p);
-                            let t = round3(t.clamp(0.0, 1.0));
-                            let free = work.size.iter().all(|k| (k[0] - t).abs() >= MIN_GAP);
-                            if near(p).is_none() && free && work.size.len() < MAX_VFX_CURVE_KEYS {
-                                let at = work.size.partition_point(|k| k[0] < t);
-                                work.size.insert(at, [t, round3(v.clamp(0.0, 4.0))]);
-                                vfx.key = at;
-                            }
-                        }
-                    } else if response.drag_started() && editable {
-                        if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
-                            // A key under the pointer, else the nearest one along life.
-                            let which = near(p).unwrap_or_else(|| {
-                                handles
-                                    .iter()
-                                    .enumerate()
-                                    .min_by(|a, b| {
-                                        (a.1.x - p.x).abs().total_cmp(&(b.1.x - p.x).abs())
-                                    })
-                                    .map_or(0, |(i, _)| i)
-                            });
-                            vfx.drag = Some((which, ymax));
-                            vfx.key = which;
-                        }
-                    } else if response.clicked() {
-                        if let Some(i) = response.interact_pointer_pos().and_then(near) {
-                            vfx.key = i;
-                        }
-                    }
-                    if let (Some((h, ymax)), Some(p)) = (vfx.drag, response.interact_pointer_pos())
-                    {
-                        if response.dragged() && h < work.size.len() {
-                            let v = ((inner.bottom() - p.y) / inner.height()) as f64 * ymax;
-                            // A two-point start size is at least 0.005 (the `size` field).
-                            let lo = if h == 0 && !work.size_curve { 0.005 } else { 0.0 };
-                            work.size[h][1] = round3(v.clamp(lo, 4.0));
-                            let times: Vec<f64> = work.size.iter().map(|k| k[0]).collect();
-                            if let Some((a, b)) = t_range(&times, h) {
-                                let t = ((p.x - inner.left()) / inner.width()) as f64;
-                                work.size[h][0] = round3(t.clamp(a, b));
-                            }
-                        }
-                    }
-                    if response.drag_stopped() {
-                        vfx.drag = None;
-                    }
-                    let handles: Vec<egui::Pos2> =
-                        work.size.iter().map(|k| to_screen(k[0], k[1])).collect();
-                    let painter = ui.painter_at(rect);
-                    painter.rect_filled(rect, theme::RADIUS, theme::FIELD);
-                    for i in 0..=4 {
-                        let y = inner.bottom() - inner.height() * i as f32 / 4.0;
-                        painter.line_segment(
-                            [pos2(inner.left(), y), pos2(inner.right(), y)],
-                            Stroke::new(1.0_f32, theme::BORDER),
-                        );
-                    }
-                    painter.text(
-                        pos2(rect.left() + 3.0, rect.top() + 2.0),
-                        egui::Align2::LEFT_TOP,
-                        format!("{ymax:.2} m"),
-                        egui::FontId::monospace(10.0),
-                        theme::MUTED,
-                    );
-                    // The curve held flat before the first and after the last key.
-                    let mut line = vec![pos2(inner.left(), handles[0].y)];
-                    line.extend(handles.iter().copied());
-                    line.push(pos2(inner.right(), handles[handles.len() - 1].y));
-                    // Filled one segment at a time (each quad is convex).
-                    for w in line.windows(2) {
-                        painter.add(egui::Shape::convex_polygon(
-                            vec![
-                                pos2(w[0].x, inner.bottom()),
-                                w[0],
-                                w[1],
-                                pos2(w[1].x, inner.bottom()),
-                            ],
-                            theme::ACCENT.gamma_multiply(0.15),
-                            Stroke::NONE,
-                        ));
-                    }
-                    painter.add(egui::Shape::line(
-                        line,
-                        Stroke::new(2.0_f32, theme::ACCENT),
-                    ));
-                    // Particles sampled along life: size and colour at 9 points.
-                    for i in 0..9 {
-                        let t = i as f64 / 8.0;
-                        let r = ((size_at(&work, t) / ymax) as f32 * inner.height() * 0.25)
-                            .clamp(1.5, 16.0);
-                        painter.circle_filled(
-                            pos2(
-                                inner.left() + t as f32 * inner.width(),
-                                inner.bottom() - 2.0 - r,
-                            ),
-                            r,
-                            color32(color_at(&work, t)),
-                        );
-                    }
-                    for (i, h) in handles.iter().enumerate() {
-                        let hot = vfx.drag.is_some_and(|(d, _)| d == i);
-                        let picked = vfx.key == i;
-                        painter.circle(
-                            *h,
-                            HANDLE,
-                            if hot { theme::WARNING } else { theme::TEXT },
-                            Stroke::new(
-                                if picked { 2.5_f32 } else { 1.5 },
-                                if picked { theme::ACCENT } else { Color32::BLACK },
-                            ),
-                        );
-                        mark!(
-                            rects,
-                            format!("vfx:size_handle:{i}"),
-                            Rect::from_center_size(*h, vec2(2.0 * HANDLE, 2.0 * HANDLE))
-                        );
-                    }
-                    // The selected key: life and size fields, add / remove, back to two-point.
+        let mut shown = panel::Shown {
+            name: &e.id,
+            summary: &e.summary,
+            authored,
+            work: &mut work,
+        };
+        self.vfx_head(ui, &shown);
+        // A whole-list removal ("Two-point") is written at once, outside the draft.
+        let mut reset = None;
+        ui.with_layout(layout, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                if self.vfx_board(ui, panel::Board::Size, &mut shown) {
+                    reset = Some(VfxEdit::SizeCurve { keys: vec![] });
+                }
+                let (vfx, work, rects) = (&self.tuning.vfx, &mut *shown.work, &mut self.rects);
+                ui.add_enabled_ui(editable, |ui| {
                     ui.horizontal(|ui| {
                         let k = vfx.key;
-                        ui.label(RichText::new(format!("key {}", k + 1)).color(theme::MUTED));
                         let times: Vec<f64> = work.size.iter().map(|k| k[0]).collect();
                         if let Some((a, b)) = t_range(&times, k) {
                             let r = ui.add(
@@ -546,7 +351,7 @@ impl Editor {
                             );
                             mark!(rects, "vfx:key_t".into(), r.rect);
                         }
-                        let lo = if k == 0 && !work.size_curve { 0.005 } else { 0.0 };
+                        let lo = work.least(k);
                         let r = ui.add(
                             egui::DragValue::new(&mut work.size[k][1])
                                 .range(lo..=4.0)
@@ -555,203 +360,19 @@ impl Editor {
                                 .suffix(" m"),
                         );
                         mark!(rects, format!("vfx:size:{k}"), r.rect);
-                        let gap = widest_gap(work.size.iter().map(|k| k[0]))
-                            .filter(|_| work.size.len() < MAX_VFX_CURVE_KEYS);
-                        let add = ui
-                            .add_enabled_ui(gap.is_some(), |ui| {
-                                theme::icon_button(
-                                    ui,
-                                    icons,
-                                    Icon::Add,
-                                    "Add a key in the widest gap (or double-click the curve)",
-                                    false,
-                                )
-                            })
-                            .inner;
-                        mark!(rects, "vfx:key_add".into(), add.rect);
-                        if let (true, Some(t)) = (add.clicked(), gap) {
-                            let t = round3(t);
-                            let at = work.size.partition_point(|k| k[0] < t);
-                            work.size.insert(at, [t, round3(size_at(&work, t))]);
-                            vfx.key = at;
-                        }
-                        let remove = ui
-                            .add_enabled_ui(work.size.len() > 2, |ui| {
-                                theme::icon_button(
-                                    ui,
-                                    icons,
-                                    Icon::Delete,
-                                    "Remove the selected key (at least two stay)",
-                                    false,
-                                )
-                            })
-                            .inner;
-                        mark!(rects, "vfx:key_remove".into(), remove.rect);
-                        if remove.clicked() {
-                            work.size.remove(k);
-                            vfx.key = k.min(work.size.len() - 1);
-                        }
-                        if authored.size_curve {
-                            let r = ui
-                                .small_button("Two-point")
-                                .on_hover_text("Remove size_curve: back to size -> end_size (ACL: vfx ID size_curve none)");
-                            mark!(rects, "vfx:size_reset".into(), r.rect);
-                            if r.clicked() {
-                                reset = Some(VfxEdit::SizeCurve { keys: vec![] });
-                            }
-                        }
                     });
                 });
-                ui.add_space(if wide { 24.0 } else { 8.0 });
-                ui.vertical(|ui| {
-                    ui.set_width(width);
-                    // Colour over life.
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("COLOUR OVER LIFE")
-                                .size(11.0)
-                                .color(theme::MUTED),
-                        );
-                        theme::chip(
-                            ui,
-                            if work.color_curve {
-                                format!("gradient · {} stops", work.color.len())
-                            } else {
-                                "two-stop".to_owned()
-                            },
-                            theme::MUTED,
-                        );
-                    });
-                    let (bar, bar_response) = ui
-                        .allocate_exact_size(vec2(width, BAR_H + 12.0), Sense::click_and_drag());
-                    mark!(rects, "vfx:gradient".into(), bar);
-                    let strip = Rect::from_min_size(
-                        bar.min + vec2(HANDLE, 0.0),
-                        vec2(bar.width() - 2.0 * HANDLE, BAR_H),
-                    );
-                    let x_of = |t: f64| strip.left() + t as f32 * strip.width();
-                    let t_of = |x: f32| ((x - strip.left()) / strip.width()) as f64;
-                    let nearest = |x: f32, stops: &[(f64, [f64; 4])]| {
-                        stops
-                            .iter()
-                            .enumerate()
-                            .min_by(|a, b| {
-                                (x_of(a.1 .0) - x).abs().total_cmp(&(x_of(b.1 .0) - x).abs())
-                            })
-                            .map(|(i, s)| (i, (x_of(s.0) - x).abs()))
-                    };
-                    if bar_response.double_clicked() && editable {
-                        if let Some(p) = bar_response.interact_pointer_pos() {
-                            let t = round3(t_of(p.x).clamp(0.0, 1.0));
-                            let free = work.color.iter().all(|s| (s.0 - t).abs() >= MIN_GAP);
-                            if free && work.color.len() < MAX_VFX_CURVE_KEYS {
-                                let at = work.color.partition_point(|s| s.0 < t);
-                                let c = color_at(&work, t).map(round3);
-                                work.color.insert(at, (t, c));
-                                vfx.stop = at;
-                            }
-                        }
-                    } else if bar_response.drag_started() && editable {
-                        if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
-                            if let Some((i, d)) = nearest(p.x, &work.color) {
-                                if d <= 2.0 * HANDLE {
-                                    vfx.stop = i;
-                                    vfx.stop_drag = Some(i);
-                                }
-                            }
-                        }
-                    } else if bar_response.clicked() {
-                        if let Some(p) = bar_response.interact_pointer_pos() {
-                            if let Some((i, _)) = nearest(p.x, &work.color) {
-                                vfx.stop = i;
-                            }
-                        }
-                    }
-                    if let (Some(i), Some(p)) = (vfx.stop_drag, bar_response.interact_pointer_pos())
-                    {
-                        let times: Vec<f64> = work.color.iter().map(|s| s.0).collect();
-                        if let (true, Some((a, b))) =
-                            (bar_response.dragged() && i < times.len(), t_range(&times, i))
-                        {
-                            work.color[i].0 = round3(t_of(p.x).clamp(a, b));
-                        }
-                    }
-                    if bar_response.drag_stopped() {
-                        vfx.stop_drag = None;
-                    }
-                    let painter = ui.painter_at(bar);
-                    // Checkerboard under the (alpha) gradient.
-                    let cell = BAR_H / 2.0;
-                    let mut x = strip.left();
-                    let mut col = 0;
-                    while x < strip.right() {
-                        for row in 0..2 {
-                            let shade = if (col + row) % 2 == 0 { 90 } else { 60 };
-                            painter.rect_filled(
-                                Rect::from_min_size(
-                                    pos2(x, strip.top() + row as f32 * cell),
-                                    vec2(cell.min(strip.right() - x), cell),
-                                ),
-                                0.0,
-                                Color32::from_gray(shade),
-                            );
-                        }
-                        x += cell;
-                        col += 1;
-                    }
-                    // One quad per segment, held colour before the first / after the last stop.
-                    let mut mesh = egui::Mesh::default();
-                    let mut edges = vec![(0.0, color_at(&work, 0.0))];
-                    edges.extend(work.color.iter().copied());
-                    edges.push((1.0, color_at(&work, 1.0)));
-                    for w in edges.windows(2) {
-                        let (x0, x1) = (x_of(w[0].0), x_of(w[1].0));
-                        let (a, b) = (color32(w[0].1), color32(w[1].1));
-                        let base = mesh.vertices.len() as u32;
-                        mesh.colored_vertex(pos2(x0, strip.top()), a);
-                        mesh.colored_vertex(pos2(x1, strip.top()), b);
-                        mesh.colored_vertex(pos2(x1, strip.bottom()), b);
-                        mesh.colored_vertex(pos2(x0, strip.bottom()), a);
-                        mesh.add_triangle(base, base + 1, base + 2);
-                        mesh.add_triangle(base, base + 2, base + 3);
-                    }
-                    painter.add(mesh);
-                    painter.rect_stroke(
-                        strip,
-                        2.0,
-                        Stroke::new(1.0_f32, theme::BORDER),
-                        egui::StrokeKind::Inside,
-                    );
-                    for (i, (t, c)) in work.color.iter().enumerate() {
-                        let x = x_of(*t);
-                        let y = strip.bottom() + 1.0;
-                        let selected = vfx.stop == i;
-                        painter.add(egui::Shape::convex_polygon(
-                            vec![
-                                pos2(x, y),
-                                pos2(x + HANDLE, y + 10.0),
-                                pos2(x - HANDLE, y + 10.0),
-                            ],
-                            // Opaque, so a fully transparent stop stays visible.
-                            color32([c[0], c[1], c[2], 1.0]),
-                            Stroke::new(
-                                if selected { 2.0_f32 } else { 1.0 },
-                                if selected { theme::ACCENT } else { theme::TEXT },
-                            ),
-                        ));
-                        mark!(
-                            rects,
-                            format!("vfx:stop:{i}"),
-                            Rect::from_center_size(pos2(x, y + 5.0), vec2(2.0 * HANDLE, 10.0))
-                        );
-                    }
+            });
+            ui.add_space(if wide { 24.0 } else { 8.0 });
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                if self.vfx_board(ui, panel::Board::Color, &mut shown) {
+                    reset = Some(VfxEdit::ColorGradient { stops: vec![] });
+                }
+                let (vfx, work, rects) = (&self.tuning.vfx, &mut *shown.work, &mut self.rects);
+                ui.add_enabled_ui(editable, |ui| {
                     let s = vfx.stop;
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("stop {}", s + 1))
-                                .strong()
-                                .color(theme::TEXT),
-                        );
                         let mut c = work.color[s].1.map(|x| x as f32);
                         if ui.color_edit_button_rgba_unmultiplied(&mut c).changed() {
                             work.color[s].1 = c.map(|x| round3(f64::from(x)));
@@ -767,54 +388,7 @@ impl Editor {
                             );
                             mark!(rects, "vfx:stop_t".into(), r.rect);
                         }
-                        let gap = widest_gap(work.color.iter().map(|s| s.0))
-                            .filter(|_| work.color.len() < MAX_VFX_CURVE_KEYS);
-                        let add = ui
-                            .add_enabled_ui(gap.is_some(), |ui| {
-                                theme::icon_button(
-                                    ui,
-                                    icons,
-                                    Icon::Add,
-                                    "Add a stop in the widest gap (or double-click the bar)",
-                                    false,
-                                )
-                            })
-                            .inner;
-                        mark!(rects, "vfx:stop_add".into(), add.rect);
-                        if let (true, Some(t)) = (add.clicked(), gap) {
-                            let t = round3(t);
-                            let at = work.color.partition_point(|s| s.0 < t);
-                            let c = color_at(&work, t).map(round3);
-                            work.color.insert(at, (t, c));
-                            vfx.stop = at;
-                        }
-                        let remove = ui
-                            .add_enabled_ui(work.color.len() > 2, |ui| {
-                                theme::icon_button(
-                                    ui,
-                                    icons,
-                                    Icon::Delete,
-                                    "Remove the selected stop (at least two stay)",
-                                    false,
-                                )
-                            })
-                            .inner;
-                        mark!(rects, "vfx:stop_remove".into(), remove.rect);
-                        if remove.clicked() {
-                            work.color.remove(s);
-                            vfx.stop = s.min(work.color.len() - 1);
-                        }
-                        if authored.color_curve {
-                            let r = ui
-                                .small_button("Two-stop")
-                                .on_hover_text("Remove color_gradient: back to color -> end_color (ACL: vfx ID gradient none)");
-                            mark!(rects, "vfx:color_reset".into(), r.rect);
-                            if r.clicked() {
-                                reset = Some(VfxEdit::ColorGradient { stops: vec![] });
-                            }
-                        }
                     });
-                    let s = vfx.stop.min(work.color.len() - 1);
                     for (ch, name) in ["R", "G", "B", "A"].into_iter().enumerate() {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(name).monospace().color(theme::MUTED));
@@ -827,7 +401,7 @@ impl Editor {
                         });
                     }
                 });
-            })
+            });
         });
         if let Some(edit) = reset {
             self.tuning.vfx.draft = None;
@@ -840,9 +414,7 @@ impl Editor {
         self.tuning.vfx.draft = (&work != authored).then(|| (id.clone(), work));
         let released = ui.input(|i| !i.pointer.any_down())
             && !ui.memory(|m| m.any_popup_open())
-            && ui
-                .memory(|m| m.focused())
-                .is_none_or(|f| egui::TextEdit::load_state(ui.ctx(), f).is_none());
+            && !super::panel::typing(ui.ctx());
         let idle = self.tuning.vfx.drag.is_none() && self.tuning.vfx.stop_drag.is_none();
         if released && idle {
             if let Some((id, v)) = self.tuning.vfx.draft.take() {

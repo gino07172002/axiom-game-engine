@@ -6,8 +6,8 @@
 //! pixels from the canvas' top left corner. [`View`] maps them to a content that pans and zooms.
 use super::rows::{color, family, wide};
 use axiom_ui::{
-    indexmap::IndexMap, Affine2D, DisplayCmd, FillRule, PaintFill, PointerButton, Rect, Shape,
-    StrokeStyle, TextAlign, TextMeasurer, TypedValue, WidgetEventCtx, WidgetPaintCtx,
+    indexmap::IndexMap, Affine2D, DisplayCmd, FillRule, MeshVertex, PaintFill, PointerButton, Rect,
+    Shape, StrokeStyle, TextAlign, TextMeasurer, TypedValue, WidgetEventCtx, WidgetPaintCtx,
     WidgetPaintProvider,
 };
 use egui::{pos2, vec2, Align, Align2, Color32, Pos2, Vec2};
@@ -341,8 +341,41 @@ impl Painter<'_> {
     /// A key on a timeline.
     pub(crate) fn diamond(&mut self, at: Pos2, radius: f32, fill: Color32, edge: Color32) {
         let corners = [(0.0, -radius), (radius, 0.0), (0.0, radius), (-radius, 0.0)];
-        let points = corners.map(|(x, y)| [at.x + x, at.y + y]).to_vec();
-        self.shape(Shape::polygon(points), fill, Some((1.0, edge)));
+        self.polygon(&corners.map(|c| at + c.into()), fill, Some((1.0, edge)));
+    }
+
+    /// `edge` (width, colour) is drawn half outside.
+    pub(crate) fn polygon(&mut self, points: &[Pos2], fill: Color32, edge: Option<(f32, Color32)>) {
+        let points = points.iter().map(|p| [p.x, p.y]).collect();
+        self.shape(Shape::polygon(points), fill, edge);
+    }
+
+    /// Rectangles whose left and right side have a colour each.
+    pub(crate) fn blends(&mut self, parts: impl Iterator<Item = (egui::Rect, [Color32; 2])>) {
+        let (mut vertices, mut indices) = (vec![], vec![]);
+        for (r, [a, b]) in parts {
+            let base = vertices.len() as u32;
+            for (p, c) in [
+                (r.left_top(), a),
+                (r.right_top(), b),
+                (r.right_bottom(), b),
+                (r.left_bottom(), a),
+            ] {
+                vertices.push(MeshVertex {
+                    pos: [p.x, p.y],
+                    uv: [0.0; 2],
+                    color: color(c),
+                });
+            }
+            indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+        }
+        if !vertices.is_empty() {
+            self.marks.push(Mark::Draw(DisplayCmd::DrawMesh {
+                vertices,
+                indices,
+                texture: None,
+            }));
+        }
     }
 
     pub(crate) fn text(&mut self, at: Pos2, align: Align2, text: &str, size: f32, ink: Color32) {

@@ -6,7 +6,7 @@ use super::bars::drive::Driver;
 use super::{Action, Dock, Editor, Tool};
 use crate::world::{RuntimeSystem, WorldRuntime};
 use axiom_core::{Request, Store, World};
-use egui::{vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
+use egui::{pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 
 fn package(name: &str) -> World {
     axiom_core::ContentPackage::load(
@@ -693,6 +693,100 @@ fn vfx_keys_and_stops_are_added_dragged_and_removed_one_revision_each_like_acl()
         8
     );
     assert!(h.click("vfx:key_add").is_empty());
+}
+
+#[test]
+fn the_vfx_tab_picks_adds_and_lets_go() {
+    let start = package("effects-tour");
+    let mut h = Harness::sized(start.clone(), "window.vfx", vec2(1700.0, 2000.0));
+    let ids = start.resources["vfx.library"]["emitters"]
+        .as_object()
+        .unwrap();
+    let id = ids.keys().nth(3).unwrap();
+    assert!(h.click(&format!("vfx:emitter:{id}")).is_empty());
+    assert_eq!(h.editor.tuning.vfx.selected.as_ref(), Some(id));
+    h.editor
+        .run_command_with("vfx.select", Some("fx/01-cpu"))
+        .unwrap();
+    h.frame(vec![]);
+    // A click between two keys does nothing, the second of a double click adds one there.
+    let curve = h.rect("vfx:curve");
+    let at = curve.center();
+    let click = |h: &mut Harness, at: Pos2| {
+        let mut actions = h.frame(vec![Event::PointerMoved(at), press(at, true)]);
+        actions.extend(h.frame(vec![press(at, false)]));
+        actions
+    };
+    h.editor.tuning.vfx.key = 1;
+    assert!(click(&mut h, at).is_empty());
+    let actions = click(&mut h, at);
+    let three = h.commit(actions);
+    let keys = &three.resources["vfx.library"]["emitters"]["fx/01-cpu"]["size_curve"];
+    assert_eq!(keys.as_array().unwrap().len(), 3);
+    assert!(
+        (keys[1]["t"].as_f64().unwrap() - 0.5).abs() < 0.02,
+        "{keys}"
+    );
+    assert_eq!(h.editor.tuning.vfx.key, 1);
+    h.frame(vec![]);
+    // The same on the gradient, near its start.
+    let bar = h.rect("vfx:gradient");
+    let at = pos2(bar.left() + bar.width() * 0.25, bar.top() + 6.0);
+    assert!(click(&mut h, at).is_empty());
+    let actions = click(&mut h, at);
+    let world = h.commit(actions);
+    let stops = &world.resources["vfx.library"]["emitters"]["fx/01-cpu"]["color_gradient"];
+    assert!(
+        (stops[1]["t"].as_f64().unwrap() - 0.25).abs() < 0.02,
+        "{stops}"
+    );
+    h.frame(vec![]);
+    // A drag that is lost or hidden puts the values back and writes nothing.
+    for (key, by) in [
+        ("vfx:size_handle:1", vec2(30.0, -20.0)),
+        ("vfx:stop:1", vec2(40.0, 0.0)),
+    ] {
+        for hide in [false, true] {
+            let from = h.rect(key).center();
+            h.frame(vec![Event::PointerMoved(from), press(from, true)]);
+            h.frame(vec![Event::PointerMoved(from + by)]);
+            h.frame(vec![]);
+            assert_ne!(h.rect(key).center(), from, "{key}");
+            let mut actions = if hide {
+                h.editor.run_command("window.animation").unwrap();
+                h.editor.rects.clear();
+                let mut actions = h.frame(vec![]);
+                assert!(!h.editor.rects.contains_key("vfx:curve"));
+                h.editor.run_command("window.vfx").unwrap();
+                actions.extend(h.frame(vec![]));
+                actions
+            } else {
+                h.frame(vec![Event::WindowFocused(false)])
+            };
+            actions.extend(h.frame(vec![Event::PointerMoved(from + 2.0 * by)]));
+            actions.extend(h.frame(vec![press(from + 2.0 * by, false)]));
+            actions.extend(h.frame(vec![]));
+            assert!(
+                actions.is_empty(),
+                "{key} hide {hide}: {} actions",
+                actions.len()
+            );
+            assert!(
+                h.rect(key).center().distance(from) < 0.5,
+                "{key} hide {hide}"
+            );
+        }
+    }
+    // Nothing happens: nothing is drawn.
+    h.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+    h.frame(vec![]);
+    h.editor.panels.mark_drawn();
+    for _ in 0..30 {
+        assert!(h.frame(vec![]).is_empty());
+    }
+    assert!(["vfx", "vfx_list", "vfx_size", "vfx_color"]
+        .iter()
+        .all(|name| !h.editor.panels.stale(name)));
 }
 
 #[test]
