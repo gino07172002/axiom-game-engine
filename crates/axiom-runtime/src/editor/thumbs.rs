@@ -3,9 +3,11 @@
 //! otherwise produces the image: PNGs are decoded and fitted on the CPU, models (bind pose,
 //! material colours) and materials (a sphere in the material tint) are rendered off-screen on
 //! the editor's GPU device from the worker thread and read back. The main thread only uploads
-//! finished pixels as egui textures, a few per frame, and keeps at most [`TEXTURE_BUDGET`]
+//! finished pixels (as pictures of the editor's panels), a few per frame, and keeps at most
+//! [`TEXTURE_BUDGET`]
 //! (more only while more cells are visible; the least recently drawn are evicted and come back
 //! from the disk cache). Nothing here is ever written to a world revision.
+use super::panel::{Image, Images};
 use crate::jobs::{Job, Outcome, Progress};
 use axiom_core::assets::{AssetEntry, AssetKind};
 use serde_json::{json, Value};
@@ -21,7 +23,7 @@ pub(crate) const SIZE: u32 = 128;
 const BYTES: usize = (SIZE * SIZE * 4) as usize;
 /// GPU textures kept for drawn thumbnails (64 x 64 KiB = 4 MiB).
 pub(crate) const TEXTURE_BUDGET: usize = 64;
-/// egui texture uploads per frame.
+/// Texture uploads per frame.
 pub(crate) const UPLOADS_PER_FRAME: usize = 4;
 /// Job results taken from the worker per frame.
 const RESULTS_PER_FRAME: usize = 16;
@@ -193,7 +195,7 @@ enum State {
     /// Pixels arrived, not uploaded yet (dropped again if the cell is no longer drawn).
     Pixels(Vec<u8>),
     Texture {
-        texture: egui::TextureHandle,
+        texture: Image,
         drawn: u64,
     },
     /// Made before (cache file exists) but not in memory: evicted or never drawn.
@@ -211,8 +213,8 @@ struct Running {
 }
 
 /// What the browser draws for one cell.
-pub(crate) enum Shown<'a> {
-    Texture(&'a egui::TextureHandle),
+pub(crate) enum Shown {
+    Texture(axiom_ui::ResourceHandle),
     Pending,
     Failed,
     None,
@@ -346,7 +348,7 @@ impl Thumbnails {
     /// The cell of a thumbnail asset is drawn this frame: its texture (uploading pending
     /// pixels within the per-frame budget) or what to show instead. Unknown thumbnails join
     /// the lazy batch while no job runs. No allocation unless something changes state.
-    pub fn shown(&mut self, ctx: &egui::Context, request: Option<&Request>) -> Shown<'_> {
+    pub fn shown(&mut self, images: &Images, request: Option<&Request>) -> Shown {
         let Some(request) = request else {
             return Shown::None;
         };
@@ -358,19 +360,18 @@ impl Thumbnails {
                 self.last_drawn.insert(key.clone(), frame);
             }
         }
+        let lost = matches!(self.states.get(key), Some(State::Texture { texture, .. }) if !images.has(texture));
+        if lost {
+            self.states.insert(key.clone(), State::OnDisk);
+            self.textures -= 1;
+        }
         let upload = matches!(self.states.get(key), Some(State::Pixels(_)))
             && self.uploads < UPLOADS_PER_FRAME;
         if upload {
             let Some(State::Pixels(pixels)) = self.states.remove(key) else {
                 unreachable!()
             };
-            let image =
-                egui::ColorImage::from_rgba_unmultiplied([SIZE as usize, SIZE as usize], &pixels);
-            let texture = ctx.load_texture(
-                format!("thumb:{}:{}", key.kind.name(), key.id),
-                image,
-                egui::TextureOptions::LINEAR,
-            );
+            let texture = images.add([SIZE; 2], pixels);
             self.uploads += 1;
             self.uploaded += 1;
             self.textures += 1;
@@ -384,13 +385,14 @@ impl Thumbnails {
         }
         let wanted = matches!(self.states.get(key), None | Some(State::OnDisk));
         let lazy = self.running.is_none() && !self.lazy_paused;
-        if wanted && lazy && self.wanted.len() < LAZY_BATCH {
+        let waits = |r: &Request| r.key == *key;
+        if wanted && lazy && self.wanted.len() < LAZY_BATCH && !self.wanted.iter().any(waits) {
             self.wanted.push(request.clone());
         }
         match self.states.get_mut(key) {
             Some(State::Texture { texture, drawn }) => {
                 *drawn = frame;
-                Shown::Texture(texture)
+                Shown::Texture(texture.handle())
             }
             Some(State::Failed(_)) => Shown::Failed,
             Some(State::Queued | State::Pixels(_) | State::OnDisk) | None => Shown::Pending,

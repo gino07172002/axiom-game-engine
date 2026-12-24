@@ -4,12 +4,14 @@
 use super::icons::{texels, Icon};
 use axiom_ui::{
     indexmap::IndexMap, Color, DisplayCmd, FillRule, PaintFill, PointerButton, Rect,
-    ResourceHandle, Shape, TextAlign, TextMeasurer, TypedValue, WidgetEventCtx, WidgetPaintCtx,
-    WidgetPaintProvider,
+    ResourceHandle, Shape, StrokeStyle, TextAlign, TextMeasurer, TypedValue, WidgetEventCtx,
+    WidgetPaintCtx, WidgetPaintProvider,
 };
 use egui::Color32;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard};
+
+pub(crate) mod grid;
 
 /// Width of the scroll bar's track.
 const BAR: f32 = 10.0;
@@ -26,6 +28,8 @@ pub(crate) enum Cell {
     Text(Text),
     /// A text on a rounded background.
     Chip(String, Color32),
+    /// The room left: what comes after it stands at the right end.
+    Space,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +68,8 @@ pub(crate) struct Rows {
     hovered: Option<usize>,
     pressed: Option<usize>,
     clicks: Vec<(usize, PointerButton)>,
+    /// Where in its row the last click was, from the left.
+    pub clicked_x: f32,
     /// Times rows were written (tests: not per frame).
     #[cfg(test)]
     pub fills: usize,
@@ -90,8 +96,6 @@ impl Row {
         self.tip.push_str(tip);
         self
     }
-    // For the lists the next panels bring (plan M5 to M9).
-    #[allow(dead_code)]
     pub(crate) fn select(&mut self, on: bool) -> &mut Self {
         self.selected = on;
         self
@@ -175,6 +179,7 @@ impl Rows {
     }
 
     /// Scrolls so that `row` is on screen.
+    // For the lists the next panels bring (plan M5 to M9).
     #[allow(dead_code)]
     pub(crate) fn reveal(&mut self, row: usize) {
         let top = row as f32 * self.height;
@@ -212,6 +217,16 @@ impl Rows {
             let y = rect.y + (rect.h - h) * self.scroll / end;
             Rect::new(rect.right() - BAR + 2.0, y, BAR - 4.0, h)
         })
+    }
+
+    /// The scroll bar.
+    fn bar(&self, rect: Rect) -> Option<DisplayCmd> {
+        let fill = if self.drag.is_some() {
+            super::theme::MUTED
+        } else {
+            super::theme::BORDER
+        };
+        self.thumb(rect).map(|thumb| block(thumb, 3.0, fill))
     }
 
     fn at(&self, rect: Rect, x: f32, y: f32) -> Option<usize> {
@@ -295,6 +310,7 @@ fn cell_width(m: &dyn TextMeasurer, cell: &Cell) -> f32 {
         Cell::Text(t) if t.width > 0.0 => t.width,
         Cell::Text(t) => wide(m, &t.text, t.size, t.mono),
         Cell::Chip(text, _) => wide(m, text, 11.0, false) + 12.0,
+        Cell::Space => 0.0,
     }
 }
 
@@ -322,6 +338,10 @@ fn lay_out(m: &dyn TextMeasurer, scale: f32, row: Rect, cells: &[Cell], out: &mu
             });
         };
         let mut width = cell_width(m, cell);
+        let after = || -> f32 {
+            let rest = |c: &Cell| cell_width(m, c) + GAP;
+            cells[at + 1..].iter().map(rest).sum()
+        };
         match cell {
             Cell::Icon { icon, size, tint } => out.push(DisplayCmd::DrawImage {
                 texture: ResourceHandle::new(super::panel::ICONS, 1),
@@ -333,13 +353,9 @@ fn lay_out(m: &dyn TextMeasurer, scale: f32, row: Rect, cells: &[Cell], out: &mu
                 tint: color(*tint),
                 nine_slice: None,
             }),
+            Cell::Space => width = (left - after()).max(0.0),
             Cell::Text(t) => {
-                let rest = |c: &Cell| cell_width(m, c) + GAP;
-                let after: f32 = if t.cut {
-                    cells[at + 1..].iter().map(rest).sum()
-                } else {
-                    0.0
-                };
+                let after = if t.cut { after() } else { 0.0 };
                 let limit = if t.width > 0.0 { t.width } else { left - after };
                 let (text, w) = cut(m, &t.text, t.size, t.mono, limit.max(24.0).min(left));
                 if t.width == 0.0 {
@@ -413,15 +429,7 @@ impl WidgetPaintProvider for RowsWidget {
             }
             children.extend(row.laid.iter().map(|command| lowered(command, y)));
         }
-        if let Some(thumb) = rows.thumb(ctx.rect) {
-            let held = rows.drag.is_some();
-            let fill = if held {
-                super::theme::MUTED
-            } else {
-                super::theme::BORDER
-            };
-            children.push(block(thumb, 3.0, fill));
-        }
+        children.extend(rows.bar(ctx.rect));
         let r = ctx.rect;
         // One that is out of room draws nothing: an empty clip is refused with the whole list.
         if r.w > 0.0 && r.h > 0.0 {
@@ -480,6 +488,7 @@ impl WidgetPaintProvider for RowsWidget {
                 } else if let Some(row) = rows.pressed.take().filter(|_| ctx.press_matched) {
                     // Released on another row, or on none: no click.
                     if over == Some(row) {
+                        rows.clicked_x = x - ctx.rect.x;
                         rows.clicks.push((row, button));
                     }
                 }

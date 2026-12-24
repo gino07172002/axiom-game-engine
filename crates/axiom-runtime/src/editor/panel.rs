@@ -52,12 +52,87 @@ pub(crate) struct PanelItem {
     pub run: BarRun,
 }
 
+/// Pictures the host gives the panels to draw. Whoever adds one keeps it as an [`Image`]: when
+/// that is dropped, its texture goes.
+#[derive(Clone, Default)]
+pub(crate) struct Images(Arc<Mutex<Uploads>>);
+
+#[derive(Default)]
+struct Uploads {
+    last: u32,
+    added: Vec<(ResourceHandle, [u32; 2], Vec<u8>)>,
+    dropped: Vec<ResourceHandle>,
+}
+
+pub(crate) struct Image {
+    handle: ResourceHandle,
+    images: Images,
+}
+
+impl Images {
+    fn uploads(&self) -> MutexGuard<'_, Uploads> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Adds a picture of straight RGBA; it is uploaded before the panels are drawn next.
+    pub(crate) fn add(&self, size: [u32; 2], rgba: Vec<u8>) -> Image {
+        let mut uploads = self.uploads();
+        uploads.last += 1;
+        let handle = ResourceHandle::new(ICONS + uploads.last, 1);
+        uploads.added.push((handle, size, rgba));
+        Image {
+            handle,
+            images: self.clone(),
+        }
+    }
+
+    /// The panels still have `image`: with a new device, all are gone.
+    pub(crate) fn has(&self, image: &Image) -> bool {
+        Arc::ptr_eq(&self.0, &image.images.0)
+    }
+
+    /// How many are to be uploaded, and to be released.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> (usize, usize) {
+        let uploads = self.uploads();
+        (uploads.added.len(), uploads.dropped.len())
+    }
+
+    fn apply(&self, gpu: &mut Gpu, queue: &wgpu::Queue) {
+        let mut uploads = self.uploads();
+        for handle in uploads.dropped.drain(..) {
+            gpu.renderer.release_texture(handle);
+        }
+        for (handle, [w, h], rgba) in uploads.added.drain(..) {
+            (gpu.renderer).upload_rgba_texture(&gpu.device, queue, handle, w, h, &rgba);
+        }
+    }
+}
+
+impl Image {
+    pub(crate) fn handle(&self) -> ResourceHandle {
+        self.handle
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        let mut uploads = self.images.uploads();
+        let waits = uploads.added.iter().position(|(h, ..)| *h == self.handle);
+        match waits {
+            Some(at) => drop(uploads.added.swap_remove(at)),
+            None => uploads.dropped.push(self.handle),
+        }
+    }
+}
+
 /// The editor's Axiom UI panels, by name.
 #[derive(Default)]
 pub(crate) struct Panels {
     fonts: Option<Arc<FontSystem>>,
     list: Vec<(&'static str, Panel)>,
     gpu: Option<Gpu>,
+    images: Images,
     failure: Option<anyhow::Error>,
     /// Panels that failed: they stay empty (their commands are in the menus and the palette).
     broken: Vec<&'static str>,
@@ -149,6 +224,11 @@ impl Panels {
         }
     }
 
+    /// Where pictures for the panels are added.
+    pub(crate) fn images(&self) -> &Images {
+        &self.images
+    }
+
     pub(crate) fn take_failure(&mut self) -> Option<anyhow::Error> {
         self.failure.take()
     }
@@ -176,9 +256,16 @@ impl Panels {
         if self.gpu.as_ref().is_some_and(|gpu| &gpu.device != device) {
             // Another device has other textures, and another egui renderer their names.
             self.gpu = None;
+            self.images = Images::default();
             for (_, panel) in &mut self.list {
                 (panel.image, panel.texture) = (None, None);
             }
+        }
+        if self.gpu.is_none() && self.list.iter().any(|(_, panel)| panel.shown) {
+            self.gpu = Some(Gpu::new(device, queue)?);
+        }
+        if let Some(gpu) = &mut self.gpu {
+            self.images.apply(gpu, queue);
         }
         let (mut draws, mut result) = (0, Ok(()));
         for (_, panel) in &mut self.list {
@@ -192,10 +279,7 @@ impl Panels {
                 continue;
             }
             let fonts = self.fonts.as_ref().context("panels have fonts")?;
-            let gpu = match &mut self.gpu {
-                Some(gpu) => gpu,
-                none => none.insert(Gpu::new(device, queue)?),
-            };
+            let gpu = self.gpu.as_mut().context("made above")?;
             match panel.render(gpu, queue, fonts, egui) {
                 Ok(calls) => draws += calls,
                 Err(error) => result = Err(error),
@@ -230,6 +314,13 @@ impl Editor {
             self.panels.broken.push(name);
             self.problem(&error);
         }
+    }
+
+    /// What was picked in the menu `menu` of a panel.
+    pub(super) fn take_pick(&mut self, menu: &str) -> Option<usize> {
+        self.panel_pick
+            .take_if(|(m, _)| *m == menu)
+            .map(|(_, at)| at)
     }
 
     /// Shows the panel `name` across `ui`, as high as its control `bar`: the controls above or
@@ -348,6 +439,19 @@ impl Panel {
         let r = self.rows().place(self.session.layout_rect(id)?, row)?;
         let at = self.place.min + egui::vec2(r.x, r.y);
         Some(egui::Rect::from_min_size(at, egui::vec2(r.w, r.h)).intersect(self.rect(id)?))
+    }
+
+    /// The place in the window of a part of the widget `id`, from the widget's own.
+    #[cfg(test)]
+    pub(crate) fn place_of(
+        &self,
+        id: &str,
+        part: impl FnOnce(axiom_ui::Rect) -> Option<axiom_ui::Rect>,
+    ) -> Option<egui::Rect> {
+        let r = part(self.session.layout_rect(id)?)?;
+        let at = self.place.min + egui::vec2(r.x, r.y);
+        let part = egui::Rect::from_min_size(at, egui::vec2(r.w, r.h));
+        Some(part.intersect(self.rect(id)?)).filter(|part| part.is_positive())
     }
 
     /// The height the last layout gave the control `id`.

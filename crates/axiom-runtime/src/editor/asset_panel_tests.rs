@@ -1,0 +1,295 @@
+//! The Assets tab as an Axiom UI panel: its menus over the window, the columns, the tiles, idle
+//! frames and the pictures of the thumbnails. What it does to the world is in
+//! `asset_browser_tests`.
+use super::asset_browser::Filter;
+use super::bars::drive::Driver;
+use super::panel_tests::{colored, picture, Harness};
+use axiom_core::assets::AssetKind;
+use axiom_core::World;
+use egui::{pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2};
+use std::time::{Duration, Instant};
+
+fn town() -> World {
+    let town = concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/axiom-town");
+    let registry = crate::installed_registry();
+    axiom_core::ContentPackage::load(town, &registry.authoring)
+        .unwrap()
+        .world
+}
+
+fn opened() -> Harness {
+    let mut h = Harness::with(town(), "window.assets");
+    h.alone("assets");
+    h
+}
+
+fn right_click(h: &mut Harness, at: Pos2) {
+    h.run(vec![Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        h.run(vec![Event::PointerButton {
+            pos: at,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+}
+
+/// Holds the left button at `from`, moves by `by` and lets go.
+fn drag(h: &mut Harness, from: Pos2, by: egui::Vec2) {
+    h.run(vec![Event::PointerMoved(from)]);
+    h.press(from, true);
+    for step in 1..=4 {
+        h.run(vec![Event::PointerMoved(from + by * (step as f32 / 4.0))]);
+    }
+    h.press(from + by, false);
+    h.frame();
+}
+
+fn shown(h: &Harness, key: &str) -> bool {
+    h.editor.rects.contains_key(key)
+}
+
+const SHORT: &str = "asset:model:axiom-short";
+
+#[test]
+fn the_menus_of_the_assets_open_over_the_window() {
+    let mut h = opened();
+    let mut d = Driver::new(&h.editor);
+    // Filter: a kind, one without assets, and all again.
+    for (entry, filter) in [
+        ("Prefabs", Filter::Kind(AssetKind::Prefab)),
+        ("Audio", Filter::Kind(AssetKind::Audio)),
+        ("All kinds", Filter::All),
+    ] {
+        h.click(h.at("assets:filter"));
+        let mut items = h.editor.panel_menu.as_ref().unwrap().items.iter();
+        let label = items.find(|item| item.label.starts_with(entry));
+        let label = label.unwrap().label.clone();
+        assert!(d.open_panel_menu(&mut h.editor), "{entry}");
+        d.pick_open(&mut h.editor, &label);
+        h.frame();
+        assert_eq!(h.editor.assets.filter, filter);
+        assert_eq!(shown(&h, SHORT), filter == Filter::All);
+    }
+    // A tile's menu is about that tile, selected or not.
+    h.click(h.at("asset:prefab:bench"));
+    let at = h.at("asset:machine:lumi");
+    right_click(&mut h, at);
+    assert!(d.open_panel_menu(&mut h.editor));
+    d.pick_open(&mut h.editor, "Find Usages");
+    h.frame();
+    h.frame();
+    let usages = h.editor.assets.usages.as_ref().unwrap();
+    assert_eq!((usages.kind, &*usages.id), (AssetKind::Machine, "lumi"));
+    assert!(shown(&h, "usage:0"));
+    h.click(h.at("assets:usages_close"));
+    assert!(h.editor.assets.usages.is_none() && !shown(&h, "usage:0"));
+    let at = h.at(SHORT);
+    right_click(&mut h, at);
+    assert!(d.open_panel_menu(&mut h.editor));
+    d.pick_open(&mut h.editor, "Copy reference");
+    let (_, out) = h.output(vec![]);
+    let copied =
+        out.platform_output.commands.iter().any(
+            |c| matches!(c, egui::OutputCommand::CopyText(text) if text == "model:axiom-short"),
+        );
+    assert!(copied);
+    let at = h.at(SHORT);
+    right_click(&mut h, at);
+    assert!(d.open_panel_menu(&mut h.editor));
+    d.pick_open(&mut h.editor, "Rename…");
+    h.frame();
+    h.frame();
+    assert_eq!(h.editor.assets.rename.as_deref(), Some("axiom-short"));
+    // Enter in the field renames, like Apply.
+    h.click(h.at("assets:rename_text"));
+    h.key(Key::A, Modifiers::COMMAND);
+    h.run(vec![Event::Text("shorty".into())]);
+    h.frame();
+    assert_eq!(h.editor.assets.rename.as_deref(), Some("shorty"));
+    let enter = Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let actions = h.run(vec![enter]);
+    let writes = |a: &super::Action| matches!(a, super::Action::Write { .. });
+    assert_eq!(actions.iter().filter(|a| writes(a)).count(), 1);
+    // New…: what the world has already is off, the rest opens its dialog.
+    let mut h = opened();
+    h.click(h.at("assets:new"));
+    let menu = h.editor.panel_menu.as_ref().unwrap();
+    let off: Vec<&str> = (menu.items.iter())
+        .filter(|item| item.disabled)
+        .map(|item| &*item.label)
+        .collect();
+    assert_eq!(off, ["UI Document…", "Input Map…"]);
+    assert!(d.open_panel_menu(&mut h.editor));
+    d.pick_open(&mut h.editor, "Material…");
+    h.frame();
+    assert!(h.editor.options.is_some());
+}
+
+#[test]
+fn a_double_click_opens_and_an_arrow_folds() {
+    let mut h = opened();
+    h.click(h.at("asset:prefab:bench"));
+    assert_eq!(h.editor.prefab.as_ref().map(|d| &*d.id), None);
+    // The details it opened moved the tiles.
+    let at = h.at("asset:prefab:bench");
+    h.click(at);
+    h.press(at, true);
+    h.press(at, false);
+    let id = h.editor.prefab.as_ref().map(|d| &*d.id);
+    assert_eq!(id, Some("bench"));
+    let mut h = opened();
+    let row = h.editor.rects["assets:kind:model"];
+    let folder = h.editor.asset_tree()[1].clone();
+    let folder = format!("assets:tree:{folder}");
+    assert!(shown(&h, &folder));
+    let arrow = pos2(row.left() + 6.0 + 12.0 + 7.0, row.center().y);
+    h.click(arrow);
+    assert!(!shown(&h, &folder));
+    assert_eq!(h.editor.assets.filter, Filter::All, "only folded");
+    h.click(arrow);
+    assert!(shown(&h, &folder));
+    h.click(row.center());
+    assert_eq!(h.editor.assets.filter, Filter::Kind(AssetKind::Model));
+}
+
+#[test]
+fn the_columns_and_the_tiles_change_their_size() {
+    let mut h = opened();
+    h.click(h.at(SHORT));
+    h.click(h.at("assets:usages"));
+    h.frame();
+    // Each bar moves the edge it is on.
+    for (bar, by, key) in [
+        ("assets:split:tree", 60.0, "assets:split:tree"),
+        ("assets:split:usages", -50.0, "assets:split:usages"),
+        ("assets:split:details", 40.0, "assets:split:details"),
+    ] {
+        let from = h.editor.rects[key].center();
+        drag(&mut h, from, vec2(by, 0.0));
+        let to = h.editor.rects[key].center();
+        assert!((to.x - from.x - by).abs() < 2.0, "{bar}: {from:?} {to:?}");
+    }
+    let first = "asset:model:axiom-long";
+    let before = h.editor.rects[first].size();
+    let slider = h.editor.rects["assets:size"];
+    drag(
+        &mut h,
+        pos2(slider.left() + 30.0, slider.center().y),
+        vec2(200.0, 0.0),
+    );
+    assert_eq!(h.editor.assets.thumb, 144.0);
+    let after = h.editor.rects[first].size();
+    assert!(after.x > before.x + 50.0, "{before:?} {after:?}");
+    h.click(h.at("assets:view:List"));
+    let row = h.editor.rects[first];
+    assert!(row.width() > after.x && row.height() < 24.0);
+    assert!(!shown(&h, "assets:size"), "a list has no size");
+}
+
+#[test]
+fn a_dragged_asset_is_dropped_only_where_it_can_be() {
+    let mut h = Harness::with(town(), "window.assets");
+    let from = h.at(SHORT);
+    // A little move is a click.
+    drag(&mut h, from, vec2(3.0, 0.0));
+    assert_eq!(h.editor.assets.selected.as_ref().unwrap().1, "axiom-short");
+    // Out of the panel the name goes with the pointer; dropped on another tab it is gone.
+    h.press(from, true);
+    for step in 1..=4 {
+        h.run(vec![Event::PointerMoved(
+            from + vec2(-60.0, -80.0) * step as f32,
+        )]);
+    }
+    let held = egui::DragAndDrop::payload::<super::asset_browser::AssetDrag>(&h.ctx);
+    assert_eq!(held.unwrap().id, "axiom-short");
+    let actions = {
+        // The empty Inspector.
+        let to = pos2(1150.0, 400.0);
+        h.run(vec![Event::PointerMoved(to)]);
+        h.run(vec![Event::PointerButton {
+            pos: to,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }])
+    };
+    assert!(actions.is_empty());
+    h.frame();
+    assert!(!egui::DragAndDrop::has_any_payload(&h.ctx));
+}
+
+#[test]
+fn nothing_is_drawn_while_nothing_changes() {
+    let mut h = opened();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while h.editor.assets.thumbs.running().is_some() || h.editor.assets.thumbs.last.is_none() {
+        assert!(Instant::now() < deadline);
+        h.editor.poll_jobs();
+        h.frame();
+    }
+    h.run(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+    h.frame();
+    h.editor.panels.mark_drawn();
+    for _ in 0..30 {
+        h.editor.poll_jobs();
+        h.frame();
+    }
+    assert!(!h.editor.panels.stale("assets"));
+}
+
+/// The thumbnails are in the pictures, and a frame without changes draws nothing. Writes the
+/// pictures to `AXIOM_PANEL_PNG`.
+#[test]
+fn the_thumbnails_are_drawn() {
+    for (name, alone, list) in [
+        ("assets", false, false),
+        ("assets-tall", true, false),
+        ("assets-list", true, true),
+    ] {
+        let mut h = Harness::with(town(), "window.assets");
+        if alone {
+            h.alone("assets");
+        }
+        h.editor.assets.list = list;
+        let Some((device, queue, _)) = crate::content_hud::test_target([64, 64]) else {
+            return;
+        };
+        h.editor.set_gpu(device, queue);
+        h.editor.run_command("asset.thumbnails").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while h.editor.assets.thumbs.running().is_some() {
+            assert!(Instant::now() < deadline);
+            h.editor.poll_jobs();
+            h.frame();
+        }
+        if alone {
+            h.editor
+                .run_command_with("asset.find_usages", Some("model:axiom-short"))
+                .unwrap();
+            h.editor.assets.rename = Some("axiom-short".into());
+        }
+        for _ in 0..30 {
+            h.frame();
+        }
+        let (pixels, draws) = picture(&mut h, name).unwrap();
+        assert_eq!(draws[3], 0, "{name}: {draws:?}");
+        let tile = h.editor.rects["asset:model:axiom-short"];
+        let accent = colored(&h, &pixels, tile, super::theme::ACCENT_SOFT);
+        assert_eq!(accent > 100, alone, "{name}: the selected tile, {accent}");
+        if !list {
+            // A model's picture is no plain card with an icon.
+            let edge = tile.width() - 12.0;
+            let face = egui::Rect::from_min_size(tile.min + vec2(6.0, 4.0), vec2(edge, edge));
+            let card = colored(&h, &pixels, face, super::theme::CARD);
+            assert!((card as f32) < face.area() * 0.5, "{name}: {card}");
+        }
+    }
+}

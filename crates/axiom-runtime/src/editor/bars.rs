@@ -34,6 +34,9 @@ pub(crate) enum BarRun {
     Scene(Option<String>),
     BuildDialog,
     OpenBuilt,
+    /// An entry (by its place) of the menu a panel opened under this name: the panel takes it in
+    /// its next frame ([`Editor::take_pick`]).
+    Pick(&'static str, usize),
 }
 
 /// Who gets a pointer event.

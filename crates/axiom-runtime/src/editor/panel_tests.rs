@@ -59,6 +59,7 @@ impl Harness {
         };
         h.frame();
         h.frame();
+        assert!(!h.editor.error, "{window}: {}", h.editor.status);
         h
     }
     /// The tab in the whole window.
@@ -428,4 +429,36 @@ fn the_panel_is_drawn_and_shown() {
 #[test]
 fn the_console_is_open_after_its_command() {
     assert!(Harness::new().editor.dock_shows(Dock::Console));
+}
+
+#[test]
+fn a_dropped_picture_is_released_and_one_not_uploaded_is_forgotten() {
+    let images = super::panel::Images::default();
+    let pixels = || vec![0; 4];
+    let first = images.add([1, 1], pixels());
+    let second = images.add([1, 1], pixels());
+    assert_ne!(first.handle(), second.handle());
+    assert_eq!(images.waiting(), (2, 0));
+    drop(first);
+    assert_eq!(
+        images.waiting(),
+        (1, 0),
+        "never uploaded: nothing to release"
+    );
+    let mut h = Harness::new();
+    let Some((device, queue, target)) = crate::content_hud::test_target([64, 64]) else {
+        return;
+    };
+    let mut egui = egui_wgpu::Renderer::new(&device, target.format(), None, 1, false);
+    let ours = h.editor.panels.images().clone();
+    let kept = ours.add([1, 1], pixels());
+    assert!(ours.has(&kept) && !ours.has(&second));
+    h.frame();
+    h.editor.panels.render(&device, &queue, &mut egui);
+    assert_eq!(ours.waiting(), (0, 0));
+    drop(kept);
+    assert_eq!(ours.waiting(), (0, 1));
+    h.frame();
+    h.editor.panels.render(&device, &queue, &mut egui);
+    assert_eq!(ours.waiting(), (0, 0));
 }
