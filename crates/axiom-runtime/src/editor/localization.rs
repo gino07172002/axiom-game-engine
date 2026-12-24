@@ -245,7 +245,11 @@ impl Editor {
         if let [edit] = edits {
             return self.loc_edit(edit);
         }
-        let mut world = (*self.world).clone();
+        // The document alone: a world can be large.
+        let mut world = axiom_core::World::empty("localization");
+        let document = self.world.resources.get(ops::UI_DOCUMENT)?;
+        let name = ops::UI_DOCUMENT.to_owned();
+        world.resources.insert(name, document.clone());
         let mut all = vec![];
         for edit in edits {
             let made = ops::edit_localization(&world, edit).and_then(|made| {

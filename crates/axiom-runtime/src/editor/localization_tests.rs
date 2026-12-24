@@ -346,3 +346,47 @@ fn a_narrow_tab_still_shows_a_locale() {
     click(&mut h, "loc:cell:en:0key003");
     assert!(h.editor.tuning.loc.editing.is_some());
 }
+
+#[test]
+fn what_is_pasted_right_after_the_click_on_a_cell_goes_into_it() {
+    let mut h = open(20, &["en", "zh-TW"]);
+    let mut events = click_events(h.at("loc:cell:en:0key003"));
+    events.push(Event::Paste("好".into()));
+    assert!(h.run(events).is_empty());
+    h.frame();
+    h.frame();
+    let editing = h.editor.tuning.loc.editing.as_ref().unwrap();
+    assert!(editing.2.contains('好'), "{}", editing.2);
+    // Where no cell opens it goes nowhere, also not into the next one.
+    let mut events = click_events(h.at("loc:remove_key:0key005"));
+    events.push(Event::Paste("壞".into()));
+    h.run(events);
+    click(&mut h, "loc:cell:en:0key007");
+    h.frame();
+    let editing = h.editor.tuning.loc.editing.as_ref().unwrap();
+    assert_eq!(editing.2, "Line 7");
+}
+
+#[test]
+fn a_tab_with_no_room_for_the_rows_comes_back() {
+    for open_cell in [false, true] {
+        let mut h = open(200, &["en", "zh-TW"]);
+        if open_cell {
+            click(&mut h, "loc:cell:en:0key003");
+        }
+        for height in 60..180 {
+            // From a tab with room, and with one frame there.
+            for height in [height as f32, 768.0] {
+                h.screen.y = height;
+                h.frame();
+            }
+            h.frame();
+            assert!(!h.editor.error, "{height}: {}", h.editor.status);
+            if open_cell && h.editor.tuning.loc.editing.is_none() {
+                click(&mut h, "loc:cell:en:0key003");
+            }
+        }
+        let shown = h.editor.rects.contains_key("loc:cell:en:0key003");
+        assert!(shown && !h.editor.error, "{}", h.editor.status);
+    }
+}

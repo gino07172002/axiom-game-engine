@@ -5,6 +5,7 @@ mod canvas;
 mod chrome;
 mod commands;
 pub(crate) mod debug;
+mod dialogs;
 mod dock_lists;
 mod form;
 pub(crate) mod game;
@@ -65,6 +66,8 @@ mod coedit_tests;
 mod debug_panel_tests;
 #[cfg(test)]
 mod debug_tests;
+#[cfg(test)]
+mod dialogs_tests;
 #[cfg(test)]
 mod dock_lists_tests;
 #[cfg(test)]

@@ -240,6 +240,9 @@ fn changes_and_the_agent_tab_say_what_they_are_about() {
         text.lines().collect::<Vec<_>>()
     );
     idle(&mut h, "agent");
+    let rows = h.editor.panels.rect_of("agent", "rows");
+    click_at(&mut h, rows.min + egui::vec2(40.0, 10.0));
+    assert_eq!(h.editor.panels.clicks("agent"), 0);
     let at = h.at("agent:context");
     h.run(vec![Event::PointerMoved(at)]);
     h.press(at, true);

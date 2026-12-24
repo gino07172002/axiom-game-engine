@@ -269,6 +269,11 @@ impl Rows {
         true
     }
 
+    /// Whether there are some that nobody asked for.
+    pub(crate) fn clicked(&self) -> bool {
+        !self.clicks.is_empty()
+    }
+
     /// The clicks since this was last asked.
     pub(crate) fn clicks(&mut self) -> std::vec::Drain<'_, Click> {
         self.clicks.drain(..)

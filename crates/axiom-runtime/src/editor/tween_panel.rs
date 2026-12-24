@@ -339,6 +339,8 @@ impl Editor {
         let tab = tab.and_then(|at| actions.drain(at..).next());
         let next = tab.and_then(|tab| tab.args.into_iter().next());
         let known = |c: &String| clips.clips.contains_key(c);
+        // The revision of this frame can have taken it.
+        let next = next.filter(known);
         if !state.clip.as_ref().is_some_and(known) {
             state.clip = clips.clips.keys().next().cloned();
             state.key = None;

@@ -781,3 +781,41 @@ fn a_shortcut_before_the_click_into_a_field_is_still_one() {
     assert_eq!(actions.len(), 1);
     assert_eq!(h.text(), "x");
 }
+
+/// What scrolls or clips in a panel can end up without any height or width.
+#[test]
+fn a_panel_with_no_room_for_a_part_comes_back() {
+    let tabs = [
+        "hierarchy",
+        "assets",
+        "console",
+        "problems",
+        "history",
+        "proposals",
+        "scenarios",
+        "changes",
+        "agent",
+        "profiler",
+        "trace",
+        "localization",
+        "graphs",
+        "animation",
+        "vfx",
+    ];
+    for tab in tabs {
+        let command = format!("window.{tab}");
+        if super::commands::command(&command).is_none() {
+            panic!("no {command}");
+        }
+        let lab = include_str!("../../../../content/editor-lab/world.json");
+        let mut h = Harness::with(serde_json::from_str(lab).unwrap(), &command);
+        h.alone(tab);
+        for size in (50..260).step_by(3) {
+            for (x, y) in [(1280.0, size as f32), (size as f32, 768.0), (1280.0, 768.0)] {
+                h.screen = vec2(x, y);
+                h.frame();
+                assert!(!h.editor.error, "{tab} {x}x{y}: {}", h.editor.status);
+            }
+        }
+    }
+}

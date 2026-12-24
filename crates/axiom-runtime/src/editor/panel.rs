@@ -206,6 +206,9 @@ pub(crate) struct Panel {
     hovered: bool,
     /// It has the keyboard: a control of it is focused.
     keys: bool,
+    /// Typed after the click that opens a field ([`Rows::fields`]), which has the keyboard from
+    /// the next frame on.
+    early: Vec<Event>,
     /// An input method is composing text.
     composing: bool,
     modifiers: KeyModifiers,
@@ -273,12 +276,13 @@ impl Panels {
     pub(super) fn typed_after_a_press(&self, ctx: &egui::Context) -> Vec<Range<usize>> {
         let now = ctx.cumulative_pass_nr();
         let shown = self.list.iter().map(|(_, panel)| panel);
-        let shown: Vec<&Panel> = shown.filter(|panel| panel.pass + 1 >= now).collect();
-        let typing = |panel: &&Panel| panel.keys && panel.session.is_text_input_focused(1);
-        let typing = shown.iter().any(typing);
+        let shown = shown.filter(|panel| panel.pass + 1 >= now);
+        let typing = |panel: &Panel| panel.keys && panel.session.is_text_input_focused(1);
+        let typing = shown.clone().any(typing);
         if !typing && presses(ctx).is_empty() {
             return vec![];
         }
+        let shown: Vec<&Panel> = shown.collect();
         // The buttons each panel holds: as it does, a press while there is one counts for nothing.
         let mut held: Vec<_> = shown.iter().map(|panel| panel.held).collect();
         // Not under the lock on the input: `owns` asks the context too.
@@ -544,6 +548,7 @@ impl Panel {
             held: [false; 3],
             hovered: false,
             keys: false,
+            early: vec![],
             composing: false,
             modifiers: KeyModifiers::default(),
             revision: 0,
@@ -595,9 +600,12 @@ impl Panel {
                 }
             }
         }
+        if !self.lay_out()? {
+            return Ok(vec![]);
+        }
+        let mut places = vec![];
         let [w, h] = self.room();
         let list = self.session.resolve_display_list_ref(w, h, 0.0)?;
-        let mut places = vec![];
         walk(&list.commands, label, &mut places);
         let to = self.place.min.to_vec2();
         let rect = |at: Pos2| egui::Rect::from_center_size(at + to, egui::Vec2::splat(4.0));
@@ -753,6 +761,7 @@ impl Panel {
     /// The keyboard is no longer the panel's.
     fn leave(&mut self) {
         self.composing = false;
+        self.early.clear();
         if std::mem::take(&mut self.keys) {
             self.session.set_focus(1, None, false);
         }
@@ -785,7 +794,8 @@ impl Panel {
         let arrived = self.keys && !had;
         let keys = !arrived && (self.keys || pressed);
         // Nothing is copied while the pointer is elsewhere.
-        let events: Vec<Event> = ctx.input(|i| {
+        let mut events = std::mem::take(&mut self.early);
+        ctx.input(|i| {
             let wanted = |e: &&Event| match e {
                 Event::PointerMoved(_)
                 | Event::PointerButton { .. }
@@ -800,7 +810,7 @@ impl Panel {
                 | Event::Ime(_) => keys,
                 _ => false,
             };
-            i.events.iter().filter(wanted).cloned().collect()
+            events.extend(i.events.iter().filter(wanted).cloned());
         });
         if busy || keys {
             let modifiers = modifiers(ctx.input(|i| i.modifiers));
@@ -825,15 +835,16 @@ impl Panel {
                     | Event::Ime(_)
             );
             if typed && !self.keys {
+                let opens = self.rows().fields && self.rows().clicked();
+                self.early.extend(opens.then(|| event.clone()));
                 continue;
             }
             let edits = typed && !matches!(event, Event::Copy | Event::Key { pressed: false, .. });
             if edits && edited {
                 // A field edits the text of the last layout (GAPS.md G-86): the second edit of a
                 // frame would undo the first.
-                let [w, h] = self.room();
                 self.stale |= self.session.needs_redraw();
-                self.session.resolve_display_list_ref(w, h, 0.0)?;
+                self.lay_out()?;
             }
             edited |= edits;
             let before = self.given.borrow().len();
@@ -1035,15 +1046,17 @@ impl Panel {
         if !self.shown {
             return Ok(());
         }
-        let [w, h] = self.room();
         for _ in 0..3 {
             let before = list.map(|id| self.size(id));
             write(self);
             self.stale |= self.session.needs_redraw();
-            self.session.resolve_display_list_ref(w, h, 0.0)?;
+            self.shown = self.lay_out()?;
             if list.map(|id| self.size(id)) == before {
                 break;
             }
+        }
+        if !self.shown {
+            return Ok(());
         }
         if self.session.needs_redraw() {
             // An animation, or a tooltip about to show.
@@ -1068,6 +1081,22 @@ impl Panel {
             ui.ctx().request_repaint();
         }
         Ok(())
+    }
+
+    /// `false`: a part of it has no width or height left, and then Axiom UI gives no
+    /// picture (GAPS.md G-94).
+    fn lay_out(&mut self) -> Result<bool> {
+        let [w, h] = self.room();
+        match self.session.resolve_display_list_ref(w, h, 0.0) {
+            Ok(_) => Ok(true),
+            Err(e) => {
+                let why = format!("{e:#}");
+                if why.contains("invalid rect shape") && !why.contains("NaN") {
+                    return Ok(false);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// The size it is laid out in.

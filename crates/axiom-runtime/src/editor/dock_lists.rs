@@ -359,7 +359,7 @@ impl Editor {
         }
     }
 
-    fn run_arg(&mut self, id: &str, arg: &str, actions: &mut Vec<Action>) {
+    pub(super) fn run_arg(&mut self, id: &str, arg: &str, actions: &mut Vec<Action>) {
         match self.run_command_with(id, Some(arg)) {
             Ok(more) => actions.extend(more),
             Err(e) => self.set_error(format!("{e:#}")),

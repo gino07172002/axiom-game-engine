@@ -1112,7 +1112,7 @@ pub(super) mod drive {
             self.texts(label).first().copied()
         }
         /// The window point of an entry of the menu that is open.
-        pub(super) fn entry(&mut self, label: &str) -> Option<[f32; 2]> {
+        pub(in crate::editor) fn entry(&mut self, label: &str) -> Option<[f32; 2]> {
             let texts = self.texts(label).into_iter();
             let mut texts = texts.map(|[x, y]| [x + 2.0, y]);
             // Below the menu row: the first rows of its drop-downs are over the toolbar.

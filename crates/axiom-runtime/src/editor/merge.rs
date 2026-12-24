@@ -2,14 +2,104 @@
 //! against the newer revision. Each conflicting field is picked mine / theirs, then the
 //! merge commits as one revision (a proposal through `resolve_proposal {keep}`, a draft as
 //! one apply). Preparing and building the merge run on background jobs.
+use super::bars::hex;
+use super::canvas::Key;
+use super::panel::{Panel, Spec};
+use super::parts::{control, Control, BUTTON};
+use super::rows::{Cell, Text, GAP};
 use super::{theme, Action, Editor};
 use crate::jobs::{Job, Outcome};
 use axiom_core::{ops, Edit, Request, Store, World};
-use egui::RichText;
+use axiom_ui::PointerButton;
+use egui::{Color32, Ui};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 const MERGE_TIMEOUT: Duration = Duration::from_secs(30);
+const WIDTH: f32 = 720.0;
+const ROW: f32 = 24.0;
+const LIST_HEIGHT: f32 = 320.0;
+
+const CLOSE: Control = control!("close");
+const CANCEL: Control = control!("cancel");
+const ALL_MINE: Control = control!("all_mine");
+const ALL_THEIRS: Control = control!("all_theirs");
+
+fn spec(_scale: f32) -> Spec {
+    let [muted, error, text] = [theme::MUTED, theme::ERROR, theme::TEXT].map(hex);
+    let line = |value: &str, shown: &str, ink: &str, size: f32| {
+        format!("Text {value} visible=@{shown} pad=0 wrap=true font={size} color={ink}")
+    };
+    let mut document =
+        "use Studio\n\nWindow #root \"\":\n  Column #bar w=@width gap=6 pad=0:\n".to_owned();
+    for part in [
+        line("@error", "has_error", &error, 12.5),
+        line("\"Listing conflicting fields…\"", "preparing", &text, 12.5),
+        CLOSE.button("\"Close\"", "visible=@unlisted"),
+        line("@facts", "listed", &muted, 11.0),
+        line(
+            "\"No field was changed on both sides: committing merges everything.\"",
+            "clean",
+            &text,
+            12.5,
+        ),
+        format!("Row #head gap=0 h=20 align=center visible=@some:\n      Text \"FIELD\" w=@field_w font=11 weight=600 color={muted}\n      Text \"BASE\" w=@value_w font=11 weight=600 color={muted}\n      Text @mine w=@value_w font=11 weight=600 color={muted}\n      Text @theirs w=@value_w font=11 weight=600 color={muted}"),
+        "Rows #rows h=@list_h visible=@some".into(),
+        format!(
+            "Row gap=6 align=center visible=@listed:\n      {}      {}      {}      Button #commit \"Commit merge\" {BUTTON} bg={} color=#ffffff disabled=@commit_off tooltip=\"One revision: unconflicting changes from both sides plus your picks\" -> commit\n      Text \"Committing…\" visible=@committing h=24 font=12.5 color={muted}",
+            ALL_MINE.button("@all_mine", ""),
+            ALL_THEIRS.button("@all_theirs", ""),
+            CANCEL.button("\"Cancel\"", ""),
+            hex(theme::ACCENT),
+        ),
+    ] {
+        document += "    ";
+        document += part.trim_end();
+        document.push('\n');
+    }
+    Spec {
+        document,
+        widgets: vec![],
+    }
+}
+
+/// How wide the columns of a list are: the field, and each of the three values.
+#[derive(Clone, Copy)]
+struct Columns {
+    field: f32,
+    value: f32,
+}
+
+impl Columns {
+    fn of(width: f32) -> Self {
+        // The scroll bar has its place too.
+        let width = (width - 12.0).max(4.0);
+        let field = (width * 0.34).floor();
+        let value = ((width - field) / 3.0).floor();
+        Self { field, value }
+    }
+
+    /// The side whose value is at `x`: `true` is theirs.
+    fn side(&self, x: f32) -> Option<bool> {
+        let at = ((x - self.field) / self.value).floor();
+        match at {
+            1.0 => Some(false),
+            2.0 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+fn short(value: &Option<Value>) -> String {
+    match value {
+        None => "(none)".to_owned(),
+        Some(value) => axiom_core::local::display_value(value).to_string(),
+    }
+}
+
+fn id_of(path: &str) -> u64 {
+    Key::default().add(path).finish()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MergeSource {
@@ -45,6 +135,8 @@ pub(crate) struct MergeState {
     pub source: Option<MergeSource>,
     pub job: Option<Job<anyhow::Result<Prepared>>>,
     pub prepared: Option<Prepared>,
+    /// A hash of what is in it and of the lists before it: a new one has no picks.
+    listed: u64,
     /// Conflict paths picked "theirs" (the rest take mine).
     pub theirs: BTreeSet<String>,
     /// Building a draft merge's edit batch.
@@ -307,6 +399,12 @@ impl Editor {
                     } => {
                         self.merge.theirs.clear();
                         self.merge.error = None;
+                        let mut key = Key::default();
+                        key.add((self.merge.listed, prepared.base_rev, prepared.rev));
+                        for c in &prepared.view.conflicts {
+                            key.add((&c.path, [&c.base, &c.mine, &c.theirs].map(short)));
+                        }
+                        self.merge.listed = key.finish();
                         self.merge.prepared = Some(prepared);
                     }
                     Outcome::Done { value: Err(e), .. } => {
@@ -460,8 +558,7 @@ impl Editor {
         let Some(source) = self.merge.source else {
             return;
         };
-        let (mine_title, theirs_title) = sides(source);
-        let mut run: Option<(&'static str, Option<String>)> = None;
+        let mut runs: Vec<(&'static str, Option<String>)> = vec![];
         let title = match source {
             MergeSource::Proposal(id) => format!("Merge proposal #{id}"),
             MergeSource::Draft => "Merge Inspector draft".to_owned(),
@@ -469,126 +566,175 @@ impl Editor {
         egui::Window::new(title)
             .id(egui::Id::new("merge_window"))
             .collapsible(false)
-            .resizable(true)
-            .default_width(720.0)
+            .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                let state = self.merge.state();
-                if let Some(error) = &self.merge.error {
-                    ui.label(RichText::new(error).color(theme::ERROR));
-                }
-                let Some(p) = &self.merge.prepared else {
-                    if state == "preparing" {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Listing conflicting fields…");
-                        });
-                    }
-                    if ui.button("Close").clicked() {
-                        run = Some(("merge.cancel", None));
-                    }
-                    return;
-                };
-                ui.label(
-                    RichText::new(format!(
-                        "Base revision {} → current {} · {} conflicting field(s) · {} change(s) of {} merge cleanly · {} newer change(s) kept",
-                        p.base_rev,
-                        p.rev,
-                        p.view.conflicts.len(),
-                        p.view.mine_only,
-                        mine_title.to_lowercase(),
-                        p.view.theirs_only
-                    ))
-                    .small()
-                    .color(theme::MUTED),
-                );
-                ui.add_space(4.0);
-                if p.view.conflicts.is_empty() {
-                    ui.label("No field was changed on both sides: committing merges everything.");
-                }
-                let short = |v: &Option<Value>| match v {
-                    None => "(none)".to_owned(),
-                    Some(v) => {
-                        let s = axiom_core::local::display_value(v).to_string();
-                        if s.chars().count() > 34 {
-                            format!("{}…", s.chars().take(33).collect::<String>())
-                        } else {
-                            s
-                        }
-                    }
-                };
-                egui::ScrollArea::vertical()
-                    .id_salt("merge_rows")
-                    .max_height(320.0)
-                    .show(ui, |ui| {
-                        // Fixed columns (no Grid: a new Grid drops the clicks of its first frame).
-                        let width = ui.available_width().max(480.0);
-                        let field = egui::vec2((width * 0.34).floor(), 22.0);
-                        let value = egui::vec2(((width - field.x) / 3.0 - 8.0).floor(), 22.0);
-                        ui.horizontal(|ui| {
-                            for (h, size) in [("FIELD", field), ("BASE", value), (mine_title, value), (theirs_title, value)] {
-                                super::tuning::cell_label(ui, size, RichText::new(h.to_uppercase()).small().strong().color(theme::MUTED));
-                            }
-                        });
-                        for (i, c) in p.view.conflicts.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                let path = field_label(&c.path);
-                                super::tuning::cell_label(ui, field, RichText::new(path).monospace().small())
-                                    .on_hover_text(&c.path);
-                                super::tuning::cell_label(ui, value, RichText::new(short(&c.base)).monospace().small().color(theme::MUTED));
-                                let theirs = self.merge.theirs.contains(&c.path);
-                                let pick = |on: bool| if on { theme::ACCENT_SOFT } else { egui::Color32::TRANSPARENT };
-                                let text = |on: bool| if on { theme::TEXT } else { theme::MUTED };
-                                let m = super::tuning::cell_button(ui, value, &short(&c.mine), text(!theirs), pick(!theirs))
-                                    .on_hover_text(format!("Keep the {} value", mine_title.to_lowercase()));
-                                let t = super::tuning::cell_button(ui, value, &short(&c.theirs), text(theirs), pick(theirs))
-                                    .on_hover_text(format!("Keep the {} value", theirs_title.to_lowercase()));
-                                self.rects.insert(format!("merge:mine:{i}"), m.rect);
-                                self.rects.insert(format!("merge:theirs:{i}"), t.rect);
-                                if m.clicked() {
-                                    run = Some(("merge.pick", Some(format!("{}=mine", c.path))));
-                                }
-                                if t.clicked() {
-                                    run = Some(("merge.pick", Some(format!("{}=theirs", c.path))));
-                                }
-                            });
-                        }
-                    });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let all_mine = ui.button(format!("All {}", mine_title.to_lowercase()));
-                    let all_theirs = ui.button(format!("All {}", theirs_title.to_lowercase()));
-                    if all_mine.clicked() {
-                        run = Some(("merge.pick", Some("all=mine".into())));
-                    }
-                    if all_theirs.clicked() {
-                        run = Some(("merge.pick", Some("all=theirs".into())));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let commit = ui.add_enabled(
-                            state == "ready",
-                            egui::Button::new(RichText::new("Commit merge").color(egui::Color32::WHITE))
-                                .fill(theme::ACCENT),
-                        )
-                        .on_hover_text("One revision: unconflicting changes from both sides plus your picks");
-                        self.rects.insert("merge:commit".into(), commit.rect);
-                        if commit.clicked() {
-                            run = Some(("merge.commit", None));
-                        }
-                        if ui.button("Cancel").clicked() {
-                            run = Some(("merge.cancel", None));
-                        }
-                        if state == "committing" {
-                            ui.spinner();
-                        }
-                    });
+                ui.set_width(WIDTH.min(ctx.screen_rect().width() - 40.0));
+                self.show_bar(ui, "merge", spec, |e, ui, panel| {
+                    e.merge_frame(ui, panel, source, &mut runs)
                 });
             });
-        if let Some((id, arg)) = run {
+        for (id, arg) in runs {
             match self.run_command_with(id, arg.as_deref()) {
                 Ok(more) => actions.extend(more),
                 Err(e) => self.set_error(format!("{e:#}")),
             }
+        }
+    }
+
+    fn merge_frame(
+        &mut self,
+        ui: &mut Ui,
+        panel: &mut Panel,
+        source: MergeSource,
+        runs: &mut Vec<(&'static str, Option<String>)>,
+    ) -> anyhow::Result<()> {
+        // A button is for the list it was pressed on.
+        let subject = Key::default()
+            .add((source.name(), self.merge.listed))
+            .finish();
+        panel.about(subject);
+        panel.begin(ui)?;
+        let conflicts = self.merge.prepared.as_ref().map(|p| &p.view.conflicts[..]);
+        let columns = Columns::of(panel.size("rows").x);
+        {
+            let mut rows = panel.rows();
+            if !panel.holds() {
+                rows.release();
+            }
+            for click in rows.clicks().filter(|c| c.button == PointerButton::Left) {
+                let side = click.part(|x, _| columns.side(x)).flatten();
+                let mut found = conflicts.unwrap_or_default().iter();
+                let found = found.find(|c| id_of(&c.path) == click.id);
+                if let (Some(theirs), Some(c)) = (side, found) {
+                    let side = if theirs { "theirs" } else { "mine" };
+                    runs.push(("merge.pick", Some(format!("{}={side}", c.path))));
+                }
+            }
+        }
+        let mut given = panel.take_late(&["cancel", "close"]);
+        given.extend(panel.take());
+        for action in given {
+            runs.push(match action.name.as_str() {
+                "cancel" | "close" => ("merge.cancel", None),
+                "all_mine" => ("merge.pick", Some("all=mine".into())),
+                "all_theirs" => ("merge.pick", Some("all=theirs".into())),
+                "commit" if self.merge.state() == "ready" => ("merge.commit", None),
+                _ => continue,
+            });
+        }
+        let (mine, theirs) = sides(source);
+        let merge = &self.merge;
+        let width = ui.max_rect().width();
+        panel.end(ui, Some("rows"), |panel| {
+            panel.values().length("width", width);
+            merge.write(panel, [mine, theirs]);
+        })?;
+        panel.drew(subject);
+        #[cfg(test)]
+        {
+            self.rects.retain(|key, _| !key.starts_with("merge:"));
+            for id in ["commit", "cancel", "close", "all_mine", "all_theirs"] {
+                let rect = panel.rect(id).map(|r| (format!("merge:{id}"), r));
+                self.rects.extend(rect);
+            }
+            let columns = Columns::of(panel.size("rows").x);
+            let count = conflicts.map_or(0, <[_]>::len);
+            for n in 0..count {
+                let Some(row) = panel.row_rect("rows", n) else {
+                    continue;
+                };
+                for (side, at) in [("mine", 1.0), ("theirs", 2.0)] {
+                    let x = columns.field + columns.value * at;
+                    let size = egui::vec2(columns.value - GAP, row.height());
+                    let place = egui::Rect::from_min_size(row.min + egui::vec2(x, 0.0), size);
+                    self.rects.insert(format!("merge:{side}:{n}"), place);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl MergeState {
+    fn write(&self, panel: &mut Panel, [mine, theirs]: [&str; 2]) {
+        let state = self.state();
+        let columns = Columns::of(panel.size("rows").x);
+        let conflicts = self.prepared.as_ref().map(|p| &p.view.conflicts[..]);
+        let count = conflicts.map_or(0, <[_]>::len);
+        let mut v = panel.values();
+        v.flag("has_error", self.error.is_some());
+        v.text("error", self.error.as_deref().unwrap_or_default());
+        v.flag("preparing", state == "preparing" && self.prepared.is_none());
+        v.flag("listed", self.prepared.is_some());
+        v.flag("unlisted", self.prepared.is_none());
+        v.flag("clean", self.prepared.is_some() && count == 0);
+        v.flag("some", count > 0);
+        v.flag("committing", state == "committing");
+        v.flag("commit_off", state != "ready");
+        for ready in [&CLOSE, &CANCEL, &ALL_MINE, &ALL_THEIRS] {
+            ready.blocked(&mut v, None);
+        }
+        let [mine_low, theirs_low] = [mine, theirs].map(str::to_lowercase);
+        if let Some(p) = &self.prepared {
+            v.text(
+                "facts",
+                format_args!(
+                    "Base revision {} → current {} · {count} conflicting field(s) · {} change(s) of {mine_low} merge cleanly · {} newer change(s) kept",
+                    p.base_rev, p.rev, p.view.mine_only, p.view.theirs_only
+                ),
+            );
+        }
+        v.text("mine", mine.to_uppercase());
+        v.text("theirs", theirs.to_uppercase());
+        v.text("all_mine", format_args!("All {mine_low}"));
+        v.text("all_theirs", format_args!("All {theirs_low}"));
+        v.length("field_w", columns.field);
+        v.length("value_w", columns.value);
+        v.length("list_h", (count as f32 * ROW).clamp(ROW, LIST_HEIGHT));
+        let height = panel.height("rows");
+        let mut key = Key::default();
+        key.add((self.listed, &self.theirs));
+        key.nums([columns.field, columns.value]);
+        let mut rows = panel.rows();
+        rows.height = ROW;
+        rows.shape = self.listed;
+        let changed = rows.fill(height, count, key.finish(), |at, row| {
+            let c = &conflicts.unwrap_or_default()[at];
+            let path = field_label(&c.path);
+            row.id(id_of(&c.path)).tip(&c.path);
+            let label = |text: String, width: f32| Text {
+                text,
+                color: theme::TEXT,
+                size: 11.5,
+                mono: true,
+                width,
+                cut: false,
+            };
+            row.add(Cell::Text(label(path, columns.field - GAP - 6.0)));
+            let theirs = self.theirs.contains(&c.path);
+            let clear = Color32::TRANSPARENT;
+            let pick = |on: bool| match on {
+                true => (theme::TEXT, theme::ACCENT_SOFT),
+                false => (theme::MUTED, clear),
+            };
+            let mut value = |value: &Option<Value>, (ink, back): (Color32, Color32)| {
+                let width = columns.value - GAP;
+                let text = short(value);
+                row.add(Cell::Field {
+                    text,
+                    ink,
+                    back,
+                    width,
+                });
+            };
+            value(&c.base, (theme::MUTED, clear));
+            value(&c.mine, pick(!theirs));
+            value(&c.theirs, pick(theirs));
+        });
+        drop(rows);
+        if changed {
+            panel.redraw();
         }
     }
 }

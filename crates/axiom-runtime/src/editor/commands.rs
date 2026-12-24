@@ -1223,6 +1223,10 @@ pub(crate) struct Palette {
     pub query: String,
     pub index: usize,
     pub opened: bool,
+    /// The commands for the query, while it is the same.
+    pub found: Option<Vec<&'static Command>>,
+    /// The chosen one is to be scrolled to.
+    pub reveal: bool,
 }
 
 impl Editor {
@@ -1854,147 +1858,9 @@ impl Editor {
     pub(crate) fn command_windows(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         self.options_window(ctx, actions);
         self.build_window(ctx);
-        if let Some(mut palette) = self.palette.take() {
-            let mut keep = true;
-            let mut run = None;
-            egui::Area::new(egui::Id::new("command_palette"))
-                .anchor(egui::Align2::CENTER_TOP, [0.0, 70.0])
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_width(460.0);
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut palette.query)
-                                .hint_text("Type a command…")
-                                .desired_width(f32::INFINITY),
-                        );
-                        if !palette.opened {
-                            edit.request_focus();
-                            palette.opened = true;
-                        }
-                        let query = palette.query.to_lowercase();
-                        let matches: Vec<&Command> = COMMANDS
-                            .iter()
-                            .filter(|c| {
-                                query.split_whitespace().all(|t| {
-                                    c.title.to_lowercase().contains(t)
-                                        || c.id.contains(t)
-                                        || c.menu.to_lowercase().contains(t)
-                                })
-                            })
-                            .collect();
-                        let (down, up, enter, escape) = ui.input(|i| {
-                            (
-                                i.key_pressed(Key::ArrowDown),
-                                i.key_pressed(Key::ArrowUp),
-                                i.key_pressed(Key::Enter),
-                                i.key_pressed(Key::Escape),
-                            )
-                        });
-                        if down {
-                            palette.index =
-                                (palette.index + 1).min(matches.len().saturating_sub(1));
-                        }
-                        if up {
-                            palette.index = palette.index.saturating_sub(1);
-                        }
-                        palette.index = palette.index.min(matches.len().saturating_sub(1));
-                        egui::ScrollArea::vertical()
-                            .max_height(320.0)
-                            .show(ui, |ui| {
-                                for (n, cmd) in matches.iter().enumerate() {
-                                    let blocked = self.command_blocked(cmd.id);
-                                    let text =
-                                        RichText::new(format!("{} › {}", cmd.menu, cmd.title));
-                                    let response = ui
-                                        .add_enabled(
-                                            blocked.is_none(),
-                                            egui::Button::new(text)
-                                                .selected(n == palette.index)
-                                                .shortcut_text(self.shortcut_text(cmd.id))
-                                                .min_size(egui::vec2(ui.available_width(), 0.0)),
-                                        )
-                                        .on_disabled_hover_text(blocked.unwrap_or_default());
-                                    if response.clicked() {
-                                        run = Some(cmd.id);
-                                    }
-                                }
-                                if matches.is_empty() {
-                                    ui.label("No matching command");
-                                }
-                            });
-                        if enter {
-                            run = run.or_else(|| matches.get(palette.index).map(|c| c.id));
-                        }
-                        keep = !escape && run.is_none();
-                    });
-                });
-            if let Some(id) = run {
-                self.invoke(id, actions);
-            }
-            if keep && self.palette.is_none() {
-                self.palette = Some(palette);
-            }
-        }
-        if let Some(mut name) = self.layout.save_as.take() {
-            let mut open = true;
-            let mut save = false;
-            egui::Window::new("Save Layout As")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_TOP, [0.0, 90.0])
-                .show(ctx, |ui| {
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut name)
-                            .hint_text("Layout name")
-                            .desired_width(240.0),
-                    );
-                    if !edit.has_focus() && name.is_empty() {
-                        edit.request_focus();
-                    }
-                    let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    let taken = self.prefs.layouts.contains_key(name.trim());
-                    if taken {
-                        ui.label(RichText::new("Replaces the saved layout with this name").small());
-                    }
-                    save = ui
-                        .add_enabled(layout::valid_name(&name).is_ok(), egui::Button::new("Save"))
-                        .clicked()
-                        || (entered && layout::valid_name(&name).is_ok());
-                });
-            if save {
-                if let Err(e) = self.run_command_with("layout.save_as", Some(&name)) {
-                    self.set_error(format!("{e:#}"));
-                }
-            } else if open && !ctx.input(|i| i.key_pressed(Key::Escape)) {
-                self.layout.save_as = Some(name);
-            }
-        }
-        if self.show_shortcuts {
-            let mut open = true;
-            egui::Window::new("Keyboard Shortcuts")
-                .open(&mut open)
-                .default_width(420.0)
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                        egui::Grid::new("shortcut_table").striped(true).show(ui, |ui| {
-                            for cmd in COMMANDS {
-                                ui.label(RichText::new(cmd.menu).small());
-                                ui.label(cmd.title);
-                                ui.label(RichText::new(self.shortcut_text(cmd.id)).monospace());
-                                ui.end_row();
-                            }
-                        });
-                    });
-                    ui.separator();
-                    ui.label(RichText::new(match &self.prefs_path {
-                        Some(path) => format!("Override in {} → \"shortcuts\": {{\"edit.duplicate\": \"Ctrl+J\"}}", path.display()),
-                        None => "Preferences are not persisted in this session.".into(),
-                    }).small());
-                });
-            self.show_shortcuts = open;
-        }
+        self.palette_window(ctx, actions);
+        self.save_layout_window(ctx);
+        self.shortcuts_window(ctx);
         if self.show_prefs {
             let mut open = true;
             egui::Window::new("Preferences")

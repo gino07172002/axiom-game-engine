@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-25 — Claude (Opus 5.6) — Codex round 23 fixes; palette, Save Layout As, shortcuts and merge in Axiom UI (branch `engine-separation`, local only, never pushed)
+
+**Done:** round 23 (0 P0, 9 P1, 1 P2): 7 P1 and the P2 fixed, 2 P1 declined with reasons in PLAN. Four dialogs moved (`editor/dialogs.rs`, `editor/merge.rs`). New gap G-94: a part of a panel without height made the whole panel fail; `Panel::lay_out` now leaves such a panel out until it has room. New rule from the user: review the whole diff yourself until a pass finds nothing, only then send it to Codex.
+
+**Verification (debug):** `08a3412` (the commit before): 1672 passed / 0 failed / 9 ignored, fmt, clippy, B1-B3, fixture exit 0, `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261225-025639-023`). This commit: `axiom-runtime` lib tests 745 passed / 0 failed in four parts before the last self-review edits, after them the dialog, merge, localization and panel tests again; workspace clippy and fmt pass; 14 mutations (see PLAN). The full gate and smoke of this commit: next entry.
+
+**Not verified:** a live window (real mouse, keyboard, input method); performance of the new panels; the long smokes since `37f52c4`.
+
+**Next:** Codex round 24. Then the options dialogs of the create commands (`editor/options.rs`) and the viewport overlay. World, Input Map, Preferences and the Inspector wait for the Axiom UI upgrade (G-75, G-90).
+
 ## 2026-12-25 — Claude (Opus 5.6) — Codex round 22 fixes; Scene and Game toolbars in Axiom UI (branch `engine-separation`, local only, never pushed)
 
 **Done:** round 22 (2 P0, 6 P1, 1 P2): all fixed, list in PLAN. The toolbars of the Scene and Game tabs are Axiom UI panels (`editor/view_bars.rs`). New gaps G-92 and G-93, both worked around. For panel authors: rows whose click opens a text field set `Rows::fields`; rows whose parts can change set `Rows::shape`; a panel that writes a whole document collects the edits of a frame into one write.

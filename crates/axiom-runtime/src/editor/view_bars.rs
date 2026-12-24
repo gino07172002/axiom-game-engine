@@ -290,6 +290,15 @@ impl Editor {
         panel.begin(ui)?;
         let compiled = &runtime.state.compiled;
         let mut run = vec![];
+        // A pick came before any press after it: the buttons are about what it chose.
+        for (menu, command) in [
+            ("game_aspect", "game.aspect"),
+            ("game_camera", "game.camera"),
+        ] {
+            if let Some(value) = self.take_pick(menu) {
+                self.run_arg(command, &value, actions);
+            }
+        }
         for action in panel.take() {
             match action.name.as_str() {
                 "aspect" => {
@@ -324,25 +333,25 @@ impl Editor {
                         choices,
                         now,
                     );
+                    // The cameras of another world: the menu closes.
+                    if let Some(menu) = &mut self.panel_menu {
+                        let world = self.world_version;
+                        let items = std::mem::replace(&mut menu.items, Box::new(|_| vec![]));
+                        menu.items = Box::new(move |e| match e.world_version == world {
+                            true => items(e),
+                            false => vec![],
+                        });
+                    }
                 }
                 "main" if self.camera_to_set(runtime).is_ok() => {
-                    run.push(("game.main_camera", None));
+                    run.push("game.main_camera");
                 }
                 "overlay" => self.overlay = !self.overlay,
                 _ => {}
             }
         }
-        for (menu, command) in [
-            ("game_aspect", "game.aspect"),
-            ("game_camera", "game.camera"),
-        ] {
-            run.extend(self.take_pick(menu).map(|value| (command, Some(value))));
-        }
-        for (command, arg) in run {
-            match self.run_command_with(command, arg.as_deref()) {
-                Ok(more) => actions.extend(more),
-                Err(e) => self.set_error(format!("{e:#}")),
-            }
+        for command in run {
+            self.run_into(command, actions);
         }
         panel.end(ui, None, |panel| {
             let v = &mut panel.values();

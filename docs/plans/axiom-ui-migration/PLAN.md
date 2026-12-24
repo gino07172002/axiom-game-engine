@@ -536,3 +536,15 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
   - 仍是 egui:吸附間距的彈出視窗(三個可拖曳的數字,G-75)、畫面上的 FPS 與 Frame/Fullscreen 按鈕。
   - 圖:`target/ui-m3/l-scene-bar.png`、`l-game-bar.png`、`l-localization-narrow.png`(離屏)。
   - World(8 條滑桿)與 Input Map(deadzone)因 G-75 跳過,和 Inspector 一起等 Axiom UI 升級。
+- **Codex 第 23 輪**(`a469e3a..08a3412`,0 P0、9 P1、1 P2):修 7 條 P1 與 P2,2 條 P1 不改。
+  - Game 工具列:先套用選單選的攝影機,再處理按鈕;世界改變時攝影機選單關閉。
+  - 分頁縮到清單沒有高度時,面板不再停用到重開(G-94)。掃描 15 個分頁的各種大小,Assets 原本也有同樣的問題。
+  - 點開 Localization 的格子後,同一幀貼上或打的字會進到格子裡(`Panel::early`)。同一幀多筆編輯只複製 `ui.document`,不複製整個世界。
+  - 補間:同一幀的 revision 移除的片段不會被選到。補 AI/Protocol 清單的測試。閒置時不再每幀配置面板清單。
+  - 不改:從 Scene 選單選了 Save view 之後分頁才關閉,書籤仍會存(使用者選的時候分頁還在,同一個命令在選單列也有,只是檢視狀態)。同一幀內在列與工具列各點一次時,列的先處理(要在一幀內完成兩次點擊;結果可以復原)。
+- **對話框:命令面板、Save Layout As、快捷鍵清單、merge**(完成,2026-12-25)。`editor/dialogs.rs`、`editor/merge.rs`。視窗外框仍是 egui(G-82)。
+  - 與 egui 版不同:快捷鍵與 merge 視窗不能改大小;merge 的值放不下時截短,提示是欄位的完整路徑;按鈕靠左。命令面板點到停用的命令後鍵盤仍留在輸入欄。
+  - merge 的按鈕只對按下時的那份清單有效(Cancel 除外)。
+  - 仍是 egui:Preferences(三個可拖曳的數字,G-75)、建立物件的 options 對話框(下一步)。
+  - 圖:`target/ui-m3/l-palette.png`、`l-shortcuts.png`、`l-save-layout.png`、`l-merge.png`(離屏)。
+- **送 Codex 之前先自審**(2026-12-25 起,使用者要求):重讀完整 diff,直到連續一輪沒有新發現。這一批自審三輪,自己找到並修掉 5 個問題;變異測試 14 個:12 個被抓到,1 個補測試,1 個是多餘的一行(刪除)。

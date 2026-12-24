@@ -253,6 +253,9 @@ fn stale_proposal_merge_picks_per_field_and_approves_as_one_revision() {
     ));
     h.host(&s, &actions);
     h.wait("merge listing", |e| e.merge.prepared.is_some());
+    // The window takes the size of the list in the frame after.
+    h.frame(vec![]);
+    h.frame(vec![]);
     h.frame(vec![]);
     let observed = h.editor.observation()["merge"].clone();
     assert_eq!(observed["state"], "ready");
@@ -399,7 +402,9 @@ fn stale_inspector_draft_merges_field_by_field_like_a_proposal() {
     h.editor
         .run_command_with("merge.pick", Some(&format!("{CRATE_POSITION}=theirs")))
         .unwrap();
-    h.frame(vec![]);
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
     assert!(h
         .click(h.rect("merge:commit").center(), PointerButton::Primary)
         .is_empty());

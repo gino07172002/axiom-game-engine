@@ -405,3 +405,39 @@ fn the_bars_over_the_views_are_drawn() {
     h.editor.previewing = true;
     picture(&mut h.editor, &h.runtime, "game-bar", [1024, 600]);
 }
+
+#[test]
+fn a_camera_picked_right_before_the_button_is_the_one_it_sets() {
+    let (_, mut h) = two_cameras();
+    // The button is of the camera of the pick that has yet to be taken.
+    h.editor.game.camera = Some("second".into());
+    h.frame();
+    h.frame();
+    let main = h.editor.world.entities.iter();
+    let main = main.filter(|e| e.components.contains_key("render.camera") && e.id != "second");
+    let main = main.map(|e| e.id.clone()).next().unwrap();
+    let at = h.editor.rects["game:main"].center();
+    h.editor.panel_pick = Some(("game_camera", main.clone()));
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let (actions, _) = h.run(vec![Event::PointerMoved(at), button(true), button(false)]);
+    assert_eq!(h.editor.game.camera, Some(main));
+    assert!(actions.is_empty(), "the one it is already");
+}
+
+#[test]
+fn the_menu_of_the_cameras_closes_when_the_world_changes() {
+    let (world, mut h) = two_cameras();
+    h.click("game:camera");
+    let mut bars = Driver::sized(&h.editor, [1400, 1300], 1.0);
+    assert!(bars.open_panel_menu(&mut h.editor));
+    bars.frame(&h.editor);
+    assert!(bars.entry("second").is_some());
+    h.editor.update(2, world, true);
+    bars.frame(&h.editor);
+    assert!(bars.entry("second").is_none());
+}
