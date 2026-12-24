@@ -17,6 +17,8 @@ use serde_json::{json, Value};
 
 const ROW: f32 = 24.0;
 const KEY_COLUMN: f32 = 190.0;
+/// The least of it, where the tab is narrow.
+const LEAST_KEY: f32 = 60.0;
 /// The least width of the column of a locale; the ones that do not fit are paged through.
 const COLUMN: f32 = 170.0;
 
@@ -29,7 +31,7 @@ pub(crate) struct LocUi {
     pub new_key: String,
     pub new_locale: String,
     /// The first locale on screen.
-    first: usize,
+    pub first: usize,
     pub model: Option<Model>,
     rows: Option<Rows>,
     /// Times the model / the filtered rows were rebuilt (tests: not per frame).
@@ -162,7 +164,7 @@ Window #root "":
     Row visible=@none:
       {create}    WrapRow #bar gap=6 align=center visible=@some:
 {bar}    Row #head gap=0 h=22 align=center visible=@some:
-      Text "KEY" w={KEY_COLUMN} font=11 color={muted}
+      Text "KEY" w=@key_w font=11 color={muted}
       for l in @locales key=l.id:
         Row w=@l.w h=22 gap=6 align=center:
           Text @l.name font=12.5 weight=600 color={text}
@@ -170,7 +172,7 @@ Window #root "":
           Text @l.missing visible=@l.has_missing font=11 color={error}
           Text @l.same visible=@l.has_same hit fill truncate=true tooltip=@l.same font=11 color={warning}
           Button "x" w=20 h=20 radius=5 font=11 weight=400 bg={control} border={control} color={text} visible=@l.removable tooltip="Remove this locale" -> remove_locale(@l.id)
-    Overlay #grid fill visible=@some:
+    Overlay #grid fill clip=true visible=@some:
       Rows #rows fill
       Input #cell x=@cell_x y=@cell_y w=@cell_w {FIELD} visible=@editing <-> cell -> set
 "#,
@@ -205,17 +207,22 @@ struct Columns {
     first: usize,
     count: usize,
     width: f32,
+    /// Of the column of the keys.
+    key: f32,
 }
 
 impl Columns {
     fn of(width: f32, locales: usize, first: usize) -> Self {
         // The scroll bar has its place too.
-        let room = (width - KEY_COLUMN - 12.0).max(COLUMN);
+        let width = width - 12.0;
+        let key = (width - COLUMN).clamp(LEAST_KEY, KEY_COLUMN);
+        let room = (width - key).max(TOOL);
         let count = ((room / COLUMN) as usize).clamp(1, locales.max(1));
         Self {
             first: first.min(locales.saturating_sub(count)),
             count,
             width: room / count as f32,
+            key,
         }
     }
 
@@ -230,6 +237,31 @@ impl Editor {
     pub(super) fn loc_edit(&mut self, edit: &LocEdit) -> Option<Action> {
         let result = ops::edit_localization(&self.world, edit);
         self.tuning_write(result)
+    }
+
+    /// The edits of one frame, each on what the one before made, as one write: every edit
+    /// replaces the document.
+    fn loc_edits(&mut self, edits: &[LocEdit]) -> Option<Action> {
+        if let [edit] = edits {
+            return self.loc_edit(edit);
+        }
+        let mut world = (*self.world).clone();
+        let mut all = vec![];
+        for edit in edits {
+            let made = ops::edit_localization(&world, edit).and_then(|made| {
+                let mut next = world.clone();
+                for edit in &made {
+                    edit.clone().apply(&mut next, &self.registry)?;
+                }
+                world = next;
+                Ok(made)
+            });
+            match made {
+                Ok(made) => all.extend(made),
+                Err(error) => self.problem(&error),
+            }
+        }
+        self.tuning_write(Ok(all))
     }
 
     /// Brings the model and the filtered rows up to the world and the filter.
@@ -278,7 +310,10 @@ impl Editor {
         panel.begin(ui)?;
         let editable = !self.previewing;
         // An open cell first: a click on another one opens that after it.
-        self.loc_cell(ui, panel, actions);
+        let mut edits = vec![];
+        self.loc_cell(ui, panel, &mut edits);
+        // Then the rows, as they were drawn: a control can turn the page.
+        self.loc_clicks(panel, editable, &mut edits);
         for (name, shown) in [
             ("query", "query_shown"),
             ("key_text", "key_shown"),
@@ -303,16 +338,15 @@ impl Editor {
                 "add_key" if editable && !st.new_key.trim().is_empty() => {
                     let key = std::mem::take(&mut st.new_key).trim().to_owned();
                     let text = String::new();
-                    actions.extend(self.loc_edit(&LocEdit::AddKey { key, text }));
+                    edits.push(LocEdit::AddKey { key, text });
                 }
                 "add_locale" if editable && !st.new_locale.trim().is_empty() => {
                     let locale = std::mem::take(&mut st.new_locale).trim().to_owned();
-                    actions.extend(self.loc_edit(&LocEdit::AddLocale { locale, from: None }));
+                    edits.push(LocEdit::AddLocale { locale, from: None });
                 }
                 "remove_locale" if editable => {
-                    if let Some(locale) = action.args.into_iter().next() {
-                        actions.extend(self.loc_edit(&LocEdit::RemoveLocale { locale }));
-                    }
+                    let locale = action.args.into_iter().next();
+                    edits.extend(locale.map(|locale| LocEdit::RemoveLocale { locale }));
                 }
                 "create" if editable => match self.run_command("asset.new_ui_document") {
                     Ok(more) => actions.extend(more),
@@ -321,7 +355,6 @@ impl Editor {
                 _ => {}
             }
         }
-        self.loc_clicks(panel, editable, actions);
         self.loc_refresh();
         let mut st = std::mem::take(&mut self.tuning.loc);
         let mut open = false;
@@ -350,7 +383,6 @@ impl Editor {
         if let (Some(m), Some(c)) = (&st.model, &columns) {
             st.mark(m, c, panel, &mut self.rects);
         }
-        let mut left = None;
         if let Some((key, locale, text, focused)) = &mut st.editing {
             if !*focused && open {
                 panel.focus(ui.ctx(), "cell");
@@ -358,25 +390,25 @@ impl Editor {
                 ui.ctx().request_repaint();
             } else if !open {
                 // Scrolled or filtered away: as clicking elsewhere.
-                left = Some(LocEdit::Set {
+                edits.push(LocEdit::Set {
                     locale: std::mem::take(locale),
                     key: std::mem::take(key),
                     text: std::mem::take(text),
                 });
             }
         }
-        if left.is_some() {
+        if !open && st.editing.as_ref().is_some_and(|(key, ..)| key.is_empty()) {
             st.editing = None;
         }
         self.tuning.loc = st;
-        if let Some(edit) = left {
-            actions.extend(self.loc_edit(&edit));
+        if !edits.is_empty() {
+            actions.extend(self.loc_edits(&edits));
         }
         result
     }
 
     /// The cell that is edited: Enter, Tab and a click elsewhere commit it, Escape does not.
-    fn loc_cell(&mut self, ui: &Ui, panel: &mut Panel, actions: &mut Vec<Action>) {
+    fn loc_cell(&mut self, ui: &Ui, panel: &mut Panel, edits: &mut Vec<LocEdit>) {
         let st = &mut self.tuning.loc;
         let Some((.., text, true)) = &mut st.editing else {
             return;
@@ -391,11 +423,11 @@ impl Editor {
         } else if !panel.has_focus("cell") || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             // One revision, none if it is unchanged.
             let (key, locale, text, _) = st.editing.take().expect("matched above");
-            actions.extend(self.loc_edit(&LocEdit::Set { locale, key, text }));
+            edits.push(LocEdit::Set { locale, key, text });
         }
     }
 
-    fn loc_clicks(&mut self, panel: &mut Panel, editable: bool, actions: &mut Vec<Action>) {
+    fn loc_clicks(&mut self, panel: &mut Panel, editable: bool, edits: &mut Vec<LocEdit>) {
         let width = panel.size("rows").x;
         let mut rows = panel.rows();
         if !panel.holds() {
@@ -411,9 +443,9 @@ impl Editor {
             };
             let c = Columns::of(width, m.locales.len(), st.first);
             let part = click.part(|x, _| {
-                if x >= KEY_COLUMN - GAP * 0.5 {
-                    Part::Locale(((x - KEY_COLUMN).max(0.0) / c.width) as usize)
-                } else if x >= KEY_COLUMN - TOOL - GAP * 1.5 {
+                if x >= c.key - GAP * 0.5 {
+                    Part::Locale(((x - c.key).max(0.0) / c.width) as usize)
+                } else if x >= c.key - TOOL - GAP * 1.5 {
                     Part::Delete
                 } else {
                     Part::Key
@@ -427,7 +459,7 @@ impl Editor {
             match part {
                 _ if click.button != PointerButton::Left => {}
                 Part::Delete => {
-                    actions.extend(self.loc_edit(&LocEdit::RemoveKey { key }));
+                    edits.push(LocEdit::RemoveKey { key });
                 }
                 Part::Locale(at) => {
                     let at = c.first + at.min(c.count - 1);
@@ -446,11 +478,18 @@ impl LocUi {
         let size = panel.size("rows");
         let mut key = Key::default();
         key.add((m.key, &self.filter, self.missing_only, c.first, c.count));
-        key.nums([c.width]);
+        key.nums([c.width, c.key]);
         let open = self.editing.as_ref().map(|(key, locale, ..)| (key, locale));
         key.add(open);
         let mut rows = panel.rows();
         rows.height = ROW;
+        rows.fields = true;
+        let mut shape = Key::default();
+        shape.nums([c.width, c.key]);
+        c.locales(m).for_each(|(_, locale)| {
+            shape.add(locale);
+        });
+        rows.shape = shape.finish();
         let changed = rows.fill(size.y, shown.len(), key.finish(), |at, row| {
             m.write(row, shown[at] as usize, c, open);
         });
@@ -459,6 +498,7 @@ impl LocUi {
             panel.redraw();
         }
         let v = &mut panel.values();
+        v.length("key_w", c.key);
         let (keys, locales) = (m.keys.len(), m.locales.len());
         v.text("counts", format_args!("{keys} keys · {locales} locales"));
         v.text("shown", format_args!("{} shown", shown.len()));
@@ -515,7 +555,7 @@ impl LocUi {
             let place = panel.rows().place(all, row)?;
             // A row that is partly out keeps its field as long as its middle is in.
             let middle = place.y + place.h * 0.5;
-            let x = KEY_COLUMN + (at - c.first) as f32 * c.width;
+            let x = c.key + (at - c.first) as f32 * c.width;
             (0.0..size.y).contains(&middle).then_some([x, place.y])
         });
         let mut v = panel.values();
@@ -561,10 +601,10 @@ impl LocUi {
                 egui::Rect::from_min_size(min, egui::vec2(w, place.height()))
             };
             for (at, l) in c.locales(m) {
-                let x = KEY_COLUMN + (at - c.first) as f32 * c.width;
+                let x = c.key + (at - c.first) as f32 * c.width;
                 rects.insert(format!("loc:cell:{l}:{key}"), part(x, c.width - GAP));
             }
-            let x = KEY_COLUMN - TOOL - GAP;
+            let x = c.key - TOOL - GAP;
             rects.insert(format!("loc:remove_key:{key}"), part(x, TOOL));
         }
         // The items of a loop have no name of their own: found by what they say.
@@ -596,7 +636,7 @@ impl Model {
             color: theme::TEXT,
             size: 12.0,
             mono: true,
-            width: KEY_COLUMN - TOOL - GAP * 2.0 - 6.0,
+            width: c.key - TOOL - GAP * 2.0 - 6.0,
             cut: false,
         }));
         row.add(Cell::Tool(Icon::Delete, None));

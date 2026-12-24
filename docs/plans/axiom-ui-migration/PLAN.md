@@ -524,3 +524,15 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
   - 與 egui 版不同:欄位放不下的 locale 用 `<`/`>` 翻頁,不是左右捲動;移除 key 的按鈕只在指標所在的列出現;正在編輯的格子被捲走或篩掉時會提交;停用按鈕的提示是原因。
   - 圖:`target/ui-m3/l-localization.png`、`l-localization-paged.png`(離屏)。
   - Input Map 還是 egui:它的 deadzone 是可拖曳的數字欄(G-75),等 Axiom UI 升級。
+- **Codex 第 22 輪**(`76845b1..a469e3a`,2 P0、6 P1、1 P2):全修,每條都有測試。
+  - P0:同一幀內提交格子又新增 key(或增刪 locale)時,後一筆會用舊文件蓋掉前一筆。每一幀的編輯改成依序套用在同一份文件上,合成一次寫入;其中一筆被拒絕時其他筆照寫。
+  - P0:點開格子後馬上按 Delete,會刪掉場景裡選取的物件。面板給出鍵盤焦點的當下就標記「正在打字」;會開啟文字欄的列(`Rows::fields`)也算點在文字欄上。
+  - 已有焦點的面板文字欄,同一批事件裡在欄外按下之後的按鍵是快捷鍵(`Panels::typed_after_a_press`)。
+  - 列的點擊在工具列的動作之前解讀,而且按下與放開時的欄位配置要相同(`Rows::shape`)。取得焦點時清掉欄位的復原紀錄(G-92)。滾輪在編輯中的格子上也會捲動清單(G-93),捲出去的格子會被裁切。分頁很窄時 key 欄縮小,至少看得到一個 locale。
+  - 補間:畫面還是前一個片段時點分頁也算數。P2:Changes 與 AI/Protocol 不再累積點擊。
+  - 變異測試 11 個:10 個被抓到,1 個(窄分頁的 key 欄)收緊測試後抓到。
+- **Scene 與 Game 分頁的工具列**(完成,2026-12-25)。`editor/view_bars.rs`。egui 的 `pill`、`pill_group`、`look_toolbar` 刪除。
+  - 與 egui 版不同:選單項目沒有提示(G-77);存取視角的命令在兩個子選單裡;顯示模式選單少了「沒有線框模式」的說明。
+  - 仍是 egui:吸附間距的彈出視窗(三個可拖曳的數字,G-75)、畫面上的 FPS 與 Frame/Fullscreen 按鈕。
+  - 圖:`target/ui-m3/l-scene-bar.png`、`l-game-bar.png`、`l-localization-narrow.png`(離屏)。
+  - World(8 條滑桿)與 Input Map(deadzone)因 G-75 跳過,和 Inspector 一起等 Axiom UI 升級。

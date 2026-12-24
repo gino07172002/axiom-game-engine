@@ -268,15 +268,17 @@ impl Panels {
         }
     }
 
-    /// The events of this frame that are for a text field pressed in it, although it does not
-    /// have the keyboard yet: from that press to one elsewhere.
+    /// The events of this frame that are for a text field of a panel: until a press elsewhere if
+    /// it has the keyboard, and from a press on one to the next elsewhere.
     pub(super) fn typed_after_a_press(&self, ctx: &egui::Context) -> Vec<Range<usize>> {
-        if presses(ctx).is_empty() {
-            return vec![];
-        }
         let now = ctx.cumulative_pass_nr();
         let shown = self.list.iter().map(|(_, panel)| panel);
         let shown: Vec<&Panel> = shown.filter(|panel| panel.pass + 1 >= now).collect();
+        let typing = |panel: &&Panel| panel.keys && panel.session.is_text_input_focused(1);
+        let typing = shown.iter().any(typing);
+        if !typing && presses(ctx).is_empty() {
+            return vec![];
+        }
         // The buttons each panel holds: as it does, a press while there is one counts for nothing.
         let mut held: Vec<_> = shown.iter().map(|panel| panel.held).collect();
         // Not under the lock on the input: `owns` asks the context too.
@@ -293,7 +295,7 @@ impl Panels {
             i.events.iter().enumerate().filter_map(button).collect()
         });
         let mut ranges: Vec<Range<usize>> = vec![];
-        let mut from = None;
+        let mut from = typing.then_some(0);
         for (at, place, slot, pressed) in buttons {
             if !pressed {
                 held.iter_mut().for_each(|held| held[slot] = false);
@@ -305,9 +307,7 @@ impl Panels {
             }
             let field = hit.is_some_and(|hit| {
                 held[hit][slot] = true;
-                let [x, y] = shown[hit].local(place);
-                let hit = shown[hit].session.hit_test(1, x, y);
-                hit.is_some_and(|hit| matches!(&*hit.kind, "Input" | "NumberInput" | "TextArea"))
+                shown[hit].field_at(place) || shown[hit].opens_a_field(place)
             });
             ranges.extend(from.take().map(|from| from..at));
             from = field.then_some(at);
@@ -701,13 +701,36 @@ impl Panel {
         self.seen.contains(at) && top.map_or(background, |top| top == self.layer)
     }
 
+    /// A text field is at a place of the window.
+    fn field_at(&self, at: Pos2) -> bool {
+        let [x, y] = self.local(at);
+        let hit = self.session.hit_test(1, x, y);
+        hit.is_some_and(|hit| matches!(&*hit.kind, "Input" | "NumberInput" | "TextArea"))
+    }
+
+    /// A click there opens one ([`Rows::fields`]).
+    fn opens_a_field(&self, at: Pos2) -> bool {
+        self.rows().fields && self.rect("rows").is_some_and(|r| r.contains(at))
+    }
+
     /// A mouse button is held that went down on the panel.
     pub(crate) fn holds(&self) -> bool {
         self.held != [false; 3]
     }
 
     /// Gives the keyboard to the control `id`, which was laid out.
+    /// It starts anew: what was typed into it for another subject cannot be brought back in it.
     pub(crate) fn focus(&mut self, ctx: &egui::Context, id: &str) {
+        // Its own list of undone texts outlives a new value (GAPS.md G-92).
+        let engine = &mut self.session.engine;
+        let field = engine.instance_id_by_author(id);
+        if let Some(state) = field.and_then(|id| engine.instances.state_mut(&id)) {
+            for old in ["undo_stack", "redo_stack"] {
+                state.shift_remove(old);
+            }
+        }
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(TYPING), pass));
         ctx.memory_mut(|m| m.request_focus(self.id));
         self.keys = true;
         self.session.set_focus(1, Some(id), false);
@@ -915,7 +938,14 @@ impl Panel {
                 };
                 if let Some(at) = ctx.input(|i| i.pointer.hover_pos()) {
                     let ([x, y], d) = (self.local(at), *delta * step);
-                    self.session.wheel_event(1, x, y, d.x, d.y)?;
+                    let over = |r: egui::Rect| r.contains(at);
+                    if self.field_at(at) && self.rect("rows").is_some_and(over) {
+                        // A field over a row: the list is beside it for the session, not under.
+                        let moved = self.rows().wheel(d.y);
+                        self.stale |= moved;
+                    } else {
+                        self.session.wheel_event(1, x, y, d.x, d.y)?;
+                    }
                 }
             }
             Event::Copy => self.copy(ctx, "c")?,
@@ -1161,10 +1191,13 @@ const TYPING: &str = "axiom_ui_typing";
 /// Whether the keyboard goes to a text field, of egui or of a panel: then keys and the clipboard
 /// are not the editor's.
 pub(super) fn typing(ctx: &egui::Context) -> bool {
-    let field = ctx.memory(|m| m.focused());
-    let field = field.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
     let last = ctx.data(|d| d.get_temp::<u64>(egui::Id::new(TYPING)));
-    field || last.is_some_and(|pass| pass + 1 >= ctx.cumulative_pass_nr())
+    typing_in_egui(ctx) || last.is_some_and(|pass| pass + 1 >= ctx.cumulative_pass_nr())
+}
+
+pub(super) fn typing_in_egui(ctx: &egui::Context) -> bool {
+    let field = ctx.memory(|m| m.focused());
+    field.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
 }
 
 fn modifiers(m: egui::Modifiers) -> KeyModifiers {
@@ -1219,6 +1252,13 @@ impl Panels {
     pub(super) fn says(&mut self, name: &str, label: &str) -> bool {
         let mut panels = self.list.iter_mut().filter(|(n, _)| *n == name);
         panels.any(|(_, panel)| !panel.text_places(label).unwrap().is_empty())
+    }
+    pub(super) fn rect_of(&self, name: &str, id: &str) -> egui::Rect {
+        self.get(name).rect(id).unwrap()
+    }
+    /// Clicks on rows that nobody asked for yet.
+    pub(super) fn clicks(&self, name: &str) -> usize {
+        self.get(name).rows().clicks().len()
     }
     /// The panel would be drawn again.
     pub(super) fn stale(&self, name: &str) -> bool {

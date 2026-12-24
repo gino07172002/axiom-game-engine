@@ -1008,6 +1008,27 @@ fn a_key_pressed_before_a_revision_of_its_clip_is_not_dragged() {
 }
 
 #[test]
+fn a_tab_clicked_while_the_one_before_is_still_drawn_counts() {
+    let script = "create cube id=door\ntween door clip open\ntween door clip close\n\
+                  tween door clip shut";
+    let mut h = Harness::new(acl(&lab(), script));
+    h.editor.select(Some("door".into()));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let tabs = ["open", "shut"].map(|clip| h.rect(&format!("tween:clip:{clip}")).center());
+    for at in tabs {
+        h.frame(vec![
+            Event::PointerMoved(at),
+            press(at, true),
+            press(at, false),
+        ]);
+    }
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!(h.editor.tween_ui.clip.as_deref(), Some("shut"));
+}
+
+#[test]
 fn the_events_beside_a_clip_are_its_own_right_after_it_is_shown() {
     let (start, _) = two_clips();
     let script = "event declare door_a\nevent declare door_b\n\

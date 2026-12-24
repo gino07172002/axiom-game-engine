@@ -226,6 +226,10 @@ fn changes_and_the_agent_tab_say_what_they_are_about() {
         ["changed  /entities/@stage~1crate/label"]
     );
     idle(&mut h, "changes");
+    // Clicks on lines that do nothing are not kept.
+    let rows = h.editor.panels.rect_of("changes", "rows");
+    click_at(&mut h, rows.min + egui::vec2(40.0, 10.0));
+    assert_eq!(h.editor.panels.clicks("changes"), 0);
     let mut h = open("agent");
     h.editor.select(Some("stage/crate".into()));
     h.frame();

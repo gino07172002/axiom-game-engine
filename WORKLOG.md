@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2026-12-25 — Claude (Opus 5.6) — Codex round 22 fixes; Scene and Game toolbars in Axiom UI (branch `engine-separation`, local only, never pushed)
+
+**Done:** round 22 (2 P0, 6 P1, 1 P2): all fixed, list in PLAN. The toolbars of the Scene and Game tabs are Axiom UI panels (`editor/view_bars.rs`). New gaps G-92 and G-93, both worked around. For panel authors: rows whose click opens a text field set `Rows::fields`; rows whose parts can change set `Rows::shape`; a panel that writes a whole document collects the edits of a frame into one write.
+
+**Verification (debug):** `a469e3a` (the commit before): 1660 passed / 0 failed / 9 ignored, fmt, clippy, B1-B3, fixture exit 0, `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261225-020044-637`). This commit: `axiom-runtime` lib tests 733 passed / 0 failed in four parts, fmt and workspace clippy pass, 11 mutations (see PLAN). After that run one assertion was added to `a_narrow_tab_still_shows_a_locale`; it was run on its own. The full gate and smoke of this commit: next entry.
+
+**Skipped until the Axiom UI upgrade:** World and Input Map (G-75), the Inspector (G-75, G-90).
+
+**Not verified:** a live window (real mouse, keyboard, input method); performance of the new panels; the long smokes since `37f52c4`.
+
+**Next:** Codex round 23. Then the dialogs and the viewport overlay, where nothing is missing; the rest waits for an Axiom UI with G-90 fixed.
+
 ## 2026-12-25 — Claude (Opus 5.6) — Codex round 21 fixes; Localization in Axiom UI (branch `engine-separation`, local only, never pushed)
 
 **Done:** round 21 (0 P0, 8 P1, 1 P2): all P1 fixed, list in PLAN. The Localization tab is an Axiom UI panel. A new command that acts on the selection goes into `commands::SELECTION_COMMANDS` (a test names the ones that are missing).

@@ -180,3 +180,169 @@ fn play_and_a_world_without_a_document_write_nothing() {
     h.frame();
     assert_eq!(click(&mut h, "loc:create").len(), 1);
 }
+
+fn click_events(at: Pos2) -> Vec<Event> {
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    vec![Event::PointerMoved(at), button(true), button(false)]
+}
+
+/// The catalogs after the one write of `actions`.
+fn written(h: &Harness, actions: &[Action]) -> Value {
+    let [Action::Write {
+        request: axiom_core::Request::Apply { edits, .. },
+        ..
+    }] = actions
+    else {
+        panic!("one write, not {}", actions.len());
+    };
+    let mut world = (*h.editor.world).clone();
+    for edit in edits.clone() {
+        edit.apply(&mut world, &h.editor.registry).unwrap();
+    }
+    world.resources["ui.document"]["catalogs"].clone()
+}
+
+#[test]
+fn what_one_frame_does_to_the_catalog_is_all_kept() {
+    let mut h = open(20, &["en", "de", "zh-TW"]);
+    h.editor.tuning.loc.new_key = "more".into();
+    h.frame();
+    click(&mut h, "loc:cell:en:0key003");
+    h.key(Key::End, Modifiers::NONE);
+    h.run(vec![Event::Text("!".into())]);
+    let mut events = click_events(h.at("loc:add_key"));
+    events.extend(click_events(h.at("loc:remove_locale:de")));
+    let actions = h.run(events);
+    let catalogs = written(&h, &actions);
+    assert_eq!(catalogs["en"]["0key003"], "Line 3!");
+    assert!(catalogs["en"].get("more").is_some());
+    assert!(catalogs.get("de").is_none());
+    // One that is refused leaves the others.
+    let mut h = open(20, &["en", "zh-TW"]);
+    h.editor.tuning.loc.new_key = "0key001".into();
+    h.frame();
+    click(&mut h, "loc:cell:en:0key003");
+    h.key(Key::End, Modifiers::NONE);
+    h.run(vec![Event::Text("!".into())]);
+    let actions = h.run(click_events(h.at("loc:add_key")));
+    let catalogs = written(&h, &actions);
+    assert_eq!(catalogs["en"]["0key003"], "Line 3!");
+    assert_eq!(catalogs["en"]["0key001"], "Line 1");
+}
+
+#[test]
+fn a_key_right_after_the_click_on_a_cell_is_not_the_editors() {
+    let selected = || {
+        let mut h = open(20, &["en", "zh-TW"]);
+        let id = h.editor.world.entities[0].id.clone();
+        h.editor.selected = Some(id);
+        h.frame();
+        h
+    };
+    let mut h = selected();
+    // It does delete the object when no cell was clicked.
+    assert!(!h.run(vec![key(Key::Delete)]).is_empty());
+    for same_frame in [true, false] {
+        let mut h = selected();
+        let mut events = click_events(h.at("loc:cell:en:0key003"));
+        if same_frame {
+            events.push(key(Key::Delete));
+        }
+        assert!(h.run(events).is_empty());
+        assert!(h.run(vec![key(Key::Delete)]).is_empty(), "{same_frame}");
+        assert!(h.run(vec![]).is_empty());
+        assert!(h.editor.tuning.loc.editing.is_some());
+    }
+}
+
+#[test]
+fn a_key_after_a_press_outside_the_field_is_a_shortcut_again() {
+    let mut h = open(20, &["en", "zh-TW"]);
+    click(&mut h, "loc:filter");
+    h.editor.tool = super::Tool::Move;
+    h.run(vec![key(Key::Q)]);
+    assert!(h.editor.tool == super::Tool::Move, "typed");
+    // The line above the rows.
+    let rows = h.editor.panels.rect_of("localization", "rows");
+    let mut events = click_events(rows.min + egui::vec2(20.0, -10.0));
+    events.push(key(Key::Q));
+    h.run(events);
+    h.frame();
+    assert!(h.editor.tool == super::Tool::Select);
+}
+
+#[test]
+fn a_cell_clicked_before_the_page_is_turned_is_the_one_that_was_there() {
+    let names = [
+        "en", "de", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "zh-TW",
+    ];
+    let mut h = open(20, &names);
+    let mut events = click_events(h.at("loc:cell:de:0key003"));
+    events.extend(click_events(h.at("loc:after")));
+    h.run(events);
+    let editing = h.editor.tuning.loc.editing.as_ref();
+    let editing = editing.map(|(key, locale, ..)| (key.as_str(), locale.as_str()));
+    assert_eq!(editing, Some(("0key003", "de")));
+    // Another locale got under the button that is held: none is opened.
+    let mut h = open(20, &names);
+    let at = h.at("loc:cell:de:0key003");
+    h.press(at, true);
+    h.editor.tuning.loc.first = 1;
+    h.frame();
+    h.press(at, false);
+    h.frame();
+    assert!(h.editor.tuning.loc.editing.is_none());
+}
+
+#[test]
+fn undo_in_a_cell_does_not_bring_back_the_text_of_another() {
+    let mut h = open(20, &["en", "zh-TW"]);
+    click(&mut h, "loc:cell:en:0key003");
+    h.key(Key::End, Modifiers::NONE);
+    h.run(vec![Event::Text("!".into())]);
+    h.key(Key::Z, Modifiers::COMMAND);
+    h.frame();
+    let text = |h: &Harness| h.editor.tuning.loc.editing.as_ref().unwrap().2.clone();
+    assert_eq!(text(&h), "Line 3", "undo in the cell itself");
+    h.run(vec![Event::Text("?".into())]);
+    click(&mut h, "loc:cell:en:0key005");
+    h.key(Key::Z, Modifiers::COMMAND);
+    h.frame();
+    assert_eq!(text(&h), "Line 5");
+}
+
+#[test]
+fn the_wheel_over_the_open_cell_scrolls_the_rows() {
+    let mut h = open(200, &["en", "zh-TW"]);
+    let cell = "loc:cell:en:0key010";
+    click(&mut h, cell);
+    let [before, other] = [cell, "loc:cell:en:0key020"].map(|key| h.rects(key));
+    h.wheel(before.center(), -1.0);
+    h.frame();
+    let open_moved = h.rects(cell).min.y - before.min.y;
+    assert!(open_moved < 0.0, "{open_moved}");
+    // As much as beside it.
+    let mut h = open(200, &["en", "zh-TW"]);
+    h.wheel(other.center(), -1.0);
+    h.frame();
+    assert_eq!(h.rects(cell).min.y - before.min.y, open_moved);
+}
+
+#[test]
+fn a_narrow_tab_still_shows_a_locale() {
+    let mut h = open(20, &["en", "de", "zh-TW"]);
+    h.screen.x = 260.0;
+    h.frame();
+    h.frame();
+    let cell = h.rects("loc:cell:en:0key003");
+    assert!(cell.min.x > 60.0 && cell.max.x <= 260.0, "{cell:?}");
+    assert!(cell.width() > 120.0, "{cell:?}");
+    picture(&mut h, "localization-narrow");
+    click(&mut h, "loc:cell:en:0key003");
+    assert!(h.editor.tuning.loc.editing.is_some());
+}

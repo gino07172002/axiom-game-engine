@@ -191,7 +191,7 @@ Window #root "":
         Button #scene_delete "Delete scene" {BUTTON} bg={control} border={border} color={warning} disabled=@busy -> delete_scene
         Button #scene_keep "Cancel" {button} -> cancel
     Text #count @count hit h=18 truncate=true font=11 color=@count_ink tooltip="Drag a row: onto a row = child · onto its top/bottom edge = reorder · here = root"
-    Overlay #list fill:
+    Overlay #list fill clip=true:
       Rows #rows fill
       Input #rename x=@rename_x y=@rename_y w=@rename_w {FIELD} visible=@renaming <-> name -> renamed
 "#,

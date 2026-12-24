@@ -1251,6 +1251,10 @@ impl Editor {
         COMMANDS.iter().any(|c| self.shortcuts(c.id).contains(&it))
     }
     pub(crate) fn shortcut_text(&self, id: &str) -> String {
+        self.shortcut(id).to_owned()
+    }
+
+    pub(super) fn shortcut(&self, id: &str) -> &str {
         self.prefs
             .shortcuts
             .get(id)
@@ -1260,7 +1264,6 @@ impl Editor {
             .split('|')
             .next()
             .unwrap_or("")
-            .to_owned()
     }
 
     /// The part of `command_blocked` that depends only on whether Play runs (`playing`).

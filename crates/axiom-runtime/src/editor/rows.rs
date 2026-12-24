@@ -82,6 +82,8 @@ pub(crate) struct Click {
     width: [f32; 2],
     /// Down and up on the [`Cell::Button`], or neither.
     on_button: Option<bool>,
+    /// The parts of the row are still the ones it went down on ([`Rows::shape`]).
+    same: bool,
 }
 
 impl Click {
@@ -89,7 +91,7 @@ impl Click {
     /// down on another part than up.
     pub(crate) fn part<T: PartialEq>(&self, part: impl Fn(f32, f32) -> T) -> Option<T> {
         let [down, up] = [0, 1].map(|at| part(self.x[at], self.width[at] - self.x[at]));
-        (down == up).then_some(up)
+        (down == up && self.same).then_some(up)
     }
 
     pub(crate) fn on_button(&self) -> Option<bool> {
@@ -132,9 +134,13 @@ pub(crate) struct Rows {
     clicks: Vec<Click>,
     /// Where each held button went down, from the left end of its row, how wide that was, and
     /// whether it was on its [`Cell::Button`]: the list can change before the release.
-    pressed_at: [(f32, f32, bool); 3],
+    pressed_at: [(f32, f32, bool, u64); 3],
     /// Rows can be dragged, also out of the list.
     pub draggable: bool,
+    /// What the parts of a row are, where that can change: a press counts only on the same ones.
+    pub shape: u64,
+    /// A click can open a text field over a row: what is typed after it is not for shortcuts.
+    pub fields: bool,
     /// The row the left button holds and where it went down, until it is dragged.
     grab: Option<(u64, [f32; 2])>,
     drags: Vec<Drag>,
@@ -294,6 +300,11 @@ impl Rows {
         self.drag = None;
         self.pressed = [None; 3];
         self.drags.retain(|drag| drag.to.is_some());
+    }
+
+    /// As the wheel does. `true`: it has to be drawn anew.
+    pub(crate) fn wheel(&mut self, dy: f32) -> bool {
+        self.scroll_to(self.scroll - dy)
     }
 
     /// Scrolls so that `row` is on screen.
@@ -700,7 +711,7 @@ impl WidgetPaintProvider for RowsWidget {
             "pointerdown" => {
                 rows.pressed[slot] = id;
                 let on = rows.on_button(over, x);
-                rows.pressed_at[slot] = (x - ctx.rect.x, rows.width(ctx.rect), on);
+                rows.pressed_at[slot] = (x - ctx.rect.x, rows.width(ctx.rect), on, rows.shape);
                 if let Some(thumb) = rows.thumb(ctx.rect).filter(|t| left && x >= t.x - 2.0) {
                     // Beside the thumb, its middle comes to the pointer.
                     let inside = (thumb.y..thumb.bottom()).contains(&y);
@@ -750,7 +761,7 @@ impl WidgetPaintProvider for RowsWidget {
                 } else if let Some(row) = rows.pressed[slot].take().filter(|_| ctx.press_matched) {
                     // Released on another row, or on none: no click.
                     if id == Some(row) {
-                        let (from, width, down) = rows.pressed_at[slot];
+                        let (from, width, down, shape) = rows.pressed_at[slot];
                         let up = rows.on_button(over, x);
                         let click = Click {
                             id: row,
@@ -758,6 +769,7 @@ impl WidgetPaintProvider for RowsWidget {
                             x: [from, x - ctx.rect.x],
                             width: [width, rows.width(ctx.rect)],
                             on_button: (down == up).then_some(up),
+                            same: shape == rows.shape,
                         };
                         rows.clicks.push(click);
                     }
@@ -775,8 +787,7 @@ impl WidgetPaintProvider for RowsWidget {
 
     fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, _dx: f32, dy: f32) -> bool {
         let mut rows = self.rows();
-        let to = rows.scroll - dy;
-        ctx.dirty_paint |= rows.scroll_to(to);
+        ctx.dirty_paint |= rows.wheel(dy);
         true
     }
 }

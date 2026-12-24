@@ -291,41 +291,6 @@ pub(crate) fn section_with_actions(
     ui.add_space(8.0);
 }
 
-/// Height of the top bar's pill controls.
-pub(crate) const PILL_H: f32 = 32.0;
-
-/// A rounded, bordered pill holding `add` (left to right, vertically centered); the whole
-/// pill senses clicks (drop-down pills).
-pub(crate) fn pill(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Response {
-    Frame::new()
-        .fill(CONTROL)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 0))
-        .show(ui, |ui| {
-            ui.set_min_height(PILL_H - 2.0);
-            ui.spacing_mut().item_spacing.x = 6.0;
-            // horizontal keeps the parent's direction (with_layout would take the whole width
-            // of a right-to-left parent).
-            ui.horizontal(add);
-        })
-        .response
-        .interact(Sense::click())
-}
-
-/// A pill grouping icon buttons (undo / redo, transport, settings).
-pub(crate) fn pill_group<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
-    Frame::new()
-        .fill(CONTROL)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(1))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.horizontal(add).inner
-        })
-}
-
 /// Paints `color` over the four corners of `rect` outside a rounded rectangle of `radius`
 /// (rounds a view the renderer composites as a plain rectangle). Four small fans.
 pub(crate) fn round_corners(

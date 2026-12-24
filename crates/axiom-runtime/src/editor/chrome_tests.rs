@@ -299,3 +299,109 @@ fn narrow_panels_keep_the_hierarchy_toolbar_and_transform_fields_on_screen() {
     let z = rects["inspector:position.z"];
     assert!(z.max.x <= 1024.0, "{z:?}");
 }
+
+fn two_cameras() -> (World, Harness) {
+    let mut store = Store::memory_with(crate::installed_registry().authoring, lab()).unwrap();
+    let acl = Request::Acl {
+        text: "create camera id=second".into(),
+        preview: false,
+        expected_rev: None,
+        propose: false,
+    };
+    store.execute(acl).unwrap();
+    let world = store.current().unwrap().1;
+    let mut h = Harness::new();
+    h.runtime = WorldRuntime::new(world.clone(), 1, crate::installed_registry()).unwrap();
+    h.editor = Editor::new(world.clone(), 1, None);
+    h.editor.run_command("window.game").unwrap();
+    h.frame();
+    h.frame();
+    (world, h)
+}
+
+#[test]
+fn the_menus_of_the_scene_view_change_what_it_shows() {
+    use super::{look::DisplayMode, viewport::ViewMode};
+    let mut h = Harness::new();
+    h.frame();
+    h.frame();
+    h.pick("scene:view_mode", "Top (ortho)");
+    h.frame();
+    assert!(h.editor.orbit.mode == ViewMode::Top);
+    assert!(h.editor.panels.says("scene_bar", ViewMode::Top.name()));
+    h.pick("scene:view.display_mode", "Unlit");
+    h.frame();
+    assert!(h.editor.look.display == DisplayMode::Unlit);
+    assert!(h.editor.panels.says("scene_bar", "Unlit"));
+    // The window with the increments opens and closes with its button.
+    for open in [true, false] {
+        h.click("scene:snap_steps");
+        h.frame();
+        assert_eq!(h.ctx.memory(|m| m.any_popup_open()), open);
+    }
+    // A command that cannot run now is not run.
+    let at = h.editor.orbit.mode;
+    h.editor.prefs.snap_move = 0.25;
+    h.frame();
+    assert!(h.editor.panels.says("scene_bar", "Snap 0.25 m"));
+    assert!(h.editor.orbit.mode == at);
+}
+
+#[test]
+fn the_controls_of_the_game_view_pick_what_it_shows_and_write_the_main_camera() {
+    let (world, mut h) = two_cameras();
+    h.pick("game:aspect", "4:3");
+    h.frame();
+    assert_eq!(h.editor.prefs.game_aspect, "4:3");
+    // The one that is the main one already cannot be set.
+    assert!(h.click("game:main").is_empty());
+    assert!(h.pick("game:camera", "second").is_empty());
+    h.frame();
+    h.frame();
+    assert_eq!(h.editor.game.camera.as_deref(), Some("second"));
+    let actions = h.click("game:main");
+    let [Action::Write { request, .. }] = actions.as_slice() else {
+        panic!("{} actions", actions.len());
+    };
+    let written = |request: Request| {
+        let registry = crate::installed_registry().authoring;
+        let mut store = Store::memory_with(registry, world.clone()).unwrap();
+        store.execute(request).unwrap();
+        store.current().unwrap().1
+    };
+    let acl = Request::Acl {
+        text: "camera main second".into(),
+        preview: false,
+        expected_rev: None,
+        propose: false,
+    };
+    assert_eq!(written(request.clone()), written(acl));
+}
+
+#[test]
+fn the_bars_over_the_views_are_not_drawn_again_while_nothing_changes() {
+    let mut h = Harness::new();
+    let game = two_cameras().1;
+    for (h, bar) in [(&mut h, "scene_bar"), (&mut { game }, "game_bar")] {
+        for _ in 0..4 {
+            h.frame();
+        }
+        h.editor.panels.mark_drawn();
+        for _ in 0..10 {
+            h.frame();
+        }
+        assert!(!h.editor.panels.stale(bar), "{bar}");
+    }
+}
+
+#[test]
+fn the_bars_over_the_views_are_drawn() {
+    use super::panel::testing::picture;
+    let mut h = Harness::new();
+    if picture(&mut h.editor, &h.runtime, "scene-bar", [1024, 600]).is_none() {
+        return;
+    }
+    let mut h = two_cameras().1;
+    h.editor.previewing = true;
+    picture(&mut h.editor, &h.runtime, "game-bar", [1024, 600]);
+}

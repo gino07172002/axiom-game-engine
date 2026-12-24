@@ -1,5 +1,5 @@
 use super::icons::Icon;
-use super::{theme, viewport, Action, Dock, Draft, Editor, Tool};
+use super::{theme, viewport, Action, Dock, Draft, Editor};
 use crate::world::WorldRuntime;
 use axiom_core::{merge_json, CoreEdit, Edit, Entity, Request, Transform, World};
 use egui::{Color32, Frame, Layout, Margin, RichText, ScrollArea, Ui};
@@ -49,8 +49,8 @@ impl Editor {
             }
         }
         self.poll_look();
-        let text_focused = super::panel::typing(ctx);
-        // From this event on the keys are a field's.
+        let text_focused = super::panel::typing_in_egui(ctx);
+        // These events are for the field of a panel.
         let typed = self.panels.typed_after_a_press(ctx);
         // While RMB is held in the scene view, WASD/QE fly the camera instead of switching
         // tools; a box selection in progress keeps Escape for itself.
@@ -288,153 +288,11 @@ impl Editor {
 
     /// Scene tab: tool strip and the viewport (composited by the renderer under the UI).
     fn scene_tab(&mut self, ui: &mut Ui, runtime: &WorldRuntime, actions: &mut Vec<Action>) {
-        let icons = self.icons;
         ui.spacing_mut().item_spacing.y = 0.0;
-        let mut run: Option<&'static str> = None;
         Frame::new()
             .fill(SURFACE)
             .inner_margin(Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                // Wraps instead of widening the central panel (which would push the viewport
-                // under the inspector).
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    theme::pill_group(ui, |ui| for (tool, icon, cmd) in [
-                        (Tool::Select, Icon::Select, "tool.select"),
-                        (Tool::Move, Icon::Move, "tool.move"),
-                        (Tool::Rotate, Icon::Rotate, "tool.rotate"),
-                        (Tool::Scale, Icon::Scale, "tool.scale"),
-                    ] {
-                        let tip = format!("{} tool  {}", tool.name(), self.shortcut_text(cmd));
-                        let r = theme::icon_button_sized(ui, icons, icon, &tip, self.tool == tool, 28.0);
-                        self.rects.insert(format!("scene:{cmd}"), r.rect);
-                        if r.clicked() {
-                            run = Some(cmd);
-                        }
-                    });
-                    // Snap: toggle + increments drop-down.
-                    theme::pill_group(ui, |ui| {
-                    let r = theme::icon_button_sized(
-                        ui,
-                        icons,
-                        Icon::Snap,
-                        "Snap while dragging gizmos (hold Ctrl to invert)",
-                        self.prefs.snap,
-                        28.0,
-                    );
-                    self.rects.insert("scene:view.snap".into(), r.rect);
-                    if r.clicked() {
-                        run = Some("view.snap");
-                    }
-                    let steps = ui
-                        .add(egui::Button::image_and_text(
-                            icons.image(ui.ctx(), Icon::ChevronDown, 14.0, MUTED),
-                            RichText::new(format!("Snap {} m", self.prefs.snap_move)),
-                        ).frame(false))
-                        .on_hover_text(format!(
-                            "Snap increments: {} m · {}° · {} scale",
-                            self.prefs.snap_move,
-                            self.prefs.snap_rotate_degrees,
-                            self.prefs.snap_scale
-                        ));
-                    let id = ui.make_persistent_id("scene_snap_steps");
-                    theme::dropdown(ui, id, &steps, |ui| {
-                        ui.label(RichText::new("SNAP INCREMENTS").small().color(MUTED));
-                        ui.add(egui::DragValue::new(&mut self.prefs.snap_move).speed(0.01).range(0.001..=100.0).prefix("Move ").suffix(" m"));
-                        ui.add(egui::DragValue::new(&mut self.prefs.snap_rotate_degrees).speed(0.5).range(0.1..=180.0).prefix("Rotate ").suffix("°"));
-                        ui.add(egui::DragValue::new(&mut self.prefs.snap_scale).speed(0.01).range(0.001..=10.0).prefix("Scale "));
-                    });
-                    });
-                    // Gizmo axes: Global / Local.
-                    let (icon, space) = if self.prefs.local_space {
-                        (Icon::Local, "Local")
-                    } else {
-                        (Icon::Global, "Global")
-                    };
-                    let r = theme::pill(ui, |ui| {
-                        icons.show(ui, icon, 16.0, theme::TEXT);
-                        ui.label(space);
-                    })
-                        .on_hover_text(format!(
-                            "Move/Rotate gizmo axes: world (Global) or the object's own (Local). Scale is always local.  {}",
-                            self.shortcut_text("view.space")
-                        ));
-                    self.rects.insert("scene:view.space".into(), r.rect);
-                    if r.clicked() {
-                        run = Some("view.space");
-                    }
-                    theme::pill_group(ui, |ui| for (on, icon, cmd, tip) in [
-                        (self.prefs.grid, Icon::Grid, "view.grid", "Always draw the ground grid"),
-                        (
-                            self.prefs.gizmos,
-                            Icon::Layers,
-                            "view.gizmos",
-                            "Component gizmos: camera frusta, nav.blocker, colliders and FSM agents (editor view only)",
-                        ),
-                    ] {
-                        let r = theme::icon_button_sized(ui, icons, icon, tip, on, 28.0);
-                        self.rects.insert(format!("scene:{cmd}"), r.rect);
-                        if r.clicked() {
-                            run = Some(cmd);
-                        }
-                    });
-                    // Screenshot of the Scene view and the Lit / Unlit display mode (view state).
-                    self.look_toolbar(ui, &mut run);
-                    let mode = self.orbit.mode;
-                    let view = theme::pill(ui, |ui| {
-                        icons.show(ui, Icon::Scene, 16.0, MUTED);
-                        ui.label(mode.name());
-                        icons.show(ui, Icon::ChevronDown, 14.0, MUTED);
-                    })
-                        .on_hover_text("Perspective / orthographic axis views and camera bookmarks");
-                    self.rects.insert("scene:view_mode".into(), view.rect);
-                    let id = ui.make_persistent_id("scene_view_mode");
-                    theme::dropdown(ui, id, &view, |ui| {
-                        for m in super::viewport::ViewMode::ALL {
-                            let text = format!(
-                                "{}{}",
-                                m.name(),
-                                if m == super::viewport::ViewMode::Perspective { "" } else { " (ortho)" }
-                            );
-                            if ui
-                                .add(
-                                    egui::Button::new(text)
-                                        .selected(m == mode)
-                                        .shortcut_text(self.shortcut_text(m.command())),
-                                )
-                                .clicked()
-                            {
-                                run = Some(m.command());
-                                theme::close_dropdown(ui, id);
-                            }
-                        }
-                        ui.separator();
-                        for n in 1..=4 {
-                            ui.horizontal(|ui| {
-                                let save = format!("view.bookmark.save.{n}");
-                                let recall = format!("view.bookmark.recall.{n}");
-                                if ui.button(format!("Save {n}")).on_hover_text(self.shortcut_text(&save)).clicked() {
-                                    self.run_into(&save, actions);
-                                    theme::close_dropdown(ui, id);
-                                }
-                                let blocked = self.command_blocked(&recall);
-                                if ui
-                                    .add_enabled(blocked.is_none(), egui::Button::new(format!("Recall {n}")))
-                                    .on_hover_text(self.shortcut_text(&recall))
-                                    .clicked()
-                                {
-                                    self.run_into(&recall, actions);
-                                    theme::close_dropdown(ui, id);
-                                }
-                            });
-                        }
-                    });
-                });
-            });
-        if let Some(cmd) = run.filter(|cmd| self.command_blocked(cmd).is_none()) {
-            self.run_into(cmd, actions);
-        }
+            .show(ui, |ui| self.scene_bar(ui, actions));
         self.scene_view(ui, runtime, actions);
         self.viewport_overlay(ui, actions);
     }

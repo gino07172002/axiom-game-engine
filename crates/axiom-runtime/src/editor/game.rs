@@ -35,7 +35,7 @@ impl Aspect {
     pub(crate) fn from_name(name: &str) -> Option<Aspect> {
         Aspect::ALL.into_iter().find(|a| a.name() == name.trim())
     }
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Aspect::Free => "Free Aspect",
             Aspect::Wide => "16:9",
@@ -503,106 +503,10 @@ impl Editor {
         actions: &mut Vec<Action>,
     ) {
         ui.spacing_mut().item_spacing.y = 0.0;
-        let aspect = self.aspect();
-        let mut run: Option<(&'static str, Option<String>)> = None;
         egui::Frame::new()
             .fill(super::theme::HEADER)
             .inner_margin(egui::Margin::symmetric(6, 4))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    egui::ComboBox::from_id_salt("game_aspect")
-                        .selected_text(aspect.label())
-                        .show_ui(ui, |ui| {
-                            for a in Aspect::ALL {
-                                if ui.selectable_label(a == aspect, a.label()).clicked() {
-                                    run = Some(("game.aspect", Some(a.name().into())));
-                                }
-                            }
-                        });
-                    let compiled = &runtime.state.compiled;
-                    let shown = self.game.camera.as_deref().unwrap_or("Active camera");
-                    egui::ComboBox::from_id_salt("game_camera")
-                        .selected_text(super::ui::truncate(shown, 22))
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(self.game.camera.is_none(), "Active camera")
-                                .clicked()
-                            {
-                                run = Some(("game.camera", Some("active".into())));
-                            }
-                            for e in compiled.entities.iter().filter(|e| e.camera.is_some()) {
-                                let active = e.camera.as_ref().is_some_and(|c| c.active);
-                                let text = if active {
-                                    format!("{} · main", e.id)
-                                } else {
-                                    e.id.clone()
-                                };
-                                let chosen = self.game.camera.as_deref() == Some(e.id.as_str());
-                                if ui.selectable_label(chosen, text).clicked() {
-                                    run = Some(("game.camera", Some(e.id.clone())));
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text(
-                            "View only: what this tab shows. Set as Main Camera writes the choice.",
-                        );
-                    let blocked = self.command_blocked("game.main_camera");
-                    let chosen_is_main = self
-                        .game
-                        .camera
-                        .as_deref()
-                        .and_then(|id| compiled.indices.get(id))
-                        .and_then(|&i| compiled.entities.get(i)?.camera.as_ref())
-                        .is_some_and(|c| c.active);
-                    let can_set =
-                        self.game.camera.is_some() && !chosen_is_main && blocked.is_none();
-                    if ui
-                        .add_enabled(can_set, egui::Button::new("Set as Main Camera"))
-                        .on_hover_text("camera main ID (one revision)")
-                        .on_disabled_hover_text(
-                            blocked.unwrap_or("pick a camera that is not the main one"),
-                        )
-                        .clicked()
-                    {
-                        run = Some(("game.main_camera", None));
-                    }
-                    if self.previewing {
-                        ui.separator();
-                        ui.checkbox(&mut self.overlay, "Behavior overlay");
-                        ui.separator();
-                        let (hint, color) = if self.game.input {
-                            ("input: game · Esc releases", ACCENT)
-                        } else {
-                            ("click game for input", MUTED)
-                        };
-                        ui.label(RichText::new(hint).size(11.0).color(color));
-                    }
-                    ui.separator();
-                    let mut active = compiled
-                        .entities
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, e)| {
-                            compiled.enabled.get(*i).copied().unwrap_or(false)
-                                && e.camera.as_ref().is_some_and(|c| c.active)
-                        })
-                        .map(|(_, e)| e.id.as_str());
-                    let label = match (active.next(), active.count()) {
-                        (None, _) => "no active camera".to_owned(),
-                        (Some(id), 0) => format!("main: {id}"),
-                        (Some(id), more) => format!("main: {id} +{more}"),
-                    };
-                    caption(ui, label);
-                });
-            });
-        if let Some((id, arg)) = run {
-            match self.run_command_with(id, arg.as_deref()) {
-                Ok(more) => actions.extend(more),
-                Err(e) => self.set_error(format!("{e:#}")),
-            }
-        }
+            .show(ui, |ui| self.game_bar(ui, runtime, actions));
         let body = ui.available_rect_before_wrap();
         let rect = fit(body, self.aspect());
         let response = ui.allocate_rect(body, egui::Sense::click());

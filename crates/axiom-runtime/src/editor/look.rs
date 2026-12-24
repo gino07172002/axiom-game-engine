@@ -253,64 +253,6 @@ impl Editor {
         }
     }
 
-    /// Scene toolbar: screenshot button and the Lit / Unlit pill (both registry commands).
-    pub(super) fn look_toolbar(&mut self, ui: &mut egui::Ui, run: &mut Option<&'static str>) {
-        use super::{icons::Icon, theme};
-        let icons = self.icons;
-        let blocked = self.command_blocked("view.screenshot");
-        let tip = blocked.map_or_else(
-            || {
-                "Screenshot of the Scene view → artifacts/captures/scene-….png (view.screenshot)"
-                    .to_owned()
-            },
-            |why| format!("Screenshot · {why}"),
-        );
-        let r = theme::pill_group(ui, |ui| {
-            ui.add_enabled_ui(blocked.is_none(), |ui| {
-                theme::icon_button_sized(ui, icons, Icon::Screenshot, &tip, false, 28.0)
-            })
-            .inner
-        })
-        .inner;
-        self.rects.insert("scene:view.screenshot".into(), r.rect);
-        if r.clicked() {
-            *run = Some("view.screenshot");
-        }
-        let current = self.look.display;
-        let pill = theme::pill(ui, |ui| {
-            ui.label(current.title());
-            icons.show(ui, Icon::ChevronDown, 14.0, theme::MUTED);
-        })
-        .on_hover_text(format!("Display mode: {}", current.tip()));
-        self.rects
-            .insert("scene:view.display_mode".into(), pill.rect);
-        let id = ui.make_persistent_id("scene_display_mode");
-        let mut picked = None;
-        theme::dropdown(ui, id, &pill, |ui| {
-            for mode in DisplayMode::ALL {
-                let r = ui
-                    .add(egui::Button::new(mode.title()).selected(mode == current))
-                    .on_hover_text(mode.tip());
-                self.rects
-                    .insert(format!("scene:display:{}", mode.name()), r.rect);
-                if r.clicked() {
-                    picked = Some(mode);
-                    theme::close_dropdown(ui, id);
-                }
-            }
-            ui.label(
-                egui::RichText::new("No wireframe: see docs/scene-editor (外觀)")
-                    .small()
-                    .color(theme::MUTED),
-            );
-        });
-        if let Some(mode) = picked.filter(|m| *m != current) {
-            if let Err(e) = self.run_command_with("view.display_mode", Some(mode.name())) {
-                self.set_error(format!("{e:#}"));
-            }
-        }
-    }
-
     pub(super) fn look_observation(&self) -> Value {
         json!({
             "display_mode":self.look.display.name(),

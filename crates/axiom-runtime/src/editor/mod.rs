@@ -27,6 +27,7 @@ mod thumbs;
 mod timeline;
 mod ui;
 mod ui_editor;
+mod view_bars;
 mod viewport;
 mod world_panel;
 // Tuning editors (M9): Input Map, Localization, Animation, VFX tabs and the shader source.

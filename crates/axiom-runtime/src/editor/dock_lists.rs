@@ -418,6 +418,7 @@ impl Editor {
                     }));
                 });
                 e.count_lists(made);
+                view.clicked(panel, &mut vec![]);
                 e.end_list(ui, panel, view, false, |e, v| {
                     let empty =
                         "Preview an inspector draft or commit an edit to see stable change paths.";
@@ -952,6 +953,7 @@ impl Editor {
                 }
             });
             e.count_lists(made);
+            view.clicked(panel, &mut vec![]);
             e.end_list(ui, panel, view, false, |e, v| {
                 v.flag("has_note", true);
                 let says = "Stable IDs · expected revision · local diffs · durable execute receipts";

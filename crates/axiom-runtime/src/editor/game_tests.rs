@@ -365,7 +365,7 @@ fn play_keeps_the_editor_routes_input_on_capture_and_esc_releases() {
     let bars = super::bars::drive::Driver::new(&h.editor);
     assert!(bars.shown("stop") && bars.shown("pause") && !bars.shown("resume"));
     assert!(h.editor.command_blocked("play.stop").is_none());
-    assert!(drawn(&out, "click game for input"));
+    assert!(h.editor.panels.says("game_bar", "click game for input"));
     // Click in the game area: the host is asked to give the game the input.
     let center = h.editor.game.rect.center();
     h.frame(vec![Event::PointerMoved(center)]);

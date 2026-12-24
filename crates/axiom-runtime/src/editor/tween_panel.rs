@@ -330,7 +330,10 @@ impl Editor {
         if let Some(event) = self.take_pick("tween_events").filter(|_| ours) {
             state.play_on = event;
         }
+        // A tab names its clip: also when the picture is still of the one before.
+        let late = panel.take_late(&["clip"]);
         let mut actions = panel.take();
+        actions.extend(late);
         // What comes after another clip was picked was still aimed at the one before.
         let tab = actions.iter().position(|action| action.name == "clip");
         let tab = tab.and_then(|at| actions.drain(at..).next());
