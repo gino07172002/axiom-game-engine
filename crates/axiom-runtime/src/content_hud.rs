@@ -14,7 +14,6 @@ use anyhow::{Context, Result};
 use axiom_core::gameplay::{BoundSlider, BoundWidget, CompiledGameplay, RuntimeCommand};
 use axiom_ui::{
     wgpu, AxiomWgpuRenderer, DisplayCmd, DisplayList, FontSystem, Insets, ResourceHandle,
-    UiViewport,
 };
 use axiom_ui_axiom_adapter as adapter;
 
@@ -547,6 +546,10 @@ pub struct ContentHud {
     drag: Option<Drag>,
     /// Why the last draw failed, until the host takes it.
     failure: Option<anyhow::Error>,
+    /// The part of the target the HUD is drawn in (x, y, width, height in pixels), when it is
+    /// not all of it (the editor's Game tab). [`Self::prepare`] gets this size, and positions
+    /// are relative to it.
+    pub(crate) area: Option<[u32; 4]>,
 }
 
 impl ContentHud {
@@ -577,6 +580,7 @@ impl ContentHud {
             used: String::new(),
             drag: None,
             failure: None,
+            area: None,
         }
     }
 
@@ -658,7 +662,7 @@ impl ContentHud {
             self.pressed = None;
             self.drag = None;
         }
-        let window = UiViewport::full(width, height, scale);
+        let window = crate::ui_host::viewport([width, height], None, scale);
         self.scale = window.scale_factor;
         let viewport = window.logical_size;
         let top = if input.top.is_finite() {
@@ -1360,7 +1364,8 @@ impl ContentHud {
         let format = target.format();
         let gpu = Gpu::get(&mut self.gpu, device, queue, format);
         gpu.upload(queue, &self.images, &list.commands);
-        let viewport = UiViewport::full(target.width(), target.height(), scale);
+        let size = [target.width(), target.height()];
+        let viewport = crate::ui_host::viewport(size, self.area, scale);
         // Without the target's texture a fading widget is blended straight onto it: a window's
         // surface need not allow copies from it.
         let view = target.create_view(&Default::default());
@@ -3153,6 +3158,113 @@ mod tests {
         // Nearly opaque, so it is blended as a layer but looks the same.
         let faded = differ(&opaque, &pixels(0.99, slid));
         assert!(faded < moved / 100, "{faded} of {moved}");
+    }
+
+    /// In a part of the window the HUDs look exactly as in a window of that size, and nothing
+    /// of them is outside it.
+    #[test]
+    fn huds_in_a_part_of_the_window_stay_inside_it() {
+        let Some((device, queue, _)) = test_target([64, 64]) else {
+            return;
+        };
+        let pixels = |[w, h]: [u32; 2], draw: &mut dyn FnMut(&wgpu::Texture)| -> Vec<u8> {
+            let size = wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            };
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("HUD area target"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            draw(&target);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("HUD area read-back"),
+                size: u64::from(w * h * 4),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                },
+                size,
+            );
+            queue.submit([encoder.finish()]);
+            buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::Maintain::Wait);
+            let bytes = buffer.slice(..).get_mapped_range().to_vec();
+            bytes
+        };
+        let (window, area) = ([1280, 720], [300, 120, 640, 360]);
+        let [x, y, w, h] = area;
+        let check = |name: &str, draw: &mut dyn FnMut(&wgpu::Texture, Option<[u32; 4]>)| {
+            let alone = pixels([w, h], &mut |t| draw(t, None));
+            let within = pixels(window, &mut |t| draw(t, Some(area)));
+            assert!(alone.iter().any(|v| *v > 0), "{name}: something is drawn");
+            for (i, pixel) in within.as_chunks::<4>().0.iter().enumerate() {
+                let (px, py) = (i as u32 % window[0], i as u32 / window[0]);
+                let inside = (x..x + w).contains(&px) && (y..y + h).contains(&py);
+                if !inside {
+                    assert_eq!(*pixel, [0; 4], "{name}: ({px}, {py}) is outside");
+                    continue;
+                }
+                let at = (((py - y) * w + px - x) * 4) as usize;
+                let same = (pixel.iter().zip(&alone[at..])).all(|(a, b)| a.abs_diff(*b) <= 2);
+                assert!(same, "{name}: ({px}, {py}) differs");
+            }
+        };
+        let r = pack("axiom-town");
+        let mut content = ContentHud::new();
+        content
+            .prepare(r.state().gameplay.as_ref(), w, h, 0.5, input(true))
+            .unwrap();
+        assert_eq!(content.observation().unwrap().screen, [1280.0, 720.0]);
+        check("content", &mut |target, area| {
+            content.area = area;
+            content.render(&device, &queue, target, 0.5).unwrap();
+        });
+        let r = pack("rts");
+        let mut huds = crate::plugin_hud::PluginHuds::default();
+        let view = crate::plugin_hud::HudView {
+            playing: true,
+            ..Default::default()
+        };
+        huds.prepare(&r, view, w, h, 0.5).unwrap();
+        // A mark over every edge.
+        let fonts = FontSystem::with_system_defaults();
+        crate::marks::Painter {
+            marks: &mut huds.marks,
+            fonts: &fonts,
+            gameplay: None,
+            pointer: None,
+        }
+        .outline([-20.0, -20.0, 1320.0, 760.0], 60.0, [255; 4]);
+        check("plugins", &mut |target, area| {
+            huds.area = area;
+            assert!(huds.render_or_fail(&device, &queue, target, 0.5, 16.0) > 0);
+        });
+        // The window can be smaller than the area measured just before.
+        huds.area = Some([300, 120, 640, 360]);
+        pixels([512, 256], &mut |t| {
+            assert!(huds.render_or_fail(&device, &queue, t, 0.5, 16.0) > 0);
+        });
+        assert!(huds.take_failure().is_none());
     }
 
     /// No window is too low for the HUD.

@@ -1,12 +1,22 @@
 # WORKLOG
 
+## 2026-12-24 — Claude (Opus 5.6) — Codex round 15 and M4 step 1: Axiom UI HUDs in the Game tab (branch `engine-separation`, local only, never pushed)
+
+**Done:** round 15 (0 P0, 10 P1): 9 fixed, 1 to backlog (list in PLAN). M4 step 1: the editor's Game tab draws the Axiom UI HUDs in its rectangle, under the editor's own menus, with input in the area's coordinates (`HudPlace` in `app.rs`, `ui_host::viewport`).
+
+**Verification (debug):** tests 1547 passed / 0 failed / 7 ignored, fmt, dependency boundary (B1-B3) and the external plugin fixture exit 0; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261224-124522-574`). Clippy failed in that run on one line of a new test; after the fix (test code only) clippy and fmt exit 0 and the 47 `content_hud` tests pass; the other checks were not repeated. Mutations: 17 in one build, switched by an environment variable (`target/ui-m3/mutx.cjs`): 16 caught (two only after a stronger test); the last, a press beside the Game tab reaching the HUD, changes nothing for HUDs that stay inside their area. Game tab screenshots inspected: RTS (against the egui version), Effects Atlas on a station, Axiom Town (`target/ui-m3/t-*.png`). `duet` smoke passed with a longer start-up timeout.
+
+**Not verified:** a real mouse and keyboard in the Game tab (tests call the handlers); an editor menu opened over the HUD was not looked at; Enter on the paused FPS menu (no automatic test).
+
+**Next:** delete `LegacyHud` and the plugins' egui HUDs, with the tests that use them; then the editor chrome.
+
 ## 2026-12-24 — Claude (Opus 5.6) — M3 slices 3–5: HUDs of FPS, rhythm, showcase and RTS (branch `engine-separation`, local only, never pushed)
 
 **Done:** all gameplay plugins draw their HUD with Axiom UI outside the editor (`crates/plugins/*/src/hud.rs`); `Hud` got `menu`, `areas`/`area`, `frame` and slider values (PLAN, slices 3–5). The egui HUDs stay for the editor's Game tab until M4. New gaps G-72 to G-76, recorded and skipped as the user asked.
 
 **Verification (debug):** gate 1544/0/7, fmt, clippy, B1–B3, fixture 10/10; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261224-112444-057`, no screenshot inspected). Mutations: 9 of 12 caught; of the other three, one led to a changed test (not rerun as a mutation), one is `forget` against `cancel` in `cover_plugin_huds` (no areas in that test's HUD), one only paints (checked on the screenshot). New and egui screenshots compared for all four (`target/ui-m3/s4*`, `s5*`). Bench numbers in PLAN.
 
-**Slow machine:** `combat`, `duet`, `effects` and `m2` smokes ran into their timeouts: this MX150 needs about 190 ms per frame for a hidden window. The executable from before these slices is as slow (240 frames, twice each: RTS 50.1/48.9 s before, 42.6/45.0 s now; duet 45.6/48.3 s before, 47.3/46.4 s now). Rerun with longer timeouts: still running when this was committed.
+**Slow machine:** `combat`, `duet`, `effects` and `m2` smokes ran into their timeouts: this MX150 needs about 190 ms per frame for a hidden window. The executable from before these slices is as slow (240 frames, twice each: RTS 50.1/48.9 s before, 42.6/45.0 s now; duet 45.6/48.3 s before, 47.3/46.4 s now). Rerun with longer timeouts: `combat`, `m2` (without the earlier milestones), `effects` (36 stations) and `duet` passed with the executable of `05f3a59`, assertions unchanged. `scripts/duet-smoke-test.ps1` could not read the exit code in PowerShell 5.1 (no `$process.Handle`); fixed.
 
 **Not verified:** keyboard, gamepad, right click, wheel, drags, touch in a live window; `scripts/m3-smoke-test.ps1` (needs PowerShell 7). Codex round 15 covers the round 14 fix, slice 2, the `c2595a0` upgrade and these slices.
 

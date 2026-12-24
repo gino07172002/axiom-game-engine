@@ -22,9 +22,7 @@ use crate::{
     world::{RuntimeState, WorldRuntime},
 };
 use anyhow::{Context, Result};
-use axiom_ui::{
-    wgpu, App, FontSystem, KeyModifiers, PointerButton, UiKeyEvent, UiSession, UiViewport,
-};
+use axiom_ui::{wgpu, App, FontSystem, KeyModifiers, PointerButton, UiKeyEvent, UiSession};
 use std::{borrow::Cow, cell::RefCell, fmt::Write, rc::Rc, sync::Arc, time::Instant};
 
 /// How far (logical pixels) the pointer may move in a click on an area.
@@ -146,6 +144,7 @@ pub struct HudValues<'a> {
     /// The control under a press.
     held: Option<&'a str>,
     fresh: bool,
+    revised: bool,
     reveal: &'a mut Option<(String, String)>,
 }
 
@@ -177,6 +176,12 @@ impl HudValues<'_> {
         self.number(name, value);
         value
     }
+    /// [`Self::fresh`], or the content was revised since the last update: texts taken from it
+    /// can be different.
+    pub fn revised(&self) -> bool {
+        self.revised
+    }
+
     /// The document was just built: values that never change need writing only now.
     pub fn fresh(&self) -> bool {
         self.fresh
@@ -211,6 +216,8 @@ struct Entry {
     /// `Hud::update` has not run on this document yet.
     fresh: bool,
     shown: bool,
+    /// The content revision `Hud::update` last ran on.
+    rev: i64,
     /// Logical window size of the last layout.
     size: [f32; 2],
 }
@@ -256,12 +263,17 @@ pub struct PluginHuds {
     area_press: Option<AreaPress>,
     /// The system on one of whose areas the pointer is, as of its last move.
     area_hover: Option<String>,
-    /// What the pointer did on the areas since the last frame, by system.
-    area_events: Vec<(String, AreaEvent)>,
-    /// The last left click on an area.
-    area_click: Option<(Instant, String, [f32; 2])>,
+    /// What the pointer did on the areas since the last frame, by the build of the HUD: what was
+    /// done on one document means nothing on the next.
+    area_events: Vec<(u64, AreaEvent)>,
+    /// The last left click on an area, with the build of its HUD.
+    area_click: Option<(Instant, u64, [f32; 2])>,
+    /// The next release of the right and of the middle button is the HUDs' (as `owns_release`).
+    owns_buttons: [bool; 2],
     builds: u64,
     failure: Option<anyhow::Error>,
+    /// The part of the target the HUDs are drawn in, as `ContentHud::area`.
+    pub(crate) area: Option<[u32; 4]>,
 }
 
 impl Entry {
@@ -346,8 +358,10 @@ impl Default for PluginHuds {
             area_hover: None,
             area_events: Vec::new(),
             area_click: None,
+            owns_buttons: [false; 2],
             builds: 0,
             failure: None,
+            area: None,
         }
     }
 }
@@ -371,6 +385,29 @@ impl PluginHuds {
         height: u32,
         scale: f32,
     ) -> Result<()> {
+        self.bring_up(runtime, view, [width, height], scale, true)
+    }
+
+    /// [`Self::prepare`] without the marks: enough for [`Self::frame`] to see the HUDs as this
+    /// frame will show them.
+    pub(crate) fn lay_out(
+        &mut self,
+        runtime: &WorldRuntime,
+        view: HudView,
+        size: [u32; 2],
+        scale: f32,
+    ) -> Result<()> {
+        self.bring_up(runtime, view, size, scale, false)
+    }
+
+    fn bring_up(
+        &mut self,
+        runtime: &WorldRuntime,
+        view: HudView,
+        [width, height]: [u32; 2],
+        scale: f32,
+        paint: bool,
+    ) -> Result<()> {
         if width == 0 || height == 0 {
             return Ok(());
         }
@@ -388,28 +425,36 @@ impl PluginHuds {
             self.area_events.clear();
             self.world = world;
         }
-        let viewport = UiViewport::full(width, height, scale);
+        let viewport = crate::ui_host::viewport([width, height], None, scale);
+        if viewport.scale_factor != self.scale {
+            // Where a press began was measured at the old scale.
+            self.cancel();
+        }
         self.scale = viewport.scale_factor;
         let [w, h] = viewport.logical_size;
         let mut count = 0;
         let state = runtime.state();
-        self.marks.begin(state.gameplay.as_ref(), [w, h]);
+        if paint {
+            self.marks.begin(state.gameplay.as_ref(), [w, h]);
+        }
         let [px, py] = self.last;
         for (system, hud) in runtime.huds() {
             let fonts = self
                 .fonts
                 .get_or_insert_with(|| Arc::new(FontSystem::with_system_defaults()));
-            hud.paint(
-                state,
-                &view,
-                &mut Painter {
-                    marks: &mut self.marks,
-                    fonts,
-                    gameplay: state.gameplay.as_ref(),
-                    pointer: (self.area_hover.as_deref() == Some(system))
-                        .then(|| [px / self.scale, py / self.scale]),
-                },
-            );
+            if paint {
+                hud.paint(
+                    state,
+                    &view,
+                    &mut Painter {
+                        marks: &mut self.marks,
+                        fonts,
+                        gameplay: state.gameplay.as_ref(),
+                        pointer: (self.area_hover.as_deref() == Some(system))
+                            .then(|| [px / self.scale, py / self.scale]),
+                    },
+                );
+            }
             let document = hud.document();
             if document.is_empty() {
                 continue;
@@ -426,6 +471,8 @@ impl PluginHuds {
                     session: &mut entry.session,
                     scratch: &mut self.scratch,
                     held: pressed.then_some(self.pressed.id.as_str()),
+                    revised: std::mem::replace(&mut entry.rev, runtime.rev) != runtime.rev
+                        || entry.fresh,
                     fresh: std::mem::take(&mut entry.fresh),
                     reveal: &mut reveal,
                 },
@@ -466,10 +513,12 @@ impl PluginHuds {
             return Ok(());
         }
         // The systems before this one are in place, so what is here is stale from here on.
-        self.entries.truncate(at);
-        if self.gesture.as_deref() == Some(system) {
-            self.gesture = None;
+        let gone = |on: &String| self.entries[at..].iter().any(|e| &e.system == on);
+        let area = self.area_press.as_ref().map(|p| &p.system);
+        if self.gesture.as_ref().is_some_and(gone) || area.is_some_and(gone) {
+            self.cancel();
         }
+        self.entries.truncate(at);
         self.builds += 1;
         let fonts = self
             .fonts
@@ -494,6 +543,7 @@ impl PluginHuds {
             areas: areas.iter().map(|id| (*id).to_owned()).collect(),
             fresh: true,
             shown: false,
+            rev: 0,
             size: [0.0; 2],
         });
         Ok(())
@@ -565,6 +615,15 @@ impl PluginHuds {
             return false;
         };
         let at = [x / self.scale, y / self.scale];
+        // A click is let go where it began: on the area, with nothing over it.
+        let on = self.area_at(x, y).map(|(entry, area)| {
+            let entry = &self.entries[entry];
+            (entry.build, &entry.system, &entry.areas[area])
+        });
+        let Some((build, ..)) = on.filter(|(_, s, i)| **s == press.system && **i == press.id)
+        else {
+            return true;
+        };
         if press.moved {
             return true;
         }
@@ -574,13 +633,13 @@ impl PluginHuds {
             let now = Instant::now();
             let second = self.area_click.take().is_some_and(|(when, on, from)| {
                 now.duration_since(when).as_millis() <= DOUBLE_CLICK_MS
-                    && on == system
+                    && on == build
                     && (at[0] - from[0]).hypot(at[1] - from[1]) <= CLICK_SLOP
             });
             if second {
                 self.give_area(system, id, AreaInput::DoubleClick, at);
             } else {
-                self.area_click = Some((now, system, at));
+                self.area_click = Some((now, build, at));
             }
         }
         true
@@ -589,23 +648,22 @@ impl PluginHuds {
     /// Keeps an event for the next frame. Moves and wheel steps add up.
     fn give_area(&mut self, system: String, id: String, input: AreaInput, at: [f32; 2]) {
         let entry = self.entries.iter().find(|e| e.system == system);
-        let Some(rect) = entry.and_then(|e| e.rect(&id)) else {
+        let Some((build, rect)) = entry.and_then(|e| Some((e.build, e.rect(&id)?))) else {
             return;
         };
-        if let Some((on, last)) = self.area_events.last_mut() {
-            if *on == system && last.id == id {
-                let merged = match (last.input, input) {
-                    (AreaInput::Drag(a, p), AreaInput::Drag(b, q)) if a == b => {
-                        Some(AreaInput::Drag(a, [p[0] + q[0], p[1] + q[1]]))
-                    }
-                    (AreaInput::Wheel(a), AreaInput::Wheel(b)) => Some(AreaInput::Wheel(a + b)),
-                    _ => None,
-                };
-                if let Some(input) = merged {
-                    (last.input, last.at, last.rect) = (input, at, rect);
-                    return;
-                }
+        for (on, kept) in &mut self.area_events {
+            if *on != build || kept.id != id {
+                continue;
             }
+            kept.input = match (kept.input, input) {
+                (AreaInput::Drag(a, p), AreaInput::Drag(b, q)) if a == b => {
+                    AreaInput::Drag(a, [p[0] + q[0], p[1] + q[1]])
+                }
+                (AreaInput::Wheel(a), AreaInput::Wheel(b)) => AreaInput::Wheel(a + b),
+                _ => continue,
+            };
+            (kept.at, kept.rect) = (at, rect);
+            return;
         }
         let event = AreaEvent {
             id,
@@ -613,18 +671,38 @@ impl PluginHuds {
             at,
             rect,
         };
-        self.area_events.push((system, event));
+        self.area_events.push((build, event));
     }
 
     /// The right or middle button at `(x, y)` window pixels. `true`: an area took it, and
     /// nothing else may see it.
     pub fn button(&mut self, button: AreaButton, down: bool, x: f32, y: f32) -> bool {
         if !down {
-            return self.release_area(button, x, y);
+            self.release_area(button, x, y);
+            return self.disown(button);
         }
         // The left button keeps what it holds.
         let free = self.area_press.is_none() && self.gesture.is_none();
-        free && self.press_area(button, x, y)
+        let taken = free && self.press_area(button, x, y);
+        self.disown(button);
+        if let Some(owns) = self.owns_button(button) {
+            *owns = taken;
+        }
+        taken
+    }
+
+    fn owns_button(&mut self, button: AreaButton) -> Option<&mut bool> {
+        match button {
+            AreaButton::Primary => None,
+            AreaButton::Secondary => Some(&mut self.owns_buttons[0]),
+            AreaButton::Middle => Some(&mut self.owns_buttons[1]),
+        }
+    }
+
+    /// The next release of this button is not the HUDs'. `true`: it was, even if what the press
+    /// began was cancelled.
+    pub(crate) fn disown(&mut self, button: AreaButton) -> bool {
+        self.owns_button(button).is_some_and(std::mem::take)
     }
 
     /// The wheel at `(x, y)` window pixels, in logical pixels: an area gets it, or the scroll
@@ -649,6 +727,15 @@ impl PluginHuds {
         self.area_events.clear();
     }
 
+    /// The HUDs are not on screen (the editor's Game tab is hidden, or nothing plays): they draw
+    /// nothing and take nothing until the next [`Self::prepare`].
+    pub(crate) fn hide(&mut self) {
+        self.forget();
+        self.entries.iter_mut().for_each(|e| e.shown = false);
+        self.marks.begin(None, [1.0; 2]);
+        self.drawn = false;
+    }
+
     /// What the HUDs do this frame: with the pointer on their areas, and by themselves. Ask
     /// after `prepare` for this `runtime`.
     pub fn frame(&mut self, runtime: &WorldRuntime, view: HudView, dt: f32) -> Vec<Action> {
@@ -663,7 +750,7 @@ impl PluginHuds {
             let Some(entry) = self.entries.iter().find(shown) else {
                 continue;
             };
-            let own = events.iter().filter(|(on, _)| on == system);
+            let own = events.iter().filter(|(on, _)| *on == entry.build);
             actions.extend(own.filter_map(|(_, event)| hud.area(state, event)));
             let frame = HudFrame {
                 dt,
@@ -940,7 +1027,8 @@ impl PluginHuds {
             return Ok(0);
         }
         check_target(target)?;
-        let viewport = UiViewport::full(target.width(), target.height(), scale);
+        let size = [target.width(), target.height()];
+        let viewport = crate::ui_host::viewport(size, self.area, scale);
         let view = target.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("plugin HUDs"),
@@ -1646,6 +1734,8 @@ Window #root \"\":
 
         /// One frame: the gameplay commands of the HUDs, run.
         fn frame(&mut self, dt: f32) -> Vec<(String, serde_json::Value)> {
+            let size = [1280, 720];
+            (self.huds.lay_out(&self.runtime, PLAYING, size, 1.0)).unwrap();
             let actions = self.huds.frame(&self.runtime, PLAYING, dt);
             let calls = actions.into_iter().map(|action| self.run(action)).collect();
             self.show();
@@ -1688,10 +1778,16 @@ Window #root \"\":
         assert_eq!(calls[0].0, "viewport");
         let [x, y, w, h] = stage.huds.rect(TOUR, "view").unwrap();
         assert!(x >= 250.0 && y >= 52.0 && x + w <= 1280.5 && y + h < 660.0);
-        let given: [f32; 4] = serde_json::from_value(calls[0].1["rect"].clone()).unwrap();
-        for (a, b) in given.into_iter().zip([x / 1280.0, y / 720.0]) {
-            assert!((a - b).abs() < 1e-4);
-        }
+        let fits = |stage: &Stage, calls: &[(String, serde_json::Value)]| {
+            let given: [f32; 4] = serde_json::from_value(calls[0].1["rect"].clone()).unwrap();
+            let [x, y, w, h] = stage.huds.rect(TOUR, "view").unwrap();
+            let shown = [x / 1280.0, y / 720.0, w / 1280.0, h / 720.0];
+            given
+                .into_iter()
+                .zip(shown)
+                .all(|(a, b)| (a - b).abs() < 1e-4)
+        };
+        assert!(fits(&stage, &calls));
         assert!(stage.frame(0.0).is_empty(), "only when it changes");
 
         let scrolled = |stage: &Stage| {
@@ -1706,7 +1802,10 @@ Window #root \"\":
 
         let action = stage.click(TOUR, "next");
         assert_eq!(stage.run(action).0, "next");
-        stage.show();
+        // The exhibit's panel is higher: the 3D view makes room in the same frame.
+        let calls = stage.frame(0.0);
+        assert!(stage.huds.rect(TOUR, "view").unwrap()[3] < h - 10.0);
+        assert!(fits(&stage, &calls));
         assert!(stage.huds.rect(TOUR, "previous").is_some());
         // The last exhibit is far down the catalog.
         let action = stage.click(TOUR, "previous");
@@ -1831,6 +1930,90 @@ Window #root \"\":
         stage.huds.wheel(40.0, x, y).unwrap();
         stage.huds.forget();
         assert!(stage.frame(0.0).is_empty());
+
+        // However the mouse alternates, a frame gets one drag and one wheel event.
+        assert!(stage.huds.button(AreaButton::Secondary, true, x, y));
+        for by in [10.0, 20.0, 30.0] {
+            stage.huds.pointer(Pointer::Move, x + by, y).unwrap();
+            stage.huds.wheel(10.0, x, y).unwrap();
+        }
+        let calls = stage.frame(0.0);
+        assert_eq!(calls.len(), 2);
+        let pan = calls[0].1["pan"][0].as_f64().unwrap() as f32;
+        assert!((pan - 30.0 / vw).abs() < 1e-4, "{pan}");
+        let zoom = calls[1].1["zoom"].as_f64().unwrap();
+        assert!((zoom - (-30.0f64 * 0.0018).exp()).abs() < 1e-4, "{zoom}");
+
+        // The next exhibit comes up with the button held: neither the drag so far nor the rest
+        // of it moves that one's camera, and the release is still the HUD's.
+        stage.huds.pointer(Pointer::Move, x + 60.0, y).unwrap();
+        stage.run(Action::Gameplay(RuntimeCommand::Call {
+            capability: "showcase".into(),
+            action: "next".into(),
+            args: serde_json::json!({"direction": 1}),
+        }));
+        let quiet = |calls: Vec<(String, serde_json::Value)>| {
+            assert!(
+                calls.iter().all(|(name, _)| name == "viewport"),
+                "{calls:?}"
+            );
+        };
+        quiet(stage.frame(0.0));
+        stage.huds.pointer(Pointer::Move, x + 90.0, y).unwrap();
+        quiet(stage.frame(0.0));
+        assert!(stage.huds.button(AreaButton::Secondary, false, x, y));
+        assert!(!stage.huds.button(AreaButton::Secondary, false, x, y));
+
+        // Another scale with a press held: where it began means nothing there.
+        stage.frame(0.0);
+        assert!(stage.huds.button(AreaButton::Middle, true, x, y));
+        (stage.huds)
+            .prepare(&stage.runtime, PLAYING, 2560, 1440, 2.0)
+            .unwrap();
+        stage.huds.pointer(Pointer::Move, x + 1.0, y).unwrap();
+        assert!(stage.huds.take_inputs().is_empty());
+        assert!(stage.huds.button(AreaButton::Middle, false, x, y));
+    }
+
+    /// New content under the same document: the atlas shows its texts, and the catalog stays
+    /// where the player scrolled it.
+    #[test]
+    fn the_atlas_follows_a_content_edit() {
+        let mut stage = Stage::new("effects-tour");
+        let action = stage.click(TOUR, "next");
+        stage.run(action);
+        stage.show();
+        let title = |stage: &Stage| {
+            let session = &stage.huds.entries[0].session;
+            session.state_str("title_0").unwrap().to_owned()
+        };
+        let build = stage.huds.entries[0].build;
+        let old = title(&stage);
+        let [cx, cy] = stage.centre(TOUR, "catalog");
+        stage.huds.wheel(-60.0, cx, cy).unwrap();
+        let mut world = stage.runtime.state().compiled.source.clone();
+        let text = serde_json::to_string(&world.resources["showcase.tour"]).unwrap();
+        let quoted = serde_json::to_string(&old).unwrap();
+        assert!(text.contains(&quoted));
+        let edited = text.replace(&quoted, "\"Renamed\"");
+        (world.resources).insert(
+            "showcase.tour".into(),
+            serde_json::from_str(&edited).unwrap(),
+        );
+        stage.runtime = WorldRuntime::new(world, 2, crate::installed_registry()).unwrap();
+        let next = serde_json::json!({"direction": 1});
+        (stage.runtime)
+            .command(&RuntimeCommand::Call {
+                capability: "showcase".into(),
+                action: "next".into(),
+                args: next,
+            })
+            .unwrap();
+        stage.show();
+        assert_eq!(title(&stage), "Renamed");
+        assert_eq!(stage.huds.entries[0].build, build, "the same document");
+        let session = &stage.huds.entries[0].session;
+        assert_eq!(session.scroll_offset(1, "stations").unwrap().1, 60.0);
     }
 
     /// On the minimap the left button moves the camera to the place under it, held or not, and
@@ -1881,6 +2064,14 @@ Window #root \"\":
         let calls = right(&mut stage);
         assert_eq!(calls[0].0, "move");
         assert!(same(&calls[0].1["destination"], place(0.3, 0.5)));
+
+        // Pressed on the edge and let go beside the map: no order.
+        let (px, py) = (x + 1.0, y + h * 0.5);
+        assert!(stage.huds.button(AreaButton::Secondary, true, px, py));
+        assert!(stage
+            .huds
+            .button(AreaButton::Secondary, false, px - 3.0, py));
+        assert!(stage.frame(0.0).is_empty());
 
         let bench = Stage::new("rts-bench");
         assert!(!bench.huds.shows());

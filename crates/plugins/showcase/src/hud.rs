@@ -139,7 +139,7 @@ impl Hud for Showcase {
 
     fn update(&self, state: &RuntimeState, view: &HudView, values: &mut HudValues) -> bool {
         let station = self.active.as_ref().map(|id| &self.tour.stations[id]);
-        if values.fresh() {
+        if values.revised() {
             let order = self.order();
             for (i, id) in order.iter().enumerate() {
                 let station = &self.tour.stations[*id];
@@ -155,7 +155,9 @@ impl Hud for Showcase {
                 let before = at(i + order.len() - 1);
                 values.text("previous", format_args!("← {before}"));
                 values.text("place", format_args!("{} / {}", i + 1, order.len()));
-                values.reveal("stations", &format!("station_{i}"));
+                if values.fresh() {
+                    values.reveal("stations", &format!("station_{i}"));
+                }
             } else {
                 values.text("place", "總覽地圖");
                 values.text(

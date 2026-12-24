@@ -47,6 +47,7 @@ if (-not $scenario.ok -or $scenario.observation.rhythm.hits -ne 8) { throw 'Head
 $stage = Invoke-DuetAxiom @('--db',$db,'play','--start','--port','0','--smoke-frames','8','--screenshot',"$dir/stage.png")
 if ($stage.observation.rhythm.phase -ne 'waiting') { throw 'Duet must wait for an invitation' }
 $process = Start-Process -FilePath $exe -ArgumentList ('--db "{0}" play --start --port {1} --smoke-frames 760 --screenshot "{2}"' -f $db,$Port,"$dir/finale.png") -WorkingDirectory $PWD -WindowStyle Hidden -PassThru -RedirectStandardOutput "$dir/live.log" -RedirectStandardError "$dir/live-errors.log"
+$null = $process.Handle
 try {
     $start = Wait-Duet { param($o) $o.gpu -and $o.rhythm.phase -eq 'waiting' }
     $invite = Call-Duet invite

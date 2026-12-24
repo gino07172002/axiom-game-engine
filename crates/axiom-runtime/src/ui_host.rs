@@ -306,6 +306,27 @@ impl UiHost {
     }
 }
 
+/// The viewport of an interface drawn at `scale` in `area` (x, y, width, height in pixels; the
+/// whole target without one) of a target of `target` pixels. Nothing is drawn outside the area.
+pub(crate) fn viewport(target: [u32; 2], area: Option<[u32; 4]>, scale: f32) -> UiViewport {
+    let [tw, th] = target.map(|v| v.max(1));
+    // The target can be smaller than when the area was measured (a resize in between).
+    let area = area.map(|[x, y, w, h]| {
+        let (x, y) = (x.min(tw), y.min(th));
+        [x, y, w.min(tw - x), h.min(th - y)]
+    });
+    let [x, y, w, h] = area.unwrap_or([0, 0, tw, th]);
+    // `UiViewport::full` allows no scale under 0.5; the Game tab goes down to a quarter.
+    let scale = scale.max(0.1);
+    UiViewport {
+        origin_px: [x as f32, y as f32],
+        size_px: [tw, th],
+        logical_size: [w, h].map(|v| v.max(1) as f32 / scale),
+        scale_factor: scale,
+        scissor_px: area,
+    }
+}
+
 /// Refuses a target Axiom UI cannot draw on: no render-attachment usage, layered, multisampled,
 /// mipmapped, or not 8-bit RGBA/BGRA ([`UiHost::draws_on`]).
 pub(crate) fn check_target(target: &wgpu::Texture) -> Result<()> {

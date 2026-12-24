@@ -294,6 +294,26 @@ struct Readback {
     ready: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
+/// Draws the HUDs of plugins and content over `target`. One that cannot be drawn does not end the
+/// game: it keeps the error, and the host goes back to the egui HUD. Returns whether one failed.
+fn draw_huds(
+    (device, queue, target): (&wgpu::Device, &wgpu::Queue, &wgpu::Texture),
+    plugins: Option<(&mut crate::plugin_hud::PluginHuds, f32, f64)>,
+    content: Option<(&mut crate::content_hud::ContentHud, f32)>,
+    stats: &mut FrameStats,
+) -> bool {
+    let mut failed = false;
+    if let Some((huds, scale, dt_ms)) = plugins {
+        stats.ui_draw_calls += huds.render_or_fail(device, queue, target, scale, dt_ms);
+        failed = huds.failed();
+    }
+    if let Some((hud, scale)) = content {
+        stats.ui_draw_calls += hud.render_or_fail(device, queue, target, scale);
+        failed |= hud.failed();
+    }
+    failed
+}
+
 impl Renderer {
     pub async fn new(window: Arc<Window>) -> Result<Self> {
         let size = window.inner_size();
@@ -904,8 +924,9 @@ impl Renderer {
     }
 
     /// [`Renderer::render`], then the Axiom UI layers on top of everything: the `plugins`' HUDs
-    /// (with the window's scale factor and the frame time in milliseconds), the `content` HUD
-    /// (with the scale factor) and `overlay` (with both).
+    /// (with their scale factor and the frame time in milliseconds), the `content` HUD (with its
+    /// scale factor) and `overlay` (with both). With a `game` interface of its own (the
+    /// editor's Game tab) the HUDs are drawn right after it, under the editor's menus.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_with_overlay(
         &mut self,
@@ -913,8 +934,8 @@ impl Renderer {
         ctx: &egui::Context,
         output: egui::FullOutput,
         game: Option<(&egui::Context, egui::FullOutput)>,
-        plugins: Option<(&mut crate::plugin_hud::PluginHuds, f32, f64)>,
-        content: Option<(&mut crate::content_hud::ContentHud, f32)>,
+        mut plugins: Option<(&mut crate::plugin_hud::PluginHuds, f32, f64)>,
+        mut content: Option<(&mut crate::content_hud::ContentHud, f32)>,
         overlay: Option<(&mut crate::ui_host::UiHost, f32, f64)>,
         screenshot: Option<&Path>,
     ) -> Result<bool> {
@@ -2250,6 +2271,7 @@ impl Renderer {
         let mut cleared = !views.is_empty();
         let mut extra = vec![];
         let mut game_free = vec![];
+        let mut hud_failed = false;
         if let (Some((game_ctx, game)), Some(renderer)) = (game, &mut self.game_egui) {
             let screen = egui_wgpu::ScreenDescriptor {
                 size_in_pixels: [self.config.width, self.config.height],
@@ -2287,6 +2309,22 @@ impl Renderer {
                 .mark(&mut encoder, crate::gpu_timing::Section::GameUi);
             cleared = true;
             game_free = game.textures_delta.free;
+            if plugins.is_some() || content.is_some() {
+                // The Game tab's HUDs: under the editor's menus and windows, drawn below.
+                self.queue
+                    .submit(extra.drain(..).chain(std::iter::once(encoder.finish())));
+                hud_failed = draw_huds(
+                    (&self.device, &self.queue, &frame.texture),
+                    plugins.take(),
+                    content.take(),
+                    &mut stats,
+                );
+                encoder = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("after game HUDs"),
+                    });
+            }
         }
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.config.width, self.config.height],
@@ -2325,25 +2363,18 @@ impl Renderer {
         }
         self.timer
             .mark(&mut encoder, crate::gpu_timing::Section::Ui);
-        let mut hud_failed = false;
         if plugins.is_some() || content.is_some() || overlay.is_some() {
             // Axiom UI records and submits its own command buffers (GAPS G-1): what is recorded
             // so far goes first, then the plugins' HUDs, the content HUD and the readout, and the
             // read-backs below go in a new encoder after them.
             self.queue
                 .submit(extra.drain(..).chain(std::iter::once(encoder.finish())));
-            if let Some((huds, scale, dt_ms)) = plugins {
-                stats.ui_draw_calls +=
-                    huds.render_or_fail(&self.device, &self.queue, &frame.texture, scale, dt_ms);
-                hud_failed = huds.failed();
-            }
-            if let Some((hud, scale)) = content {
-                // A HUD that cannot be drawn does not end the game: it keeps the error, and
-                // the host goes back to the egui HUD.
-                stats.ui_draw_calls +=
-                    hud.render_or_fail(&self.device, &self.queue, &frame.texture, scale);
-                hud_failed |= hud.failed();
-            }
+            hud_failed |= draw_huds(
+                (&self.device, &self.queue, &frame.texture),
+                plugins,
+                content,
+                &mut stats,
+            );
             if let Some((host, scale, dt_ms)) = overlay {
                 stats.ui_draw_calls += host
                     .render(&self.device, &self.queue, &frame.texture, scale, dt_ms)

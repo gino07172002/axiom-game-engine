@@ -439,4 +439,13 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
   - 對照圖:`s5-show.png`、`s5b-st.png`(egui 版 `s5-show-old.png`、`s5-st-old.png`);`s5-rts.png`、`s5b-rts.png`(egui 版同名加 `-old`)。
   - 量測(debug,1280×720,`content_hud_bench`,300 幀,一次):RTS 畫標記每幀 0.057 ms、2 次配置,連同送 GPU 0.147 ms;展場 0.139 ms、222 次配置,連同送 GPU 0.42 ms;展場換展台(重建文件)平均 8.27 ms、p95 9.03 ms。
   - 記錄並跳過(使用者指示):G-72 到 G-76。滑鼠在 3D 區上的游標圖示(拖曳、手指)也沒有做,留到 M4 與編輯器的游標一起處理。
+- **Codex 第 15 輪**(`f3b61a0..05f3a59`,0 P0、10 P1):修 9 條,1 條轉 backlog。
+  - 已修:右鍵、中鍵按下後手勢被取消,放開仍屬於 HUD;換展台或重建文件時,進行中的拖曳與排隊的事件作廢;縮放改變時取消按壓;在區域外放開不算點擊;FPS 選單按 Enter 不再同時讓宿主繼續遊戲;內容修訂後展場的文字會更新(`HudValues::revised`),目錄捲動位置不變;3D 視窗在換站的同一幀就讓出位置;滾輪先問 HUD,HUD 收了 egui 就收不到;同一幀內交錯的拖曳與滾輪各合併成一個。
+  - backlog(P1):展場滑桿不能用鍵盤方向鍵調整。左右鍵同時是換站鍵,egui 版也要先用 Tab 移到滑桿才行。
+  - 未自動測試:Enter 那一條(`window_event` 需要真的事件迴圈)。
+- **M4 第 1 步:Game 分頁的 HUD 改由 Axiom UI 畫**(完成,2026-12-24)。R5 spike 的結論:不需要 `ViewportHole`。
+  - HUD 有自己的位置(`app::HudPlace`:原點、大小、縮放)。滑鼠先換算成區內座標再交給 HUD;繪製用 `UiViewport` 的 `origin_px` 加 `scissor_px`(`size_px` 必須是整個目標的大小)。
+  - 畫在遊戲的 egui 之後、編輯器的 egui 之前,所以編輯器的選單與視窗蓋得住 HUD。
+  - 點 HUD 也算點遊戲區:放開時鍵盤交給遊戲。分頁隱藏或停止 Play 時,HUD 不畫也不收輸入。
+  - 對照圖:`t-rts-new.png`/`t-rts-old.png`、`t-atlas.png`、`t-town.png`。
 - 新缺口:G-64(自動寬度的 `Text` 折行,必要)、G-65、G-66。
