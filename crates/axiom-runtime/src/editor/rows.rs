@@ -15,7 +15,7 @@ pub(crate) mod grid;
 
 /// Width of the scroll bar's track.
 const BAR: f32 = 10.0;
-const GAP: f32 = 8.0;
+pub(super) const GAP: f32 = 8.0;
 
 /// One thing in a row, laid out from the left.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +36,13 @@ pub(crate) enum Cell {
     Tool(Icon, Option<Color32>),
     /// A text to click; one to a row ([`Click::on_button`]).
     Button(String, Color32),
+    /// A text on a background of a given width.
+    Field {
+        text: String,
+        ink: Color32,
+        back: Color32,
+        width: f32,
+    },
 }
 
 /// Edge of the icon of a [`Cell::Tool`].
@@ -71,8 +78,8 @@ pub(crate) struct Click {
     pub button: PointerButton,
     /// Where it went down and up, from the left end of the row.
     x: [f32; 2],
-    /// Where the row ends.
-    width: f32,
+    /// Where the row ended then.
+    width: [f32; 2],
     /// Down and up on the [`Cell::Button`], or neither.
     on_button: Option<bool>,
 }
@@ -81,13 +88,21 @@ impl Click {
     /// What `part` says is at a distance from the left and from the right end; `None` if it went
     /// down on another part than up.
     pub(crate) fn part<T: PartialEq>(&self, part: impl Fn(f32, f32) -> T) -> Option<T> {
-        let [down, up] = self.x.map(|x| part(x, self.width - x));
+        let [down, up] = [0, 1].map(|at| part(self.x[at], self.width[at] - self.x[at]));
         (down == up).then_some(up)
     }
 
     pub(crate) fn on_button(&self) -> Option<bool> {
         self.on_button
     }
+}
+
+/// A row that was taken along.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Drag {
+    pub id: u64,
+    /// Where in the panel it was let go, if it was.
+    pub to: Option<[f32; 2]>,
 }
 
 /// The rows of a list and where it is scrolled to.
@@ -115,13 +130,14 @@ pub(crate) struct Rows {
     /// The IDs of the rows the held buttons (left, right, middle) went down on.
     pressed: [Option<u64>; 3],
     clicks: Vec<Click>,
-    /// Where each held button went down, from the left end of its row.
-    pressed_at: [f32; 3],
+    /// Where each held button went down, from the left end of its row, how wide that was, and
+    /// whether it was on its [`Cell::Button`]: the list can change before the release.
+    pressed_at: [(f32, f32, bool); 3],
     /// Rows can be dragged, also out of the list.
     pub draggable: bool,
     /// The row the left button holds and where it went down, until it is dragged.
     grab: Option<(u64, [f32; 2])>,
-    drags: Vec<u64>,
+    drags: Vec<Drag>,
     /// Where what is dragged over the list would land.
     mark: Option<(u64, Drop)>,
     /// Where the list was scrolled to when it was last painted: what a click is aimed at.
@@ -252,8 +268,8 @@ impl Rows {
         self.clicks.drain(..)
     }
 
-    /// The IDs of the rows that were taken along since this was last asked.
-    pub(crate) fn drags(&mut self) -> std::vec::Drain<'_, u64> {
+    /// The rows that were taken along since this was last asked.
+    pub(crate) fn drags(&mut self) -> std::vec::Drain<'_, Drag> {
         self.drags.drain(..)
     }
 
@@ -277,6 +293,7 @@ impl Rows {
         self.grab = None;
         self.drag = None;
         self.pressed = [None; 3];
+        self.drags.retain(|drag| drag.to.is_some());
     }
 
     /// Scrolls so that `row` is on screen.
@@ -454,6 +471,7 @@ fn cell_width(m: &dyn TextMeasurer, cell: &Cell) -> f32 {
         Cell::Chip(text, _) => wide(m, text, 11.0, false) + 12.0,
         Cell::Swatch(_) => 14.0,
         Cell::Tool(..) => TOOL,
+        Cell::Field { width, .. } => *width,
         Cell::Button(text, _) => wide(m, text, 11.5, false) + 14.0,
         Cell::Space => 0.0,
     }
@@ -471,7 +489,25 @@ fn lay_out(
     let mut x = row.x + 6.0;
     let middle = row.y + row.h * 0.5;
     for (at, cell) in cells.iter().enumerate() {
-        let left = row.right() - 6.0 - x;
+        // What the button at the end needs is not for the cells before it.
+        let mut left = row.right() - 6.0 - x;
+        let rest = &cells[at + 1..];
+        if rest.iter().any(|c| matches!(c, Cell::Button(..))) {
+            let last = |c: &&Cell| matches!(c, Cell::Button(..) | Cell::Space);
+            let kept = rest.iter().filter(last).map(|c| cell_width(m, c) + GAP);
+            let room = left - kept.sum::<f32>();
+            let fits = match cell {
+                Cell::Text(_) => room > 0.0,
+                Cell::Space => true,
+                _ => room >= cell_width(m, cell),
+            };
+            if !fits {
+                continue;
+            }
+            if !matches!(cell, Cell::Space) {
+                left = room;
+            }
+        }
         if left <= 0.0 {
             break;
         }
@@ -515,12 +551,15 @@ fn lay_out(
             // Back over the end of a long text for what shows only under the pointer.
             Cell::Space => width = (left - after(true)).max((after(false) - after(true)).min(0.0)),
             Cell::Text(t) => {
-                let after = if t.cut { after(false) } else { 0.0 };
-                let limit = if t.width > 0.0 { t.width } else { left - after };
+                let limit = if t.width > 0.0 {
+                    t.width
+                } else if t.cut {
+                    row.right() - 6.0 - x - after(false)
+                } else {
+                    left
+                };
                 let (text, w) = cut(m, &t.text, t.size, t.mono, limit.max(24.0).min(left));
-                if t.width == 0.0 {
-                    width = w;
-                }
+                width = if t.width == 0.0 { w } else { t.width.min(left) };
                 run(text, x, t.size, t.mono, t.color);
             }
             Cell::Chip(text, tint) => {
@@ -528,6 +567,16 @@ fn lay_out(
                 run(text.clone(), x + 6.0, 11.0, false, *tint);
                 let text = out.pop();
                 out.push(block(back, 8.0, super::theme::CONTROL));
+                out.extend(text);
+            }
+            Cell::Field {
+                text, ink, back, ..
+            } => {
+                let (text, _) = cut(m, text, 12.5, false, width - 14.0);
+                run(text, x + 7.0, 12.5, false, *ink);
+                let text = out.pop();
+                let place = Rect::new(x, row.y + 1.0, width, row.h - 2.0);
+                out.push(block(place, 4.0, *back));
                 out.extend(text);
             }
             Cell::Button(text, tint) => {
@@ -650,7 +699,8 @@ impl WidgetPaintProvider for RowsWidget {
         match kind {
             "pointerdown" => {
                 rows.pressed[slot] = id;
-                rows.pressed_at[slot] = x - ctx.rect.x;
+                let on = rows.on_button(over, x);
+                rows.pressed_at[slot] = (x - ctx.rect.x, rows.width(ctx.rect), on);
                 if let Some(thumb) = rows.thumb(ctx.rect).filter(|t| left && x >= t.x - 2.0) {
                     // Beside the thumb, its middle comes to the pointer.
                     let inside = (thumb.y..thumb.bottom()).contains(&y);
@@ -669,7 +719,7 @@ impl WidgetPaintProvider for RowsWidget {
             "pointermove" => {
                 let far = |(_, [px, py]): &mut (u64, [f32; 2])| (x - *px).hypot(y - *py) > DRAG;
                 if let Some((id, _)) = rows.grab.take_if(far) {
-                    rows.drags.push(id);
+                    rows.drags.push(Drag { id, to: None });
                     rows.pressed[0] = None;
                 }
                 if let (Some(on), Some(thumb)) = (rows.drag, rows.thumb(ctx.rect)) {
@@ -688,6 +738,9 @@ impl WidgetPaintProvider for RowsWidget {
             }
             "pointerup" => {
                 if left && rows.draggable {
+                    if let Some(Drag { to: to @ None, .. }) = rows.drags.last_mut() {
+                        *to = Some([x, y]);
+                    }
                     rows.grab = None;
                     ctx.request_capture = Some(false);
                 }
@@ -697,13 +750,13 @@ impl WidgetPaintProvider for RowsWidget {
                 } else if let Some(row) = rows.pressed[slot].take().filter(|_| ctx.press_matched) {
                     // Released on another row, or on none: no click.
                     if id == Some(row) {
-                        let x = [rows.pressed_at[slot], x - ctx.rect.x];
-                        let [down, up] = x.map(|x| rows.on_button(over, x + ctx.rect.x));
+                        let (from, width, down) = rows.pressed_at[slot];
+                        let up = rows.on_button(over, x);
                         let click = Click {
                             id: row,
                             button,
-                            x,
-                            width: rows.width(ctx.rect),
+                            x: [from, x - ctx.rect.x],
+                            width: [width, rows.width(ctx.rect)],
                             on_button: (down == up).then_some(up),
                         };
                         rows.clicks.push(click);

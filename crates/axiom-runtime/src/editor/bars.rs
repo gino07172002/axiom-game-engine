@@ -45,8 +45,7 @@ impl BarRun {
         let (Self::Invoke(id) | Self::Command(id, _)) = self else {
             return false;
         };
-        (id.starts_with("edit.") || id.starts_with("object."))
-            && !matches!(*id, "edit.undo" | "edit.redo")
+        super::commands::SELECTION_COMMANDS.contains(id)
     }
 }
 

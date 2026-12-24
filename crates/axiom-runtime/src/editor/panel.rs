@@ -271,39 +271,50 @@ impl Panels {
     /// The events of this frame that are for a text field pressed in it, although it does not
     /// have the keyboard yet: from that press to one elsewhere.
     pub(super) fn typed_after_a_press(&self, ctx: &egui::Context) -> Vec<Range<usize>> {
-        let now = ctx.cumulative_pass_nr();
-        let field = |at: Pos2| {
-            let shown = |panel: &&Panel| panel.pass + 1 >= now && panel.owns(ctx, at);
-            let mut panels = self.list.iter().map(|(_, panel)| panel);
-            let hit = panels.find(shown).and_then(|panel| {
-                let [x, y] = panel.local(at);
-                panel.session.hit_test(1, x, y)
-            });
-            hit.is_some_and(|hit| matches!(&*hit.kind, "Input" | "NumberInput" | "TextArea"))
-        };
-        // Outside of the lock on the input: `owns` asks the context too.
-        let mut pressed: Vec<(usize, bool)> = ctx.input(|i| {
-            let events = i.events.iter().enumerate();
-            let press = |(at, e): (usize, &Event)| match e {
-                Event::PointerButton { pressed: true, .. } => Some((at, false)),
-                _ => None,
-            };
-            events.filter_map(press).collect()
-        });
-        if pressed.is_empty() {
+        if presses(ctx).is_empty() {
             return vec![];
         }
-        for (at, on_field) in &mut pressed {
-            let place = ctx.input(|i| match &i.events[*at] {
-                Event::PointerButton { pos, .. } => Some(*pos),
+        let now = ctx.cumulative_pass_nr();
+        let shown = self.list.iter().map(|(_, panel)| panel);
+        let shown: Vec<&Panel> = shown.filter(|panel| panel.pass + 1 >= now).collect();
+        // The buttons each panel holds: as it does, a press while there is one counts for nothing.
+        let mut held: Vec<_> = shown.iter().map(|panel| panel.held).collect();
+        // Not under the lock on the input: `owns` asks the context too.
+        let buttons: Vec<(usize, Pos2, usize, bool)> = ctx.input(|i| {
+            let button = |(at, e): (usize, &Event)| match e {
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } => Some((at, *pos, slot(*button)?.0, *pressed)),
                 _ => None,
+            };
+            i.events.iter().enumerate().filter_map(button).collect()
+        });
+        let mut ranges: Vec<Range<usize>> = vec![];
+        let mut from = None;
+        for (at, place, slot, pressed) in buttons {
+            if !pressed {
+                held.iter_mut().for_each(|held| held[slot] = false);
+                continue;
+            }
+            let hit = shown.iter().position(|panel| panel.owns(ctx, place));
+            if hit.is_some_and(|hit| held[hit].contains(&true)) {
+                continue;
+            }
+            let field = hit.is_some_and(|hit| {
+                held[hit][slot] = true;
+                let [x, y] = shown[hit].local(place);
+                let hit = shown[hit].session.hit_test(1, x, y);
+                hit.is_some_and(|hit| matches!(&*hit.kind, "Input" | "NumberInput" | "TextArea"))
             });
-            *on_field = place.is_some_and(field);
+            ranges.extend(from.take().map(|from| from..at));
+            from = field.then_some(at);
         }
         let end = ctx.input(|i| i.events.len());
-        let ends = pressed.iter().skip(1).map(|(at, _)| *at).chain([end]);
-        let ranges = pressed.iter().zip(ends).filter(|((_, on), _)| *on);
-        ranges.map(|((from, _), to)| *from..to).collect()
+        ranges.extend(from.map(|from| from..end));
+        ranges
     }
 
     pub(super) fn bar_height(&self, name: &str) -> f32 {
@@ -744,7 +755,8 @@ impl Panel {
         // The pointer can be elsewhere by the end of the frame.
         let pressed = over && ctx.input(|i| i.pointer.any_pressed())
             || presses(ctx).into_iter().any(|at| self.owns(ctx, at));
-        let busy = over || pressed || self.hovered || self.held.contains(&true);
+        let left = self.keys && ctx.input(|i| i.pointer.any_pressed());
+        let busy = over || pressed || left || self.hovered || self.held.contains(&true);
         // The Tab that brought the keyboard here is not for the panel's controls. A press can
         // give a field the keyboard for what comes after it in the same frame.
         let arrived = self.keys && !had;
@@ -854,16 +866,18 @@ impl Panel {
                 pressed,
                 ..
             } => {
-                let (slot, button) = match button {
-                    egui::PointerButton::Primary => (0, PointerButton::Left),
-                    egui::PointerButton::Secondary => (1, PointerButton::Right),
-                    egui::PointerButton::Middle => (2, PointerButton::Middle),
-                    _ => return Ok(()),
+                let Some((slot, button)) = slot(*button) else {
+                    return Ok(());
                 };
                 if *pressed {
                     // Where the pointer still is, egui has the last word.
                     let still = ctx.input(|i| i.pointer.latest_pos()) == Some(*pos);
                     if !self.owns(ctx, *pos) || (still && !over) {
+                        // What is typed after it is not for the panel.
+                        if self.keys {
+                            response.surrender_focus();
+                            self.leave();
+                        }
                         return Ok(());
                     }
                     // One at a time: the release of any button ends the session's hold of the
@@ -935,6 +949,11 @@ impl Panel {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Where a place in the panel is in the window.
+    pub(crate) fn global(&self, at: [f32; 2]) -> Pos2 {
+        self.place.min + egui::Vec2::from(at)
     }
 
     fn local(&self, at: Pos2) -> [f32; 2] {
@@ -1124,6 +1143,16 @@ fn presses(ctx: &egui::Context) -> Vec<Pos2> {
         _ => None,
     };
     ctx.input(|i| i.events.iter().filter_map(press).collect())
+}
+
+/// Which of the three buttons a panel knows it is.
+fn slot(button: egui::PointerButton) -> Option<(usize, PointerButton)> {
+    match button {
+        egui::PointerButton::Primary => Some((0, PointerButton::Left)),
+        egui::PointerButton::Secondary => Some((1, PointerButton::Right)),
+        egui::PointerButton::Middle => Some((2, PointerButton::Middle)),
+        _ => None,
+    }
 }
 
 /// The last pass a panel's text field had the keyboard in, in egui's memory.

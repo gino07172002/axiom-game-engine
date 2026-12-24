@@ -188,16 +188,6 @@ pub(crate) fn chip(ui: &mut Ui, text: impl Into<String>, color: Color32) -> Resp
         .response
 }
 
-/// A thin vertical divider between groups in a toolbar row.
-pub(crate) fn divider(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, 18.0), Sense::hover());
-    ui.painter().vline(
-        rect.center().x,
-        rect.y_range(),
-        Stroke::new(1.0_f32, BORDER),
-    );
-}
-
 /// A text button with a leading icon. `fill` = solid background (e.g. the accent Run button).
 pub(crate) fn icon_text_button(
     ui: &mut Ui,

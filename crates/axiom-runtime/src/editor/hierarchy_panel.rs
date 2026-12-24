@@ -246,8 +246,8 @@ impl Editor {
         panel.begin(ui)?;
         self.hierarchy_rename(ui, panel, actions);
         self.hierarchy_input(ui, panel, actions);
-        self.hierarchy_clicks(ui, panel);
-        let mark = self.hierarchy_drop(ui, panel, actions);
+        let taken = self.hierarchy_clicks(ui, panel);
+        let mark = self.hierarchy_drop(ui, panel, taken, actions);
 
         self.hierarchy_lines();
         // The first layout has not said how high the list is yet.
@@ -401,8 +401,9 @@ impl Editor {
         Some((id(line)?.clone(), line))
     }
 
-    /// The clicks on the rows.
-    fn hierarchy_clicks(&mut self, ui: &Ui, panel: &mut Panel) {
+    /// The clicks on the rows. `Some`: an object was taken along since the last frame, and where
+    /// it was let go if it was.
+    fn hierarchy_clicks(&mut self, ui: &Ui, panel: &mut Panel) -> Option<Option<egui::Pos2>> {
         let mut rows = panel.rows();
         if !panel.holds() {
             // Also when the panel was hidden with a button down.
@@ -412,13 +413,15 @@ impl Editor {
         let dragged = rows.drags().next_back();
         std::mem::drop(rows);
         if clicks.is_empty() && dragged.is_none() {
-            return;
+            return None;
         }
         // The world can be another one than the rows were drawn of.
         self.hierarchy_lines();
-        if let Some((id, _)) = dragged.and_then(|row| self.hierarchy_object(row)) {
+        let dragged = dragged.and_then(|drag| {
+            let (id, _) = self.hierarchy_object(drag.id)?;
             egui::DragAndDrop::set_payload(ui.ctx(), id);
-        }
+            Some(drag.to.map(|to| panel.global(to)))
+        });
         for click in clicks {
             let Some((id, line)) = self.hierarchy_object(click.id) else {
                 continue;
@@ -457,29 +460,36 @@ impl Editor {
                 _ => {}
             }
         }
+        dragged
     }
 
     /// An object dragged over the panel: where it would land, or, let go, its new place.
+    /// `taken`: what [`Self::hierarchy_clicks`] gave.
     fn hierarchy_drop(
         &mut self,
         ui: &Ui,
         panel: &Panel,
+        taken: Option<Option<egui::Pos2>>,
         actions: &mut Vec<Action>,
     ) -> Option<(Option<u64>, Drop)> {
         let ctx = ui.ctx();
         let dragged = egui::DragAndDrop::payload::<String>(ctx)?;
-        // The left button's release drops it, where that was.
-        let up = ctx.input(|i| {
-            i.events.iter().find_map(|event| match event {
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    ..
-                } => Some(*pos),
-                _ => None,
+        // The left button's release drops it, where that was. In the frame it was taken along in,
+        // others can have come before.
+        let first = || {
+            ctx.input(|i| {
+                i.events.iter().find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    } => Some(*pos),
+                    _ => None,
+                })
             })
-        });
+        };
+        let up = taken.unwrap_or_else(first);
         let at = up.or_else(|| ctx.pointer_latest_pos());
         let at = at.filter(|at| panel.owns(ctx, *at))?;
         let (target, drop) = if panel.rect("count").is_some_and(|r| r.contains(at)) {

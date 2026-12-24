@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2026-12-25 — Claude (Opus 5.6) — Codex round 21 fixes; Localization in Axiom UI (branch `engine-separation`, local only, never pushed)
+
+**Done:** round 21 (0 P0, 8 P1, 1 P2): all P1 fixed, list in PLAN. The Localization tab is an Axiom UI panel. A new command that acts on the selection goes into `commands::SELECTION_COMMANDS` (a test names the ones that are missing).
+
+**Verification (debug):** `76845b1` (the commit before): 1645 passed / 1 failed / 9 ignored (`ibl` round6_strict, known to fail under load; alone it passes), fmt, clippy, B1-B3, fixture exit 0, `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261225-003516-460`). This commit: `axiom-runtime` lib tests 721 passed / 0 failed in four parts, fmt and workspace clippy pass, 13 mutations (see PLAN). Its full gate and smoke: next entry.
+
+**Open:** two picture tests failed once each in one run with four processes right after a build (`canvas_tests::the_timelines_are_drawn`: the colour of the tooltip's edge missing, seen once before; `the_vfx_curve_and_gradient_are_drawn`: no gradient). 44 more runs under the same load, 24 of them from new executables, did not repeat it. Cause unknown; the mutation script now keeps the pictures of each process.
+
+**Not verified:** a live window (real mouse, keyboard, input method); performance of the new panels; the long smokes since `37f52c4`.
+
+**Next:** Codex round 22. Then the World panel and the Scene and Game toolbars where nothing is missing; the Inspector and Input Map wait for the Axiom UI upgrade (G-90, G-75).
+
 ## 2026-12-24 — Claude (Opus 5.6) — Codex round 20 fixes; six list tabs in Axiom UI (branch `engine-separation`, local only, never pushed)
 
 **Done:** round 20 (3 P0, 7 P1, 1 P2): 2 P0 and all P1 fixed, one P0 declined with its reason in PLAN. Changes, Proposals, History, Scenarios, Problems and AI / Protocol are Axiom UI panels (`editor/dock_lists.rs`). New gap G-91.

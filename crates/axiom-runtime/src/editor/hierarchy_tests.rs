@@ -856,3 +856,96 @@ fn a_shortcut_after_a_click_out_of_a_field_is_the_editors() {
     let events = [&field[..], std::slice::from_ref(&delete)].concat();
     assert!(h.frame(events).is_empty(), "the field has it");
 }
+
+#[test]
+fn a_drag_after_a_click_of_the_same_frame_lands_where_it_was_let_go() {
+    let left = PointerButton::Primary;
+    let mut h = Harness::new(lab());
+    h.frame(vec![]);
+    let [crate_, beacon] =
+        ["stage/rack/cargo", "stage/beacon"].map(|id| h.rect(&format!("label:{id}")).center());
+    let count = h.rect("hierarchy:count").center();
+    let step = crate_ + egui::vec2(12.0, 0.0);
+    let events = vec![
+        Event::PointerMoved(beacon),
+        press(beacon, left, true),
+        press(beacon, left, false),
+        Event::PointerMoved(crate_),
+        press(crate_, left, true),
+        Event::PointerMoved(step),
+        Event::PointerMoved(count),
+        press(count, left, false),
+    ];
+    let edits = edits(&h.frame(events));
+    assert!(matches!(
+        edits.as_slice(),
+        [Edit::Core(CoreEdit::Reparent { entity, parent: None, .. })] if entity == "stage/rack/cargo"
+    ));
+}
+
+#[test]
+fn a_press_that_a_held_button_blocks_leaves_the_keyboard_with_the_field() {
+    let [left, right] = [PointerButton::Primary, PointerButton::Secondary];
+    let mut h = Harness::new(lab());
+    h.frame(vec![]);
+    let field = h.rect("hierarchy:search").center();
+    let row = h.rect("label:stage/crate").center();
+    h.editor.clipboard = vec!["stage/crate".into()];
+    let mut events = vec![Event::PointerMoved(field), press(field, left, true)];
+    events.extend([Event::PointerMoved(row), press(row, right, true)]);
+    events.push(Event::Paste("zz".into()));
+    assert!(h.frame(events).is_empty());
+    assert_eq!(h.editor.search, "zz");
+    // Out of the panel nothing blocks it: what comes then is the editor's, and only its.
+    let mut h = Harness::new(lab());
+    h.frame(vec![]);
+    h.editor.clipboard = vec!["stage/crate".into()];
+    let outside = egui::pos2(700.0, 300.0);
+    let mut events = vec![Event::PointerMoved(field)];
+    events.extend([press(field, left, true), press(field, left, false)]);
+    events.extend([Event::PointerMoved(outside), press(outside, left, true)]);
+    events.push(Event::Paste("zz".into()));
+    assert_eq!(h.frame(events).len(), 1);
+    assert_eq!(h.editor.search, "");
+}
+
+#[test]
+fn each_queued_command_goes_by_the_selection_it_was_picked_for() {
+    use super::bars::BarRun;
+    let mut h = Harness::new(lab());
+    h.editor.clipboard = vec!["stage/crate".into()];
+    h.editor.select(Some("stage/crate".into()));
+    h.frame(vec![]);
+    let run = |id| BarRun::Command(id, None);
+    h.editor
+        .queue_runs(vec![run("edit.delete"), run("edit.paste")]);
+    h.editor.select(Some("stage/beacon".into()));
+    let mut runs = std::mem::take(&mut h.editor.bar_runs);
+    runs.push(run("edit.duplicate"));
+    h.editor.queue_runs(runs);
+    let actions = h.frame(vec![]);
+    assert_eq!(actions.len(), 2, "the paste and the second selection's");
+}
+
+#[test]
+fn the_commands_that_need_a_selection_are_known() {
+    use super::commands::{COMMANDS, SELECTION_COMMANDS};
+    let mut h = Harness::new(lab());
+    h.editor.select(None);
+    h.editor.clipboard = vec!["stage/crate".into()];
+    let needs = |id: &str| {
+        h.editor
+            .command_blocked(id)
+            .is_some_and(|why| why == "nothing selected")
+    };
+    for command in COMMANDS {
+        assert!(
+            !needs(command.id) || SELECTION_COMMANDS.contains(&command.id),
+            "{}",
+            command.id
+        );
+    }
+    for id in SELECTION_COMMANDS {
+        assert!(COMMANDS.iter().any(|c| c.id == *id), "{id}");
+    }
+}

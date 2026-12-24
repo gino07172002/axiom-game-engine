@@ -1006,3 +1006,37 @@ fn a_key_pressed_before_a_revision_of_its_clip_is_not_dragged() {
     actions.extend(h.frame(vec![press(to, false)]));
     assert!(actions.is_empty(), "{} writes", actions.len());
 }
+
+#[test]
+fn the_events_beside_a_clip_are_its_own_right_after_it_is_shown() {
+    let (start, _) = two_clips();
+    let script = "event declare door_a\nevent declare door_b\n\
+                  tween door clip close set play_on=door_a\ntween door clip open set play_on=door_b";
+    let start = acl(&start, script);
+    let mut h = Harness::new(start.clone());
+    h.editor.select(Some("door".into()));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    // With a click on another control before it in the frame, and without one.
+    for stop in [false, true] {
+        for (clip, event, other) in [("open", "door_b", "door_a"), ("close", "door_a", "door_b")] {
+            h.editor.tween_ui.preview = true;
+            h.frame(vec![]);
+            h.frame(vec![]);
+            let [stop_at, tab] =
+                ["tween:stop", &format!("tween:clip:{clip}")].map(|key| h.rect(key).center());
+            let click = |at| [Event::PointerMoved(at), press(at, true), press(at, false)];
+            let mut events = vec![];
+            if stop {
+                events.extend(click(stop_at));
+            }
+            events.extend(click(tab));
+            h.frame(events);
+            h.frame(vec![]);
+            h.frame(vec![]);
+            assert_eq!(h.editor.tween_ui.clip.as_deref(), Some(clip));
+            assert!(h.editor.panels.says("tween", event), "{stop} {clip}");
+            assert!(!h.editor.panels.says("tween", other), "{stop} {clip}");
+        }
+    }
+}

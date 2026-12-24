@@ -187,7 +187,8 @@ impl List {
         })
     }
 
-    /// What the clicks since the last frame do.
+    /// What the clicks since the last frame do. Once the lines are up to date: a button can be
+    /// blocked, or its line gone, since it was drawn.
     fn clicked(&self, rows: &mut Rows, out: &mut Vec<Run>) {
         let clicks = rows.clicks().filter(|c| c.button == PointerButton::Left);
         out.extend(clicks.filter_map(|click| {
@@ -212,6 +213,11 @@ struct View {
 }
 
 impl View {
+    fn clicked(&self, panel: &Panel, out: &mut Vec<Run>) {
+        self.main.clicked(&mut panel.rows(), out);
+        self.side.clicked(&mut self.side_rows(), out);
+    }
+
     fn side_rows(&self) -> MutexGuard<'_, Rows> {
         self.side_rows.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -286,29 +292,39 @@ fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or("")
 }
 
+impl Lists {
+    fn view(&mut self, tab: Dock) -> Option<&mut View> {
+        Some(match tab {
+            Dock::Changes => &mut self.changes,
+            Dock::Proposals => &mut self.proposals,
+            Dock::History => &mut self.history,
+            Dock::Scenarios => &mut self.scenarios,
+            Dock::Problems => &mut self.problems,
+            Dock::Agent => &mut self.agent,
+            _ => return None,
+        })
+    }
+}
+
 impl Editor {
     pub(super) fn list_tab(&mut self, ui: &mut Ui, tab: Dock, actions: &mut Vec<Action>) {
-        // Out of the editor while the panel borrows both.
-        let mut lists = std::mem::take(&mut self.lists);
         let mut runs = vec![];
+        let Some(kept) = self.lists.view(tab) else {
+            return;
+        };
+        // Out of the editor while the panel borrows both.
+        let mut view = std::mem::take(kept);
         match tab {
-            Dock::Changes => self.changes_tab(ui, &mut lists.changes),
-            Dock::Proposals => {
-                self.proposals_tab(ui, &mut lists.proposals, &mut runs, actions);
-            }
-            Dock::History => self.history_tab(ui, &mut lists.history, &mut runs),
-            Dock::Scenarios => {
-                self.scenarios_tab(ui, &mut lists.scenarios, &mut runs, actions);
-            }
-            Dock::Problems => self.problems_tab(ui, &mut lists.problems, &mut runs),
-            Dock::Agent => self.agent_tab(ui, &mut lists.agent),
-            _ => {}
+            Dock::Changes => self.changes_tab(ui, &mut view),
+            Dock::Proposals => self.proposals_tab(ui, &mut view, &mut runs, actions),
+            Dock::History => self.history_tab(ui, &mut view, &mut runs),
+            Dock::Scenarios => self.scenarios_tab(ui, &mut view, &mut runs, actions),
+            Dock::Problems => self.problems_tab(ui, &mut view, &mut runs),
+            _ => self.agent_tab(ui, &mut view),
         }
-        #[cfg(test)]
-        {
-            lists.builds += std::mem::take(&mut self.lists.builds);
+        if let Some(kept) = self.lists.view(tab) {
+            *kept = view;
         }
-        self.lists = lists;
         for run in runs {
             self.run_line(run, actions);
         }
@@ -378,23 +394,12 @@ impl Editor {
         Ok(())
     }
 
-    fn begin_list(
-        ui: &mut Ui,
-        panel: &mut Panel,
-        view: &View,
-        runs: &mut Vec<Run>,
-    ) -> anyhow::Result<()> {
+    fn begin_list(ui: &mut Ui, panel: &mut Panel, view: &View) -> anyhow::Result<()> {
         panel.begin(ui)?;
-        let lists = [
-            (&view.main, &mut *panel.rows()),
-            (&view.side, &mut *view.side_rows()),
-        ];
-        for (list, rows) in lists {
-            if !panel.holds() {
-                // Also when the panel was hidden with a button down.
-                rows.release();
-            }
-            list.clicked(rows, runs);
+        if !panel.holds() {
+            // Also when the panel was hidden with a button down.
+            panel.rows().release();
+            view.side_rows().release();
         }
         Ok(())
     }
@@ -405,7 +410,7 @@ impl Editor {
             "changes",
             |scale| spec(scale, "", None),
             |e, ui, panel| {
-                Self::begin_list(ui, panel, view, &mut vec![])?;
+                Self::begin_list(ui, panel, view)?;
                 let made = view.main.refresh(Key::default().add(&e.changes), |lines| {
                     lines.extend(e.changes.iter().enumerate().map(|(at, change)| {
                         let line = Line::new((at, change)).text(change, TEXT, 12.0, true);
@@ -488,7 +493,7 @@ impl Editor {
             // The buttons are about the proposal that is shown.
             let subject = |e: &Self| Key::default().add(e.proposal_focus).finish();
             panel.about(subject(e));
-            Self::begin_list(ui, panel, view, runs)?;
+            Self::begin_list(ui, panel, view)?;
             let clean = !e.dirty();
             if let Some(p) = e.focused_proposal().map(|at| &e.proposals[at]) {
                 let id = p["id"].as_i64().unwrap_or(0);
@@ -521,6 +526,7 @@ impl Editor {
                 }
             }
             e.proposal_lists(view);
+            view.clicked(panel, runs);
             e.end_list(ui, panel, view, true, |e, v| {
                 let empty = "No pending proposals. Agents queue edits with `axiom acl --propose …` or {\"op\":\"propose\"}.";
                 note(v, e.proposals.is_empty().then_some(empty));
@@ -611,8 +617,9 @@ impl Editor {
             spec(scale, &head, Some((&side, rows)))
         };
         self.show_panel(ui, "history", spec, |e, ui, panel| {
-            Self::begin_list(ui, panel, view, runs)?;
+            Self::begin_list(ui, panel, view)?;
             e.history_lists(view);
+            view.clicked(panel, runs);
             e.end_list(ui, panel, view, true, |e, v| {
                 note(v, None);
                 match &e.history_diff {
@@ -726,12 +733,13 @@ impl Editor {
             spec(scale, &bar(" visible=@running", &head), None)
         };
         self.show_panel(ui, "scenarios", spec, |e, ui, panel| {
-            Self::begin_list(ui, panel, view, runs)?;
+            Self::begin_list(ui, panel, view)?;
             let cancel = panel.take().iter().any(|action| action.name == "cancel");
             if cancel && e.scenario_job.is_some() {
                 actions.push(Action::CancelScenario);
             }
             e.scenario_list(&mut view.main);
+            view.clicked(panel, runs);
             e.end_list(ui, panel, view, false, |e, v| {
                 let empty = "No examples/*.scenario.json found in the working directory.";
                 note(v, e.scenarios.is_empty().then_some(empty));
@@ -822,7 +830,7 @@ impl Editor {
             spec(scale, &bar("", &buttons), None)
         };
         self.show_panel(ui, "problems", spec, |e, ui, panel| {
-            Self::begin_list(ui, panel, view, runs)?;
+            Self::begin_list(ui, panel, view)?;
             for action in panel.take() {
                 match action.name.as_str() {
                     "verify" => {
@@ -835,6 +843,7 @@ impl Editor {
                 }
             }
             e.problem_list(&mut view.main);
+            view.clicked(panel, runs);
             e.end_list(ui, panel, view, false, |e, v| {
                 let empty = "No problems. Failed edits and verification errors appear here with their paths.";
                 note(v, e.problems.is_empty().then_some(empty));
@@ -910,7 +919,7 @@ impl Editor {
             spec(scale, &bar("", &buttons), None)
         };
         self.show_panel(ui, "agent", spec, |e, ui, panel| {
-            Self::begin_list(ui, panel, view, &mut vec![])?;
+            Self::begin_list(ui, panel, view)?;
             for action in panel.take() {
                 let text = match action.name.as_str() {
                     "discovery" => r#"{"op":"discover","topic":"editor"}"#.to_owned(),

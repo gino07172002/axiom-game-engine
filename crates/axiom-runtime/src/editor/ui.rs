@@ -247,10 +247,11 @@ impl Editor {
         self.command_windows(ctx, &mut actions);
         // One that no panel took: it was hidden meanwhile.
         self.panel_pick = None;
-        for run in std::mem::take(&mut self.bar_runs) {
+        let about = std::mem::take(&mut self.runs_about);
+        for (at, run) in std::mem::take(&mut self.bar_runs).into_iter().enumerate() {
             // One about the selection was picked for the one there was then.
-            if run.about_selection() && self.runs_about.is_some_and(|of| of != self.selection_key())
-            {
+            let of = about.get(at);
+            if run.about_selection() && of.is_some_and(|of| *of != self.selection_key()) {
                 continue;
             }
             // Nor one of a panel that this frame hid: it can be back in the next one.
@@ -260,7 +261,6 @@ impl Editor {
             }
             self.run_bar(run, &mut actions);
         }
-        self.runs_about = None;
         if let Some(menu) = &self.panel_menu {
             self.menu_of = Some(menu.panel);
         }
@@ -541,6 +541,7 @@ impl Editor {
         let mut path_point = self.scene_input.path_point;
         let mut path_command = None;
         let tween = self.selected.as_deref().and_then(|id| self.tween_clips(id));
+        self.tween_ui.switch();
         // Play on rows, rebuilt only when the world or the timeline clip changes (moved out
         // for the frame and put back at the end, so drawing them allocates nothing).
         let mut bindings_cache = self.bindings_cache.take();

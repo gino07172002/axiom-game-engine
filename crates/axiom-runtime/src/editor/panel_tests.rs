@@ -19,6 +19,7 @@ pub(super) struct Harness {
     pub(super) keyboard: bool,
     /// What egui made or changed of its textures since they were last taken.
     pub(super) textures: egui::TexturesDelta,
+    pub(super) screen: egui::Vec2,
 }
 
 impl Harness {
@@ -56,6 +57,7 @@ impl Harness {
             scale: 1.0,
             keyboard: false,
             textures: Default::default(),
+            screen: vec2(1280.0, 768.0),
         };
         h.frame();
         h.frame();
@@ -71,11 +73,12 @@ impl Harness {
     }
     pub(super) fn output(&mut self, events: Vec<Event>) -> (Vec<Action>, egui::FullOutput) {
         let mut actions = vec![];
+        let screen = self.screen;
         let (editor, runtime, window) = (&mut self.editor, &self.runtime, self.window);
         self.ctx.set_pixels_per_point(self.scale);
         let out = self.ctx.run(
             egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 768.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
                 events,
                 ..Default::default()
             },
@@ -99,8 +102,11 @@ impl Harness {
         self.run(vec![]);
     }
     pub(super) fn at(&self, key: &str) -> Pos2 {
+        self.rects(key).center()
+    }
+    pub(super) fn rects(&self, key: &str) -> Rect {
         let rect = self.editor.rects.get(key);
-        rect.unwrap_or_else(|| panic!("{key} not drawn")).center()
+        *rect.unwrap_or_else(|| panic!("{key} not drawn"))
     }
     pub(super) fn press(&mut self, at: Pos2, pressed: bool) {
         self.run(vec![

@@ -282,3 +282,64 @@ fn the_list_tabs_are_drawn() {
         assert!(pixels.chunks(4).any(|p| p[..3] != pixels[..3]), "{tab}");
     }
 }
+
+#[test]
+fn a_button_that_is_blocked_by_the_time_it_is_let_go_does_nothing() {
+    let mut h = open("history");
+    h.editor.rev = 40;
+    h.editor.set_history(&revisions(40));
+    h.alone("history");
+    let button = h.at("history:restore:38");
+    h.press(button, true);
+    // What a write that failed does: the draft is back, and no frame has shown it yet.
+    h.editor.select(Some("stage/crate".into()));
+    h.editor.draft.as_mut().unwrap().form_dirty = true;
+    assert!(h.editor.dirty());
+    assert!(click_up(&mut h, button).is_empty());
+    h.editor.draft.as_mut().unwrap().form_dirty = false;
+    h.frame();
+    h.frame();
+    assert_eq!(click(&mut h, "history:restore:38").len(), 1);
+}
+
+#[test]
+fn a_press_on_the_text_is_not_one_on_the_button_that_moved_under_it() {
+    let mut h = open("history");
+    h.editor.rev = 40;
+    h.editor.set_history(&revisions(40));
+    h.alone("history");
+    let button = h.rects("history:restore:38");
+    h.screen.x -= button.width() + 12.0;
+    h.frame();
+    h.frame();
+    let moved = h.rects("history:restore:38").center();
+    h.screen.x += button.width() + 12.0;
+    h.frame();
+    h.frame();
+    assert!(!h.rects("history:restore:38").contains(moved));
+    h.press(moved, true);
+    h.screen.x -= button.width() + 12.0;
+    h.frame();
+    h.frame();
+    assert!(h.rects("history:restore:38").contains(moved));
+    assert!(click_up(&mut h, moved).is_empty());
+}
+
+#[test]
+fn a_long_name_leaves_room_for_the_button_of_its_line() {
+    let mut h = open("scenarios");
+    let path = format!("examples/{}.scenario.json", "long".repeat(60));
+    h.editor.scenarios = vec![path.clone()];
+    for width in [900.0, 360.0, 200.0, 130.0] {
+        h.screen.x = width;
+        h.frame();
+        h.frame();
+        let place = h.rects(&format!("scenario:{path}"));
+        assert!(place.right() <= width, "{width}: {place}");
+        let actions = click(&mut h, &format!("scenario:{path}"));
+        assert!(
+            matches!(actions.as_slice(), [Action::RunScenario { .. }]),
+            "{width}"
+        );
+    }
+}

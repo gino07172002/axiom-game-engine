@@ -79,6 +79,8 @@ mod hierarchy_tests;
 #[cfg(test)]
 mod inspector_tests;
 #[cfg(test)]
+mod localization_tests;
+#[cfg(test)]
 mod panel_tests;
 #[cfg(test)]
 mod parity;
@@ -585,8 +587,8 @@ pub(crate) struct Editor {
     pub(crate) gpu_alloc: Option<u64>,
     /// What the bars gave since the last frame (`bars::Bars`), run at the end of the next one.
     pub(crate) bar_runs: Vec<bars::BarRun>,
-    /// The selection when the first of `bar_runs` was picked ([`Editor::queue_runs`]).
-    runs_about: Option<u64>,
+    /// The selection when each of `bar_runs` was picked ([`Editor::queue_runs`]).
+    runs_about: Vec<u64>,
     /// The panels Axiom UI draws, and the menu one of them opens over the window.
     pub(crate) panels: panel::Panels,
     pub(crate) panel_menu: Option<panel::PanelMenu>,
@@ -804,7 +806,7 @@ impl Editor {
             frame_stats: Default::default(),
             gpu_alloc: None,
             bar_runs: Vec::new(),
-            runs_about: None,
+            runs_about: Vec::new(),
             panels: Default::default(),
             panel_menu: None,
             menu_of: None,
@@ -901,10 +903,11 @@ impl Editor {
             .finish()
     }
 
-    /// Runs what was picked in the bars and their menus at the end of the next frame.
+    /// Runs what was picked in the bars and their menus at the end of the next frame. `runs`:
+    /// `bar_runs` and what was picked since.
     pub(crate) fn queue_runs(&mut self, runs: Vec<bars::BarRun>) {
-        if !runs.is_empty() && self.runs_about.is_none() {
-            self.runs_about = Some(self.selection_key());
+        if runs.len() > self.runs_about.len() {
+            self.runs_about.resize(runs.len(), self.selection_key());
         }
         self.bar_runs = runs;
     }

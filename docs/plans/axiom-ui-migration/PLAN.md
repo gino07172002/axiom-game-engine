@@ -512,4 +512,15 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
 - **M9 的六個清單分頁:Changes、Proposals、History、Scenarios、Problems、AI/Protocol**(完成,2026-12-24)。`editor/dock_lists.rs`,共用 `Rows`;`rows::Cell::Button` 是列尾的按鈕。內容沒變就不重建也不重畫。
   - 與 egui 版不同:每筆一行,放不下的截斷,完整內容在提示裡(egui 版會折行);History 的 Restore、Scenarios 的 Run 在列尾;多一欄時間。
   - 圖:`target/ui-m3/l-history.png`、`l-proposals.png`、`l-problems.png`、`l-scenarios.png`、`l-agent.png`。
-  - 剩下還是 egui 的分頁:Inspector、World、Localization、Input Map、VFX/Shader/UI Editor 的欄位部分、Scene 與 Game 的工具列;加上對話框(options、commands 的視窗、merge、Build 的外框)與 dock 本身。
+  - 剩下還是 egui 的分頁:Inspector、World、Input Map、VFX/Shader/UI Editor 的欄位部分、Scene 與 Game 的工具列;加上對話框(options、commands 的視窗、merge、Build 的外框)與 dock 本身。
+- **Codex 第 21 輪**(`ac9890f..76845b1`,8 P1、1 P2):P1 全修,每條都有測試。
+  - 補間:切換片段一律在下一幀開頭生效(`TweenUi::switch`),查事件之前;事件旁的 `×` 認綁定本身,不認位置。原本切換後事件標籤可能是前一個片段的。
+  - 清單:按下時就記住是不是在按鈕上、列有多寬(`rows::Click`);列尾的按鈕先留位置,長文字截短;Restore、Run、Declare 在這一幀的清單更新後才查,被擋住或列已不在就不執行。拖放的位置跟著那一次拖曳(`rows::Drag`)。
+  - 鍵盤:面板按住一個鍵時,同一面板的另一個按壓不改變鍵盤歸屬;在面板外按下後,同一批事件裡接著打的字不再進面板的欄位。
+  - 作用於選取的命令改成明列(`commands::SELECTION_COMMANDS`;Paste 不在內,Copy Context 在內),每個排隊的命令記自己的選取。畫布:按太久的判斷跟著那一次點擊。
+  - P2:每個清單分頁每幀只移出自己的狀態;Scenarios 閒置時仍會雜湊已有的結果,留在 backlog。
+  - 變異測試 13 個:11 個被抓到,1 個補測試後抓到,1 個等價(畫布的索引)。
+- **M9 的 Localization**(完成,2026-12-25)。`editor/localization.rs`。篩選、只看缺漏、新增與移除 key/locale、就地改字(Enter、Tab、點別處提交;Esc 放棄)都換過來;內容沒變就不重建也不重畫。
+  - 與 egui 版不同:欄位放不下的 locale 用 `<`/`>` 翻頁,不是左右捲動;移除 key 的按鈕只在指標所在的列出現;正在編輯的格子被捲走或篩掉時會提交;停用按鈕的提示是原因。
+  - 圖:`target/ui-m3/l-localization.png`、`l-localization-paged.png`(離屏)。
+  - Input Map 還是 egui:它的 deadzone 是可拖曳的數字欄(G-75),等 Axiom UI 升級。

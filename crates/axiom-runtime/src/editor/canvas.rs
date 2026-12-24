@@ -132,9 +132,9 @@ pub(crate) struct Canvas {
     gestures: Vec<Gesture>,
     press: Option<Press>,
     last_click: Option<(f64, Pos2)>,
-    /// When the button of the oldest click not taken yet was first seen held, if it was held
-    /// when the gestures were last taken.
-    since: Option<f64>,
+    /// Of a click not taken yet whose button was held when the gestures were last taken: which
+    /// of them it is, and when the button was first seen held.
+    since: Option<(usize, f64)>,
     /// Where the pointer was last seen.
     pub pointer: Pos2,
     key: Option<u64>,
@@ -174,10 +174,10 @@ impl Canvas {
         if let Some(press) = &mut self.press {
             press.since.get_or_insert(now);
         }
-        let long = (self.since.take()).is_some_and(|since| now - since > LONGEST_CLICK);
-        if long && matches!(gestures.first(), Some(Gesture::Click { .. })) {
+        let long = self.since.take();
+        if let Some((at, _)) = long.filter(|(_, since)| now - since > LONGEST_CLICK) {
             // As in egui: held that long it is no click.
-            gestures.remove(0);
+            gestures.remove(at);
         }
         for gesture in &mut gestures {
             if let Gesture::Click { button, at, double } = gesture {
@@ -278,11 +278,12 @@ impl Canvas {
                 // The release can be the first news of a move.
                 self.pointer("pointermove", button, at, over);
                 let press = self.press.take()?;
-                self.since = self.since.or(press.since);
                 if press.dragged.is_some() {
                     self.gestures.push(Gesture::DragEnd { button, at });
                 } else if over {
                     let double = false;
+                    let at_index = self.gestures.len();
+                    self.since = press.since.map(|since| (at_index, since)).or(self.since);
                     self.gestures.push(Gesture::Click { button, at, double });
                 }
                 return Some(false);
@@ -618,6 +619,18 @@ mod tests {
             send(&mut c, "pointerup", x);
             assert_eq!(c.take(now, false), [click(x, double)], "{now}");
         }
+    }
+
+    #[test]
+    fn a_long_hold_that_ends_outside_does_not_take_the_next_click() {
+        let mut c = Canvas::default();
+        let left = PointerButton::Left;
+        c.pointer("pointerdown", left, pos2(1.0, 1.0), true);
+        assert_eq!(c.take(1.0, true), []);
+        c.pointer("pointerup", left, pos2(-1.0, 1.0), false);
+        c.pointer("pointerdown", left, pos2(1.0, 1.0), true);
+        c.pointer("pointerup", left, pos2(1.0, 1.0), true);
+        assert_eq!(c.take(3.0, false).len(), 1);
     }
 
     #[test]

@@ -60,13 +60,13 @@ fn spec(scale: f32, strip: &CanvasCell) -> Spec {
         "play_on_title",
         "\"Play on\" tooltip=\"The clip plays whenever this behavior event fires (e.g. the interact event)\"",
     ));
-    add("for p in @plays key=p.at:\n".into());
+    add("for p in @plays key=p.id:\n".into());
     add(format!(
         "  Text @p.text h=24 font=11 font_family=monospace color={}\n",
         hex(KEY)
     ));
     add(format!(
-        "  Button \"x\" w=22 {BUTTON} bg={} disabled=@fixed tooltip=@p.tip -> unbind(@p.at)\n",
+        "  Button \"x\" w=22 {BUTTON} bg={} disabled=@fixed tooltip=@p.tip -> unbind(@p.id)\n",
         hex(theme::CONTROL)
     ));
     add(format!(
@@ -320,9 +320,6 @@ impl Editor {
             }
             state.content = Some((version, hash));
         }
-        if let Some(clip) = state.next.take() {
-            state.show(clip);
-        }
         panel.about(state.subject());
         panel.begin(ui)?;
         if let Some(event) = typed(panel, PLAY_ON) {
@@ -337,12 +334,7 @@ impl Editor {
         // What comes after another clip was picked was still aimed at the one before.
         let tab = actions.iter().position(|action| action.name == "clip");
         let tab = tab.and_then(|at| actions.drain(at..).next());
-        let mut next = tab.and_then(|tab| tab.args.into_iter().next());
-        if actions.is_empty() {
-            if let Some(clip) = next.take() {
-                state.show(clip);
-            }
-        }
+        let next = tab.and_then(|tab| tab.args.into_iter().next());
         let known = |c: &String| clips.clips.contains_key(c);
         if !state.clip.as_ref().is_some_and(known) {
             state.clip = clips.clips.keys().next().cloned();
@@ -374,8 +366,9 @@ impl Editor {
                     }));
                 }
                 "unbind" => {
-                    let at = action.args.first().and_then(|at| at.parse::<usize>().ok());
-                    let play = at.and_then(|at| bindings.plays.get(at));
+                    // The ones there are now can be others than when they were drawn.
+                    let of = |play: &&super::PlayOn| action.args.first() == Some(&play.id());
+                    let play = bindings.plays.iter().find(of);
                     *request = play.cloned().map(TweenRequest::Unbind);
                 }
                 "record_key" => *request = Some(TweenRequest::Command("tween.record_key")),
@@ -459,7 +452,8 @@ impl Editor {
         })?;
         panel.drew(state.subject());
         if next.is_some() {
-            // In the next frame: the commands of this one are run by the caller.
+            // In the next frame ([`TweenUi::switch`]): the caller runs the commands of
+            // this one, and has the bindings of the clip shown in it.
             state.next = next;
             ui.ctx().request_repaint();
         }
@@ -497,7 +491,21 @@ impl Editor {
     }
 }
 
+impl super::PlayOn {
+    /// Which call it is, and of what: a number alone is another one's in the next revision.
+    fn id(&self) -> String {
+        format!("{}:{}:{}", self.binding, self.call, self.event)
+    }
+}
+
 impl TweenUi {
+    /// Shows the clip that was picked in the last frame, before anything asks which one it is.
+    pub(in crate::editor) fn switch(&mut self) {
+        if let Some(clip) = self.next.take() {
+            self.show(clip);
+        }
+    }
+
     fn show(&mut self, clip: String) {
         self.clip = Some(clip);
         (self.key, self.track, self.drag) = (None, 0, None);
@@ -529,16 +537,16 @@ impl TweenUi {
         let mut key = of();
         key.add(name);
         list(v, ["plays", "plays_key"], key, || {
-            let item = |(at, play): (usize, &super::PlayOn)| {
+            let item = |play: &super::PlayOn| {
                 let event = &play.event;
                 let back = if play.reverse { " (reverse)" } else { "" };
                 record([
-                    ("at", text(at)),
+                    ("id", text(play.id())),
                     ("text", text(format_args!("{event}{back}"))),
                     ("tip", text(format_args!("Stop playing on {event}"))),
                 ])
             };
-            bindings.plays.iter().enumerate().map(item).collect()
+            bindings.plays.iter().map(item).collect()
         });
         let mode = MODES.iter().find(|(m, _)| *m == clip.mode);
         v.text("mode", mode.map_or("", |(_, n)| n));
