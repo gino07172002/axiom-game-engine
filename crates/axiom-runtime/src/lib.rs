@@ -31,7 +31,6 @@ mod input;
 pub mod inspect_glb;
 pub mod interact;
 pub mod jobs;
-pub mod legacy_hud;
 pub mod lighting;
 pub mod lightmap;
 pub mod marks;

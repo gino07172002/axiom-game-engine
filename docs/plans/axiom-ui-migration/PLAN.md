@@ -448,4 +448,7 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
   - 畫在遊戲的 egui 之後、編輯器的 egui 之前,所以編輯器的選單與視窗蓋得住 HUD。
   - 點 HUD 也算點遊戲區:放開時鍵盤交給遊戲。分頁隱藏或停止 Play 時,HUD 不畫也不收輸入。
   - 對照圖:`t-rts-new.png`/`t-rts-old.png`、`t-atlas.png`、`t-town.png`。
+- **M4 第 2 步:刪除 `LegacyHud`**(完成,2026-12-24)。五個外掛與 nameplate 的 egui HUD、外掛對 egui 的依賴都已移除(約 1,300 行);`tests/ui_boundary.rs` 檢查外掛不再依賴 UI 後端。
+  - 外掛 HUD 畫不出來時改畫通用的開始／暫停列(之前退回 egui 版 HUD)。
+  - `tests/effects.rs` 三個操作 egui HUD 的測試移除,它們的保證改由 `plugin_hud.rs` 的測試負責:拖曳總覽地圖只平移、不進展台;拖著滑桿時來了新修訂就取消拖曳,不送出編輯(egui 版是送出後被 `expected_rev` 擋下)。
 - 新缺口:G-64(自動寬度的 `Text` 折行,必要)、G-65、G-66。

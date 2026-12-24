@@ -1,6 +1,6 @@
 //! UI boundary audit (engine separation M5, UI-01): the generic simulation SDK names no UI
-//! backend. egui appears only in the explicit legacy HUD adapter and the hosts, and the
-//! authoring core does not depend on it at all.
+//! backend. egui appears only in the hosts; the plugins that draw HUDs and the authoring core do not
+//! depend on it at all.
 use std::path::Path;
 
 fn source(path: &str) -> String {
@@ -20,7 +20,7 @@ fn trait_block<'a>(text: &'a str, name: &str) -> &'a str {
 fn the_simulation_traits_name_no_ui_backend() {
     let world = source("src/world.rs");
     for name in ["RuntimeSystem", "Plugin"] {
-        // Code only: the documentation may point at the adapter.
+        // Code only: the documentation may name the backend.
         let code = trait_block(&world, name)
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
@@ -30,9 +30,24 @@ fn the_simulation_traits_name_no_ui_backend() {
     }
     // The extension SDK (shared plugin state and hooks) is backend-free too.
     assert!(!source("src/extension.rs").contains("egui"));
-    // The adapter is where the HUD meets egui.
-    let adapter = source("src/legacy_hud.rs");
-    assert!(adapter.contains("pub trait LegacyHud") && adapter.contains("egui::Context"));
+}
+
+#[test]
+fn the_plugins_name_no_ui_backend() {
+    let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugins");
+    let mut checked = 0;
+    for plugin in std::fs::read_dir(plugins).unwrap() {
+        let manifest = plugin.unwrap().path().join("Cargo.toml");
+        let Ok(text) = std::fs::read_to_string(&manifest) else {
+            continue;
+        };
+        for backend in ["egui", "axiom-ui"] {
+            let named = |l: &str| l.trim_start().starts_with(backend);
+            assert!(!text.lines().any(named), "{manifest:?} names {backend}");
+        }
+        checked += 1;
+    }
+    assert!(checked >= 6, "{checked} plugins found");
 }
 
 #[test]

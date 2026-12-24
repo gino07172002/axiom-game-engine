@@ -1411,9 +1411,9 @@ impl App {
         }
     }
 
-    /// The plugins' HUDs cannot be drawn: egui draws them from now on.
+    /// The plugins' HUDs cannot be drawn: the generic bar takes their place from now on.
     fn drop_plugin_huds(&mut self, error: &anyhow::Error) {
-        eprintln!("Axiom UI plugin HUDs disabled, egui draws them: {error:#}");
+        eprintln!("HUDs of the systems disabled: {error:#}");
         self.hud_release |= self
             .plugin_huds
             .take()
@@ -6463,7 +6463,7 @@ mod tests {
 
         assert!(button(&mut app, ElementState::Pressed));
         app.drop_plugin_huds(&anyhow::anyhow!("no GPU"));
-        assert!(!app.ui.plugin_hud, "egui draws the HUD again");
+        assert!(!app.ui.plugin_hud, "the generic bar is back");
         assert!(button(&mut app, ElementState::Released));
         assert!(!button(&mut app, ElementState::Released));
     }

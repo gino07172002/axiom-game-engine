@@ -10,7 +10,6 @@ use axiom_rts::{
 };
 use axiom_runtime::{
     presentation::{Instance, RenderFrame},
-    ui::{Action, UiState},
     world::*,
 };
 use glam::{Mat4, Quat, Vec3};
@@ -443,153 +442,6 @@ impl RtsSystem {
         t.position[0] = (center[0] - reach.x).clamp(-40.0, 40.0);
         t.position[2] = (center[1] - reach.z).clamp(-18.0, 60.0);
         Ok(json!({"camera":[t.position[0], t.position[2]]}))
-    }
-    fn draw_bars(&self, ctx: &egui::Context, state: &RuntimeState) {
-        use egui::{pos2, vec2, Color32, Rect};
-        let screen = ctx.screen_rect();
-        let bounds = [screen.min.x, screen.min.y, screen.width(), screen.height()];
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Background,
-            egui::Id::new("rts_bars"),
-        ));
-        self.each_bar(state, bounds, |bar| {
-            let center = pos2(bar.center[0], bar.center[1]);
-            let rect = Rect::from_center_size(center, vec2(bar.width + 2.0, bar.height + 2.0));
-            painter.rect_filled(rect, 1.5, Color32::from_black_alpha(175));
-            let inner = rect.shrink(1.0);
-            let mut fill = inner;
-            fill.set_width(inner.width() * bar.fraction.clamp(0.0, 1.0));
-            let [r, g, b] = bar.color;
-            painter.rect_filled(fill, 1.0, Color32::from_rgb(r, g, b));
-            if let Some(queued) = bar.queued {
-                painter.text(
-                    pos2(center.x + bar.width * 0.5 + 6.0, center.y - 5.0),
-                    egui::Align2::LEFT_CENTER,
-                    format!("×{queued}"),
-                    egui::FontId::proportional(13.0),
-                    Color32::from_rgb(255, 214, 120),
-                );
-            }
-        });
-    }
-    /// Minimap: terrain, structures, crystals, units and the camera footprint. Left click/drag
-    /// recenters the camera, right click moves the selection (same typed commands as AI).
-    fn draw_minimap(&self, ctx: &egui::Context, state: &RuntimeState, actions: &mut Vec<Action>) {
-        use egui::{pos2, vec2, Color32, Rect, Sense};
-        let grid = &self.sim.session.grid;
-        let world = [
-            grid.width as f32 * grid.cell_size,
-            grid.height as f32 * grid.cell_size,
-        ];
-        let scale = (240.0 / world[0]).min(170.0 / world[1]);
-        let size = vec2(world[0] * scale, world[1] * scale);
-        let player = self.sim.session.player_faction;
-        let screen = ctx.screen_rect();
-        let aspect = screen.width() / screen.height().max(1.0);
-        let footprint = Self::camera_footprint(state, &self.sim.session.camera, aspect);
-        egui::Area::new(egui::Id::new("rts_minimap"))
-            .anchor(egui::Align2::LEFT_BOTTOM, [12.0, -12.0])
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(10, 14, 20, 225))
-                    .corner_radius(8.0)
-                    .inner_margin(6.0)
-                    .show(ui, |ui| {
-                        let (response, painter) =
-                            ui.allocate_painter(size, Sense::click_and_drag());
-                        let rect = response.rect;
-                        let at = |p: [f32; 2]| {
-                            pos2(
-                                rect.left() + (p[0] - grid.origin[0]) * scale,
-                                rect.top() + (p[1] - grid.origin[1]) * scale,
-                            )
-                        };
-                        painter.rect_filled(rect, 3.0, Color32::from_rgb(50, 72, 46));
-                        let cell = grid.cell_size * scale;
-                        for c in &grid.blocked {
-                            let min = [
-                                grid.origin[0] + c[0] as f32 * grid.cell_size,
-                                grid.origin[1] + c[1] as f32 * grid.cell_size,
-                            ];
-                            painter.rect_filled(
-                                Rect::from_min_size(at(min), vec2(cell, cell)),
-                                0.0,
-                                Color32::from_rgb(104, 100, 92),
-                            );
-                        }
-                        for r in self.sim.resources.iter().filter(|r| r.remaining > 0) {
-                            painter.circle_filled(
-                                at(r.position),
-                                3.2,
-                                Color32::from_rgb(90, 235, 255),
-                            );
-                        }
-                        for b in &self.sim.buildings {
-                            let color = if b.health <= 0.0 {
-                                Color32::from_rgb(60, 58, 56)
-                            } else if b.def.faction == player {
-                                Color32::from_rgb(70, 160, 255)
-                            } else {
-                                Color32::from_rgb(240, 80, 60)
-                            };
-                            let s = if b.def.depot { 9.0 } else { 6.0 };
-                            painter.rect_filled(
-                                Rect::from_center_size(at(b.position), vec2(s, s)),
-                                1.0,
-                                color,
-                            );
-                        }
-                        for (i, u) in self.sim.units.iter().enumerate() {
-                            if u.health <= 0.0 {
-                                continue;
-                            }
-                            let color = if self.sim.selected.contains(&i) {
-                                Color32::WHITE
-                            } else if u.def.faction == player {
-                                Color32::from_rgb(120, 200, 255)
-                            } else {
-                                Color32::from_rgb(255, 110, 90)
-                            };
-                            painter.circle_filled(at(u.position), 1.8, color);
-                        }
-                        if let Some((center, half)) = footprint {
-                            let view = Rect::from_min_max(
-                                at([center[0] - half[0], center[1] - half[1]]),
-                                at([center[0] + half[0], center[1] + half[1]]),
-                            )
-                            .intersect(rect);
-                            painter.rect_stroke(
-                                view,
-                                0.0,
-                                egui::Stroke::new(1.2_f32, Color32::from_white_alpha(200)),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        let world_at = |p: egui::Pos2| {
-                            [
-                                grid.origin[0] + (p.x - rect.left()) / scale,
-                                grid.origin[1] + (p.y - rect.top()) / scale,
-                            ]
-                        };
-                        let call = |action: &str, args: Value| {
-                            Action::Gameplay(axiom_core::gameplay::RuntimeCommand::Call {
-                                capability: "rts".into(),
-                                action: action.into(),
-                                args,
-                            })
-                        };
-                        if let Some(p) = response.interact_pointer_pos() {
-                            if response.clicked()
-                                || response.dragged_by(egui::PointerButton::Primary)
-                            {
-                                actions.push(call("camera", json!({"center": world_at(p)})));
-                            } else if response.secondary_clicked() && !self.sim.selected.is_empty()
-                            {
-                                actions.push(call("move", json!({"destination": world_at(p)})));
-                            }
-                        }
-                    });
-            });
     }
     fn terrain(pointer: &ScreenPointer) -> Option<[f32; 2]> {
         let origin = Vec3::from_array(pointer.origin);
@@ -1123,9 +975,6 @@ impl RuntimeSystem for RtsSystem {
     fn hud(&self) -> Option<&dyn axiom_runtime::plugin_hud::Hud> {
         Some(self)
     }
-    fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> {
-        Some(self)
-    }
     fn metrics(&self) -> BTreeMap<String, Value> {
         BTreeMap::from([(
             "rts".into(),
@@ -1149,43 +998,6 @@ fn health_of(template: &CompiledEntity) -> Result<f32> {
     Ok(axiom_core::health::Health::of(&template.components)?
         .with_context(|| format!("RTS template {} needs core.health", template.id))?
         .value)
-}
-
-impl axiom_runtime::legacy_hud::LegacyHud for RtsSystem {
-    fn draw_ui(
-        &self,
-        ctx: &egui::Context,
-        state: &RuntimeState,
-        ui: &mut UiState,
-    ) -> Option<Vec<Action>> {
-        let mut actions = axiom_runtime::ui::draw_generic(ctx, state, ui);
-        self.draw_bars(ctx, state);
-        if self.sim.session.minimap {
-            self.draw_minimap(ctx, state, &mut actions);
-        }
-        if let Some((start, _, end, _)) = self.drag {
-            let screen = ctx.screen_rect();
-            let a = egui::pos2(start[0] * screen.width(), start[1] * screen.height());
-            let b = egui::pos2(end[0] * screen.width(), end[1] * screen.height());
-            let rect = egui::Rect::from_two_pos(a, b);
-            let painter = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                egui::Id::new("rts_drag"),
-            ));
-            painter.rect_filled(
-                rect,
-                0.0,
-                egui::Color32::from_rgba_unmultiplied(90, 230, 130, 28),
-            );
-            painter.rect_stroke(
-                rect,
-                0.0,
-                egui::Stroke::new(1.5_f32, egui::Color32::LIGHT_GREEN),
-                egui::StrokeKind::Inside,
-            );
-        }
-        Some(actions)
-    }
 }
 
 #[cfg(test)]

@@ -13,12 +13,13 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 
 - **新增**:模組 `axiom_runtime::ui_host`(`UiHost`):以 Axiom UI(`D:\Axiom_UI`,git 依賴固定在 `c2595a0`,tag `v0.10.0-m10e`)繪製、疊在每一幀最上層的介面,並集中決定哪些滑鼠輸入給它。開發用的 Play 視窗(非編輯器、非發行版玩家程式、非 headless 擷取)左上角多了一個 FPS 讀數,點一下切換是否顯示幀時間。
 - `Renderer::render` 的簽名不變。
-- **新增**:模組 `axiom_runtime::plugin_hud` 與 `RuntimeSystem::hud`(預設 `None`)。系統實作 `Hud`,以 AUL 文件加上每幀寫入的值描述 HUD,由宿主用 Axiom UI 繪製;外掛不需要依賴任何 UI 套件。編輯器的 Game 分頁還沒有接上,要在那裡顯示的 HUD 目前同時保留 `legacy_hud`。範例:`crates/plugins/action/src/hud.rs`。
+- **新增**:模組 `axiom_runtime::plugin_hud` 與 `RuntimeSystem::hud`(預設 `None`)。系統實作 `Hud`,以 AUL 文件加上每幀寫入的值描述 HUD,由宿主用 Axiom UI 繪製;外掛不需要依賴任何 UI 套件。編輯器的 Game 分頁也用它顯示。範例:`crates/plugins/action/src/hud.rs`。
 - **新增**:`Hud::paint` 與模組 `axiom_runtime::marks`(`Painter`、`TextStyle`):系統每幀直接畫會移動的標記(名牌、血條、準星),畫在所有 HUD 文件之下,不接收輸入。只畫標記的 HUD 不用寫 `document` 與 `update`(都有預設)。範例:`crates/axiom-runtime/src/nameplate.rs`。
 - **新增**(`Hud`,都有預設):`menu`(HUD 自己負責開始、暫停、結束,宿主不畫開發列)、`areas`/`area`(指定的元件把滑鼠直接交給 HUD:拖曳、點擊、雙擊、滾輪)、`frame`(每幀一次的動作)。`HudView::console`;`HudValues::{slider, fresh, reveal}`;`Painter::pointer`。範例:`crates/plugins/showcase/src/hud.rs`、`crates/plugins/rts/src/hud.rs`。
 - **新增**:`axiom_runtime::ui::Action::Pause`。用 `match` 列舉 `Action` 而沒有 `_` 分支的外掛要補上。
 - 依賴:`axiom-runtime` 現在會編譯 Axiom UI(含 `cosmic-text`;`desktop` feature 關閉,不含 `rfd`、`arboard`)。
-- 既有的外掛 API 沒有變更,外掛不用修改。
+- **破壞性**:移除 `RuntimeSystem::legacy_hud`、模組 `axiom_runtime::legacy_hud`(`LegacyHud`)與 `UiState::numeric_drafts`。遷移:把 egui 的 HUD 改寫成 `Hud`(固定的部分用 AUL 文件,跟著世界移動的部分用 `Hud::paint`),由 `RuntimeSystem::hud` 回傳,並刪掉對 `egui` 的依賴。官方外掛都已改寫,可當範例。
+- 行為:系統的 HUD 畫不出來時(例如 GPU 不支援),宿主改畫通用的開始／暫停列,不再有 egui 版的 HUD。
 
 ## 未發行(引擎／玩法解耦 M6)
 

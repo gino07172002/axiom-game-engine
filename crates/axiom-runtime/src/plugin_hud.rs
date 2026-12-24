@@ -1,4 +1,4 @@
-//! HUDs of gameplay systems, drawn by Axiom UI (plan M3; replaces `legacy_hud::LegacyHud`).
+//! HUDs of gameplay systems, drawn by Axiom UI (plan M3).
 //!
 //! A system implements [`Hud`]: it gives an AUL document, writes the values the document binds
 //! once per frame, and says what each of the document's commands does. What moves with the game
@@ -1852,6 +1852,20 @@ Window #root \"\":
         // The content was not changed: the label goes back to what is stored.
         stage.show();
         assert!(shown(&stage).0.ends_with("1.00"));
+
+        // A revision that arrives while the slider is held ends the drag: letting go sends no
+        // edit made from what is gone.
+        assert!(stage.huds.pointer(Pointer::Down, x, y).unwrap().0);
+        stage.show();
+        assert!(!shown(&stage).0.ends_with("1.00"));
+        let world = stage.runtime.state().compiled.source.clone();
+        stage.runtime.reconcile(world, 5).unwrap();
+        stage.show();
+        stage.huds.pointer(Pointer::Move, x + 9.0, y).unwrap();
+        stage.show();
+        assert!(shown(&stage).0.ends_with("1.00"));
+        let (taken, command) = stage.huds.pointer(Pointer::Up, x + 9.0, y).unwrap();
+        assert!(taken && command.is_none(), "{command:?}");
     }
 
     /// Dragging the atlas's 3D view turns the camera or moves it, the wheel zooms, a double
@@ -1861,6 +1875,22 @@ Window #root \"\":
         let mut stage = Stage::new("effects-tour");
         stage.frame(0.0);
         let [vx, vy, vw, vh] = stage.huds.rect(TOUR, "view").unwrap();
+        // A drag across the overview map moves it and enters nothing, wherever it ends.
+        let [x, y] = stage.centre(TOUR, "view");
+        stage.huds.pointer(Pointer::Down, x, y).unwrap();
+        stage.huds.pointer(Pointer::Move, x + 120.0, y).unwrap();
+        stage.huds.pointer(Pointer::Up, x + 120.0, y).unwrap();
+        let calls = stage.frame(0.0);
+        assert_eq!((calls.len(), calls[0].0.as_str()), (1, "view"));
+        let pan = calls[0].1["pan"][0].as_f64().unwrap() as f32;
+        assert!((pan - 120.0 / vw).abs() < 1e-4, "{pan}");
+        assert!(stage.runtime.observation().metrics["showcase"]["active"].is_null());
+        stage.run(Action::Gameplay(RuntimeCommand::Call {
+            capability: "showcase".into(),
+            action: "reset_view".into(),
+            args: serde_json::json!({}),
+        }));
+        stage.frame(0.0);
         let mut entered = None;
         'map: for y in 1..8 {
             for x in 1..12 {

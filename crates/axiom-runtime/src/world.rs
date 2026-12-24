@@ -1131,14 +1131,8 @@ pub trait RuntimeSystem: Any + Send {
         Ok(())
     }
     fn extract(&self, _state: &RuntimeState, _frame: &mut RenderFrame) {}
-    /// The system's immediate-mode HUD, if it draws one: the legacy egui adapter
-    /// (`legacy_hud::LegacyHud`, engine separation UI-01). The simulation trait itself names
-    /// no UI backend; a host without egui ignores this.
-    fn legacy_hud(&self) -> Option<&dyn crate::legacy_hud::LegacyHud> {
-        None
-    }
-    /// The system's HUD (`plugin_hud::Hud`). Until the editor's Game view draws these (plan
-    /// M4), a system also keeps its `legacy_hud` for it; every other host draws this one.
+    /// The system's HUD: what it shows, for the host to draw. The simulation trait names no UI
+    /// backend.
     fn hud(&self) -> Option<&dyn crate::plugin_hud::Hud> {
         None
     }
@@ -3868,27 +3862,10 @@ impl WorldRuntime {
 
     pub fn draw_ui(&self, ctx: &egui::Context, ui: &mut UiState) -> Vec<Action> {
         let mut actions = vec![];
-        let mut drawn = false;
-        for (id, system) in &self.systems {
-            if self.state.contexts.as_ref().is_some_and(|c| !c.routes(id)) {
-                continue;
-            }
-            if let Some(hud) = system.hud().filter(|_| ui.plugin_hud) {
-                if hud.menu() && !drawn {
-                    crate::ui::draw_overlays(ctx, &self.state, ui, &mut actions);
-                    drawn = true;
-                }
-                continue;
-            }
-            if let Some(a) = system
-                .legacy_hud()
-                .and_then(|hud| hud.draw_ui(ctx, &self.state, ui))
-            {
-                actions.extend(a);
-                drawn = true;
-            }
-        }
-        if !drawn {
+        // Without the HUDs of the systems the generic bar still starts, pauses and quits.
+        if ui.plugin_hud && self.huds().any(|(_, hud)| hud.menu()) {
+            crate::ui::draw_overlays(ctx, &self.state, ui, &mut actions);
+        } else {
             actions = crate::ui::draw_generic(ctx, &self.state, ui);
         }
         if let Some(contexts) = &self.state.contexts {

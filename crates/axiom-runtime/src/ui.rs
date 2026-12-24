@@ -11,9 +11,6 @@ pub struct UiState {
     /// Current logical widget targets, usable by accessibility and native UI tests.
     pub targets: std::collections::BTreeMap<String, egui::Rect>,
     pub textures: std::collections::BTreeMap<String, egui::TextureHandle>,
-    /// Showcase parameter sliders: (draft value, revision the edit started from). The commit
-    /// sends that revision as `expected_rev`, so a concurrent change to it conflicts.
-    pub numeric_drafts: std::collections::BTreeMap<String, (f64, i64)>,
     /// `ui.document` sliders: the value while a drag is held (sent once on release). The
     /// committed value lives in the runtime (`Gameplay::slider_value`).
     pub slider_drafts: std::collections::BTreeMap<String, f64>,
@@ -43,7 +40,8 @@ pub struct UiState {
     pub layout: crate::bound_ui::UiLayout,
     /// The `ui.document` HUD is drawn by Axiom UI (`content_hud`, plan M2), not by egui.
     pub content_hud: bool,
-    /// Systems with a `plugin_hud::Hud` have it drawn by Axiom UI (plan M3), not by egui.
+    /// The systems' HUDs (`plugin_hud::Hud`) are drawn, so one with a menu of its own replaces
+    /// the generic bar.
     pub plugin_hud: bool,
     /// Window pixels egui's chrome took at the top of the window in the last frame drawn with
     /// `content_hud` (the Axiom UI HUD is laid out below them). Not egui points: egui's zoom

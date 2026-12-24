@@ -13,10 +13,9 @@ use axiom_core::{
 };
 use axiom_runtime::{
     animation::PlayOptions,
-    ui::{self, Action, UiState},
+    ui::Action,
     world::{ActionMap, RuntimeRegistry, RuntimeState, RuntimeSystem, FIXED_DT},
 };
-use egui::{Color32, RichText};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -552,9 +551,6 @@ impl RuntimeSystem for Duet {
         BTreeMap::from([("rhythm".into(), self.observation())])
     }
 
-    fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> {
-        Some(self)
-    }
     fn hud(&self) -> Option<&dyn axiom_runtime::plugin_hud::Hud> {
         Some(self)
     }
@@ -600,146 +596,6 @@ impl Duet {
             ),
         }
     }
-
-    fn draw_hud(&self, ctx: &egui::Context, interactive: bool, actions: &mut Vec<Action>) {
-        let gold = Color32::from_rgb(252, 195, 133);
-        let pink = Color32::from_rgb(242, 128, 172);
-        let pale = Color32::from_rgb(238, 215, 224);
-        let scene_width = ctx.screen_rect().width();
-        egui::Area::new("duet_title".into())
-            .anchor(egui::Align2::LEFT_TOP, [26.0, 52.0])
-            .interactable(false)
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("AFTER HOURS  /  SIDE A")
-                        .monospace()
-                        .size(11.0)
-                        .color(gold),
-                );
-                ui.label(
-                    RichText::new("MAKE LOVE\nNO WAR")
-                        .size(30.0)
-                        .strong()
-                        .color(pale),
-                );
-            });
-        egui::Area::new("duet_hud".into())
-            .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -18.0])
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(24, 11, 25, 238))
-                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(105, 56, 89)))
-                    .corner_radius(8)
-                    .inner_margin(egui::Margin::symmetric(18, 11))
-                    .show(ui, |ui| {
-                        ui.set_min_width((scene_width - 60.0).clamp(200.0, 500.0));
-                        ui.spacing_mut().item_spacing = egui::vec2(9.0, 6.0);
-                        let (title, detail) = self.lines();
-                        let action = match self.progress.phase {
-                            Phase::Waiting | Phase::Stopped => Some(("Invite", "invite")),
-                            Phase::Ready => Some(("Begin together", "begin")),
-                            Phase::Finale => Some(("Dance again", "invite")),
-                            Phase::Retry => Some(("Invite again", "invite")),
-                            Phase::Declined | Phase::Finishing | Phase::Dancing => None,
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(title).strong().size(18.0).color(pale));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{:02}/{:02}  SYNC",
-                                            self.progress.hits,
-                                            self.sequence.order.len()
-                                        ))
-                                        .monospace()
-                                        .color(gold),
-                                    );
-                                },
-                            );
-                        });
-                        ui.label(RichText::new(detail).size(12.0).color(pale));
-                        if let Some((label, cmd)) = action {
-                            if ui
-                                .add_enabled(
-                                    interactive,
-                                    egui::Button::new(
-                                        RichText::new(format!(
-                                            "{label}  [{}]",
-                                            short_key(&self.invite_key)
-                                        ))
-                                        .color(gold),
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                actions.push(control(cmd, json!({})));
-                            }
-                        }
-                        if self.progress.phase == Phase::Dancing {
-                            let movement =
-                                &self.sequence.moves[&self.sequence.order[self.progress.index]];
-                            let beat = self.sequence.beat_ticks as f32;
-                            let remaining =
-                                (i128::from(self.target()) - i128::from(self.tick)) as f32;
-                            let center = (0.70 - remaining / beat * 0.70).clamp(0.0, 1.0);
-                            let window = self.sequence.window_ticks as f32 / beat * 0.70;
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 12.0),
-                                egui::Sense::hover(),
-                            );
-                            let x = |f| rect.left() + rect.width() * f;
-                            ui.painter()
-                                .rect_filled(rect, 4, Color32::from_rgb(73, 35, 61));
-                            ui.painter().rect_filled(
-                                egui::Rect::from_min_max(
-                                    egui::pos2(x(0.70 - window), rect.top()),
-                                    egui::pos2(x(0.70 + window), rect.bottom()),
-                                ),
-                                3,
-                                gold,
-                            );
-                            ui.painter().circle_filled(
-                                egui::pos2(x(center), rect.center().y),
-                                5.0,
-                                Color32::WHITE,
-                            );
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}  [{}]",
-                                        movement.label,
-                                        short_key(&self.inputs[&movement.input])
-                                    ))
-                                    .strong()
-                                    .color(pink),
-                                );
-                                for (id, key) in &self.inputs {
-                                    if ui
-                                        .add_enabled(interactive, egui::Button::new(short_key(key)))
-                                        .clicked()
-                                    {
-                                        actions.push(control("press", json!({"input":id})));
-                                    }
-                                }
-                                if ui
-                                    .add_enabled(
-                                        interactive,
-                                        egui::Button::new(format!(
-                                            "Step away  [{}]",
-                                            short_key(&self.stop_key)
-                                        )),
-                                    )
-                                    .clicked()
-                                {
-                                    actions.push(control("stop", json!({})));
-                                }
-                            });
-                        }
-                    });
-            });
-    }
 }
 
 fn short_key(key: &str) -> &str {
@@ -757,18 +613,5 @@ impl axiom_runtime::world::Plugin for RhythmPlugin {
     }
     fn register(&self, registry: &mut axiom_runtime::world::RuntimeRegistry) {
         register(registry);
-    }
-}
-
-impl axiom_runtime::legacy_hud::LegacyHud for Duet {
-    fn draw_ui(
-        &self,
-        ctx: &egui::Context,
-        state: &RuntimeState,
-        ui_state: &mut UiState,
-    ) -> Option<Vec<Action>> {
-        let mut actions = ui::draw_generic(ctx, state, ui_state);
-        self.draw_hud(ctx, ui_state.playing && !ui_state.console, &mut actions);
-        Some(actions)
     }
 }

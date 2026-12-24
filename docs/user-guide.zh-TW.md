@@ -66,7 +66,7 @@ fn main() { axiom_player::main_with(axiom_runtime::standard_registry().with(my_g
 ```
 
 - `standard_registry()` 只有通用引擎(渲染、物理、動畫、UI、敘事…)。遊戲用到官方玩法(FPS、RTS、Action、Combat、Rhythm、Showcase)時,改從 `axiom_official::official_registry()` 開始,或在 `standard_registry()` 上只加自己需要的官方外掛(例如 `axiom_plugin_rhythm::RhythmPlugin`)。範例:`crates/axiom-player-rts`(standard + stats + combat + rts,閉包不含其他玩法)。
-- 外掛 SDK 的規則(extension 與 tick hook、runtime 實體生命週期、帶版本的存檔狀態、egui HUD adapter `LegacyHud`、生命值由 `axiom-plugin-stats` 擁有)見 [架構:引擎與玩法邊界](architecture.md);每個 tag 的破壞性變更與遷移方式見 `CHANGELOG.md`。只用公開 SDK 的外部外掛範例:`fixtures/external-plugin`。
+- 外掛 SDK 的規則(extension 與 tick hook、runtime 實體生命週期、帶版本的存檔狀態、HUD 介面 `axiom_runtime::plugin_hud::Hud`、生命值由 `axiom-plugin-stats` 擁有)見 [架構:引擎與玩法邊界](architecture.md);每個 tag 的破壞性變更與遷移方式見 `CHANGELOG.md`。只用公開 SDK 的外部外掛範例:`fixtures/external-plugin`。
 - 外部 crate 以 cargo 依賴引用 `axiom`(crate 目錄 `crates/axiom-cli`)、`axiom-player`、`axiom-runtime`、`axiom-core`;profile 不會從依賴繼承,請複製本 workspace 的 `[profile.*]` 設定。範例:`crates/axiom-cli/examples/custom_plugin`。
 - 外掛 id(`Plugin::id`)是 1–64 個 ASCII 字母、數字、`-`、`_`、`.`;同一個 id 不能裝兩次。`RuntimeRegistry::plugins` 依安裝順序記錄。
 - 打包:`game.exe package --pack … --out …` 會把內容實際用到的外掛(含它們依賴的外掛)及其版本寫進 `game.json` 的 `plugins` 與 `plugin_versions`。沒給 `--player` 時,沒有外掛的建置用旁邊的 `axiom-player.exe`;有外掛的建置用旁邊的 `<執行檔名>-player.exe`(例如 `game.exe` → `game-player.exe`),找不到就失敗。也可以用 `--player PATH` 指定。編輯器 `File > Build Game…` 用同樣的規則。

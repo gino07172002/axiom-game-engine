@@ -10,7 +10,6 @@ axiom-core.workspace = true
 axiom-runtime.workspace = true
 axiom-fps.workspace = true
 glam.workspace = true
-egui = "0.31"
 rapier3d = { version = "0.23", features = ["simd-stable"] }
 anyhow.workspace = true
 serde.workspace = true

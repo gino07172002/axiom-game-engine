@@ -12,4 +12,3 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 glam.workspace = true
-egui = "0.31"

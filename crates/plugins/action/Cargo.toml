@@ -12,7 +12,6 @@ axiom-action.workspace = true
 axiom-combat.workspace = true
 axiom-animation.workspace = true
 glam.workspace = true
-egui = "0.31"
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

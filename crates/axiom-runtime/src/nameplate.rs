@@ -7,7 +7,7 @@ use crate::{
     marks::{Painter, TextStyle},
     plugin_hud::{Hud, HudView},
     presentation::RenderView,
-    ui::{Action, UiState},
+    ui::UiState,
     world::*,
 };
 use anyhow::{ensure, Result};
@@ -198,9 +198,6 @@ impl RuntimeSystem for NameplateSystem {
         true
     }
     fn step(&mut self, _state: &mut RuntimeState, _input: &ActionMap) {}
-    fn legacy_hud(&self) -> Option<&dyn crate::legacy_hud::LegacyHud> {
-        Some(self)
-    }
     fn hud(&self) -> Option<&dyn crate::plugin_hud::Hud> {
         Some(self)
     }
@@ -399,28 +396,4 @@ pub fn register(r: &mut RuntimeRegistry) {
         }
         Ok(Box::new(NameplateSystem { plates }) as Box<dyn RuntimeSystem>)
     });
-}
-
-impl crate::legacy_hud::LegacyHud for NameplateSystem {
-    fn draw_ui(
-        &self,
-        ctx: &egui::Context,
-        state: &RuntimeState,
-        ui: &mut UiState,
-    ) -> Option<Vec<Action>> {
-        let screen = ctx.screen_rect();
-        let bounds = [screen.min.x, screen.min.y, screen.width(), screen.height()];
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Background,
-            egui::Id::new("nameplates"),
-        ));
-        let g = state.gameplay.as_ref();
-        let fonts_ready = g.is_none_or(|g| crate::bound_ui::ensure_fonts(ctx, g));
-        self.each(state, bounds, |plate, [x, y], opacity| {
-            let look = look(ctx, g, ui, fonts_ready, plate);
-            paint(&painter, egui::pos2(x, y), &label(g, plate), &look, opacity);
-        });
-        // Painting only: the generic bar and bound ui.document still draw.
-        None
-    }
 }

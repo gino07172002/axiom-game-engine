@@ -12,7 +12,7 @@ use axiom_core::{gameplay::RuntimeCommand, local::escape, *};
 use axiom_runtime::{
     animation::PlayOptions,
     presentation::{Instance, RenderFrame},
-    ui::{self, Action, UiState},
+    ui::Action,
     world::*,
 };
 use glam::{Mat4, Quat, Vec2, Vec3};
@@ -824,9 +824,6 @@ impl RuntimeSystem for ActionSystem {
             }
         }
     }
-    fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> {
-        Some(self)
-    }
     fn hud(&self) -> Option<&dyn axiom_runtime::plugin_hud::Hud> {
         Some(self)
     }
@@ -849,146 +846,5 @@ fn set_health(state: &mut RuntimeState, id: &str, hp: f32) {
         {
             column.set(slot, hp);
         }
-    }
-}
-
-impl axiom_runtime::legacy_hud::LegacyHud for ActionSystem {
-    fn draw_ui(
-        &self,
-        ctx: &egui::Context,
-        state: &RuntimeState,
-        ui_state: &mut UiState,
-    ) -> Option<Vec<Action>> {
-        if !self.sim.session.hud {
-            // Fall back to the generic bar plus the content's bound ui.document.
-            return None;
-        }
-        let mut actions = ui::draw_generic(ctx, state, ui_state);
-        egui::Area::new("action_status".into())
-            .anchor(egui::Align2::LEFT_TOP, [22.0, 48.0])
-            .interactable(false)
-            .show(ctx, |ui| {
-                let gold = egui::Color32::from_rgb(247, 184, 112);
-                ui.label(
-                    egui::RichText::new("AXIOM / ACTION LAB")
-                        .monospace()
-                        .color(gold),
-                );
-                ui.label(
-                    egui::RichText::new(
-                        state
-                            .compiled
-                            .source
-                            .title
-                            .split('/')
-                            .next()
-                            .unwrap_or(&state.compiled.source.title)
-                            .trim(),
-                    )
-                    .size(27.0)
-                    .strong(),
-                );
-                let h = &self.sim.actors[self.sim.hero];
-                ui.add(
-                    egui::ProgressBar::new(h.health / h.max_health)
-                        .desired_width(195.0)
-                        .text(format!("HP {:.0}/{:.0}", h.health, h.max_health)),
-                );
-                ui.add(
-                    egui::ProgressBar::new(h.stamina / h.def.stamina)
-                        .desired_width(195.0)
-                        .fill(egui::Color32::from_rgb(69, 169, 135))
-                        .text(format!("STAMINA {:.0}", h.stamina)),
-                );
-                if let Some(active) = &h.active {
-                    let a = &self.sim.library.abilities[&active.ability];
-                    let elapsed = (self.sim.tick - active.started) as u32;
-                    let phase = if a.invulnerable.is_some_and(|w| w.contains(elapsed)) {
-                        "INVULNERABLE"
-                    } else if a.active.is_some_and(|w| w.contains(elapsed)) {
-                        "ACTIVE"
-                    } else {
-                        "WINDUP / RECOVERY"
-                    };
-                    ui.label(format!("{} · {phase}", active.ability));
-                }
-                ui.label(format!(
-                    "LOCK · {}",
-                    self.sim.external_target.as_deref().unwrap_or_else(|| self
-                        .sim
-                        .target
-                        .map_or("free", |i| &self.sim.actors[i].id))
-                ));
-                if self.sim.victory() {
-                    ui.label(egui::RichText::new("COURT CLEARED").size(23.0).color(gold));
-                }
-                if let Some(i) = self.sim.target {
-                    let target = &self.sim.actors[i];
-                    ui.add(
-                        egui::ProgressBar::new(target.health / target.max_health)
-                            .desired_width(195.0)
-                            .fill(egui::Color32::from_rgb(183, 94, 62))
-                            .text(format!(
-                                "TARGET {:.0}/{:.0}",
-                                target.health, target.max_health
-                            )),
-                    );
-                }
-                if let Some(target) = self
-                    .sim
-                    .external_target
-                    .as_ref()
-                    .and_then(|id| self.sim.combat.as_ref()?.bodies.get(id))
-                {
-                    ui.add(
-                        egui::ProgressBar::new(target.health / target.max_health)
-                            .desired_width(195.0)
-                            .fill(egui::Color32::from_rgb(183, 94, 62))
-                            .text(format!(
-                                "TARGET {:.0}/{:.0}",
-                                target.health, target.max_health
-                            )),
-                    );
-                }
-                if self.sim.defeated() {
-                    ui.label(
-                        egui::RichText::new("FALLEN · Restart to retry")
-                            .size(22.0)
-                            .color(gold),
-                    );
-                }
-            });
-        if state.compiled.source.resources.contains_key("ui.document") {
-            return Some(actions);
-        }
-        egui::Area::new("action_controls".into())
-            .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -20.0])
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(egui::Color32::from_black_alpha(205))
-                    .inner_margin(12)
-                    .show(ui, |ui| {
-                        ui.label(if self.pointer_drag() {
-                            "WASD move  ·  Middle drag / Q E orbit  ·  Esc pause"
-                        } else {
-                            "WASD move  ·  Mouse / Q E orbit  ·  Esc pause"
-                        });
-                        ui.horizontal(|ui| {
-                            for name in ["attack", "dodge", "lock"] {
-                                let label = format!(
-                                    "{} [{}]",
-                                    name,
-                                    self.buttons[name]
-                                        .strip_prefix("Key")
-                                        .unwrap_or(&self.buttons[name])
-                                );
-                                if ui.button(label).clicked() {
-                                    actions.push(call(name));
-                                }
-                            }
-                        });
-                    });
-            });
-        Some(actions)
     }
 }

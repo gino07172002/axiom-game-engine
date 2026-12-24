@@ -51,7 +51,7 @@ RTS 的資源／人口／選取／佇列 HUD 使用同一 ui.document，flow 版
 - **共用狀態**：外掛之間經由 runtime extension（`RuntimeRegistry::extension`，`ExtensionSpec` 的 create／begin_tick／ready／transfer／observe／spawned／despawned 與 checkpoint 政策）與通用 tick hook（`world_ready`、`begin_tick`、`resolve_tick`、`commit_tick`）共用，不在 `RuntimeSystem` 加玩法專用方法。
 - **生命週期**：runtime 實體只能用 `RuntimeState::despawn`／`apply_structure` 整批移除；authored 實體不能 despawn；空出的 slot 以新 generation 重用。保留 per-slot 狀態的系統用 `world::SlotTracker`。
 - **存檔**：外掛狀態帶版本（`ExtensionCheckpoint::Saved { version, .. }`、`RuntimeSystem::state_version`／`migrate_state`）；比目前新、或擁有者不在的狀態一律拒絕，不做部分載入。
-- **UI**：通用模擬 trait 不出現 UI 後端型別；外掛 HUD 實作 `axiom_runtime::plugin_hud::Hud`（AUL 文件加綁定值，跟著世界移動的標記用 `Hud::paint` 每幀畫，地圖之類直接用滑鼠的元件列在 `Hud::areas`），由宿主以 Axiom UI 繪製；編輯器的 Game 分頁在遷移完成前仍用 egui 的 `axiom_runtime::legacy_hud::LegacyHud`。
+- **UI**：通用模擬 trait 不出現 UI 後端型別；外掛 HUD 實作 `axiom_runtime::plugin_hud::Hud`（AUL 文件加綁定值，跟著世界移動的標記用 `Hud::paint` 每幀畫，地圖之類直接用滑鼠的元件列在 `Hud::areas`），由宿主以 Axiom UI 繪製，編輯器的 Game 分頁也是。
 - **防止回退**：CI 的「Dependency boundary」步驟（`scripts/dep-closure.cjs`）檢查 runtime、中性 player 與單玩法 player 的閉包；外部外掛 fixture（`fixtures/external-plugin`）只用公開 SDK 建置。
 - **尚未分離**：editor 仍是 `axiom-runtime` 的模組（見 CONFORMANCE DEP-07）。
 

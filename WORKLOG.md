@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-24 — Claude (Opus 5.6) — M4 step 2: `LegacyHud` deleted (branch `engine-separation`, local only, never pushed)
+
+**Done:** the egui HUDs of the five gameplay plugins and of the name tags, `axiom_runtime::legacy_hud`, `RuntimeSystem::legacy_hud` and the plugins' egui dependency are gone (breaking, in CHANGELOG). When Axiom UI cannot draw the HUDs, the host shows the generic start/pause bar.
+
+**Verification (debug):** tests 1545 passed / 0 failed / 7 ignored; fmt, clippy, dependency boundary (B1-B3) and the external plugin fixture exit 0; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261224-133626-119`). Three tests of the egui HUD were removed; what they guaranteed is tested in `plugin_hud.rs` now (a drag across the overview map enters nothing; a revision that arrives while a slider is held sends no edit).
+
+**Not verified:** the fallback bar in a real window without the HUDs; the longer smokes (combat, duet, effects, m2) were not run on this commit.
+
+**Next:** the editor chrome: menu row, toolbar and status bar as one Axiom UI session, with egui given the space between them; then the dock.
+
 ## 2026-12-24 — Claude (Opus 5.6) — Codex round 15 and M4 step 1: Axiom UI HUDs in the Game tab (branch `engine-separation`, local only, never pushed)
 
 **Done:** round 15 (0 P0, 10 P1): 9 fixed, 1 to backlog (list in PLAN). M4 step 1: the editor's Game tab draws the Axiom UI HUDs in its rectangle, under the editor's own menus, with input in the area's coordinates (`HudPlace` in `app.rs`, `ui_host::viewport`).

@@ -6,7 +6,6 @@ use axiom_core::Transform;
 use axiom_fps::{ModelPart, Session, Visuals};
 use axiom_runtime::{
     presentation::{Instance, RenderFrame},
-    ui::{Action, UiState},
     world::{ActionMap, RuntimeRegistry, RuntimeState, RuntimeSystem, FIXED_DT},
 };
 use glam::{Mat4, Quat, Vec3};
@@ -212,9 +211,6 @@ impl RuntimeSystem for FpsSystem {
     fn pointer_allowed(&self) -> bool {
         self.sim.health > 0.0 && !self.sim.victory()
     }
-    fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> {
-        Some(self)
-    }
     fn hud(&self) -> Option<&dyn axiom_runtime::plugin_hud::Hud> {
         Some(self)
     }
@@ -325,16 +321,5 @@ fn set_health(state: &mut RuntimeState, id: &str, hp: f32) {
         {
             column.set(slot, hp);
         }
-    }
-}
-
-impl axiom_runtime::legacy_hud::LegacyHud for FpsSystem {
-    fn draw_ui(
-        &self,
-        ctx: &egui::Context,
-        _state: &RuntimeState,
-        ui: &mut UiState,
-    ) -> Option<Vec<Action>> {
-        Some(ui::draw(ctx, &self.sim, ui))
     }
 }
