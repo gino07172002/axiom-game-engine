@@ -844,6 +844,14 @@ fn a_panel_that_is_not_drawn_takes_no_click_and_no_keys() {
     h.press(filter, false);
     h.frame();
     assert!(!h.keyboard && h.editor.panel_menu.is_none());
+    // Nor when it is let go in the first frame that has no room.
+    h.screen.y = 768.0;
+    h.frame();
+    h.press(filter, true);
+    h.screen.y = 74.0;
+    h.press(filter, false);
+    h.frame();
+    assert!(h.editor.panel_menu.is_none());
     // Nor is it one when it was let go after the panel came back.
     h.screen.y = 768.0;
     h.frame();

@@ -933,7 +933,7 @@ impl Editor {
         panel.begin(ui)?;
         // Until it was drawn, the panel holds what another dialog had.
         let ours = dialog.focused;
-        let (mut create, mut cancel) = (false, false);
+        let (mut create, mut cancel, mut picked) = (false, false, false);
         for (n, (slot, f)) in SLOTS.iter().zip(&mut dialog.fields).enumerate() {
             let typed = parts::typed(panel, slot.text).filter(|_| ours);
             if let Some(typed) = typed {
@@ -944,6 +944,7 @@ impl Editor {
                 BarRun::Pick(menu, value) if *menu == slot.menu => Some(value.clone()),
                 _ => None,
             });
+            picked |= given.is_some();
             let pick = self.take_pick(slot.menu);
             let pick = given.or(pick).filter(|_| dialog.menu == Some(n));
             // What it names can be gone from the world by now.
@@ -1003,8 +1004,9 @@ impl Editor {
                 }
             }
         }
-        // A menu that is open has Enter for itself.
-        let menu_open = self.menu_open || ui.memory(|m| m.any_popup_open());
+        // A menu that is open has Enter for itself. After a pick in this frame it cannot be told
+        // which came first.
+        let menu_open = self.menu_open || picked || ui.memory(|m| m.any_popup_open());
         create |= ours && !used && !menu_open && ui.input(|i| i.key_pressed(Key::Enter));
         dialog.sync(&self.world);
         let machines = self.world.resources.get(ops::FSM_RESOURCE);

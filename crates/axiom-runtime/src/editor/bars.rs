@@ -84,6 +84,8 @@ pub(crate) struct Bars {
     closing: Option<&'static str>,
     /// The open menu of a panel, and the one the last press closed.
     panel_menu: Option<super::panel::PanelMenu>,
+    /// What was given last was picked in it.
+    from_panel: bool,
     panel_closed: Option<&'static str>,
     /// A menu may be open: its entries follow the editor.
     live: bool,
@@ -615,6 +617,7 @@ impl Bars {
             open: None,
             closing: None,
             panel_menu: None,
+            from_panel: false,
             panel_closed: None,
             live: false,
             keys: false,
@@ -664,7 +667,8 @@ impl Bars {
         Ok(())
     }
 
-    fn refresh_menus(&mut self, editor: &Editor) {
+    /// `true`: the menu of a panel has other entries than before.
+    fn refresh_menus(&mut self, editor: &Editor) -> bool {
         let mut set = |name: String, entries: &Entries| {
             let items = TypedValue::List(entries.items.clone());
             if self.session.state(&name) != Some(&items) {
@@ -673,8 +677,10 @@ impl Bars {
         };
         menu_entries(editor, &mut self.menu);
         set("menu".into(), &self.menu);
+        let mut moved = false;
         if let Some(name) = self.open {
             if let (PANEL, Some(menu)) = (name, &self.panel_menu) {
+                let before = std::mem::take(&mut self.popup.runs);
                 self.popup.clear();
                 let mut items = (menu.items)(editor).into_iter().peekable();
                 while let Some(item) = items.next() {
@@ -692,11 +698,17 @@ impl Bars {
                     }
                     self.popup.items.push(submenu(name, entries));
                 }
+                moved = before != self.popup.runs;
             } else {
                 popup_entries(editor, name, &mut self.popup);
             }
             set(format!("{name}_items"), &self.popup);
         }
+        // Another entry can be under the pointer now than the one that was pressed.
+        if moved && self.held[0].is_some() {
+            self.session.cancel_pointer_on_surface(1);
+        }
+        moved
     }
 
     /// The space between the bars (logical pixels: x, y, width, height).
@@ -782,7 +794,10 @@ impl Bars {
         self.held[slot] = Some(route);
         if left {
             self.live = true;
-            self.refresh_menus(editor);
+            if self.refresh_menus(editor) {
+                // It was aimed at an entry that is somewhere else now.
+                return Ok(route);
+            }
             self.send("pointerdown", x, y)?;
             // The session closed a drop-down that the press is not on.
             if route == Route::Share {
@@ -912,6 +927,7 @@ impl Bars {
 
     fn run_given(&mut self, editor: &Editor, runs: &mut Vec<BarRun>) {
         let given = std::mem::take(&mut *self.given.borrow_mut());
+        self.from_panel = false;
         for name in given {
             let (kind, rest) = name.split_once('.').unwrap_or((&name, ""));
             let table = match kind {
@@ -939,6 +955,7 @@ impl Bars {
                     .ok()
                     .and_then(|i: usize| table.runs.get(i).cloned()),
             );
+            self.from_panel = kind == "popup" && self.open == Some(PANEL);
             self.open = None;
             self.live = false;
         }
@@ -976,6 +993,11 @@ impl Bars {
         self.refresh_menus(editor);
         let id = format!("{PANEL}_menu");
         (self.session).open_context_menu(1, &id, at.x, at.y);
+    }
+
+    /// What [`Self::button`] gave was picked in the menu of a panel.
+    pub(crate) fn gave_from_panel(&self) -> bool {
+        self.from_panel
     }
 
     /// The menu of a panel is open: not one an entry of which was just picked.
@@ -1227,6 +1249,14 @@ pub(super) mod drive {
             let (route, runs) = self.click_at(editor, at);
             assert_eq!(route, Route::Take, "{label}");
             self.run(editor, runs)
+        }
+        /// Clicks an entry of the menu that is open, as the window does between two frames of the
+        /// editor: it is run in the next one.
+        pub(in crate::editor) fn pick_early(&mut self, editor: &mut Editor, label: &str) {
+            let at = (self.entry(label)).unwrap_or_else(|| panic!("no entry {label}"));
+            let runs = self.click_at(editor, at).1;
+            assert_eq!(runs.len(), 1, "{label}");
+            editor.queue_runs_of(runs, self.bars.gave_from_panel());
         }
         fn run(&mut self, editor: &mut Editor, runs: Vec<BarRun>) -> Vec<Action> {
             let mut actions = vec![];

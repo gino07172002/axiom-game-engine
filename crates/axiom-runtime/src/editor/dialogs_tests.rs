@@ -382,6 +382,23 @@ fn a_command_that_could_not_be_used_when_pressed_is_not_run() {
     assert!(actions.is_empty());
     assert!(h.editor.palette.is_some());
     assert_eq!(click(&mut h, at).len(), 1);
+    // One that could be used all the time is run, whatever became of another one.
+    let mut h = palette();
+    type_in(&mut h, "file");
+    assert!(["file.verify", "file.copy_context"]
+        .iter()
+        .all(|id| found(&h).contains(id)));
+    h.editor.selected = None;
+    h.frame();
+    assert!(h.editor.command_blocked("file.copy_context").is_some());
+    let at = h.at("palette:file.verify");
+    h.press(at, true);
+    h.editor.selected = Some("stage/crate".into());
+    h.frame();
+    assert!(h.editor.command_blocked("file.copy_context").is_none());
+    h.press(at, false);
+    h.frame();
+    assert!(h.editor.palette.is_none(), "it was run");
 }
 
 #[test]
@@ -635,23 +652,86 @@ fn what_was_just_picked_is_created_and_what_is_gone_is_not_offered() {
     options(&mut h, "object.rigid_body");
     let at = h.at("options:Kind");
     click(&mut h, at);
-    let create = h.at("options:create");
-    h.press(create, true);
-    h.editor
-        .queue_runs(vec![BarRun::Pick("options_0", "kinematic".into())]);
-    let up = Event::PointerButton {
-        pos: create,
-        button: PointerButton::Primary,
-        pressed: false,
+    let mut d = Driver::new(&h.editor);
+    assert!(d.open_panel_menu(&mut h.editor));
+    d.pick_early(&mut h.editor, "dynamic");
+    // Enter can have come before the pick.
+    let enter = Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
         modifiers: NONE,
     };
-    let actions = h.run(vec![up]);
+    assert!(h.run(vec![enter]).is_empty() && h.editor.options.is_some());
+    click(&mut h, at);
+    assert!(d.open_panel_menu(&mut h.editor));
+    d.pick_early(&mut h.editor, "kinematic");
+    let create = h.at("options:create");
+    let button = |pressed| Event::PointerButton {
+        pos: create,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: NONE,
+    };
+    let actions = h.run(vec![
+        Event::PointerMoved(create),
+        button(true),
+        button(false),
+    ]);
     let [Action::Write { request, .. }] = &*actions else {
         panic!("{} actions: {}", actions.len(), h.editor.status);
     };
     assert!(serde_json::to_string(request)
         .unwrap()
         .contains("kinematic"));
+}
+
+#[test]
+fn a_menu_whose_entries_moved_under_a_held_button_gives_none() {
+    let mut h = Harness::new();
+    let clips = |h: &mut Harness, names: &[&str]| {
+        let of = |n: &&str| ((*n).to_owned(), serde_json::json!({"preset":"tone"}));
+        let clips: serde_json::Map<_, _> = names.iter().map(of).collect();
+        let world = std::sync::Arc::make_mut(&mut h.editor.world);
+        let library = serde_json::json!({ "clips": clips });
+        world.resources.insert("audio.library".into(), library);
+    };
+    clips(&mut h, &["bell", "horn", "whistle"]);
+    options(&mut h, "object.audio_source");
+    let mut d = Driver::new(&h.editor);
+    let at = h.at("options:Clip");
+    click(&mut h, at);
+    assert!(d.open_panel_menu(&mut h.editor));
+    let horn = d.entry("horn").unwrap();
+    let left = axiom_ui::PointerButton::Left;
+    let mut runs = vec![];
+    // Gone before the press, or while it is held.
+    clips(&mut h, &["bell", "whistle"]);
+    d.bars.moved(horn[0], horn[1]).unwrap();
+    for down in [true, false] {
+        (d.bars.button(left, down, horn, &h.editor, &mut runs)).unwrap();
+        d.frame(&h.editor);
+    }
+    assert_eq!(runs, []);
+    clips(&mut h, &["bell", "horn", "whistle"]);
+    d.frame(&h.editor);
+    assert_eq!(d.entry("horn"), Some(horn));
+    for gone in [true, false] {
+        d.bars.moved(horn[0], horn[1]).unwrap();
+        (d.bars.button(left, true, horn, &h.editor, &mut runs)).unwrap();
+        if gone {
+            clips(&mut h, &["bell", "whistle"]);
+        }
+        d.frame(&h.editor);
+        (d.bars.button(left, false, horn, &h.editor, &mut runs)).unwrap();
+        d.frame(&h.editor);
+        assert_eq!(runs.len(), usize::from(!gone));
+    }
+    assert_eq!(
+        runs,
+        [super::bars::BarRun::Pick("options_0", "whistle".into())]
+    );
 }
 
 #[test]

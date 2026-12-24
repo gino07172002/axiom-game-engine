@@ -1230,7 +1230,7 @@ impl App {
                 let down = *state == ElementState::Pressed;
                 let mut runs = std::mem::take(&mut editor.bar_runs);
                 let route = bars.button(button, down, [x, y], editor, &mut runs);
-                editor.queue_runs(runs);
+                editor.queue_runs_of(runs, bars.gave_from_panel());
                 route
             }
             WindowEvent::MouseWheel { .. } if bars.wheel(x, y) => Ok(Route::Take),

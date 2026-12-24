@@ -251,12 +251,14 @@ impl Editor {
         for (at, run) in std::mem::take(&mut self.bar_runs).into_iter().enumerate() {
             // One about the selection was picked for the one there was then.
             let of = about.get(at);
-            if run.about_selection() && of.is_some_and(|of| *of != self.selection_key()) {
+            if run.about_selection() && of.is_some_and(|(of, _)| *of != self.selection_key()) {
                 continue;
             }
             // Nor one of a panel that this frame hid: it can be back in the next one.
             let shown = |panel| self.panels.shown_now(panel, ctx);
-            if matches!(run, super::bars::BarRun::Pick(..)) && !self.menu_of.is_some_and(shown) {
+            let of_panel =
+                matches!(run, super::bars::BarRun::Pick(..)) || of.is_some_and(|(_, panel)| *panel);
+            if of_panel && !self.menu_of.is_some_and(shown) {
                 continue;
             }
             self.run_bar(run, &mut actions);

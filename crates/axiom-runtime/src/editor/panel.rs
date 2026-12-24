@@ -213,6 +213,8 @@ pub(crate) struct Panel {
     replayed: Vec<Key>,
     /// There is no picture ([`Panel::lay_out`]): nothing is there to be used.
     blank: bool,
+    /// The room of its last layout ([`Panel::room`]); none before the first.
+    laid: [f32; 2],
     /// An input method is composing text.
     composing: bool,
     modifiers: KeyModifiers,
@@ -555,6 +557,7 @@ impl Panel {
             early: vec![],
             replayed: vec![],
             blank: false,
+            laid: [0.0; 2],
             composing: false,
             modifiers: KeyModifiers::default(),
             revision: 0,
@@ -705,6 +708,13 @@ impl Panel {
             response.surrender_focus();
         }
         (self.layer, self.id) = (response.layer_id, response.id);
+        // What came with a new size is for what can be seen in it.
+        if self.laid != [0.0; 2] && self.laid != self.room() {
+            self.stale = true;
+            let room = self.place.width() >= 1.0 && self.place.height() >= 1.0;
+            // `end` tells whether it stays so.
+            self.blank |= !room || !self.lay_out()?;
+        }
         self.input(ui, &response)
     }
 
@@ -1126,6 +1136,7 @@ impl Panel {
     /// picture (GAPS.md G-94).
     fn lay_out(&mut self) -> Result<bool> {
         let [w, h] = self.room();
+        self.laid = [w, h];
         match self.session.resolve_display_list_ref(w, h, 0.0) {
             Ok(_) => Ok(true),
             Err(e) => {

@@ -518,6 +518,21 @@ fn right_click_menus_hand_the_selection_to_an_agent() {
     h.editor.run_command("window.scene").unwrap();
     h.frame(vec![]);
     h.frame(vec![]);
+    // Picked after the tab was hidden, before a frame closed the menu.
+    for hide in [true, false] {
+        h.click(at, PointerButton::Secondary);
+        assert!(bars.open_panel_menu(&mut h.editor));
+        if hide {
+            h.editor.run_command("window.game").unwrap();
+        }
+        bars.pick_early(&mut h.editor, "Delete");
+        let mut actions = h.frame(vec![]);
+        actions.extend(h.frame(vec![]));
+        assert_eq!(actions.is_empty(), hide);
+        h.editor.run_command("window.scene").unwrap();
+        h.frame(vec![]);
+        h.frame(vec![]);
+    }
     // A right-button press that flew the camera (RMB + W) opens no menu on release.
     let press = |pressed| Event::PointerButton {
         pos: at,

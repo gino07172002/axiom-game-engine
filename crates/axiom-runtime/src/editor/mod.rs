@@ -591,8 +591,9 @@ pub(crate) struct Editor {
     pub(crate) gpu_alloc: Option<u64>,
     /// What the bars gave since the last frame (`bars::Bars`), run at the end of the next one.
     pub(crate) bar_runs: Vec<bars::BarRun>,
-    /// The selection when each of `bar_runs` was picked ([`Editor::queue_runs`]).
-    runs_about: Vec<u64>,
+    /// The selection when each of `bar_runs` was picked ([`Editor::queue_runs`]), and whether it
+    /// was picked in the menu of a panel.
+    runs_about: Vec<(u64, bool)>,
     /// The panels Axiom UI draws, and the menu one of them opens over the window.
     pub(crate) panels: panel::Panels,
     pub(crate) panel_menu: Option<panel::PanelMenu>,
@@ -913,8 +914,14 @@ impl Editor {
     /// Runs what was picked in the bars and their menus at the end of the next frame. `runs`:
     /// `bar_runs` and what was picked since.
     pub(crate) fn queue_runs(&mut self, runs: Vec<bars::BarRun>) {
+        self.queue_runs_of(runs, false);
+    }
+
+    /// `panel`: those new in `runs` were picked in the menu of a panel.
+    pub(crate) fn queue_runs_of(&mut self, runs: Vec<bars::BarRun>, panel: bool) {
         if runs.len() > self.runs_about.len() {
-            self.runs_about.resize(runs.len(), self.selection_key());
+            let about = (self.selection_key(), panel);
+            self.runs_about.resize(runs.len(), about);
         }
         self.bar_runs = runs;
     }

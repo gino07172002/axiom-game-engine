@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-25 — Claude (Opus 5.6) — Codex round 26 fixes (branch `engine-separation`, local only, never pushed)
+
+**Done:** round 26 (0 P0, 6 P1, 1 P2): all 6 P1 fixed (4 wrong behaviours in narrow moments, 2 gaps in tests), the P2 in the backlog; list in PLAN. The self-review added one case: entries of a menu that changed just before the press.
+
+**Verification (debug):** `afff02e`: 1693 passed / 0 failed / 9 ignored, fmt, clippy, B1-B3, fixture exit 0, `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261225-070618-150`). The round 26 fixes: `axiom-runtime` lib tests 757 passed / 0 failed / 8 ignored in one process, fmt and clippy of `axiom-runtime` pass, 8 mutations all caught. The full gate and smoke of `54269e6` and of this commit: next entry.
+
+**Not verified:** a live window (real mouse, keyboard, input method); performance of the new panels; the long smokes since `37f52c4`.
+
+**Next:** Codex round 27 on `54269e6..HEAD`. Then as in the entry below: wait for an Axiom UI with G-90 fixed.
+
 ## 2026-12-25 — Claude (Opus 5.6) — Scene context menu in Axiom UI; Codex round 25 fixes (branch `engine-separation`, local only, never pushed)
 
 **Done:** the context menu of the Scene view is a panel menu (`viewport.rs::scene_menu`, commit `afff02e`). Round 25 (0 P0, 7 P1, 1 P2): 6 P1 fixed, 1 declined with its reason in PLAN, the P2 (a zoom change while typing loses the field's focus) in the backlog. PLAN now lists what is still egui and which gap each part waits for: nothing that is left can be moved before an Axiom UI with G-90 fixed.
