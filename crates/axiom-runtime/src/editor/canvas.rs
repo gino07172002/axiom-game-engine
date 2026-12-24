@@ -1,0 +1,673 @@
+//! A canvas for Axiom UI panels: what the graph, the timelines and the curves are drawn on. The
+//! panel's document names it `Board`; [`Canvas`] is what the panel and the widget share.
+//!
+//! The panel asks for the [`Gesture`]s after `Panel::begin`, and draws in `Panel::end` with
+//! [`Canvas::paint`], which runs only when its key changed. All places are canvas points: logical
+//! pixels from the canvas' top left corner. [`View`] maps them to a content that pans and zooms.
+use super::rows::{color, family, wide};
+use axiom_ui::{
+    indexmap::IndexMap, Affine2D, DisplayCmd, FillRule, MeshVertex, PaintFill, PointerButton, Rect,
+    Shape, StrokeStyle, TextAlign, TextMeasurer, TypedValue, WidgetEventCtx, WidgetPaintCtx,
+    WidgetPaintProvider,
+};
+use egui::{pos2, vec2, Align, Align2, Color32, Pos2, Vec2};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::RangeInclusive;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// A press that stays this close to where it began is a click (egui's `max_click_dist`).
+const CLICK_REACH: f32 = 6.0;
+/// Seconds between the two clicks of a double click (egui's `max_double_click_delay`).
+const DOUBLE_CLICK: f64 = 0.3;
+
+/// What the pointer did on a canvas. A drag keeps coming while its button is held, also outside.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Gesture {
+    Click {
+        button: PointerButton,
+        at: Pos2,
+        double: bool,
+    },
+    /// The pointer left the reach of a click; a [`Gesture::Drag`] follows.
+    DragStart {
+        button: PointerButton,
+        from: Pos2,
+    },
+    Drag {
+        button: PointerButton,
+        at: Pos2,
+        by: Vec2,
+    },
+    DragEnd {
+        button: PointerButton,
+        at: Pos2,
+    },
+    /// The drag is over without a release: nothing of it may be written.
+    Cancel,
+    Wheel {
+        at: Pos2,
+        by: Vec2,
+        ctrl: bool,
+    },
+}
+
+struct Press {
+    button: PointerButton,
+    from: Pos2,
+    /// Where the pointer was last, once this is a drag.
+    dragged: Option<Pos2>,
+}
+
+/// The part of a content a canvas shows: `canvas point = pan + content point * zoom`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct View {
+    pub pan: Vec2,
+    pub zoom: f32,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            pan: Vec2::ZERO,
+            zoom: 1.0,
+        }
+    }
+}
+
+impl View {
+    pub(crate) fn to_canvas(self, content: Pos2) -> Pos2 {
+        (self.pan + content.to_vec2() * self.zoom).to_pos2()
+    }
+    pub(crate) fn to_content(self, canvas: Pos2) -> Pos2 {
+        ((canvas.to_vec2() - self.pan) / self.zoom).to_pos2()
+    }
+    /// Zooms, and keeps what is under the canvas point `anchor` there.
+    pub(crate) fn zoom_around(&mut self, anchor: Pos2, zoom: f32, limits: RangeInclusive<f32>) {
+        let content = self.to_content(anchor);
+        self.zoom = zoom.clamp(*limits.start(), *limits.end());
+        self.pan = anchor.to_vec2() - content.to_vec2() * self.zoom;
+    }
+}
+
+/// How much a wheel step zooms: with Ctrl as egui's `zoom_delta`, else a little slower.
+pub(crate) fn wheel_zoom(by: Vec2, ctrl: bool) -> f32 {
+    if ctrl {
+        (by.y / 200.0).exp()
+    } else {
+        (by.y * 0.003).exp()
+    }
+}
+
+/// What a picture depends on.
+#[derive(Default)]
+pub(crate) struct Key(DefaultHasher);
+
+impl Key {
+    pub(crate) fn add(&mut self, value: impl Hash) -> &mut Self {
+        value.hash(&mut self.0);
+        self
+    }
+    pub(crate) fn nums(&mut self, values: impl IntoIterator<Item = f32>) -> &mut Self {
+        for value in values {
+            value.to_bits().hash(&mut self.0);
+        }
+        self
+    }
+    pub(crate) fn view(&mut self, view: View) -> &mut Self {
+        self.nums([view.pan.x, view.pan.y, view.zoom])
+    }
+    pub(crate) fn finish(&self) -> u64 {
+        self.0.finish()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Canvas {
+    /// Takes no input: what is drawn can only be looked at.
+    pub inert: bool,
+    gestures: Vec<Gesture>,
+    press: Option<Press>,
+    last_click: Option<(f64, Pos2)>,
+    /// Where the pointer was last seen.
+    pub pointer: Pos2,
+    key: Option<u64>,
+    marks: Vec<Mark>,
+    /// `marks` with its texts measured, until they change.
+    laid: Vec<DisplayCmd>,
+    fresh: bool,
+    /// Times it was drawn (tests: not per frame).
+    #[cfg(test)]
+    pub paints: usize,
+    /// Named places of the last drawing.
+    #[cfg(test)]
+    pub places: Vec<(String, egui::Rect)>,
+}
+
+enum Mark {
+    Draw(DisplayCmd),
+    /// A text on a background of its own size.
+    Label {
+        at: Pos2,
+        text: String,
+        size: f32,
+        ink: Color32,
+        back: Color32,
+    },
+    Clip(egui::Rect, Vec<Mark>),
+}
+
+impl Canvas {
+    /// What the pointer did since this was last asked (`now`: seconds). `held`: the panel holds
+    /// a button; one it lost outside the canvas is not told to the widget.
+    pub(crate) fn take(&mut self, now: f64, held: bool) -> Vec<Gesture> {
+        if !held {
+            self.cancel();
+        }
+        let mut gestures = std::mem::take(&mut self.gestures);
+        for gesture in &mut gestures {
+            if let Gesture::Click { button, at, double } = gesture {
+                let before = self.last_click.take();
+                if *button != PointerButton::Left {
+                    continue;
+                }
+                *double = before.is_some_and(|(then, place)| {
+                    now - then < DOUBLE_CLICK && place.distance(*at) <= CLICK_REACH
+                });
+                if !*double {
+                    self.last_click = Some((now, *at));
+                }
+            }
+        }
+        gestures
+    }
+
+    fn cancel(&mut self) {
+        if self.press.take().is_some_and(|p| p.dragged.is_some()) {
+            self.gestures.push(Gesture::Cancel);
+        }
+    }
+
+    /// Adds the named places to `rects`; `canvas` is its place in the window.
+    #[cfg(test)]
+    pub(crate) fn mark(
+        &self,
+        canvas: Option<egui::Rect>,
+        rects: &mut std::collections::HashMap<String, egui::Rect>,
+    ) {
+        if let Some(canvas) = canvas {
+            let places = self.places.iter();
+            rects.extend(places.map(|(k, r)| (k.clone(), r.translate(canvas.min.to_vec2()))));
+        }
+    }
+
+    /// A button is held on it.
+    pub(crate) fn held(&self) -> bool {
+        self.press.is_some()
+    }
+
+    /// Draws it anew if `key` is not the one of the last drawing. `true`: it did.
+    pub(crate) fn paint(&mut self, key: Key, draw: impl FnOnce(&mut Painter)) -> bool {
+        let key = Some(key.finish());
+        if key == self.key {
+            return false;
+        }
+        self.key = key;
+        self.fresh = true;
+        self.marks.clear();
+        #[cfg(test)]
+        {
+            self.paints += 1;
+            self.places.clear();
+        }
+        draw(&mut Painter {
+            marks: &mut self.marks,
+            #[cfg(test)]
+            places: &mut self.places,
+        });
+        true
+    }
+
+    /// The pointer without the state of the widget: where, and whether it is over the canvas.
+    fn pointer(&mut self, kind: &str, button: PointerButton, at: Pos2, over: bool) -> Option<bool> {
+        self.pointer = at;
+        match kind {
+            // One of the same button never came up here: its panel was hidden or covered.
+            "pointerdown"
+                if !self.inert && self.press.as_ref().is_none_or(|p| p.button == button) =>
+            {
+                self.cancel();
+                self.press = Some(Press {
+                    button,
+                    from: at,
+                    dragged: None,
+                });
+                return Some(true);
+            }
+            "pointermove" => {
+                if let Some(press) = &mut self.press {
+                    let button = press.button;
+                    if press.dragged.is_none() && press.from.distance(at) > CLICK_REACH {
+                        press.dragged = Some(press.from);
+                        let from = press.from;
+                        self.gestures.push(Gesture::DragStart { button, from });
+                    }
+                    if let Some(last) = &mut press.dragged {
+                        let by = at - std::mem::replace(last, at);
+                        self.gestures.push(Gesture::Drag { button, at, by });
+                    }
+                }
+            }
+            "pointerup" if self.press.as_ref().is_some_and(|p| p.button == button) => {
+                // The release can be the first news of a move.
+                self.pointer("pointermove", button, at, over);
+                let press = self.press.take()?;
+                if press.dragged.is_some() {
+                    self.gestures.push(Gesture::DragEnd { button, at });
+                } else if over {
+                    let double = false;
+                    self.gestures.push(Gesture::Click { button, at, double });
+                }
+                return Some(false);
+            }
+            "pointercancel" => self.cancel(),
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Draws on a [`Canvas`].
+pub(crate) struct Painter<'a> {
+    marks: &'a mut Vec<Mark>,
+    #[cfg(test)]
+    places: &'a mut Vec<(String, egui::Rect)>,
+}
+
+fn line_style((width, ink): (f32, Color32)) -> StrokeStyle {
+    StrokeStyle {
+        color: color(ink),
+        width,
+    }
+}
+
+impl Painter<'_> {
+    fn shape(&mut self, shape: Shape, fill: Color32, edge: Option<(f32, Color32)>) {
+        let clear = |c: Color32| c == Color32::TRANSPARENT;
+        // An empty shape is refused with the whole display list.
+        if shape.validate().is_ok() {
+            self.marks.push(Mark::Draw(DisplayCmd::DrawGeometry {
+                shape,
+                fill: (!clear(fill)).then(|| PaintFill::Solid(color(fill))),
+                stroke: edge.map(line_style),
+                shadow: None,
+                antialias: true,
+            }));
+        }
+    }
+
+    /// `edge` (width, colour) is drawn inside the rectangle.
+    pub(crate) fn rect(
+        &mut self,
+        rect: egui::Rect,
+        radius: f32,
+        fill: Color32,
+        edge: Option<(f32, Color32)>,
+    ) {
+        let r = rect.shrink(edge.map_or(0.0, |(width, _)| width * 0.5));
+        let shape = Shape::rounded_rect(r.left(), r.top(), r.width(), r.height(), radius);
+        self.shape(shape, fill, edge);
+    }
+
+    pub(crate) fn line(&mut self, a: Pos2, b: Pos2, width: f32, ink: Color32) {
+        self.marks.push(Mark::Draw(DisplayCmd::DrawLine {
+            x1: a.x,
+            y1: a.y,
+            x2: b.x,
+            y2: b.y,
+            stroke: line_style((width, ink)),
+        }));
+    }
+
+    pub(crate) fn circle(
+        &mut self,
+        at: Pos2,
+        radius: f32,
+        fill: Color32,
+        edge: Option<(f32, Color32)>,
+    ) {
+        self.shape(Shape::circle(at.x, at.y, radius), fill, edge);
+    }
+
+    /// A key on a timeline.
+    pub(crate) fn diamond(&mut self, at: Pos2, radius: f32, fill: Color32, edge: Color32) {
+        let corners = [(0.0, -radius), (radius, 0.0), (0.0, radius), (-radius, 0.0)];
+        self.polygon(&corners.map(|c| at + c.into()), fill, Some((1.0, edge)));
+    }
+
+    /// `edge` (width, colour) is drawn half outside.
+    pub(crate) fn polygon(&mut self, points: &[Pos2], fill: Color32, edge: Option<(f32, Color32)>) {
+        let points = points.iter().map(|p| [p.x, p.y]).collect();
+        self.shape(Shape::polygon(points), fill, edge);
+    }
+
+    /// Rectangles whose left and right side have a colour each.
+    pub(crate) fn blends(&mut self, parts: impl Iterator<Item = (egui::Rect, [Color32; 2])>) {
+        let (mut vertices, mut indices) = (vec![], vec![]);
+        for (r, [a, b]) in parts {
+            let base = vertices.len() as u32;
+            for (p, c) in [
+                (r.left_top(), a),
+                (r.right_top(), b),
+                (r.right_bottom(), b),
+                (r.left_bottom(), a),
+            ] {
+                vertices.push(MeshVertex {
+                    pos: [p.x, p.y],
+                    uv: [0.0; 2],
+                    color: color(c),
+                });
+            }
+            indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+        }
+        if !vertices.is_empty() {
+            self.marks.push(Mark::Draw(DisplayCmd::DrawMesh {
+                vertices,
+                indices,
+                texture: None,
+            }));
+        }
+    }
+
+    pub(crate) fn text(&mut self, at: Pos2, align: Align2, text: &str, size: f32, ink: Color32) {
+        self.run(at, align, text, size, ink, false);
+    }
+
+    /// A text in the fixed-width font.
+    pub(crate) fn mono(&mut self, at: Pos2, align: Align2, text: &str, size: f32, ink: Color32) {
+        self.run(at, align, text, size, ink, true);
+    }
+
+    fn run(&mut self, at: Pos2, align: Align2, text: &str, size: f32, ink: Color32, mono: bool) {
+        // Axiom UI places a line by its middle.
+        let half = match align.y() {
+            Align::Min => size * 0.6,
+            Align::Center => 0.0,
+            Align::Max => size * -0.6,
+        };
+        self.marks.push(Mark::Draw(DisplayCmd::DrawGlyphRun {
+            font_family: family(mono).into(),
+            text: text.to_owned(),
+            x: at.x,
+            y: at.y + half,
+            size,
+            weight: 400,
+            color: color(ink),
+            align: match align.x() {
+                Align::Min => TextAlign::Left,
+                Align::Center => TextAlign::Center,
+                Align::Max => TextAlign::Right,
+            },
+            max_width: None,
+            glyphs: vec![],
+        }));
+    }
+
+    /// A text with its middle at `at`, on a background that fits it.
+    pub(crate) fn label(&mut self, at: Pos2, text: &str, size: f32, [ink, back]: [Color32; 2]) {
+        self.marks.push(Mark::Label {
+            at,
+            text: text.to_owned(),
+            size,
+            ink,
+            back,
+        });
+    }
+
+    /// What `draw` draws shows only inside `rect`.
+    pub(crate) fn clip(&mut self, rect: egui::Rect, draw: impl FnOnce(&mut Painter)) {
+        let mut marks = vec![];
+        draw(&mut Painter {
+            marks: &mut marks,
+            #[cfg(test)]
+            places: self.places,
+        });
+        if rect.is_positive() {
+            self.marks.push(Mark::Clip(rect, marks));
+        }
+    }
+
+    /// Names a place, for the tests.
+    #[cfg(test)]
+    pub(crate) fn place(&mut self, name: String, rect: egui::Rect) {
+        self.places.push((name, rect));
+    }
+}
+
+fn lay_out(m: &dyn TextMeasurer, marks: &[Mark], out: &mut Vec<DisplayCmd>) {
+    for mark in marks {
+        match mark {
+            Mark::Draw(command) => out.push(command.clone()),
+            Mark::Label {
+                at,
+                text,
+                size,
+                ink,
+                back,
+            } => {
+                let width = wide(m, text, *size, false);
+                let place = egui::Rect::from_center_size(*at, vec2(width + 8.0, size * 1.35));
+                let mut both = vec![];
+                let mut painter = Painter {
+                    marks: &mut both,
+                    #[cfg(test)]
+                    places: &mut vec![],
+                };
+                painter.rect(place, 3.0, *back, None);
+                painter.text(*at, Align2::CENTER_CENTER, text, *size, *ink);
+                lay_out(m, &both, out);
+            }
+            Mark::Clip(rect, marks) => {
+                let mut children = vec![];
+                lay_out(m, marks, &mut children);
+                out.push(clip(*rect, children));
+            }
+        }
+    }
+}
+
+fn clip(r: egui::Rect, children: Vec<DisplayCmd>) -> DisplayCmd {
+    DisplayCmd::Clip {
+        shape: Shape::rect(r.left(), r.top(), r.width(), r.height()),
+        rule: FillRule::EvenOdd,
+        children,
+    }
+}
+
+/// A canvas as its panel holds it.
+#[derive(Clone, Default)]
+pub(crate) struct CanvasCell(Arc<Mutex<Canvas>>);
+
+impl CanvasCell {
+    pub(crate) fn get(&self) -> MutexGuard<'_, Canvas> {
+        // Only this thread uses it; a panic while it was held left at worst half a drawing.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// For [`super::panel::Spec::widgets`], under the kind the document names.
+    pub(crate) fn widget(&self) -> Arc<dyn WidgetPaintProvider> {
+        Arc::new(CanvasWidget(self.clone()))
+    }
+}
+
+struct CanvasWidget(CanvasCell);
+
+impl WidgetPaintProvider for CanvasWidget {
+    fn preferred_size(
+        &self,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+    ) -> Option<(f32, f32)> {
+        Some((80.0, 40.0))
+    }
+
+    fn emit_display_cmds(
+        &self,
+        _rect: Rect,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+        _out: &mut Vec<DisplayCmd>,
+    ) {
+    }
+
+    fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        let mut canvas = self.0.get();
+        let canvas = &mut *canvas;
+        if std::mem::take(&mut canvas.fresh) {
+            canvas.laid.clear();
+            lay_out(ctx.text_measurer, &canvas.marks, &mut canvas.laid);
+        }
+        let r = ctx.rect;
+        // One that is out of room draws nothing: an empty clip is refused with the whole list.
+        if r.w > 0.0 && r.h > 0.0 {
+            let all = egui::Rect::from_min_size(Pos2::ZERO, vec2(r.w, r.h));
+            out.push(DisplayCmd::Group {
+                matrix: Affine2D::translate(r.x, r.y),
+                children: vec![clip(all, canvas.laid.clone())],
+            });
+        }
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut WidgetEventCtx<'_>,
+        kind: &str,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let at = pos2(x - ctx.rect.x, y - ctx.rect.y);
+        let over = ctx.rect.contains(x, y);
+        let capture = self.0.get().pointer(kind, button, at, over);
+        if capture.is_some() {
+            ctx.request_capture = capture;
+        }
+        true
+    }
+
+    fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, dx: f32, dy: f32) -> bool {
+        let mut canvas = self.0.get();
+        // Not while something is dragged: its place is in this zoom's points.
+        if !canvas.inert && !canvas.held() {
+            let at = canvas.pointer;
+            canvas.gestures.push(Gesture::Wheel {
+                at,
+                by: vec2(dx, dy),
+                ctrl: ctx.modifiers.ctrl,
+            });
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const LEFT: PointerButton = PointerButton::Left;
+
+    fn send(canvas: &mut Canvas, kind: &str, x: f32) {
+        canvas.pointer(kind, LEFT, pos2(x, 10.0), (0.0..100.0).contains(&x));
+    }
+
+    #[test]
+    fn a_press_is_a_click_until_it_moves_away() {
+        let mut c = Canvas::default();
+        send(&mut c, "pointerdown", 10.0);
+        send(&mut c, "pointermove", 15.0);
+        send(&mut c, "pointerup", 14.0);
+        let click = |x: f32, double| Gesture::Click {
+            button: LEFT,
+            at: pos2(x, 10.0),
+            double,
+        };
+        assert_eq!(c.take(1.0, false), [click(14.0, false)]);
+        // The second one soon after is a double click, the third starts anew.
+        for (now, x, double) in [
+            (1.2, 14.0, true),
+            (1.3, 14.0, false),
+            (1.4, 40.0, false),
+            (2.0, 40.0, false),
+        ] {
+            send(&mut c, "pointerdown", x);
+            send(&mut c, "pointerup", x);
+            assert_eq!(c.take(now, false), [click(x, double)], "{now}");
+        }
+    }
+
+    #[test]
+    fn a_drag_goes_on_outside_and_ends_once() {
+        let mut c = Canvas::default();
+        send(&mut c, "pointerdown", 10.0);
+        send(&mut c, "pointermove", 30.0);
+        send(&mut c, "pointermove", 400.0);
+        // The other button neither ends it nor starts another.
+        c.pointer("pointerdown", PointerButton::Right, pos2(9.0, 9.0), true);
+        c.pointer("pointerup", PointerButton::Right, pos2(400.0, 10.0), false);
+        send(&mut c, "pointerup", 410.0);
+        let drag = |x: f32, by: f32| Gesture::Drag {
+            button: LEFT,
+            at: pos2(x, 10.0),
+            by: vec2(by, 0.0),
+        };
+        let (button, from, at) = (LEFT, pos2(10.0, 10.0), pos2(410.0, 10.0));
+        let got = c.take(0.0, false);
+        assert_eq!(got[0], Gesture::DragStart { button, from });
+        assert_eq!(got[1..3], [drag(30.0, 20.0), drag(400.0, 370.0)]);
+        assert_eq!(got.last(), Some(&Gesture::DragEnd { button, at }));
+        assert!(!c.held());
+        // Taken away: no end, so nothing is written.
+        send(&mut c, "pointerdown", 10.0);
+        send(&mut c, "pointermove", 30.0);
+        send(&mut c, "pointercancel", 30.0);
+        send(&mut c, "pointerup", 30.0);
+        assert_eq!(c.take(0.0, false).last(), Some(&Gesture::Cancel));
+        // Its end was never heard of: the next press of the button is a new one.
+        send(&mut c, "pointerdown", 10.0);
+        send(&mut c, "pointermove", 30.0);
+        send(&mut c, "pointerdown", 50.0);
+        send(&mut c, "pointermove", 52.0);
+        send(&mut c, "pointerup", 52.0);
+        let got = c.take(9.0, false);
+        assert_eq!(got[2], Gesture::Cancel);
+        assert!(matches!(got[3..], [Gesture::Click { .. }]));
+        c.inert = true;
+        send(&mut c, "pointerdown", 10.0);
+        send(&mut c, "pointerup", 10.0);
+        assert_eq!(c.take(0.0, false), []);
+    }
+
+    #[test]
+    fn a_view_zooms_around_the_pointer_and_back() {
+        let mut view = View::default();
+        let at = pos2(120.0, 80.0);
+        let content = view.to_content(at);
+        view.zoom_around(at, 2.0, 0.25..=2.0);
+        assert_eq!(view.to_canvas(content), at);
+        assert_eq!(view.to_content(pos2(130.0, 80.0)), content + vec2(5.0, 0.0));
+        view.zoom_around(at, 9.0, 0.25..=2.0);
+        assert_eq!(view.zoom, 2.0);
+    }
+
+    #[test]
+    fn it_is_drawn_only_when_its_key_changes() {
+        let mut c = Canvas::default();
+        let key = |n: f32| {
+            let mut key = Key::default();
+            key.nums([n]);
+            key
+        };
+        for (n, drawn) in [(1.0, true), (1.0, false), (2.0, true)] {
+            let draw = |p: &mut Painter| p.line(Pos2::ZERO, pos2(9.0, 9.0), 1.0, Color32::WHITE);
+            assert_eq!(c.paint(key(n), draw), drawn, "{n}");
+            assert_eq!(c.marks.len(), 1);
+        }
+    }
+}

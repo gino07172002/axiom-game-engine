@@ -34,9 +34,9 @@ pub(crate) enum BarRun {
     Scene(Option<String>),
     BuildDialog,
     OpenBuilt,
-    /// An entry (by its place) of the menu a panel opened under this name: the panel takes it in
-    /// its next frame ([`Editor::take_pick`]).
-    Pick(&'static str, usize),
+    /// What an entry stands for of the menu a panel opened under this name: the panel takes it
+    /// in its next frame ([`Editor::take_pick`]).
+    Pick(&'static str, String),
 }
 
 /// Who gets a pointer event.
@@ -381,7 +381,7 @@ const POST_TIP: &str = "\"Background GPU pipeline builds (render.environment.pos
 
 /// Writes the values the document binds, those that changed.
 pub(super) struct Values<'a> {
-    session: &'a mut UiSession,
+    pub(super) session: &'a mut UiSession,
     scratch: &'a mut String,
 }
 
@@ -399,6 +399,19 @@ impl<'a> Values<'a> {
     }
     pub(super) fn flag(&mut self, name: &str, value: bool) {
         if self.session.state_bool(name) != Some(value) {
+            self.session.set_state(name, value);
+        }
+    }
+    /// A width or a height: a plain number is not one.
+    pub(super) fn number(&mut self, name: &str, value: f64) {
+        if self.session.state(name) != Some(&TypedValue::Float(value)) {
+            self.session.set_state(name, TypedValue::Float(value));
+        }
+    }
+
+    pub(super) fn length(&mut self, name: &str, value: f32) {
+        let value = TypedValue::Length(axiom_ui::Length::Px(value));
+        if self.session.state(name) != Some(&value) {
             self.session.set_state(name, value);
         }
     }

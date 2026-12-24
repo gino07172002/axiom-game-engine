@@ -2,10 +2,11 @@
 //! Localization grid editing / warnings / filter, Animation scrub preview and ability event
 //! markers, VFX size curve and gradient, and the material shader source check. Every write is
 //! compared with the ACL line an agent would send, and drags write once on release.
+use super::bars::drive::Driver;
 use super::{Action, Dock, Editor, Tool};
 use crate::world::{RuntimeSystem, WorldRuntime};
 use axiom_core::{Request, Store, World};
-use egui::{vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
+use egui::{pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 
 fn package(name: &str) -> World {
     axiom_core::ContentPackage::load(
@@ -131,6 +132,18 @@ impl Harness {
             );
         }
         self.frame(vec![press(to, false)])
+    }
+    /// Picks `label` in the menu a panel opened.
+    fn pick(&mut self, label: &str) -> Vec<Action> {
+        let mut bars = Driver::sized(
+            &self.editor,
+            [self.screen.x as u32, self.screen.y as u32],
+            1.0,
+        );
+        assert!(bars.open_panel_menu(&mut self.editor), "no menu");
+        let mut actions = bars.pick_open(&mut self.editor, label);
+        actions.extend(self.frame(vec![]));
+        actions
     }
     /// Commits exactly one write and syncs the editor; returns the new world.
     #[track_caller]
@@ -432,8 +445,7 @@ fn animation_scrub_previews_without_writing_and_event_markers_match_acl() {
     // The selected event's cue, then delete it.
     let other = if sound == "pop" { "chime" } else { "pop" };
     assert!(h.click("anim:event_sound").is_empty());
-    h.frame(vec![]);
-    let actions = h.click(&format!("anim:event_sound:{other}"));
+    let actions = h.pick(other);
     let cued = h.commit(actions);
     assert_eq!(
         cued,
@@ -447,6 +459,70 @@ fn animation_scrub_previews_without_writing_and_event_markers_match_acl() {
         h.frame(vec![]);
     }
     assert_eq!(h.editor.tuning.anim.builds, builds);
+}
+
+#[test]
+fn the_animation_tab_picks_scrubs_and_lets_go() {
+    let start = package("axiom-town");
+    let mut h = Harness::new(start.clone(), "window.animation");
+    h.editor
+        .run_command_with("anim.target", Some("hero wave"))
+        .unwrap();
+    h.frame(vec![]);
+    // The drop-downs, and the eye.
+    h.click("anim:clip");
+    let clips = &h.runtime.state.animation_cues.catalog["hero"];
+    let menu = h.editor.panel_menu.as_ref().unwrap();
+    assert_eq!((menu.items)(&h.editor).len(), clips.len());
+    let walk = format!("walk  {:.2} s", clips["walk"]);
+    h.pick(&walk);
+    assert_eq!(h.editor.tuning.anim.clip.as_deref(), Some("walk"));
+    assert!(!h.editor.rects.contains_key("anim:add_event"), "no ability");
+    let mut others = h.runtime.state.animation_cues.catalog.keys();
+    let other = others.find(|k| *k != "hero").unwrap().clone();
+    h.click("anim:entity");
+    h.pick(&other);
+    assert_eq!(h.editor.tuning.anim.entity.as_ref(), Some(&other));
+    h.editor
+        .run_command_with("anim.target", Some("hero wave"))
+        .unwrap();
+    h.frame(vec![]);
+    let posing = h.editor.tuning.anim.preview;
+    for on in [!posing, posing] {
+        h.click("anim:preview");
+        assert_eq!(h.editor.tuning.anim.preview, on);
+        h.frame(vec![]);
+    }
+    // A scrub goes on past the end of the strip.
+    let strip = h.rect("anim:strip");
+    let from = strip.min + vec2(300.0, 31.0);
+    assert!(h.drag(from, strip.max + vec2(40.0, 60.0), 4).is_empty());
+    let length = h.runtime.state.animation_cues.catalog["hero"]["wave"];
+    assert_eq!(h.editor.tuning.anim.time, length);
+    // The window loses the pointer while a marker is dragged: nothing is written.
+    let marker = h.rect("anim:event:wave:0").center();
+    h.frame(vec![Event::PointerMoved(marker), press(marker, true)]);
+    h.frame(vec![Event::PointerMoved(marker + vec2(90.0, 0.0))]);
+    assert_ne!(h.rect("anim:event:wave:0").center(), marker);
+    let mut actions = h.frame(vec![Event::WindowFocused(false)]);
+    actions.extend(h.frame(vec![press(marker, false)]));
+    assert!(actions.is_empty());
+    assert_eq!(h.rect("anim:event:wave:0").center(), marker);
+    // Nothing happens: nothing is drawn.
+    h.frame(vec![Event::PointerMoved(strip.max + vec2(9.0, 90.0))]);
+    h.frame(vec![]);
+    h.editor.panels.mark_drawn();
+    for _ in 0..30 {
+        assert!(h.frame(vec![]).is_empty());
+    }
+    assert!(!h.editor.panels.stale("animation"));
+    // Play: the marker does not move, and adding is refused with the reason.
+    h.editor.previewing = true;
+    h.frame(vec![]);
+    let marker = h.rect("anim:event:wave:0").center();
+    assert!(h.drag(marker, marker + vec2(90.0, 0.0), 3).is_empty());
+    assert!(h.click("anim:add_event").is_empty());
+    assert_eq!(h.world(), start);
 }
 
 #[test]
@@ -620,6 +696,100 @@ fn vfx_keys_and_stops_are_added_dragged_and_removed_one_revision_each_like_acl()
 }
 
 #[test]
+fn the_vfx_tab_picks_adds_and_lets_go() {
+    let start = package("effects-tour");
+    let mut h = Harness::sized(start.clone(), "window.vfx", vec2(1700.0, 2000.0));
+    let ids = start.resources["vfx.library"]["emitters"]
+        .as_object()
+        .unwrap();
+    let id = ids.keys().nth(3).unwrap();
+    assert!(h.click(&format!("vfx:emitter:{id}")).is_empty());
+    assert_eq!(h.editor.tuning.vfx.selected.as_ref(), Some(id));
+    h.editor
+        .run_command_with("vfx.select", Some("fx/01-cpu"))
+        .unwrap();
+    h.frame(vec![]);
+    // A click between two keys does nothing, the second of a double click adds one there.
+    let curve = h.rect("vfx:curve");
+    let at = curve.center();
+    let click = |h: &mut Harness, at: Pos2| {
+        let mut actions = h.frame(vec![Event::PointerMoved(at), press(at, true)]);
+        actions.extend(h.frame(vec![press(at, false)]));
+        actions
+    };
+    h.editor.tuning.vfx.key = 1;
+    assert!(click(&mut h, at).is_empty());
+    let actions = click(&mut h, at);
+    let three = h.commit(actions);
+    let keys = &three.resources["vfx.library"]["emitters"]["fx/01-cpu"]["size_curve"];
+    assert_eq!(keys.as_array().unwrap().len(), 3);
+    assert!(
+        (keys[1]["t"].as_f64().unwrap() - 0.5).abs() < 0.02,
+        "{keys}"
+    );
+    assert_eq!(h.editor.tuning.vfx.key, 1);
+    h.frame(vec![]);
+    // The same on the gradient, near its start.
+    let bar = h.rect("vfx:gradient");
+    let at = pos2(bar.left() + bar.width() * 0.25, bar.top() + 6.0);
+    assert!(click(&mut h, at).is_empty());
+    let actions = click(&mut h, at);
+    let world = h.commit(actions);
+    let stops = &world.resources["vfx.library"]["emitters"]["fx/01-cpu"]["color_gradient"];
+    assert!(
+        (stops[1]["t"].as_f64().unwrap() - 0.25).abs() < 0.02,
+        "{stops}"
+    );
+    h.frame(vec![]);
+    // A drag that is lost or hidden puts the values back and writes nothing.
+    for (key, by) in [
+        ("vfx:size_handle:1", vec2(30.0, -20.0)),
+        ("vfx:stop:1", vec2(40.0, 0.0)),
+    ] {
+        for hide in [false, true] {
+            let from = h.rect(key).center();
+            h.frame(vec![Event::PointerMoved(from), press(from, true)]);
+            h.frame(vec![Event::PointerMoved(from + by)]);
+            h.frame(vec![]);
+            assert_ne!(h.rect(key).center(), from, "{key}");
+            let mut actions = if hide {
+                h.editor.run_command("window.animation").unwrap();
+                h.editor.rects.clear();
+                let mut actions = h.frame(vec![]);
+                assert!(!h.editor.rects.contains_key("vfx:curve"));
+                h.editor.run_command("window.vfx").unwrap();
+                actions.extend(h.frame(vec![]));
+                actions
+            } else {
+                h.frame(vec![Event::WindowFocused(false)])
+            };
+            actions.extend(h.frame(vec![Event::PointerMoved(from + 2.0 * by)]));
+            actions.extend(h.frame(vec![press(from + 2.0 * by, false)]));
+            actions.extend(h.frame(vec![]));
+            assert!(
+                actions.is_empty(),
+                "{key} hide {hide}: {} actions",
+                actions.len()
+            );
+            assert!(
+                h.rect(key).center().distance(from) < 0.5,
+                "{key} hide {hide}"
+            );
+        }
+    }
+    // Nothing happens: nothing is drawn.
+    h.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+    h.frame(vec![]);
+    h.editor.panels.mark_drawn();
+    for _ in 0..30 {
+        assert!(h.frame(vec![]).is_empty());
+    }
+    assert!(["vfx", "vfx_list", "vfx_size", "vfx_color"]
+        .iter()
+        .all(|name| !h.editor.panels.stale(name)));
+}
+
+#[test]
 fn shader_check_runs_in_the_background_and_marks_the_error_line() {
     let start = package("shader-lab");
     let mut h = Harness::new(start.clone(), "window.inspector");
@@ -713,6 +883,19 @@ fn shader_check_runs_in_the_background_and_marks_the_error_line() {
             )
         )
     );
+    // The buttons follow the draft: nothing to apply or revert, then an edit and its way back.
+    h.frame(vec![]);
+    assert!(h.click("shader:apply").is_empty());
+    assert!(h.click("shader:revert").is_empty());
+    h.editor.tuning.shader.draft = format!("// mine\n{fixed}");
+    h.frame(vec![]);
+    h.editor.previewing = true;
+    h.frame(vec![]);
+    assert!(h.click("shader:apply").is_empty(), "not while playing");
+    h.editor.previewing = false;
+    h.frame(vec![]);
+    assert!(h.click("shader:revert").is_empty());
+    assert_eq!(h.editor.tuning.shader.draft, fixed);
     // Cancel: a running check stops (or finishes) and is never left behind.
     h.editor.run_command("shader.check").unwrap();
     h.editor.run_command("shader.cancel_check").unwrap();

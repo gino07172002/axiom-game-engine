@@ -4,11 +4,11 @@
 
 **Done:** Event Trace, Profiler, Build Game and Assets are Axiom UI panels (written by a subagent, merged as `45d380b`). Round 18 on that range: 1 P0 and 7 P1 fixed, the P2 to backlog (list in PLAN). New gaps G-89, G-100 to G-102.
 
-**Verification (debug):** `45d380b`: full gate 1591 passed / 0 failed / 9 ignored, fmt, clippy, B1-B3, fixture exit 0, `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261224-204156-100`). The round 18 fixes on top: fmt, workspace clippy and all `axiom-runtime` lib tests pass; the other crates and the smoke are repeated with the Axiom UI upgrade that follows. Mutations: 10, all caught. Assets, Profiler and Build compared with their egui pictures (offscreen).
+**Verification (debug):** `45d380b`: full gate 1591 passed / 0 failed / 9 ignored, fmt, clippy, B1-B3, fixture exit 0, `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261224-204156-100`). The round 18 fixes on top: fmt and workspace clippy pass. Of the `axiom-runtime` lib tests one failed in the first run (`inspector_draft_survives_a_refused_write_until_it_commits`: the editor was dirty after the write), then all passed in a repeat, and that test passed 9 more times on the same executable: cause unknown, the assertion now prints the status. The other crates and the smoke are repeated with the Axiom UI upgrade that follows. Mutations: 10, all caught. Assets, Profiler and Build compared with their egui pictures (offscreen).
 
 **Not verified:** the four panels in a live window; the toolbar keyboard in a live window; no performance measurement of the new panels.
 
-**Next:** Axiom UI `e67b0e9` (tag `v0.11.0-m11`: G-71 to G-88): upgrade, accept each gap, remove the workarounds; then the M4 dock. Line B+C still runs (VFX, Shader, UI Editor).
+**Next:** Axiom UI `e67b0e9` (tag `v0.11.0-m11`: G-71 to G-88): upgrade, accept each gap, remove the workarounds; then the M4 dock. Line B+C is merged in the commit after this one.
 
 ## 2026-12-24 — Claude (Opus 5.6) — Codex round 17 fixes (branch `engine-separation`, local only, never pushed)
 

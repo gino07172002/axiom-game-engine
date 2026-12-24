@@ -1,6 +1,7 @@
 mod asset_browser;
 mod assets;
 pub(crate) mod bars;
+mod canvas;
 mod chrome;
 mod commands;
 pub(crate) mod debug;
@@ -14,6 +15,7 @@ mod layout;
 mod options;
 pub(crate) mod panel;
 mod panels;
+mod parts;
 pub(crate) mod record;
 mod resource;
 mod rig;
@@ -50,6 +52,8 @@ use crate::world::WorldRuntime;
 mod asset_browser_tests;
 #[cfg(test)]
 mod asset_panel_tests;
+#[cfg(test)]
+mod canvas_tests;
 #[cfg(test)]
 mod chrome_tests;
 #[cfg(test)]
@@ -578,7 +582,7 @@ pub(crate) struct Editor {
     /// The panels Axiom UI draws, and the menu one of them opens over the window.
     pub(crate) panels: panel::Panels,
     pub(crate) panel_menu: Option<panel::PanelMenu>,
-    panel_pick: Option<(&'static str, usize)>,
+    panel_pick: Option<(&'static str, String)>,
     /// This process's video memory on the render adapter (host-supplied, every 2 s).
     pub(crate) vram: Option<crate::vram::VramReading>,
     /// Bridge requests accepted so far and the time since the last one (host-supplied).
@@ -634,6 +638,7 @@ pub(crate) struct Editor {
     scene_input: SceneInput,
     /// Inspector tween timeline: clip, playhead, selected key, scrub preview.
     tween_ui: timeline::TweenUi,
+    tween_strip: canvas::CanvasCell,
     /// Editor writes queued or running on the background writer (set by the host). While
     /// non-zero, `world` is the optimistic result of those writes and `rev` the last
     /// revision this editor adopted.
@@ -824,6 +829,7 @@ impl Editor {
             rects: Default::default(),
             scene_input: SceneInput::default(),
             tween_ui: Default::default(),
+            tween_strip: Default::default(),
             saving: 0,
             error_seq: (0, false),
             writes: Value::Null,

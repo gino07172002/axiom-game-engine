@@ -837,7 +837,8 @@ impl Editor {
             locked(&view.usages).release();
         }
         for menu in [FILTER_MENU, NEW_MENU, TILE_MENU] {
-            if let Some(at) = self.take_pick(menu) {
+            let at = self.take_pick(menu).and_then(|at| at.parse().ok());
+            if let Some(at) = at {
                 intents.extend(self.assets.picked(menu, at, ui.ctx()));
             }
         }
@@ -958,11 +959,11 @@ impl Editor {
                 items.into_iter().map(item).collect()
             }
         };
-        let item = |(n, (label, checked, disabled))| PanelItem {
+        let item = |(n, (label, checked, disabled)): (usize, _)| PanelItem {
             label,
             checked,
             disabled,
-            run: BarRun::Pick(menu, n),
+            run: BarRun::Pick(menu, n.to_string()),
         };
         items.into_iter().enumerate().map(item).collect()
     }

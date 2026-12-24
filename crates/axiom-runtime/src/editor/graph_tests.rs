@@ -1,6 +1,7 @@
 //! Graphs tab driven by real egui input on Axiom Town: states, transitions, node drags,
 //! typed condition / action forms, the rule table, validation, Play highlight and the
 //! Inspector ▸ Behavior dialogs. Every write is compared with the ACL an agent would send.
+use super::bars::drive::Driver;
 use super::graph::{Sel, View};
 use super::{Action, Editor};
 use crate::world::WorldRuntime;
@@ -113,6 +114,21 @@ impl Harness {
     fn click(&mut self, key: &str) -> Vec<Action> {
         let at = self.rect(key).center();
         self.click_at(at, PointerButton::Primary)
+    }
+    /// Clicks `label` in the menu a panel asked for.
+    fn pick(&mut self, label: &str) -> Vec<Action> {
+        let mut bars = Driver::new(&self.editor);
+        assert!(bars.open_panel_menu(&mut self.editor), "no menu");
+        bars.pick_open(&mut self.editor, label)
+    }
+    fn lumi_open(world: World) -> Self {
+        let mut h = Self::new(world);
+        h.editor
+            .run_command_with("graph.open", Some("lumi"))
+            .unwrap();
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h
     }
     /// Presses at `from`, moves by `delta` over `steps` frames (asserting nothing is written
     /// while held) and returns the release frame's actions.
@@ -263,7 +279,11 @@ fn graph_edits_through_egui_match_the_fsm_acl_verbs() {
     // Right-click a node: Set as initial state.
     let stroll = h.rect("graph:node:stroll").center();
     h.click_at(stroll, PointerButton::Secondary);
-    let actions = h.click("graph:menu:Set as initial state");
+    assert!(
+        h.pick("Set as initial state").is_empty(),
+        "written in a frame"
+    );
+    let actions = h.frame(vec![]);
     h.commit(actions, "fsm lumi initial stroll");
     // Select the transition by its label, Delete.
     h.click("graph:edge:6");
@@ -378,9 +398,13 @@ fn play_highlights_each_agents_current_state() {
     assert_eq!(live.iter().map(|n| *n as usize).sum::<usize>(), 1);
     // The Play preview overlay draws the same model read-only (no writes).
     let (editor, runtime) = (&mut h.editor, &h.runtime);
-    let _ = h.ctx.run(egui::RawInput::default(), |ctx| {
-        editor.play_graph_overlay(ctx, runtime)
-    });
+    for _ in 0..3 {
+        let _ = h.ctx.run(egui::RawInput::default(), |ctx| {
+            editor.play_graph_overlay(ctx, runtime)
+        });
+    }
+    let shown = h.editor.panels.rect("graph_overlay", "canvas").unwrap();
+    assert!(shown.width() >= 260.0 && shown.height() >= 120.0, "{shown}");
 }
 
 #[test]
@@ -751,4 +775,203 @@ fn remote_graph_open_refuses_to_commit_the_persons_draft() {
         .run_command_with("graph.open", Some("shopkeeper"))
         .unwrap();
     assert!(matches!(actions.as_slice(), [Action::Write { .. }]));
+}
+
+#[test]
+fn the_toolbar_switches_views_opens_and_creates_machines() {
+    let mut h = Harness::lumi_open(town());
+    h.click("graph:view:Rules");
+    assert_eq!(h.editor.graph.view, View::Rules);
+    h.frame(vec![]);
+    assert!(!h.editor.rects.contains_key("graph:canvas"));
+    assert!(!h.editor.rects.contains_key("graph:graph.add_state"));
+    h.click("graph:view:State machine");
+    h.frame(vec![]);
+    // Nothing is selected: Delete and Set initial do nothing and say why.
+    assert!(h.click("graph:graph.delete").is_empty());
+    let at = h.rect("graph:graph.delete").center();
+    // A press hides the tooltip of its control until the pointer comes back.
+    h.frame(vec![Event::PointerMoved(Pos2::ZERO)]);
+    h.frame(vec![Event::PointerMoved(at)]);
+    for _ in 0..60 {
+        h.frame(vec![]);
+    }
+    let why = h.editor.command_blocked("graph.delete").unwrap();
+    assert_eq!(h.editor.panels.tooltip("graph_bar").as_deref(), Some(why));
+    h.click("graph:machine");
+    assert!(h.pick("shopkeeper").is_empty());
+    assert_eq!(h.editor.graph.machine.as_deref(), Some("shopkeeper"));
+    h.frame(vec![]);
+    // A new one: the field takes the keys, Enter creates it.
+    h.click("graph:new");
+    h.click("graph:new:name");
+    h.frame(vec![Event::Text("guard".into())]);
+    let actions = h.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+    h.commit(actions, "fsm guard create");
+    assert_eq!(h.editor.graph.machine.as_deref(), Some("guard"));
+    assert!(!h.editor.rects.contains_key("graph:new:name"), "closed");
+    // An empty name creates nothing.
+    h.click("graph:new");
+    assert!(h.click("graph:new:create").is_empty());
+}
+
+#[test]
+fn context_menus_name_what_is_under_the_pointer() {
+    let mut h = Harness::lumi_open(town());
+    let right = PointerButton::Secondary;
+    // An empty place: a state there.
+    let at = h.rect("graph:canvas").min + vec2(500.0, 300.0);
+    h.click_at(at, right);
+    h.pick("Add state here");
+    let actions = h.frame(vec![]);
+    h.commit(
+        actions,
+        "fsm lumi state add state; fsm lumi node state 500,300",
+    );
+    // A transition: one place up.
+    let edge = h.rect("graph:edge:1").center();
+    h.click_at(edge, right);
+    h.pick("Raise priority");
+    let actions = h.frame(vec![]);
+    assert_eq!(h.editor.graph.selected, Some(Sel::Transition(0)));
+    h.commit(actions, "fsm lumi transition move 1 0");
+    // Rename: the state's name field has the keyboard.
+    let node = h.rect("graph:node:state").center();
+    h.click_at(node, right);
+    h.pick("Rename…");
+    h.frame(vec![]);
+    h.frame(vec![key(Key::A, Modifiers::COMMAND)]);
+    h.frame(vec![Event::Text("rest".into())]);
+    let actions = h.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+    h.commit(actions, "fsm lumi state rename state rest");
+    // A revision while a menu is open closes it: no entry is for another element.
+    let node = h.rect("graph:node:rest").center();
+    h.click_at(node, right);
+    let mut bars = Driver::new(&h.editor);
+    assert!(bars.open_panel_menu(&mut h.editor));
+    assert!(bars.check_panel_menu(&h.editor, &h.ctx));
+    let external = acl(&h.store.current().unwrap().1, "fsm lumi state add aaa");
+    h.editor.update(h.editor.rev + 1, external, false);
+    h.frame(vec![]);
+    bars.frame(&h.editor);
+    assert!(!bars.check_panel_menu(&h.editor, &h.ctx));
+}
+
+#[test]
+fn a_lost_drag_writes_nothing_and_an_idle_graph_is_not_drawn_again() {
+    let mut h = Harness::lumi_open(town());
+    let from = h.rect("graph:node:stroll").center();
+    let press = Harness::press(from, PointerButton::Primary, true);
+    h.frame(vec![Event::PointerMoved(from), press]);
+    h.frame(vec![Event::PointerMoved(from + vec2(90.0, 50.0))]);
+    let moved = h.rect("graph:node:stroll").center();
+    assert_eq!(moved, from + vec2(90.0, 50.0));
+    h.frame(vec![Event::WindowFocused(false)]);
+    h.frame(vec![]);
+    assert_eq!(h.rect("graph:node:stroll").center(), from, "back");
+    let up = Harness::press(from, PointerButton::Primary, false);
+    assert!(h.frame(vec![up]).is_empty());
+    // Pan with the middle button, also past the edge of the canvas.
+    let canvas = h.rect("graph:canvas");
+    let (a, b) = (
+        canvas.min + vec2(500.0, 300.0),
+        canvas.min - vec2(20.0, 0.0),
+    );
+    let middle = |at, down| Harness::press(at, PointerButton::Middle, down);
+    h.frame(vec![Event::PointerMoved(a), middle(a, true)]);
+    h.frame(vec![Event::PointerMoved(b)]);
+    assert!(h.frame(vec![middle(b, false)]).is_empty());
+    assert_eq!(h.rect("graph:canvas"), canvas);
+    let panned = h.editor.graph.canvas_view_for_test().pan;
+    assert_eq!(panned, b - a);
+    h.frame(vec![Event::PointerMoved(canvas.max + vec2(5.0, 5.0))]);
+    h.frame(vec![]);
+    h.editor.panels.mark_drawn();
+    let paints = h.editor.graph.paints_for_test();
+    for _ in 0..30 {
+        assert!(h.frame(vec![]).is_empty());
+    }
+    assert!(!h.editor.panels.stale("graph"));
+    assert!(!h.editor.panels.stale("graph_bar"));
+    assert_eq!(h.editor.graph.paints_for_test(), paints);
+}
+
+#[test]
+fn a_drag_ends_when_the_graph_is_hidden() {
+    let mut h = Harness::lumi_open(town());
+    let left = |at, down| Harness::press(at, PointerButton::Primary, down);
+    // A node, a link from its port, and the view.
+    for (key, right) in [
+        ("graph:node:stroll", 0.0),
+        ("graph:node:stroll", 0.5),
+        ("", 0.0),
+    ] {
+        let from = if key.is_empty() {
+            h.rect("graph:canvas").min + vec2(500.0, 300.0)
+        } else {
+            h.rect(key).center() + vec2(h.rect(key).width() * right, 0.0)
+        };
+        let (node, pan) = (
+            h.rect("graph:node:stroll"),
+            h.editor.graph.canvas_view_for_test().pan,
+        );
+        h.frame(vec![Event::PointerMoved(from), left(from, true)]);
+        h.frame(vec![Event::PointerMoved(from + vec2(9.0, 9.0))]);
+        for layout in ["Tall Inspector", "graph-test"] {
+            h.editor
+                .run_command_with("layout.load", Some(layout))
+                .unwrap();
+            assert!(h.frame(vec![]).is_empty());
+        }
+        let to = h.rect("graph:node:idle").center();
+        let mut actions = h.frame(vec![Event::PointerMoved(to)]);
+        actions.extend(h.frame(vec![left(to, false)]));
+        actions.extend(h.frame(vec![]));
+        assert!(actions.is_empty(), "{key} {right}");
+        let after = (
+            h.rect("graph:node:stroll"),
+            h.editor.graph.canvas_view_for_test().pan,
+        );
+        // The view may have moved by the 9 points before it was hidden, no more.
+        let moved = (after.0.min - node.min)
+            .length()
+            .max((after.1 - pan).length());
+        assert!(moved < 13.0, "{key} {right}: {moved}");
+        assert!(key.is_empty() || moved == 0.0, "{key} {right}: {moved}");
+    }
+}
+
+#[test]
+fn keys_for_the_name_field_are_no_shortcuts() {
+    let mut h = Harness::lumi_open(town());
+    h.editor.select(Some("npc/lumi".into()));
+    h.frame(vec![]);
+    h.click("graph:new");
+    h.click("graph:new:name");
+    let delete = || vec![key(Key::Delete, Modifiers::NONE)];
+    h.frame(vec![Event::Text("ab".into())]);
+    assert!(h.frame(delete()).is_empty());
+    assert!(h.frame(vec![Event::Cut]).is_empty());
+    // Without the field the same key is the editor's.
+    h.click("graph:new");
+    h.frame(vec![]);
+    assert!(!h.frame(delete()).is_empty());
+}
+
+#[test]
+fn a_problem_node_says_what_is_wrong() {
+    let mut world = town();
+    world.resources.get_mut("fsm.machines").unwrap()["machines"]["lumi"]["states"]["lonely"] =
+        json!({"action":{"kind":"stop"}});
+    let mut h = Harness::lumi_open(world);
+    let mut tip = |key: &str| {
+        let at = h.rect(key).center();
+        h.frame(vec![Event::PointerMoved(at)]);
+        for _ in 0..60 {
+            h.frame(vec![]);
+        }
+        h.editor.panels.tooltip("graph")
+    };
+    assert!(tip("graph:node:lonely").is_some_and(|t| t.contains("lonely")));
+    assert_eq!(tip("graph:node:idle"), None);
 }

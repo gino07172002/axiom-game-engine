@@ -308,10 +308,7 @@ impl Editor {
         if draft.dirty && draft.form_mode && loaded && !stale {
             let (escape, held) =
                 ui.input(|i| (i.key_pressed(egui::Key::Escape), i.pointer.any_down()));
-            let typing = ui
-                .ctx()
-                .memory(|m| m.focused())
-                .is_some_and(|f| egui::TextEdit::load_state(ui.ctx(), f).is_some());
+            let typing = super::panel::typing(ui.ctx());
             if escape && live && !esc_taken {
                 cancel = true;
                 let ctx = ui.ctx();
