@@ -138,6 +138,17 @@ impl Panels {
         }
     }
 
+    fn bar_height(&self, name: &str) -> f32 {
+        let panel = self.list.iter().find(|(n, _)| *n == name);
+        let height = panel.map_or(0.0, |(_, panel)| panel.height("bar"));
+        // One not laid out yet gets a line.
+        if height > 0.0 {
+            height.ceil()
+        } else {
+            32.0
+        }
+    }
+
     pub(crate) fn take_failure(&mut self) -> Option<anyhow::Error> {
         self.failure.take()
     }
@@ -218,6 +229,25 @@ impl Editor {
         if let Err(error) = result {
             self.panels.broken.push(name);
             self.problem(&error);
+        }
+    }
+
+    /// Shows the panel `name` across `ui`, as high as its control `bar`: the controls above or
+    /// below a part of the tab that is still egui's.
+    pub(super) fn show_bar(
+        &mut self,
+        ui: &mut Ui,
+        name: &'static str,
+        spec: impl FnOnce(f32) -> Spec,
+        frame: impl FnOnce(&mut Self, &mut Ui, &mut Panel) -> Result<()>,
+    ) {
+        let before = self.panels.bar_height(name);
+        let size = egui::vec2(ui.available_width(), before);
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        self.show_panel(&mut inside, name, spec, frame);
+        if self.panels.bar_height(name) != before {
+            ui.ctx().request_repaint();
         }
     }
 }

@@ -15,6 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering::Relaxed, Arc};
 use std::time::Duration;
 
+mod window;
+#[cfg(test)]
+mod window_tests;
+
 /// Watchdog: a debug build of a large pack copies a few hundred MB; ten minutes is far beyond it.
 pub(crate) const BUILD_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long shutdown waits for a cancelled build to remove its `*.partial-*` folder.
@@ -25,6 +29,8 @@ struct Dialog {
     out: String,
     title: String,
     force: bool,
+    /// The panel shows these values: it says from now on what is typed.
+    shown: bool,
 }
 
 struct Running {
@@ -163,6 +169,7 @@ impl Editor {
                 out: default_out(&title),
                 title,
                 force: false,
+                shown: false,
             });
         }
     }
@@ -373,161 +380,6 @@ impl Editor {
         };
         if let Err(e) = open_folder(path) {
             self.set_error(format!("{e:#}"));
-        }
-    }
-
-    /// The Build Game dialog (allocates only while open).
-    pub(super) fn build_window(&mut self, ctx: &egui::Context) {
-        let Some(mut dialog) = self.build.dialog.take() else {
-            return;
-        };
-        let pack = self
-            .build
-            .pack
-            .as_ref()
-            .map_or_else(String::new, |p| p.display().to_string());
-        let running = self.build.running.as_ref().map(|run| {
-            (
-                run.progress.done.load(Relaxed),
-                run.progress.total.load(Relaxed),
-                run.job.elapsed().as_secs_f32(),
-                run.progress.cancel.load(Relaxed),
-            )
-        });
-        let (mut build, mut cancel, mut close, mut open) = (false, false, false, false);
-        let mut rects = vec![];
-        egui::Window::new("Build Game")
-            .id(egui::Id::new("build_game"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 90.0])
-            .show(ctx, |ui| {
-                ui.set_width(440.0);
-                ui.label(egui::RichText::new(format!("Pack: {pack}")).color(MUTED));
-                ui.label(
-                    egui::RichText::new(
-                        "Builds from the pack folder on disk. Edits that exist only in the editor database are not included.",
-                    )
-                    .small()
-                    .color(WARNING),
-                );
-                ui.add_space(6.0);
-                ui.add_enabled_ui(running.is_none(), |ui| {
-                    egui::Grid::new("build_game_grid")
-                        .num_columns(2)
-                        .spacing([10.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label("Output folder");
-                            let r = ui.add(
-                                egui::TextEdit::singleline(&mut dialog.out).desired_width(300.0),
-                            );
-                            rects.push(("build:out", r.rect));
-                            ui.end_row();
-                            ui.label("Title");
-                            let r = ui.add(
-                                egui::TextEdit::singleline(&mut dialog.title)
-                                    .desired_width(300.0),
-                            );
-                            rects.push(("build:title", r.rect));
-                            ui.end_row();
-                            ui.label("");
-                            let r = ui
-                                .checkbox(&mut dialog.force, "Replace an existing build")
-                                .on_hover_text("Only a folder written by a previous build is replaced");
-                            rects.push(("build:force", r.rect));
-                            ui.end_row();
-                        });
-                });
-                ui.label(
-                    egui::RichText::new(
-                        "Relative paths are under the editor's working folder (dist/ is git-ignored).",
-                    )
-                    .small()
-                    .color(MUTED),
-                );
-                ui.add_space(6.0);
-                if let Some((done, total, seconds, stopping)) = running {
-                    let fraction = if total == 0 {
-                        0.0
-                    } else {
-                        done as f32 / total as f32
-                    };
-                    ui.add(
-                        egui::ProgressBar::new(fraction)
-                            .text(format!("{done}/{total} files · {seconds:.1} s")),
-                    );
-                    ui.horizontal(|ui| {
-                        let r = ui.add_enabled(!stopping, egui::Button::new("Cancel"));
-                        rects.push(("build:cancel", r.rect));
-                        cancel = r.clicked();
-                        if stopping {
-                            ui.label(egui::RichText::new("cancelling…").color(WARNING));
-                        }
-                    });
-                } else {
-                    if let Some(last) = &self.build.last {
-                        if last["ok"] == true {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Built {} · {} files · {:.1} MB · {:.1} s",
-                                    last["out"].as_str().unwrap_or(""),
-                                    last["files"],
-                                    last["bytes"].as_f64().unwrap_or(0.0) / 1048576.0,
-                                    last["elapsed_ms"].as_f64().unwrap_or(0.0) / 1000.0
-                                ))
-                                .color(SUCCESS),
-                            );
-                        } else {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Build {}: {}",
-                                    last["state"].as_str().unwrap_or("failed"),
-                                    last["error"].as_str().unwrap_or("")
-                                ))
-                                .color(WARNING),
-                            );
-                        }
-                        ui.add_space(4.0);
-                    }
-                    ui.horizontal(|ui| {
-                        let ok = !dialog.out.trim().is_empty() && !dialog.title.trim().is_empty();
-                        let r = ui.add_enabled(ok, egui::Button::new("Build"));
-                        rects.push(("build:build", r.rect));
-                        build = r.clicked();
-                        let r = ui.button("Close");
-                        rects.push(("build:close", r.rect));
-                        close = r.clicked();
-                        if self.build.built.is_some()
-                            && self.build.last.as_ref().is_some_and(|l| l["ok"] == true)
-                        {
-                            let r = ui.button("Open folder");
-                            rects.push(("build:open", r.rect));
-                            open = r.clicked();
-                        }
-                    });
-                }
-            });
-        for (key, rect) in rects {
-            self.rects.insert(key.into(), rect);
-        }
-        let (out, title, force) = (dialog.out.clone(), dialog.title.clone(), dialog.force);
-        if !close {
-            self.build.dialog = Some(dialog);
-        }
-        if cancel {
-            self.cancel_build();
-        }
-        if build {
-            if let Err(e) = self.start_build(&out, &title, force, None) {
-                self.set_error(format!("{e:#}"));
-            }
-        }
-        if open {
-            if let Some(path) = self.build.built.clone() {
-                if let Err(e) = open_folder(&path) {
-                    self.set_error(format!("{e:#}"));
-                }
-            }
         }
     }
 }
@@ -773,7 +625,7 @@ mod tests {
             dialog["out"].as_str().unwrap().starts_with("dist/"),
             "{dialog}"
         );
-        // Point the dialog at the temp folder (typing is ordinary egui text input).
+        // Point the dialog at the temp folder (typing has a test of its own).
         f.editor.build.dialog.as_mut().unwrap().out =
             f.base.join("out/dialog").to_string_lossy().into_owned();
         let ctx = egui::Context::default();
