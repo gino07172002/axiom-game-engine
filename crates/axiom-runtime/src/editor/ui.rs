@@ -3,24 +3,13 @@ use super::{theme, viewport, Action, Dock, Draft, Editor, Tool};
 use crate::world::WorldRuntime;
 use axiom_core::{merge_json, CoreEdit, Edit, Entity, Request, Transform, World};
 use egui::{Color32, Frame, Layout, Margin, RichText, ScrollArea, Ui};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::theme::BACKDROP;
 pub(super) use super::theme::{ACCENT, MUTED, SURFACE, WARNING};
 
 pub(super) fn caption(ui: &mut Ui, text: impl Into<String>) {
     ui.label(RichText::new(text.into()).size(11.0).color(MUTED));
-}
-
-/// One Proposals / History diff line (readable text); the hover shows the protocol path.
-fn diff_label(ui: &mut Ui, line: &str, path: &str, selectable: bool) -> egui::Response {
-    ui.label(RichText::new(line).monospace().small())
-        .on_hover_ui(|ui| {
-            if selectable {
-                ui.label("Click to select");
-            }
-            ui.label(RichText::new(path).monospace().small().color(MUTED));
-        })
 }
 
 pub(super) fn component_value(world: &World, entity: &Entity, component: &str) -> Option<Value> {
@@ -86,13 +75,20 @@ impl Editor {
             && !self.keys_captured(ctx)
         {
             // Every shortcut comes from the command registry (user overrides included).
-            let pressed = ctx.input(|i| match typed {
-                None => self.shortcut_commands(i),
-                Some(end) => {
-                    let mut before = i.clone();
-                    before.events.truncate(end);
-                    self.shortcut_commands(&before)
+            let ours = |events: &mut Vec<egui::Event>| {
+                let mut at = 0..;
+                events.retain(|_| {
+                    let at = at.next().unwrap_or_default();
+                    !typed.iter().any(|range| range.contains(&at))
+                });
+            };
+            let pressed = ctx.input(|i| {
+                if typed.is_empty() {
+                    return self.shortcut_commands(i);
                 }
+                let mut rest = i.clone();
+                ours(&mut rest.events);
+                self.shortcut_commands(&rest)
             });
             for id in pressed {
                 if self.command_blocked(id).is_none() {
@@ -101,7 +97,7 @@ impl Editor {
             }
             // egui-winit turns Ctrl+C / Ctrl+V into Copy / Paste events, not key presses.
             let mut events = ctx.input(|i| i.events.clone());
-            events.truncate(typed.unwrap_or(events.len()));
+            ours(&mut events);
             for event in events {
                 match event {
                     egui::Event::Copy if self.selected.is_some() => {
@@ -252,6 +248,11 @@ impl Editor {
         // One that no panel took: it was hidden meanwhile.
         self.panel_pick = None;
         for run in std::mem::take(&mut self.bar_runs) {
+            // One about the selection was picked for the one there was then.
+            if run.about_selection() && self.runs_about.is_some_and(|of| of != self.selection_key())
+            {
+                continue;
+            }
             // Nor one of a panel that this frame hid: it can be back in the next one.
             let shown = |panel| self.panels.shown_now(panel, ctx);
             if matches!(run, super::bars::BarRun::Pick(..)) && !self.menu_of.is_some_and(shown) {
@@ -259,6 +260,7 @@ impl Editor {
             }
             self.run_bar(run, &mut actions);
         }
+        self.runs_about = None;
         if let Some(menu) = &self.panel_menu {
             self.menu_of = Some(menu.panel);
         }
@@ -1230,299 +1232,6 @@ impl Editor {
         }
         self.bindings_cache = bindings_cache;
     }
-
-    /// Body of one of the former bottom-dock tabs.
-    fn dock_tab(&mut self, ui: &mut Ui, tab: Dock, actions: &mut Vec<Action>) {
-        let mut jump = None;
-        let mut declare: Option<String> = None;
-        // Proposals / History: `ghost.show` and `merge.open` arguments picked this frame.
-        let mut ghost_pick: Option<String> = None;
-        let mut merge_open: Option<String> = None;
-        let clean_draft = !self.dirty();
-        let mut rects: Vec<(String, egui::Rect)> = vec![];
-        // Resource / material / prefab drafts would be reset by the write; the object draft is not.
-        let asset_draft = self.dirty() && !self.draft.as_ref().is_some_and(Draft::dirty);
-        ScrollArea::vertical().id_salt("editor_dock_scroll").auto_shrink([false,false]).show(ui, |ui| match tab {
-            Dock::Hierarchy
-            | Dock::Scene
-            | Dock::Game
-            | Dock::Inspector
-            | Dock::World
-            | Dock::UiEditor
-            | Dock::Graphs
-            | Dock::Assets
-            | Dock::Console
-            | Dock::Profiler
-            | Dock::Trace
-            | Dock::InputMap
-            | Dock::Localization
-            | Dock::Animation
-            | Dock::Vfx => {}
-            Dock::Changes => {
-                if self.changes.is_empty() { caption(ui,"Preview an inspector draft or commit an edit to see stable change paths."); }
-                for change in &self.changes { ui.monospace(change); }
-            }
-            Dock::Proposals => {
-                if self.proposals.is_empty() {
-                    caption(ui, "No pending proposals. Agents queue edits with `axiom acl --propose …` or {\"op\":\"propose\"}.");
-                }
-                ui.columns(2, |cols| {
-                    for p in &self.proposals {
-                        let id = p["id"].as_i64().unwrap_or(0);
-                        let base = p["base_rev"].as_i64().unwrap_or(0);
-                        let note = p["note"].as_str().unwrap_or("").lines().next().unwrap_or("");
-                        let stale = if base != self.rev { "  · stale base" } else { "" };
-                        let text = format!("#{id}  rev {base}  {} change(s){stale}\n{}", p["diff"]["total_changes"], truncate(note, 48));
-                        let row = cols[0].selectable_label(self.proposal_focus == Some(id), RichText::new(text).monospace().small());
-                        rects.push((format!("proposal:{id}"), row.rect));
-                        if row.clicked() {
-                            // Focusing a proposal shows its ghosts in the Scene view.
-                            ghost_pick = Some(format!("proposal:{id}"));
-                        }
-                    }
-                    let Some(focus) = self.proposals.iter().position(|p| p["id"].as_i64() == self.proposal_focus) else { return };
-                    let p = &self.proposals[focus];
-                    let id = p["id"].as_i64().unwrap_or(0);
-                    let base = p["base_rev"].as_i64().unwrap_or(0);
-                    let mut merge = false;
-                    cols[1].horizontal(|ui| {
-                        let clean = clean_draft;
-                        if ui.add_enabled(clean && base == self.rev, egui::Button::new("Approve"))
-                            .on_hover_text("Apply against the proposal's base revision")
-                            .clicked() { actions.push(Action::ResolveProposal { id, approve: true, rebase: false, keep: None, expected_rev: None }); }
-                        if ui.add_enabled(clean, egui::Button::new("Rebase & approve"))
-                            .on_hover_text("Re-validate against the current revision, then apply")
-                            .clicked() { actions.push(Action::ResolveProposal { id, approve: true, rebase: true, keep: None, expected_rev: None }); }
-                        merge = base != self.rev;
-                        if ui.button(RichText::new("Reject").color(WARNING)).clicked() {
-                            actions.push(Action::ResolveProposal { id, approve: false, rebase: false, keep: None, expected_rev: None });
-                        }
-                        let showing = self.prefs.ghosts && self.ghost.source == Some(super::ghost::GhostSource::Proposal(id));
-                        let g = ui.selectable_label(showing, "Ghosts")
-                            .on_hover_text("Show where this proposal moves, adds and removes objects in the Scene view (preview only)");
-                        rects.push((format!("proposal:ghosts:{id}"), g.rect));
-                        if g.clicked() {
-                            ghost_pick = Some(if showing { "off".into() } else { format!("proposal:{id}") });
-                        }
-                    });
-                    if merge {
-                        cols[1].horizontal(|ui| {
-                            let r = ui.add_enabled(clean_draft, egui::Button::new("Merge…"))
-                                .on_hover_text("Pick, field by field, the proposal's or the current value where both changed; approve as one revision");
-                            rects.push((format!("proposal:merge:{id}"), r.rect));
-                            if r.clicked() {
-                                merge_open = Some(format!("proposal:{id}"));
-                            }
-                        });
-                        cols[1].label(RichText::new(format!("Base revision {base} is behind current {}: rebase replays the same edits on the latest world; Merge… lets you pick per field where both changed.", self.rev)).small().color(WARNING));
-                    }
-                    let lines = self.proposal_lines.get(focus).map_or(&[][..], Vec::as_slice);
-                    for (change, line) in p["diff"]["changes"].as_array().into_iter().flatten().zip(lines).filter(|(_, line)| !line.is_empty()) {
-                        let path = change["path"].as_str().unwrap_or("?");
-                        let target = super::entity_in_path(path, &self.world);
-                        let label = diff_label(&mut cols[1], line, path, target.is_some());
-                        if let Some(target) = target {
-                            if label.clicked() { jump = Some(target); }
-                        }
-                    }
-                    if p["diff"]["truncated"] == true { cols[1].label(RichText::new("… diff truncated to 64 changes").small().color(MUTED)); }
-                });
-            }
-            Dock::History => {
-                ui.columns(2, |cols| {
-                    cols[0].label(RichText::new("REVISIONS · newest first").small().color(MUTED));
-                    for row in &self.history {
-                        let rev = row["rev"].as_i64().unwrap_or(0);
-                        let current = rev == self.rev;
-                        let selected = self.history_diff.as_ref().is_some_and(|(r, _)| *r == rev);
-                        cols[0].horizontal(|ui| {
-                            let text = format!(
-                                "{}{rev:>4}  {:<14} {}",
-                                if current { "● " } else { "  " },
-                                truncate(row["reason"].as_str().unwrap_or(""), 14),
-                                row["created_at"].as_str().unwrap_or("").get(11..19).unwrap_or("")
-                            );
-                            // Who made it: an approved proposal, an agent, the person, or the
-                            // system (initialize / migrations / older databases).
-                            let (tag, color, tip) = match (row["proposal"].as_i64(), row["author"].as_str()) {
-                                (Some(p), by) => (format!("#{p}"), theme::PREFAB, format!("Approved proposal #{p} (approved by {})", by.unwrap_or("?"))),
-                                (None, Some("agent")) => ("AI".into(), theme::WARNING, "Committed by an agent (bridge, CLI or editor_command)".into()),
-                                (None, Some("human")) => ("You".into(), theme::SUCCESS, "Committed in the editor".into()),
-                                (None, _) => ("—".into(), MUTED, "No author recorded (initialize, migration or an older build)".into()),
-                            };
-                            // Fixed-width cell so the revision columns line up.
-                            let chip = ui
-                                .allocate_ui_with_layout(egui::vec2(46.0, 20.0), Layout::left_to_right(egui::Align::Center), |ui| {
-                                    ui.set_min_size(egui::vec2(46.0, 20.0));
-                                    theme::chip(ui, tag, color)
-                                })
-                                .inner
-                                .on_hover_text(tip);
-                            rects.push((format!("history:author:{rev}"), chip.rect));
-                            let row_label = ui.selectable_label(selected, RichText::new(text).monospace());
-                            rects.push((format!("history:{rev}"), row_label.rect));
-                            if row_label.clicked() && rev > 1 {
-                                actions.push(Action::LoadDiff { rev });
-                                // The Scene view shows what this revision moved.
-                                ghost_pick = Some(format!("rev:{rev}"));
-                            }
-                            if !current && ui.add_enabled(clean_draft, egui::Button::new("Restore").small())
-                                .on_hover_text(format!("Append a revision restoring {rev}; history is kept"))
-                                .clicked()
-                            {
-                                actions.push(Action::RestoreTo { rev });
-                            }
-                        });
-                    }
-                    match &self.history_diff {
-                        None => { cols[1].label(RichText::new("Select a revision to see its before → after changes.").small().color(MUTED)); }
-                        Some((rev, diff)) => {
-                            cols[1].label(RichText::new(format!("{} → {rev} · {} change(s)", rev - 1, diff["total_changes"])).small().color(MUTED));
-                            for (change, line) in diff["changes"].as_array().into_iter().flatten().zip(&self.history_lines).filter(|(_, line)| !line.is_empty()) {
-                                let path = change["path"].as_str().unwrap_or("?");
-                                let target = super::entity_in_path(path, &self.world);
-                                let label = diff_label(&mut cols[1], line, path, target.is_some());
-                                if let Some(id) = target {
-                                    if label.clicked() { jump = Some(id); }
-                                }
-                            }
-                            if diff["next_offset"].is_number() { cols[1].label(RichText::new("… more changes; use `axiom acl -e \"diff A B\"`").small().color(MUTED)); }
-                        }
-                    }
-                });
-            }
-            Dock::Scenarios => {
-                if self.scenarios.is_empty() {
-                    caption(ui, "No examples/*.scenario.json found in the working directory.");
-                }
-                if let Some(job) = &self.scenario_job {
-                    let (done, total) = job.progress();
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::ProgressBar::new(if total == 0 { 0.0 } else { done as f32 / total as f32 })
-                                .desired_width(220.0)
-                                .text(format!("{done} / {total} ticks · {:.1} s", job.elapsed().as_secs_f32())),
-                        );
-                        ui.label(RichText::new(&job.label).monospace().small());
-                        if ui.button("Cancel").on_hover_text("Stop the scenario at its next tick").clicked() {
-                            actions.push(Action::CancelScenario);
-                        }
-                    });
-                }
-                let running = self.scenario_job.is_some();
-                for path in &self.scenarios {
-                    let result = self.scenario_results.get(path);
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(!self.dirty() && !running, egui::Button::new("Run").small())
-                            .on_hover_text("Headless, deterministic run against the current revision")
-                            .clicked()
-                        {
-                            actions.push(Action::RunScenario { path: path.clone() });
-                        }
-                        let (badge, color) = match result.map(|r| r["ok"] == true) {
-                            Some(true) => ("PASS", Color32::from_rgb(120, 220, 140)),
-                            Some(false) => ("FAIL", WARNING),
-                            None => ("    ", MUTED),
-                        };
-                        ui.label(RichText::new(badge).monospace().strong().color(color));
-                        ui.label(RichText::new(path).monospace());
-                        if let Some(hash) = result.and_then(|r| r["state_hash"].as_str()) {
-                            ui.label(RichText::new(format!("ticks {} · hash {hash}", result.unwrap()["ticks"])).small().color(MUTED));
-                        }
-                    });
-                    if let Some(r) = result {
-                        ui.indent(path, |ui| {
-                            if r["ok"] == true {
-                                for a in r["assertions"].as_array().into_iter().flatten() {
-                                    let kind = a["assertion"]["kind"].as_str().unwrap_or("?");
-                                    let target = ["entity", "action", "name", "pointer", "id"].iter().find_map(|k| a["assertion"][*k].as_str()).unwrap_or("");
-                                    ui.label(RichText::new(format!("✓ {kind} {target} = {}", axiom_core::local::display_value(&a["actual"]))).small().monospace());
-                                }
-                            } else {
-                                ui.label(RichText::new(r["error"].as_str().unwrap_or("failed")).small().color(WARNING));
-                            }
-                        });
-                    }
-                }
-            }
-            Dock::Problems => {
-                ui.horizontal(|ui| {
-                    if ui.button("Verify world").clicked() { if let Err(e) = self.start_verify() { self.set_error(format!("{e:#}")); } }
-                    if !self.problems.is_empty() && ui.button("Clear").clicked() { self.problems.clear(); }
-                });
-                if self.problems.is_empty() { caption(ui,"No problems. Failed edits and verification errors appear here with their paths."); }
-                self.graph_problem_rows(ui);
-                for p in &self.problems {
-                    let path = p["path"].as_str().unwrap_or("");
-                    let target = super::entity_in_path(path, &self.world);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(p["code"].as_str().unwrap_or("error")).monospace().color(WARNING));
-                        let link = ui.add(egui::Label::new(RichText::new(path).monospace()).sense(egui::Sense::click()));
-                        if let Some(id) = &target {
-                            if link.on_hover_text(format!("Select {id}")).clicked() { jump = Some(id.clone()); }
-                        }
-                        let message = p["message"].as_str().unwrap_or("");
-                        ui.label(message);
-                        // Declare-on-use: an event typed into a field that behavior.program
-                        // does not declare yet (declared and applied with the Inspector draft).
-                        if let Some(name) = axiom_core::ops::undeclared_event(message) {
-                            let button = ui
-                                .add_enabled(self.saving == 0 && !asset_draft, egui::Button::new(RichText::new(format!("Declare event {name}")).color(ACCENT)))
-                                .on_hover_text("Adds it to behavior.program (ACL: event declare NAME); a waiting Inspector draft is applied with it");
-                            #[cfg(test)]
-                            self.rects.insert(format!("problem:declare:{name}"), button.rect);
-                            if button.clicked() { declare = Some(name.to_owned()); }
-                        }
-                    });
-                }
-            }
-            Dock::Agent => {
-                ui.horizontal(|ui| {
-                    if ui.button("Copy discovery").clicked() {
-                        ui.ctx().copy_text(r#"{"op":"discover","topic":"editor"}"#.to_owned());
-                    }
-                    if ui.button("Copy scene query").clicked() {
-                        ui.ctx().copy_text(json!({"op":"scene_tree","query":{"scene":self.scene,"limit":32}}).to_string());
-                    }
-                    if ui.add_enabled(self.selected.is_some(), egui::Button::new("Copy selection context"))
-                        .on_hover_text("Compact text of every selected object (effective components) to paste into an AI conversation")
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(self.context_text());
-                        self.status = format!("Copied context for {} object(s)", self.selection().len());
-                    }
-                    if let Some(request) = &self.last_request {
-                        if ui.button("Copy last request").clicked() {
-                            ui.ctx().copy_text(serde_json::to_string_pretty(request).unwrap());
-                        }
-                    }
-                });
-                caption(ui,"Stable IDs · expected revision · local diffs · durable execute receipts");
-                if let Some((request, response)) = self.last_bytes {
-                    caption(ui, format!("Last request {request} B → response {response} B (bytes, not tokens)"));
-                }
-                if self.selected.is_some() {
-                    ui.label(RichText::new(self.context_text()).monospace().small());
-                }
-            }
-        });
-        if let Some(id) = jump {
-            self.try_select(Some(id));
-            self.frame_selection = true;
-        }
-        if let Some(name) = declare {
-            actions.extend(self.declare_event(&name));
-        }
-        self.rects.extend(rects);
-        for (id, arg) in [("ghost.show", ghost_pick), ("merge.open", merge_open)] {
-            if let Some(arg) = arg {
-                match self.run_command_with(id, Some(&arg)) {
-                    Ok(more) => actions.extend(more),
-                    Err(e) => self.set_error(format!("{e:#}")),
-                }
-            }
-        }
-    }
 }
 
 /// Draws the editor's panels as dock tabs for one frame.
@@ -1621,7 +1330,7 @@ impl egui_dock::TabViewer for TabHost<'_> {
             Dock::Localization => editor.localization_tab(ui, actions),
             Dock::Animation => editor.animation_tab(ui, self.runtime, actions),
             Dock::Vfx => editor.vfx_tab(ui, actions),
-            other => editor.dock_tab(ui, other, actions),
+            other => editor.list_tab(ui, other, actions),
         }
     }
     /// Scene and Game are composited by the renderer at the tab's rectangle on the main

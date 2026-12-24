@@ -5,6 +5,7 @@ mod canvas;
 mod chrome;
 mod commands;
 pub(crate) mod debug;
+mod dock_lists;
 mod form;
 pub(crate) mod game;
 mod graph;
@@ -63,6 +64,8 @@ mod coedit_tests;
 mod debug_panel_tests;
 #[cfg(test)]
 mod debug_tests;
+#[cfg(test)]
+mod dock_lists_tests;
 #[cfg(test)]
 mod dock_tests;
 #[cfg(test)]
@@ -556,6 +559,7 @@ pub(crate) struct Editor {
     collapsed: BTreeSet<String>,
     new_scene: String,
     hierarchy: hierarchy_panel::View,
+    lists: dock_lists::Lists,
     /// Dock panels (tabs, splits, floating windows) and their persisted layout.
     layout: layout::Layout,
     /// The Scene tab was drawn this frame (else the editor view is not rendered).
@@ -581,6 +585,8 @@ pub(crate) struct Editor {
     pub(crate) gpu_alloc: Option<u64>,
     /// What the bars gave since the last frame (`bars::Bars`), run at the end of the next one.
     pub(crate) bar_runs: Vec<bars::BarRun>,
+    /// The selection when the first of `bar_runs` was picked ([`Editor::queue_runs`]).
+    runs_about: Option<u64>,
     /// The panels Axiom UI draws, and the menu one of them opens over the window.
     pub(crate) panels: panel::Panels,
     pub(crate) panel_menu: Option<panel::PanelMenu>,
@@ -780,6 +786,7 @@ impl Editor {
             collapsed: BTreeSet::new(),
             new_scene: String::new(),
             hierarchy: Default::default(),
+            lists: Default::default(),
             layout: Default::default(),
             scene_visible: true,
             status: "Ready".into(),
@@ -797,6 +804,7 @@ impl Editor {
             frame_stats: Default::default(),
             gpu_alloc: None,
             bar_runs: Vec::new(),
+            runs_about: None,
             panels: Default::default(),
             panel_menu: None,
             menu_of: None,
@@ -885,6 +893,20 @@ impl Editor {
             editor.select(selected);
         }
         editor
+    }
+
+    fn selection_key(&self) -> u64 {
+        canvas::Key::default()
+            .add((&self.selected, &self.extra))
+            .finish()
+    }
+
+    /// Runs what was picked in the bars and their menus at the end of the next frame.
+    pub(crate) fn queue_runs(&mut self, runs: Vec<bars::BarRun>) {
+        if !runs.is_empty() && self.runs_about.is_none() {
+            self.runs_about = Some(self.selection_key());
+        }
+        self.bar_runs = runs;
     }
 
     pub fn update(&mut self, rev: i64, world: impl Into<std::sync::Arc<World>>, local: bool) {

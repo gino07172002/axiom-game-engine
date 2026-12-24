@@ -313,10 +313,15 @@ impl Editor {
             key.add(format!("{:?} {clips:?} {bindings:?}", self.selected));
             let hash = key.finish();
             if state.content.is_some_and(|(_, old)| old != hash) {
-                // Its track and its number may be those of another key now.
+                // Its track and its number may be those of another key now, also of one that is
+                // only pressed yet.
                 state.drag = None;
+                self.tween_strip.get().cancel();
             }
             state.content = Some((version, hash));
+        }
+        if let Some(clip) = state.next.take() {
+            state.show(clip);
         }
         panel.about(state.subject());
         panel.begin(ui)?;
@@ -453,8 +458,9 @@ impl Editor {
             }
         })?;
         panel.drew(state.subject());
-        if let Some(clip) = next {
-            state.show(clip);
+        if next.is_some() {
+            // In the next frame: the commands of this one are run by the caller.
+            state.next = next;
             ui.ctx().request_repaint();
         }
         #[cfg(test)]

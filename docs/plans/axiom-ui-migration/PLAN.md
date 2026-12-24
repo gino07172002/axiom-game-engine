@@ -502,3 +502,14 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
   - 與 egui 版不同:選單項目沒有圖示;停用的項目不說明原因(G-77);選單與列不能用鍵盤操作(G-88);場景的建立與刪除確認在面板裡,不是跳出視窗。
   - 仍經由 egui:拖曳的內容(Scene 與 Inspector 還要接收)。
   - 圖:`target/ui-m3/hnew-hierarchy.png`。沒有在真正的視窗裡用滑鼠試過,也沒有量效能。
+- **Codex 第 20 輪**(`2eb1f20..ac9890f`,3 P0、7 P1、1 P2):修 2 條 P0 與全部 P1。
+  - 不改(P0 之一):選單上按住一項、移到另一項放開,執行放開的那一項。這是作業系統選單的一般行為,也是 Axiom UI 選單的設計;刪除可以復原。
+  - 選單或工具列排隊的 `edit.*`／`object.*` 命令,選取在執行前變了就作廢(`Editor::queue_runs`)。補間:同一批事件中先按 Record key 再點另一個片段的分頁,key 記進原片段;還沒開始拖的 key 在片段被改掉時也放掉。
+  - 按鈕要按下時、畫面上、現在三者的對象都相同才算;與選取無關的按鈕(場景篩選等)不受影響(`Panel::take_late`)。
+  - 清單的每次點選有自己的位置,按下與放開要在列的同一部分(`rows::Click`)。拖放以左鍵放開的那個事件的位置為準。同一批事件中離開文字欄之後的快捷鍵屬於編輯器。同一批內的兩次點擊也會扣掉按太久的那一次。
+  - P2:只在要捲動時才找選取的列;工具列提示字串每幀重做留在 backlog。
+  - 變異測試 12 個,全部被抓到(其中 1 個補了測試後)。
+- **M9 的六個清單分頁:Changes、Proposals、History、Scenarios、Problems、AI/Protocol**(完成,2026-12-24)。`editor/dock_lists.rs`,共用 `Rows`;`rows::Cell::Button` 是列尾的按鈕。內容沒變就不重建也不重畫。
+  - 與 egui 版不同:每筆一行,放不下的截斷,完整內容在提示裡(egui 版會折行);History 的 Restore、Scenarios 的 Run 在列尾;多一欄時間。
+  - 圖:`target/ui-m3/l-history.png`、`l-proposals.png`、`l-problems.png`、`l-scenarios.png`、`l-agent.png`。
+  - 剩下還是 egui 的分頁:Inspector、World、Localization、Input Map、VFX/Shader/UI Editor 的欄位部分、Scene 與 Game 的工具列;加上對話框(options、commands 的視窗、merge、Build 的外框)與 dock 本身。

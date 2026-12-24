@@ -58,6 +58,8 @@ struct Press {
     from: Pos2,
     /// Where the pointer was last, once this is a drag.
     dragged: Option<Pos2>,
+    /// When it was first seen held.
+    since: Option<f64>,
 }
 
 /// The part of a content a canvas shows: `canvas point = pan + content point * zoom`.
@@ -130,7 +132,8 @@ pub(crate) struct Canvas {
     gestures: Vec<Gesture>,
     press: Option<Press>,
     last_click: Option<(f64, Pos2)>,
-    /// When the button that is or was last held was first seen held.
+    /// When the button of the oldest click not taken yet was first seen held, if it was held
+    /// when the gestures were last taken.
     since: Option<f64>,
     /// Where the pointer was last seen.
     pub pointer: Pos2,
@@ -168,7 +171,10 @@ impl Canvas {
             self.cancel();
         }
         let mut gestures = std::mem::take(&mut self.gestures);
-        let long = now - *self.since.get_or_insert(now) > LONGEST_CLICK;
+        if let Some(press) = &mut self.press {
+            press.since.get_or_insert(now);
+        }
+        let long = (self.since.take()).is_some_and(|since| now - since > LONGEST_CLICK);
         if long && matches!(gestures.first(), Some(Gesture::Click { .. })) {
             // As in egui: held that long it is no click.
             gestures.remove(0);
@@ -190,7 +196,8 @@ impl Canvas {
         gestures
     }
 
-    fn cancel(&mut self) {
+    /// The held button goes on without effect.
+    pub(crate) fn cancel(&mut self) {
         if self.press.take().is_some_and(|p| p.dragged.is_some()) {
             self.gestures.push(Gesture::Cancel);
         }
@@ -245,11 +252,11 @@ impl Canvas {
                 if !self.inert && self.press.as_ref().is_none_or(|p| p.button == button) =>
             {
                 self.cancel();
-                self.since = None;
                 self.press = Some(Press {
                     button,
                     from: at,
                     dragged: None,
+                    since: None,
                 });
                 return Some(true);
             }
@@ -271,6 +278,7 @@ impl Canvas {
                 // The release can be the first news of a move.
                 self.pointer("pointermove", button, at, over);
                 let press = self.press.take()?;
+                self.since = self.since.or(press.since);
                 if press.dragged.is_some() {
                     self.gestures.push(Gesture::DragEnd { button, at });
                 } else if over {
@@ -627,6 +635,19 @@ mod tests {
             double: false,
         };
         assert_eq!(c.take(3.1, false), [click]);
+        // Also when the next click is over before anyone asked.
+        for (held, clicks) in [(2.0, 1), (0.2, 2)] {
+            let mut c = Canvas::default();
+            send(&mut c, "pointerdown", 10.0);
+            assert_eq!(c.take(1.0, true), []);
+            for kind in ["pointerup", "pointerdown", "pointerup"] {
+                send(&mut c, kind, 10.0);
+            }
+            let got = c.take(1.0 + held, false);
+            assert_eq!(got.len(), clicks);
+            let double = matches!(got.last(), Some(Gesture::Click { double: true, .. }));
+            assert_eq!(double, clicks == 2);
+        }
     }
 
     #[test]

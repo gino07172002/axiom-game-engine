@@ -441,10 +441,10 @@ impl Editor {
     pub(super) fn vfx_list(&mut self, ui: &mut Ui, model: &Model) {
         self.show_panel(ui, "vfx_list", list_spec, |e, ui, panel| {
             panel.begin(ui)?;
-            let clicked = panel.rows().clicks().rfind(|(_, b)| *b == LEFT);
+            let clicked = panel.rows().clicks().rfind(|c| c.button == LEFT);
             let id_of = |id: &str| Key::default().add(id).finish();
             let mut emitters = model.emitters.iter();
-            let picked = clicked.and_then(|(row, _)| emitters.find(|e| id_of(&e.id) == row));
+            let picked = clicked.and_then(|c| emitters.find(|e| id_of(&e.id) == c.id));
             let vfx = &mut e.tuning.vfx;
             if let Some(emitter) = picked.filter(|e| vfx.selected.as_ref() != Some(&e.id)) {
                 vfx.choose(&emitter.id);

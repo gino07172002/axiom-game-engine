@@ -64,6 +64,17 @@ const TOOLS: [Tool; 5] = [
     tool!("frame", Frame, "edit.frame"),
 ];
 
+/// The controls that are not about the selection.
+const LISTS: [&str; 7] = [
+    "add",
+    "more",
+    "filter",
+    "renamed",
+    "create_scene",
+    "delete_scene",
+    "cancel",
+];
+
 /// The Object menu's create commands.
 const CREATE: [(&str, &str); 11] = [
     ("object.empty", "Empty object"),
@@ -85,6 +96,15 @@ enum Ask {
     NewScene,
     /// Deletes this scene after another click.
     DeleteScene(String),
+}
+
+/// What a click on a row is on.
+#[derive(PartialEq)]
+enum Part {
+    Fold,
+    Name,
+    Eye,
+    Lock,
 }
 
 struct Line {
@@ -232,7 +252,7 @@ impl Editor {
         self.hierarchy_lines();
         // The first layout has not said how high the list is yet.
         let reveal = self.scroll_selection && panel.height("rows") >= ROW;
-        let chosen = self.hierarchy_line_of(self.selected.as_deref());
+        let chosen = (reveal).then(|| self.hierarchy_line_of(self.selected.as_deref()));
         if self.renaming.as_ref().is_some_and(|r| {
             // The filter leaves it out: there is no row to type in.
             self.hierarchy_line_of(Some(&r.id)).is_none()
@@ -242,8 +262,7 @@ impl Editor {
         let mut shown = true;
         panel.end(ui, Some("rows"), |panel| {
             self.write_hierarchy(panel, room);
-            let to = chosen.filter(|_| reveal);
-            shown = self.write_objects(panel, to, mark);
+            shown = self.write_objects(panel, chosen.flatten(), mark);
         })?;
         panel.drew(subject(self));
         if reveal {
@@ -297,7 +316,10 @@ impl Editor {
         if let Some(typed) = parts::typed(panel, ["scene", "scene_shown"]) {
             typed.clone_into(&mut self.new_scene);
         }
-        for action in panel.take() {
+        // What is not about the selection goes on when that changed.
+        let mut given = panel.take_late(&LISTS);
+        given.extend(panel.take());
+        for action in given {
             match action.name.as_str() {
                 "add" => self.hierarchy_menu(ui, panel, ADD_MENU),
                 "more" => self.hierarchy_menu(ui, panel, MORE_MENU),
@@ -386,7 +408,6 @@ impl Editor {
             // Also when the panel was hidden with a button down.
             rows.release();
         }
-        let (x, right) = (rows.clicked_x, rows.clicked_right);
         let clicks: Vec<_> = rows.clicks().collect();
         let dragged = rows.drags().next_back();
         std::mem::drop(rows);
@@ -398,31 +419,41 @@ impl Editor {
         if let Some((id, _)) = dragged.and_then(|row| self.hierarchy_object(row)) {
             egui::DragAndDrop::set_payload(ui.ctx(), id);
         }
-        for (row, button) in clicks {
-            let Some((id, line)) = self.hierarchy_object(row) else {
+        for click in clicks {
+            let Some((id, line)) = self.hierarchy_object(click.id) else {
                 continue;
             };
             let from = arrow(line.depth);
-            let fold = line.branch && (from - 3.0..from + ARROW + 4.0).contains(&x);
             let lock = EDGE + TOOL + GAP * 0.5;
-            match button {
-                PointerButton::Right => {
+            let part = click.part(|x, right| {
+                if right < lock {
+                    Part::Lock
+                } else if right < lock + TOOL + GAP {
+                    Part::Eye
+                } else if line.branch && (from - 3.0..from + ARROW + 4.0).contains(&x) {
+                    Part::Fold
+                } else {
+                    Part::Name
+                }
+            });
+            match (click.button, part) {
+                (PointerButton::Right, _) => {
                     let selected = self.selected.as_deref() == Some(&*id);
                     if !selected && !self.extra.contains(&id) {
                         self.click_select(Some(id), egui::Modifiers::NONE);
                     }
                     self.hierarchy_menu(ui, panel, ROW_MENU);
                 }
-                PointerButton::Left if right < lock => self.set_view_flag(&[id], true),
-                PointerButton::Left if right < lock + TOOL + GAP => {
-                    self.set_view_flag(&[id], false);
-                }
-                PointerButton::Left if fold => {
+                (PointerButton::Left, Some(Part::Lock)) => self.set_view_flag(&[id], true),
+                (PointerButton::Left, Some(Part::Eye)) => self.set_view_flag(&[id], false),
+                (PointerButton::Left, Some(Part::Fold)) => {
                     if !self.collapsed.remove(&id) {
                         self.collapsed.insert(id);
                     }
                 }
-                PointerButton::Left => self.click_select(Some(id), ui.input(|i| i.modifiers)),
+                (PointerButton::Left, Some(Part::Name)) => {
+                    self.click_select(Some(id), ui.input(|i| i.modifiers));
+                }
                 _ => {}
             }
         }
@@ -437,7 +468,20 @@ impl Editor {
     ) -> Option<(Option<u64>, Drop)> {
         let ctx = ui.ctx();
         let dragged = egui::DragAndDrop::payload::<String>(ctx)?;
-        let at = ctx.pointer_latest_pos().filter(|at| panel.owns(ctx, *at))?;
+        // The left button's release drops it, where that was.
+        let up = ctx.input(|i| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            })
+        });
+        let at = up.or_else(|| ctx.pointer_latest_pos());
+        let at = at.filter(|at| panel.owns(ctx, *at))?;
         let (target, drop) = if panel.rect("count").is_some_and(|r| r.contains(at)) {
             (None, Drop::Into)
         } else {
@@ -451,7 +495,7 @@ impl Editor {
             };
             (Some(row), drop)
         };
-        if !ctx.input(|i| i.pointer.any_released()) {
+        if up.is_none() {
             let own = target == Some(id_of(&dragged));
             return (!own).then_some((target, drop));
         }

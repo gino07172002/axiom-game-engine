@@ -653,7 +653,8 @@ fn the_panel_is_drawn_and_shown() {
         // Hidden: its texture is let go; shown again: drawn anew.
         h.editor.run_command("window.history").unwrap();
         h.frame();
-        assert_eq!(h.editor.panels.render(&device, &queue, &mut egui), 0);
+        h.editor.panels.render(&device, &queue, &mut egui);
+        assert!(!h.editor.panels.has_texture("console"));
         h.editor.run_command("window.console").unwrap();
         h.frame();
         assert!(h.editor.panels.render(&device, &queue, &mut egui) > 0);

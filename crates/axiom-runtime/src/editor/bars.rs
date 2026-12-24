@@ -39,6 +39,17 @@ pub(crate) enum BarRun {
     Pick(&'static str, String),
 }
 
+impl BarRun {
+    /// It acts on the objects that are selected.
+    pub(super) fn about_selection(&self) -> bool {
+        let (Self::Invoke(id) | Self::Command(id, _)) = self else {
+            return false;
+        };
+        (id.starts_with("edit.") || id.starts_with("object."))
+            && !matches!(*id, "edit.undo" | "edit.redo")
+    }
+}
+
 /// Who gets a pointer event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Route {

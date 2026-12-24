@@ -1226,7 +1226,7 @@ impl App {
                 let down = *state == ElementState::Pressed;
                 let mut runs = std::mem::take(&mut editor.bar_runs);
                 let route = bars.button(button, down, [x, y], editor, &mut runs);
-                editor.bar_runs = runs;
+                editor.queue_runs(runs);
                 route
             }
             WindowEvent::MouseWheel { .. } if bars.wheel(x, y) => Ok(Route::Take),
@@ -1252,7 +1252,7 @@ impl App {
                 };
                 let mut runs = std::mem::take(&mut editor.bar_runs);
                 let took = bars.key(key, self.modifiers.shift_key(), editor, &mut runs);
-                editor.bar_runs = runs;
+                editor.queue_runs(runs);
                 took.map(|took| if took { Route::Take } else { Route::Pass })
             }
             _ => Ok(Route::Pass),

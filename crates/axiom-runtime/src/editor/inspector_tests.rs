@@ -970,3 +970,39 @@ fn a_tween_menu_is_for_the_object_and_the_clip_it_was_opened_on() {
         }
     }
 }
+
+#[test]
+fn a_key_is_recorded_into_the_clip_its_button_was_clicked_for() {
+    let (start, mut h) = two_clips();
+    h.editor.tween_ui.time = 0.3;
+    h.frame(vec![]);
+    let record = h.rect("tween:record_key").center();
+    let tab = h.rect("tween:clip:open").center();
+    let mut actions = h.frame(vec![
+        Event::PointerMoved(record),
+        press(record, true),
+        press(record, false),
+        Event::PointerMoved(tab),
+        press(tab, true),
+        press(tab, false),
+    ]);
+    actions.extend(h.frame(vec![]));
+    assert_eq!(h.editor.tween_ui.clip.as_deref(), Some("open"));
+    h.commit(actions);
+    assert_same(&h, &start, "tween door key close 0 add 0.3");
+}
+
+#[test]
+fn a_key_pressed_before_a_revision_of_its_clip_is_not_dragged() {
+    let (start, mut h) = two_clips();
+    let from = h.rect("tween:key:0:1").center();
+    h.frame(vec![Event::PointerMoved(from), press(from, true)]);
+    let world = acl(&start, "tween door key close 0 add 0.01");
+    h.editor.update(2, world, true);
+    h.frame(vec![]);
+    h.frame(vec![Event::PointerMoved(from - vec2(40.0, 0.0))]);
+    let to = from - vec2(60.0, 0.0);
+    let mut actions = h.frame(vec![Event::PointerMoved(to)]);
+    actions.extend(h.frame(vec![press(to, false)]));
+    assert!(actions.is_empty(), "{} writes", actions.len());
+}

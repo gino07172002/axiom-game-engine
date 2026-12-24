@@ -1,12 +1,22 @@
 # WORKLOG
 
+## 2026-12-24 — Claude (Opus 5.6) — Codex round 20 fixes; six list tabs in Axiom UI (branch `engine-separation`, local only, never pushed)
+
+**Done:** round 20 (3 P0, 7 P1, 1 P2): 2 P0 and all P1 fixed, one P0 declined with its reason in PLAN. Changes, Proposals, History, Scenarios, Problems and AI / Protocol are Axiom UI panels (`editor/dock_lists.rs`). New gap G-91.
+
+**Verification (debug):** `axiom-runtime` lib tests 707 passed / 0 failed / 8 ignored in four parts; workspace clippy and fmt pass; 12 mutations, all caught. The full gate and the smoke of this commit: next entry.
+
+**Not verified:** a live window (real mouse, keyboard, input method); performance of the new panels; the long smokes since `37f52c4`.
+
+**Next:** Codex round 21. Then Localization and Input Map; the Inspector waits for the Axiom UI upgrade (G-90, G-75).
+
 ## 2026-12-24 — Claude (Opus 5.6) — Line B+C merged, Codex round 19 fixes, Hierarchy in Axiom UI (branch `engine-separation`, local only, never pushed)
 
 **Done:** Graphs, Animation, tween timeline, VFX, Shader and UI Editor bars merged (`1fe4e12`). Round 19 on that range (1 P0, 8 P1) fixed; list in PLAN. The Hierarchy is an Axiom UI panel (first step of M5). For panel authors: a panel whose buttons act on a selection calls `Panel::about` before `begin` and `Panel::drew` after `end`.
 
 **Blocked:** the upgrade to Axiom UI `4f198e6` (`v0.11.0-m11b`): bound `visible`, `w`, `h` or `text` changed by `set_state` no longer lead to a new layout (G-90, row R1 in GAPS); 12 tests fail. The engine stays at `c2595a0`.
 
-**Verification (debug):** in the commit after this one.
+**Verification (debug):** `ac9890f`: 1633 passed / 0 failed / 9 ignored, fmt, clippy, B1-B3, fixture exit 0, `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261224-234240-448`). 21 mutations of the round 19 fixes, see PLAN. `2eb1f20` before it: 1615 passed, 1 failed (`agent_timeout_is_a_failed_task_and_never_a_zero_token_success`, a limit of 10 s of real time while three builds ran; alone it passes three times in 1.6 s).
 
 **Not verified:** all of the new panels in a live window (real mouse, keyboard, input method); performance of the new panels; the long smokes (combat, duet, m2, effects) since `37f52c4`.
 

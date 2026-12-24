@@ -707,3 +707,152 @@ fn a_command_that_does_not_fit_the_toolbar_is_in_the_menu() {
         "{counts:?}"
     );
 }
+
+#[test]
+fn a_command_picked_for_one_selection_does_not_run_on_another() {
+    use super::bars::BarRun;
+    for (id, other, writes) in [
+        ("edit.delete", false, 1),
+        ("edit.delete", true, 0),
+        ("play.start", true, 1),
+    ] {
+        let mut h = Harness::new(lab());
+        h.editor.select(Some("stage/crate".into()));
+        h.frame(vec![]);
+        h.editor.queue_runs(vec![BarRun::Command(id, None)]);
+        if other {
+            h.editor.select(Some("stage/beacon".into()));
+        }
+        assert_eq!(h.frame(vec![]).len(), writes, "{id} {other}");
+    }
+}
+
+#[test]
+fn a_press_counts_only_while_the_picture_is_of_the_same_selection() {
+    let left = PointerButton::Primary;
+    let mut h = Harness::new(lab());
+    h.editor.select(Some("stage/crate".into()));
+    h.frame(vec![]);
+    let delete = h.rect("hierarchy:edit.delete").center();
+    h.frame(vec![Event::PointerMoved(delete), press(delete, left, true)]);
+    h.editor.select(Some("stage/beacon".into()));
+    h.frame(vec![]);
+    h.editor.select(Some("stage/crate".into()));
+    assert!(h.frame(vec![press(delete, left, false)]).is_empty());
+    // The scene filter is not about the selection.
+    let filter = h.rect("hierarchy:filter").center();
+    h.frame(vec![Event::PointerMoved(filter), press(filter, left, true)]);
+    h.editor.select(Some("stage/beacon".into()));
+    h.frame(vec![press(filter, left, false)]);
+    assert!(h.editor.panel_menu.is_some());
+}
+
+#[test]
+fn each_click_of_a_frame_is_where_it_was() {
+    let left = PointerButton::Primary;
+    let mut h = Harness::new(lab());
+    h.frame(vec![]);
+    let eye = h.rect("eye:stage/crate").center();
+    let name = h.rect("label:stage/beacon").center();
+    let click = |at| {
+        [
+            Event::PointerMoved(at),
+            press(at, left, true),
+            press(at, left, false),
+        ]
+    };
+    h.frame([click(eye), click(name)].concat());
+    assert!(h
+        .editor
+        .prefs
+        .hidden
+        .values()
+        .any(|s| s.contains("stage/crate")));
+    assert_eq!(h.editor.selected.as_deref(), Some("stage/beacon"));
+    // Down on the eye and up on the padlock is neither.
+    let (eye, lock) = (h.rect("eye:stage/floor"), h.rect("lock:stage/floor"));
+    let between = eye.right_center() + (lock.left_center() - eye.right_center()) * 0.5;
+    let [on_eye, on_lock] = [-2.0, 2.0].map(|x| between + vec2(x, 0.0));
+    h.frame(vec![Event::PointerMoved(on_eye), press(on_eye, left, true)]);
+    h.frame(vec![Event::PointerMoved(on_lock)]);
+    h.frame(vec![press(on_lock, left, false)]);
+    let locked = h.editor.prefs.locked.values();
+    assert_eq!(locked.map(|s| s.len()).sum::<usize>(), 0);
+    assert!(!h
+        .editor
+        .prefs
+        .hidden
+        .values()
+        .any(|s| s.contains("stage/floor")));
+    assert_eq!(h.editor.selected.as_deref(), Some("stage/beacon"));
+}
+
+#[test]
+fn a_drop_is_where_the_left_button_came_up() {
+    let left = PointerButton::Primary;
+    let start = || {
+        let mut h = Harness::new(lab());
+        h.frame(vec![]);
+        let from = h.rect("label:stage/rack/cargo").center();
+        h.frame(vec![Event::PointerMoved(from), press(from, left, true)]);
+        h.frame(vec![Event::PointerMoved(from + vec2(0.0, 9.0))]);
+        h
+    };
+    let mut h = start();
+    let crate_row = h.rect("label:stage/crate").center();
+    let beacon = h.rect("label:stage/beacon").center();
+    let mut actions = h.frame(vec![
+        Event::PointerMoved(crate_row),
+        press(crate_row, left, false),
+        Event::PointerMoved(beacon),
+    ]);
+    actions.extend(h.frame(vec![]));
+    assert!(matches!(
+        edits(&actions).as_slice(),
+        [Edit::Core(CoreEdit::Reparent { parent: Some(p), .. })] if p == "stage/crate"
+    ));
+    // The other button does not finish it.
+    let mut h = start();
+    let right = PointerButton::Secondary;
+    let mut actions = h.frame(vec![
+        Event::PointerMoved(beacon),
+        press(beacon, right, true),
+    ]);
+    actions.extend(h.frame(vec![press(beacon, right, false)]));
+    assert!(actions.is_empty(), "{} writes", actions.len());
+}
+
+#[test]
+fn a_shortcut_after_a_click_out_of_a_field_is_the_editors() {
+    let left = PointerButton::Primary;
+    let mut h = Harness::new(lab());
+    h.frame(vec![]);
+    let field = h.rect("hierarchy:search").center();
+    let row = h.rect("label:stage/crate").center();
+    let delete = Event::Key {
+        key: Key::Delete,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    h.editor.select(Some("stage/crate".into()));
+    h.frame(vec![]);
+    let field = [
+        Event::PointerMoved(field),
+        press(field, left, true),
+        press(field, left, false),
+    ];
+    let row = [
+        Event::PointerMoved(row),
+        press(row, left, true),
+        press(row, left, false),
+    ];
+    let events = [&field[..], &row[..], std::slice::from_ref(&delete)].concat();
+    assert_eq!(edits(&h.frame(events)).len(), 1);
+    let mut h = Harness::new(lab());
+    h.editor.select(Some("stage/crate".into()));
+    h.frame(vec![]);
+    let events = [&field[..], std::slice::from_ref(&delete)].concat();
+    assert!(h.frame(events).is_empty(), "the field has it");
+}

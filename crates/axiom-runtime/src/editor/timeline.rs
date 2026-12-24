@@ -38,6 +38,8 @@ pub(crate) struct TweenUi {
     pub play_on: String,
     /// The clip a menu of the timeline was opened for.
     pub(super) menu: Option<String>,
+    /// The clip whose tab was clicked after a command for the one shown.
+    pub(super) next: Option<String>,
     /// The world version and a hash of what the timeline shows of it.
     pub(super) content: Option<(u64, u64)>,
 }

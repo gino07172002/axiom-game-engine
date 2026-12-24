@@ -19,6 +19,7 @@ use axiom_ui::{
 };
 use egui::{Color32, Event, ImeEvent, Pos2, TextureId, Ui};
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -198,6 +199,8 @@ pub(crate) struct Panel {
     subject: u64,
     drawn: u64,
     aimed: u64,
+    /// Given for the picture of another subject.
+    late: Vec<ActionRef>,
     /// Buttons held that went down in the panel (left, right, middle).
     held: [bool; 3],
     hovered: bool,
@@ -265,32 +268,42 @@ impl Panels {
         }
     }
 
-    /// The event of this frame that presses a text field, if something was typed after it: that is
-    /// for the field, although it does not have the keyboard yet.
-    pub(super) fn typed_after_a_press(&self, ctx: &egui::Context) -> Option<usize> {
-        let presses = presses(ctx);
+    /// The events of this frame that are for a text field pressed in it, although it does not
+    /// have the keyboard yet: from that press to one elsewhere.
+    pub(super) fn typed_after_a_press(&self, ctx: &egui::Context) -> Vec<Range<usize>> {
         let now = ctx.cumulative_pass_nr();
-        let field = |at: &Pos2| {
-            let shown = |panel: &&Panel| panel.pass + 1 >= now && panel.owns(ctx, *at);
+        let field = |at: Pos2| {
+            let shown = |panel: &&Panel| panel.pass + 1 >= now && panel.owns(ctx, at);
             let mut panels = self.list.iter().map(|(_, panel)| panel);
             let hit = panels.find(shown).and_then(|panel| {
-                let [x, y] = panel.local(*at);
+                let [x, y] = panel.local(at);
                 panel.session.hit_test(1, x, y)
             });
             hit.is_some_and(|hit| matches!(&*hit.kind, "Input" | "NumberInput" | "TextArea"))
         };
-        let at = presses.iter().copied().find(field)?;
-        ctx.input(|i| {
-            let press = |e: &Event| matches!(e, Event::PointerButton { pos, pressed: true, .. } if *pos == at);
-            let first = i.events.iter().position(press)?;
-            let typed = |e: &Event| {
-                matches!(
-                    e,
-                    Event::Key { pressed: true, .. } | Event::Copy | Event::Cut | Event::Paste(_)
-                )
+        // Outside of the lock on the input: `owns` asks the context too.
+        let mut pressed: Vec<(usize, bool)> = ctx.input(|i| {
+            let events = i.events.iter().enumerate();
+            let press = |(at, e): (usize, &Event)| match e {
+                Event::PointerButton { pressed: true, .. } => Some((at, false)),
+                _ => None,
             };
-            i.events[first..].iter().any(typed).then_some(first)
-        })
+            events.filter_map(press).collect()
+        });
+        if pressed.is_empty() {
+            return vec![];
+        }
+        for (at, on_field) in &mut pressed {
+            let place = ctx.input(|i| match &i.events[*at] {
+                Event::PointerButton { pos, .. } => Some(*pos),
+                _ => None,
+            });
+            *on_field = place.is_some_and(field);
+        }
+        let end = ctx.input(|i| i.events.len());
+        let ends = pressed.iter().skip(1).map(|(at, _)| *at).chain([end]);
+        let ranges = pressed.iter().zip(ends).filter(|((_, on), _)| *on);
+        ranges.map(|((from, _), to)| *from..to).collect()
     }
 
     pub(super) fn bar_height(&self, name: &str) -> f32 {
@@ -516,6 +529,7 @@ impl Panel {
             subject: 0,
             drawn: 0,
             aimed: 0,
+            late: vec![],
             held: [false; 3],
             hovered: false,
             keys: false,
@@ -636,7 +650,15 @@ impl Panel {
 
     /// The commands the input gave.
     pub(crate) fn take(&mut self) -> Vec<ActionRef> {
+        self.late.clear();
         std::mem::take(&mut *self.given.borrow_mut())
+    }
+
+    /// Of the commands for the picture of another subject ([`Panel::about`]), the ones that
+    /// are not about it; asked before [`Panel::take`].
+    pub(crate) fn take_late(&mut self, names: &[&str]) -> Vec<ActionRef> {
+        self.late.retain(|a| names.contains(&a.name.as_str()));
+        std::mem::take(&mut self.late)
     }
 
     /// Takes the rest of `ui` for the panel and gives the session its input.
@@ -782,9 +804,8 @@ impl Panel {
             let before = self.given.borrow().len();
             let release = matches!(event, Event::PointerButton { pressed: false, .. });
             self.event(ctx, response, over, event)?;
-            let aimed = if release { self.aimed } else { self.drawn };
-            if aimed != self.subject {
-                self.given.borrow_mut().truncate(before);
+            if self.drawn != self.subject || (release && self.aimed != self.subject) {
+                self.late.extend(self.given.borrow_mut().drain(before..));
             }
         }
         if self.holds() && !ctx.input(|i| i.pointer.any_down()) {
@@ -1173,6 +1194,9 @@ impl Panels {
     /// The panel would be drawn again.
     pub(super) fn stale(&self, name: &str) -> bool {
         self.get(name).stale
+    }
+    pub(super) fn has_texture(&self, name: &str) -> bool {
+        self.get(name).texture.is_some()
     }
     pub(super) fn tooltip(&self, name: &str) -> Option<String> {
         self.get(name).session.active_tooltip(1)

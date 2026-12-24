@@ -36,6 +36,7 @@
 | A1 必要 | 提示框的文字自動折行(設最大寬度),並且畫得出 session 的範圍 | 停在有 300 字  的元件上,整段文字都看得到,不用自己斷行 | G-100、G-84 |
 | A2 必要 | `Splitter` 依自己容器的實際寬度換算,並且可以寫出像素位置(欄寬固定、另一欄填滿) | 三條分隔線各拖 60 px,各欄剛好變寬或變窄 60 px,視窗縮放時欄寬不變 | G-101 |
 | A3 次要 | 虛擬化的圖塊格:只排畫面上的項目,每格有貼圖與文字,能選取、按兩下、按右鍵、拖出面板 | 600 個項目捲動時只畫看得到的格子;把一格拖到面板外,宿主收得到 | G-102 |
+| A5 次要 | `Text wrap=true` 放在 `Row` 裡並排的 `Column fill` 時,高度要用該欄分到的寬度來算 | `Row fill` 內兩個 `Column fill`,右欄第一個元件是長到要折兩行的 `Text wrap=true`,下一個元件從第二行之後開始 | G-91 |
 | A4 次要 | 只有取得捕捉的那個按鍵放開時才解除捕捉 | 左鍵拖著滑桿,期間按放一次右鍵,繼續拖曳仍有反應 | G-89 |
 | B1 必要 | 幾何圖形(線、多邊形、圓、圓角)在 GPU 上反鋸齒,`antialias` 真的有作用 | 一條 30° 的 1.5 px 線放大看,邊緣有中間色,不是階梯 | G-120 |
 | B2 次要 | 按下後,指標在同一個元件上再移動就重新計時顯示 `tooltip`;元件可以說「提示的對象換了」 | 畫布上點一下空白處,再移到有問題的節點停住,看得到它的說明 | G-121 |
@@ -147,6 +148,7 @@ B 組(`encode_to_view`、`prepare`、`hit_test`、`release_gpu_resources`、共�
 | G-88 | `MenuBar`、`ContextMenu` 沒有鍵盤操作:`MenuBar` 不能取得焦點,`ContextMenu` 能取得焦點但沒有選中的項目(讀碼) | Codex 第 17 輪:編輯器的列無法用鍵盤到達 | 中(選單列與開啟後的下拉清單只能用滑鼠;每個命令仍可從命令面板執行) | 工具列按鈕由引擎端接上 Tab、Enter、Space(`Bars::key`);選單跳過 | 待 Axiom UI |
 | G-89 | 任何一個按鍵放開都會解除滑鼠捕捉(`pipeline.rs` 的 `pointerup` 結尾,`e67b0e9` 仍是如此),進行中的左鍵拖曳就斷了 | Codex 第 18 輪:Assets 的捲軸拖到一半按放右鍵(測試實測) | 小(少見;滑桿、分隔線、捲軸都受影響) | 引擎端的面板一次只接受一個按鍵的按壓(`Panel::event`) | 已繞過,待 Axiom UI |
 | G-90 | m11 起的退步:`UiSession::set_state` 呼叫 `sync_bound_resolved_props`(`crates/axiom-ui-core/src/pipeline.rs`),把新值直接寫進 `resolved_props`;接著 `resolve` 拿它當「舊值」和新解析的比較(`layout_relevant_props_changed(&prev_resolved, &self.resolved_props)`),看不出差別,`dirty_layout` 維持 false,畫面用新值、版面用舊的 | 試升級 `4f198e6`:Assets 欄寬與圖塊大小、Build 進度與取消、Graphs 工具列、動畫分頁、內容 HUD(隱藏的 HUD 仍吃掉點擊)等 12 個測試失敗;在暫存複本拿掉寫入 `resolved_props` 的那段迴圈後,12 個都通過 | 做不到(不能升級) | 建議:同步時若改到的是影響版面的屬性(`LAYOUT_KEYS`),同時設 `dirty_layout = true`;或只同步 `EditBuffer`,不碰 `resolved_props`(G-86 只需要前者,引擎的連續輸入測試在拿掉後仍通過)。另外,這個函式每次 `set_state` 都走訪整棵樹,節點多、每幀改很多值時成本會放大(讀碼,未量測) | 待 Axiom UI |
+| G-91 | `Row fill` 裡並排的 `Column fill` 中,`Text wrap=true` 畫成兩行,高度卻只有一行,第二行蓋到下一個元件。看起來高度是用整列(分欄之前)的寬度量的;原因待證實 | Proposals 分頁右欄的「base revision」警告,1280 px 寬(2026-12-24,`c2595a0`,見到畫面) | 小(改成一行短字) | 欄寬決定後再量折行文字的高度 | 已繞過(文字縮成一行,說明放在提示) |
 | G-100 | 提示框不折行:寬度跟著最長的一行走,高度只算 `lines()`;長過 session 的部分被切掉 | M9 的 Profiler:說明量測範圍的提示有 300 到 600 字,egui 版會自動折行(讀碼:`pipeline.rs` 的提示框;實測:`target/panel-png/profiler.png` 的面板只有約 800×180) | 卡(要手動斷行;矮的分頁裡長提示仍會被切掉) | 這些說明在程式裡自己分行 | 部分繞過,待 Axiom UI |
 | G-101 | `Splitter` 寫出的是 `(x / 1200).clamp(0.15, 0.85)`:分母固定 1200 px,不看容器多寬,也只有比例沒有像素 | M9 的 Assets:資料夾樹、使用處、詳細資料三條欄寬(讀碼:`standard_widgets.rs` 的 `SplitterWidget`) | 卡(內建的不能用) | 編輯器自己的元件 `Split`(`asset_browser/view.rs`)寫出指標的位置,欄寬由宿主算 | 已繞過,待 Axiom UI |
 | G-102 | 沒有虛擬化的圖塊格或帶貼圖的清單;拖放只在同一個 session 內,拖不到別的 session 或宿主的畫面 | M9 的 Assets:縮圖格,拖到 Scene 與 Inspector 的欄位(讀碼) | 中 | 編輯器自己的元件 `Grid`(`rows/grid.rs`)只排看得到的格子;拖出的東西交給 egui 的拖放,指標旁的名稱也由 egui 畫,等 Scene 與 Inspector 換過去再改 | 已繞過,待 Axiom UI |

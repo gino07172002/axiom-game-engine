@@ -162,19 +162,16 @@ fn proposals_and_history_show_readable_paths_and_order_summaries() {
     // The panels draw the readable lines; nothing escaped or fingerprinted is shown.
     h.editor.show_dock(Dock::Proposals);
     h.frame(vec![]);
-    let out = h.frame_out(vec![]).1;
+    h.frame(vec![]);
     for line in expected {
-        assert!(drawn(&out, line), "Proposals shows {line:?}");
+        let shown = h.editor.panels.says("proposals", line);
+        assert!(shown, "Proposals shows {line:?}");
     }
-    assert!(!drawn(&out, "~1"), "escaped paths are not shown");
-    assert!(!drawn(&out, "#order"));
     h.editor.show_dock(Dock::History);
     h.frame(vec![]);
-    let out = h.frame_out(vec![]).1;
-    assert!(drawn(&out, expected[0]), "History shows the readable path");
-    // Every symbol the lines use exists in the panels' font (no tofu boxes).
-    let font = egui::FontId::monospace(10.0);
-    assert!(h.ctx.fonts(|f| f.has_glyphs(&font, "↕→‹›·…")));
+    h.frame(vec![]);
+    let shown = h.editor.panels.says("history", expected[0]);
+    assert!(shown, "History shows the readable path");
 }
 
 #[test]

@@ -4,7 +4,7 @@ use super::*;
 use crate::editor::bars::{hex, BarRun};
 use crate::editor::panel::{self, Images, Panel, PanelItem, PanelMenu, Spec};
 use crate::editor::rows::grid::{Face, Grid, GridWidget, Hit, Look, Tile};
-use crate::editor::rows::{Cell, Row, Rows as List, RowsWidget, Text};
+use crate::editor::rows::{Cell, Click, Row, Rows as List, RowsWidget, Text};
 use axiom_ui::{
     indexmap::IndexMap, DisplayCmd, Length, PaintFill, PointerButton, Rect as Place, Shape,
     TypedValue, WidgetEventCtx, WidgetPaintCtx, WidgetPaintProvider,
@@ -432,9 +432,9 @@ impl AssetBrowser {
         }
         let Some(rows) = &self.rows else { return };
         let mut tree = locked(&self.view.tree);
-        let x = tree.clicked_x;
-        for (id, button) in tree.clicks() {
-            if button != PointerButton::Left {
+        for click in tree.clicks() {
+            let id = click.id;
+            if click.button != PointerButton::Left {
                 continue;
             }
             if id == id_of("") {
@@ -445,7 +445,9 @@ impl AssetBrowser {
                 continue;
             };
             let arrow = FOLD + indent(node.depth + 1);
-            if !(node.children && (arrow - 3.0..arrow + 18.0).contains(&x)) {
+            let fold = click.part(|x, _| node.children && (arrow - 3.0..arrow + 18.0).contains(&x));
+            let Some(fold) = fold else { continue };
+            if !fold {
                 intents.push(Intent::Folder(node.path.clone()));
             } else if !self.collapsed.remove(&node.path) {
                 self.collapsed.insert(node.path.clone());
@@ -453,7 +455,7 @@ impl AssetBrowser {
         }
         drop(tree);
         if let Some(view) = &self.usages {
-            for (id, button) in locked(&self.view.usages).clicks() {
+            for Click { id, button, .. } in locked(&self.view.usages).clicks() {
                 let at = view.lines.iter().position(|line| id_of(line) == id);
                 let usage = at.and_then(|at| view.rows.get(at));
                 if let (Some(usage), PointerButton::Left) = (usage, button) {

@@ -110,7 +110,7 @@ pub(crate) struct GraphUi {
     problems: Option<((u64, u64, GraphDoc), Vec<GraphProblem>)>,
     /// The Problems tab's state machine checks (its own cache: the canvas may show the
     /// animator's), keyed by (world version, queued writes).
-    rows: Option<((u64, u64), Vec<GraphProblem>)>,
+    pub(super) rows: Option<((u64, u64), Vec<GraphProblem>)>,
     kinds: Option<Kinds>,
     /// Agents in each node's state this frame (Play), parallel to the model's nodes.
     live: Vec<u16>,
@@ -1008,7 +1008,7 @@ impl Editor {
         Ok(())
     }
 
-    fn graph_select(&mut self, sel: Option<Sel>) {
+    pub(super) fn graph_select(&mut self, sel: Option<Sel>) {
         if self.graph.selected != sel {
             // An unsaved edit of the previous element is written, not dropped.
             self.graph_flush();
@@ -1742,48 +1742,12 @@ impl Editor {
         }
     }
 
-    /// Problems tab: the static state machine checks (cached per revision), each with Open.
-    pub(super) fn graph_problem_rows(&mut self, ui: &mut Ui) {
+    /// Brings `GraphUi::rows`, the static state machine checks, up to the world.
+    pub(super) fn graph_checks(&mut self) {
         let key = (self.world_version, self.graph.edits);
         if self.graph.rows.as_ref().is_none_or(|(k, _)| *k != key) {
             let problems = ops::fsm_problems(self.graph_world());
             self.graph.rows = Some((key, problems));
-        }
-        let mut open = None;
-        let problems = &self.graph.rows.as_ref().expect("set above").1;
-        if problems.is_empty() {
-            return;
-        }
-        ui.label(
-            RichText::new(format!("STATE MACHINES · {} check(s)", problems.len()))
-                .small()
-                .color(MUTED),
-        );
-        for (n, p) in problems.iter().enumerate().take(64) {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(p.code).monospace().color(WARNING));
-                ui.label(RichText::new(&p.path).monospace().small());
-                ui.label(&p.message);
-                let r = ui.small_button("Open graph");
-                #[cfg(test)]
-                self.rects.insert(format!("problem:graph:{n}"), r.rect);
-                let _ = n;
-                if r.clicked() {
-                    open = Some((p.machine.clone(), p.state.clone(), p.path.clone()));
-                }
-            });
-        }
-        if let Some((machine, state, path)) = open {
-            // An agent naming a missing machine: select the agent instead.
-            if let Some(entity) = super::entity_in_path(&path, &self.world) {
-                self.try_select(Some(entity));
-                self.frame_selection = true;
-                return;
-            }
-            match self.graph_open(&machine) {
-                Ok(()) => self.graph_select(state.map(Sel::State)),
-                Err(e) => self.problem(&e),
-            }
         }
     }
 

@@ -210,8 +210,8 @@ impl Editor {
         let clicked = panel
             .rows()
             .clicks()
-            .find(|(_, b)| *b == axiom_ui::PointerButton::Left);
-        if let Some((seq, _)) = clicked {
+            .find(|c| c.button == axiom_ui::PointerButton::Left);
+        if let Some(seq) = clicked.map(|c| c.id) {
             let entry = self.debug.trace.get(seq);
             if entry.is_some_and(|e| e.entity.is_some()) {
                 command = Some(("trace.open", seq.to_string()));

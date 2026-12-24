@@ -78,6 +78,12 @@ impl Control {
         v.text(self.why, why.unwrap_or_default());
     }
 
+    /// Of a [`Self::button`] that can always be used.
+    pub(super) fn ready(&self, v: &mut Values, ink: Color32) {
+        v.ink(self.ink, ink);
+        v.flag(self.off, false);
+    }
+
     /// Of a [`Self::toggle`].
     pub(super) fn on(&self, v: &mut Values, on: bool) {
         let [ink, back] = if on {
