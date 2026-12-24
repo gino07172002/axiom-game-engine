@@ -978,8 +978,9 @@ impl Bars {
         (self.session).open_context_menu(1, &id, at.x, at.y);
     }
 
+    /// The menu of a panel is open: not one an entry of which was just picked.
     pub(crate) fn has_panel_menu(&self) -> bool {
-        self.panel_menu.is_some()
+        self.open == Some(PANEL)
     }
 
     /// Closes the menu of a panel that `shown` says is gone, or that has nothing to offer.
@@ -1181,6 +1182,12 @@ pub(super) mod drive {
             }
             self.frame(editor);
             self.bars.open == Some(PANEL)
+        }
+        /// As the window tells the editor before each frame.
+        pub(in crate::editor) fn menu_open(&mut self, editor: &mut Editor) -> bool {
+            self.frame(editor);
+            editor.menu_open = self.bars.has_panel_menu();
+            editor.menu_open
         }
         /// The checked entries of the menu a panel opened.
         pub(in crate::editor) fn checked(&self) -> Vec<String> {

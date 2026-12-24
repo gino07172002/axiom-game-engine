@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-25 — Claude (Opus 5.6) — Scene context menu in Axiom UI; Codex round 25 fixes (branch `engine-separation`, local only, never pushed)
+
+**Done:** the context menu of the Scene view is a panel menu (`viewport.rs::scene_menu`, commit `afff02e`). Round 25 (0 P0, 7 P1, 1 P2): 6 P1 fixed, 1 declined with its reason in PLAN, the P2 (a zoom change while typing loses the field's focus) in the backlog. PLAN now lists what is still egui and which gap each part waits for: nothing that is left can be moved before an Axiom UI with G-90 fixed.
+
+**Verification (debug):** `fe55458`: 1693 passed / 0 failed / 9 ignored, fmt, clippy, B1-B3, fixture exit 0, `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261225-055550-847`). The round 25 fixes: `axiom-runtime` lib tests 756 passed / 0 failed / 8 ignored in one process, fmt and clippy of `axiom-runtime` pass, 8 mutations all caught. The full gate and smoke of `afff02e` and of this commit: next entry.
+
+**Not verified:** a live window (real mouse, keyboard, input method); performance of the new panels; the long smokes since `37f52c4`.
+
+**Next:** Codex round 26 on `fe55458..HEAD`. After a fixed Axiom UI arrives: upgrade (also `fixtures/external-plugin/Cargo.lock`), accept the closed gaps one by one, then the dock (M4) and the parts PLAN lists.
+
 ## 2026-12-25 — Claude (Opus 5.6) — Codex round 24 fixes; options of the create commands in Axiom UI (branch `engine-separation`, local only, never pushed)
 
 **Done:** round 24 (0 P0, 8 P1): 6 fixed, 1 declined with its reason in PLAN, 1 recorded as gap G-95 (no mouse selection in `Input`). The options dialogs of the create commands are an Axiom UI panel (`editor/options.rs`). The self-review found a bug of `325a00d`: a panel that had shrunk until it could not be drawn did not come back at its old size (`Panel::lay_out` now marks the layout dirty after a failure).

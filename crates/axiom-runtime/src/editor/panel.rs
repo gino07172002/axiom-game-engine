@@ -1069,6 +1069,7 @@ impl Panel {
         self.session.tick_time(1, now);
         self.shown = self.place.width() >= 1.0 && self.place.height() >= 1.0;
         if !self.shown {
+            self.out_of_sight(ui);
             return Ok(());
         }
         for _ in 0..3 {
@@ -1080,15 +1081,11 @@ impl Panel {
                 break;
             }
         }
-        self.blank = !self.shown;
-        if self.blank {
-            // Nor is what is typed for a field of it.
-            if self.keys {
-                ui.memory_mut(|m| m.surrender_focus(self.id));
-            }
-            self.leave();
+        if !self.shown {
+            self.out_of_sight(ui);
             return Ok(());
         }
+        self.blank = false;
         if self.session.needs_redraw() {
             // An animation, or a tooltip about to show.
             self.stale = true;
@@ -1112,6 +1109,17 @@ impl Panel {
             ui.ctx().request_repaint();
         }
         Ok(())
+    }
+
+    /// There is no picture: what is pressed or typed until there is one again is not for it, nor
+    /// is the release of a button held now.
+    fn out_of_sight(&mut self, ui: &Ui) {
+        self.blank = true;
+        self.release();
+        if self.keys {
+            ui.memory_mut(|m| m.surrender_focus(self.id));
+        }
+        self.leave();
     }
 
     /// `false`: a part of it has no width or height left, and then Axiom UI gives no

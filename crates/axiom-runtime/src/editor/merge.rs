@@ -598,7 +598,12 @@ impl Editor {
             if !panel.holds() {
                 rows.release();
             }
-            for click in rows.clicks().filter(|c| c.button == PointerButton::Left) {
+            // Rows of a list before this one, which are still shown, are not for this one.
+            let ours = rows.shape == self.merge.shape(&columns);
+            for click in rows
+                .clicks()
+                .filter(|c| ours && c.button == PointerButton::Left)
+            {
                 let side = click.part(|x, _| columns.side(x)).flatten();
                 let mut found = conflicts.unwrap_or_default().iter();
                 let found = found.find(|c| id_of(&c.path) == click.id);
@@ -653,6 +658,13 @@ impl Editor {
 }
 
 impl MergeState {
+    /// What a click on a row is about: the list, and where its values are.
+    fn shape(&self, columns: &Columns) -> u64 {
+        let mut key = Key::default();
+        key.add(self.listed).nums([columns.field, columns.value]);
+        key.finish()
+    }
+
     fn write(&self, panel: &mut Panel, [mine, theirs]: [&str; 2]) {
         let state = self.state();
         let columns = Columns::of(panel.size("rows").x);
@@ -694,9 +706,7 @@ impl MergeState {
         key.nums([columns.field, columns.value]);
         let mut rows = panel.rows();
         rows.height = ROW;
-        rows.shape = (Key::default().add(self.listed))
-            .nums([columns.field, columns.value])
-            .finish();
+        rows.shape = self.shape(&columns);
         let changed = rows.fill(height, count, key.finish(), |at, row| {
             let c = &conflicts.unwrap_or_default()[at];
             let path = field_label(&c.path);

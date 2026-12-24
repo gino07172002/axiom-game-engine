@@ -141,6 +141,25 @@ pub(super) fn typed<'a>(panel: &'a mut Panel, [name, shown]: [&str; 2]) -> Optio
     (session.state_str(shown)? != text).then_some(text)
 }
 
+/// The entries of the menu `menu`: what each says and gives, and whether it is the one now.
+pub(super) fn choices(
+    menu: &'static str,
+    choices: &[(String, String)],
+    now: impl Fn(&str) -> bool,
+) -> Vec<PanelItem> {
+    if choices.is_empty() {
+        return vec![PanelItem {
+            disabled: true,
+            ..PanelItem::new("(none)", BarRun::Pick(menu, String::new()))
+        }];
+    }
+    let item = |(label, value): &(String, String)| PanelItem {
+        checked: now(value),
+        ..PanelItem::new(label, BarRun::Pick(menu, value.clone()))
+    };
+    choices.iter().map(item).collect()
+}
+
 impl Editor {
     /// Opens the menu `menu` under the control `under` of the panel `name`. `choices`: what an
     /// entry says and what it stands for, which comes to [`Editor::take_pick`] when picked;
@@ -156,20 +175,8 @@ impl Editor {
         let Some(place) = panel.rect(under) else {
             return;
         };
-        let items = move |editor: &Editor| {
-            if choices.is_empty() {
-                let run = BarRun::Pick(menu, String::new());
-                return vec![PanelItem {
-                    disabled: true,
-                    ..PanelItem::new("(none)", run)
-                }];
-            }
-            let item = |(label, value): &(String, String)| PanelItem {
-                checked: now(editor, value),
-                ..PanelItem::new(label, BarRun::Pick(menu, value.clone()))
-            };
-            choices.iter().map(item).collect()
-        };
+        let items =
+            move |editor: &Editor| self::choices(menu, &choices, |value| now(editor, value));
         self.panel_menu = Some(PanelMenu {
             panel: name,
             id: menu,

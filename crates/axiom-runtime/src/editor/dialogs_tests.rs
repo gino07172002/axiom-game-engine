@@ -368,6 +368,15 @@ fn a_command_that_could_not_be_used_when_pressed_is_not_run() {
         pressed: false,
         modifiers: NONE,
     };
+    let mut actions = h.run(vec![up.clone()]);
+    actions.extend(h.run(vec![]));
+    assert!(actions.is_empty());
+    assert!(h.editor.palette.is_some());
+    // Also when no frame came between the selection and the release.
+    h.editor.selected = None;
+    h.frame();
+    h.press(at, true);
+    h.editor.selected = Some("stage/crate".into());
     let mut actions = h.run(vec![up]);
     actions.extend(h.run(vec![]));
     assert!(actions.is_empty());
@@ -543,10 +552,26 @@ fn enter_on_a_control_or_in_a_menu_creates_nothing() {
         "Enter opened its menu"
     );
     click(&mut h, tab);
-    h.editor.menu_open = true;
+    let mut d = Driver::new(&h.editor);
+    let kind = h.at("options:Kind");
+    click(&mut h, kind);
+    assert!(d.open_panel_menu(&mut h.editor) && d.menu_open(&mut h.editor));
     h.key(Key::Enter, NONE);
     assert!(h.editor.options.is_some());
-    h.editor.menu_open = false;
+    d.pick_open(&mut h.editor, "kinematic");
+    assert!(!d.menu_open(&mut h.editor));
+    h.frame();
+    assert!(line(&h).ends_with("kind=kinematic"));
+    // Closed by a press elsewhere.
+    click(&mut h, kind);
+    assert!(d.open_panel_menu(&mut h.editor) && d.menu_open(&mut h.editor));
+    d.click_at(&h.editor, [5.0, 700.0]);
+    assert!(!d.menu_open(&mut h.editor));
+    // A menu egui still has.
+    h.ctx.memory_mut(|m| m.open_popup("snap".into()));
+    h.key(Key::Enter, NONE);
+    assert!(h.editor.options.is_some());
+    h.ctx.memory_mut(|m| m.close_popup());
     h.key(Key::Enter, NONE);
     assert!(h.editor.options.is_none());
     // One without a field.
@@ -576,4 +601,71 @@ fn the_options_are_drawn_and_idle_ones_are_not_drawn_again() {
         }
         assert!(!h.editor.panels.stale("options"), "{command}");
     }
+}
+
+#[test]
+fn what_was_just_picked_is_created_and_what_is_gone_is_not_offered() {
+    use super::bars::BarRun;
+    let mut h = Harness::new();
+    let clips = |h: &mut Harness, names: &[&str]| {
+        let of = |n: &&str| ((*n).to_owned(), serde_json::json!({"preset":"tone"}));
+        let clips: serde_json::Map<_, _> = names.iter().map(of).collect();
+        let library = serde_json::json!({ "clips": clips });
+        let world = std::sync::Arc::make_mut(&mut h.editor.world);
+        world.resources.insert("audio.library".into(), library);
+    };
+    clips(&mut h, &["bell", "horn"]);
+    options(&mut h, "object.audio_source");
+    let mut d = Driver::new(&h.editor);
+    let at = h.at("options:Clip");
+    click(&mut h, at);
+    assert!(d.open_panel_menu(&mut h.editor));
+    assert!(d.entry("horn").is_some());
+    clips(&mut h, &["bell"]);
+    d.frame(&h.editor);
+    assert!(d.entry("horn").is_none() && d.entry("bell").is_some());
+    // Picked before it was gone, and brought after.
+    h.editor
+        .queue_runs(vec![BarRun::Pick("options_0", "horn".into())]);
+    h.frame();
+    h.frame();
+    assert!(!line(&h).contains("horn"));
+    // Picked and created without a frame between.
+    let mut h = Harness::new();
+    options(&mut h, "object.rigid_body");
+    let at = h.at("options:Kind");
+    click(&mut h, at);
+    let create = h.at("options:create");
+    h.press(create, true);
+    h.editor
+        .queue_runs(vec![BarRun::Pick("options_0", "kinematic".into())]);
+    let up = Event::PointerButton {
+        pos: create,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: NONE,
+    };
+    let actions = h.run(vec![up]);
+    let [Action::Write { request, .. }] = &*actions else {
+        panic!("{} actions: {}", actions.len(), h.editor.status);
+    };
+    assert!(serde_json::to_string(request)
+        .unwrap()
+        .contains("kinematic"));
+}
+
+#[test]
+fn a_pick_pressed_on_a_merge_listed_anew_before_it_was_drawn_is_none() {
+    let (store, mut h) = merging();
+    let at = h.at("merge:theirs:0");
+    h.press(at, true);
+    h.editor.run_command("merge.cancel").unwrap();
+    super::merge::prepare_proposal(&mut h.editor, &store, 1).unwrap();
+    while h.editor.merge.prepared.is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        h.editor.poll_jobs();
+    }
+    h.press(at, false);
+    h.frame();
+    assert!(h.editor.merge.theirs.is_empty());
 }

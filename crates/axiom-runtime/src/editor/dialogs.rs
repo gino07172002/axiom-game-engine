@@ -82,6 +82,11 @@ fn label(text: &str, color: Color32, width: f32, mono: bool) -> Cell {
     })
 }
 
+/// The row of a command that can be used is another one than that of one that cannot.
+fn usable(command: &Command, usable: bool) -> u64 {
+    Key::default().add((command.id, usable)).finish()
+}
+
 fn id_of(command: &Command) -> u64 {
     Key::default().add(command.id).finish()
 }
@@ -146,10 +151,9 @@ impl Editor {
                 rows.release();
             }
             for click in rows.clicks().filter(|c| c.button == PointerButton::Left) {
-                let clicked = COMMANDS.iter().find(|c| id_of(c) == click.id);
                 // Could be used when it was pressed, and still can.
-                let same = click.part(|_, _| ()).is_some();
-                let ready = clicked.filter(|c| same && self.command_blocked(c.id).is_none());
+                let clicked = COMMANDS.iter().find(|c| usable(c, true) == click.id);
+                let ready = clicked.filter(|c| self.command_blocked(c.id).is_none());
                 run = run.or(ready.map(|c| c.id));
             }
         }
@@ -177,13 +181,10 @@ impl Editor {
         let index = palette.index;
         let mut key = Key::default();
         key.add((&palette.query, index));
-        let mut usable = Key::default();
         for c in found {
-            let blocked = self.command_blocked(c.id);
-            usable.add(blocked.is_none());
-            key.add((blocked, self.shortcut(c.id)));
+            key.add((self.command_blocked(c.id), self.shortcut(c.id)));
         }
-        let (key, usable) = (key.finish(), usable.finish());
+        let key = key.finish();
         let write = |at: usize, row: &mut Row| {
             let c = found[at];
             let blocked = self.command_blocked(c.id);
@@ -192,7 +193,7 @@ impl Editor {
             } else {
                 theme::TEXT
             };
-            row.id(id_of(c)).select(at == index);
+            row.id(usable(c, blocked.is_none())).select(at == index);
             row.tip(blocked.unwrap_or_default());
             row.add(label(&format!("{} › {}", c.menu, c.title), ink, 0.0, false));
             row.add(Cell::Space);
@@ -211,7 +212,6 @@ impl Editor {
             rows.height = ROW;
             // After a click on one that cannot be used, what is typed is for the query.
             rows.fields = true;
-            rows.shape = usable;
             let mut changed = rows.fill(height, count, key, write);
             if height > 0.0 && std::mem::take(&mut palette.reveal) {
                 rows.reveal(index);

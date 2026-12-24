@@ -3,9 +3,9 @@
 //! call as the ACL line shown under the fields. Only fields changed from their default are
 //! passed, exactly like an ACL line that names only those options. From a shortcut or the
 //! bridge (`editor_view {command}`) these commands still run at once with the defaults.
-use super::bars::hex;
+use super::bars::{hex, BarRun};
 use super::canvas::Key as Hash;
-use super::panel::{Panel, Spec};
+use super::panel::{Panel, PanelMenu, Spec};
 use super::parts::{self, control, opens, Control, FIELD};
 use super::{theme, Action, Editor};
 use axiom_core::assets::AssetKind;
@@ -939,8 +939,16 @@ impl Editor {
             if let Some(typed) = typed {
                 typed.clone_into(&mut f.value);
             }
+            // Also one picked since the last frame: Create can be clicked in this one.
+            let given = self.bar_runs.iter().rev().find_map(|run| match run {
+                BarRun::Pick(menu, value) if *menu == slot.menu => Some(value.clone()),
+                _ => None,
+            });
             let pick = self.take_pick(slot.menu);
-            if let Some(pick) = pick.filter(|_| dialog.menu == Some(n)) {
+            let pick = given.or(pick).filter(|_| dialog.menu == Some(n));
+            // What it names can be gone from the world by now.
+            let known = |pick: &String| self.option_names(f.input).iter().any(|(_, v)| v == pick);
+            if let Some(pick) = pick.filter(known) {
                 f.value = pick;
                 dialog.menu = None;
             }
@@ -970,28 +978,34 @@ impl Editor {
                     }
                     let more = name == slot.more.id;
                     let under = [slot.choice.id, slot.more.id][usize::from(more)];
-                    let (names, value) = (self.option_names(f.input), f.value.clone());
+                    let (input, value) = (f.input, f.value.clone());
                     dialog.menu = Some(n);
-                    let from = ["options", under, slot.menu];
-                    self.drop_down(ui, panel, from, names, move |_, v| v == value);
-                    // It is gone with the dialog, also when another one is open by then.
-                    if let Some(menu) = &mut self.panel_menu {
-                        let items = std::mem::replace(&mut menu.items, Box::new(|_| vec![]));
-                        let of = Some((dialog.opened, dialog.menu));
-                        menu.items = Box::new(move |editor| {
-                            let open = editor.options.as_ref().map(|d| (d.opened, d.menu));
-                            if open == of {
-                                items(editor)
-                            } else {
-                                vec![]
-                            }
-                        });
-                    }
+                    let Some(place) = panel.rect(under) else {
+                        continue;
+                    };
+                    // It is gone with the dialog, also when another one is open by then, and
+                    // offers what the world has now.
+                    let of = (dialog.opened, dialog.menu);
+                    let items = move |editor: &Editor| {
+                        let open = editor.options.as_ref().map(|d| (d.opened, d.menu));
+                        if open != Some(of) {
+                            return vec![];
+                        }
+                        parts::choices(slot.menu, &editor.option_names(input), |v| v == value)
+                    };
+                    self.panel_menu = Some(PanelMenu {
+                        panel: "options",
+                        id: slot.menu,
+                        at: place.left_bottom() + egui::vec2(0.0, 2.0),
+                        items: Box::new(items),
+                    });
+                    ui.ctx().request_repaint();
                 }
             }
         }
         // A menu that is open has Enter for itself.
-        create |= ours && !used && !self.menu_open && ui.input(|i| i.key_pressed(Key::Enter));
+        let menu_open = self.menu_open || ui.memory(|m| m.any_popup_open());
+        create |= ours && !used && !menu_open && ui.input(|i| i.key_pressed(Key::Enter));
         dialog.sync(&self.world);
         let machines = self.world.resources.get(ops::FSM_RESOURCE);
         let machines = machines.and_then(|r| r["machines"].as_object());
