@@ -1000,6 +1000,11 @@ impl Panels {
     pub(super) fn rect(&self, name: &str, id: &str) -> Option<egui::Rect> {
         self.get(name).rect(id)
     }
+    /// The panel shows the text `label`.
+    pub(super) fn says(&mut self, name: &str, label: &str) -> bool {
+        let mut panels = self.list.iter_mut().filter(|(n, _)| *n == name);
+        panels.any(|(_, panel)| !panel.text_places(label).unwrap().is_empty())
+    }
     /// The panel would be drawn again.
     pub(super) fn stale(&self, name: &str) -> bool {
         self.get(name).stale

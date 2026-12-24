@@ -126,6 +126,17 @@ fn shader_with_an_error(e: &mut Editor, r: &WorldRuntime) -> Option<Vec<u8>> {
     picture(e, r, "shader", SIZE)
 }
 
+/// The controls above the UI canvas, in the picture with it.
+#[test]
+fn the_ui_editor_bar_is_drawn() {
+    let (mut e, r) = editor("axiom-town", ["ui_editor", "problems"]);
+    let Some(pixels) = picture(&mut e, &r, "ui_editor", SIZE) else {
+        return;
+    };
+    let soft = super::theme::ACCENT_SOFT;
+    assert!(has(&pixels, [soft.r(), soft.g(), soft.b()]), "the locale");
+}
+
 /// The keys, the markers and the playhead of both timelines.
 #[test]
 fn the_timelines_are_drawn() {

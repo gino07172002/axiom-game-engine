@@ -16,6 +16,9 @@ use egui::{Color32, Pos2, Rect, RichText, Stroke, Ui, Vec2};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+#[path = "ui_editor_panel.rs"]
+mod panel;
+
 const MUTED: Color32 = Color32::from_rgb(138, 154, 172);
 const WARNING: Color32 = Color32::from_rgb(255, 178, 111);
 const ACCENT: Color32 = Color32::from_rgb(102, 245, 205);
@@ -645,65 +648,13 @@ impl Editor {
             .clone()
             .filter(|l| doc.catalogs.contains_key(l))
             .unwrap_or_else(|| doc.locale.clone());
-        // Toolbar: resolution, locale, warnings, nameplates.
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Resolution");
-            let r = egui::ComboBox::from_id_salt("ui_editor_resolution")
-                .selected_text(RESOLUTIONS[st.resolution.min(3)].0)
-                .show_ui(ui, |ui| {
-                    for (i, (name, ..)) in RESOLUTIONS.iter().enumerate() {
-                        ui.selectable_value(&mut st.resolution, i, *name);
-                    }
-                });
-            self.rects
-                .insert("ui_editor:resolution".into(), r.response.rect);
-            ui.separator();
-            ui.label("Locale");
-            for l in doc.catalogs.keys() {
-                let r = ui.selectable_label(&locale == l, l);
-                self.rects.insert(format!("ui_locale:{l}"), r.rect);
-                if r.clicked() {
-                    st.locale = Some(l.clone());
-                }
-            }
-            let missing = preview.missing.get(&locale).map_or(0, Vec::len);
-            let same = preview.untranslated.get(&locale).copied().unwrap_or(0);
-            if missing > 0 {
-                ui.colored_label(WARNING, format!("{missing} missing string(s)"))
-                    .on_hover_text(
-                        preview.missing[&locale]
-                            .iter()
-                            .take(24)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                    );
-            } else {
-                ui.label(RichText::new("no missing strings").color(MUTED));
-            }
-            if same > 0 {
-                caption(ui, format!("{same} same as {}", doc.locale));
-            }
-            ui.separator();
-            let mut show = !st.hide_nameplates;
-            if ui.checkbox(&mut show, "Nameplates").changed() {
-                st.hide_nameplates = !show;
-            }
-            ui.separator();
-            // Fixed width: the toolbar must not rewrap (and move the canvas) while zooming.
-            let r = ui
-                .add(
-                    egui::Button::new(format!("{:.0}%", st.zoom() * 100.0))
-                        .min_size(Vec2::new(56.0, 0.0)),
-                )
-                .on_hover_text(
-                    "Zoom (100 % = fit to the tab): wheel over the canvas zooms around the pointer, middle-drag pans; click to fit",
-                );
-            self.rects.insert("ui_editor:zoom".into(), r.rect);
-            if r.clicked() {
-                st.fit();
-            }
-        });
+        let shown = panel::Shown {
+            doc,
+            locale: &locale,
+            missing: preview.missing.get(&locale).map_or(&[], |keys| keys),
+            same: preview.untranslated.get(&locale).copied().unwrap_or(0),
+        };
+        self.ui_editor_bar(ui, st, &shown);
         let area = ui.available_rect_before_wrap();
         let (_, w, h) = RESOLUTIONS[st.resolution.min(3)];
         let size = Vec2::new(w, h);

@@ -465,10 +465,56 @@ fn missing_strings_are_counted_per_locale() {
     doc["catalogs"]["en"]["title"] = serde_json::json!("");
     doc["catalogs"]["en"]["town"] = serde_json::json!("town");
     let mut h = Harness::new(world);
-    assert!(h.shows("no missing strings"), "{:?}", h.shown);
+    assert!(h.editor.panels.says("ui_editor", "no missing strings"));
     h.click("ui_locale:en");
     h.frame(vec![]);
-    assert!(h.shows("2 missing string(s)"), "{:?}", h.shown);
+    assert!(h.editor.panels.says("ui_editor", "2 missing string(s)"));
+    // Which ones, under the pointer.
+    let at = h.rect("ui_editor:missing").center();
+    h.frame(vec![Event::PointerMoved(at)]);
+    for _ in 0..60 {
+        h.frame(vec![]);
+    }
+    let tip = h.editor.panels.tooltip("ui_editor");
+    assert_eq!(tip.as_deref(), Some("title\ntown"));
+}
+
+#[test]
+fn the_toolbar_changes_the_view_and_writes_nothing() {
+    let mut h = Harness::new(town());
+    let wide = h.rect("ui_editor:canvas");
+    assert!(h.click("ui_editor:resolution").is_empty());
+    let mut bars = super::bars::drive::Driver::sized(&h.editor, [1700, 1100], 1.0);
+    assert!(bars.open_panel_menu(&mut h.editor));
+    assert_eq!(bars.checked(), ["1280x720 (16:9)"]);
+    assert!(bars.pick_open(&mut h.editor, "1024x768 (4:3)").is_empty());
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!(h.editor.ui_editor.resolution, 2);
+    let ratio = |r: Rect| r.width() / r.height();
+    assert!(ratio(h.rect("ui_editor:canvas")) < ratio(wide) - 0.2);
+    for hidden in [true, false] {
+        assert!(h.click("ui_editor:nameplates").is_empty());
+        assert_eq!(h.editor.ui_editor.hide_nameplates, hidden);
+        h.frame(vec![]);
+    }
+    h.editor.run_command_with("ui.zoom", Some("150%")).unwrap();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let bar = h.rect("ui_editor:resolution");
+    assert!(h.editor.panels.says("ui_editor", "150%"));
+    assert!(h.click("ui_editor:zoom").is_empty());
+    h.frame(vec![]);
+    assert!(h.editor.panels.says("ui_editor", "100%"));
+    assert_eq!(h.rect("ui_editor:resolution"), bar, "the bar stays");
+    // Nothing happens: nothing is drawn.
+    h.frame(vec![Event::PointerMoved(Pos2::new(5.0, 5.0))]);
+    h.frame(vec![]);
+    h.editor.panels.mark_drawn();
+    for _ in 0..30 {
+        assert!(h.frame(vec![]).is_empty());
+    }
+    assert!(!h.editor.panels.stale("ui_editor"));
 }
 
 #[test]
