@@ -167,8 +167,9 @@ fn console_filters_by_level_source_and_text_like_the_command() {
     assert!(!h.editor.rects.contains_key("console:row:1"), "info hidden");
     // Source drop-down = console.filter source=game.
     h.click("console:source");
-    h.frame();
-    h.click("console:source:game");
+    let mut bars = super::bars::drive::Driver::new(&h.editor);
+    assert!(bars.open_panel_menu(&mut h.editor));
+    bars.pick_open(&mut h.editor, "game");
     assert_eq!(
         h.editor.debug.console.source,
         Some(super::debug::Source::Game)

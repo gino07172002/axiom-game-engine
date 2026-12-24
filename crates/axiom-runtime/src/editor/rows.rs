@@ -1,0 +1,541 @@
+//! A virtual list for Axiom UI panels (plan M4b): the host writes only the rows on screen, so a
+//! list costs the same with ten rows or ten thousand (GAPS.md G-9 to G-12). `Rows` in a document
+//! is this widget; [`Rows`] is what the panel and the widget share.
+use super::icons::{texels, Icon};
+use axiom_ui::{
+    indexmap::IndexMap, Color, DisplayCmd, FillRule, PaintFill, PointerButton, Rect,
+    ResourceHandle, Shape, TextAlign, TextMeasurer, TypedValue, WidgetEventCtx, WidgetPaintCtx,
+    WidgetPaintProvider,
+};
+use egui::Color32;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Width of the scroll bar's track.
+const BAR: f32 = 10.0;
+const GAP: f32 = 8.0;
+
+/// One thing in a row, laid out from the left.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Cell {
+    Icon {
+        icon: Icon,
+        size: f32,
+        tint: Color32,
+    },
+    Text(Text),
+    /// A text on a rounded background.
+    Chip(String, Color32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Text {
+    pub text: String,
+    pub color: Color32,
+    pub size: f32,
+    pub mono: bool,
+    /// Keeps to this width; 0 is the text's own.
+    pub width: f32,
+    /// Is cut short where the cells after it would not fit.
+    pub cut: bool,
+}
+
+/// The rows of a list and where it is scrolled to.
+#[derive(Default)]
+pub(crate) struct Rows {
+    pub height: f32,
+    /// Physical pixels to a logical one: icons are picked for it.
+    pub scale: f32,
+    /// Stays at the end while rows arrive, until the user scrolls up.
+    pub follow: bool,
+    count: usize,
+    scroll: f32,
+    /// The user left the end.
+    away: bool,
+    view: f32,
+    /// The rows written, from the row `first` on.
+    lines: Vec<Row>,
+    /// The rows written before, until the next ones are.
+    spare: Vec<Row>,
+    first: usize,
+    key: (Range<usize>, u64),
+    /// Where on the thumb the pointer holds it.
+    drag: Option<f32>,
+    hovered: Option<usize>,
+    pressed: Option<usize>,
+    clicks: Vec<(usize, PointerButton)>,
+    /// Times rows were written (tests: not per frame).
+    #[cfg(test)]
+    pub fills: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct Row {
+    cells: Vec<Cell>,
+    selected: bool,
+    tip: String,
+    /// The cells laid out at the top of the window, for a left edge and a width. Measuring text
+    /// is most of what a row costs, and a scrolled row keeps its texts.
+    laid: Vec<DisplayCmd>,
+    laid_for: [f32; 2],
+}
+
+impl Row {
+    pub(crate) fn add(&mut self, cell: Cell) -> &mut Self {
+        self.cells.push(cell);
+        self
+    }
+    /// Shown while the pointer rests on the row.
+    pub(crate) fn tip(&mut self, tip: &str) -> &mut Self {
+        self.tip.push_str(tip);
+        self
+    }
+    // For the lists the next panels bring (plan M5 to M9).
+    #[allow(dead_code)]
+    pub(crate) fn select(&mut self, on: bool) -> &mut Self {
+        self.selected = on;
+        self
+    }
+}
+
+/// The state Axiom UI takes the tooltip of a part of a widget from.
+const TIP: &str = "__hover_tooltip";
+
+impl Rows {
+    pub(crate) fn new(scale: f32) -> Self {
+        Self {
+            scale,
+            ..Default::default()
+        }
+    }
+
+    fn end(&self) -> f32 {
+        (self.count as f32 * self.height - self.view).max(0.0)
+    }
+
+    /// The rows that are at least partly on screen.
+    fn visible(&self) -> Range<usize> {
+        if self.height <= 0.0 || self.view <= 0.0 {
+            return 0..0;
+        }
+        let first = (self.scroll / self.height) as usize;
+        let last = ((self.scroll + self.view) / self.height).ceil() as usize;
+        first.min(self.count)..last.min(self.count)
+    }
+
+    /// Brings the list to `count` rows in `view` logical pixels and has the rows on screen
+    /// written where they or the content (`key`) changed. `true`: it has to be drawn anew.
+    pub(crate) fn fill(
+        &mut self,
+        view: f32,
+        count: usize,
+        key: u64,
+        mut write: impl FnMut(usize, &mut Row),
+    ) -> bool {
+        let old = (self.view, self.count, self.scroll);
+        (self.view, self.count) = (view, count);
+        if self.follow && !self.away {
+            self.scroll = self.end();
+        }
+        self.scroll = self.scroll.clamp(0.0, self.end());
+        let key = (self.visible(), key);
+        let moved = old != (self.view, self.count, self.scroll);
+        if key == self.key {
+            return moved;
+        }
+        let first = std::mem::replace(&mut self.first, key.0.start);
+        let same = key.1 == self.key.1;
+        self.key = key;
+        std::mem::swap(&mut self.lines, &mut self.spare);
+        // Rows are written over: their lists keep what they allocated.
+        self.lines.resize_with(self.key.0.len(), Default::default);
+        for (at, row) in self.key.0.clone().zip(&mut self.lines) {
+            // Only scrolled: a row that was on screen moves over as it is.
+            let old = at.checked_sub(first).filter(|_| same);
+            if let Some(old) = old.and_then(|old| self.spare.get_mut(old)) {
+                std::mem::swap(row, old);
+                continue;
+            }
+            row.cells.clear();
+            row.tip.clear();
+            row.selected = false;
+            row.laid_for = [0.0; 2];
+            write(at, row);
+        }
+        #[cfg(test)]
+        {
+            self.fills += 1;
+        }
+        true
+    }
+
+    /// The rows clicked since this was last asked.
+    pub(crate) fn clicks(&mut self) -> std::vec::Drain<'_, (usize, PointerButton)> {
+        self.clicks.drain(..)
+    }
+
+    /// Scrolls so that `row` is on screen.
+    #[allow(dead_code)]
+    pub(crate) fn reveal(&mut self, row: usize) {
+        let top = row as f32 * self.height;
+        self.scroll_to(
+            self.scroll
+                .clamp(top + self.height - self.view, top.max(0.0)),
+        );
+    }
+
+    fn scroll_to(&mut self, to: f32) -> bool {
+        let to = to.clamp(0.0, self.end());
+        self.away = to < self.end() - 1.0;
+        std::mem::replace(&mut self.scroll, to) != to
+    }
+
+    /// The place of `row` in a list at `rect`, if it is on screen.
+    #[cfg(test)]
+    pub(crate) fn place(&self, rect: Rect, row: usize) -> Option<Rect> {
+        let y = rect.y + row as f32 * self.height - self.scroll;
+        self.key
+            .0
+            .contains(&row)
+            .then(|| Rect::new(rect.x, y, self.width(rect), self.height))
+    }
+
+    fn width(&self, rect: Rect) -> f32 {
+        rect.w - if self.end() > 0.0 { BAR } else { 0.0 }
+    }
+
+    /// The thumb of the scroll bar, while there is one.
+    fn thumb(&self, rect: Rect) -> Option<Rect> {
+        let end = self.end();
+        (end > 0.0).then(|| {
+            let h = (rect.h * self.view / (end + self.view)).clamp(24.0_f32.min(rect.h), rect.h);
+            let y = rect.y + (rect.h - h) * self.scroll / end;
+            Rect::new(rect.right() - BAR + 2.0, y, BAR - 4.0, h)
+        })
+    }
+
+    fn at(&self, rect: Rect, x: f32, y: f32) -> Option<usize> {
+        let inside = rect.contains(x, y) && x < rect.x + self.width(rect);
+        let row = ((y - rect.y + self.scroll) / self.height.max(1.0)) as usize;
+        (inside && row < self.count).then_some(row)
+    }
+}
+
+/// The widget that draws [`Rows`].
+pub(crate) struct RowsWidget(pub Arc<Mutex<Rows>>);
+
+impl RowsWidget {
+    fn rows(&self) -> MutexGuard<'_, Rows> {
+        // Only this thread uses it; a panic while it was held left at worst half a list.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn color(c: Color32) -> Color {
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    Color::rgba(r, g, b, a)
+}
+
+fn block(rect: Rect, radius: f32, fill: Color32) -> DisplayCmd {
+    DisplayCmd::DrawGeometry {
+        shape: Shape::Rect {
+            x: rect.x,
+            y: rect.y,
+            w: rect.w,
+            h: rect.h,
+            radius,
+        },
+        fill: Some(PaintFill::Solid(color(fill))),
+        stroke: None,
+        shadow: None,
+        antialias: radius > 0.0,
+    }
+}
+
+fn family(mono: bool) -> &'static str {
+    if mono {
+        "monospace"
+    } else {
+        "sans"
+    }
+}
+
+fn wide(m: &dyn TextMeasurer, text: &str, size: f32, mono: bool) -> f32 {
+    m.cursor_x_for_byte(text, text.len(), family(mono), size, 400)
+}
+
+/// The longest start of `text` that fits `width` with an ellipsis (all of it if it fits).
+fn cut(m: &dyn TextMeasurer, text: &str, size: f32, mono: bool, width: f32) -> (String, f32) {
+    // A line that long is cut anyway, and measuring takes time by its length.
+    let start = text
+        .char_indices()
+        .nth(1000)
+        .map_or(text, |(at, _)| &text[..at]);
+    let line = start.lines().next().unwrap_or("");
+    let all = wide(m, line, size, mono);
+    if all <= width && line.len() == text.len() {
+        return (line.to_owned(), all);
+    }
+    let room = width - wide(m, "…", size, mono);
+    let ends: Vec<usize> = line
+        .char_indices()
+        .map(|(at, _)| at)
+        .chain([line.len()])
+        .collect();
+    let fits = ends.partition_point(|&end| wide(m, &line[..end], size, mono) <= room);
+    let mut short = line[..ends[fits.saturating_sub(1)]].to_owned();
+    short.push('…');
+    let w = wide(m, &short, size, mono);
+    (short, w)
+}
+
+fn cell_width(m: &dyn TextMeasurer, cell: &Cell) -> f32 {
+    match cell {
+        Cell::Icon { size, .. } => *size,
+        Cell::Text(t) if t.width > 0.0 => t.width,
+        Cell::Text(t) => wide(m, &t.text, t.size, t.mono),
+        Cell::Chip(text, _) => wide(m, text, 11.0, false) + 12.0,
+    }
+}
+
+/// Lays the cells of a row out in `row`.
+fn lay_out(m: &dyn TextMeasurer, scale: f32, row: Rect, cells: &[Cell], out: &mut Vec<DisplayCmd>) {
+    let mut x = row.x + 6.0;
+    let middle = row.y + row.h * 0.5;
+    for (at, cell) in cells.iter().enumerate() {
+        let left = row.right() - 6.0 - x;
+        if left <= 0.0 {
+            break;
+        }
+        let mut run = |text: String, x: f32, size: f32, mono: bool, tint: Color32| {
+            out.push(DisplayCmd::DrawGlyphRun {
+                font_family: family(mono).into(),
+                text,
+                x,
+                y: middle,
+                size,
+                weight: 400,
+                color: color(tint),
+                align: TextAlign::Left,
+                max_width: None,
+                glyphs: vec![],
+            });
+        };
+        let mut width = cell_width(m, cell);
+        match cell {
+            Cell::Icon { icon, size, tint } => out.push(DisplayCmd::DrawImage {
+                texture: ResourceHandle::new(super::panel::ICONS, 1),
+                src_rect: {
+                    let [x, y, w, h] = texels(*icon, size * scale);
+                    Rect::new(x, y, w, h)
+                },
+                dst_rect: Rect::new(x, middle - size * 0.5, *size, *size),
+                tint: color(*tint),
+                nine_slice: None,
+            }),
+            Cell::Text(t) => {
+                let rest = |c: &Cell| cell_width(m, c) + GAP;
+                let after: f32 = if t.cut {
+                    cells[at + 1..].iter().map(rest).sum()
+                } else {
+                    0.0
+                };
+                let limit = if t.width > 0.0 { t.width } else { left - after };
+                let (text, w) = cut(m, &t.text, t.size, t.mono, limit.max(24.0).min(left));
+                if t.width == 0.0 {
+                    width = w;
+                }
+                run(text, x, t.size, t.mono, t.color);
+            }
+            Cell::Chip(text, tint) => {
+                let back = Rect::new(x, middle - 8.0, width, 16.0);
+                run(text.clone(), x + 6.0, 11.0, false, *tint);
+                let text = out.pop();
+                out.push(block(back, 8.0, super::theme::CONTROL));
+                out.extend(text);
+            }
+        }
+        x += width + GAP;
+    }
+}
+
+/// `command` (of [`lay_out`]) `dy` lower.
+fn lowered(command: &DisplayCmd, dy: f32) -> DisplayCmd {
+    let mut command = command.clone();
+    match &mut command {
+        DisplayCmd::DrawGlyphRun { y, .. } => *y += dy,
+        DisplayCmd::DrawImage { dst_rect, .. } => dst_rect.y += dy,
+        DisplayCmd::DrawGeometry {
+            shape: Shape::Rect { y, .. },
+            ..
+        } => *y += dy,
+        _ => {}
+    }
+    command
+}
+
+impl WidgetPaintProvider for RowsWidget {
+    fn preferred_size(
+        &self,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+    ) -> Option<(f32, f32)> {
+        Some((80.0, 40.0))
+    }
+
+    fn emit_display_cmds(
+        &self,
+        _rect: Rect,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+        _out: &mut Vec<DisplayCmd>,
+    ) {
+    }
+
+    fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        let mut rows = self.rows();
+        let rows = &mut *rows;
+        let (width, scale) = (rows.width(ctx.rect), rows.scale);
+        let mut children = Vec::with_capacity(rows.lines.len() * 4 + 2);
+        for (at, row) in (rows.first..).zip(&mut rows.lines) {
+            let y = ctx.rect.y + at as f32 * rows.height - rows.scroll;
+            let place = Rect::new(ctx.rect.x, y, width, rows.height);
+            if row.selected {
+                children.push(block(place, 4.0, super::theme::ACCENT_SOFT));
+            } else if ctx.hovered && rows.hovered == Some(at) {
+                children.push(block(place, 4.0, super::theme::CONTROL));
+            }
+            if row.laid_for != [place.x, width] {
+                row.laid_for = [place.x, width];
+                row.laid.clear();
+                let top = Rect::new(place.x, 0.0, width, place.h);
+                lay_out(ctx.text_measurer, scale, top, &row.cells, &mut row.laid);
+            }
+            children.extend(row.laid.iter().map(|command| lowered(command, y)));
+        }
+        if let Some(thumb) = rows.thumb(ctx.rect) {
+            let held = rows.drag.is_some();
+            let fill = if held {
+                super::theme::MUTED
+            } else {
+                super::theme::BORDER
+            };
+            children.push(block(thumb, 3.0, fill));
+        }
+        let r = ctx.rect;
+        // One that is out of room draws nothing: an empty clip is refused with the whole list.
+        if r.w > 0.0 && r.h > 0.0 {
+            out.push(DisplayCmd::Clip {
+                shape: Shape::rect(r.x, r.y, r.w, r.h),
+                rule: FillRule::EvenOdd,
+                children,
+            });
+        }
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut WidgetEventCtx<'_>,
+        kind: &str,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let mut rows = self.rows();
+        let left = button == PointerButton::Left;
+        let over = rows.at(ctx.rect, x, y);
+        match kind {
+            "pointerdown" => {
+                rows.pressed = over;
+                if let Some(thumb) = rows.thumb(ctx.rect).filter(|t| left && x >= t.x - 2.0) {
+                    // Beside the thumb, its middle comes to the pointer.
+                    let inside = (thumb.y..thumb.bottom()).contains(&y);
+                    rows.drag = Some(if inside { y - thumb.y } else { thumb.h * 0.5 });
+                    ctx.request_capture = Some(true);
+                    drop(rows);
+                    self.on_pointer_event(ctx, "pointermove", button, x, y);
+                    ctx.dirty_paint = true;
+                }
+                true
+            }
+            "pointermove" => {
+                if let (Some(on), Some(thumb)) = (rows.drag, rows.thumb(ctx.rect)) {
+                    let room = (ctx.rect.h - thumb.h).max(1.0);
+                    let to = (y - on - ctx.rect.y) / room * rows.end();
+                    ctx.dirty_paint |= rows.scroll_to(to);
+                    return true;
+                }
+                if std::mem::replace(&mut rows.hovered, over) != over {
+                    ctx.dirty_paint = true;
+                    let row = over.and_then(|at| rows.lines.get(at.checked_sub(rows.first)?));
+                    let tip = row.map_or(String::new(), |row| row.tip.clone());
+                    ctx.state.insert(TIP.into(), TypedValue::String(tip));
+                }
+                false
+            }
+            "pointerup" => {
+                if left && rows.drag.take().is_some() {
+                    ctx.request_capture = Some(false);
+                    ctx.dirty_paint = true;
+                } else if let Some(row) = rows.pressed.take().filter(|_| ctx.press_matched) {
+                    // Released on another row, or on none: no click.
+                    if over == Some(row) {
+                        rows.clicks.push((row, button));
+                    }
+                }
+                true
+            }
+            "pointercancel" => {
+                rows.drag = None;
+                ctx.dirty_paint = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, _dx: f32, dy: f32) -> bool {
+        let mut rows = self.rows();
+        let to = rows.scroll - dy;
+        ctx.dirty_paint |= rows.scroll_to(to);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scrolled_list_writes_only_the_rows_that_come_in() {
+        let mut rows = Rows::new(1.0);
+        rows.height = 20.0;
+        let mut written = vec![];
+        let mut fill = |rows: &mut Rows, key| {
+            written.clear();
+            let drawn = rows.fill(100.0, 4000, key, |at, row| {
+                written.push(at);
+                row.add(Cell::Chip(at.to_string(), Color32::WHITE));
+            });
+            let shown = |(at, row): (usize, &Row)| {
+                assert_eq!(row.cells, [Cell::Chip(at.to_string(), Color32::WHITE)]);
+            };
+            (rows.first..).zip(&rows.lines).for_each(shown);
+            assert_eq!(rows.lines.len(), rows.visible().len());
+            (drawn, written.clone())
+        };
+        assert_eq!(fill(&mut rows, 1), (true, (0..5).collect()));
+        assert_eq!(fill(&mut rows, 1), (false, vec![]));
+        for (to, new) in [
+            (10.0, vec![5]),
+            (15.0, vec![]),
+            (60.0, vec![6, 7]),
+            (0.0, vec![0, 1, 2]),
+            (2000.0, (100..105).collect()),
+        ] {
+            rows.scroll_to(to);
+            assert_eq!(fill(&mut rows, 1).1, new, "{to}");
+        }
+        assert_eq!(fill(&mut rows, 2), (true, (100..105).collect()));
+    }
+}

@@ -1159,7 +1159,11 @@ impl App {
             Ok(())
         };
         let size = [window.width(), window.height()].map(|v| (v * points).round() as u32);
-        match ready.and_then(|()| bars.prepare(editor, size)) {
+        let ready = ready.and_then(|()| bars.prepare(editor, size));
+        if let Some(menu) = editor.panel_menu.take() {
+            bars.open_panel_menu(menu);
+        }
+        match ready {
             Ok(()) => {
                 let [x, y, w, h] = bars.middle();
                 let middle = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
@@ -5191,6 +5195,7 @@ impl App {
             &ctx,
             output,
             game_ctx.as_ref().zip(game_output),
+            self.editor.as_mut().map(|editor| &mut editor.panels),
             self.plugin_huds
                 .as_mut()
                 .map(|huds| (huds, hud_scale, f64::from(elapsed) * 1000.0)),
@@ -5228,6 +5233,12 @@ impl App {
         if let Some(error) = self.plugin_huds.as_mut().and_then(|h| h.take_failure()) {
             self.drop_plugin_huds(&error);
             retake |= capturing;
+        }
+        if let Some(editor) = &mut self.editor {
+            if let Some(error) = editor.panels.take_failure() {
+                editor.problem(&error);
+                retake |= capturing;
+            }
         }
         if let Some(error) = self.bars.as_mut().and_then(|bars| bars.take_failure()) {
             self.drop_bars(&error);
@@ -5439,7 +5450,8 @@ impl ApplicationHandler for App {
             if crate::ui_host::UiHost::draws_on(renderer.config.format) {
                 let hud = crate::content_hud::ContentHud::new();
                 self.plugin_huds = Some(crate::plugin_hud::PluginHuds::with_fonts(hud.fonts()));
-                if self.editor.is_some() {
+                if let Some(editor) = &mut self.editor {
+                    editor.panels = editor::panel::Panels::with_fonts(hud.fonts());
                     let scale = window.scale_factor() as f32;
                     self.bars = Some(editor::bars::Bars::new(hud.fonts(), scale)?);
                 }

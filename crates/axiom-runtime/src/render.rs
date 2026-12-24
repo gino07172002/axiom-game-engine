@@ -928,7 +928,9 @@ impl Renderer {
         game: Option<(&egui::Context, egui::FullOutput)>,
         screenshot: Option<&Path>,
     ) -> Result<bool> {
-        self.render_with_overlay(snapshot, ctx, output, game, None, None, None, screenshot)
+        self.render_with_overlay(
+            snapshot, ctx, output, game, None, None, None, None, screenshot,
+        )
     }
 
     /// [`Renderer::render`], then the Axiom UI layers on top of everything: the `plugins`' HUDs
@@ -942,6 +944,7 @@ impl Renderer {
         ctx: &egui::Context,
         output: egui::FullOutput,
         game: Option<(&egui::Context, egui::FullOutput)>,
+        panels: Option<&mut crate::editor::panel::Panels>,
         mut plugins: Option<(&mut crate::plugin_hud::PluginHuds, f32, f64)>,
         mut content: Option<(&mut crate::content_hud::ContentHud, f32)>,
         overlay: Option<Overlay>,
@@ -2338,6 +2341,9 @@ impl Renderer {
             size_in_pixels: [self.config.width, self.config.height],
             pixels_per_point: output.pixels_per_point,
         };
+        if let Some(panels) = panels {
+            stats.ui_draw_calls += panels.render(&self.device, &self.queue, &mut self.egui);
+        }
         let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
         stats.ui_draw_calls += jobs.len() as u32;
         extra.extend(self.egui.update_buffers(

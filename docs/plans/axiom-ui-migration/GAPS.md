@@ -21,11 +21,14 @@
 | F4 必要 | 備援字型加入符號字型(`seguisym.ttf`) | `◀ ▶` 等幾何符號不再畫成方框 | G-72 |
 | D1 必要 | `Dock` 畫出並操作浮動視窗(`DockWorkspace::windows`):移動、縮放、把分頁拖出成視窗、拖回主區 | 讀入有浮動視窗的版面,視窗畫得出來、可拖動;拖一個分頁到空白處會變成視窗 | G-82 |
 | D2 必要 | `Dock` 的分頁可以有自己的標題與圖示(和 ID 分開)、個別設定能不能關閉;放不下的分頁從「…」選得到 | 15 個分頁的一組在 600 px 寬時,每個分頁都到得了 | G-83 |
+| I1 必要 | 內嵌的 `UiSession`(沒有 `desktop` 功能)也有 `ime_preedit(surface, text, cursor)` 與 `ime_cursor_area(surface)` | 引擎視窗裡打注音:組字中的字顯示在欄位內並有底線,候選字視窗在游標旁 | G-85 |
+| I2 必要 | 綁定的文字欄連續收到多個輸入事件時,以最新的值接著編輯,不必先排版 | 不呼叫 `resolve_*`,連送 `text_input("a")`、`text_input("b")`,綁定值是 `ab` | G-86 |
 | F6 必要 | 選單(`MenuBar`、`ContextMenu`)高過視窗時可以捲動 | 40 個項目的選單在 600 px 高的視窗裡,每一項都點得到 | G-78 |
 | F7 必要 | 選單項目可以有 `tooltip`,停用的項目也顯示(`disabled_tooltip`) | 滑鼠停在停用的項目上,看得到為什麼停用 | G-77 |
 | F8 次要 | `icon_uv` 接受 0–1 的比例,或在文件寫明是貼圖像素 | 512 px 圖集裡的一格用一種寫明的單位就能畫對 | G-79 |
 | F9 次要 | 不能點的元件也能顯示宿主上傳的貼圖(`Image texture=@id`) | 選單列的標誌畫得出來,不必用按鈕 | G-80 |
 | F10 次要 | `Button` 右側可以再放一個圖示;量寬度時算進備援字型的字 | 下拉按鈕右邊有箭頭;文字含 `▾` 時不折行 | G-81 |
+| F11 次要 | 顯示清單部分改變時,沿用沒變的文字的整形結果(例如以「文字、字型、大小」快取) | 150 段文字整張下移 7 px,繪製端 CPU 時間明顯低於第一次畫 | G-87 |
 | F5 次要 | `Slider` 的讀數可以設小數位數或關掉 | 範圍 0.02–1 的滑桿顯示 `0.28`,或不顯示讀數 | G-74 |
 | H1 次要 | `axiom_ui` 再匯出 `DisplayCmd` 欄位用到的型別(`NineSlice`、`NineSliceCenter`、`GlyphItem`) | 引擎拿掉對 `axiom-ui-core` 的直接依賴仍可編譯 | G-71 |
 
@@ -52,10 +55,10 @@ B 組(`encode_to_view`、`prepare`、`hit_test`、`release_gpu_resources`、共�
 | G-6 | 已提交的 `e4077bd` 沒有 `UiSession::diagnostics`(README/QUICKSTART 寫的 API 有部分只在未提交的工作中) | S1 編譯 | 小 | 依固定 rev 的實際 API 寫;文件與已提交版本不一致 | 上游已修 |
 | G-7 | `lower_to_display_list` 的 `UiRuntimeSnapshot` 沒有 hover、按下、焦點、拖曳中的滑桿等互動狀態,繪製結果無法顯示按鈕回饋與鍵盤焦點 | S2 讀 `UiRuntimeSnapshot` 欄位(讀碼確認,尚未實作時碰到) | 卡(HUD 按鈕沒有 hover/按下效果,鍵盤操作看不到焦點) | 宿主在 display list 上自己疊加回饋框;建議 snapshot 加入 `hovered`/`pressed`/`focused` widget ID | 已解決(`282369f`,2026-12-23 驗收:hover、按下、焦點外觀;測試 `buttons_show_hover_press_and_pause`) |
 | G-8 | `lower_to_display_list` 的 image 需要宿主先上傳 texture 並傳入 `UploadedTextureInfo`,沒有給的 image 畫成空框(`adv-A.png` 上方) | S2 | 小 | 宿主上傳 `ui.document.images` 的圖再傳入 | 已證實 |
-| G-9 | `for` 迴圈產生的列沒有虛擬化:每幀成本隨列數線性成長(1,000 列 5.28 ms、4,000 列 14.06 ms,steady p50;egui 的 `show_rows` 只畫看得到的列) | S3 Console(`target/ui-spike/s3`,依賴 opt-level 2) | 卡(Console 上限 2,000 列以上、Hierarchy、Assets 都會超出 16 ms) | 長清單改用虛擬化的 `TableView`,或在引擎端以 `WidgetPaintProvider` 自訂虛擬化的列元件 | 上游已加 API(`282369f`,讀碼),到 M4–M9 用到時驗收 |
-| G-10 | 清單狀態只能整份替換:新增一列要 `set_state` 整個 `List`(1,000 列 16.2 ms、4,000 列 31.8 ms,含 render) | S3 | 卡(Console 每幀可能新增訊息) | 限制每幀更新次數、只送可見範圍;建議 SDK 提供 list append/splice 的 patch | 上游已加 API(`282369f`,讀碼),到 M4–M9 用到時驗收 |
-| G-11 | 迴圈內不能有固定 ID(`static_id_in_loop`),而 action 參數不會解析迴圈變數:`-> open(@row.seq)` 送出的是字面字串 `"@row.seq"`;點到的是匿名 ID(`anon_0_1_0_0_0`),宿主無法得知點的是哪一列 | S3 點擊 Console 的一列 | 做不到(以 `for` 做的可點擊清單無法知道點了哪一項) | 用 `TableView`/`ListBox`/`TreeView` 的選取綁定(值為第一欄),或自訂元件;建議 action 參數支援迴圈項目的綁定 | 上游已加 API(`282369f`,讀碼),到 M4–M9 用到時驗收 |
-| G-12 | `TableView` 的列只是字串:不能逐列設定顏色、圖示、徽章或連結,字型固定(前兩欄 sans、之後 monospace) | S3 讀 `TableViewWidget`(讀碼確認) | 卡(Console 的等級顏色、Problems 的嚴重度圖示、Hierarchy 的圖示都會消失) | 引擎端以 `WidgetPaintProvider` 自訂列元件 | 上游已加 API(`282369f`,讀碼),到 M4–M9 用到時驗收 |
+| G-9 | `for` 迴圈產生的列沒有虛擬化:每幀成本隨列數線性成長(1,000 列 5.28 ms、4,000 列 14.06 ms,steady p50;egui 的 `show_rows` 只畫看得到的列) | S3 Console(`target/ui-spike/s3`,依賴 opt-level 2) | 卡(Console 上限 2,000 列以上、Hierarchy、Assets 都會超出 16 ms) | 長清單改用虛擬化的 `TableView`,或在引擎端以 `WidgetPaintProvider` 自訂虛擬化的列元件 | 上游已加 API(`282369f`,讀碼),引擎端改用自己的虛擬清單 `editor/rows.rs`(M4b),上游的 API 未驗收 |
+| G-10 | 清單狀態只能整份替換:新增一列要 `set_state` 整個 `List`(1,000 列 16.2 ms、4,000 列 31.8 ms,含 render) | S3 | 卡(Console 每幀可能新增訊息) | 限制每幀更新次數、只送可見範圍;建議 SDK 提供 list append/splice 的 patch | 上游已加 API(`282369f`,讀碼),引擎端改用自己的虛擬清單 `editor/rows.rs`(M4b),上游的 API 未驗收 |
+| G-11 | 迴圈內不能有固定 ID(`static_id_in_loop`),而 action 參數不會解析迴圈變數:`-> open(@row.seq)` 送出的是字面字串 `"@row.seq"`;點到的是匿名 ID(`anon_0_1_0_0_0`),宿主無法得知點的是哪一列 | S3 點擊 Console 的一列 | 做不到(以 `for` 做的可點擊清單無法知道點了哪一項) | 用 `TableView`/`ListBox`/`TreeView` 的選取綁定(值為第一欄),或自訂元件;建議 action 參數支援迴圈項目的綁定 | 上游已加 API(`282369f`,讀碼),引擎端改用自己的虛擬清單 `editor/rows.rs`(M4b),上游的 API 未驗收 |
+| G-12 | `TableView` 的列只是字串:不能逐列設定顏色、圖示、徽章或連結,字型固定(前兩欄 sans、之後 monospace) | S3 讀 `TableViewWidget`(讀碼確認) | 卡(Console 的等級顏色、Problems 的嚴重度圖示、Hierarchy 的圖示都會消失) | 引擎端以 `WidgetPaintProvider` 自訂列元件 | 上游已加 API(`282369f`,讀碼),引擎端改用自己的虛擬清單 `editor/rows.rs`(M4b),上游的 API 未驗收 |
 | G-13 | 第一次繪製含較多文字的畫面要 149 ms(同 G-4) | S3 第一次 render | 卡 | 同 G-4 | 上游已加 API(`282369f`,讀碼),同 G-4 |
 | G-14 | 嵌入模式也會帶進桌面平台依賴:`axiom-ui` 無條件依賴 `axiom-ui-platform`,後者帶 `rfd`(檔案對話框)、`arboard`(剪貼簿);`axiom-ui-render` 帶 `cosmic-text`。沒有 feature 可以關掉,引擎的 headless/CLI 建置也會編譯它們 | M1 加依賴後 `cargo tree -p axiom-runtime -e normal -i rfd` / `-i arboard` | 小(建置時間與依賴面變大;第一次建置 `axiom-runtime` 約 10 分鐘,debug,含 Axiom UI 全部 crate) | 暫時接受;建議 SDK 把 platform 服務放到 default feature 後面,嵌入者可以關掉 | 已解決(`282369f`,2026-12-23 驗收:`desktop` feature 可關,引擎改用 `default-features = false`,`rfd`、`arboard` 不再進依賴) |
 | G-15 | 沒有「這一點有沒有落在可互動元件上」的查詢:`pointer_event` 一呼叫就會派送事件,`consumed` 也不保證只在命中元件時為真。宿主要決定輸入給誰(Axiom UI 還是 egui/遊戲),只能自己列出可互動元件的 ID,再逐一用 `layout_rect` 比對 | M1 `ui_host::UiHost::claims`(手動維護 `FPS_HUD_TARGETS`) | 卡(每份 HUD 都要多維護一份 ID 清單,漏列就點不到;M4 的 dock 與 `ViewportHole` 分流會更麻煩) | 宿主維護清單;建議 SDK 提供不派送的 `hit_test(x, y) -> Option<author_id>`,並標出元件是否可互動 | 上游已加 API(`282369f`,讀碼),`UiSession::hit_test`;M3 接上時驗收 |
@@ -127,3 +130,7 @@ B 組(`encode_to_view`、`prepare`、`hit_test`、`release_gpu_resources`、共�
 | G-81 | `Button` 只有左側一個圖示。把 `▾` 寫進文字時,寬度算少了,`▾` 折到第二行、畫在按鈕下緣 | 編輯器工具列的世界、場景、時間倍率下拉按鈕(`target/ui-m3/menu.png` 的第一版;推測是備援字型的字寬沒算進去,沒有另外查證) | 小(看不出是下拉) | 跳過:不顯示箭頭 | 未解決 |
 | G-82 | `Dock` 元件只畫主區:`compute_layout_parts` 不含 `DockWorkspace::windows`,沒有浮動視窗的外框、移動與縮放,分頁也不能拖出成視窗(`DockController::float_pane` 有,元件沒有用) | M4 的 dock(讀碼:`standard_widgets.rs` 的 `DockWidget`、`dock.rs`)。編輯器的 World 分頁預設開成浮動視窗,使用者存的版面也可能有 | 做不到(換過去會少掉浮動視窗) | 跳過:dock 留在 `egui_dock`,等 Axiom UI 支援後再換。面板先各自改寫,畫在分頁的內容區 | 待 Axiom UI |
 | G-83 | `Dock` 分頁的文字就是 pane 的 ID,沒有另外的標題與圖示;`closable` 只能整個 dock 設定;放不下的分頁只畫一個不能點的「…」 | 同上(讀碼) | 卡(分頁多時到不了後面的) | 同 G-82 | 待 Axiom UI |
+| G-84 | 選單、下拉與提示框畫不出 session 自己的範圍。面板是一個和分頁一樣大的 session,分頁矮時下拉清單會被切掉 | M4b 的 Console 來源下拉(面板約 200 px 高,清單 5 項) | 中 | 引擎端處理:面板的選單交給蓋住整個視窗的選單列 session 開(`Bars::open_panel_menu`);提示框仍受面板範圍限制 | 部分解決 |
+| G-85 | 不啟用 `desktop` 功能時,`UiSession` 沒有輸入法的組字接口:`on_ime_preedit`、`on_ime_commit`、`ime_cursor_area` 都只在 `impl StandaloneUiApp for UiSession` 裡(`axiom-ui/src/lib.rs`,讀碼) | M4b:Console 篩選欄打中文 | 卡(看不到正在組的字;候選字視窗只能放在整個欄位下方,不在游標處) | 跳過:確認後的字照常輸入,組字過程不顯示 | 待 Axiom UI |
+| G-86 | 有雙向綁定的 `Input` 編輯的是上次排版時的文字:兩次排版之間來了兩個輸入事件,第二個會蓋掉第一個 | M4b:Console 篩選欄在同一幀收到 `AGE ` 和 `2`,只剩 `2`(測試實測) | 錯(幀率低或打字快時掉字) | 引擎端在同一幀的兩個編輯事件之間多排版一次(`Panel::input`) | 已繞過,待 Axiom UI |
+| G-87 | 顯示清單只要有一處改變,繪製端就整張重建:每段文字重新整形、全部頂點重新上傳(`build_fast_batch`,讀碼) | M4b:1920×1080 的清單每幀捲動 7 px,約 50 列、150 段文字:引擎端排版 0.09 ms,加上繪製 2.4 ms(debug、依賴 opt-level 2,中位數,200 幀) | 小(只在內容改變的幀;不變時不重畫) | 不繞過 | 待 Axiom UI |

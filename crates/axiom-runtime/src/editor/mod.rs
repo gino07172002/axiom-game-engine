@@ -12,10 +12,12 @@ pub use commands::register_topics;
 pub use thumbs::validate_thumbnails_gpu;
 mod layout;
 mod options;
+pub(crate) mod panel;
 mod panels;
 pub(crate) mod record;
 mod resource;
 mod rig;
+mod rows;
 mod theme;
 mod thumbs;
 mod timeline;
@@ -64,6 +66,8 @@ mod graph_tests;
 mod hierarchy_tests;
 #[cfg(test)]
 mod inspector_tests;
+#[cfg(test)]
+mod panel_tests;
 #[cfg(test)]
 mod parity;
 #[cfg(test)]
@@ -567,6 +571,9 @@ pub(crate) struct Editor {
     pub(crate) gpu_alloc: Option<u64>,
     /// What the bars gave since the last frame (`bars::Bars`), run at the end of the next one.
     pub(crate) bar_runs: Vec<bars::BarRun>,
+    /// The panels Axiom UI draws, and the menu one of them opens over the window.
+    pub(crate) panels: panel::Panels,
+    pub(crate) panel_menu: Option<panel::PanelMenu>,
     /// This process's video memory on the render adapter (host-supplied, every 2 s).
     pub(crate) vram: Option<crate::vram::VramReading>,
     /// Bridge requests accepted so far and the time since the last one (host-supplied).
@@ -775,6 +782,8 @@ impl Editor {
             frame_stats: Default::default(),
             gpu_alloc: None,
             bar_runs: Vec::new(),
+            panels: Default::default(),
+            panel_menu: None,
             vram: None,
             bridge_activity: (0, None),
             component_hints: Default::default(),

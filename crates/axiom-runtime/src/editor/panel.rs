@@ -1,0 +1,900 @@
+//! Panels of the editor drawn by Axiom UI (plan M4b). A panel is one Axiom UI session that fills
+//! its dock tab. It draws into a texture of its own, which egui shows as an image: so egui's
+//! floating windows and pop-ups stay above or below it as they are ordered, and a panel that did
+//! not change is not drawn again. All panels share one renderer and the fonts.
+//!
+//! While the dock is egui's, a panel gets its input through egui ([`Panel::begin`]): egui knows
+//! what is on top and which widget has the keyboard.
+//!
+//! A frame of a panel, in [`Editor::show_panel`]: [`Panel::begin`] (input), the commands the
+//! input gave ([`Panel::take`]), [`Panel::end`] (values, layout).
+use super::bars::{BarRun, Values};
+use super::icons::{self, Icon};
+use super::rows::{Rows, RowsWidget};
+use super::{theme, Editor};
+use anyhow::{Context, Result};
+use axiom_ui::{
+    wgpu, ActionRef, App, AxiomWgpuRenderer, Color, FontSystem, KeyModifiers, PointerButton,
+    ResourceHandle, UiKeyEvent, UiSession, WidgetPaintProvider,
+};
+use egui::{Color32, Event, ImeEvent, Pos2, TextureId, Ui};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// The icon atlas on the panels' renderer: `icon_texture=1`.
+pub(crate) const ICONS: u32 = 1;
+
+/// The texture a panel draws into.
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+/// What a panel is made of.
+pub(crate) struct Spec {
+    pub document: String,
+    /// Widgets of the panel's own, by the kind the document names them with. `Rows` is always
+    /// there ([`Panel::rows`]).
+    pub widgets: Vec<(&'static str, Arc<dyn WidgetPaintProvider>)>,
+}
+
+/// A menu a panel opens. The bars show it, over the whole window: a panel can be too small.
+pub(crate) struct PanelMenu {
+    /// A press that closes it does not open the same one again.
+    pub id: &'static str,
+    /// Window points.
+    pub at: Pos2,
+    pub items: Vec<PanelItem>,
+}
+
+pub(crate) struct PanelItem {
+    pub label: String,
+    pub checked: bool,
+    pub disabled: bool,
+    pub run: BarRun,
+}
+
+/// The editor's Axiom UI panels, by name.
+#[derive(Default)]
+pub(crate) struct Panels {
+    fonts: Option<Arc<FontSystem>>,
+    list: Vec<(&'static str, Panel)>,
+    gpu: Option<Gpu>,
+    failure: Option<anyhow::Error>,
+    /// Panels that failed: they stay empty (their commands are in the menus and the palette).
+    broken: Vec<&'static str>,
+}
+
+struct Gpu {
+    device: wgpu::Device,
+    renderer: AxiomWgpuRenderer,
+}
+
+pub(crate) struct Panel {
+    session: UiSession,
+    given: Rc<RefCell<Vec<ActionRef>>>,
+    rows: Arc<Mutex<Rows>>,
+    scratch: String,
+    scale: f32,
+    /// Its place in the window, in egui points on whole pixels.
+    place: egui::Rect,
+    /// Buttons held that went down in the panel (left, right, middle).
+    held: [bool; 3],
+    hovered: bool,
+    /// It has the keyboard: a control of it is focused.
+    keys: bool,
+    /// An input method is composing text.
+    composing: bool,
+    modifiers: KeyModifiers,
+    revision: i64,
+    /// Drawn this frame.
+    shown: bool,
+    /// The texture is behind the session.
+    stale: bool,
+    texture: Option<wgpu::Texture>,
+    /// The texture's name in egui.
+    image: Option<TextureId>,
+}
+
+impl Panels {
+    pub(crate) fn with_fonts(fonts: Arc<FontSystem>) -> Self {
+        Self {
+            fonts: Some(fonts),
+            ..Default::default()
+        }
+    }
+
+    fn fonts(&mut self) -> Arc<FontSystem> {
+        #[cfg(test)]
+        if self.fonts.is_none() {
+            // Reading the system's fonts for every editor of every test takes minutes.
+            static FONTS: std::sync::OnceLock<Arc<FontSystem>> = std::sync::OnceLock::new();
+            let fonts = FONTS.get_or_init(|| Arc::new(FontSystem::with_system_defaults()));
+            self.fonts = Some(fonts.clone());
+        }
+        self.fonts
+            .get_or_insert_with(|| Arc::new(FontSystem::with_system_defaults()))
+            .clone()
+    }
+
+    /// Takes the panel `name` out for a frame, made from `spec` (given the scale) when there is
+    /// none for the scale of `ctx`.
+    fn open(
+        &mut self,
+        name: &'static str,
+        ctx: &egui::Context,
+        spec: impl FnOnce(f32) -> Spec,
+    ) -> Result<Panel> {
+        let scale = ctx.pixels_per_point();
+        let at = self.list.iter().position(|(n, _)| *n == name);
+        let old = at.map(|at| self.list.swap_remove(at).1);
+        match old {
+            Some(panel) if (panel.scale - scale).abs() < 1e-3 => Ok(panel),
+            old => {
+                // Icons are picked for a scale: another one starts anew, in the same image.
+                let mut new = Panel::new(self.fonts(), scale, spec(scale))
+                    .with_context(|| format!("the {name} panel"))?;
+                new.image = old.and_then(|old| old.image);
+                Ok(new)
+            }
+        }
+    }
+
+    pub(crate) fn take_failure(&mut self) -> Option<anyhow::Error> {
+        self.failure.take()
+    }
+
+    /// Draws the panels that changed into their textures, before egui (`egui`) shows them. One
+    /// that fails keeps its last picture, and the host gets the reason. Returns the draw calls.
+    pub(crate) fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        egui: &mut egui_wgpu::Renderer,
+    ) -> u32 {
+        self.try_render(device, queue, egui).unwrap_or_else(|e| {
+            self.failure = Some(e);
+            0
+        })
+    }
+
+    fn try_render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        egui: &mut egui_wgpu::Renderer,
+    ) -> Result<u32> {
+        if self.gpu.as_ref().is_some_and(|gpu| &gpu.device != device) {
+            // Another device has other textures, and another egui renderer their names.
+            self.gpu = None;
+            for (_, panel) in &mut self.list {
+                (panel.image, panel.texture) = (None, None);
+            }
+        }
+        let (mut draws, mut result) = (0, Ok(()));
+        for (_, panel) in &mut self.list {
+            if !std::mem::take(&mut panel.shown) {
+                // A hidden panel holds no texture: its image is one pixel until it shows again.
+                if let (Some(_), Some(id)) = (panel.texture.take(), panel.image) {
+                    let blank = texture(device, [1, 1]).create_view(&Default::default());
+                    let nearest = wgpu::FilterMode::Nearest;
+                    egui.update_egui_texture_from_wgpu_texture(device, &blank, nearest, id);
+                }
+                continue;
+            }
+            let fonts = self.fonts.as_ref().context("panels have fonts")?;
+            let gpu = match &mut self.gpu {
+                Some(gpu) => gpu,
+                none => none.insert(Gpu::new(device, queue)?),
+            };
+            match panel.render(gpu, queue, fonts, egui) {
+                Ok(calls) => draws += calls,
+                Err(error) => result = Err(error),
+            }
+        }
+        result.map(|()| draws)
+    }
+}
+
+impl Editor {
+    /// Shows the panel `name` in the rest of `ui`: `frame` runs it. One that fails is reported
+    /// once and stays empty.
+    pub(super) fn show_panel(
+        &mut self,
+        ui: &mut Ui,
+        name: &'static str,
+        spec: impl FnOnce(f32) -> Spec,
+        frame: impl FnOnce(&mut Self, &mut Ui, &mut Panel) -> Result<()>,
+    ) {
+        if self.panels.broken.contains(&name) {
+            return;
+        }
+        let result = self
+            .panels
+            .open(name, ui.ctx(), spec)
+            .and_then(|mut panel| {
+                let result = frame(self, ui, &mut panel);
+                self.panels.list.push((name, panel));
+                result
+            });
+        if let Err(error) = result {
+            self.panels.broken.push(name);
+            self.problem(&error);
+        }
+    }
+}
+
+impl Gpu {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self> {
+        let mut renderer = AxiomWgpuRenderer::new(device, queue, FORMAT);
+        let (rgba, w, h) = icons::atlas()?;
+        let handle = ResourceHandle::new(ICONS, 1);
+        renderer.upload_rgba_texture(device, queue, handle, w, h, &rgba);
+        Ok(Self {
+            device: device.clone(),
+            renderer,
+        })
+    }
+}
+
+fn texture(device: &wgpu::Device, [width, height]: [u32; 2]) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("editor panel"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+/// The properties of an icon in a document for `scale`.
+pub(super) fn icon(icon: Icon, size: f32, scale: f32) -> String {
+    let [x, y, w, h] = icons::texels(icon, size * scale);
+    format!("icon_texture={ICONS} icon_uv=\"{x},{y},{w},{h}\" icon_size={size}")
+}
+
+impl Panel {
+    fn new(fonts: Arc<FontSystem>, scale: f32, spec: Spec) -> Result<Self> {
+        let given = Rc::new(RefCell::new(Vec::new()));
+        let commands = given.clone();
+        let rows = Arc::new(Mutex::new(Rows::new(scale)));
+        let mut app = App::new()
+            .fonts(fonts)
+            .register_widget("Rows", Arc::new(RowsWidget(rows.clone())))
+            .command("*", move |c| commands.borrow_mut().push(c.action.clone()));
+        for (kind, widget) in spec.widgets {
+            app = app.register_widget(kind, widget);
+        }
+        Ok(Self {
+            session: app.load_aul(spec.document).into_session()?,
+            given,
+            rows,
+            scratch: String::new(),
+            scale,
+            place: egui::Rect::NOTHING,
+            held: [false; 3],
+            hovered: false,
+            keys: false,
+            composing: false,
+            modifiers: KeyModifiers::default(),
+            revision: 0,
+            shown: false,
+            stale: true,
+            texture: None,
+            image: None,
+        })
+    }
+
+    pub(crate) fn session(&mut self) -> &mut UiSession {
+        &mut self.session
+    }
+
+    pub(super) fn values(&mut self) -> Values<'_> {
+        Values::new(&mut self.session, &mut self.scratch)
+    }
+
+    /// The rows of the panel's `Rows` widget.
+    pub(crate) fn rows(&self) -> MutexGuard<'_, Rows> {
+        self.rows.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The place of a control in the window (egui points).
+    pub(crate) fn rect(&self, id: &str) -> Option<egui::Rect> {
+        let r = self.session.layout_rect(id)?;
+        let at = self.place.min + egui::vec2(r.x, r.y);
+        (r.w > 0.0 && r.h > 0.0).then(|| egui::Rect::from_min_size(at, egui::vec2(r.w, r.h)))
+    }
+
+    /// The place of row `row` of the widget `id` in the window, if it is on screen.
+    #[cfg(test)]
+    pub(crate) fn row_rect(&self, id: &str, row: usize) -> Option<egui::Rect> {
+        let r = self.rows().place(self.session.layout_rect(id)?, row)?;
+        let at = self.place.min + egui::vec2(r.x, r.y);
+        Some(egui::Rect::from_min_size(at, egui::vec2(r.w, r.h)).intersect(self.rect(id)?))
+    }
+
+    /// The height the last layout gave the control `id`.
+    pub(crate) fn height(&self, id: &str) -> f32 {
+        self.session.layout_rect(id).map_or(0.0, |r| r.h.max(0.0))
+    }
+
+    /// The host changed what a widget draws without changing a property of it.
+    pub(crate) fn redraw(&mut self) {
+        self.revision += 1;
+        // Any value the host writes has the session paint again.
+        self.session.set_state("panel.revision", self.revision);
+    }
+
+    /// The commands the input gave.
+    pub(crate) fn take(&mut self) -> Vec<ActionRef> {
+        std::mem::take(&mut *self.given.borrow_mut())
+    }
+
+    /// Takes the rest of `ui` for the panel and gives the session its input.
+    pub(crate) fn begin(&mut self, ui: &mut Ui) -> Result<()> {
+        let room = ui.available_rect_before_wrap();
+        let response = ui.allocate_rect(room, egui::Sense::click_and_drag());
+        let scale = self.scale;
+        // On whole pixels: the image is shown one to one.
+        let min = room.min.to_vec2() * scale;
+        let max = room.max.to_vec2() * scale;
+        let (min, max) = (min.ceil() / scale, max.floor() / scale);
+        self.place = egui::Rect::from_min_max(min.to_pos2(), max.max(min).to_pos2());
+        self.input(ui, &response)
+    }
+
+    fn input(&mut self, ui: &Ui, response: &egui::Response) -> Result<()> {
+        let ctx = ui.ctx();
+        let over = response.contains_pointer();
+        let had = self.keys;
+        self.keys = response.has_focus();
+        if had && !self.keys {
+            self.composing = false;
+            self.session.set_focus(1, None, false);
+        }
+        if self.keys {
+            // Tab and the arrows move in the panel; Escape leaves it.
+            let filter = egui::EventFilter {
+                tab: true,
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                escape: false,
+            };
+            ctx.memory_mut(|m| m.set_focus_lock_filter(response.id, filter));
+        }
+        let (busy, keys) = (
+            over || self.hovered || self.held.contains(&true),
+            had && self.keys,
+        );
+        // Nothing is copied while the pointer is elsewhere.
+        let events: Vec<Event> = ctx.input(|i| {
+            let wanted = |e: &&Event| match e {
+                Event::PointerMoved(_)
+                | Event::PointerButton { .. }
+                | Event::PointerGone
+                | Event::WindowFocused(false)
+                | Event::MouseWheel { .. } => busy,
+                Event::Copy
+                | Event::Cut
+                | Event::Paste(_)
+                | Event::Text(_)
+                | Event::Key { .. }
+                | Event::Ime(_) => keys,
+                _ => false,
+            };
+            i.events.iter().filter(wanted).cloned().collect()
+        });
+        if busy || keys {
+            let modifiers = modifiers(ctx.input(|i| i.modifiers));
+            if modifiers != self.modifiers {
+                self.modifiers = modifiers;
+                self.session.set_modifiers(1, modifiers);
+            }
+        }
+        if self.keys && !had {
+            // Tab came to the panel: on to its first control.
+            self.key("Tab")?;
+        }
+        let mut edited = false;
+        for event in &events {
+            let edits = matches!(
+                event,
+                Event::Text(_) | Event::Key { .. } | Event::Paste(_) | Event::Cut | Event::Ime(_)
+            );
+            if edits && edited {
+                // A field edits the text of the last layout (GAPS.md G-86): the second edit of a
+                // frame would undo the first.
+                let [w, h] = [self.place.width(), self.place.height()];
+                self.session.resolve_display_list_ref(w, h, 0.0)?;
+            }
+            edited |= edits;
+            self.event(ctx, response, over, event)?;
+        }
+        if self.hovered && !over && !self.held.contains(&true) {
+            // Something is over the panel, or the pointer left: hover ends.
+            self.pointer("pointermove", PointerButton::Left, None)?;
+        }
+        self.hovered = over;
+        if over || self.held.contains(&true) {
+            ctx.set_cursor_icon(cursor(self.session.current_cursor_icon(1)));
+        }
+        if self.keys && self.session.is_text_input_focused(1) {
+            // Lets the system's input method work, and puts its window at the field.
+            let field = self.session.focused_id(1).map(str::to_owned);
+            if let Some(rect) = field.and_then(|id| self.rect(&id)) {
+                ctx.output_mut(|o| {
+                    o.ime = Some(egui::output::IMEOutput {
+                        rect,
+                        cursor_rect: rect,
+                    });
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn event(
+        &mut self,
+        ctx: &egui::Context,
+        response: &egui::Response,
+        over: bool,
+        event: &Event,
+    ) -> Result<()> {
+        match event {
+            Event::PointerMoved(at) if over || self.held.contains(&true) => {
+                self.pointer("pointermove", PointerButton::Left, Some(*at))?;
+            }
+            Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                ..
+            } => {
+                let (slot, button) = match button {
+                    egui::PointerButton::Primary => (0, PointerButton::Left),
+                    egui::PointerButton::Secondary => (1, PointerButton::Right),
+                    egui::PointerButton::Middle => (2, PointerButton::Middle),
+                    _ => return Ok(()),
+                };
+                if *pressed {
+                    if !(over && self.place.contains(*pos)) {
+                        return Ok(());
+                    }
+                    self.held[slot] = true;
+                    self.pointer("pointerdown", button, Some(*pos))?;
+                    // A field takes the keyboard, anything else leaves it to the shortcuts.
+                    let field = self.session.is_text_input_focused(1);
+                    if field {
+                        response.request_focus();
+                    } else if self.keys {
+                        response.surrender_focus();
+                    }
+                    self.keys = field;
+                } else if std::mem::take(&mut self.held[slot]) {
+                    self.pointer("pointerup", button, Some(*pos))?;
+                }
+            }
+            Event::PointerGone | Event::WindowFocused(false) => {
+                if std::mem::take(&mut self.held) != [false; 3] {
+                    self.session.cancel_pointer_on_surface(1);
+                }
+            }
+            Event::MouseWheel { unit, delta, .. } if over => {
+                let step = match unit {
+                    egui::MouseWheelUnit::Point => 1.0,
+                    egui::MouseWheelUnit::Line => ctx.options(|o| o.line_scroll_speed),
+                    egui::MouseWheelUnit::Page => self.place.height(),
+                };
+                if let Some(at) = ctx.input(|i| i.pointer.hover_pos()) {
+                    let ([x, y], d) = (self.local(at), *delta * step);
+                    self.session.wheel_event(1, x, y, d.x, d.y)?;
+                }
+            }
+            Event::Copy => self.copy(ctx, "c")?,
+            Event::Cut => self.copy(ctx, "x")?,
+            Event::Paste(text) => {
+                let _ = self.session.clipboard.set_text(text.clone());
+                self.command_key("v")?;
+            }
+            Event::Text(text) if !self.composing => {
+                self.session.text_input_on_surface(1, text)?;
+            }
+            Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers: held,
+                ..
+            } if !self.composing => {
+                let mut event = UiKeyEvent::press(key_name(*key));
+                event.modifiers = modifiers(*held);
+                event.repeat = *repeat;
+                self.session.key_event_on_surface(1, &event)?;
+            }
+            Event::Ime(ImeEvent::Commit(text)) => {
+                self.composing = false;
+                self.session.text_input_on_surface(1, text)?;
+            }
+            // The text being composed is not shown (GAPS.md G-85).
+            Event::Ime(ImeEvent::Preedit(text)) => self.composing = !text.is_empty(),
+            Event::Ime(ImeEvent::Disabled) => self.composing = false,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn local(&self, at: Pos2) -> [f32; 2] {
+        (at - self.place.min).into()
+    }
+
+    /// `None`: nowhere in the panel.
+    fn pointer(&mut self, kind: &str, button: PointerButton, at: Option<Pos2>) -> Result<()> {
+        let [x, y] = at.map_or([-1.0; 2], |at| self.local(at));
+        self.session.pointer_event(1, kind, button, x, y)?;
+        Ok(())
+    }
+
+    fn key(&mut self, name: &str) -> Result<()> {
+        self.session
+            .key_event_on_surface(1, &UiKeyEvent::press(name))?;
+        Ok(())
+    }
+
+    fn command_key(&mut self, name: &str) -> Result<()> {
+        let mut event = UiKeyEvent::press(name);
+        event.modifiers.ctrl = true;
+        self.session.key_event_on_surface(1, &event)?;
+        Ok(())
+    }
+
+    fn copy(&mut self, ctx: &egui::Context, key: &str) -> Result<()> {
+        // The session has a clipboard of its own: what the key puts there goes to the system's.
+        let _ = self.session.clipboard.set_text(String::new());
+        self.command_key(key)?;
+        let text = self.session.clipboard.get_text();
+        if !text.is_empty() {
+            ctx.copy_text(text);
+        }
+        Ok(())
+    }
+
+    /// Brings the panel up to date and shows it. `write` writes the values; it is called again
+    /// if that changed the height of the widget `list`, whose rows depend on it.
+    pub(crate) fn end(
+        &mut self,
+        ui: &Ui,
+        list: Option<&str>,
+        mut write: impl FnMut(&mut Self),
+    ) -> Result<()> {
+        let now = ui.input(|i| (i.time * 1000.0) as u64);
+        self.session.tick_time(1, now);
+        let [w, h] = [self.place.width(), self.place.height()];
+        self.shown = w >= 1.0 && h >= 1.0;
+        if !self.shown {
+            return Ok(());
+        }
+        for _ in 0..3 {
+            let before = list.map(|id| self.height(id));
+            write(self);
+            self.stale |= self.session.needs_redraw();
+            self.session.resolve_display_list_ref(w, h, 0.0)?;
+            if list.map(|id| self.height(id)) == before {
+                break;
+            }
+        }
+        if self.session.needs_redraw() {
+            // An animation, or a tooltip about to show.
+            self.stale = true;
+            ui.ctx().request_repaint();
+        }
+        if let Some(image) = self.image {
+            let all = egui::Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
+            ui.painter().image(image, self.place, all, Color32::WHITE);
+        } else {
+            // The first frame makes the image.
+            ui.ctx().request_repaint();
+        }
+        Ok(())
+    }
+
+    fn render(
+        &mut self,
+        gpu: &mut Gpu,
+        queue: &wgpu::Queue,
+        fonts: &FontSystem,
+        egui: &mut egui_wgpu::Renderer,
+    ) -> Result<u32> {
+        let logical = [self.place.width(), self.place.height()];
+        let limit = gpu.device.limits().max_texture_dimension_2d;
+        let size = logical.map(|v| ((v * self.scale).round() as u32).clamp(1, limit));
+        let fits = |t: &wgpu::Texture| [t.width(), t.height()] == size;
+        let kept = self.texture.take_if(|t| fits(t));
+        if let (Some(_), false) = (&kept, self.stale) {
+            self.texture = kept;
+            return Ok(0);
+        }
+        let fresh = kept.is_none();
+        let target = kept.unwrap_or_else(|| texture(&gpu.device, size));
+        let view = target.create_view(&Default::default());
+        let viewport = crate::ui_host::viewport(size, None, self.scale);
+        let list = (self.session).resolve_display_list_ref(logical[0], logical[1], 0.0)?;
+        let mut encoder = (gpu.device).create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("editor panel"),
+        });
+        let ground = theme::SURFACE;
+        let ground = Color::rgba(ground.r(), ground.g(), ground.b(), 255);
+        let stats = gpu
+            .renderer
+            .encode_to_view(
+                &gpu.device,
+                queue,
+                &mut encoder,
+                &view,
+                None,
+                viewport,
+                list,
+                fonts,
+                Some(ground),
+                None,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .context("draw an editor panel")?;
+        queue.submit([encoder.finish()]);
+        let nearest = wgpu::FilterMode::Nearest;
+        match self.image {
+            None => {
+                let id = egui.register_native_texture(&gpu.device, &view, nearest);
+                self.image = Some(id);
+            }
+            Some(id) if fresh => {
+                egui.update_egui_texture_from_wgpu_texture(&gpu.device, &view, nearest, id);
+            }
+            Some(_) => {}
+        }
+        self.texture = Some(target);
+        self.stale = false;
+        Ok(stats.draw_calls)
+    }
+}
+
+fn modifiers(m: egui::Modifiers) -> KeyModifiers {
+    KeyModifiers {
+        shift: m.shift,
+        ctrl: m.ctrl || m.command,
+        alt: m.alt,
+        ..Default::default()
+    }
+}
+
+/// Axiom UI's name of a key.
+fn key_name(key: egui::Key) -> String {
+    match key {
+        egui::Key::ArrowLeft => "ArrowLeft".into(),
+        egui::Key::ArrowRight => "ArrowRight".into(),
+        egui::Key::ArrowUp => "ArrowUp".into(),
+        egui::Key::ArrowDown => "ArrowDown".into(),
+        key if key.name().len() == 1 => key.name().to_ascii_lowercase(),
+        key => key.name().to_owned(),
+    }
+}
+
+fn cursor(name: &str) -> egui::CursorIcon {
+    use egui::CursorIcon as C;
+    match name {
+        "pointer" => C::PointingHand,
+        "text" => C::Text,
+        "ew-resize" | "col-resize" => C::ResizeHorizontal,
+        "ns-resize" | "row-resize" => C::ResizeVertical,
+        "nwse-resize" => C::ResizeNwSe,
+        "nesw-resize" => C::ResizeNeSw,
+        "grab" => C::Grab,
+        "grabbing" => C::Grabbing,
+        "move" => C::Move,
+        "crosshair" => C::Crosshair,
+        "not-allowed" => C::NotAllowed,
+        _ => C::Default,
+    }
+}
+
+#[cfg(test)]
+impl Panels {
+    fn get(&self, name: &str) -> &Panel {
+        let panel = self.list.iter().find(|(n, _)| *n == name);
+        &panel.unwrap_or_else(|| panic!("no panel {name}")).1
+    }
+    pub(super) fn rect(&self, name: &str, id: &str) -> Option<egui::Rect> {
+        self.get(name).rect(id)
+    }
+    /// The panel would be drawn again.
+    pub(super) fn stale(&self, name: &str) -> bool {
+        self.get(name).stale
+    }
+    pub(super) fn tooltip(&self, name: &str) -> Option<String> {
+        self.get(name).session.active_tooltip(1)
+    }
+    /// Times the rows of the panel were written.
+    pub(super) fn fills(&self, name: &str) -> usize {
+        self.get(name).rows().fills
+    }
+    /// As if every panel had just been drawn.
+    pub(super) fn mark_drawn(&mut self) {
+        for (_, panel) in &mut self.list {
+            panel.stale = false;
+        }
+    }
+}
+
+/// Pictures for the tests of panels and bars.
+#[cfg(test)]
+pub(super) mod testing {
+    use super::*;
+
+    /// The bytes of a target whose width is a multiple of 64.
+    pub(in crate::editor) fn read(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::Texture,
+    ) -> Vec<u8> {
+        let (w, h) = (target.width(), target.height());
+        assert_eq!(w * 4 % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(w * h * 4),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: None,
+                },
+            },
+            target.size(),
+        );
+        queue.submit([encoder.finish()]);
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, Result::unwrap);
+        let _ = device.poll(wgpu::Maintain::Wait);
+        let pixels = buffer.slice(..).get_mapped_range().to_vec();
+        pixels
+    }
+
+    /// Writes the bytes of a BGRA target.
+    pub(in crate::editor) fn write_png(path: &str, size: [u32; 2], pixels: &[u8]) {
+        let mut rgba = pixels.to_vec();
+        for p in rgba.as_chunks_mut::<4>().0 {
+            p.swap(0, 2);
+            p[3] = 255;
+        }
+        let file = std::fs::File::create(path).unwrap();
+        let mut png = png::Encoder::new(file, size[0], size[1]);
+        png.set_color(png::ColorType::Rgba);
+        png.write_header().unwrap().write_image_data(&rgba).unwrap();
+    }
+
+    /// Draws a frame of egui on a cleared target, as the renderer does.
+    pub(in crate::editor) fn draw_egui(
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        egui: &mut egui_wgpu::Renderer,
+        ctx: &egui::Context,
+        out: egui::FullOutput,
+        target: &wgpu::Texture,
+    ) {
+        for (id, delta) in &out.textures_delta.set {
+            egui.update_texture(device, queue, *id, delta);
+        }
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [target.width(), target.height()],
+            pixels_per_point: out.pixels_per_point,
+        };
+        let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        egui.update_buffers(device, queue, &mut encoder, &jobs, &screen);
+        let view = target.create_view(&Default::default());
+        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        egui.render(&mut pass.forget_lifetime(), &jobs, &screen);
+        queue.submit([encoder.finish()]);
+    }
+
+    /// `cargo test -p axiom-runtime --lib measure_rows -- --ignored --nocapture`
+    #[test]
+    #[ignore = "prints timings"]
+    fn measure_rows_frame_cost() {
+        use crate::editor::rows::{Cell, Text};
+        let size = [1920, 1080];
+        let fonts = Arc::new(FontSystem::with_system_defaults());
+        let document =
+            "use Studio\n\nWindow #root \"\":\n  Column fill gap=0:\n    Rows #rows fill\n";
+        let spec = Spec {
+            document: document.into(),
+            widgets: vec![],
+        };
+        let mut panel = Panel::new(fonts.clone(), 1.0, spec).unwrap();
+        let area = egui::vec2(size[0] as f32, size[1] as f32);
+        panel.place = egui::Rect::from_min_size(Pos2::ZERO, area);
+        let mut gpu = crate::content_hud::test_target(size).map(|(device, queue, _)| {
+            let egui = egui_wgpu::Renderer::new(&device, FORMAT, None, 1, false);
+            (Gpu::new(&device, &queue).unwrap(), queue, egui)
+        });
+        let ctx = egui::Context::default();
+        for count in [40, 4000] {
+            for (name, step, draw) in [
+                ("idle", 0.0, true),
+                ("scrolled each frame, no GPU", 7.0, false),
+                ("scrolled each frame", 7.0, true),
+            ] {
+                let mut times = vec![];
+                for frame in 0..200 {
+                    let _ = ctx.run(Default::default(), |ctx| {
+                        egui::Area::new("a".into()).show(ctx, |ui| {
+                            let start = std::time::Instant::now();
+                            let y = if frame % 200 < 100 { -step } else { step };
+                            if step > 0.0 {
+                                panel.session.wheel_event(1, 9.0, 9.0, 0.0, y).unwrap();
+                            }
+                            let write = |panel: &mut Panel| {
+                                let view = panel.height("rows");
+                                let mut rows = panel.rows();
+                                rows.height = 22.0;
+                                let changed = rows.fill(view, count, 1, |at, row| {
+                                    for (text, cut) in
+                                        [("12345", false), ("runtime", false), ("message", true)]
+                                    {
+                                        row.add(Cell::Text(Text {
+                                            text: format!("{text} {at}"),
+                                            color: theme::TEXT,
+                                            size: 12.0,
+                                            mono: false,
+                                            width: 0.0,
+                                            cut,
+                                        }));
+                                    }
+                                });
+                                drop(rows);
+                                if changed {
+                                    panel.redraw();
+                                }
+                            };
+                            panel.end(ui, Some("rows"), write).unwrap();
+                            if let (true, Some((gpu, queue, egui))) = (draw, &mut gpu) {
+                                panel.render(gpu, queue, &fonts, egui).unwrap();
+                            }
+                            times.push(start.elapsed().as_secs_f64() * 1000.0);
+                        });
+                    });
+                }
+                times.sort_by(f64::total_cmp);
+                eprintln!(
+                    "{count} rows, {name}: median {:.3} ms, p95 {:.3} ms",
+                    times[100], times[190]
+                );
+            }
+        }
+    }
+}

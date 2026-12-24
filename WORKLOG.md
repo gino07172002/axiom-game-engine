@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2026-12-24 — Claude (Opus 5.6) — M4b: Axiom UI panels, the Console first (branch `engine-separation`, local only, never pushed)
+
+**Done:** `editor/panel.rs` (a panel is a session drawn into its own texture, shown by its egui tab; input comes through egui), `editor/rows.rs` (virtual list), menus of panels opened by the bars, the Console on top of them. Gaps G-84 to G-87.
+
+**Verification (debug):** full gate 1560 passed / 0 failed / 9 ignored, fmt, clippy, B1-B3, fixture exit 0. After it only `rows.rs` changed (scrolled rows are kept): fmt, clippy, the 622 `axiom-runtime` lib tests and `scripts/m1-smoke-test.ps1` (`artifacts/m1-20261224-161140-501`) pass; the other crates' tests were not repeated. Mutations: 9, see PLAN. Screenshot of the running editor `target/ui-m3/console1.png`, panel pictures at 100% and 150% `target/ui-m3/panel1*.png`.
+
+**Measured:** in PLAN. The 2 ms target is met for an unchanged list and for layout, not for a whole 1080p list scrolled every frame including drawing (2.4 ms median, debug; G-87).
+
+**Not verified:** real mouse, keyboard and input method in a live window; a Console in a floating window; release numbers of the final code.
+
+**Next:** two lines by subagents in their own worktrees (approved by the user): Trace/Profiler/Build/Assets, and Graphs/Timeline/Animation/VFX/Shader/UI Editor. Then Hierarchy/Inspector/form (M5). Codex round 17 on `37f52c4..`this commit.
+
 ## 2026-12-24 — Claude (Opus 5.6) — M4 step 3: the editor's bars in Axiom UI; Codex round 16 (branch `engine-separation`, local only, never pushed)
 
 **Done:** menu row, toolbar and status bar are one Axiom UI session (`editor/bars.rs`); egui gets the space between them. Codex round 16 (0 P0, 6 P1, 1 P2): the P1 fixed with tests, the P2 no longer applies. The dock is skipped until Axiom UI has floating windows and tab titles (G-82, G-83).

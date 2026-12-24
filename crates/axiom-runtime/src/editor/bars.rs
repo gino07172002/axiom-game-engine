@@ -49,7 +49,9 @@ pub(crate) enum Route {
 }
 
 /// Drop-downs of the toolbar: each opens under the button of its name.
-const POPUPS: [&str; 4] = ["world", "scene", "target", "scale"];
+const POPUPS: [&str; 5] = ["world", "scene", "target", "scale", PANEL];
+/// The drop-down a panel opens ([`Bars::open_panel_menu`]).
+const PANEL: &str = "panel";
 
 pub(crate) struct Bars {
     session: UiSession,
@@ -67,6 +69,9 @@ pub(crate) struct Bars {
     open: Option<&'static str>,
     /// The drop-down the press under way closed: its own button does not open it again.
     closing: Option<&'static str>,
+    /// The open menu of a panel, and the one the last press closed.
+    panel_menu: Option<&'static str>,
+    panel_closed: Option<&'static str>,
     /// A menu may be open: its entries follow the editor.
     live: bool,
     /// Whose the held buttons are (left, right, middle).
@@ -194,7 +199,7 @@ fn submenu(label: &str, children: Vec<TypedValue>) -> TypedValue {
     ])
 }
 
-fn hex(c: Color32) -> String {
+pub(super) fn hex(c: Color32) -> String {
     format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
 }
 
@@ -375,7 +380,10 @@ pub(super) struct Values<'a> {
     scratch: &'a mut String,
 }
 
-impl Values<'_> {
+impl<'a> Values<'a> {
+    pub(super) fn new(session: &'a mut UiSession, scratch: &'a mut String) -> Self {
+        Self { session, scratch }
+    }
     pub(super) fn text(&mut self, name: &str, value: impl std::fmt::Display) {
         self.scratch.clear();
         // Writing to a String cannot fail.
@@ -569,6 +577,8 @@ impl Bars {
             popup: Entries::default(),
             open: None,
             closing: None,
+            panel_menu: None,
+            panel_closed: None,
             live: false,
             held: [None; 3],
             hovered: false,
@@ -625,7 +635,7 @@ impl Bars {
         };
         menu_entries(editor, &mut self.menu);
         set("menu".into(), &self.menu);
-        if let Some(name) = self.open {
+        if let Some(name) = self.open.filter(|name| *name != PANEL) {
             popup_entries(editor, name, &mut self.popup);
             set(format!("{name}_items"), &self.popup);
         }
@@ -699,9 +709,13 @@ impl Bars {
             return Ok(route);
         }
         let route = self.route(x, y);
+        self.panel_closed = None;
         if route == Route::Pass {
             self.held[slot] = None;
-            self.close();
+            let panel = self.panel_menu;
+            if self.close() {
+                self.panel_closed = panel;
+            }
             return Ok(route);
         }
         self.held[slot] = Some(route);
@@ -725,6 +739,7 @@ impl Bars {
     /// Closes open menus. `true`: there was one.
     pub(crate) fn close(&mut self) -> bool {
         self.open = None;
+        self.panel_menu = None;
         std::mem::take(&mut self.live) && self.session.close_overlays(1)
     }
 
@@ -803,6 +818,27 @@ impl Bars {
         self.refresh_menus(editor);
         let id = format!("{name}_menu");
         (self.session).open_context_menu(1, &id, r.x, r.y + r.h + 2.0);
+    }
+
+    /// Opens a panel's menu, over the whole window. Not one that the press on its own button just
+    /// closed.
+    pub(crate) fn open_panel_menu(&mut self, menu: super::panel::PanelMenu) {
+        if self.panel_closed.take() == Some(menu.id) {
+            return;
+        }
+        self.popup.clear();
+        for item in menu.items {
+            let mut entry = self.popup.entry("popup", &item.label, item.run);
+            (entry.checked, entry.disabled) = (item.checked, item.disabled);
+            self.popup.items.push(entry.value());
+        }
+        let items = TypedValue::List(self.popup.items.clone());
+        self.session.set_state(format!("{PANEL}_items"), items);
+        self.open = Some(PANEL);
+        self.panel_menu = Some(menu.id);
+        self.live = true;
+        let id = format!("{PANEL}_menu");
+        (self.session).open_context_menu(1, &id, menu.at.x, menu.at.y);
     }
 
     pub(crate) fn take_failure(&mut self) -> Option<anyhow::Error> {
@@ -986,6 +1022,26 @@ pub(super) mod drive {
             assert_ne!(route, Route::Pass, "{label}");
             self.run(editor, runs)
         }
+        /// Opens the menu a panel asked for, as the window does. `false`: none opened.
+        pub(in crate::editor) fn open_panel_menu(&mut self, editor: &mut Editor) -> bool {
+            self.frame(editor);
+            if let Some(menu) = editor.panel_menu.take() {
+                self.bars.open_panel_menu(menu);
+            }
+            self.frame(editor);
+            self.bars.open == Some(PANEL)
+        }
+        /// Clicks an entry of the menu that is open.
+        pub(in crate::editor) fn pick_open(
+            &mut self,
+            editor: &mut Editor,
+            label: &str,
+        ) -> Vec<Action> {
+            let at = (self.entry(label)).unwrap_or_else(|| panic!("no entry {label}"));
+            let (route, runs) = self.click_at(editor, at);
+            assert_eq!(route, Route::Take, "{label}");
+            self.run(editor, runs)
+        }
         fn run(&mut self, editor: &mut Editor, runs: Vec<BarRun>) -> Vec<Action> {
             let mut actions = vec![];
             for run in runs {
@@ -1001,6 +1057,7 @@ pub(super) mod drive {
 mod tests {
     use super::drive::Driver;
     use super::*;
+    use crate::editor::panel::testing::{read, write_png};
     use crate::editor::Action;
 
     fn editor() -> Editor {
@@ -1189,38 +1246,6 @@ mod tests {
         assert!(!d.bars.session.needs_redraw());
     }
 
-    /// The pixels of `target` (BGRA), row after row.
-    fn read(device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::Texture) -> Vec<u8> {
-        let (w, h) = (target.width(), target.height());
-        assert_eq!(w * 4 % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: u64::from(w * h * 4),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(w * 4),
-                    rows_per_image: None,
-                },
-            },
-            target.size(),
-        );
-        queue.submit([encoder.finish()]);
-        buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, Result::unwrap);
-        let _ = device.poll(wgpu::Maintain::Wait);
-        let pixels = buffer.slice(..).get_mapped_range().to_vec();
-        pixels
-    }
-
     /// Every icon button of the toolbar shows its icon, from the first drawn frame on.
     #[test]
     fn the_icons_are_drawn() {
@@ -1236,15 +1261,7 @@ mod tests {
         assert!(d.bars.take_failure().is_none() && calls > 0);
         let pixels = read(&device, &queue, &target);
         if let Ok(path) = std::env::var("AXIOM_BARS_PNG") {
-            let mut rgba = pixels.clone();
-            for p in rgba.as_chunks_mut::<4>().0 {
-                p.swap(0, 2);
-                p[3] = 255;
-            }
-            let file = std::fs::File::create(path).unwrap();
-            let mut png = png::Encoder::new(file, size[0], size[1]);
-            png.set_color(png::ColorType::Rgba);
-            png.write_header().unwrap().write_image_data(&rgba).unwrap();
+            write_png(&path, size, &pixels);
         }
         d.bars.close();
         d.frame(&editor);

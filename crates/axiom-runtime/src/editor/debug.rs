@@ -6,8 +6,11 @@
 //! a frame in which nothing new happened (the views are cached by sequence number and filter
 //! generation); event collection runs only during Play, the profiler only while its tab is
 //! visible.
+use super::bars::{hex, BarRun};
 use super::icons::Icon;
+use super::panel::{self, Panel, PanelItem, PanelMenu, Spec};
 use super::record::Recorder;
+use super::rows::{Cell, Row, Text};
 use super::theme::{self, ACCENT, CARD, ERROR, MUTED, SUCCESS, TEXT, WARNING};
 use super::ui::caption;
 use super::{Action, Editor};
@@ -16,6 +19,7 @@ use crate::world::WorldRuntime;
 use egui::{RichText, Ui};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// Console entries kept (oldest dropped first).
@@ -39,14 +43,14 @@ pub(crate) enum Level {
 
 impl Level {
     const ALL: [Level; 3] = [Level::Info, Level::Warn, Level::Error];
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Level::Info => "info",
             Level::Warn => "warn",
             Level::Error => "error",
         }
     }
-    fn color(self) -> egui::Color32 {
+    pub(super) fn color(self) -> egui::Color32 {
         match self {
             Level::Info => MUTED,
             Level::Warn => WARNING,
@@ -99,6 +103,89 @@ pub(crate) struct LogEntry {
     pub entity: Option<Arc<str>>,
     /// Identical consecutive messages are counted, not repeated.
     pub repeat: u32,
+}
+
+impl LogEntry {
+    fn write(&self, row: &mut Row) {
+        let small = |text: String, color| Text {
+            text,
+            color,
+            size: 11.0,
+            mono: false,
+            width: 0.0,
+            cut: false,
+        };
+        row.add(Cell::Icon {
+            icon: self.level.icon(),
+            size: 14.0,
+            tint: self.level.color(),
+        });
+        let tick = self.tick.map_or(String::new(), |t| format!("{t:>6}"));
+        row.add(Cell::Text(Text {
+            mono: true,
+            width: 40.0,
+            ..small(tick, MUTED)
+        }));
+        row.add(Cell::Text(Text {
+            width: 44.0,
+            ..small(self.source.name().to_owned(), MUTED)
+        }));
+        let ink = match (self.level, self.source) {
+            (Level::Info, Source::Event) => MUTED,
+            (Level::Info, _) => TEXT,
+            (level, _) => level.color(),
+        };
+        row.add(Cell::Text(Text {
+            size: 13.0,
+            cut: true,
+            ..small(self.text.to_string(), ink)
+        }));
+        if self.repeat > 1 {
+            row.add(Cell::Chip(format!("×{}", self.repeat), MUTED));
+        }
+        if let Some(id) = &self.entity {
+            row.add(Cell::Text(small(format!("→ {id}"), ACCENT)));
+            row.tip("Click to select this object");
+        }
+    }
+}
+
+/// Text, colour and background of the level buttons, by `Level`.
+const LEVEL_PATHS: [[&str; 3]; 3] = [
+    ["info", "info_ink", "info_bg"],
+    ["warn", "warn_ink", "warn_bg"],
+    ["error", "error_ink", "error_bg"],
+];
+
+fn console_spec(scale: f32) -> Spec {
+    let button = format!("h=24 radius=5 font=12.5 weight=400 border={}", hex(CARD));
+    let mut document = format!(
+        "use Studio\n\nWindow #root \"\":\n  Column fill gap=6:\n    WrapRow #bar gap=6 pad=4 bg={} radius=5:\n",
+        hex(CARD)
+    );
+    for [id, ink, back] in LEVEL_PATHS {
+        document += &format!(
+            "      Button #{id} @{id} {button} bg=@{back} color=@{ink} tooltip=\"Show / hide this level (console.filter levels=…)\" -> {id}\n"
+        );
+    }
+    let control = hex(theme::CONTROL);
+    document += &format!(
+        r#"      Button #source @source {button} bg={control} {chevron} icon_tint={muted} -> source
+      Input #filter placeholder="Filter text / object" w=160 h=24 font=12.5 <-> filter
+      Button #clear "" w=28 {button} bg={control} {delete} icon_tint={text} tooltip="Clear (console.clear)" -> clear
+      Text #dropped @dropped visible=@has_dropped h=24 font=11 color={muted}
+    Text #empty @empty visible=@is_empty wrap=true font=11 color={muted}
+    Rows #rows fill
+"#,
+        chevron = panel::icon(Icon::ChevronDown, 14.0, scale),
+        delete = panel::icon(Icon::Delete, 16.0, scale),
+        muted = hex(MUTED),
+        text = hex(TEXT),
+    );
+    Spec {
+        document,
+        widgets: vec![],
+    }
 }
 
 /// Case-insensitive (ASCII) substring test without allocating.
@@ -245,6 +332,51 @@ impl Console {
                 .map(|e| e.seq),
         );
         self.view = view;
+    }
+
+    /// What the panel shows of it.
+    fn write(&self, panel: &mut Panel) {
+        let mut v = panel.values();
+        for (level, [text, ink, back]) in Level::ALL.into_iter().zip(LEVEL_PATHS) {
+            let on = self.levels[level as usize];
+            v.text(text, format_args!("{} {}", level.name(), self.count(level)));
+            v.ink(ink, if on { level.color() } else { MUTED });
+            v.ink(back, if on { theme::CONTROL_HOVER } else { CARD });
+        }
+        v.text("source", self.source.map_or("all sources", Source::name));
+        v.text("filter", &self.text);
+        v.flag("has_dropped", self.dropped > 0);
+        if self.dropped > 0 {
+            v.text(
+                "dropped",
+                format_args!("{} older dropped (keeps {CONSOLE_CAPACITY})", self.dropped),
+            );
+        }
+        v.flag("is_empty", self.view.is_empty());
+        v.text(
+            "empty",
+            if self.len() == 0 {
+                "No messages. Editor messages, failed requests, runtime faults, the game's output and Play events appear here."
+            } else {
+                "No message matches the filter."
+            },
+        );
+        // A repeat changes the newest entry in place.
+        let last = self.entries.back().map(|e| (e.repeat, e.tick));
+        let mut key = std::hash::DefaultHasher::new();
+        (self.builds, last).hash(&mut key);
+        let height = panel.height("rows");
+        let mut rows = panel.rows();
+        (rows.height, rows.follow) = (ROW, true);
+        let changed = rows.fill(height, self.view.len(), key.finish(), |at, row| {
+            if let Some(entry) = self.get(self.view[at]) {
+                entry.write(row);
+            }
+        });
+        drop(rows);
+        if changed {
+            panel.redraw();
+        }
     }
 
     /// Applies `console.filter` tokens: `levels=info,warn,error`, `source=all|NAME`,
@@ -979,6 +1111,8 @@ pub(crate) struct Debug {
     pub last_recording: Option<Value>,
     /// The stopped recording being converted, validated and written (background job).
     pub saving: Option<crate::jobs::Job<anyhow::Result<Value>>>,
+    /// The filter text last written into the Console's field.
+    console_field: String,
     /// Lines of the game's output already copied into the Console (host bookkeeping).
     pub game_output_seen: usize,
 }
@@ -993,6 +1127,7 @@ impl Default for Debug {
             record_dir: "examples".into(),
             last_recording: None,
             saving: None,
+            console_field: String::new(),
             game_output_seen: 0,
         }
     }
@@ -1252,145 +1387,92 @@ impl Editor {
 
     /// Console tab body.
     pub(super) fn console_tab(&mut self, ui: &mut Ui) {
-        let icons = self.icons;
-        let mut command: Option<(&'static str, Option<String>)> = None;
-        header(ui, |ui| {
-            for level in Level::ALL {
-                let on = self.debug.console.levels[level as usize];
-                let r = ui
-                    .selectable_label(
-                        on,
-                        RichText::new(format!(
-                            "{} {}",
-                            level.name(),
-                            self.debug.console.count(level)
-                        ))
-                        .color(if on { level.color() } else { MUTED }),
-                    )
-                    .on_hover_text("Show / hide this level (console.filter levels=…)");
-                self.rects
-                    .insert(format!("console:level:{}", level.name()), r.rect);
-                if r.clicked() {
-                    let mut levels = self.debug.console.levels;
-                    levels[level as usize] = !on;
-                    command = Some(("console.filter", Some(levels_arg(&levels))));
+        self.show_panel(ui, "console", console_spec, Self::console_frame);
+    }
+
+    fn console_frame(&mut self, ui: &mut Ui, panel: &mut Panel) -> anyhow::Result<()> {
+        panel.begin(ui)?;
+        let mut command: Option<(&'static str, String)> = None;
+        for action in panel.take() {
+            let console = &self.debug.console;
+            match action.name.as_str() {
+                "clear" => command = Some(("console.clear", String::new())),
+                "source" => {
+                    let all = std::iter::once(("all", None));
+                    let named = Source::ALL.into_iter().map(|s| (s.name(), Some(s)));
+                    let items = all.chain(named).map(|(name, value)| PanelItem {
+                        label: name.to_owned(),
+                        checked: console.source == value,
+                        disabled: false,
+                        run: BarRun::Command("console.filter", Some(format!("source={name}"))),
+                    });
+                    self.panel_menu = panel.rect("source").map(|r| PanelMenu {
+                        id: "console_source",
+                        at: r.left_bottom() + egui::vec2(0.0, 2.0),
+                        items: items.collect(),
+                    });
+                    ui.ctx().request_repaint();
                 }
-            }
-            theme::divider(ui);
-            let source = self
-                .debug
-                .console
-                .source
-                .map_or("all sources", Source::name);
-            let chevron = icons.image(ui.ctx(), Icon::ChevronDown, 14.0, MUTED);
-            let r = ui.add(egui::Button::image_and_text(chevron, source));
-            self.rects.insert("console:source".into(), r.rect);
-            let id = ui.make_persistent_id("console_source");
-            theme::dropdown(ui, id, &r, |ui| {
-                for (name, value) in std::iter::once(("all", None))
-                    .chain(Source::ALL.into_iter().map(|s| (s.name(), Some(s))))
-                {
-                    let item = ui.selectable_label(self.debug.console.source == value, name);
-                    self.rects
-                        .insert(format!("console:source:{name}"), item.rect);
-                    if item.clicked() {
-                        command = Some(("console.filter", Some(format!("source={name}"))));
-                        theme::close_dropdown(ui, id);
+                name => {
+                    if let Some(at) = Level::ALL.iter().position(|l| l.name() == name) {
+                        let mut levels = console.levels;
+                        levels[at] = !levels[at];
+                        command = Some(("console.filter", levels_arg(&levels)));
                     }
                 }
-            });
-            let mut text = self.debug.console.text.clone();
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut text)
-                    .hint_text("Filter text / object")
-                    .desired_width(160.0),
-            );
-            self.rects.insert("console:text".into(), edit.rect);
-            if edit.changed() {
-                command = Some(("console.filter", Some(format!("text={text}"))));
             }
-            let clear = theme::icon_button(ui, icons, Icon::Delete, "Clear (console.clear)", false);
-            self.rects.insert("console:clear".into(), clear.rect);
-            if clear.clicked() {
-                command = Some(("console.clear", None));
-            }
-            if self.debug.console.dropped > 0 {
-                caption(
-                    ui,
-                    format!(
-                        "{} older dropped (keeps {CONSOLE_CAPACITY})",
-                        self.debug.console.dropped
-                    ),
-                );
-            }
-        });
-        self.debug.console.refresh_view();
-        if self.debug.console.view.is_empty() {
-            caption(
-                ui,
-                if self.debug.console.len() == 0 {
-                    "No messages. Editor messages, failed requests, runtime faults, the game's output and Play events appear here."
-                } else {
-                    "No message matches the filter."
-                },
-            );
         }
-        let mut open = None;
-        let console = &self.debug.console;
-        let rects = &mut self.rects;
-        egui::ScrollArea::vertical()
-            .id_salt("console_rows")
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show_rows(ui, ROW, console.view.len(), |ui, range| {
-                // Rows are clicked as a whole (selectable labels would take the click).
-                ui.style_mut().interaction.selectable_labels = false;
-                for &seq in &console.view[range] {
-                    let Some(e) = console.get(seq) else { continue };
-                    let r = ui
-                        .horizontal(|ui| {
-                            ui.set_min_height(ROW - 2.0);
-                            icons.show(ui, e.level.icon(), 14.0, e.level.color());
-                            let tick = e.tick.map_or(String::new(), |t| format!("{t:>6}"));
-                            ui.label(RichText::new(tick).monospace().size(11.0).color(MUTED));
-                            ui.label(RichText::new(e.source.name()).size(11.0).color(MUTED));
-                            let mut text =
-                                RichText::new(&*e.text).color(if e.level == Level::Info {
-                                    TEXT
-                                } else {
-                                    e.level.color()
-                                });
-                            if e.level == Level::Info && e.source == Source::Event {
-                                text = text.color(MUTED);
-                            }
-                            ui.add(egui::Label::new(text).truncate());
-                            if e.repeat > 1 {
-                                theme::chip(ui, format!("×{}", e.repeat), MUTED);
-                            }
-                            if let Some(id) = &e.entity {
-                                ui.label(RichText::new(format!("→ {id}")).size(11.0).color(ACCENT));
-                            }
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-                    rects.insert(format!("console:row:{seq}"), r.rect);
-                    let r = if e.entity.is_some() {
-                        r.on_hover_text("Click to select this object")
-                    } else {
-                        r
-                    };
-                    if r.clicked() && e.entity.is_some() {
-                        open = Some(seq);
-                    }
-                }
-            });
-        if let Some(seq) = open {
-            command = Some(("console.open", Some(seq.to_string())));
+        // Typing changes the filter; one changed by a command shows in the field.
+        let typed = panel.session().state_str("filter");
+        if let Some(text) = typed.filter(|t| *t != self.debug.console_field) {
+            command = Some(("console.filter", format!("text={text}")));
+        }
+        let clicked = panel
+            .rows()
+            .clicks()
+            .find(|(_, b)| *b == axiom_ui::PointerButton::Left);
+        if let Some((row, _)) = clicked {
+            let console = &self.debug.console;
+            let entry = console.view.get(row).and_then(|seq| console.get(*seq));
+            if let Some(entry) = entry.filter(|e| e.entity.is_some()) {
+                command = Some(("console.open", entry.seq.to_string()));
+            }
         }
         if let Some((id, arg)) = command {
-            if let Err(e) = self.run_command_with(id, arg.as_deref()) {
+            let arg = Some(arg.as_str()).filter(|a| !a.is_empty());
+            if let Err(e) = self.run_command_with(id, arg) {
                 self.set_error(format!("{e:#}"));
             }
+        }
+        self.debug.console.refresh_view();
+        let console = &self.debug.console;
+        panel.end(ui, Some("rows"), |panel| console.write(panel))?;
+        self.debug
+            .console_field
+            .clone_from(&self.debug.console.text);
+        #[cfg(test)]
+        self.mark_console(panel);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn mark_console(&mut self, panel: &Panel) {
+        self.rects.retain(|key, _| !key.starts_with("console:"));
+        for (key, id) in [
+            ("console:level:info", "info"),
+            ("console:level:warn", "warn"),
+            ("console:level:error", "error"),
+            ("console:source", "source"),
+            ("console:text", "filter"),
+            ("console:clear", "clear"),
+        ] {
+            self.rects
+                .extend(panel.rect(id).map(|r| (key.to_owned(), r)));
+        }
+        for (row, seq) in self.debug.console.view.iter().enumerate() {
+            let rect = panel.row_rect("rows", row);
+            self.rects
+                .extend(rect.map(|r| (format!("console:row:{seq}"), r)));
         }
     }
 
