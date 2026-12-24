@@ -15,6 +15,11 @@
 
 | 優先 | 功能 | 完成條件 | 缺口 |
 |---|---|---|---|
+| F1 必要 | `Slider` 用過之後仍跟著綁定值走(宿主改值、撤銷、寫入失敗時滑塊要回到真正的值);拖曳中才用自己的草稿 | 拖一次滑桿後由宿主 `set_state` 同一路徑,滑塊畫在新值 | G-75 |
+| F2 必要 | `Button` 文字可以靠左(`text_align=left`) | 清單式按鈕(展場目錄、之後編輯器的清單)文字靠左對齊 | G-73 |
+| F3 必要 | 查詢元件在畫面上的矩形(含捲動與裁切),以及「捲到看得見」(`scroll_into_view(id)`) | `ScrollView` 捲動後,宿主拿到的矩形跟著動;不用自己算捲動量 | G-76 |
+| F4 必要 | 備援字型加入符號字型(`seguisym.ttf`) | `◀ ▶` 等幾何符號不再畫成方框 | G-72 |
+| F5 次要 | `Slider` 的讀數可以設小數位數或關掉 | 範圍 0.02–1 的滑桿顯示 `0.28`,或不顯示讀數 | G-74 |
 | H1 次要 | `axiom_ui` 再匯出 `DisplayCmd` 欄位用到的型別(`NineSlice`、`NineSliceCenter`、`GlyphItem`) | 引擎拿掉對 `axiom-ui-core` 的直接依賴仍可編譯 | G-71 |
 
 ### 上游已加、引擎還沒接上的
@@ -103,3 +108,8 @@ B 組(`encode_to_view`、`prepare`、`hit_test`、`release_gpu_resources`、共�
 | G-69 | `UiSession::encode_to_view` 每次都向 `resolve_display_list` 取一份新的 `DisplayList`,畫面沒變也深層複製;沒有借用上一份的繪製 API | Codex 第 10 輪審查指出(讀碼);量測(release):action HUD 靜止時 `render` 每幀 65 次配置、12.8 KB、CPU 0.06–0.09 ms | 小 | 接受。建議 session 內部保留上一份清單,沒變就借用 | 已解決(`c2595a0`,2026-12-24 驗收:action HUD 靜止時每幀 46 次配置、10.0 KB(debug);之前 65–67 次是 release 量的,建置不同,不是同條件比較) |
 | G-70 | `UiSession`/`App` 沒有設定 `CommandPermissions` 的 API,預設清單是空的,所以 AUL 裡 `on press:` 之類的處理式寫 `emit 名稱` 一律失敗(`permission_denied`);只有 `-> 命令` 能送出 | Codex 第 13 輪審查指出,測試 `a_press_whose_handler_fails_is_still_the_huds` 確認(`dbfb6be`) | 小(目前沒有 HUD 使用) | 依使用者規則記錄後跳過;外掛的 HUD 用 `-> 命令`。建議 `App` 加上允許的命令清單,或把 `.command(..)` 登記過的名稱視為允許 | 已解決(`c2595a0`,2026-12-24 驗收:測試 `a_press_handler_emits_its_command_and_a_failing_one_keeps_the_press`) |
 | G-71 | `axiom_ui` 沒有再匯出 `NineSlice`、`NineSliceCenter`:它匯出的 `DisplayCmd::DrawImage` 有 `nine_slice: Option<NineSlice>` 欄位,只用 `axiom_ui` 的宿主寫不出這個值 | M3 第 2 片 `marks.rs` 畫名牌的主題外框 | 小(多一個依賴) | 引擎直接依賴同一個 commit 的 `axiom-ui-core`;建議 `axiom_ui` 一併匯出(`GlyphItem` 也沒匯出) | 已繞過 |
+| G-72 | 備援字型清單沒有符號字型:`◀`(U+25C0)、`▶`(U+25B6)畫成方框 | M3 第 5 片展場的上一站/下一站按鈕(`target/ui-m3/s5-st.png`);讀碼:`axiom-ui-render/src/text.rs` 的 `win_files` 有 `seguiemj.ttf`,沒有 `seguisym.ttf` | 小(外觀) | 改用 `←`、`→`;建議加入 `seguisym.ttf` | 已繞過 |
+| G-73 | `Button` 的文字一律置中,沒有對齊屬性 | 展場目錄:36 個展台名稱置中,egui 版靠左(`s5-st.png` 對 `s5-st-old.png`);讀碼:`standard_widgets.rs` 的 `ButtonWidget` 固定 `TextAlign::Center` | 小(外觀;清單較難掃讀) | 接受置中;建議支援 `text_align` | 未解決 |
+| G-74 | `Slider` 的讀數固定一位小數(整數附近顯示整數),不能調位數、不能關掉;也沒有標籤 | 展場滑桿:0.28 顯示成 `0.3`(讀碼:`SliderWidget::emit_display_cmds_ctx`) | 小(外觀) | 旁邊另放一個 `Text` 顯示名稱與兩位小數,讀數變成兩個;建議加 `decimals` 與 `show_value` | 部分繞過 |
+| G-75 | `Slider` 用過一次後就不再跟著綁定值:`bounds_and_val` 先讀元件自己的 `value` 狀態,有值就不看綁定。之後宿主改值(撤銷、別人編輯、寫入失敗)滑塊停在舊位置 | 展場滑桿(讀碼:`standard_widgets.rs` 的 `bounds_and_val`、`set_from_x`;沒有另外做實機重現) | 會顯示錯誤的值;M4 之後的 Inspector 會大量用到 | 不繞過。旁邊的文字讀數是宿主寫的,一直正確;換展台會重建文件,滑塊也回到正確值。建議拖曳結束後清掉元件狀態,或只在拖曳中採用 | 未解決 |
+| G-76 | `layout_rect` 給的是捲動前的位置,沒有「元件現在畫在哪裡」的查詢,也沒有「捲到看得見」的 API | 展場目錄要捲到目前的展台:宿主自己用未捲動的矩形算捲動量(`plugin_hud.rs` 的 `Entry::lay_out`) | 小(要繞) | 宿主計算;鍵盤焦點移到捲動區外的按鈕時不會自動捲過去(未處理) | 部分繞過 |

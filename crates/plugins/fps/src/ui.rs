@@ -8,6 +8,29 @@ const MUTED: Color32 = Color32::from_rgb(135, 158, 163);
 const AMBER: Color32 = Color32::from_rgb(255, 178, 91);
 
 use axiom_runtime::ui::{Action, UiState};
+/// Calls `draw` with where the health bar of each sentinel in sight goes (the middle of its top
+/// edge, in a window of this size) and its health (0..1).
+pub fn enemy_bars(sim: &Simulation, [w, h]: [f32; 2], mut draw: impl FnMut([f32; 2], f32)) {
+    let vp = sim.camera_projection(w / h)
+        * Mat4::look_at_rh(sim.eye(), sim.eye() + sim.forward(), Vec3::Y);
+    for (i, &p) in sim.actors.positions.iter().enumerate() {
+        let health = sim.actors.health[i];
+        if health <= 0.0 || p.distance(sim.position) > 32.0 || !sim.actor_visible(i) {
+            continue;
+        }
+        let clip = vp * (p + Vec3::Y * 1.15).extend(1.0);
+        if clip.w <= 0.0 {
+            continue;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if ndc.x.abs() > 0.95 || ndc.y.abs() > 0.9 {
+            continue;
+        }
+        let at = [(ndc.x + 1.0) * 0.5 * w, (1.0 - ndc.y) * 0.5 * h];
+        draw(at, (health / sim.max_health(i)).clamp(0.0, 1.0));
+    }
+}
+
 pub fn draw(ctx: &egui::Context, sim: &Simulation, state: &mut UiState) -> Vec<Action> {
     let mut actions = vec![];
     let rect = ctx.screen_rect();
@@ -366,42 +389,19 @@ pub fn draw(ctx: &egui::Context, sim: &Simulation, state: &mut UiState) -> Vec<A
                 Stroke::new(2.0_f32, MINT),
             );
         }
-        let vp = sim.camera_projection(w / h)
-            * Mat4::look_at_rh(sim.eye(), sim.eye() + sim.forward(), Vec3::Y);
-        for i in 0..sim.actors.positions.len() {
-            if sim.actors.health[i] <= 0.0 {
-                continue;
-            }
-            let p = sim.actors.positions[i];
-            if p.distance(sim.position) > 32.0 || !sim.actor_visible(i) {
-                continue;
-            }
-            let clip = vp * (p + Vec3::Y * 1.15).extend(1.0);
-            if clip.w <= 0.0 {
-                continue;
-            }
-            let ndc = clip.truncate() / clip.w;
-            if ndc.x.abs() > 0.95 || ndc.y.abs() > 0.9 {
-                continue;
-            }
-            let screen = Pos2::new((ndc.x + 1.0) * 0.5 * w, (1.0 - ndc.y) * 0.5 * h);
+        enemy_bars(sim, [w, h], |[x, y], health| {
+            let screen = Pos2::new(x, y);
             painter.rect_filled(
                 Rect::from_min_size(screen - Vec2::new(20.0, 0.0), Vec2::new(40.0, 2.0)),
                 0.0,
                 Color32::from_black_alpha(180),
             );
             painter.rect_filled(
-                Rect::from_min_size(
-                    screen - Vec2::new(20.0, 0.0),
-                    Vec2::new(
-                        40.0 * (sim.actors.health[i] / sim.max_health(i)).clamp(0.0, 1.0),
-                        2.0,
-                    ),
-                ),
+                Rect::from_min_size(screen - Vec2::new(20.0, 0.0), Vec2::new(40.0 * health, 2.0)),
                 0.0,
                 AMBER,
             );
-        }
+        });
         if sim.damage_flash > 0.0 {
             painter.rect_stroke(
                 rect.shrink(4.0),

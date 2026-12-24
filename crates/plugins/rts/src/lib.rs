@@ -1,5 +1,6 @@
 //! Native RTS capability. The renderer and app only receive generic snapshots and pointer rays.
 mod combat;
+mod hud;
 
 use anyhow::{ensure, Context, Result};
 use axiom_core::*;
@@ -31,9 +32,11 @@ pub struct RtsSystem {
     gone: std::collections::BTreeSet<String>,
     /// `RuntimeState::structure` when `handles` were last checked.
     structure: u64,
+    /// The HUD's document: the minimap's area.
+    document: String,
 }
-const PLAYER_BAR: egui::Color32 = egui::Color32::from_rgb(86, 226, 128);
-const ENEMY_BAR: egui::Color32 = egui::Color32::from_rgb(240, 86, 64);
+const PLAYER_BAR: [u8; 3] = [86, 226, 128];
+const ENEMY_BAR: [u8; 3] = [240, 86, 64];
 /// Compiles a world with one appended template entity per prefab and returns the
 /// compiled templates, in `prefabs` order.
 fn compile_with_templates(state: &RuntimeState, prefabs: &[String]) -> Result<Vec<CompiledEntity>> {
@@ -187,7 +190,9 @@ pub fn register(registry: &mut RuntimeRegistry) {
             handles: BTreeMap::new(),
             gone: Default::default(),
             structure: state.structure(),
+            document: String::new(),
         };
+        module.document = module.write_document();
         let ids = module
             .sim
             .units
@@ -439,96 +444,33 @@ impl RtsSystem {
         t.position[2] = (center[1] - reach.z).clamp(-18.0, 60.0);
         Ok(json!({"camera":[t.position[0], t.position[2]]}))
     }
-    /// Health bars over damaged/selected units and every structure, plus production progress.
     fn draw_bars(&self, ctx: &egui::Context, state: &RuntimeState) {
         use egui::{pos2, vec2, Color32, Rect};
-        let Some(view) = axiom_runtime::nameplate::active_view(state) else {
-            return;
-        };
         let screen = ctx.screen_rect();
         let bounds = [screen.min.x, screen.min.y, screen.width(), screen.height()];
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Background,
             egui::Id::new("rts_bars"),
         ));
-        let player = self.sim.session.player_faction;
-        let bar = |center: egui::Pos2, width: f32, height: f32, fraction: f32, color: Color32| {
-            let rect = Rect::from_center_size(center, vec2(width + 2.0, height + 2.0));
+        self.each_bar(state, bounds, |bar| {
+            let center = pos2(bar.center[0], bar.center[1]);
+            let rect = Rect::from_center_size(center, vec2(bar.width + 2.0, bar.height + 2.0));
             painter.rect_filled(rect, 1.5, Color32::from_black_alpha(175));
             let inner = rect.shrink(1.0);
             let mut fill = inner;
-            fill.set_width(inner.width() * fraction.clamp(0.0, 1.0));
-            painter.rect_filled(fill, 1.0, color);
-        };
-        let tint = |faction: u8| {
-            if faction == player {
-                PLAYER_BAR
-            } else {
-                ENEMY_BAR
-            }
-        };
-        for (i, u) in self.sim.units.iter().enumerate() {
-            let selected = self.sim.selected.contains(&i);
-            if u.health <= 0.0 || (u.health >= u.max_health && !selected) {
-                continue;
-            }
-            if let Some([x, y]) = view.project(Vec3::new(u.position[0], 1.3, u.position[1]), bounds)
-            {
-                bar(
-                    pos2(x, y),
-                    26.0,
-                    4.0,
-                    u.health / u.max_health,
-                    tint(u.def.faction),
-                );
-            }
-        }
-        for b in &self.sim.buildings {
-            if b.health <= 0.0 {
-                continue;
-            }
-            let height = if b.def.depot { 4.2 } else { 4.4 };
-            let Some([x, y]) =
-                view.project(Vec3::new(b.position[0], height, b.position[1]), bounds)
-            else {
-                continue;
-            };
-            let width = if b.def.depot { 76.0 } else { 52.0 };
-            bar(
-                pos2(x, y),
-                width,
-                7.0,
-                b.health / b.max_health.max(1.0),
-                tint(b.def.faction),
-            );
-            if b.def.faction != player {
-                continue;
-            }
-            if let Some(job) = b.queue.front() {
-                let total = self
-                    .sim
-                    .session
-                    .recipes
-                    .get(&job.recipe)
-                    .map_or(1, |r| r.build_ticks)
-                    .max(1);
-                let done = 1.0 - job.remaining as f32 / total as f32;
-                bar(
-                    pos2(x, y + 9.0),
-                    width,
-                    4.0,
-                    done,
-                    Color32::from_rgb(255, 196, 64),
-                );
+            fill.set_width(inner.width() * bar.fraction.clamp(0.0, 1.0));
+            let [r, g, b] = bar.color;
+            painter.rect_filled(fill, 1.0, Color32::from_rgb(r, g, b));
+            if let Some(queued) = bar.queued {
                 painter.text(
-                    pos2(x + width * 0.5 + 6.0, y + 4.0),
+                    pos2(center.x + bar.width * 0.5 + 6.0, center.y - 5.0),
                     egui::Align2::LEFT_CENTER,
-                    format!("×{}", b.queue.len()),
+                    format!("×{queued}"),
                     egui::FontId::proportional(13.0),
                     Color32::from_rgb(255, 214, 120),
                 );
             }
-        }
+        });
     }
     /// Minimap: terrain, structures, crystals, units and the camera footprint. Left click/drag
     /// recenters the camera, right click moves the selection (same typed commands as AI).
@@ -1177,6 +1119,9 @@ impl RuntimeSystem for RtsSystem {
                 }
             }
         }
+    }
+    fn hud(&self) -> Option<&dyn axiom_runtime::plugin_hud::Hud> {
+        Some(self)
     }
     fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> {
         Some(self)

@@ -428,4 +428,15 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
 - **第 2 片:標記介面 + nameplate**(完成,2026-12-24)。對照圖 `target/ui-m3/s2-town-egui.png`、`s2-axiom-town.png`:位置、字型、外框、陰影、淡出一致。
   - 量測(debug,1280×720,`content_hud_bench` 的 `town_marks`,一次):畫 axiom-town 的名牌每幀 0.03 ms、53 次配置;連同送 GPU 0.12 ms、101 次配置。配置來自文字指令自帶的 `String`(字型名與內容)。
 - **升級到 Axiom UI `c2595a0`**(tag `v0.10.0-m10e`,2026-12-24,使用者通知):G-67、G-68、G-69、G-70 驗收通過(見 GAPS)。外掛 HUD 現在可以用 `ScrollView` 和 `on press: emit`。
+- **第 3 片:FPS**(完成,2026-12-24)。`Hud::menu`:HUD 自己負責開始、暫停、結束時,宿主不畫開發列與暫停按鈕。`HudView::console`:主控台開著時 FPS 的選單讓位。對照圖 `s4-fps.png`/`s3oldmenu-fps.png`、`s4--start-fps.png`/`s3oldplay-fps.png`。
+  - 與 egui 版不同:左上角少了 FPS 數字(宿主的讀數已有);選單少了品牌下的分隔線與右上角「RUST / WGPU / NO BEVY」;主控台改用通用的那一個,沒有「12 SENTINELS」「SLOW AI」「POWER RIFLE」三個預設按鈕。
+- **第 4 片:rhythm**(完成,2026-12-24)。拍點標記用綁定的 `x` 移動,取整像素,沒跨像素就不重新排版。對照圖 `s4dance.png`/`s4olddance.png`。
+- **第 5 片:展場與 RTS**(完成,2026-12-24)。
+  - **滑鼠區域**:`Hud::areas` 列出的元件把滑鼠直接交給 `Hud::area`(拖曳、點擊、雙擊、滾輪;左中右鍵)。兩個用途:展場的 3D 視窗、RTS 小地圖。事件在兩幀之間累加,一幀最多一個拖曳與一個滾輪事件。
+  - **滑桿**:寫成 `Slider #name <-> name -> name`,值跟著命令(`HudCommand::value`)。因此 `Hud::action` 改收 `(&RuntimeState, &HudCommand)`。
+  - **`Hud::frame`**:每幀問一次「這個 HUD 自己要做什麼」,取代 egui 版 `draw_ui` 每幀回傳動作的能力。目前只有展場用(3D 畫面讓出面板的位置、自動環繞)。
+  - 展場換展台就重建文件:滑桿從新展台的值開始(見 G-75),目錄捲到目前展台。
+  - 對照圖:`s5-show.png`、`s5b-st.png`(egui 版 `s5-show-old.png`、`s5-st-old.png`);`s5-rts.png`、`s5b-rts.png`(egui 版同名加 `-old`)。
+  - 量測(debug,1280×720,`content_hud_bench`,300 幀,一次):RTS 畫標記每幀 0.057 ms、2 次配置,連同送 GPU 0.147 ms;展場 0.139 ms、222 次配置,連同送 GPU 0.42 ms;展場換展台(重建文件)平均 8.27 ms、p95 9.03 ms。
+  - 記錄並跳過(使用者指示):G-72 到 G-76。滑鼠在 3D 區上的游標圖示(拖曳、手指)也沒有做,留到 M4 與編輯器的游標一起處理。
 - 新缺口:G-64(自動寬度的 `Text` 折行,必要)、G-65、G-66。

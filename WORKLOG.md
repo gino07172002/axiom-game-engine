@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2026-12-24 — Claude (Opus 5.6) — M3 slices 3–5: HUDs of FPS, rhythm, showcase and RTS (branch `engine-separation`, local only, never pushed)
+
+**Done:** all gameplay plugins draw their HUD with Axiom UI outside the editor (`crates/plugins/*/src/hud.rs`); `Hud` got `menu`, `areas`/`area`, `frame` and slider values (PLAN, slices 3–5). The egui HUDs stay for the editor's Game tab until M4. New gaps G-72 to G-76, recorded and skipped as the user asked.
+
+**Verification (debug):** gate 1544/0/7, fmt, clippy, B1–B3, fixture 10/10; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261224-112444-057`, no screenshot inspected). Mutations: 9 of 12 caught; of the other three, one led to a changed test (not rerun as a mutation), one is `forget` against `cancel` in `cover_plugin_huds` (no areas in that test's HUD), one only paints (checked on the screenshot). New and egui screenshots compared for all four (`target/ui-m3/s4*`, `s5*`). Bench numbers in PLAN.
+
+**Slow machine:** `combat`, `duet`, `effects` and `m2` smokes ran into their timeouts: this MX150 needs about 190 ms per frame for a hidden window. The executable from before these slices is as slow (240 frames, twice each: RTS 50.1/48.9 s before, 42.6/45.0 s now; duet 45.6/48.3 s before, 47.3/46.4 s now). Rerun with longer timeouts: still running when this was committed.
+
+**Not verified:** keyboard, gamepad, right click, wheel, drags, touch in a live window; `scripts/m3-smoke-test.ps1` (needs PowerShell 7). Codex round 15 covers the round 14 fix, slice 2, the `c2595a0` upgrade and these slices.
+
+**Next:** M4, first step: the editor's Game tab draws the Axiom UI HUDs in its rectangle (`UiViewport` with origin and scissor, `size_px` = the whole target), then the egui HUDs go.
+
 ## 2026-12-24 — Claude (Opus 5.6) — M2 closed, M3 slice 2 (name tags), Axiom UI `c2595a0` (branch `engine-separation`, local only, never pushed)
 
 **Done:** M2 closed by the user; `target/ui-m2/before/` deleted (screenshot kept as `target/ui-m2/after/start-egui.png`). `Hud::paint` + `axiom_runtime::marks` (`Painter`): what systems draw anew each frame, below all HUD documents, without input; name tags use it. Content and plugin HUDs share one `FontSystem`. Axiom UI pin `dbfb6be` → `c2595a0` (tag `v0.10.0-m10e`): G-67, G-68, G-69, G-70 accepted (GAPS); new G-71 (missing re-exports, worked around with a direct `axiom-ui-core` dependency).

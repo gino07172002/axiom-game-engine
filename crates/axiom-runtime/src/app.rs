@@ -139,8 +139,12 @@ struct App {
     /// under the content HUD, and the actions of clicks on them since the last frame, each with
     /// the world it was made in and the system it is for.
     plugin_huds: Option<crate::plugin_hud::PluginHuds>,
-    plugin_actions:
-        std::collections::VecDeque<((u64, i64), crate::plugin_hud::Control, String, String)>,
+    plugin_actions: std::collections::VecDeque<(
+        (u64, i64),
+        crate::plugin_hud::Control,
+        String,
+        crate::plugin_hud::HudCommand,
+    )>,
     /// Clicks on the content HUD since the last frame, run with the frame's egui actions.
     /// They run one per frame ([`Self::take_hud_action`]), each with the world
     /// and the content (the HUD's generation) it was made in and the key of its target.
@@ -1103,6 +1107,11 @@ impl App {
                 return true;
             }
         }
+        if let WindowEvent::MouseInput { state, button, .. } = event {
+            if self.plugin_hud_button(*button, *state) {
+                return true;
+            }
+        }
         if self.ui_host.is_none() && self.content_hud.is_none() && self.plugin_huds.is_none() {
             return false;
         }
@@ -1214,20 +1223,45 @@ impl App {
         taken
     }
 
+    fn hud_view(&self) -> crate::plugin_hud::HudView {
+        crate::plugin_hud::HudView {
+            playing: self.ui.playing,
+            player: self.ui.player,
+            console: self.ui.console,
+        }
+    }
+
+    /// The right or middle button on an area of a plugin's HUD. `true`: it took it.
+    fn plugin_hud_button(&mut self, button: MouseButton, state: ElementState) -> bool {
+        use crate::plugin_hud::AreaButton;
+        let button = match button {
+            MouseButton::Right => AreaButton::Secondary,
+            MouseButton::Middle => AreaButton::Middle,
+            _ => return false,
+        };
+        let down = state == ElementState::Pressed;
+        let [x, y] = self.ui_host_cursor;
+        let covered = |hud: &crate::content_hud::ContentHud| hud.claims(x, y);
+        let covered = self.captured
+            || self.content_hud.as_ref().is_some_and(covered)
+            || self.egui_under_pointer();
+        let Some(huds) = &mut self.plugin_huds else {
+            return false;
+        };
+        (!down || !covered) && huds.button(button, down, x, y)
+    }
+
     /// Brings the plugins' HUDs up to date with the game for a window of `width` × `height`
     /// physical pixels at `scale`.
     fn prepare_plugin_huds(&mut self, width: u32, height: u32, scale: f32) -> Result<()> {
+        let view = self.hud_view();
         let Some(huds) = &mut self.plugin_huds else {
             return Ok(());
-        };
-        let view = crate::plugin_hud::HudView {
-            playing: self.ui.playing,
-            player: self.ui.player,
         };
         huds.prepare(&self.runtime, view, width, height, scale)
     }
 
-    fn queue_plugin_action(&mut self, command: Option<(String, String)>) {
+    fn queue_plugin_action(&mut self, command: Option<(String, crate::plugin_hud::HudCommand)>) {
         if let (Some(huds), Some((system, command))) = (&self.plugin_huds, command) {
             let made = ((huds.world, huds.rev), huds.control(), system, command);
             self.plugin_actions.push_back(made);
@@ -1239,8 +1273,7 @@ impl App {
     fn cover_plugin_huds(&mut self) {
         if self.content_hud.as_ref().is_some_and(|hud| hud.modal()) {
             if let Some(huds) = &mut self.plugin_huds {
-                huds.cancel();
-                huds.blur();
+                huds.forget();
             }
             self.plugin_actions.clear();
         }
@@ -1270,7 +1303,7 @@ impl App {
                 continue;
             }
             let hud = self.runtime.huds().find(|(id, _)| *id == system);
-            let action = hud.and_then(|(_, hud)| hud.action(&command));
+            let action = hud.and_then(|(_, hud)| hud.action(self.runtime.state(), &command));
             if action.is_some() {
                 return action;
             }
@@ -1439,8 +1472,19 @@ impl App {
         if self.modifiers.control_key() || self.modifiers.shift_key() {
             return;
         }
-        if let (Some([x, y]), Some(hud)) = (self.hud_cursor(), &mut self.content_hud) {
+        let Some([x, y]) = self.hud_cursor() else {
+            return;
+        };
+        if let Some(hud) = &mut self.content_hud {
             hud.wheel(points, x, y);
+            if hud.claims(x, y) {
+                return;
+            }
+        }
+        if let Some(huds) = &mut self.plugin_huds {
+            if let Err(error) = huds.wheel(points, x, y) {
+                self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+            }
         }
     }
 
@@ -4507,6 +4551,12 @@ impl App {
                 let scale = window.scale_factor() as f32;
                 actions.extend(self.take_plugin_action(config, scale));
             }
+            if actions.is_empty() {
+                let view = self.hud_view();
+                if let Some(huds) = &mut self.plugin_huds {
+                    actions = huds.frame(&self.runtime, view, elapsed);
+                }
+            }
         }
         for action in actions {
             match action {
@@ -4536,6 +4586,10 @@ impl App {
                 Action::Start | Action::Resume => {
                     self.ui.playing = true;
                     self.ui.console = false;
+                }
+                Action::Pause => {
+                    self.ui.playing = false;
+                    self.capture();
                 }
                 Action::Restart => {
                     // A restart replaces the recorded runtime: the recording ends here.
@@ -5965,6 +6019,54 @@ mod tests {
         app.ui_host_cursor = [x, y];
         app.prepare_content_hud(1280, 720, 1.0).unwrap();
         assert_eq!(hovered(&app).as_deref(), Some("axiom.session.save"));
+    }
+
+    /// On an area of a system's HUD the right button and the wheel are the HUD's, unless the
+    /// game holds the pointer; everywhere else they are not.
+    #[test]
+    fn an_area_of_a_plugin_hud_takes_the_right_button_and_the_wheel() {
+        use crate::plugin_hud::AreaInput;
+        let mut app = play_app("rts");
+        app.plugin_huds = Some(Default::default());
+        app.ui.plugin_hud = true;
+        app.prepare_plugin_huds(1280, 720, 1.0).unwrap();
+        let huds = app.plugin_huds.as_mut().unwrap();
+        huds.mark_drawn();
+        let [x, y, w, h] = huds.rect("rts.simulate", "minimap").unwrap();
+        let map = [x + w / 2.0, y + h / 2.0];
+        let right = |app: &mut App, state: ElementState| {
+            app.ui_host_pointer(&WindowEvent::MouseInput {
+                device_id: winit::event::DeviceId::dummy(),
+                state,
+                button: MouseButton::Right,
+            })
+        };
+        let given = |app: &mut App| app.plugin_huds.as_mut().unwrap().take_inputs();
+        app.ui_host_cursor = [map[0], 20.0];
+        assert!(!right(&mut app, ElementState::Pressed));
+        assert!(!right(&mut app, ElementState::Released));
+        app.ui_host_cursor = map;
+        assert!(!app.pointer_to_game(false));
+        app.captured = true;
+        assert!(!right(&mut app, ElementState::Pressed));
+        app.captured = false;
+        assert!(right(&mut app, ElementState::Pressed));
+        // The game took the pointer in between: the release is still the HUD's.
+        app.captured = true;
+        assert!(right(&mut app, ElementState::Released));
+        app.captured = false;
+        let click = AreaInput::Click(crate::plugin_hud::AreaButton::Secondary);
+        assert_eq!(given(&mut app), [click]);
+
+        let delta = winit::event::MouseScrollDelta::LineDelta(0.0, 1.0);
+        app.content_hud_wheel(delta, 1.0);
+        assert_eq!(
+            given(&mut app),
+            [AreaInput::Wheel(crate::content_hud::WHEEL)]
+        );
+        app.captured = true;
+        app.content_hud_wheel(delta, 1.0);
+        assert!(given(&mut app).is_empty());
     }
 
     /// A click on a system's HUD runs its action on the next frame, once, and is not the game's;

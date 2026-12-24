@@ -2,7 +2,7 @@
 //! has no `ui.document` of its own.
 use super::{call, ActionSystem};
 use axiom_runtime::{
-    plugin_hud::{Hud, HudValues, HudView},
+    plugin_hud::{Hud, HudCommand, HudValues, HudView},
     ui::Action,
     world::RuntimeState,
 };
@@ -107,7 +107,8 @@ impl Hud for ActionSystem {
         true
     }
 
-    fn action(&self, command: &str) -> Option<Action> {
+    fn action(&self, _state: &RuntimeState, command: &HudCommand) -> Option<Action> {
+        let command = command.name.as_str();
         ["attack", "dodge", "lock"]
             .contains(&command)
             .then(|| call(command))

@@ -69,6 +69,7 @@ pub enum Action {
     Load,
     Start,
     Resume,
+    Pause,
     Restart,
     Quit,
     Apply(String),
@@ -257,6 +258,19 @@ pub(crate) fn draw_compact(
         });
     draw_world_overlays(ctx, state, ui, &mut actions);
     actions
+}
+
+/// The host's parts under a HUD with its own menu: the console, and no bar or pause button.
+pub(crate) fn draw_overlays(
+    ctx: &egui::Context,
+    state: &crate::world::RuntimeState,
+    ui: &mut UiState,
+    actions: &mut Vec<Action>,
+) {
+    if ui.player {
+        ui.console = false;
+    }
+    draw_world_overlays(ctx, state, ui, actions);
 }
 
 fn draw_world_overlays(

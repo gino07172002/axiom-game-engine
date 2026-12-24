@@ -3,6 +3,8 @@
 //! Compose it explicitly: `axiom_runtime::standard_registry().with(axiom_plugin_rhythm::RhythmPlugin)`.
 //!
 //! Data-authored duet timing. The stage, actors and clips are content.
+mod hud;
+
 use anyhow::{ensure, Context, Result};
 use axiom_core::{
     gameplay::RuntimeCommand,
@@ -161,6 +163,9 @@ struct Duet {
     stop_key: String,
     held: BTreeSet<String>,
     tick: u64,
+    /// The HUD's document and the path of each move button's label.
+    document: String,
+    keys: Vec<String>,
 }
 
 pub fn register(registry: &mut RuntimeRegistry) {
@@ -296,12 +301,15 @@ impl Duet {
                 &format!("{PATH}/moves/{}/clips", escape(id)),
             )?;
         }
-        let inputs = sequence
+        let inputs: BTreeMap<_, _> = sequence
             .moves
             .values()
             .map(|m| (m.input.clone(), bindings.buttons[&m.input].clone()))
             .collect();
+        let window = sequence.window_ticks as f32 / sequence.beat_ticks as f32;
         Ok(Self {
+            document: hud::document(inputs.len(), window),
+            keys: (0..inputs.len()).map(|i| format!("key_{i}")).collect(),
             sequence,
             inputs,
             invite_key: bindings.buttons[INVITE].clone(),
@@ -547,6 +555,9 @@ impl RuntimeSystem for Duet {
     fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> {
         Some(self)
     }
+    fn hud(&self) -> Option<&dyn axiom_runtime::plugin_hud::Hud> {
+        Some(self)
+    }
 }
 
 fn control(action: &str, args: Value) -> Action {
@@ -558,7 +569,39 @@ fn control(action: &str, args: Value) -> Action {
 }
 
 impl Duet {
-    fn hud(&self, ctx: &egui::Context, interactive: bool, actions: &mut Vec<Action>) {
+    /// The headline of the phase and what to do in it.
+    fn lines(&self) -> (&'static str, &'static str) {
+        match self.progress.phase {
+            Phase::Waiting => (
+                "The Velvet Hour",
+                "Ask for a dance. Give your partner a moment to answer.",
+            ),
+            Phase::Ready => (
+                "“I’d love to.”",
+                "Catch the gold window as you count in together.",
+            ),
+            Phase::Declined => (
+                "“Maybe another night.”",
+                "Give them space. The floor is yours to enjoy.",
+            ),
+            Phase::Stopped => (
+                "Take a breath",
+                "You can invite your partner again whenever you’re ready.",
+            ),
+            Phase::Finale => ("One last turn", "You found each other in the rhythm."),
+            Phase::Retry => (
+                "Find your rhythm",
+                "Breathe, watch the gold window and try the phrase again.",
+            ),
+            Phase::Finishing => ("Hold that feeling", "Let the last move breathe."),
+            Phase::Dancing => (
+                "Stay with me",
+                "Tap the indicated move inside the gold window.",
+            ),
+        }
+    }
+
+    fn draw_hud(&self, ctx: &egui::Context, interactive: bool, actions: &mut Vec<Action>) {
         let gold = Color32::from_rgb(252, 195, 133);
         let pink = Color32::from_rgb(242, 128, 172);
         let pale = Color32::from_rgb(238, 215, 224);
@@ -591,45 +634,13 @@ impl Duet {
                     .show(ui, |ui| {
                         ui.set_min_width((scene_width - 60.0).clamp(200.0, 500.0));
                         ui.spacing_mut().item_spacing = egui::vec2(9.0, 6.0);
-                        let (title, detail, action) = match self.progress.phase {
-                            Phase::Waiting => (
-                                "The Velvet Hour",
-                                "Ask for a dance. Give your partner a moment to answer.",
-                                Some(("Invite", "invite")),
-                            ),
-                            Phase::Ready => (
-                                "“I’d love to.”",
-                                "Catch the gold window as you count in together.",
-                                Some(("Begin together", "begin")),
-                            ),
-                            Phase::Declined => (
-                                "“Maybe another night.”",
-                                "Give them space. The floor is yours to enjoy.",
-                                None,
-                            ),
-                            Phase::Stopped => (
-                                "Take a breath",
-                                "You can invite your partner again whenever you’re ready.",
-                                Some(("Invite", "invite")),
-                            ),
-                            Phase::Finale => (
-                                "One last turn",
-                                "You found each other in the rhythm.",
-                                Some(("Dance again", "invite")),
-                            ),
-                            Phase::Retry => (
-                                "Find your rhythm",
-                                "Breathe, watch the gold window and try the phrase again.",
-                                Some(("Invite again", "invite")),
-                            ),
-                            Phase::Finishing => {
-                                ("Hold that feeling", "Let the last move breathe.", None)
-                            }
-                            Phase::Dancing => (
-                                "Stay with me",
-                                "Tap the indicated move inside the gold window.",
-                                None,
-                            ),
+                        let (title, detail) = self.lines();
+                        let action = match self.progress.phase {
+                            Phase::Waiting | Phase::Stopped => Some(("Invite", "invite")),
+                            Phase::Ready => Some(("Begin together", "begin")),
+                            Phase::Finale => Some(("Dance again", "invite")),
+                            Phase::Retry => Some(("Invite again", "invite")),
+                            Phase::Declined | Phase::Finishing | Phase::Dancing => None,
                         };
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(title).strong().size(18.0).color(pale));
@@ -757,7 +768,7 @@ impl axiom_runtime::legacy_hud::LegacyHud for Duet {
         ui_state: &mut UiState,
     ) -> Option<Vec<Action>> {
         let mut actions = ui::draw_generic(ctx, state, ui_state);
-        self.hud(ctx, ui_state.playing && !ui_state.console, &mut actions);
+        self.draw_hud(ctx, ui_state.playing && !ui_state.console, &mut actions);
         Some(actions)
     }
 }

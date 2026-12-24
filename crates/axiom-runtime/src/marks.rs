@@ -49,9 +49,16 @@ pub struct Painter<'a> {
     pub(crate) marks: &'a mut Marks,
     pub(crate) fonts: &'a FontSystem,
     pub(crate) gameplay: Option<&'a Gameplay>,
+    pub(crate) pointer: Option<[f32; 2]>,
 }
 
 impl Painter<'_> {
+    /// Where the pointer is, while it is on one of the HUD's own areas
+    /// ([`crate::plugin_hud::Hud::areas`]).
+    pub fn pointer(&self) -> Option<[f32; 2]> {
+        self.pointer
+    }
+
     /// Logical size of the window.
     pub fn size(&self) -> [f32; 2] {
         [
@@ -303,6 +310,7 @@ mod tests {
         let (mut marks, fonts) = (Marks::default(), FontSystem::with_system_defaults());
         marks.begin(None, [800.0, 600.0]);
         paint(&mut Painter {
+            pointer: None,
             marks: &mut marks,
             fonts: &fonts,
             gameplay: None,

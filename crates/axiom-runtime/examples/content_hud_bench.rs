@@ -183,7 +183,7 @@ fn plugin(gpu: Option<&(wgpu::Device, wgpu::Queue, wgpu::Texture)>) -> Value {
     locked.step(&ActionMap::default());
     let view = HudView {
         playing: true,
-        player: false,
+        ..Default::default()
     };
     let mut huds = PluginHuds::default();
     let start = Instant::now();
@@ -203,10 +203,11 @@ fn plugin(gpu: Option<&(wgpu::Device, wgpu::Queue, wgpu::Texture)>) -> Value {
     json!({"first_prepare_ms": first_ms, "steady": steady, "relayout": relayout, "render_cpu": render_cpu})
 }
 
-/// Marks systems paint every frame (plan M3): the name tags of `content/axiom-town`, with the
-/// camera still. `frame` is painting and drawing them.
-fn marks(gpu: Option<&(wgpu::Device, wgpu::Queue, wgpu::Texture)>) -> Value {
-    let town = runtime("axiom-town");
+/// What systems paint every frame (plan M3), with the world still: name tags in
+/// `content/axiom-town`, bars and minimap in `content/rts`, the map of `content/effects-tour`.
+/// `frame` is painting and drawing it, with the HUD's unchanged document.
+fn marks(content: &str, gpu: Option<&(wgpu::Device, wgpu::Queue, wgpu::Texture)>) -> Value {
+    let town = runtime(content);
     let mut huds = PluginHuds::default();
     let view = HudView::default();
     let paint = measure(|_| huds.prepare(&town, view, SIZE[0], SIZE[1], 1.0).unwrap());
@@ -219,6 +220,24 @@ fn marks(gpu: Option<&(wgpu::Device, wgpu::Queue, wgpu::Texture)>) -> Value {
     json!({"paint": paint, "frame": frame})
 }
 
+/// The atlas goes to the next exhibit, whose HUD is another document.
+fn next_exhibit() -> Value {
+    let mut atlas = runtime("effects-tour");
+    let mut huds = PluginHuds::default();
+    let view = HudView::default();
+    huds.prepare(&atlas, view, SIZE[0], SIZE[1], 1.0).unwrap();
+    measure(|_| {
+        atlas
+            .command(&axiom_core::gameplay::RuntimeCommand::Call {
+                capability: "showcase".into(),
+                action: "next".into(),
+                args: json!({"direction": 1}),
+            })
+            .unwrap();
+        huds.prepare(&atlas, view, SIZE[0], SIZE[1], 1.0).unwrap();
+    })
+}
+
 fn main() {
     let gpu = gpu();
     println!(
@@ -229,7 +248,10 @@ fn main() {
             "adv": scene("adv", gpu.as_ref()),
             "axiom_town": scene("axiom-town", gpu.as_ref()),
             "action_plugin": plugin(gpu.as_ref()),
-            "town_marks": marks(gpu.as_ref()),
+            "town_marks": marks("axiom-town", gpu.as_ref()),
+            "rts_plugin": marks("rts", gpu.as_ref()),
+            "atlas_plugin": marks("effects-tour", gpu.as_ref()),
+            "atlas_next": next_exhibit(),
         })
     );
 }

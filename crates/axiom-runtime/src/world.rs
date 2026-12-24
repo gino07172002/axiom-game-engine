@@ -3873,7 +3873,11 @@ impl WorldRuntime {
             if self.state.contexts.as_ref().is_some_and(|c| !c.routes(id)) {
                 continue;
             }
-            if ui.plugin_hud && system.hud().is_some() {
+            if let Some(hud) = system.hud().filter(|_| ui.plugin_hud) {
+                if hud.menu() && !drawn {
+                    crate::ui::draw_overlays(ctx, &self.state, ui, &mut actions);
+                    drawn = true;
+                }
                 continue;
             }
             if let Some(a) = system

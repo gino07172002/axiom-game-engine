@@ -1,3 +1,4 @@
+mod hud;
 pub mod simulation;
 mod ui;
 use anyhow::Result;
@@ -212,6 +213,9 @@ impl RuntimeSystem for FpsSystem {
         self.sim.health > 0.0 && !self.sim.victory()
     }
     fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> {
+        Some(self)
+    }
+    fn hud(&self) -> Option<&dyn axiom_runtime::plugin_hud::Hud> {
         Some(self)
     }
     fn metrics(&self) -> BTreeMap<String, Value> {

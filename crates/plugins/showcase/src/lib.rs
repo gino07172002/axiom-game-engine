@@ -4,6 +4,8 @@
 //! `axiom_runtime::standard_registry().with(axiom_plugin_showcase::ShowcasePlugin)`.
 //!
 //! Data-authored exhibition navigation; independent of effect implementations.
+mod hud;
+
 use anyhow::{ensure, Context, Result};
 use axiom_core::{gameplay::RuntimeCommand, *};
 use axiom_runtime::{
@@ -112,6 +114,8 @@ pub struct Showcase {
     held: BTreeSet<String>,
     /// Last station the catalog list scrolled to (UI convenience only).
     scrolled: std::sync::Mutex<Option<String>>,
+    /// The HUD's document for the exhibit shown.
+    document: String,
 }
 const FOV_DEGREES: f32 = 48.0;
 /// Auto-orbit yaw speed (radians per second of simulation).
@@ -179,6 +183,7 @@ impl Showcase {
             "showcase station missing"
         );
         self.active = id.map(str::to_owned);
+        self.document = self.write_document();
         self.reset_view();
         Ok(())
     }
@@ -247,6 +252,56 @@ impl Showcase {
         }
         Ok(())
     }
+    /// The exhibit's code and name without its English subtitle.
+    fn short(&self, id: &str) -> &str {
+        let title = &self.tour.stations[id].title;
+        title.split(" / ").next().unwrap_or_default()
+    }
+    /// The pedestals of the overview map in a window of this logical size: each with its label
+    /// and the point above it.
+    fn pedestals(&self, state: &RuntimeState, [w, h]: [f32; 2]) -> Vec<Pedestal<'_>> {
+        let slot = state.compiled.indices[&self.tour.camera];
+        let camera = state.compiled.entities[slot].camera.as_ref().unwrap();
+        let t = state.transforms[slot].as_ref().unwrap();
+        let eye = Vec3::from_array(t.position);
+        let rotation = Quat::from_array(t.rotation);
+        let vp = camera.viewport;
+        let aspect = w * vp[2] / (h * vp[3]);
+        let projection = match camera.projection {
+            Projection::Orthographic { height } => Mat4::orthographic_rh(
+                -height * aspect * 0.5,
+                height * aspect * 0.5,
+                -height * 0.5,
+                height * 0.5,
+                camera.near,
+                camera.far,
+            ),
+            Projection::Perspective { fov_degrees } => {
+                Mat4::perspective_rh(fov_degrees.to_radians(), aspect, camera.near, camera.far)
+            }
+        };
+        let matrix =
+            projection * Mat4::look_at_rh(eye, eye + rotation * -Vec3::Z, rotation * Vec3::Y);
+        let to_screen = |p: Vec3| -> Option<[f32; 2]> {
+            let p = matrix * p.extend(1.0);
+            let p = p.truncate() / p.w;
+            (p.x.abs() <= 1.0 && p.y.abs() <= 1.0).then(|| {
+                [
+                    (vp[0] + (p.x * 0.5 + 0.5) * vp[2]) * w,
+                    (vp[1] + (0.5 - p.y * 0.5) * vp[3]) * h,
+                ]
+            })
+        };
+        let pedestal = |id: &'_ String| {
+            let origin = Vec3::from_array(self.tour.stations[id].origin);
+            let label = to_screen(origin + Vec3::new(0.0, 0.25, 3.0))?;
+            Some((label, to_screen(origin + Vec3::Y * 0.8)?))
+        };
+        self.order()
+            .into_iter()
+            .filter_map(|id| pedestal(id).map(|(label, top)| Pedestal { id, label, top }))
+            .collect()
+    }
     fn next(&mut self, direction: i64) {
         let ids = self.order();
         let index = self
@@ -259,6 +314,22 @@ impl Showcase {
         let id = ids[index].clone();
         let _ = self.focus(Some(&id));
     }
+}
+/// An exhibit on the overview map, in logical pixels of the window.
+struct Pedestal<'a> {
+    id: &'a str,
+    label: [f32; 2],
+    top: [f32; 2],
+}
+/// The pedestal a pointer means.
+fn nearest<'a>(pedestals: &[Pedestal<'a>], [x, y]: [f32; 2]) -> Option<&'a str> {
+    let away = |p: [f32; 2]| (p[0] - x).hypot(p[1] - y);
+    pedestals
+        .iter()
+        .map(|p| (p.id, away(p.label).min(away(p.top))))
+        .filter(|(_, d)| *d < 48.0)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(id, _)| id)
 }
 fn call(action: &str, args: Value) -> Action {
     Action::Gameplay(RuntimeCommand::Call {
@@ -382,6 +453,7 @@ impl RuntimeSystem for Showcase {
             .active
             .clone()
             .filter(|id| self.tour.stations.contains_key(id));
+        self.document = self.write_document();
         self.yaw = old.yaw;
         self.pitch = old.pitch;
         self.distance = old.distance;
@@ -408,6 +480,9 @@ impl RuntimeSystem for Showcase {
             "showcase".into(),
             json!({"active":self.active,"stations":self.tour.stations.len(),"materials":self.tour.stations.values().filter(|s|s.category=="materials").count(),"particles":self.tour.stations.values().filter(|s|s.category=="particles").count(),"orbit":self.orbit}),
         )])
+    }
+    fn hud(&self) -> Option<&dyn axiom_runtime::plugin_hud::Hud> {
+        Some(self)
     }
     fn legacy_hud(&self) -> Option<&dyn axiom_runtime::legacy_hud::LegacyHud> {
         Some(self)
@@ -489,7 +564,7 @@ pub fn register(r: &mut RuntimeRegistry) {
             state.compiled.entities[slot].camera.is_some(),
             "showcase camera component missing"
         );
-        let system = Showcase {
+        let mut system = Showcase {
             active: tour.initial.clone(),
             tour,
             yaw: 0.0,
@@ -502,7 +577,9 @@ pub fn register(r: &mut RuntimeRegistry) {
             gui_orbit: false,
             held: BTreeSet::new(),
             scrolled: std::sync::Mutex::new(None),
+            document: String::new(),
         };
+        system.document = system.write_document();
         system.sync(state);
         Ok(Box::new(system))
     });
@@ -539,14 +616,7 @@ impl axiom_runtime::legacy_hud::LegacyHud for Showcase {
             .active
             .as_ref()
             .and_then(|id| order.iter().position(|p| *p == id));
-        let short = |id: &str| -> String {
-            self.tour.stations[id]
-                .title
-                .split(" / ")
-                .next()
-                .unwrap_or_default()
-                .to_string()
-        };
+        let short = |id: &str| self.short(id);
         let neighbor = |step: i64| -> &String {
             let i = index.map_or(0, |i| {
                 (i as i64 + step).rem_euclid(order.len() as i64) as usize
@@ -756,70 +826,25 @@ impl axiom_runtime::legacy_hud::LegacyHud for Showcase {
             return Some(actions);
         }
         // Overview map: labelled pedestals; hover highlights, click enters the exhibit.
-        let t = state.transforms[slot].as_ref().unwrap();
-        let eye = Vec3::from_array(t.position);
-        let rotation = Quat::from_array(t.rotation);
-        let vp = camera.viewport;
-        let aspect = screen.width() * vp[2] / (screen.height() * vp[3]);
-        let projection = match camera.projection {
-            Projection::Orthographic { height } => Mat4::orthographic_rh(
-                -height * aspect * 0.5,
-                height * aspect * 0.5,
-                -height * 0.5,
-                height * 0.5,
-                camera.near,
-                camera.far,
-            ),
-            Projection::Perspective { fov_degrees } => {
-                Mat4::perspective_rh(fov_degrees.to_radians(), aspect, camera.near, camera.far)
-            }
-        };
-        let matrix =
-            projection * Mat4::look_at_rh(eye, eye + rotation * -Vec3::Z, rotation * Vec3::Y);
-        let to_screen = |p: Vec3| -> Option<egui::Pos2> {
-            let p = matrix * p.extend(1.0);
-            let p = p.truncate() / p.w;
-            (p.x.abs() <= 1.0 && p.y.abs() <= 1.0).then(|| {
-                egui::pos2(
-                    (vp[0] + (p.x * 0.5 + 0.5) * vp[2]) * screen.width(),
-                    (vp[1] + (0.5 - p.y * 0.5) * vp[3]) * screen.height(),
-                )
-            })
-        };
-        let pointer = response.hover_pos();
-        let labels: Vec<(&String, egui::Pos2, egui::Pos2)> = order
-            .iter()
-            .filter_map(|id| {
-                let origin = Vec3::from_array(self.tour.stations[*id].origin);
-                Some((
-                    *id,
-                    to_screen(origin + Vec3::new(0.0, 0.25, 3.0))?,
-                    to_screen(origin + Vec3::Y * 0.8)?,
-                ))
-            })
-            .collect();
-        let hovered = pointer.and_then(|p| {
-            labels
-                .iter()
-                .map(|(id, label, pedestal)| (*id, p.distance(*label).min(p.distance(*pedestal))))
-                .filter(|(_, d)| *d < 48.0)
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(id, _)| id)
-        });
+        let pedestals = self.pedestals(state, [screen.width(), screen.height()]);
+        let hovered = response
+            .hover_pos()
+            .and_then(|p| nearest(&pedestals, [p.x, p.y]));
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Background,
             "exhibit_labels".into(),
         ));
         // The hovered label paints last so its full name sits on top of its neighbours.
-        for (id, label, _) in labels
+        for Pedestal { id, label, .. } in pedestals
             .iter()
-            .filter(|l| hovered != Some(l.0))
-            .chain(labels.iter().filter(|l| hovered == Some(l.0)))
+            .filter(|p| hovered != Some(p.id))
+            .chain(pedestals.iter().filter(|p| hovered == Some(p.id)))
         {
             let hot = hovered == Some(*id);
+            let label = egui::pos2(label[0], label[1]);
             // Codes stay readable when zoomed out; the hovered pedestal shows its full name.
             let text = if hot {
-                short(id)
+                short(id).to_string()
             } else {
                 self.tour.stations[*id]
                     .title
@@ -833,7 +858,7 @@ impl axiom_runtime::legacy_hud::LegacyHud for Showcase {
                 egui::FontId::proportional(if hot { 14.0 } else { 12.0 }),
                 if hot { egui::Color32::BLACK } else { mint },
             );
-            let back = egui::Rect::from_center_size(*label, galley.size() + egui::vec2(10.0, 4.0));
+            let back = egui::Rect::from_center_size(label, galley.size() + egui::vec2(10.0, 4.0));
             painter.rect_filled(
                 back,
                 4.0,
