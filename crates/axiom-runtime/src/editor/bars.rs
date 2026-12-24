@@ -403,6 +403,12 @@ impl<'a> Values<'a> {
         }
     }
     /// A width or a height: a plain number is not one.
+    pub(super) fn number(&mut self, name: &str, value: f64) {
+        if self.session.state(name) != Some(&TypedValue::Float(value)) {
+            self.session.set_state(name, TypedValue::Float(value));
+        }
+    }
+
     pub(super) fn length(&mut self, name: &str, value: f32) {
         let value = TypedValue::Length(axiom_ui::Length::Px(value));
         if self.session.state(name) != Some(&value) {

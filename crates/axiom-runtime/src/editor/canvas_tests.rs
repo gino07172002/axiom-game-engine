@@ -98,6 +98,34 @@ fn the_vfx_curve_and_gradient_are_drawn() {
     assert!(start[2] > 180 && start[0] < 60, "{start:?}");
 }
 
+/// The head of the Shader source card with an error in it.
+#[test]
+fn the_shader_card_is_drawn() {
+    let (mut e, r) = editor("shader-lab", ["inspector", "problems"]);
+    e.open_material("scanner");
+    let shown = shader_with_an_error(&mut e, &r);
+    let Some(pixels) = shown else { return };
+    for color in [super::theme::ERROR, super::theme::WARNING] {
+        assert!(has(&pixels, [color.r(), color.g(), color.b()]), "{color:?}");
+    }
+}
+
+fn shader_with_an_error(e: &mut Editor, r: &WorldRuntime) -> Option<Vec<u8>> {
+    picture(e, r, "shader_ok", SIZE)?;
+    let s = &mut e.tuning.shader;
+    s.draft = s.draft.replacen("smoothstep", "smoothstepp", 1);
+    let source = s.draft.clone();
+    let issues = super::shader_editor::check("scan", &source);
+    assert!(!issues.is_empty());
+    s.checked = Some(super::shader_editor::Checked {
+        source,
+        issues,
+        elapsed_ms: 0.7,
+        state: "finished",
+    });
+    picture(e, r, "shader", SIZE)
+}
+
 /// The keys, the markers and the playhead of both timelines.
 #[test]
 fn the_timelines_are_drawn() {

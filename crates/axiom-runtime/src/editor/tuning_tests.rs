@@ -883,6 +883,19 @@ fn shader_check_runs_in_the_background_and_marks_the_error_line() {
             )
         )
     );
+    // The buttons follow the draft: nothing to apply or revert, then an edit and its way back.
+    h.frame(vec![]);
+    assert!(h.click("shader:apply").is_empty());
+    assert!(h.click("shader:revert").is_empty());
+    h.editor.tuning.shader.draft = format!("// mine\n{fixed}");
+    h.frame(vec![]);
+    h.editor.previewing = true;
+    h.frame(vec![]);
+    assert!(h.click("shader:apply").is_empty(), "not while playing");
+    h.editor.previewing = false;
+    h.frame(vec![]);
+    assert!(h.click("shader:revert").is_empty());
+    assert_eq!(h.editor.tuning.shader.draft, fixed);
     // Cancel: a running check stops (or finishes) and is never left behind.
     h.editor.run_command("shader.check").unwrap();
     h.editor.run_command("shader.cancel_check").unwrap();

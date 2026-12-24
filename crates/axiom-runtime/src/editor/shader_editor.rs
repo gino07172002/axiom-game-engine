@@ -4,7 +4,6 @@
 //! watchdog, joined with a timeout when the editor goes away) and marks the reported
 //! `line N, column M` in the gutter. Apply writes the source (`ACL: shader ID source ".."`);
 //! the world validator compiles it again on commit and refuses an invalid hook.
-use super::icons::Icon;
 use super::tuning::mark;
 use super::{theme, Action, Editor};
 use crate::jobs::{Job, Outcome};
@@ -12,6 +11,9 @@ use axiom_core::ops;
 use egui::{pos2, vec2, FontId, Rect, RichText, Ui};
 use serde_json::{json, Value};
 use std::time::Duration;
+
+#[path = "shader_panel.rs"]
+mod panel;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const JOIN_LIMIT: Duration = Duration::from_millis(500);
@@ -273,7 +275,6 @@ impl Editor {
             return;
         };
         self.sync_shader_draft(&id);
-        let icons = self.icons;
         let editable = !self.previewing;
         let authored_changed = {
             let s = &self.tuning.shader;
@@ -300,97 +301,9 @@ impl Editor {
                 .max(120.0);
             ui.set_min_width(width);
             ui.set_max_width(width);
-            ui.horizontal(|ui| {
-                icons.show(ui, Icon::Script, 16.0, theme::ACCENT);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("Shader source · {id}")).strong().color(theme::TEXT),
-                    )
-                    .truncate(),
-                );
-            });
-            let has_badges = {
-                let s = &self.tuning.shader;
-                s.checked.is_some() || s.draft != s.base
-            };
-            if has_badges {
-                ui.horizontal_wrapped(|ui| {
-                    let s = &self.tuning.shader;
-                    match &s.checked {
-                        Some(c) if c.state == "finished" && c.source == s.draft => {
-                            if c.issues.is_empty() {
-                                theme::chip(ui, format!("valid · {:.1} ms", c.elapsed_ms), theme::SUCCESS);
-                            } else {
-                                let chip = theme::chip(ui, format!("{} error", c.issues.len()), theme::ERROR);
-                                mark!(self.rects, "shader:errors".into(), chip.rect);
-                            }
-                        }
-                        Some(_) => {
-                            theme::chip(ui, "not checked since edit", theme::MUTED);
-                        }
-                        None => {}
-                    }
-                    if s.draft != s.base {
-                        theme::chip(ui, "edited", theme::WARNING);
-                    }
-                });
-            }
-            if authored_changed {
-                ui.label(
-                    RichText::new("The shader changed in another revision; Apply would replace it, Revert loads it.")
-                        .small()
-                        .color(theme::WARNING),
-                );
-            }
-            ui.horizontal_wrapped(|ui| {
-                let running = self.tuning.shader.job.is_some();
-                let check = ui
-                    .add_enabled(!running, egui::Button::new("Check"))
-                    .on_hover_text("Validate the source as the engine does (naga), in the background");
-                mark!(self.rects, "shader:check".into(), check.rect);
-                if check.clicked() {
-                    self.run_into("shader.check", actions);
-                }
-                if let Some(job) = &self.tuning.shader.job {
-                    let (done, total) = job.progress();
-                    ui.add(egui::ProgressBar::new(if total == 0 { 0.0 } else { done as f32 / total as f32 }).desired_width(60.0));
-                    if ui.small_button("Cancel").clicked() {
-                        self.run_into("shader.cancel_check", actions);
-                    }
-                }
-                let dirty = self.tuning.shader.draft != self.tuning.shader.base;
-                let apply = ui.add_enabled(editable && dirty, egui::Button::new("Apply source"));
-                mark!(self.rects, "shader:apply".into(), apply.rect);
-                if apply.clicked() {
-                    let draft = self.tuning.shader.draft.clone();
-                    actions.extend(self.apply_shader_source(&id, &draft));
-                }
-                let revert = ui.add_enabled(dirty || authored_changed, egui::Button::new("Revert"));
-                if revert.clicked() {
-                    self.tuning.shader.shader = None;
-                    self.sync_shader_draft(&id);
-                }
-            });
-            // Error list (click marks nothing extra: the gutter shows the line).
-            let issues: Vec<Issue> = self
-                .tuning
-                .shader
-                .checked
-                .as_ref()
-                .filter(|c| c.source == self.tuning.shader.draft)
-                .map(|c| c.issues.clone())
-                .unwrap_or_default();
-            for issue in &issues {
-                ui.horizontal_top(|ui| {
-                    icons.show(ui, Icon::Error, 14.0, theme::ERROR);
-                    // Wrapped (long paths and identifiers break anywhere) within the card.
-                    let r = ui.add(
-                        egui::Label::new(RichText::new(&issue.message).monospace().size(11.5).color(theme::ERROR))
-                            .wrap(),
-                    );
-                    mark!(self.rects, "shader:issue".into(), r.rect);
-                });
-            }
+            self.shader_head(ui, &id, authored_changed, actions);
+            let issues = panel::issues(&self.tuning.shader).iter();
+            let wrong: Vec<u32> = issues.filter_map(|i| i.line).collect();
             // Code with a line gutter; error lines are marked in the gutter. Only the source
             // scrolls (both ways, its scroll bars always at the card's edge); the gutter stays
             // at the left and follows the vertical offset, so every number is beside its line
@@ -400,13 +313,24 @@ impl Editor {
             let lines = self.tuning.shader.draft.lines().count().max(1)
                 + usize::from(self.tuning.shader.draft.ends_with('\n'));
             if self.tuning.shader.gutter.0 != lines {
-                self.tuning.shader.gutter = (lines, (1..=lines).map(|n| n.to_string()).collect::<Vec<_>>().join("\n"));
+                self.tuning.shader.gutter = (
+                    lines,
+                    (1..=lines)
+                        .map(|n| n.to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
             }
             ui.horizontal_top(|ui| {
                 let numbers = ui.fonts(|f| {
-                    f.layout_no_wrap(self.tuning.shader.gutter.1.clone(), font.clone(), theme::MUTED)
+                    f.layout_no_wrap(
+                        self.tuning.shader.gutter.1.clone(),
+                        font.clone(),
+                        theme::MUTED,
+                    )
                 });
-                let (gutter, _) = ui.allocate_exact_size(vec2(numbers.size().x, 0.0), egui::Sense::hover());
+                let (gutter, _) =
+                    ui.allocate_exact_size(vec2(numbers.size().x, 0.0), egui::Sense::hover());
                 let source_width = ui.available_width();
                 let source = egui::ScrollArea::both()
                     .id_salt("shader_code")
@@ -443,16 +367,16 @@ impl Editor {
                     gutter.left() - 2.0..=gutter.right() + 2.0,
                     source.inner_rect.y_range(),
                 );
-                let painter = ui.painter().with_clip_rect(column.intersect(ui.clip_rect()));
-                for issue in &issues {
-                    if let Some(line) = issue.line {
-                        let r = Rect::from_min_size(
-                            pos2(gutter.left() - 2.0, top + (line - 1) as f32 * row),
-                            vec2(gutter.width() + 4.0, row),
-                        );
-                        painter.rect_filled(r, 2.0, theme::ERROR.gamma_multiply(0.45));
-                        mark!(self.rects, "shader:error_line".into(), r);
-                    }
+                let painter = ui
+                    .painter()
+                    .with_clip_rect(column.intersect(ui.clip_rect()));
+                for line in wrong {
+                    let r = Rect::from_min_size(
+                        pos2(gutter.left() - 2.0, top + (line - 1) as f32 * row),
+                        vec2(gutter.width() + 4.0, row),
+                    );
+                    painter.rect_filled(r, 2.0, theme::ERROR.gamma_multiply(0.45));
+                    mark!(self.rects, "shader:error_line".into(), r);
                 }
                 painter.galley(pos2(gutter.left(), top), numbers, theme::MUTED);
             });

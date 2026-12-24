@@ -36,6 +36,7 @@
 | A3 次要 | 虛擬化的圖塊格:只排畫面上的項目,每格有貼圖與文字,能選取、按兩下、按右鍵、拖出面板 | 600 個項目捲動時只畫看得到的格子;把一格拖到面板外,宿主收得到 | G-102 |
 | B1 必要 | 幾何圖形(線、多邊形、圓、圓角)在 GPU 上反鋸齒,`antialias` 真的有作用 | 一條 30° 的 1.5 px 線放大看,邊緣有中間色,不是階梯 | G-120 |
 | B2 次要 | 按下後,指標在同一個元件上再移動就重新計時顯示 `tooltip`;元件可以說「提示的對象換了」 | 畫布上點一下空白處,再移到有問題的節點停住,看得到它的說明 | G-121 |
+| B3 必要 | `TextArea` 可以用滑鼠拖選文字;游標移出畫面時自動捲過去;捲軸可以拖動;滾輪停在內容的底端與右端 | 60 行的 WGSL:方向鍵往下走到底,游標一直看得到;拖選三行後按 Delete 會刪掉;拖捲軸到底看到最後一行 | G-122 |
 | H1 次要 | `axiom_ui` 再匯出 `DisplayCmd` 欄位用到的型別(`NineSlice`、`NineSliceCenter`、`GlyphItem`) | 引擎拿掉對 `axiom-ui-core` 的直接依賴仍可編譯 | G-71 |
 
 ### 上游已加、引擎還沒接上的
@@ -146,3 +147,4 @@ B 組(`encode_to_view`、`prepare`、`hit_test`、`release_gpu_resources`、共�
 | G-102 | 沒有虛擬化的圖塊格或帶貼圖的清單;拖放只在同一個 session 內,拖不到別的 session 或宿主的畫面 | M9 的 Assets:縮圖格,拖到 Scene 與 Inspector 的欄位(讀碼) | 中 | 編輯器自己的元件 `Grid`(`rows/grid.rs`)只排看得到的格子;拖出的東西交給 egui 的拖放,指標旁的名稱也由 egui 畫,等 Scene 與 Inspector 換過去再改 | 已繞過,待 Axiom UI |
 | G-120 | GPU 繪製端不理會 `DrawGeometry` 的 `antialias`,`DrawLine` 也一樣:三角形直接光柵化,沒有覆蓋率也沒有多重取樣(`tessellate.rs`、`wgpu_renderer.rs`,讀碼;圖上證實) | M4b Graphs 畫布的斜線、箭頭、節點的圓形連接埠(`target/pic/new/graph.png` 對照 egui 的 `target/pic/old/graph.png`);時間軸的關鍵影格、VFX 曲線也用到 | 小(外觀:斜線與圓邊緣有階梯) | 不繞過。水平線、垂直線、矩形不受影響 | 待 Axiom UI |
 | G-121 | 在元件上按下之後 `tooltip` 就不再出現,要等指標離開這個元件再回來。畫布整塊是一個元件:點過一次後,同一塊畫布裡其他節點的提示都看不到(`pipeline.rs` 的 `pointerdown` 清掉 `hover_started_ms`,`pointermove` 在同一目標上不重設,讀碼;測試也碰到) | M4b Graphs 畫布:有問題的節點的說明 | 小(同一段文字在 Problems 分頁也有) | 不繞過 | 待 Axiom UI |
+| G-122 | `TextArea` 還不能取代程式碼編輯器:指標事件只處理按下(游標與選取起點設在同一處),拖動不會選取文字;鍵盤移動游標時不捲動;捲軸只有畫出來,不能拖;滾輪往下、往右沒有上限,會捲出內容之外(讀碼:`standard_widgets.rs` 的 `TextAreaWidget::on_pointer_event`、`on_key`、`on_wheel`) | M4b Inspector 的 Shader source 卡片 | 卡(超過一頁的 shader 沒辦法順利編輯) | 跳過:卡片的標題、狀態、按鈕與錯誤訊息已換成 Axiom UI,程式碼區與行號留在 egui | 待 Axiom UI |
