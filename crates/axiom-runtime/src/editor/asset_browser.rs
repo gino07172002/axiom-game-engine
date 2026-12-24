@@ -4,12 +4,16 @@
 //! `axiom_core::ops` call that ACL `asset place|create|rename` makes too; the list, usages and
 //! per-cell thumbnail requests are cached per world version, never rebuilt per frame.
 use super::icons::Icon;
-use super::theme::{self, ACCENT, MUTED, WARNING};
+use super::theme::{self, ACCENT, MUTED};
 use super::thumbs::{self, Request, Shown, Thumbnails};
 use super::{Action, Dock, Editor};
 use axiom_core::assets::{self, AssetEntry, AssetKind, Owner, Usage};
 use axiom_core::ops::{self, NewAsset};
-use egui::{pos2, vec2, Color32, Rect, RichText, Sense, Ui};
+#[cfg(test)]
+use egui::Rect;
+use egui::{vec2, Color32, Ui};
+
+mod view;
 
 /// Thumbnail edge in points (Assets toolbar slider); the grid cell adds padding and a label.
 const THUMB_DEFAULT: f32 = 72.0;
@@ -231,9 +235,10 @@ pub(crate) struct AssetBrowser {
     pub filters: usize,
     /// Folders of the tree shown collapsed (all start expanded).
     pub collapsed: std::collections::HashSet<String>,
+    view: view::View,
 }
 
-/// What a click in the browser asks for (applied after drawing).
+/// What a click in the browser asks for.
 enum Intent {
     Open(AssetKind, String),
     Place(AssetKind, String),
@@ -246,6 +251,8 @@ enum Intent {
     Command(&'static str),
     /// Open a tree folder (`asset.folder`); empty = all assets.
     Folder(String),
+    /// Open this menu of the panel.
+    Menu(&'static str),
 }
 
 fn badge(kind: AssetKind) -> (&'static str, Color32) {
@@ -297,80 +304,6 @@ fn kind_icon(kind: AssetKind) -> Icon {
         AssetKind::Ui => Icon::UiDocument,
         AssetKind::Input => Icon::Input,
     }
-}
-
-/// One row of the folder tree: indent, fold arrow (`Some(open)` when it has children),
-/// folder icon, name and count. Returns the arrow and the whole row.
-fn tree_row(
-    ui: &mut Ui,
-    icons: super::icons::Icons,
-    name: &str,
-    count: &str,
-    depth: usize,
-    selected: bool,
-    fold: Option<bool>,
-) -> (Option<egui::Response>, egui::Response) {
-    const ROW: f32 = 20.0;
-    let width = ui.available_width().max(60.0);
-    let (rect, row) = ui.allocate_exact_size(vec2(width, ROW), Sense::click());
-    let x = rect.left() + 4.0 + depth.min(8) as f32 * 12.0;
-    let arrow_rect = Rect::from_min_size(pos2(x, rect.top() + 3.0), vec2(14.0, 14.0));
-    let arrow = fold.map(|_| {
-        ui.interact(arrow_rect, row.id.with("fold"), Sense::click())
-            .on_hover_text("Expand / collapse")
-    });
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        if selected {
-            painter.rect_filled(rect, theme::RADIUS, theme::ACCENT_SOFT);
-        } else if row.hovered() {
-            painter.rect_filled(rect, theme::RADIUS, Color32::from_white_alpha(8));
-        }
-        if let Some(open) = fold {
-            let icon = if open {
-                Icon::ChevronDown
-            } else {
-                Icon::ChevronRight
-            };
-            icons.paint(painter, arrow_rect, icon, MUTED);
-        }
-        let folder = Rect::from_min_size(pos2(x + 16.0, rect.top() + 2.0), vec2(16.0, 16.0));
-        let icon = if selected || fold == Some(true) {
-            Icon::FolderOpen
-        } else {
-            Icon::Folder
-        };
-        icons.paint(painter, folder, icon, if selected { ACCENT } else { MUTED });
-        let text = if selected {
-            theme::TEXT
-        } else {
-            Color32::LIGHT_GRAY
-        };
-        let count_galley =
-            painter.layout_no_wrap(count.to_owned(), egui::FontId::proportional(11.0), MUTED);
-        let name_left = folder.right() + 5.0;
-        let room = (rect.right() - 6.0 - count_galley.size().x - 6.0 - name_left).max(8.0);
-        let mut job = egui::text::LayoutJob::single_section(
-            name.to_owned(),
-            egui::TextFormat::simple(egui::FontId::proportional(12.5), text),
-        );
-        job.wrap = egui::text::TextWrapping::truncate_at_width(room);
-        let galley = ui.fonts(|f| f.layout_job(job));
-        painter.galley(
-            pos2(name_left, rect.center().y - galley.size().y / 2.0),
-            galley,
-            text,
-        );
-        painter.galley(
-            pos2(
-                rect.right() - 6.0 - count_galley.size().x,
-                rect.center().y - count_galley.size().y / 2.0,
-            ),
-            count_galley,
-            MUTED,
-        );
-    }
-    (arrow, row)
 }
 
 /// Where an asset dropped on the scene goes: the ground plane (y = 0) under the pointer, or
@@ -827,625 +760,33 @@ impl Editor {
         self.assets.thumbs.running().map(|j| j.observation())
     }
 
-    /// The Assets tab body.
-    pub(super) fn asset_browser(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        self.asset_rows();
-        let mut b = std::mem::take(&mut self.assets);
-        b.thumbs.begin();
-        let busy = self.dirty() || self.previewing;
-        let mut intents: Vec<Intent> = vec![];
-        #[cfg(test)]
-        let mut rects: Vec<(String, Rect)> = vec![];
-        // Widget rects for the egui tests; nothing (not even the key) is built otherwise.
-        macro_rules! rect {
-            ($key:expr, $r:expr) => {
-                #[cfg(test)]
-                rects.push(($key, $r));
-                #[cfg(not(test))]
-                let _ = &$r;
-            };
-        }
-        // Toolbar: breadcrumb, view mode and thumbnail size, search + kind filter, New, thumbnails.
-        let icons = self.icons;
-        if b.thumb <= 0.0 {
-            b.thumb = THUMB_DEFAULT;
-        }
-        let kind_counts: Vec<(AssetKind, usize)> = b
-            .rows
-            .as_ref()
-            .map(|r| r.kind_titles.iter().map(|(k, _, n)| (*k, *n)).collect())
-            .unwrap_or_default();
-        ui.horizontal(|ui| {
-            // Breadcrumb: Assets › kind › folder … (each segment opens that folder, the same
-            // as `asset.folder PATH`; the root shows everything).
-            let root = ui.add(egui::Button::new(RichText::new("Assets").color(theme::TEXT)).frame(false));
-            rect!("assets:crumb:root".into(), root.rect);
-            if root.clicked() {
-                intents.push(Intent::Folder(String::new()));
-            }
-            let path = match &b.filter {
-                Filter::All => "",
-                Filter::Kind(kind) => kind.title(),
-                Filter::Path(path) => path.as_str(),
-            };
-            let mut end = 0;
-            for (n, segment) in path.split('/').filter(|s| !s.is_empty()).enumerate() {
-                end += segment.len() + usize::from(n > 0);
-                icons.show(ui, Icon::ChevronRight, 12.0, MUTED);
-                let r = ui.add(egui::Button::new(RichText::new(segment).color(theme::TEXT)).frame(false));
-                rect!(format!("assets:crumb:{n}"), r.rect);
-                if r.clicked() {
-                    intents.push(Intent::Folder(path[..end].to_owned()));
+    /// Does what a click in the browser asks for.
+    fn asset_intent(&mut self, intent: Intent, actions: &mut Vec<Action>) {
+        match intent {
+            Intent::Open(kind, id) => self.open_asset(kind, &id),
+            Intent::Place(kind, id) => actions.extend(self.place_asset(kind, &id, None)),
+            Intent::Relist(kind, id) => {
+                if let Err(e) = self.list_usages(kind, &id, false) {
+                    self.set_error(format!("{e:#}"));
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Right to left: the first widget is the rightmost.
-                let generate = ui
-                    .add_enabled_ui(!b.thumbs.explicit_running(), |ui| {
-                        theme::icon_button(
-                            ui,
-                            icons,
-                            Icon::Texture,
-                            "Generate every model / image / material thumbnail in the background (cached by content hash)",
-                            false,
-                        )
-                    })
-                    .inner;
-                rect!("assets:thumbnails".into(), generate.rect);
-                if generate.clicked() {
-                    intents.push(Intent::Command("asset.thumbnails"));
-                }
-                if let Some(job) = b.thumbs.running() {
-                    let (done, total) = job.progress();
-                    let cancel = ui.small_button("Cancel");
-                    rect!("assets:cancel".into(), cancel.rect);
-                    if cancel.clicked() {
-                        intents.push(Intent::Command("asset.cancel_thumbnails"));
-                    }
-                    ui.add(
-                        egui::ProgressBar::new(if total == 0 {
-                            0.0
-                        } else {
-                            done as f32 / total as f32
-                        })
-                        .desired_width(90.0)
-                        .text(format!("{done}/{total}")),
-                    );
-                }
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.menu_button("New…", |ui| {
-                        for (command, title) in [
-                            ("asset.new_material", "Material…"),
-                            ("asset.new_prefab", "Prefab…"),
-                            ("asset.new_machine", "FSM Machine…"),
-                            ("asset.new_ui_document", "UI Document…"),
-                            ("asset.new_input_map", "Input Map…"),
-                        ] {
-                            let blocked = self.asset_command_blocked(command);
-                            if ui
-                                .add_enabled(blocked.is_none(), egui::Button::new(title))
-                                .on_disabled_hover_text(blocked.unwrap_or_default())
-                                .clicked()
-                            {
-                                intents.push(Intent::Command(command));
-                                ui.close_menu();
-                            }
-                        }
-                    });
-                });
-                theme::divider(ui);
-                let filter = theme::icon_button(
-                    ui,
-                    icons,
-                    Icon::Filter,
-                    "Filter by kind",
-                    !matches!(b.filter, Filter::All),
-                );
-                rect!("assets:filter".into(), filter.rect);
-                let id = ui.make_persistent_id("assets_filter");
-                theme::dropdown(ui, id, &filter, |ui| {
-                    if ui.selectable_label(b.filter == Filter::All, "All kinds").clicked() {
-                        b.filter = Filter::All;
-                        theme::close_dropdown(ui, id);
-                    }
-                    for (kind, n) in &kind_counts {
-                        let text = format!("{}  {n}", kind.title());
-                        if ui.selectable_label(b.filter == Filter::Kind(*kind), text).clicked() {
-                            b.filter = Filter::Kind(*kind);
-                            theme::close_dropdown(ui, id);
-                        }
-                    }
-                });
-                let search = ui.add(
-                    egui::TextEdit::singleline(&mut b.query)
-                        // Stable ID: the breadcrumb before it comes and goes.
-                        .id_salt("assets_search")
-                        .hint_text("Search assets…")
-                        .desired_width(160.0),
-                );
-                rect!("assets:search".into(), search.rect);
-                icons.show(ui, Icon::Search, 16.0, MUTED);
-                theme::divider(ui);
-                if !b.list {
-                    ui.add(
-                        egui::Slider::new(&mut b.thumb, THUMB_RANGE)
-                            .show_value(false)
-                            .trailing_fill(true),
-                    )
-                    .on_hover_text("Thumbnail size");
-                }
-                for (list, icon, tip) in [(true, Icon::List, "List"), (false, Icon::Grid, "Grid")] {
-                    let r = theme::icon_button(ui, icons, icon, tip, b.list == list);
-                    rect!(format!("assets:view:{tip}"), r.rect);
-                    if r.clicked() {
-                        b.list = list;
-                    }
-                }
-            });
-        });
-        let thumb = b.thumb;
-        let rows = b.rows.take().expect("asset_rows built it");
-        rect!("assets:clip".into(), ui.clip_rect());
-        // Tree: all, kinds, folders.
-        egui::SidePanel::left("asset_tree")
-            .resizable(true)
-            .default_width(150.0)
-            .show_inside(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("asset_tree_scroll")
-                    .show(ui, |ui| {
-                        // Folder tree: Assets/ (everything), the kinds, then source folders /
-                        // ID prefixes; arrows fold, a click opens the folder (`asset.folder`).
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        let selected = match &b.filter {
-                            Filter::All => "",
-                            Filter::Kind(kind) => kind.title(),
-                            Filter::Path(path) => path.as_str(),
-                        };
-                        let mut hidden_below: Option<usize> = None;
-                        let mut toggle = None;
-                        let all = tree_row(
-                            ui,
-                            icons,
-                            "Assets/",
-                            &rows.entries.len().to_string(),
-                            0,
-                            selected.is_empty(),
-                            None,
-                        );
-                        rect!("assets:tree:root".into(), all.1.rect);
-                        if all.1.clicked() {
-                            intents.push(Intent::Folder(String::new()));
-                        }
-                        for node in &rows.tree {
-                            if hidden_below.is_some_and(|d| node.depth > d) {
-                                continue;
-                            }
-                            hidden_below = None;
-                            let collapsed = b.collapsed.contains(&node.path);
-                            let fold = node.children.then_some(!collapsed);
-                            let (arrow, r) = tree_row(
-                                ui,
-                                icons,
-                                &node.name,
-                                &node.count.to_string(),
-                                node.depth + 1,
-                                selected == node.path,
-                                fold,
-                            );
-                            #[cfg(test)]
-                            rects.push((
-                                match node.kind {
-                                    Some(kind) => format!("assets:kind:{}", kind.name()),
-                                    None => format!("assets:tree:{}", node.path),
-                                },
-                                r.rect,
-                            ));
-                            if arrow.is_some_and(|a| a.clicked()) {
-                                toggle = Some(node.path.clone());
-                            } else if r.clicked() {
-                                intents.push(Intent::Folder(node.path.clone()));
-                            }
-                            if collapsed {
-                                hidden_below = Some(node.depth);
-                            }
-                        }
-                        if let Some(path) = toggle {
-                            if !b.collapsed.remove(&path) {
-                                b.collapsed.insert(path);
-                            }
-                        }
-                    });
-            });
-        // Selection details, rename and Find Usages.
-        let selected = b.selected.as_ref().and_then(|(k, id)| rows.find(*k, id));
-        if let Some(i) = selected {
-            let entry = &rows.entries[i];
-            if b.usages.as_ref().is_some_and(|u| {
-                u.version != rows.version && u.kind == entry.kind && u.id == entry.id
-            }) {
-                // The world changed while the list was shown: list it again.
-                intents.push(Intent::Relist(entry.kind, entry.id.clone()));
-            }
-            // Beside the cells: the Assets tab is usually a wide, short bottom dock.
-            egui::SidePanel::right("asset_details")
-                .resizable(true)
-                .default_width(380.0)
-                .show_inside(ui, |ui| {
-                    // A short dock scrolls the rename row and its ACL line.
-                    egui::ScrollArea::vertical()
-                        .id_salt("asset_details_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                let (text, color) = badge(entry.kind);
-                                ui.label(RichText::new(text).monospace().strong().color(color));
-                                ui.label(RichText::new(&entry.id).monospace().color(ACCENT));
-                                let detail =
-                                    ui.label(RichText::new(&rows.detail[i]).small().color(MUTED));
-                                if let Some(path) = &entry.path {
-                                    detail.on_hover_text(path);
-                                }
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.add_enabled(!busy, egui::Button::new("Open")).clicked() {
-                                    intents.push(Intent::Open(entry.kind, entry.id.clone()));
-                                }
-                                let place = ui
-                                    .add_enabled(
-                                        !busy && entry.kind.placeable(),
-                                        egui::Button::new("Place in Scene"),
-                                    )
-                                    .on_hover_text("Or drag the asset onto the Scene view");
-                                rect!("assets:place".into(), place.rect);
-                                if place.clicked() {
-                                    intents.push(Intent::Place(entry.kind, entry.id.clone()));
-                                }
-                                let usages = ui.button("Find Usages");
-                                rect!("assets:usages".into(), usages.rect);
-                                if usages.clicked() {
-                                    intents.push(Intent::Usages(entry.kind, entry.id.clone()));
-                                }
-                                let renameable = entry.kind.singleton().is_none();
-                                let rename = ui.add_enabled(
-                                    !busy && renameable && b.rename.is_none(),
-                                    egui::Button::new("Rename…"),
-                                );
-                                rect!("assets:rename".into(), rename.rect);
-                                if rename.clicked() {
-                                    b.rename = Some(entry.id.clone());
-                                }
-                            });
-                            if let Some(text) = &mut b.rename {
-                                ui.horizontal(|ui| {
-                                    let edit = ui
-                                        .add(egui::TextEdit::singleline(text).desired_width(200.0));
-                                    rect!("assets:rename_text".into(), edit.rect);
-                                    let enter = edit.lost_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                    let apply = ui.add_enabled(!busy, egui::Button::new("Apply"));
-                                    rect!("assets:rename_apply".into(), apply.rect);
-                                    if apply.clicked() || enter {
-                                        intents.push(Intent::Rename(
-                                            entry.kind,
-                                            entry.id.clone(),
-                                            text.clone(),
-                                        ));
-                                    }
-                                    if ui.button("Cancel").clicked() {
-                                        intents.push(Intent::CancelRename);
-                                    }
-                                });
-                                ui.label(
-                                    RichText::new(format!(
-                                "ACL: asset rename {}:{} {}  (fixes {} reference(s), one revision)",
-                                entry.kind.name(),
-                                entry.id,
-                                text.trim(),
-                                rows.refs[i]
-                            ))
-                                    .monospace()
-                                    .small()
-                                    .weak(),
-                                );
-                            }
-                        });
-                });
-            // Find Usages: its own column left of the details (virtualized rows).
-            if let Some(view) = b
-                .usages
-                .as_ref()
-                .filter(|u| u.kind == entry.kind && u.id == entry.id)
-            {
-                egui::SidePanel::right("asset_usages")
-                    .resizable(true)
-                    .default_width(380.0)
-                    .show_inside(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} usage(s) · ACL: usages {}:{}",
-                                    view.rows.len(),
-                                    view.kind.name(),
-                                    view.id
-                                ))
-                                .small()
-                                .color(MUTED),
-                            );
-                            if ui.small_button("Close").clicked() {
-                                intents.push(Intent::CloseUsages);
-                            }
-                        });
-                        let height = ui.text_style_height(&egui::TextStyle::Small) + 6.0;
-                        egui::ScrollArea::vertical()
-                            .id_salt("asset_usages_scroll")
-                            .auto_shrink([false, false])
-                            .show_rows(ui, height, view.rows.len(), |ui, range| {
-                                for n in range {
-                                    let r = ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&view.lines[n]).monospace().small(),
-                                        )
-                                        .sense(Sense::click()),
-                                    );
-                                    rect!(format!("usage:{n}"), r.rect);
-                                    if r.clicked() {
-                                        intents.push(Intent::Jump(view.rows[n].owner.clone()));
-                                    }
-                                }
-                            });
-                    });
-            }
-        }
-        // Cells: the filtered entries, virtualized (only visible rows are laid out).
-        // Compared in place: nothing is built unless the version, filter or query changed.
-        let stale = b
-            .shown
-            .as_ref()
-            .is_none_or(|((version, filter, query), _)| {
-                *version != rows.version || *filter != b.filter || *query != b.query
-            });
-        if stale {
-            let lower = b.query.to_lowercase();
-            let tokens: Vec<&str> = lower.split_whitespace().collect();
-            let shown = (0..rows.entries.len())
-                .filter(|&i| rows.matches(i, &b.filter, &tokens))
-                .map(|i| i as u32)
-                .collect();
-            b.shown = Some(((rows.version, b.filter.clone(), b.query.clone()), shown));
-            b.filters += 1;
-        }
-        let shown = &b.shown.as_ref().expect("filled above").1;
-        let ctx = ui.ctx().clone();
-        egui::CentralPanel::default().show_inside(ui, |ui| {
-            if rows.entries.is_empty() {
-                ui.label(RichText::new("This world names no assets yet: New… creates a material, prefab, FSM machine, UI document or input map.").small().color(MUTED));
-            } else if shown.is_empty() {
-                ui.label(RichText::new("No asset matches the search / filter.").small().color(MUTED));
-            }
-            let pointer = ui.input(|i| i.pointer.latest_pos());
-            let mut cell = |ui: &mut Ui, i: usize, size: egui::Vec2, list: bool| {
-                let entry = &rows.entries[i];
-                let (r, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-                rect!(format!("asset:{}:{}", entry.kind.name(), entry.id), r);
-                let is_selected = selected == Some(i);
-                if ui.is_rect_visible(r) {
-                    let painter = ui.painter();
-                    if is_selected {
-                        painter.rect_filled(r, theme::RADIUS, theme::ACCENT_SOFT);
-                        painter.rect_stroke(r, theme::RADIUS, egui::Stroke::new(1.0_f32, ACCENT), egui::StrokeKind::Inside);
-                    } else if response.hovered() {
-                        painter.rect_filled(r, 4.0, Color32::from_white_alpha(10));
-                    }
-                    let (text, color) = badge(entry.kind);
-                    let square = if list {
-                        Rect::from_min_size(r.min + vec2(2.0, 2.0), vec2(size.y - 4.0, size.y - 4.0))
-                    } else {
-                        Rect::from_min_size(r.min + vec2(6.0, 4.0), vec2(size.x - 12.0, size.x - 12.0))
-                    };
-                    let thumb = b.thumbs.shown(&ctx, rows.requests[i].as_ref());
-                    match thumb {
-                        Shown::Texture(t) => {
-                            painter.image(
-                                t.id(),
-                                square,
-                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                        }
-                        other => {
-                            // No image (yet): the kind's icon in its colour, the badge text
-                            // small in the corner.
-                            painter.rect_filled(square, 6.0, theme::CARD);
-                            let edge = (square.width() * 0.46).max(10.0);
-                            let at = Rect::from_center_size(square.center(), vec2(edge, edge));
-                            icons.paint(painter, at, kind_icon(entry.kind), color);
-                            if !list {
-                                painter.text(
-                                    square.right_bottom() + vec2(-5.0, -4.0),
-                                    egui::Align2::RIGHT_BOTTOM,
-                                    text,
-                                    egui::FontId::monospace(9.0),
-                                    color.gamma_multiply(0.8),
-                                );
-                            }
-                            let mark = match other {
-                                Shown::Pending => Some(MUTED),
-                                Shown::Failed => Some(WARNING),
-                                _ => None,
-                            };
-                            if let (Some(mark), false) = (mark, list) {
-                                painter.circle_filled(square.right_top() + vec2(-8.0, 8.0), 3.5, mark);
-                            }
-                        }
-                    }
-                    if list {
-                        painter.text(
-                            pos2(square.right() + 8.0, r.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            &entry.id,
-                            egui::FontId::monospace(12.0),
-                            Color32::LIGHT_GRAY,
-                        );
-                        painter.text(
-                            pos2(r.right() - 6.0, r.center().y),
-                            egui::Align2::RIGHT_CENTER,
-                            &rows.detail[i],
-                            egui::FontId::proportional(11.0),
-                            MUTED,
-                        );
-                    } else {
-                        // One line, elided to the cell width (long and CJK IDs no longer run
-                        // into the neighbours); egui caches the laid-out text.
-                        let mut job = egui::text::LayoutJob::single_section(
-                            entry.id.clone(),
-                            egui::TextFormat::simple(egui::FontId::proportional(11.5), theme::TEXT),
-                        );
-                        job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 6.0);
-                        let galley = ui.fonts(|f| f.layout_job(job));
-                        let at = pos2(r.center().x - galley.size().x / 2.0, square.bottom() + 4.0);
-                        painter.galley(at, galley, theme::TEXT);
-                    }
-                }
-                if response.drag_started_by(egui::PointerButton::Primary) {
-                    egui::DragAndDrop::set_payload(
-                        ui.ctx(),
-                        AssetDrag {
-                            kind: entry.kind,
-                            id: entry.id.clone(),
-                        },
-                    );
-                }
-                if response.dragged_by(egui::PointerButton::Primary) {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                    if let Some(p) = pointer {
-                        ui.ctx()
-                            .layer_painter(egui::LayerId::new(
-                                egui::Order::Tooltip,
-                                egui::Id::new("asset_drag_ghost"),
-                            ))
-                            .text(
-                                p + vec2(14.0, 0.0),
-                                egui::Align2::LEFT_CENTER,
-                                &entry.id,
-                                egui::FontId::proportional(13.0),
-                                ACCENT,
-                            );
-                    }
-                }
-                if (response.clicked() || response.drag_started())
-                    && b.selected.as_ref().is_none_or(|(k, id)| *k != entry.kind || *id != entry.id)
-                {
-                    b.selected = Some((entry.kind, entry.id.clone()));
-                    b.rename = None;
-                }
-                if response.double_clicked() {
-                    intents.push(Intent::Open(entry.kind, entry.id.clone()));
-                }
-                let response = if response.hovered() && !response.dragged() {
-                    let failure = b
-                        .thumbs
-                        .failure(rows.requests[i].as_ref())
-                        .map(|e| format!("\nThumbnail failed: {e}"))
-                        .unwrap_or_default();
-                    response.on_hover_text(match &entry.path {
-                        Some(p) => format!("{} · {}\n{p}\nDrag onto the Scene or a reference field{failure}", entry.reference(), rows.detail[i]),
-                        None => format!("{} · {}\nDrag onto the Scene or a reference field{failure}", entry.reference(), rows.detail[i]),
-                    })
-                } else {
-                    response
-                };
-                response.context_menu(|ui| {
-                    if ui.add_enabled(!busy, egui::Button::new("Open")).clicked() {
-                        intents.push(Intent::Open(entry.kind, entry.id.clone()));
-                        ui.close_menu();
-                    }
-                    if ui
-                        .add_enabled(!busy && entry.kind.placeable(), egui::Button::new("Place in Scene"))
-                        .clicked()
-                    {
-                        intents.push(Intent::Place(entry.kind, entry.id.clone()));
-                        ui.close_menu();
-                    }
-                    if ui.button("Find Usages").clicked() {
-                        intents.push(Intent::Usages(entry.kind, entry.id.clone()));
-                        ui.close_menu();
-                    }
-                    if ui
-                        .add_enabled(!busy && entry.kind.singleton().is_none(), egui::Button::new("Rename…"))
-                        .clicked()
-                    {
-                        b.selected = Some((entry.kind, entry.id.clone()));
-                        b.rename = Some(entry.id.clone());
-                        ui.close_menu();
-                    }
-                    if ui.button("Copy reference").clicked() {
-                        ui.ctx().copy_text(entry.reference());
-                        ui.close_menu();
-                    }
-                });
-            };
-            if b.list {
-                egui::ScrollArea::vertical()
-                    .id_salt("asset_list")
-                    .auto_shrink([false, false])
-                    .show_rows(ui, LIST_ROW, shown.len(), |ui, range| {
-                        let width = ui.available_width();
-                        for n in range {
-                            cell(ui, shown[n] as usize, vec2(width, LIST_ROW), true);
-                        }
-                    });
-            } else {
-                let spacing = ui.spacing().item_spacing.x;
-                let cell_size = cell_size(thumb);
-                let columns = (((ui.available_width() + spacing) / (cell_size.x + spacing)).floor() as usize).max(1);
-                let lines = shown.len().div_ceil(columns);
-                egui::ScrollArea::vertical()
-                    .id_salt("asset_grid")
-                    .auto_shrink([false, false])
-                    .show_rows(ui, cell_size.y, lines, |ui, range| {
-                        for line in range {
-                            ui.horizontal(|ui| {
-                                for c in 0..columns {
-                                    if let Some(&i) = shown.get(line * columns + c) {
-                                        cell(ui, i as usize, cell_size, false);
-                                    }
-                                }
-                            });
-                        }
-                    });
-            }
-        });
-        b.thumbs.end();
-        b.rows = Some(rows);
-        self.assets = b;
-        #[cfg(test)]
-        self.rects.extend(rects);
-        for intent in intents {
-            match intent {
-                Intent::Open(kind, id) => self.open_asset(kind, &id),
-                Intent::Place(kind, id) => actions.extend(self.place_asset(kind, &id, None)),
-                Intent::Relist(kind, id) => {
-                    if let Err(e) = self.list_usages(kind, &id, false) {
-                        self.set_error(format!("{e:#}"));
-                    }
-                }
-                Intent::Usages(kind, id) => {
-                    if let Err(e) = self.find_usages(kind, &id) {
-                        self.set_error(format!("{e:#}"));
-                    }
-                }
-                Intent::Rename(kind, id, new) => actions.extend(self.rename_asset(kind, &id, &new)),
-                Intent::Jump(owner) => self.jump(owner),
-                Intent::CancelRename => self.assets.rename = None,
-                Intent::CloseUsages => self.assets.usages = None,
-                Intent::Command(id) => self.invoke(id, actions),
-                Intent::Folder(path) => {
-                    if let Err(e) = self.asset_folder(&path) {
-                        self.set_error(format!("{e:#}"));
-                    }
+            Intent::Usages(kind, id) => {
+                if let Err(e) = self.find_usages(kind, &id) {
+                    self.set_error(format!("{e:#}"));
                 }
             }
+            Intent::Rename(kind, id, new) => actions.extend(self.rename_asset(kind, &id, &new)),
+            Intent::Jump(owner) => self.jump(owner),
+            Intent::CancelRename => self.assets.rename = None,
+            Intent::CloseUsages => self.assets.usages = None,
+            Intent::Command(id) => self.invoke(id, actions),
+            Intent::Folder(path) => {
+                if let Err(e) = self.asset_folder(&path) {
+                    self.set_error(format!("{e:#}"));
+                }
+            }
+            // The panel opens it, where its button is.
+            Intent::Menu(_) => {}
         }
     }
 }

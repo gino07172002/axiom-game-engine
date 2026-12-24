@@ -51,11 +51,15 @@ use crate::world::WorldRuntime;
 #[cfg(test)]
 mod asset_browser_tests;
 #[cfg(test)]
+mod asset_panel_tests;
+#[cfg(test)]
 mod canvas_tests;
 #[cfg(test)]
 mod chrome_tests;
 #[cfg(test)]
 mod coedit_tests;
+#[cfg(test)]
+mod debug_panel_tests;
 #[cfg(test)]
 mod debug_tests;
 #[cfg(test)]

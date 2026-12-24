@@ -209,10 +209,21 @@ fn browse_filters_by_kind_folder_and_search_and_lists_the_pack() {
         "asset:prefab:bench",
         "asset:machine:lumi",
         "asset:ui:ui.document",
-        "asset:input:input.bindings",
     ] {
         h.rect(cell);
     }
+    // The last one is below the edge: only what is on screen is laid out.
+    let over = h.rect("assets:grid").center();
+    let wheel = |y| Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, y),
+        modifiers: Modifiers::NONE,
+    };
+    h.frame(vec![Event::PointerMoved(over), wheel(-20.0)]);
+    h.frame(vec![]);
+    h.rect("asset:input:input.bindings");
+    h.frame(vec![wheel(20.0)]);
+    h.frame(vec![]);
     // Type tree: only prefabs.
     h.click("assets:kind:prefab");
     h.editor.rects.clear();

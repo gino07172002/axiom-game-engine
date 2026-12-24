@@ -31,6 +31,9 @@
 | F10 次要 | `Button` 右側可以再放一個圖示;量寬度時算進備援字型的字 | 下拉按鈕右邊有箭頭;文字含 `▾` 時不折行 | G-81 |
 | F11 次要 | 顯示清單部分改變時,沿用沒變的文字的整形結果(例如以「文字、字型、大小」快取) | 150 段文字整張下移 7 px,繪製端 CPU 時間明顯低於第一次畫 | G-87 |
 | F5 次要 | `Slider` 的讀數可以設小數位數或關掉 | 範圍 0.02–1 的滑桿顯示 `0.28`,或不顯示讀數 | G-74 |
+| A1 必要 | 提示框的文字自動折行(設最大寬度),並且畫得出 session 的範圍 | 停在有 300 字  的元件上,整段文字都看得到,不用自己斷行 | G-100、G-84 |
+| A2 必要 | `Splitter` 依自己容器的實際寬度換算,並且可以寫出像素位置(欄寬固定、另一欄填滿) | 三條分隔線各拖 60 px,各欄剛好變寬或變窄 60 px,視窗縮放時欄寬不變 | G-101 |
+| A3 次要 | 虛擬化的圖塊格:只排畫面上的項目,每格有貼圖與文字,能選取、按兩下、按右鍵、拖出面板 | 600 個項目捲動時只畫看得到的格子;把一格拖到面板外,宿主收得到 | G-102 |
 | B1 必要 | 幾何圖形(線、多邊形、圓、圓角)在 GPU 上反鋸齒,`antialias` 真的有作用 | 一條 30° 的 1.5 px 線放大看,邊緣有中間色,不是階梯 | G-120 |
 | B2 次要 | 按下後,指標在同一個元件上再移動就重新計時顯示 `tooltip`;元件可以說「提示的對象換了」 | 畫布上點一下空白處,再移到有問題的節點停住,看得到它的說明 | G-121 |
 | H1 次要 | `axiom_ui` 再匯出 `DisplayCmd` 欄位用到的型別(`NineSlice`、`NineSliceCenter`、`GlyphItem`) | 引擎拿掉對 `axiom-ui-core` 的直接依賴仍可編譯 | G-71 |
@@ -123,13 +126,13 @@ B 組(`encode_to_view`、`prepare`、`hit_test`、`release_gpu_resources`、共�
 | G-71 | `axiom_ui` 沒有再匯出 `NineSlice`、`NineSliceCenter`:它匯出的 `DisplayCmd::DrawImage` 有 `nine_slice: Option<NineSlice>` 欄位,只用 `axiom_ui` 的宿主寫不出這個值 | M3 第 2 片 `marks.rs` 畫名牌的主題外框 | 小(多一個依賴) | 引擎直接依賴同一個 commit 的 `axiom-ui-core`;建議 `axiom_ui` 一併匯出(`GlyphItem` 也沒匯出) | 已繞過 |
 | G-72 | 備援字型清單沒有符號字型:`◀`(U+25C0)、`▶`(U+25B6)畫成方框 | M3 第 5 片展場的上一站/下一站按鈕(`target/ui-m3/s5-st.png`);讀碼:`axiom-ui-render/src/text.rs` 的 `win_files` 有 `seguiemj.ttf`,沒有 `seguisym.ttf` | 小(外觀) | 改用 `←`、`→`;建議加入 `seguisym.ttf` | 已繞過 |
 | G-73 | `Button` 的文字一律置中,沒有對齊屬性 | 展場目錄:36 個展台名稱置中,egui 版靠左(`s5-st.png` 對 `s5-st-old.png`);讀碼:`standard_widgets.rs` 的 `ButtonWidget` 固定 `TextAlign::Center` | 小(外觀;清單較難掃讀) | 接受置中;建議支援 `text_align` | 未解決 |
-| G-74 | `Slider` 的讀數固定一位小數(整數附近顯示整數),不能調位數、不能關掉;也沒有標籤 | 展場滑桿:0.28 顯示成 `0.3`(讀碼:`SliderWidget::emit_display_cmds_ctx`) | 小(外觀) | 旁邊另放一個 `Text` 顯示名稱與兩位小數,讀數變成兩個;建議加 `decimals` 與 `show_value` | 部分繞過 |
+| G-74 | `Slider` 的讀數固定一位小數(整數附近顯示整數),不能調位數、不能關掉;也沒有標籤 | 展場滑桿:0.28 顯示成 `0.3`(讀碼:`SliderWidget::emit_display_cmds_ctx`);Assets 的縮圖大小滑桿(egui 版沒有讀數) | 小(外觀) | 旁邊另放一個 `Text` 顯示名稱與兩位小數,讀數變成兩個;建議加 `decimals` 與 `show_value` | 部分繞過 |
 | G-75 | `Slider` 用過一次後就不再跟著綁定值:`bounds_and_val` 先讀元件自己的 `value` 狀態,有值就不看綁定。之後宿主改值(撤銷、別人編輯、寫入失敗)滑塊停在舊位置 | 展場滑桿(讀碼:`standard_widgets.rs` 的 `bounds_and_val`、`set_from_x`;沒有另外做實機重現) | 會顯示錯誤的值;M4 之後的 Inspector 會大量用到 | 不繞過。旁邊的文字讀數是宿主寫的,一直正確;換展台會重建文件,滑塊也回到正確值。建議拖曳結束後清掉元件狀態,或只在拖曳中採用 | 未解決 |
 | G-76 | `layout_rect` 給的是捲動前的位置,沒有「元件現在畫在哪裡」的查詢,也沒有「捲到看得見」的 API | 展場目錄要捲到目前的展台:宿主自己用未捲動的矩形算捲動量(`plugin_hud.rs` 的 `Entry::lay_out`) | 小(要繞) | 宿主計算;鍵盤焦點移到捲動區外的按鈕時不會自動捲過去(未處理) | 部分繞過 |
-| G-77 | 選單項目沒有 `tooltip` / `disabled_tooltip` | 編輯器選單列:egui 版把滑鼠停在停用的命令上會顯示原因(讀碼:`MenuItemSpec` 沒有這個欄位) | 卡(看得到命令停用,看不到為什麼) | 不繞過。工具列的按鈕有 `disabled_tooltip`;命令面板執行時仍會顯示原因 | 未解決 |
+| G-77 | 選單項目沒有 `tooltip` / `disabled_tooltip` | 編輯器選單列:egui 版把滑鼠停在停用的命令上會顯示原因(讀碼:`MenuItemSpec` 沒有這個欄位);Assets 的 New… 選單(停用的項目看不到原因) | 卡(看得到命令停用,看不到為什麼) | 不繞過。工具列的按鈕有 `disabled_tooltip`;命令面板執行時仍會顯示原因 | 未解決 |
 | G-78 | 選單不能捲動:`clamp_menu_rect` 只把整塊往上移,高過視窗的部分點不到 | 編輯器的 Object 選單有 56 項,高 1,456 px(測試 `menus_show_and_run_the_registry` 發現;egui 版的同一個選單也很長) | 卡(點不到後面的命令) | 把長選單分成子選單(本來就該分組),每層不超過 600 px;視窗更矮時仍會點不到 | 已繞過 |
 | G-79 | `icon_uv` 的單位是貼圖像素,名稱與預設值 `0,0,1,1` 卻像比例;給比例時不報錯,圖示畫成空白 | 編輯器工具列的圖示第一次全部空白(`target/ui-m3/barsnew.png`);讀碼:`append_textured_quad_or_9slice_verts` 只對 `0,0,1,1` 特別處理 | 小(查明後可用) | 宿主換算成像素(`icons::texels`) | 已繞過 |
-| G-80 | 沒有不可點的元件能顯示宿主上傳的貼圖:`icon_texture` 只有 `Button`、`Tabs`、表格與樹支援;目錄裡有 `Image`,但標準元件沒有註冊它的畫法 | 編輯器選單列與狀態列的標誌(讀碼) | 小(外觀) | 跳過:標誌不顯示,只有文字「Axiom Editor」 | 未解決 |
+| G-80 | 沒有不可點的元件能顯示宿主上傳的貼圖:`icon_texture` 只有 `Button`、`Tabs`、表格與樹支援;目錄裡有 `Image`,但標準元件沒有註冊它的畫法 | 編輯器選單列與狀態列的標誌(讀碼);Assets 搜尋欄前的放大鏡 | 小(外觀) | 跳過:標誌不顯示,只有文字「Axiom Editor」 | 未解決 |
 | G-81 | `Button` 只有左側一個圖示。把 `▾` 寫進文字時,寬度算少了,`▾` 折到第二行、畫在按鈕下緣 | 編輯器工具列的世界、場景、時間倍率下拉按鈕(`target/ui-m3/menu.png` 的第一版;推測是備援字型的字寬沒算進去,沒有另外查證) | 小(看不出是下拉) | 跳過:不顯示箭頭 | 未解決 |
 | G-82 | `Dock` 元件只畫主區:`compute_layout_parts` 不含 `DockWorkspace::windows`,沒有浮動視窗的外框、移動與縮放,分頁也不能拖出成視窗(`DockController::float_pane` 有,元件沒有用) | M4 的 dock(讀碼:`standard_widgets.rs` 的 `DockWidget`、`dock.rs`)。編輯器的 World 分頁預設開成浮動視窗,使用者存的版面也可能有 | 做不到(換過去會少掉浮動視窗) | 跳過:dock 留在 `egui_dock`,等 Axiom UI 支援後再換。面板先各自改寫,畫在分頁的內容區 | 待 Axiom UI |
 | G-83 | `Dock` 分頁的文字就是 pane 的 ID,沒有另外的標題與圖示;`closable` 只能整個 dock 設定;放不下的分頁只畫一個不能點的「…」 | 同上(讀碼) | 卡(分頁多時到不了後面的) | 同 G-82 | 待 Axiom UI |
@@ -138,5 +141,8 @@ B 組(`encode_to_view`、`prepare`、`hit_test`、`release_gpu_resources`、共�
 | G-86 | 有雙向綁定的 `Input` 編輯的是上次排版時的文字:兩次排版之間來了兩個輸入事件,第二個會蓋掉第一個 | M4b:Console 篩選欄在同一幀收到 `AGE ` 和 `2`,只剩 `2`(測試實測) | 錯(幀率低或打字快時掉字) | 引擎端在同一幀的兩個編輯事件之間多排版一次(`Panel::input`) | 已繞過,待 Axiom UI |
 | G-87 | 顯示清單只要有一處改變,繪製端就整張重建:每段文字重新整形、全部頂點重新上傳(`build_fast_batch`,讀碼) | M4b:1920×1080 的清單每幀捲動 7 px,約 50 列、150 段文字:引擎端排版 0.09 ms,加上繪製 2.4 ms(debug、依賴 opt-level 2,中位數,200 幀) | 小(只在內容改變的幀;不變時不重畫) | 不繞過 | 待 Axiom UI |
 | G-88 | `MenuBar`、`ContextMenu` 沒有鍵盤操作:`MenuBar` 不能取得焦點,`ContextMenu` 能取得焦點但沒有選中的項目(讀碼) | Codex 第 17 輪:編輯器的列無法用鍵盤到達 | 中(選單列與開啟後的下拉清單只能用滑鼠;每個命令仍可從命令面板執行) | 工具列按鈕由引擎端接上 Tab、Enter、Space(`Bars::key`);選單跳過 | 待 Axiom UI |
+| G-100 | 提示框不折行:寬度跟著最長的一行走,高度只算 `lines()`;長過 session 的部分被切掉 | M9 的 Profiler:說明量測範圍的提示有 300 到 600 字,egui 版會自動折行(讀碼:`pipeline.rs` 的提示框;實測:`target/panel-png/profiler.png` 的面板只有約 800×180) | 卡(要手動斷行;矮的分頁裡長提示仍會被切掉) | 這些說明在程式裡自己分行 | 部分繞過,待 Axiom UI |
+| G-101 | `Splitter` 寫出的是 `(x / 1200).clamp(0.15, 0.85)`:分母固定 1200 px,不看容器多寬,也只有比例沒有像素 | M9 的 Assets:資料夾樹、使用處、詳細資料三條欄寬(讀碼:`standard_widgets.rs` 的 `SplitterWidget`) | 卡(內建的不能用) | 編輯器自己的元件 `Split`(`asset_browser/view.rs`)寫出指標的位置,欄寬由宿主算 | 已繞過,待 Axiom UI |
+| G-102 | 沒有虛擬化的圖塊格或帶貼圖的清單;拖放只在同一個 session 內,拖不到別的 session 或宿主的畫面 | M9 的 Assets:縮圖格,拖到 Scene 與 Inspector 的欄位(讀碼) | 中 | 編輯器自己的元件 `Grid`(`rows/grid.rs`)只排看得到的格子;拖出的東西交給 egui 的拖放,指標旁的名稱也由 egui 畫,等 Scene 與 Inspector 換過去再改 | 已繞過,待 Axiom UI |
 | G-120 | GPU 繪製端不理會 `DrawGeometry` 的 `antialias`,`DrawLine` 也一樣:三角形直接光柵化,沒有覆蓋率也沒有多重取樣(`tessellate.rs`、`wgpu_renderer.rs`,讀碼;圖上證實) | M4b Graphs 畫布的斜線、箭頭、節點的圓形連接埠(`target/pic/new/graph.png` 對照 egui 的 `target/pic/old/graph.png`);時間軸的關鍵影格、VFX 曲線也用到 | 小(外觀:斜線與圓邊緣有階梯) | 不繞過。水平線、垂直線、矩形不受影響 | 待 Axiom UI |
 | G-121 | 在元件上按下之後 `tooltip` 就不再出現,要等指標離開這個元件再回來。畫布整塊是一個元件:點過一次後,同一塊畫布裡其他節點的提示都看不到(`pipeline.rs` 的 `pointerdown` 清掉 `hover_started_ms`,`pointermove` 在同一目標上不重設,讀碼;測試也碰到) | M4b Graphs 畫布:有問題的節點的說明 | 小(同一段文字在 Problems 分頁也有) | 不繞過 | 待 Axiom UI |
