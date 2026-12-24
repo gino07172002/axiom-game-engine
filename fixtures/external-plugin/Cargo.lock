@@ -198,6 +198,7 @@ dependencies = [
  "axiom-core",
  "axiom-ui",
  "axiom-ui-axiom-adapter",
+ "axiom-ui-core",
  "bytemuck",
  "egui",
  "egui-wgpu",

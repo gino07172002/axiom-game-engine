@@ -5080,9 +5080,10 @@ impl ApplicationHandler for App {
             // Without the editor (development Play, shipped player, headless capture) Axiom UI
             // draws the `ui.document` HUD; the editor keeps egui's until its Game view moves.
             if self.editor.is_none() && crate::ui_host::UiHost::draws_on(renderer.config.format) {
-                self.content_hud = Some(crate::content_hud::ContentHud::new());
+                let hud = crate::content_hud::ContentHud::new();
+                self.plugin_huds = Some(crate::plugin_hud::PluginHuds::with_fonts(hud.fonts()));
+                self.content_hud = Some(hud);
                 self.ui.content_hud = true;
-                self.plugin_huds = Some(Default::default());
                 self.ui.plugin_hud = true;
             }
             self.window = Some(window);

@@ -406,9 +406,11 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
     - 開發模式下,外掛按鈕與 FPS 讀數重疊時,在讀數上放開仍會觸發。
     - 處理式出錯時按壓的歸屬,缺少經過 `App::ui_host_pointer` 的測試。
 
+- **M2 結案(使用者決定,2026-12-24)**:審查到第 14 輪為止。最後一輪沒有 P0,現有內容會遇到的 P1 都已修正;第 14 輪的修正沒有再送審。舊的 egui 執行檔 `target/ui-m2/before/` 已刪(只留截圖 `target/ui-m2/after/start-egui.png`)。沒有驗證的部分:鍵盤、手把、右鍵、滾輪、觸控在真的視窗裡操作。
+
 ### M3 外掛 HUD
 
-使用者同意在 M2 結案前先開工(2026-12-23;M2 等 G-58、G-62)。
+使用者同意在 M2 結案前先開工(2026-12-23)。
 
 - **介面**(`axiom_runtime::plugin_hud`):系統實作 `Hud` 並由 `RuntimeSystem::hud` 回傳。`document` 給 AUL、`update` 每幀寫入綁定的值並決定顯示與否、`action` 把文件的 `-> 命令` 對應到引擎的 `Action`。
   - 對決策 #3 的修正:介面不出現 Axiom UI 的型別,外掛 crate **不需要**依賴 `axiom-ui`。
@@ -417,5 +419,11 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
 - **範圍修正**:`LegacyHud` 到 M4 才刪除。編輯器的 Game 分頁仍由 egui 畫,M3 先刪的話那裡會沒有外掛 HUD。M3 期間每個外掛同時保留兩種 HUD。
 - **第 1 片:action**(完成)。對照圖 `target/ui-m3/action-egui.png`、`action-axiom.png`。
   - 量測(release,1280×720,3 次):`prepare` 畫面沒變時 0.002 ms、0 次配置;每幀重新排版 0.83–0.84 ms、4235 次配置;`render` 每幀 CPU 0.08–0.11 ms、67 次配置;第一次 `prepare`(載入字型、建 session)7.1–8.5 ms。
-- **下一片要先決定的事**:跟著世界物件走的標記(nameplate、RTS 血條與小地圖、FPS 準星與敵人血條、showcase 的展台標籤)數量每幀在變,AUL 加狀態不適合。需要一個由宿主提供、同樣不露出後端型別的繪圖介面。
+- **跟著世界物件走的標記**(nameplate、RTS 血條與小地圖、FPS 準星與敵人血條、showcase 的展台標籤):數量每幀在變,AUL 加狀態不適合。
+  - 決定(2026-12-24):`Hud` 多一個每幀呼叫的 `paint(state, view, painter)`;`axiom_runtime::marks::Painter` 提供矩形、外框、圓、線、文字、主題外框圖,座標是邏輯像素,不露出後端型別。`document` 改成可以不給(只畫標記的 HUD)。
+  - 所有系統的標記畫在同一份 display list,在所有 HUD 文件之下,不接收輸入。需要點擊的部分(小地圖、展台標籤)到 RTS、showcase 那片再決定。
+  - 畫不出來的標記(空的、NaN)直接略過:一個壞指令會讓 Axiom UI 拒絕整份清單,全部 HUD 就會退回 egui。
+  - 內容 HUD 與外掛 HUD 共用一份 `FontSystem`:名牌可以用內容的字型,字型檔也只載入一次。
+  - 沒選的做法:另開一個 `RuntimeSystem` 介面(FPS、RTS 同時需要文件與標記,會多一套開關規則);每個標記一個 AUL 節點(數量變動就要重建文件)。
+- **第 2 片:標記介面 + nameplate**(2026-12-24)。
 - 新缺口:G-64(自動寬度的 `Text` 折行,必要)、G-65、G-66。

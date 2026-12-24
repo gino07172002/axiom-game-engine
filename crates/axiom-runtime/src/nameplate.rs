@@ -4,12 +4,17 @@
 //! `style` (or `theme.nameplate`'s defaults) take a theme text class and panel style; plates
 //! fade and hide by `theme.nameplate` distances (plan N1).
 use crate::{
+    marks::{Painter, TextStyle},
+    plugin_hud::{Hud, HudView},
     presentation::RenderView,
     ui::{Action, UiState},
     world::*,
 };
 use anyhow::{ensure, Result};
-use axiom_core::*;
+use axiom_core::{
+    ui_theme::{NameplateTheme, PanelStyle, TextClass},
+    *,
+};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -82,8 +87,80 @@ struct NameplateSystem {
 }
 
 impl NameplateSystem {
-    fn view(state: &RuntimeState) -> Option<RenderView> {
-        active_view(state)
+    /// Calls `draw` with each plate that shows in `screen` (x, y, width, height), its centre
+    /// there and its opacity. Far plates fade and are skipped so crowds stay readable.
+    fn each(
+        &self,
+        state: &RuntimeState,
+        screen: [f32; 4],
+        mut draw: impl FnMut(&Nameplate, [f32; 2], f32),
+    ) {
+        let Some(view) = active_view(state) else {
+            return;
+        };
+        let document = state.gameplay.as_ref().and_then(|g| g.compiled.ui.as_ref());
+        let theme = document.and_then(|d| d.theme.as_ref()?.nameplate.as_ref());
+        for (slot, plate) in &self.plates {
+            if !state.compiled.enabled[*slot] {
+                continue;
+            }
+            let Some(t) = state.transforms[*slot].as_ref() else {
+                continue;
+            };
+            let p = Vec3::from_array(t.position) + Vec3::Y * plate.height;
+            let distance = (p - view.eye).length();
+            let opacity = match theme {
+                Some(theme) => theme.opacity(distance),
+                None => NameplateTheme::default().opacity(distance),
+            };
+            if opacity <= 0.0 {
+                continue;
+            }
+            if let Some(at) = view.project(p, screen) {
+                draw(plate, at, opacity);
+            }
+        }
+    }
+}
+
+impl Hud for NameplateSystem {
+    fn paint(&self, state: &RuntimeState, _view: &HudView, painter: &mut Painter) {
+        let g = state.gameplay.as_ref();
+        let [w, h] = painter.size();
+        self.each(state, [0.0, 0.0, w, h], |plate, [x, y], opacity| {
+            let fade = |[r, g, b, a]: [u8; 4]| [r, g, b, (f32::from(a) * opacity).round() as u8];
+            let [r, gr, b] = plate.color.map(|c| (c * 255.0) as u8);
+            let (class, style) = themed(g, plate);
+            let text = TextStyle {
+                size: class.and_then(|c| c.size).unwrap_or(14.0),
+                color: fade(class.and_then(|c| c.color).unwrap_or([r, gr, b, 255])),
+                font: class.and_then(|c| c.font.as_deref()),
+                shadow: class.and_then(|c| c.shadow).map(fade),
+                ..Default::default()
+            };
+            // Without a style: a dark rounded box.
+            let (fill, corner, pad) = match style {
+                Some(s) => (
+                    s.fill,
+                    s.corner.unwrap_or(0.0),
+                    s.padding.map_or([5.0, 2.0], |p| [p, p]),
+                ),
+                None => (Some([0, 0, 0, 140]), 4.0, [5.0, 2.0]),
+            };
+            let label = label(g, plate);
+            let [w, h] = painter.text_size(&label, &text);
+            let (w, h) = (w + pad[0] * 2.0, h + pad[1] * 2.0);
+            let back = [x - w * 0.5, y - h * 0.5, w, h];
+            if let Some(fill) = fill {
+                painter.rect(back, corner, fade(fill));
+            }
+            let frames = g.and_then(|g| Some(&g.compiled.ui.as_ref()?.theme.as_ref()?.frames));
+            let frame = style.and_then(|s| frames?.get(s.frame.as_ref()?));
+            if let Some(frame) = frame {
+                painter.frame(back, frame, opacity);
+            }
+            painter.text([x, y], [0.5, 0.5], &label, &text);
+        });
     }
 }
 /// The first active camera, reconstructed from its live transform (for screen-space overlays:
@@ -124,6 +201,9 @@ impl RuntimeSystem for NameplateSystem {
     fn legacy_hud(&self) -> Option<&dyn crate::legacy_hud::LegacyHud> {
         Some(self)
     }
+    fn hud(&self) -> Option<&dyn crate::plugin_hud::Hud> {
+        Some(self)
+    }
 }
 
 /// The label: the catalog text of `key` in the current locale, else `text` (else the key).
@@ -144,6 +224,24 @@ pub fn label<'a>(
         (Some(key), None) if plate.text.is_empty() => Cow::Borrowed(key),
         _ => Cow::Borrowed(&plate.text),
     }
+}
+
+/// The theme text class and panel style of `plate`: its own, else `theme.nameplate`'s.
+fn themed<'a>(
+    g: Option<&'a crate::gameplay::Gameplay>,
+    plate: &Nameplate,
+) -> (Option<&'a TextClass>, Option<&'a PanelStyle>) {
+    let theme = g.and_then(|g| g.compiled.ui.as_ref()?.theme.as_ref());
+    let Some(theme) = theme else {
+        return (None, None);
+    };
+    let defaults = theme.nameplate.as_ref();
+    let class = (plate.class.as_ref()).or_else(|| defaults?.class.as_ref());
+    let style = (plate.style.as_ref()).or_else(|| defaults?.style.as_ref());
+    (
+        class.and_then(|c| theme.text.get(c)),
+        style.and_then(|s| theme.panel.get(s)),
+    )
 }
 
 /// How one plate is drawn. Without a class or style: the original 14 px label on a dark
@@ -187,15 +285,7 @@ pub fn look(
     let Some(g) = g else {
         return look;
     };
-    let Some(theme) = g.compiled.ui.as_ref().and_then(|d| d.theme.as_ref()) else {
-        return look;
-    };
-    let defaults = theme.nameplate.as_ref();
-    let class = plate
-        .class
-        .as_ref()
-        .or_else(|| defaults.and_then(|d| d.class.as_ref()))
-        .and_then(|c| theme.text.get(c));
+    let (class, style) = themed(Some(g), plate);
     if let Some(class) = class {
         look.size = class.size.unwrap_or(look.size);
         look.family = crate::bound_ui::font_family(g, fonts_ready, &class.font);
@@ -204,11 +294,6 @@ pub fn look(
         }
         look.shadow = class.shadow.map(rgba);
     }
-    let style = plate
-        .style
-        .as_ref()
-        .or_else(|| defaults.and_then(|d| d.style.as_ref()))
-        .and_then(|s| theme.panel.get(s));
     if let Some(style) = style {
         look.fill = style.fill.map(rgba);
         look.corner = style.corner.unwrap_or(0.0);
@@ -323,7 +408,6 @@ impl crate::legacy_hud::LegacyHud for NameplateSystem {
         state: &RuntimeState,
         ui: &mut UiState,
     ) -> Option<Vec<Action>> {
-        let view = Self::view(state)?;
         let screen = ctx.screen_rect();
         let bounds = [screen.min.x, screen.min.y, screen.width(), screen.height()];
         let painter = ctx.layer_painter(egui::LayerId::new(
@@ -331,31 +415,11 @@ impl crate::legacy_hud::LegacyHud for NameplateSystem {
             egui::Id::new("nameplates"),
         ));
         let g = state.gameplay.as_ref();
-        let default_theme = axiom_core::ui_theme::NameplateTheme::default();
-        let theme = g
-            .and_then(|g| g.compiled.ui.as_ref())
-            .and_then(|d| d.theme.as_ref())
-            .and_then(|t| t.nameplate.as_ref())
-            .unwrap_or(&default_theme);
         let fonts_ready = g.is_none_or(|g| crate::bound_ui::ensure_fonts(ctx, g));
-        for (slot, plate) in &self.plates {
-            if !state.compiled.enabled[*slot] {
-                continue;
-            }
-            let Some(t) = state.transforms[*slot].as_ref() else {
-                continue;
-            };
-            let p = Vec3::from_array(t.position) + Vec3::Y * plate.height;
-            // Fade and skip far labels so crowds stay readable.
-            let opacity = theme.opacity((p - view.eye).length());
-            if opacity <= 0.0 {
-                continue;
-            }
-            if let Some([x, y]) = view.project(p, bounds) {
-                let look = look(ctx, g, ui, fonts_ready, plate);
-                paint(&painter, egui::pos2(x, y), &label(g, plate), &look, opacity);
-            }
-        }
+        self.each(state, bounds, |plate, [x, y], opacity| {
+            let look = look(ctx, g, ui, fonts_ready, plate);
+            paint(&painter, egui::pos2(x, y), &label(g, plate), &look, opacity);
+        });
         // Painting only: the generic bar and bound ui.document still draw.
         None
     }

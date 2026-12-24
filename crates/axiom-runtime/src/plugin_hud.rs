@@ -1,8 +1,10 @@
 //! HUDs of gameplay systems, drawn by Axiom UI (plan M3; replaces `legacy_hud::LegacyHud`).
 //!
 //! A system implements [`Hud`]: it gives an AUL document, writes the values the document binds
-//! once per frame, and says what each of the document's commands does. It names no UI backend:
-//! [`PluginHuds`] owns the Axiom UI sessions, lays them out, routes the mouse and draws.
+//! once per frame, and says what each of the document's commands does. What moves with the game
+//! (name tags, health bars, a crosshair) it draws each frame instead, below the documents of all
+//! systems ([`crate::marks`]). It names no UI backend: [`PluginHuds`] owns the Axiom UI
+//! sessions, lays them out, routes the mouse and draws.
 //!
 //! A press is taken when it lands on something the document draws that does not have
 //! `pointer_events=none`; the release of a taken press is taken wherever it lands, the release
@@ -10,6 +12,7 @@
 
 use crate::{
     content_hud::Nav,
+    marks::{Marks, Painter},
     ui::Action,
     ui_host::{check_target, Pointer},
     world::{RuntimeState, WorldRuntime},
@@ -31,10 +34,17 @@ pub struct HudView {
 /// A system's HUD. Return it from [`crate::world::RuntimeSystem::hud`].
 pub trait Hud {
     /// The AUL document. A different text than last frame's builds the HUD anew, so keep what
-    /// changes during play in values.
-    fn document(&self) -> Cow<'_, str>;
-    /// Writes the values the document binds (`@path`). `false`: the HUD is not shown.
-    fn update(&self, state: &RuntimeState, view: &HudView, values: &mut HudValues) -> bool;
+    /// changes during play in values. Empty for a HUD that only paints.
+    fn document(&self) -> Cow<'_, str> {
+        Cow::Borrowed("")
+    }
+    /// Writes the values the document binds (`@path`). `false`: the document is not shown. Not
+    /// called without a document.
+    fn update(&self, _state: &RuntimeState, _view: &HudView, _values: &mut HudValues) -> bool {
+        true
+    }
+    /// Draws what moves with the game, every frame, whether the document is shown or not.
+    fn paint(&self, _state: &RuntimeState, _view: &HudView, _painter: &mut Painter) {}
     /// What the document's `-> command` does.
     fn action(&self, _command: &str) -> Option<Action> {
         None
@@ -99,6 +109,8 @@ pub struct PluginHuds {
     /// The revision of that world they show.
     pub(crate) rev: i64,
     entries: Vec<Entry>,
+    /// What the systems painted this frame.
+    pub(crate) marks: Marks,
     fonts: Option<Arc<FontSystem>>,
     scratch: String,
     scale: f32,
@@ -163,6 +175,7 @@ impl Default for PluginHuds {
             world: 0,
             rev: 0,
             entries: Vec::new(),
+            marks: Marks::default(),
             fonts: None,
             scratch: String::new(),
             scale: 1.0,
@@ -180,6 +193,14 @@ impl Default for PluginHuds {
 }
 
 impl PluginHuds {
+    /// HUDs that draw with these fonts instead of loading their own.
+    pub(crate) fn with_fonts(fonts: Arc<FontSystem>) -> Self {
+        Self {
+            fonts: Some(fonts),
+            ..Self::default()
+        }
+    }
+
     /// Brings the HUDs up to date with `runtime` for a window of `width` × `height` physical
     /// pixels at `scale`. A minimized window (no pixels) keeps its layout.
     pub fn prepare(
@@ -209,12 +230,30 @@ impl PluginHuds {
         self.scale = viewport.scale_factor;
         let [w, h] = viewport.logical_size;
         let mut count = 0;
+        let state = runtime.state();
+        self.marks.begin(state.gameplay.as_ref(), [w, h]);
         for (system, hud) in runtime.huds() {
-            self.entry(count, system, hud)
+            let fonts = self
+                .fonts
+                .get_or_insert_with(|| Arc::new(FontSystem::with_system_defaults()));
+            hud.paint(
+                state,
+                &view,
+                &mut Painter {
+                    marks: &mut self.marks,
+                    fonts,
+                    gameplay: state.gameplay.as_ref(),
+                },
+            );
+            let document = hud.document();
+            if document.is_empty() {
+                continue;
+            }
+            self.entry(count, system, document)
                 .with_context(|| format!("HUD of {system}"))?;
             let entry = &mut self.entries[count];
             entry.shown = hud.update(
-                runtime.state(),
+                state,
                 &view,
                 &mut HudValues {
                     session: &mut entry.session,
@@ -245,8 +284,7 @@ impl PluginHuds {
     }
 
     /// Makes entry `at` the HUD of `system` with its present document.
-    fn entry(&mut self, at: usize, system: &str, hud: &dyn Hud) -> Result<()> {
-        let document = hud.document();
+    fn entry(&mut self, at: usize, system: &str, document: Cow<'_, str>) -> Result<()> {
         let same = |e: &Entry| e.system == system && e.document == document;
         if self.entries.get(at).is_some_and(same) {
             return Ok(());
@@ -552,7 +590,8 @@ impl PluginHuds {
         scale: f32,
         dt_ms: f64,
     ) -> Result<u32> {
-        if !self.shows() {
+        let shows = self.shows();
+        if !shows && self.marks.is_empty() {
             return Ok(0);
         }
         check_target(target)?;
@@ -562,6 +601,17 @@ impl PluginHuds {
             label: Some("plugin HUDs"),
         });
         let mut draws = 0;
+        if let Some(fonts) = self.fonts.as_ref().filter(|_| !self.marks.is_empty()) {
+            draws += self.marks.encode(
+                device,
+                queue,
+                &mut encoder,
+                &view,
+                target.format(),
+                viewport,
+                fonts,
+            )?;
+        }
         for entry in self.entries.iter_mut().filter(|e| e.shown) {
             draws += entry
                 .session
@@ -581,7 +631,8 @@ impl PluginHuds {
                 .draw_calls;
         }
         queue.submit([encoder.finish()]);
-        self.drawn = true;
+        // Marks take no press.
+        self.drawn |= shows;
         Ok(draws)
     }
 
@@ -812,7 +863,7 @@ Window #root \"\" pointer_events=none:
             }
         }
         let mut huds = PluginHuds::default();
-        huds.entry(0, ID, &Two).unwrap();
+        huds.entry(0, ID, Two.document()).unwrap();
         huds.mark_drawn();
         let set = |huds: &mut PluginHuds, on: bool, off: bool| {
             let entry = &mut huds.entries[0];
@@ -875,7 +926,7 @@ Window #root \"\" pointer_events=none:
 
         // Another HUD that comes up over a held button gets no click through it.
         assert!(huds.pointer(Pointer::Down, at.0, at.1).unwrap().0);
-        huds.entry(1, "over", &Two).unwrap();
+        huds.entry(1, "over", Two.document()).unwrap();
         let over = &mut huds.entries[1];
         over.session.set_state("on", true);
         over.session
@@ -905,7 +956,7 @@ Window #root \"\" pointer_events=none:
             }
         }
         let mut huds = PluginHuds::default();
-        huds.entry(0, ID, &Covered).unwrap();
+        huds.entry(0, ID, Covered.document()).unwrap();
         huds.mark_drawn();
         for off in [false, true] {
             let entry = &mut huds.entries[0];
@@ -945,7 +996,7 @@ Window #root \"\" pointer_events=none:
             }
         }
         let mut huds = PluginHuds::default();
-        huds.entry(0, ID, &Emits).unwrap();
+        huds.entry(0, ID, Emits.document()).unwrap();
         huds.mark_drawn();
         let entry = &mut huds.entries[0];
         entry
@@ -967,7 +1018,7 @@ Window #root \"\" pointer_events=none:
         let runtime = world(|_| {});
         let mut huds = huds(&runtime, 1.0);
         let hud = runtime.huds().next().unwrap().1;
-        huds.entry(1, "second", hud).unwrap();
+        huds.entry(1, "second", hud.document()).unwrap();
         let second = &mut huds.entries[1];
         second.session.set_state("controls", true);
         second

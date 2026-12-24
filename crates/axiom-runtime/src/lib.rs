@@ -34,6 +34,7 @@ pub mod jobs;
 pub mod legacy_hud;
 pub mod lighting;
 pub mod lightmap;
+pub mod marks;
 pub mod measure;
 mod mesh_render;
 pub mod mesh_style;

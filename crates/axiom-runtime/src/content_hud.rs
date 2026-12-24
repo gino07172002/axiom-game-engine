@@ -229,12 +229,70 @@ pub enum Nav {
 }
 
 /// The GPU side, made on the device and for the format of the target it draws on.
-struct Gpu {
+pub(crate) struct Gpu {
     device: wgpu::Device,
     format: wgpu::TextureFormat,
-    renderer: AxiomWgpuRenderer,
-    /// Images of the document on this renderer.
+    pub(crate) renderer: AxiomWgpuRenderer,
+    /// Images on this renderer.
     uploaded: Vec<ResourceHandle>,
+}
+
+impl Gpu {
+    /// The one in `slot` for `device` and `format`. The renderer's resources belong to one of
+    /// each; another one gets a new renderer (unlike a session's: GAPS G-18).
+    pub(crate) fn get<'a>(
+        slot: &'a mut Option<Self>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+    ) -> &'a mut Self {
+        slot.take_if(|gpu| &gpu.device != device || gpu.format != format);
+        slot.get_or_insert_with(|| Self {
+            device: device.clone(),
+            format,
+            renderer: AxiomWgpuRenderer::new(device, queue, format),
+            uploaded: Vec::new(),
+        })
+    }
+
+    /// Uploads those of `images` that `commands` draw, each once (one on a page that never opens
+    /// costs nothing), and releases what is no longer among them.
+    pub(crate) fn upload(
+        &mut self,
+        queue: &wgpu::Queue,
+        images: &[(ResourceHandle, Arc<PreparedImage>)],
+        commands: &[DisplayCmd],
+    ) {
+        self.uploaded.retain(|handle| {
+            let keep = images.iter().any(|(h, _)| h == handle);
+            if !keep {
+                self.renderer.release_texture(*handle);
+            }
+            keep
+        });
+        for (handle, image) in images {
+            if self.uploaded.contains(handle) || !draws_image(commands, *handle) {
+                continue;
+            }
+            let [w, h] = image.image.size;
+            // Axiom UI draws images with straight alpha; egui keeps them premultiplied.
+            let rgba: Vec<u8> = image
+                .image
+                .pixels
+                .iter()
+                .flat_map(|c| c.to_srgba_unmultiplied())
+                .collect();
+            self.renderer.upload_rgba_texture(
+                &self.device,
+                queue,
+                *handle,
+                w as u32,
+                h as u32,
+                &rgba,
+            );
+            self.uploaded.push(*handle);
+        }
+    }
 }
 
 /// What a target does when used.
@@ -456,7 +514,7 @@ pub struct ContentHud {
     scroll: f32,
     list: Option<DisplayList>,
     observation: Option<adapter::LayoutObservation>,
-    fonts: FontSystem,
+    fonts: Arc<FontSystem>,
     /// Content fonts in `fonts` by their document ID, with the engine's name for the file's
     /// bytes.
     loaded_fonts: BTreeMap<String, egui::FontFamily>,
@@ -503,7 +561,7 @@ impl ContentHud {
             scroll: 0.0,
             list: None,
             observation: None,
-            fonts: FontSystem::with_system_defaults(),
+            fonts: Arc::new(FontSystem::with_system_defaults()),
             loaded_fonts: BTreeMap::new(),
             textures: BTreeMap::new(),
             images: Vec::new(),
@@ -520,6 +578,11 @@ impl ContentHud {
             drag: None,
             failure: None,
         }
+    }
+
+    /// The fonts the HUD draws with: the system's, and the content's under their document IDs.
+    pub(crate) fn fonts(&self) -> Arc<FontSystem> {
+        self.fonts.clone()
     }
 
     /// The last [`Self::render_or_fail`] drew nothing, and the host has not taken why yet.
@@ -683,7 +746,7 @@ impl ContentHud {
 
     fn lower(&mut self, g: &Gameplay, shown: &Shown) -> Result<()> {
         let options = adapter::LoweringOptions {
-            measurer: Some(&self.fonts),
+            measurer: Some(&*self.fonts),
             safe_inset: Insets {
                 top: shown.top,
                 ..Insets::default()
@@ -1295,47 +1358,8 @@ impl ContentHud {
         };
         crate::ui_host::check_target(target)?;
         let format = target.format();
-        // The renderer's resources belong to one device and format; another one gets a new
-        // renderer (this HUD owns its renderer, unlike a session: GAPS G-18).
-        if !self
-            .gpu
-            .as_ref()
-            .is_some_and(|gpu| &gpu.device == device && gpu.format == format)
-        {
-            self.gpu = Some(Gpu {
-                device: device.clone(),
-                format,
-                renderer: AxiomWgpuRenderer::new(device, queue, format),
-                uploaded: Vec::new(),
-            });
-        }
-        let gpu = self.gpu.as_mut().unwrap();
-        // Images of an older content are released; an image is uploaded once, when it is first
-        // drawn (one on a page that never opens costs nothing).
-        let images = &self.images;
-        gpu.uploaded.retain(|handle| {
-            let keep = images.iter().any(|(h, _)| h == handle);
-            if !keep {
-                gpu.renderer.release_texture(*handle);
-            }
-            keep
-        });
-        for (handle, image) in images {
-            if gpu.uploaded.contains(handle) || !draws_image(&list.commands, *handle) {
-                continue;
-            }
-            let [w, h] = image.image.size;
-            // Axiom UI draws images with straight alpha; egui keeps them premultiplied.
-            let rgba: Vec<u8> = image
-                .image
-                .pixels
-                .iter()
-                .flat_map(|c| c.to_srgba_unmultiplied())
-                .collect();
-            gpu.renderer
-                .upload_rgba_texture(device, queue, *handle, w as u32, h as u32, &rgba);
-            gpu.uploaded.push(*handle);
-        }
+        let gpu = Gpu::get(&mut self.gpu, device, queue, format);
+        gpu.upload(queue, &self.images, &list.commands);
         let viewport = UiViewport::full(target.width(), target.height(), scale);
         // Without the target's texture a fading widget is blended straight onto it: a window's
         // surface need not allow copies from it.
@@ -1369,6 +1393,35 @@ impl Default for ContentHud {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A device and a target of `size` a HUD can be drawn on; none on a machine without a GPU.
+#[cfg(test)]
+pub(crate) fn test_target(size: [u32; 2]) -> Option<(wgpu::Device, wgpu::Queue, wgpu::Texture)> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let Some(gpu) =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    else {
+        eprintln!("no GPU adapter: skipped");
+        return None;
+    };
+    let (device, queue) =
+        pollster::block_on(gpu.request_device(&Default::default(), None)).unwrap();
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("HUD target"),
+        size: wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    Some((device, queue, target))
 }
 
 #[cfg(test)]
@@ -2483,29 +2536,9 @@ mod tests {
     /// error for the host instead of failing the frame.
     #[test]
     fn a_hud_that_cannot_be_drawn_reports_it_instead_of_failing() {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let Some(gpu) =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        else {
-            eprintln!("no GPU adapter: skipped");
+        let Some((device, queue, target)) = test_target([1280, 720]) else {
             return;
         };
-        let (device, queue) =
-            pollster::block_on(gpu.request_device(&Default::default(), None)).unwrap();
-        let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("content HUD target"),
-            size: wgpu::Extent3d {
-                width: 1280,
-                height: 720,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
         let mut r = pack("adv");
         crate::bound_ui::prepare_assets(r.state.gameplay.as_mut()).unwrap();
         let mut h = hud(&r, true);
@@ -3273,7 +3306,7 @@ mod tests {
         let line = runs.iter().position(|r| r.2.starts_with("WWWW")).unwrap();
         let (y, size, text, width) = runs[line];
         let (wide, tall) =
-            axiom_ui::TextMeasurer::measure_text(&h.fonts, text, "sans-serif", size, Some(width));
+            axiom_ui::TextMeasurer::measure_text(&*h.fonts, text, "sans-serif", size, Some(width));
         assert!(
             (wide - width).abs() <= 1.0,
             "measured with the HUD's fonts: {wide} {width}"
