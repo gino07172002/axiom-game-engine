@@ -1207,6 +1207,12 @@ impl ContentHud {
         self.drag = None;
     }
 
+    /// Something else is over the point of the release to come: a click runs nothing, while a
+    /// slider keeps where it was dragged.
+    pub(crate) fn cover_click(&mut self) {
+        self.pressed = None;
+    }
+
     /// Drops a pending click or drag without running it (focus lost, pointer
     /// captured). The release that follows, if any, is still taken.
     pub fn cancel(&mut self) {
@@ -1423,7 +1429,7 @@ pub(crate) fn test_target(size: [u32; 2]) -> Option<(wgpu::Device, wgpu::Queue, 
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Bgra8UnormSrgb,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     Some((device, queue, target))

@@ -1,15 +1,15 @@
-//! Window chrome: the menu row (logo + registry menus), the top bar (world, revision, undo /
-//! redo, Play group, Agent API, preferences) and the status bar. Every button runs a registry
-//! command or the same action its menu item produces.
-use super::icons::Icon;
-use super::theme::{self, divider, ACCENT, ERROR, MUTED, SUCCESS, TEXT, WARNING};
+//! What the editor's bars show and run: the toolbar (world, revision, undo / redo, Play group,
+//! Agent API, preferences) and the status bar. `bars.rs` lays them out and draws them. Every
+//! button runs a registry command or the same action its menu item produces.
+use super::bars::{BarRun, Values};
+use super::theme::{self, ACCENT, MUTED, SUCCESS, TEXT, WARNING};
 use super::{Action, Editor};
-use egui::{Color32, Layout, Margin, RichText, Ui};
+use egui::Color32;
 
 const MIB: f64 = 1024.0 * 1024.0;
 
 impl Editor {
-    /// Theme, icon atlas and logo for this context: built and uploaded once.
+    /// Theme and icon atlas for this context: built and uploaded once.
     pub(super) fn chrome_setup(&mut self, ctx: &egui::Context) {
         let style = self
             .theme
@@ -28,340 +28,397 @@ impl Editor {
                 Err(e) => self.set_error(format!("Editor icons unavailable: {e:#}")),
             }
         }
-        if self.logo.is_none() {
-            self.logo = crate::branding::egui_icon()
-                .map(|image| ctx.load_texture("axiom-logo", image, egui::TextureOptions::LINEAR));
+    }
+
+    /// Runs what a control of the bars gave.
+    pub(super) fn run_bar(&mut self, run: BarRun, actions: &mut Vec<Action>) {
+        match run {
+            BarRun::Invoke(id) => self.invoke(id, actions),
+            BarRun::Command(id, arg) => match self.run_command_with(id, arg.as_deref()) {
+                Ok(more) => actions.extend(more),
+                Err(e) => self.set_error(format!("{e:#}")),
+            },
+            BarRun::Scene(scene) => self.scene = scene,
+            BarRun::BuildDialog => self.open_build_dialog(),
+            BarRun::OpenBuilt => self.open_built(),
         }
     }
 
-    /// Logo, wordmark and the registry menus.
-    pub(super) fn menu_row(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            if let Some(logo) = &self.logo {
-                ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(24.0, 24.0)));
-            }
-            ui.label(RichText::new("Axiom").strong().size(16.0).color(TEXT));
-            ui.label(RichText::new("Editor").size(12.0).color(MUTED));
-            ui.add_space(10.0);
-            self.menu_bar(ui, actions);
-        });
+    /// What the bars show now. `live`: also the numbers that change all the time.
+    pub(super) fn write_bars(&self, v: &mut Values, live: bool) {
+        self.write_tools(v, live);
+        self.write_status(v, live);
     }
 
-    /// Pills: world (drop-down), scene, revision / writing, undo / redo, the Play group;
-    /// Agent API and preferences on the right.
-    pub(super) fn top_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let icons = self.icons;
-        let mut run: Option<&'static str> = None;
-        ui.horizontal(|ui| {
-            ui.set_min_height(theme::PILL_H + 4.0);
-            ui.spacing_mut().item_spacing.x = 8.0;
-            // Right group first (gear, Agent API), then the left group fills what is left.
-            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let r = theme::pill_group(ui, |ui| {
-                    theme::icon_button_sized(ui, icons, Icon::Settings, "Preferences…  Ctrl+,", false, theme::PILL_H - 4.0)
-                })
-                .inner;
-                self.rects.insert("top:edit.preferences".into(), r.rect);
-                if r.clicked() {
-                    run = Some("edit.preferences");
-                }
-                self.agent_api(ui, actions);
-                ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-            // World / pack: title with a drop-down of world-level commands.
-            let world = theme::pill(ui, |ui| {
-                icons.show(ui, Icon::Folder, 16.0, MUTED);
-                ui.label(RichText::new(super::ui::truncate(&self.world.title, 28)).color(TEXT));
-                icons.show(ui, Icon::ChevronDown, 14.0, MUTED);
-            })
-            .on_hover_text(format!("{} · world ID {}", self.world.title, self.world.id));
-            self.rects.insert("top:world".into(), world.rect);
-            let id = ui.make_persistent_id("top_world");
-            theme::dropdown(ui, id, &world, |ui| {
-                ui.label(RichText::new(format!("World ID  {}", self.world.id)).small().color(MUTED));
-                for cmd in ["window.world", "file.verify", "file.copy_context"] {
-                    let title = super::commands::command(cmd).map_or(cmd, |c| c.title);
-                    let blocked = self.command_blocked(cmd);
-                    if ui.add_enabled(blocked.is_none(), egui::Button::new(title)).clicked() {
-                        run = Some(cmd);
-                        theme::close_dropdown(ui, id);
-                    }
-                }
-            });
-            // Scene: the Hierarchy scene filter (view only), else the active scene(s).
-            let scene_text = match &self.scene {
-                Some(scene) => scene.clone(),
-                None => {
-                    let mut active = self.world.scenes.iter().filter(|s| s.active);
-                    match (active.next(), active.count()) {
-                        (None, _) => "All objects".into(),
-                        (Some(s), 0) => s.id.clone(),
-                        (Some(s), more) => format!("{} +{more}", s.id),
-                    }
-                }
-            };
-            let scene = theme::pill(ui, |ui| {
-                icons.show(ui, Icon::Scene, 16.0, MUTED);
-                ui.label(RichText::new(super::ui::truncate(&scene_text, 20)).color(TEXT));
-                icons.show(ui, Icon::ChevronDown, 14.0, MUTED);
-            })
-            .on_hover_text("Scene shown in the Hierarchy (view only; scenes are managed under its … menu)");
-            self.rects.insert("top:scene".into(), scene.rect);
-            let id = ui.make_persistent_id("top_scene");
-            theme::dropdown(ui, id, &scene, |ui| {
-                let mut picked = None;
-                if ui.selectable_label(self.scene.is_none(), "All scenes").clicked() {
-                    picked = Some(None);
-                }
-                for s in &self.world.scenes {
-                    let on = self.scene.as_deref() == Some(s.id.as_str());
-                    let text = if s.active { s.id.clone() } else { format!("{} · inactive", s.id) };
-                    if ui.selectable_label(on, text).clicked() {
-                        picked = Some(Some(s.id.clone()));
-                    }
-                }
-                if let Some(scene) = picked {
-                    self.scene = scene;
-                    theme::close_dropdown(ui, id);
-                }
-            });
-            // No unsaved state: every edit is a revision committed by the background writer.
-            theme::pill(ui, |ui| {
-                icons.show(ui, Icon::History, 16.0, MUTED);
-                ui.label(RichText::new(format!("REV {}", self.rev)).color(TEXT));
-                if self.saving > 0 {
-                    ui.label(RichText::new(format!("· writing {}", self.saving)).color(WARNING));
-                }
-            })
-            .on_hover_text(if self.saving > 0 {
-                "Edits queued on the background writer (the scene already shows them). Every edit is committed as a revision; there is nothing to save."
+    /// The scene the Hierarchy is filtered to, else the active ones.
+    fn scene_name(&self, none: &'static str) -> String {
+        if let Some(scene) = &self.scene {
+            return scene.clone();
+        }
+        let mut active = self.world.scenes.iter().filter(|s| s.active);
+        match (active.next(), active.count()) {
+            (None, _) => none.into(),
+            (Some(s), 0) => s.id.clone(),
+            (Some(s), more) => format!("{} +{more}", s.id),
+        }
+    }
+
+    fn write_tools(&self, v: &mut Values, live: bool) {
+        use super::ui::truncate;
+        v.text("world", truncate(&self.world.title, 28));
+        v.text(
+            "world_tip",
+            format_args!("{} · world ID {}", self.world.title, self.world.id),
+        );
+        v.text("scene", truncate(&self.scene_name("All objects"), 20));
+        // No unsaved state: every edit is a revision committed by the background writer.
+        if self.saving > 0 {
+            v.text(
+                "rev",
+                format_args!("REV {} · writing {}", self.rev, self.saving),
+            );
+            v.text("rev_tip", "Edits queued on the background writer (the scene already shows them). Every edit is committed as a revision; there is nothing to save.");
+        } else {
+            v.text("rev", format_args!("REV {}", self.rev));
+            v.text("rev_tip", "Current revision. Every edit is committed as a revision (nothing to save); History restores any of them.");
+        }
+        for (names, cmd, redo) in [
+            (["undo_tip", "undo_off", "undo_tint"], "edit.undo", false),
+            (["redo_tip", "redo_off", "redo_tint"], "edit.redo", true),
+        ] {
+            let title = super::commands::command(cmd).map_or(cmd, |c| c.title);
+            let off = self.dirty()
+                || self.restore_action(redo).is_none()
+                || self.command_blocked(cmd).is_some();
+            let tip = format_args!("{title}  {}", self.shortcut_text(cmd));
+            v.tool(names, tip, off, TEXT);
+        }
+        let blocked = self.command_blocked("play.start");
+        let (fill, ink) = if self.previewing {
+            (theme::ACCENT_SOFT, TEXT)
+        } else {
+            (ACCENT, Color32::WHITE)
+        };
+        v.text(
+            "play_title",
+            if self.previewing { "Running" } else { "Run" },
+        );
+        let shade = if blocked.is_some() { 0.5 } else { 1.0 };
+        v.ink("play_bg", fill.gamma_multiply(shade));
+        v.ink("play_ink", ink.gamma_multiply(shade));
+        v.flag("play_off", blocked.is_some());
+        let place = if self.prefs.play_maximized {
+            "whole window"
+        } else {
+            "Game tab"
+        };
+        match blocked {
+            Some(why) => v.text("play_tip", why),
+            None => v.text(
+                "play_tip",
+                format_args!("Play in the {place} ({})", self.shortcut_text("play.start")),
+            ),
+        }
+        v.tool(
+            ["target_tip", "target_off", "target_tint"],
+            format_args!("Play in the Game tab or the whole window"),
+            self.previewing,
+            TEXT,
+        );
+        let held = self.previewing && self.play.paused;
+        v.flag("held", held);
+        v.flag("running", !held);
+        let recording = self.debug.recorder.as_ref().filter(|_| self.previewing);
+        let record = if recording.is_some() {
+            "Stop recording and save the scenario (Play continues)"
+        } else {
+            "Play and record input + commands to examples/NAME.scenario.json"
+        };
+        for (names, cmd, tip, on) in [
+            (
+                ["resume_tip", "resume_off", "resume_tint"],
+                "play.pause",
+                "Resume",
+                true,
+            ),
+            (
+                ["pause_tip", "pause_off", "pause_tint"],
+                "play.pause",
+                "Pause",
+                false,
+            ),
+            (
+                ["step_tip", "step_off", "step_tint"],
+                "play.step",
+                "Step one fixed tick (1/120 s)",
+                false,
+            ),
+            (
+                ["stop_tip", "stop_off", "stop_tint"],
+                "play.stop",
+                "Stop (back to editing)",
+                false,
+            ),
+            (
+                ["record_tip", "record_off", "record_tint"],
+                "play.record",
+                record,
+                recording.is_some(),
+            ),
+        ] {
+            let off = self.command_blocked(cmd).is_some();
+            let tip = format_args!("{tip}  {}", self.shortcut_text(cmd));
+            v.tool(names, tip, off, if on { ACCENT } else { TEXT });
+        }
+        v.flag("previewing", self.previewing);
+        v.text("scale", format_args!("{}×", self.play.time_scale));
+        v.flag("is_recording", recording.is_some());
+        v.flag("has_chip", self.previewing || self.prefs.play_maximized);
+        v.ink(
+            "chip_ink",
+            match (self.previewing, self.play.paused) {
+                (false, _) => MUTED,
+                (true, true) => WARNING,
+                (true, false) => ACCENT,
+            },
+        );
+        if !self.previewing {
+            v.text("chip", "Maximized");
+            v.text(
+                "chip_tip",
+                "Play uses the whole window (the editor panels hide; F8 stops)",
+            );
+        } else if live {
+            let state = if self.play.paused {
+                "PAUSED"
             } else {
-                "Current revision. Every edit is committed as a revision (nothing to save); History restores any of them."
-            });
-            theme::pill_group(ui, |ui| {
-                for (icon, redo, cmd) in [
-                    (Icon::Undo, false, "edit.undo"),
-                    (Icon::Redo, true, "edit.redo"),
-                ] {
-                    let action = self.restore_action(redo);
-                    let blocked = self.command_blocked(cmd);
-                    let title = super::commands::command(cmd).map_or(cmd, |c| c.title);
-                    let tip = format!("{title}  {}", self.shortcut_text(cmd));
-                    let r = ui
-                        .add_enabled_ui(
-                            !self.dirty() && action.is_some() && blocked.is_none(),
-                            |ui| theme::icon_button_sized(ui, icons, icon, &tip, false, theme::PILL_H - 4.0),
-                        )
-                        .inner;
-                    self.rects.insert(format!("top:{cmd}"), r.rect);
-                    if r.clicked() {
-                        actions.extend(action);
-                    }
-                }
-            });
-            self.play_toolbar(ui, actions);
-                });
-            });
-        });
-        if let Some(cmd) = run {
-            self.run_into(cmd, actions);
+                "PLAYING"
+            };
+            v.text("chip", format_args!("{state} · tick {}", self.play.tick));
+            v.text("chip_tip", "");
         }
+        if let Some(r) = recording.filter(|_| live) {
+            v.text("recording", format_args!("● REC {} ticks", r.ticks));
+            let (path, inputs, commands) = (r.path.display(), r.inputs_len(), r.commands_len());
+            let why = r.inexact.as_deref().unwrap_or("");
+            let note = if why.is_empty() {
+                ""
+            } else {
+                "\nWill not replay exactly: "
+            };
+            v.text(
+                "recording_tip",
+                format_args!(
+                    "Recording to {path} ({inputs} input changes, {commands} commands){note}{why}"
+                ),
+            );
+        }
+        self.write_agent(v);
     }
 
-    /// Bridge status: port, requests served, recent activity. Opens the AI / Protocol tab.
-    fn agent_api(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    /// Bridge status: port, requests served, recent activity.
+    fn write_agent(&self, v: &mut Values) {
         let (requests, since) = self.bridge_activity;
         let recent = since.is_some_and(|d| d.as_secs_f32() < 5.0);
-        let (dot, state) = match self.bridge {
-            None => (MUTED.gamma_multiply(0.6), "off".to_owned()),
-            Some(_) if recent => (SUCCESS, "active".to_owned()),
-            Some(_) => (SUCCESS.gamma_multiply(0.55), "idle".to_owned()),
+        let Some(port) = self.bridge else {
+            v.text("agent", "Agent API  off");
+            v.ink("agent_dot", MUTED.gamma_multiply(0.6));
+            v.text("agent_tip", "Bridge off (start the editor with --port to let agents connect). Click: AI / Protocol tab.");
+            return;
         };
-        let response = egui::Frame::new()
-            .fill(theme::CONTROL)
-            .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
-            .corner_radius(8)
-            .inner_margin(Margin::symmetric(10, 0))
-            .show(ui, |ui| {
-                ui.set_min_height(theme::PILL_H - 2.0);
-                // The bar lays out right to left: added last = leftmost (dot, title, detail).
-                let detail = match self.bridge {
-                    Some(port) => format!(":{port} · {requests} req"),
-                    None => "off".into(),
-                };
-                ui.label(RichText::new(detail).size(11.0).color(MUTED));
-                ui.label(RichText::new("Agent API").color(TEXT));
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(10.0, 16.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 4.0, dot);
-            })
-            .response
-            .interact(egui::Sense::click());
-        let tip = match self.bridge {
-            Some(port) => format!(
-                "Loopback bridge 127.0.0.1:{port} · {state} · {requests} request(s){}. Click: AI / Protocol tab.",
-                since.map_or(String::new(), |d| format!(", last {:.0} s ago", d.as_secs_f32()))
+        v.text("agent", format_args!("Agent API  :{port} · {requests} req"));
+        v.ink(
+            "agent_dot",
+            if recent {
+                SUCCESS
+            } else {
+                SUCCESS.gamma_multiply(0.55)
+            },
+        );
+        let state = if recent { "active" } else { "idle" };
+        v.text(
+            "agent_tip",
+            format_args!("Loopback bridge 127.0.0.1:{port} · {state} · {requests} request(s). Click: AI / Protocol tab."),
+        );
+    }
+
+    /// Status text, world facts, render counters, Edit / Play mode, bridge, FPS.
+    fn write_status(&self, v: &mut Values, live: bool) {
+        v.ink("status_dot", if self.error { WARNING } else { SUCCESS });
+        v.ink("status_ink", if self.error { WARNING } else { TEXT });
+        v.text("message", &self.status);
+        let scene = self.scene_name("global");
+        let scene = super::ui::truncate(&scene, 18);
+        v.fact(
+            ("has_scene_name", "scene_name"),
+            Some(format_args!("Scene: {scene}")),
+        );
+        let entities = self.world.entities.len();
+        v.fact(
+            ("has_entities", "entities"),
+            Some(format_args!("Entities {entities}")),
+        );
+        let selected = self.selection().len();
+        v.fact(
+            ("has_selected", "selected"),
+            Some(format_args!("{selected} selected")),
+        );
+        let count = |n: usize| (n > 0).then_some(n);
+        let (proposals, problems) = (count(self.proposals.len()), count(self.problems.len()));
+        match proposals {
+            Some(n) => v.fact(
+                ("has_proposals", "proposals"),
+                Some(format_args!("{n} proposal(s)")),
             ),
-            None => "Bridge off (start the editor with --port to let agents connect). Click: AI / Protocol tab.".into(),
-        };
-        let response = response.on_hover_text(tip);
-        self.rects.insert("top:agent".into(), response.rect);
-        if response.clicked() {
-            self.run_into("window.agent", actions);
+            None => v.fact(("has_proposals", "proposals"), None),
+        }
+        match problems {
+            Some(n) => v.fact(
+                ("has_problems", "problems"),
+                Some(format_args!("{n} problem(s)")),
+            ),
+            None => v.fact(("has_problems", "problems"), None),
+        }
+        match count(self.saving) {
+            Some(n) => v.fact(
+                ("has_writing", "writing"),
+                Some(format_args!("writing {n}…")),
+            ),
+            None => v.fact(("has_writing", "writing"), None),
+        }
+        let (building, built) = self.build_status();
+        v.flag("has_building", building.is_some());
+        v.flag("has_built", built.is_some());
+        v.text("built", "Open built game");
+        if let Some(path) = built {
+            v.text(
+                "built_tip",
+                format_args!("Open {} in Explorer", path.display()),
+            );
+        }
+        if let Some(b) = building.filter(|_| live) {
+            v.text(
+                "building",
+                format_args!("build {}/{} · {:.1} s", b.done, b.total, b.seconds),
+            );
+            v.text(
+                "building_tip",
+                format_args!(
+                    "Building {} in the background (click: Build Game dialog with Cancel)",
+                    b.out.display()
+                ),
+            );
+        }
+        for (names, failed) in [
+            (("has_post", "post"), false),
+            (("has_post_failed", "post_failed"), true),
+        ] {
+            match self.post_status.as_ref().filter(|(_, e)| *e == failed) {
+                Some((text, _)) => v.fact(names, Some(format_args!("{text}"))),
+                None => v.fact(names, None),
+            }
+        }
+        let screenshot = self
+            .screenshot_running()
+            .then_some(format_args!("screenshot…"));
+        v.fact(("has_screenshot", "screenshot"), screenshot);
+        let dropped = self.frame_stats.local_lights_dropped;
+        match dropped {
+            0 => v.fact(("has_lights", "lights"), None),
+            n => v.fact(
+                ("has_lights", "lights"),
+                Some(format_args!("Lights dropped: {n}")),
+            ),
+        }
+        match self.assets.thumbs.running().map(|job| job.progress()) {
+            Some((done, total)) => v.fact(
+                ("has_thumbnails", "thumbnails"),
+                Some(format_args!("thumbnails {done}/{total}")),
+            ),
+            None => v.fact(("has_thumbnails", "thumbnails"), None),
+        }
+        match (&self.scenario_job, live) {
+            (Some(job), true) => {
+                let (done, total) = job.progress();
+                let seconds = job.elapsed().as_secs_f32();
+                v.fact(
+                    ("has_scenario", "scenario"),
+                    Some(format_args!(
+                        "scenario {done}/{total} ticks · {seconds:.1} s"
+                    )),
+                );
+            }
+            (Some(_), false) => {}
+            (None, _) => v.fact(("has_scenario", "scenario"), None),
+        }
+        if live {
+            let s = &self.frame_stats;
+            v.fact(
+                ("has_draws", "draws"),
+                Some(format_args!(
+                    "Draw {} + {} UI",
+                    s.draw_calls, s.ui_draw_calls
+                )),
+            );
+            let triangles = grouped(s.triangles);
+            v.fact(
+                ("has_triangles", "triangles"),
+                Some(format_args!("Tris {triangles}")),
+            );
+            v.fact(
+                ("has_fps", "fps"),
+                Some(format_args!("{:.0} FPS", self.fps)),
+            );
+            let (gpu, tip) = vram_text(self.vram.as_ref(), self.gpu_alloc);
+            v.fact(("has_vram", "vram"), Some(format_args!("{gpu}")));
+            v.text("vram_tip", tip);
+        }
+        match self.bridge {
+            Some(port) => v.fact(
+                ("has_bridge", "bridge"),
+                Some(format_args!("bridge 127.0.0.1:{port}")),
+            ),
+            None => v.fact(("has_bridge", "bridge"), Some(format_args!("bridge off"))),
+        }
+        // Edit / Play mode: the same commands as Play ▸ Play / Stop.
+        for ([bg, ink, off, tip], cmd, play, about) in [
+            (
+                [
+                    "edit_mode_bg",
+                    "edit_mode_ink",
+                    "edit_mode_off",
+                    "edit_mode_tip",
+                ],
+                "play.stop",
+                false,
+                "Stop Play and edit",
+            ),
+            (
+                [
+                    "play_mode_bg",
+                    "play_mode_ink",
+                    "play_mode_off",
+                    "play_mode_tip",
+                ],
+                "play.start",
+                true,
+                "Play in the Game tab",
+            ),
+        ] {
+            let on = self.previewing == play;
+            v.ink(
+                bg,
+                if on {
+                    theme::ACCENT_SOFT
+                } else {
+                    theme::CONTROL
+                },
+            );
+            v.ink(ink, if on { TEXT } else { MUTED });
+            v.flag(off, !on && self.command_blocked(cmd).is_some());
+            v.text(tip, format_args!("{about} ({})", self.shortcut_text(cmd)));
         }
     }
-
-    /// Status text, world facts, render counters, Edit / Play mode, bridge, FPS, version.
-    pub(crate) fn status_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let icons = self.icons;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                // Right to left: the first item is the rightmost.
-                let build = if cfg!(debug_assertions) { "debug" } else { "release" };
-                ui.label(
-                    RichText::new(format!("v{} ({build})", env!("CARGO_PKG_VERSION")))
-                        .size(11.0)
-                        .color(MUTED),
-                );
-                if let Some(logo) = &self.logo {
-                    ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(16.0, 16.0)));
-                }
-                divider(ui);
-                item(ui, format!("{:.0} FPS", self.fps), TEXT);
-                item(
-                    ui,
-                    match self.bridge {
-                        Some(port) => format!("bridge 127.0.0.1:{port}"),
-                        None => "bridge off".into(),
-                    },
-                    MUTED,
-                );
-                divider(ui);
-                // Edit / Play mode: the same commands as Play ▸ Play / Stop.
-                for (title, play) in [("Play Mode", true), ("Edit Mode", false)] {
-                    let on = self.previewing == play;
-                    let cmd = if play { "play.start" } else { "play.stop" };
-                    let blocked = !on && self.command_blocked(cmd).is_some();
-                    let text = RichText::new(title).size(11.5).color(if on { TEXT } else { MUTED });
-                    let r = ui
-                        .add_enabled(
-                            !blocked,
-                            egui::Button::new(text)
-                                .selected(on)
-                                .min_size(egui::vec2(72.0, 18.0)),
-                        )
-                        .on_hover_text(format!(
-                            "{} ({})",
-                            if play { "Play in the Game tab" } else { "Stop Play and edit" },
-                            self.shortcut_text(cmd)
-                        ));
-                    self.rects.insert(format!("status:{cmd}"), r.rect);
-                    if r.clicked() && !on {
-                        self.run_into(cmd, actions);
-                    }
-                }
-                divider(ui);
-                let (gpu, tip) = vram_text(self.vram.as_ref(), self.gpu_alloc);
-                let r = item(ui, gpu, MUTED).on_hover_text(tip);
-                self.rects.insert("status:vram".into(), r.rect);
-                let s = self.frame_stats;
-                item(ui, format!("Tris {}", grouped(s.triangles)), MUTED)
-                    .on_hover_text("Triangles submitted by the world passes last frame (primitives × instances)");
-                item(
-                    ui,
-                    format!("Draw {} + {} UI", s.draw_calls, s.ui_draw_calls),
-                    MUTED,
-                )
-                .on_hover_text("Draw calls recorded last frame: world passes + interface meshes (CPU count, not GPU time)");
-                if s.local_lights_dropped > 0 {
-                    item(
-                        ui,
-                        format!("Lights dropped: {}", s.local_lights_dropped),
-                        ERROR,
-                    )
-                    .on_hover_text("Visible local lights exceeded the 32 GPU slot budget after frustum culling and distance sorting");
-                }
-                if let Some(job) = self.assets.thumbs.running() {
-                    let (done, total) = job.progress();
-                    item(ui, format!("thumbnails {done}/{total}"), WARNING);
-                }
-                if self.screenshot_running() {
-                    item(ui, "screenshot…".into(), WARNING)
-                        .on_hover_text("Writing the Scene view screenshot in the background");
-                }
-                self.build_status(ui);
-                if let Some((text, error)) = &self.post_status {
-                    item(ui, text.clone(), if *error { ERROR } else { WARNING }).on_hover_text(
-                        "Background GPU pipeline builds (render.environment.post / IBL reflection probes) run on a worker thread so the viewport stays responsive",
-                    );
-                }
-                if let Some(job) = &self.scenario_job {
-                    let (done, total) = job.progress();
-                    item(
-                        ui,
-                        format!(
-                            "scenario {done}/{total} ticks · {:.1} s",
-                            job.elapsed().as_secs_f32()
-                        ),
-                        WARNING,
-                    );
-                }
-                if self.saving > 0 {
-                    item(ui, format!("writing {}…", self.saving), WARNING).on_hover_text(
-                        "Edits are committed in order on the background writer; the scene shows them already",
-                    );
-                }
-                divider(ui);
-                if !self.problems.is_empty() {
-                    item(ui, format!("{} problem(s)", self.problems.len()), WARNING);
-                }
-                if !self.proposals.is_empty() {
-                    item(ui, format!("{} proposal(s)", self.proposals.len()), ACCENT);
-                }
-                item(ui, format!("{} selected", self.selection().len()), MUTED);
-                item(ui, format!("Entities {}", self.world.entities.len()), MUTED);
-                let scene = match &self.scene {
-                    Some(scene) => scene.clone(),
-                    None => {
-                        let mut active = self.world.scenes.iter().filter(|s| s.active);
-                        match (active.next(), active.count()) {
-                            (None, _) => "global".into(),
-                            (Some(s), 0) => s.id.clone(),
-                            (Some(s), more) => format!("{} +{more}", s.id),
-                        }
-                    }
-                };
-                item(ui, format!("Scene: {}", super::ui::truncate(&scene, 18)), MUTED)
-                    .on_hover_text("Hierarchy scene filter, else the active scene(s)");
-                divider(ui);
-                // Status text takes what is left (truncated).
-                ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
-                    let color = if self.error { WARNING } else { SUCCESS };
-                    icons.show(ui, Icon::Dot, 14.0, color);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&self.status)
-                                .size(11.5)
-                                .color(if self.error { WARNING } else { TEXT }),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&self.status);
-                });
-            });
-        });
-    }
-}
-
-/// One status value; the gap after it separates it from the next one (the bar is laid out
-/// right to left).
-fn item(ui: &mut Ui, text: String, color: Color32) -> egui::Response {
-    let response = ui.label(RichText::new(text).size(11.5).color(color));
-    ui.add_space(10.0);
-    response
 }
 
 /// Status bar video memory: this process's dedicated video memory from the OS (`vram.rs`),

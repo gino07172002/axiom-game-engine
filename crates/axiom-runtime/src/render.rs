@@ -294,6 +294,14 @@ struct Readback {
     ready: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
+/// What is drawn last, over egui, with the frame time in milliseconds.
+pub(crate) enum Overlay<'a> {
+    /// The frame-rate readout of a Play window, with its scale factor.
+    Readout(&'a mut crate::ui_host::UiHost, f32, f64),
+    /// The editor's bars.
+    Bars(&'a mut crate::editor::bars::Bars, f64),
+}
+
 /// Draws the HUDs of plugins and content over `target`. One that cannot be drawn does not end the
 /// game: it keeps the error, and the host goes back to the egui HUD. Returns whether one failed.
 fn draw_huds(
@@ -925,7 +933,7 @@ impl Renderer {
 
     /// [`Renderer::render`], then the Axiom UI layers on top of everything: the `plugins`' HUDs
     /// (with their scale factor and the frame time in milliseconds), the `content` HUD (with its
-    /// scale factor) and `overlay` (with both). With a `game` interface of its own (the
+    /// scale factor) and the `overlay`. With a `game` interface of its own (the
     /// editor's Game tab) the HUDs are drawn right after it, under the editor's menus.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_with_overlay(
@@ -936,7 +944,7 @@ impl Renderer {
         game: Option<(&egui::Context, egui::FullOutput)>,
         mut plugins: Option<(&mut crate::plugin_hud::PluginHuds, f32, f64)>,
         mut content: Option<(&mut crate::content_hud::ContentHud, f32)>,
-        overlay: Option<(&mut crate::ui_host::UiHost, f32, f64)>,
+        overlay: Option<Overlay>,
         screenshot: Option<&Path>,
     ) -> Result<bool> {
         let render_started = std::time::Instant::now();
@@ -2375,11 +2383,15 @@ impl Renderer {
                 content,
                 &mut stats,
             );
-            if let Some((host, scale, dt_ms)) = overlay {
-                stats.ui_draw_calls += host
+            stats.ui_draw_calls += match overlay {
+                Some(Overlay::Readout(host, scale, dt_ms)) => host
                     .render(&self.device, &self.queue, &frame.texture, scale, dt_ms)
-                    .context("Axiom UI overlay")?;
-            }
+                    .context("Axiom UI overlay")?,
+                Some(Overlay::Bars(bars, dt_ms)) => {
+                    bars.render_or_fail(&self.device, &self.queue, &frame.texture, dt_ms)
+                }
+                None => 0,
+            };
             encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {

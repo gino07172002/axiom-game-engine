@@ -19,6 +19,7 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - **新增**:`axiom_runtime::ui::Action::Pause`。用 `match` 列舉 `Action` 而沒有 `_` 分支的外掛要補上。
 - 依賴:`axiom-runtime` 現在會編譯 Axiom UI(含 `cosmic-text`;`desktop` feature 關閉,不含 `rfd`、`arboard`)。
 - **破壞性**:移除 `RuntimeSystem::legacy_hud`、模組 `axiom_runtime::legacy_hud`(`LegacyHud`)與 `UiState::numeric_drafts`。遷移:把 egui 的 HUD 改寫成 `Hud`(固定的部分用 AUL 文件,跟著世界移動的部分用 `Hud::paint`),由 `RuntimeSystem::hud` 回傳,並刪掉對 `egui` 的依賴。官方外掛都已改寫,可當範例。
+- 行為:編輯器的 Game 分頁拿到鍵盤後,Tab 與 Enter 可以操作 HUD 的按鈕,與發行版玩家程式相同。
 - 行為:系統的 HUD 畫不出來時(例如 GPU 不支援),宿主改畫通用的開始／暫停列,不再有 egui 版的 HUD。
 
 ## 未發行(引擎／玩法解耦 M6)

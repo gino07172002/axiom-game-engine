@@ -150,14 +150,20 @@ pub(crate) struct Atlas {
     handle: TextureHandle,
 }
 
+/// The embedded atlas, decoded: RGBA (alpha not premultiplied), width, height.
+pub(crate) fn atlas() -> anyhow::Result<(Vec<u8>, u32, u32)> {
+    let (rgba, w, h) = crate::branding::decode_rgba(ATLAS_PNG)?;
+    anyhow::ensure!(
+        (w as f32, h as f32) == (WIDTH, HEIGHT),
+        "icon atlas is {w}x{h}, expected {WIDTH}x{HEIGHT}: rerun scripts/build-editor-icons.ps1"
+    );
+    Ok((rgba, w, h))
+}
+
 impl Atlas {
     /// Decodes the embedded atlas and uploads it (once per context).
     pub(crate) fn load(ctx: &egui::Context) -> anyhow::Result<Self> {
-        let (rgba, w, h) = crate::branding::decode_rgba(ATLAS_PNG)?;
-        anyhow::ensure!(
-            (w as f32, h as f32) == (WIDTH, HEIGHT),
-            "icon atlas is {w}x{h}, expected {WIDTH}x{HEIGHT}: rerun scripts/build-editor-icons.ps1"
-        );
+        let (rgba, w, h) = atlas()?;
         let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
         let handle = ctx.load_texture("editor-icons", image, egui::TextureOptions::LINEAR);
         // Widgets drawn without the editor at hand (form fields) find the handle here.
@@ -191,6 +197,17 @@ pub(crate) fn uv(icon: Icon, pixels: f32) -> Rect {
         Pos2::new(min.x / WIDTH, min.y / HEIGHT),
         Vec2::new(cell / WIDTH, cell / HEIGHT),
     )
+}
+
+/// The same in texels of the atlas, as Axiom UI's `icon_uv` wants it (GAPS.md G-79).
+pub(crate) fn texels(icon: Icon, pixels: f32) -> [f32; 4] {
+    let uv = uv(icon, pixels);
+    [
+        uv.min.x * WIDTH,
+        uv.min.y * HEIGHT,
+        uv.width() * WIDTH,
+        uv.height() * HEIGHT,
+    ]
 }
 
 impl Icons {

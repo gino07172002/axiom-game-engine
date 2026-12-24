@@ -1757,134 +1757,27 @@ impl Editor {
             .collect()
     }
 
-    pub(crate) fn menu_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        egui::menu::bar(ui, |ui| {
-            for menu in MENUS {
-                ui.menu_button(menu, |ui| {
-                    ui.set_min_width(240.0);
-                    for cmd in COMMANDS.iter().filter(|c| c.menu == menu) {
-                        if matches!(
-                            cmd.id,
-                            "edit.preferences"
-                                | "file.exit"
-                                | "help.copy_discovery"
-                                | "view.perspective"
-                                | "view.bookmark.save.1"
-                                | "object.tag"
-                                | "world.set_id"
-                                | "world.capability_add"
-                                | "window.changes"
-                                | "window.close"
-                        ) {
-                            ui.separator();
-                        }
-                        let blocked = self.command_blocked(cmd.id);
-                        let checked = match cmd.id {
-                            "view.snap" => Some(self.prefs.snap),
-                            "view.grid" => Some(self.prefs.grid),
-                            "view.space" => Some(self.prefs.local_space),
-                            "view.gizmos" => Some(self.prefs.gizmos),
-                            "view.ghosts" => Some(self.prefs.ghosts),
-                            "view.nav_grid" => Some(self.prefs.nav_grid),
-                            "view.camera_preview" => Some(self.prefs.camera_preview),
-                            "play.maximize" => Some(self.prefs.play_maximized),
-                            id if ViewMode::from_command(id).is_some() => {
-                                Some(ViewMode::from_command(id) == Some(self.orbit.mode))
-                            }
-                            // ✓ = the tab is open (in the dock or a floating window).
-                            id => id
-                                .strip_prefix("window.")
-                                .and_then(Dock::from_name)
-                                .map(|d| {
-                                    self.layout
-                                        .dock
-                                        .as_ref()
-                                        .is_some_and(|s| layout::is_open(s, d))
-                                }),
-                        };
-                        let title = match checked {
-                            Some(true) => format!("✓ {}", cmd.title),
-                            _ => cmd.title.to_owned(),
-                        };
-                        let response = ui
-                            .add_enabled(
-                                blocked.is_none(),
-                                egui::Button::new(title).shortcut_text(self.shortcut_text(cmd.id)),
-                            )
-                            .on_disabled_hover_text(blocked.unwrap_or_default());
-                        if response.clicked() {
-                            self.invoke(cmd.id, actions);
-                            ui.close_menu();
-                        }
-                    }
-                    if menu == "Play" {
-                        ui.separator();
-                        let mut run: Option<(&str, String)> = None;
-                        ui.menu_button("Time Scale", |ui| {
-                            for s in super::game::TIME_SCALES {
-                                let on = if s == self.play.time_scale {
-                                    "✓ "
-                                } else {
-                                    ""
-                                };
-                                if ui.button(format!("{on}{s}×")).clicked() {
-                                    run = Some(("play.time_scale", s.to_string()));
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                        ui.menu_button("Game View Aspect", |ui| {
-                            let aspect = self.aspect();
-                            for a in super::game::Aspect::ALL {
-                                let on = if a == aspect { "✓ " } else { "" };
-                                if ui.button(format!("{on}{}", a.name())).clicked() {
-                                    run = Some(("game.aspect", a.name().to_owned()));
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                        if let Some((id, arg)) = run {
-                            if let Err(e) = self.run_command_with(id, Some(&arg)) {
-                                self.set_error(format!("{e:#}"));
-                            }
-                        }
-                    }
-                    if menu == "Window" {
-                        ui.menu_button("Layouts", |ui| {
-                            let saved: Vec<String> = self.prefs.layouts.keys().cloned().collect();
-                            for name in layout::BUILTIN
-                                .iter()
-                                .copied()
-                                .chain(saved.iter().map(String::as_str))
-                            {
-                                if ui.button(name).clicked() {
-                                    if let Err(e) = self.run_command_with("layout.load", Some(name))
-                                    {
-                                        self.set_error(format!("{e:#}"));
-                                    }
-                                    ui.close_menu();
-                                }
-                            }
-                            if !saved.is_empty() {
-                                ui.separator();
-                                ui.menu_button("Delete", |ui| {
-                                    for name in &saved {
-                                        if ui.button(name).clicked() {
-                                            if let Err(e) =
-                                                self.run_command_with("layout.delete", Some(name))
-                                            {
-                                                self.set_error(format!("{e:#}"));
-                                            }
-                                            ui.close_menu();
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                    }
-                });
+    /// Whether a command that switches something has it on (`None`: it switches nothing).
+    pub(crate) fn command_checked(&self, id: &str) -> Option<bool> {
+        Some(match id {
+            "view.snap" => self.prefs.snap,
+            "view.grid" => self.prefs.grid,
+            "view.space" => self.prefs.local_space,
+            "view.gizmos" => self.prefs.gizmos,
+            "view.ghosts" => self.prefs.ghosts,
+            "view.nav_grid" => self.prefs.nav_grid,
+            "view.camera_preview" => self.prefs.camera_preview,
+            "play.maximize" => self.prefs.play_maximized,
+            id if ViewMode::from_command(id).is_some() => {
+                ViewMode::from_command(id) == Some(self.orbit.mode)
             }
-        });
+            // The tab is open (in the dock or a floating window).
+            id => {
+                let tab = id.strip_prefix("window.").and_then(Dock::from_name)?;
+                let dock = self.layout.dock.as_ref();
+                dock.is_some_and(|s| layout::is_open(s, tab))
+            }
+        })
     }
 
     /// Runs a command from the UI, reporting failures in the status line.

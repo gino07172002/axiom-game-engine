@@ -5,7 +5,7 @@
 //! with a timeout on shutdown. The build ships the `--pack` directory on disk; edits that live
 //! only in the authoring database are not part of it (plan decision #1). Not a content edit: no
 //! revision, no ACL.
-use super::theme::{ACCENT, MUTED, SUCCESS, WARNING};
+use super::theme::{MUTED, SUCCESS, WARNING};
 use super::Editor;
 use crate::jobs::{Job, Outcome, STOP_GRACE};
 use crate::packaging::{self, PackageOptions, Progress};
@@ -35,6 +35,14 @@ struct Running {
     /// Editor authoring revision when the build started (informational: the build ships the
     /// pack on disk, which this revision does not describe).
     rev: i64,
+}
+
+/// The running build, for the status bar.
+pub(super) struct BuildProgress<'a> {
+    pub done: usize,
+    pub total: usize,
+    pub seconds: f32,
+    pub out: &'a Path,
 }
 
 /// `file.build_game` JSON form; a misspelt field or a wrong type is an error, not a default.
@@ -148,7 +156,7 @@ impl Editor {
         Ok(())
     }
 
-    fn open_build_dialog(&mut self) {
+    pub(super) fn open_build_dialog(&mut self) {
         if self.build.dialog.is_none() {
             let title = self.world.title.clone();
             self.build.dialog = Some(Dialog {
@@ -346,53 +354,25 @@ impl Editor {
         })
     }
 
-    /// Status bar: progress while running, Open folder after a successful build.
-    pub(super) fn build_status(&mut self, ui: &mut egui::Ui) {
-        if let Some(run) = &self.build.running {
-            let (done, total) = (
-                run.progress.done.load(Relaxed),
-                run.progress.total.load(Relaxed),
-            );
-            let r = ui
-                .add(
-                    egui::Label::new(
-                        egui::RichText::new(format!(
-                            "build {done}/{total} · {:.1} s",
-                            run.job.elapsed().as_secs_f32()
-                        ))
-                        .size(11.5)
-                        .color(WARNING),
-                    )
-                    .sense(egui::Sense::click()),
-                )
-                .on_hover_text(format!(
-                    "Building {} in the background (click: Build Game dialog with Cancel)",
-                    run.out.display()
-                ));
-            self.rects.insert("status:build".into(), r.rect);
-            if r.clicked() {
-                self.open_build_dialog();
-            }
-            ui.add_space(10.0);
-        } else if let Some(path) = &self.build.built {
-            let r = ui
-                .add(
-                    egui::Label::new(
-                        egui::RichText::new("Open built game")
-                            .size(11.5)
-                            .color(ACCENT),
-                    )
-                    .sense(egui::Sense::click()),
-                )
-                .on_hover_text(format!("Open {} in Explorer", path.display()));
-            self.rects.insert("status:build_open".into(), r.rect);
-            if r.clicked() {
-                let path = path.clone();
-                if let Err(e) = open_folder(&path) {
-                    self.set_error(format!("{e:#}"));
-                }
-            }
-            ui.add_space(10.0);
+    /// The status bar's word on the build: its progress with its folder, or the built game's.
+    pub(super) fn build_status(&self) -> (Option<BuildProgress<'_>>, Option<&Path>) {
+        let running = self.build.running.as_ref().map(|run| BuildProgress {
+            done: run.progress.done.load(Relaxed),
+            total: run.progress.total.load(Relaxed),
+            seconds: run.job.elapsed().as_secs_f32(),
+            out: &run.out,
+        });
+        let built = self.build.built.as_deref().filter(|_| running.is_none());
+        (running, built)
+    }
+
+    /// Opens the folder of the last built game.
+    pub(super) fn open_built(&mut self) {
+        let Some(path) = &self.build.built else {
+            return;
+        };
+        if let Err(e) = open_folder(path) {
+            self.set_error(format!("{e:#}"));
         }
     }
 
@@ -831,7 +811,8 @@ mod tests {
         frame(&mut f.editor, vec![]);
         assert_eq!(f.editor.build.last.as_ref().unwrap()["ok"], true);
         assert!(f.editor.rects.contains_key("build:open"));
-        assert!(f.editor.rects.contains_key("status:build_open"));
+        let bars = crate::editor::bars::drive::Driver::new(&f.editor);
+        assert!(bars.shown("built") && !bars.shown("building"));
         assert!(f.base.join("out/dialog/game.json").is_file());
     }
 }

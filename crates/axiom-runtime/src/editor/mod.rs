@@ -1,5 +1,6 @@
 mod asset_browser;
 mod assets;
+pub(crate) mod bars;
 mod chrome;
 mod commands;
 pub(crate) mod debug;
@@ -553,7 +554,6 @@ pub(crate) struct Editor {
     redo: Vec<i64>,
     frame_selection: bool,
     scroll_selection: bool,
-    logo: Option<egui::TextureHandle>,
     /// Icon atlas uploaded to the editor context (None until the first frame or if the
     /// embedded atlas failed to decode, which is reported once).
     icon_atlas: Option<icons::Atlas>,
@@ -565,6 +565,8 @@ pub(crate) struct Editor {
     /// Last frame's renderer counters and the GPU allocator total (host-supplied).
     pub(crate) frame_stats: crate::render::FrameStats,
     pub(crate) gpu_alloc: Option<u64>,
+    /// What the bars gave since the last frame (`bars::Bars`), run at the end of the next one.
+    pub(crate) bar_runs: Vec<bars::BarRun>,
     /// This process's video memory on the render adapter (host-supplied, every 2 s).
     pub(crate) vram: Option<crate::vram::VramReading>,
     /// Bridge requests accepted so far and the time since the last one (host-supplied).
@@ -766,13 +768,13 @@ impl Editor {
             redo: Vec::new(),
             frame_selection: false,
             scroll_selection: false,
-            logo: None,
             icon_atlas: None,
             icons_tried: false,
             icons: Default::default(),
             theme: None,
             frame_stats: Default::default(),
             gpu_alloc: None,
+            bar_runs: Vec::new(),
             vram: None,
             bridge_activity: (0, None),
             component_hints: Default::default(),

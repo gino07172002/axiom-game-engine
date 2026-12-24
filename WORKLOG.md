@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-24 — Claude (Opus 5.6) — M4 step 3: the editor's bars in Axiom UI; Codex round 16 (branch `engine-separation`, local only, never pushed)
+
+**Done:** menu row, toolbar and status bar are one Axiom UI session (`editor/bars.rs`); egui gets the space between them. Codex round 16 (0 P0, 6 P1, 1 P2): the P1 fixed with tests, the P2 no longer applies. The dock is skipped until Axiom UI has floating windows and tab titles (G-82, G-83).
+
+**Verification (debug):** full gate: 1551 passed, 1 failed, 8 ignored; clippy failed; dependency boundary (B1-B3) and the external plugin fixture exit 0. The failure was the test helper clicking the scene name in the status bar instead of the one in the menu; clippy wanted `writeln!`. After both fixes fmt and clippy exit 0 and the 267 `editor::` tests pass; the rest was not repeated (one `write!` became `writeln!` outside the tests). `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261224-151528-572`). Screenshot `target/ui-m3/barsnew2.png` compared with the egui one: the logo (G-80) and the drop-down arrows (G-81) are missing. The combat, duet, m2 and effects smokes passed on the commit before this one (`37f52c4`), not on this one.
+
+**Not verified:** a real mouse, keyboard, gamepad or touch on the bars; no mutations run on the new code; `scripts/m3-smoke-test.ps1` (needs PowerShell 7).
+
+**Next:** M4b (panel host and Console, written in the worktree `.claude/worktrees/m4b`), then two lines of panels by subagents, as the user approved; Codex round 17.
+
 ## 2026-12-24 — Claude (Opus 5.6) — M4 step 2: `LegacyHud` deleted (branch `engine-separation`, local only, never pushed)
 
 **Done:** the egui HUDs of the five gameplay plugins and of the name tags, `axiom_runtime::legacy_hud`, `RuntimeSystem::legacy_hud` and the plugins' egui dependency are gone (breaking, in CHANGELOG). When Axiom UI cannot draw the HUDs, the host shows the generic start/pause bar.

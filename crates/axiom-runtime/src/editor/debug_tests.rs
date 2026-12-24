@@ -528,7 +528,7 @@ fn record_command_arms_play_and_refuses_bad_names() {
     // The default name is free; the toolbar's record button is the same command.
     h.editor.debug.recorder = None;
     h.frame();
-    let clicked = h.click("play:play.record");
+    let clicked = super::bars::drive::Driver::new(&h.editor).click(&mut h.editor, "record");
     assert!(matches!(clicked.as_slice(), [Action::Play]));
     assert!(h
         .editor

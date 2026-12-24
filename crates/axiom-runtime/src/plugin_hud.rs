@@ -274,6 +274,8 @@ pub struct PluginHuds {
     failure: Option<anyhow::Error>,
     /// The part of the target the HUDs are drawn in, as `ContentHud::area`.
     pub(crate) area: Option<[u32; 4]>,
+    /// The one of the last layout: pointer positions were measured in it.
+    placed: Option<[u32; 4]>,
 }
 
 impl Entry {
@@ -362,6 +364,7 @@ impl Default for PluginHuds {
             builds: 0,
             failure: None,
             area: None,
+            placed: None,
         }
     }
 }
@@ -426,9 +429,11 @@ impl PluginHuds {
             self.world = world;
         }
         let viewport = crate::ui_host::viewport([width, height], None, scale);
-        if viewport.scale_factor != self.scale {
-            // Where a press began was measured at the old scale.
+        let moved = std::mem::replace(&mut self.placed, self.area) != self.area;
+        if moved || viewport.scale_factor != self.scale {
+            // Where a press began and what waits were measured at the old place and scale.
             self.cancel();
+            self.area_events.clear();
         }
         self.scale = viewport.scale_factor;
         let [w, h] = viewport.logical_size;
@@ -727,6 +732,23 @@ impl PluginHuds {
         self.area_events.clear();
     }
 
+    /// Something not the HUDs' came up over the point of the left button's release to come: a
+    /// click runs nothing, while a slider keeps where it was dragged.
+    pub(crate) fn cover_click(&mut self) {
+        let slides = |e: &Entry| {
+            Some(&e.system) == self.gesture.as_ref()
+                && e.session.state_f64(&self.pressed.id).is_some()
+        };
+        if !self.entries.iter().any(slides) {
+            self.cancel();
+        }
+    }
+
+    /// As [`Self::cover_click`], for the button of a press on an area.
+    pub(crate) fn cover_area(&mut self, button: AreaButton) {
+        self.area_press.take_if(|p| p.button == button);
+    }
+
     /// The HUDs are not on screen (the editor's Game tab is hidden, or nothing plays): they draw
     /// nothing and take nothing until the next [`Self::prepare`].
     pub(crate) fn hide(&mut self) {
@@ -736,9 +758,14 @@ impl PluginHuds {
         self.drawn = false;
     }
 
-    /// What the HUDs do this frame: with the pointer on their areas, and by themselves. Ask
-    /// after `prepare` for this `runtime`.
-    pub fn frame(&mut self, runtime: &WorldRuntime, view: HudView, dt: f32) -> Vec<Action> {
+    pub(crate) fn has_area_events(&self) -> bool {
+        !self.area_events.is_empty()
+    }
+
+    /// What the pointer did on the areas since the last frame does this. Ask after
+    /// [`Self::lay_out`] for this `runtime`, and run it before [`Self::frame`]: it can change
+    /// what the HUDs show.
+    pub fn area_actions(&mut self, runtime: &WorldRuntime) -> Vec<Action> {
         let events = std::mem::take(&mut self.area_events);
         if (runtime.world_instance_id(), runtime.rev) != (self.world, self.rev) {
             return Vec::new();
@@ -752,6 +779,23 @@ impl PluginHuds {
             };
             let own = events.iter().filter(|(on, _)| *on == entry.build);
             actions.extend(own.filter_map(|(_, event)| hud.area(state, event)));
+        }
+        actions
+    }
+
+    /// What the HUDs do by themselves this frame. Ask after [`Self::lay_out`] for this
+    /// `runtime`.
+    pub fn frame(&mut self, runtime: &WorldRuntime, view: HudView, dt: f32) -> Vec<Action> {
+        if (runtime.world_instance_id(), runtime.rev) != (self.world, self.rev) {
+            return Vec::new();
+        }
+        let state = runtime.state();
+        let mut actions = Vec::new();
+        for (system, hud) in runtime.huds() {
+            let shown = |e: &&Entry| e.shown && e.system == system;
+            let Some(entry) = self.entries.iter().find(shown) else {
+                continue;
+            };
             let frame = HudFrame {
                 dt,
                 size: entry.size,
@@ -1736,8 +1780,11 @@ Window #root \"\":
         fn frame(&mut self, dt: f32) -> Vec<(String, serde_json::Value)> {
             let size = [1280, 720];
             (self.huds.lay_out(&self.runtime, PLAYING, size, 1.0)).unwrap();
+            let actions = self.huds.area_actions(&self.runtime);
+            let mut calls: Vec<_> = actions.into_iter().map(|a| self.run(a)).collect();
+            (self.huds.lay_out(&self.runtime, PLAYING, size, 1.0)).unwrap();
             let actions = self.huds.frame(&self.runtime, PLAYING, dt);
-            let calls = actions.into_iter().map(|action| self.run(action)).collect();
+            calls.extend(actions.into_iter().map(|a| self.run(a)));
             self.show();
             calls
         }
@@ -1896,10 +1943,25 @@ Window #root \"\":
             for x in 1..12 {
                 let at = (vx + vw * x as f32 / 12.0, vy + vh * y as f32 / 8.0);
                 assert_eq!(click(&mut stage.huds, at), None);
-                if let Some((name, args)) = stage.frame(0.0).pop() {
+                let calls = stage.frame(0.0);
+                if let Some((name, args)) = calls.first() {
                     // Clicks this close in time but apart in place are no double click.
                     assert_eq!(name, "focus");
                     entered = args["station"].as_str().map(str::to_owned);
+                    // Look for an exhibit whose panel leaves the 3D view less room: that is
+                    // known in this frame.
+                    if calls.len() == 1 {
+                        assert!(stage.frame(0.0).is_empty());
+                        let action = stage.click(TOUR, "overview");
+                        stage.run(action);
+                        stage.frame(0.0);
+                        continue;
+                    }
+                    assert_eq!(calls[1].0, "viewport");
+                    let [.., h] = stage.huds.rect(TOUR, "view").unwrap();
+                    assert!(h < vh);
+                    let given = calls[1].1["rect"][3].as_f64().unwrap() as f32;
+                    assert!((given - h / 720.0).abs() < 1e-4, "{given}");
                     break 'map;
                 }
             }
@@ -1907,7 +1969,7 @@ Window #root \"\":
         let active = stage.runtime.observation().metrics["showcase"]["active"].clone();
         assert_eq!(active.as_str(), entered.as_deref());
         assert!(entered.is_some());
-        stage.frame(0.0);
+        assert!(stage.frame(0.0).is_empty(), "the 3D view fits already");
 
         let [x, y] = stage.centre(TOUR, "view");
         assert!(stage.huds.pointer(Pointer::Down, x, y).unwrap().0);
@@ -1994,8 +2056,16 @@ Window #root \"\":
         assert!(stage.huds.button(AreaButton::Secondary, false, x, y));
         assert!(!stage.huds.button(AreaButton::Secondary, false, x, y));
 
-        // Another scale with a press held: where it began means nothing there.
+        // Another place (the editor's Game tab moves) or scale with a press held: where it
+        // began, and what waits, mean nothing there.
         stage.frame(0.0);
+        assert!(stage.huds.button(AreaButton::Middle, true, x, y));
+        stage.huds.pointer(Pointer::Move, x + 40.0, y).unwrap();
+        stage.huds.area = Some([30, 0, 1280, 720]);
+        stage.show();
+        stage.huds.pointer(Pointer::Move, x + 10.0, y).unwrap();
+        assert!(stage.huds.take_inputs().is_empty());
+        assert!(stage.huds.button(AreaButton::Middle, false, x, y));
         assert!(stage.huds.button(AreaButton::Middle, true, x, y));
         (stage.huds)
             .prepare(&stage.runtime, PLAYING, 2560, 1440, 2.0)

@@ -161,6 +161,14 @@ struct App {
     hud_release: bool,
     /// Where the two HUDs were last laid out; none while nothing plays or the Game tab is hidden.
     hud_place: Option<HudPlace>,
+    /// A press a HUD took is under way: its release on the game area is a click there.
+    hud_click: bool,
+    /// The editor's menu row, toolbar and status bar.
+    bars: Option<editor::bars::Bars>,
+    /// The cursor in window pixels, and whether a menu of the bars has it.
+    bars_cursor: ([f32; 2], bool),
+    /// The whole window in egui points: with the bars egui's own screen is what they leave.
+    screen: egui::Rect,
     /// The HUDs of gameplay systems drawn by Axiom UI (plan M3), under the content HUD, and the actions of clicks on them since the last frame, each with
     /// the world it was made in and the system it is for.
     plugin_huds: Option<crate::plugin_hud::PluginHuds>,
@@ -1055,6 +1063,10 @@ impl App {
             ui_host: None,
             content_hud: None,
             hud_place: None,
+            hud_click: false,
+            bars: None,
+            bars_cursor: ([-1.0; 2], false),
+            screen: egui::Rect::NOTHING,
             hud_actions: Default::default(),
             hud_release: false,
             plugin_huds: None,
@@ -1116,6 +1128,110 @@ impl App {
             )),
             script_state,
             world_watch,
+        })
+    }
+
+    /// The whole window in egui points.
+    fn screen(&self) -> egui::Rect {
+        if self.screen.is_positive() {
+            self.screen
+        } else {
+            self.ctx.screen_rect()
+        }
+    }
+
+    /// Brings the editor's bars up to date for a window of `window` egui points, and gives what
+    /// they leave of it (all of it without them).
+    fn prepare_bars(&mut self, window: egui::Rect) -> egui::Rect {
+        let chrome = self.chrome();
+        let points = self.ctx.pixels_per_point();
+        let (Some(bars), Some(editor)) = (&mut self.bars, &mut self.editor) else {
+            return window;
+        };
+        if !chrome {
+            bars.hide();
+            return window;
+        }
+        let ready = if (bars.scale() - points).abs() > 1e-3 {
+            // Icons are picked for a scale: another one (egui's zoom included) starts anew.
+            editor::bars::Bars::new(bars.fonts(), points).map(|new| *bars = new)
+        } else {
+            Ok(())
+        };
+        let size = [window.width(), window.height()].map(|v| (v * points).round() as u32);
+        match ready.and_then(|()| bars.prepare(editor, size)) {
+            Ok(()) => {
+                let [x, y, w, h] = bars.middle();
+                let middle = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+                // A window too low for the bars leaves the panels a strip, never nothing.
+                middle.expand2(egui::vec2(0.0, (8.0 - h).max(0.0)))
+            }
+            Err(error) => {
+                self.drop_bars(&error);
+                window
+            }
+        }
+    }
+
+    /// The bars cannot be drawn: the panels take the whole window, and commands are still in the
+    /// palette and on their keys.
+    fn drop_bars(&mut self, error: &anyhow::Error) {
+        eprintln!("Axiom UI editor bars disabled: {error:#}");
+        self.bars = None;
+        if let Some(editor) = &mut self.editor {
+            editor.problem(error);
+        }
+    }
+
+    /// Gives an event to the editor's bars, which are over everything else.
+    fn bars_event(&mut self, event: &WindowEvent) -> editor::bars::Route {
+        use axiom_ui::PointerButton;
+        use editor::bars::Route;
+        if let WindowEvent::CursorMoved { position, .. } = event {
+            self.bars_cursor.0 = [position.x as f32, position.y as f32];
+        }
+        let (Some(bars), Some(editor)) = (&mut self.bars, &mut self.editor) else {
+            return Route::Pass;
+        };
+        // A captured pointer has no place on screen.
+        if self.captured {
+            return Route::Pass;
+        }
+        let [x, y] = self.bars_cursor.0;
+        let result = match event {
+            WindowEvent::CursorMoved { .. } => bars.moved(x, y),
+            WindowEvent::CursorLeft { .. } => bars.leave().map(|()| Route::Pass),
+            WindowEvent::Focused(false) => {
+                bars.cancel();
+                Ok(Route::Pass)
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    MouseButton::Left => PointerButton::Left,
+                    MouseButton::Right => PointerButton::Right,
+                    MouseButton::Middle => PointerButton::Middle,
+                    _ => return Route::Pass,
+                };
+                let down = *state == ElementState::Pressed;
+                let mut runs = std::mem::take(&mut editor.bar_runs);
+                let route = bars.button(button, down, [x, y], editor, &mut runs);
+                editor.bar_runs = runs;
+                route
+            }
+            WindowEvent::MouseWheel { .. } if bars.wheel(x, y) => Ok(Route::Take),
+            // Esc closes an open menu and does nothing else.
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
+                    && bars.close() =>
+            {
+                Ok(Route::Take)
+            }
+            _ => Ok(Route::Pass),
+        };
+        result.unwrap_or_else(|error| {
+            self.drop_bars(&error);
+            Route::Pass
         })
     }
 
@@ -1195,6 +1311,16 @@ impl App {
                 if *state == ElementState::Pressed {
                     Pointer::Down
                 } else {
+                    // One that came up since the press: the click ends without running.
+                    if self.egui_under_pointer() {
+                        self.hud_click = false;
+                        if let Some(hud) = &mut self.content_hud {
+                            hud.cover_click();
+                        }
+                        if let Some(huds) = &mut self.plugin_huds {
+                            huds.cover_click();
+                        }
+                    }
                     Pointer::Up
                 }
             }
@@ -1252,8 +1378,12 @@ impl App {
             }
         }
         // A click on the HUD is one on the game area too: it gives the game the keyboard.
-        if taken && kind == Pointer::Up {
-            self.set_game_input(true);
+        match kind {
+            Pointer::Down => self.hud_click = taken,
+            Pointer::Up if std::mem::take(&mut self.hud_click) && taken && !beside => {
+                self.set_game_input(true);
+            }
+            _ => {}
         }
         taken
     }
@@ -1279,7 +1409,7 @@ impl App {
         let px = |v: f32| (v * points).round().max(0.0) as u32;
         let [x, y] = [px(game.rect.min.x), px(game.rect.min.y)];
         let size = [px(game.rect.max.x) - x, px(game.rect.max.y) - y].map(|v| v.max(1));
-        let shrink = editor::game::hud_scale(game.rect.size(), self.ctx.screen_rect().size());
+        let shrink = editor::game::hud_scale(game.rect.size(), self.screen().size());
         Some(HudPlace {
             area: Some([x, y, size[0], size[1]]),
             size,
@@ -1290,6 +1420,11 @@ impl App {
     /// Whether keys go to the game's interface: in the Game tab only while the game has them.
     fn hud_keys(&self) -> bool {
         self.hud_place.is_some() && (self.game_input || !self.play_in_tab())
+    }
+
+    /// Whether Tab goes through the HUDs' controls: in a Play window it is the console's.
+    fn hud_tab(&self) -> bool {
+        self.ui.player || self.play_in_tab()
     }
 
     fn hud_view(&self) -> crate::plugin_hud::HudView {
@@ -1319,9 +1454,12 @@ impl App {
         let Some(huds) = &mut self.plugin_huds else {
             return false;
         };
-        if down && covered {
-            huds.disown(button);
-            return false;
+        if covered {
+            if down {
+                huds.disown(button);
+                return false;
+            }
+            huds.cover_area(button);
         }
         huds.button(button, down, x, y)
     }
@@ -1331,6 +1469,7 @@ impl App {
     fn prepare_plugin_huds(&mut self, width: u32, height: u32, scale: f32) -> Result<()> {
         let view = self.hud_view();
         self.hud_place = self.hud_place_in([width, height], scale);
+        self.hud_click &= self.hud_place.is_some();
         let Some(huds) = &mut self.plugin_huds else {
             return Ok(());
         };
@@ -1392,23 +1531,41 @@ impl App {
         None
     }
 
-    /// What the plugins' HUDs do this frame, laid out as it will show them: a 3D view they make
-    /// room for is right in the same frame.
-    fn plugin_hud_frame(&mut self, scale: f32, dt: f32) -> Vec<Action> {
-        let Some(config) = self.renderer.as_ref().map(|r| &r.config) else {
-            return Vec::new();
-        };
-        let place = self.hud_place_in([config.width, config.height], scale);
+    /// Lays the plugins' HUDs out as this frame will show them. `false`: they do nothing in it.
+    fn lay_out_plugin_huds(&mut self, size: [u32; 2], scale: f32) -> bool {
+        let place = self.hud_place_in(size, scale);
         let view = self.hud_view();
-        let (Some(huds), Some(HudPlace { size, scale, .. })) = (&mut self.plugin_huds, place)
+        let (Some(huds), Some(HudPlace { area, size, scale })) = (&mut self.plugin_huds, place)
         else {
-            return Vec::new();
+            return false;
         };
-        // An error comes up again when the frame is drawn, which then goes on with egui's HUDs.
-        match huds.lay_out(&self.runtime, view, size, scale) {
-            Ok(()) => huds.frame(&self.runtime, view, dt),
-            Err(_) => Vec::new(),
+        huds.area = area;
+        // An error comes up again when the frame is drawn, which then goes on without them.
+        huds.lay_out(&self.runtime, view, size, scale).is_ok()
+    }
+
+    /// What the pointer did on the areas of the plugins' HUDs since the last frame. A modal page
+    /// that the content HUD's action just opened covers them.
+    fn plugin_area_frame(&mut self, size: [u32; 2], scale: f32) -> Vec<Action> {
+        if !(self.plugin_huds.as_ref()).is_some_and(|huds| huds.has_area_events())
+            || self.prepare_content_hud(size[0], size[1], scale).is_err()
+            || !self.lay_out_plugin_huds(size, scale)
+        {
+            return Vec::new();
         }
+        let huds = self.plugin_huds.as_mut();
+        huds.map_or(Vec::new(), |huds| huds.area_actions(&self.runtime))
+    }
+
+    /// What the plugins' HUDs do by themselves this frame, asked once everything else has run: a
+    /// 3D view they make room for is right in the same frame.
+    fn plugin_hud_frame(&mut self, size: [u32; 2], scale: f32, dt: f32) -> Vec<Action> {
+        if !self.lay_out_plugin_huds(size, scale) {
+            return Vec::new();
+        }
+        let view = self.hud_view();
+        let huds = self.plugin_huds.as_mut();
+        huds.map_or(Vec::new(), |huds| huds.frame(&self.runtime, view, dt))
     }
 
     /// The plugins' HUDs cannot be drawn: the generic bar takes their place from now on.
@@ -1466,7 +1623,7 @@ impl App {
     /// A key for the content HUD: while a modal page is open, the arrow keys and Tab move the
     /// focus among its buttons and Enter / Space run the focused one (`bound_ui::draw`, which
     /// takes these keys without modifiers). Without one, Tab first gives the HUD the focus and
-    /// Escape takes it back; in development Play Tab is the console's. The game still sees the
+    /// Escape takes it back; in a development Play window Tab is the console's. The game still sees the
     /// key, as with egui. `true`: the HUD used it, and egui may not (one key would run a button
     /// of each). `synthetic` presses (a key already down when the window gets the focus) are
     /// nobody's, as in egui. A `repeat` moves the focus but runs nothing: actions run one per
@@ -1477,6 +1634,7 @@ impl App {
         if self.ui.console || synthetic || !self.hud_keys() {
             return false;
         }
+        let tab = self.hud_tab();
         let Some(hud) = &mut self.content_hud else {
             return false;
         };
@@ -1485,8 +1643,8 @@ impl App {
         let modified = held.control_key() || held.alt_key() || held.super_key();
         let nav = match key {
             _ if modified => return false,
-            KeyCode::Tab if self.ui.player && shift => Nav::BackTab,
-            KeyCode::Tab if self.ui.player => Nav::Tab,
+            KeyCode::Tab if tab && shift => Nav::BackTab,
+            KeyCode::Tab if tab => Nav::Tab,
             KeyCode::Escape => {
                 hud.blur();
                 return false;
@@ -1508,18 +1666,20 @@ impl App {
         used
     }
 
-    /// A key the content HUD did not use, for the plugins' HUDs: in the shipped player Tab moves
-    /// the focus through their buttons and Enter / Space run the focused one, as in egui. Under
+    /// A key the content HUD did not use, for the plugins' HUDs: in the shipped player and
+    /// the editor's Game tab Tab moves the focus through their buttons and Enter / Space run the focused one, as in egui. Under
     /// a modal page they get none. `true` and `repeat` as in [`Self::content_hud_key`].
     fn plugin_hud_key(&mut self, key: KeyCode, synthetic: bool, repeat: bool) -> bool {
         use crate::content_hud::Nav;
-        let covered = !self.hud_keys() || self.content_hud.as_ref().is_some_and(|hud| hud.modal());
+        let covered = !self.hud_keys()
+            || !self.hud_tab()
+            || self.content_hud.as_ref().is_some_and(|hud| hud.modal());
         let Some(huds) = &mut self.plugin_huds else {
             return false;
         };
         let held = self.modifiers;
         let modified = held.control_key() || held.alt_key() || held.super_key();
-        if self.ui.console || !self.ui.player || synthetic || modified || covered {
+        if self.ui.console || synthetic || modified || covered {
             return false;
         }
         let nav = match key {
@@ -1716,6 +1876,7 @@ impl App {
     /// (its hit areas must match what the next frame shows), focus loss cancels a taken press,
     /// and the cursor leaving ends hover.
     fn ui_host_window(&mut self, event: &WindowEvent) {
+        self.hud_click &= !matches!(event, WindowEvent::Focused(false));
         // The cursor can leave and come back with the button held: a slider goes on (egui's do).
         if let Some(hud) = &mut self.content_hud {
             if matches!(event, WindowEvent::Focused(false)) {
@@ -2519,7 +2680,7 @@ impl App {
         };
         if self.play_in_tab() {
             let game = &self.editor.as_ref().unwrap().game;
-            let scale = editor::game::hud_scale(game.rect.size(), self.ctx.screen_rect().size());
+            let scale = editor::game::hud_scale(game.rect.size(), self.screen().size());
             game.camera.is_none()
                 && game.rect.contains(pos)
                 && !over_overlay(&self.ctx, pos)
@@ -2878,7 +3039,7 @@ impl App {
                 if !rect.is_positive() || editor.game.camera.is_some() {
                     return;
                 }
-                let screen = self.ctx.screen_rect();
+                let screen = self.screen();
                 let x = screen.min.x + cursor[0] * screen.width();
                 let y = screen.min.y + cursor[1] * screen.height();
                 cursor = [
@@ -4495,6 +4656,10 @@ impl App {
         self.pad_menu_input(&mut raw);
         let ctx = self.ctx.clone();
         let chrome = self.chrome();
+        if let Some(window) = raw.screen_rect {
+            self.screen = window;
+            raw.screen_rect = Some(self.prepare_bars(window));
+        }
         let in_tab = self.play_in_tab();
         // Play in the Game tab: the game's interface gets its own copy of this frame's input.
         let game_raw = in_tab.then(|| raw.clone());
@@ -4531,7 +4696,7 @@ impl App {
         let mut step = false;
         // Play Maximized: the debug overlay over the whole window.
         let overlay = if !chrome && self.editor.as_ref().is_some_and(|e| e.overlay) {
-            let screen = self.ctx.screen_rect();
+            let screen = self.screen();
             self.behavior_overlay([screen.min.x, screen.min.y, screen.width(), screen.height()])
         } else {
             BehaviorOverlay::default()
@@ -4606,8 +4771,7 @@ impl App {
                 self.game_pointer = pointer;
                 let mut input = game_raw_input(game_raw, rect, pointer, self.game_input, left);
                 // The HUD keeps Play Maximized's layout, scaled into the game area.
-                let scale =
-                    crate::editor::game::hud_scale(rect.size(), self.ctx.screen_rect().size());
+                let scale = crate::editor::game::hud_scale(rect.size(), self.screen().size());
                 crate::editor::game::scale_game_input(
                     &mut input,
                     scale,
@@ -4676,14 +4840,22 @@ impl App {
             }
         }
         let mut actions = std::collections::VecDeque::from(actions);
-        let mut asked = false;
+        let mut asked = 0;
         loop {
             let Some(action) = actions.pop_front() else {
-                // Last, on what the actions above left: what the HUDs do by themselves.
-                if std::mem::replace(&mut asked, true) {
+                // Each on what the actions before it left: what the pointer did on the HUDs'
+                // areas, then what the HUDs do by themselves.
+                let config = self.renderer.as_ref().map(|r| &r.config);
+                let Some(size) = config.map(|c| [c.width, c.height]).filter(|_| asked < 2) else {
                     break;
-                }
-                actions.extend(self.plugin_hud_frame(window.scale_factor() as f32, elapsed));
+                };
+                let scale = window.scale_factor() as f32;
+                actions.extend(if asked == 0 {
+                    self.plugin_area_frame(size, scale)
+                } else {
+                    self.plugin_hud_frame(size, scale, elapsed)
+                });
+                asked += 1;
                 continue;
             };
             match action {
@@ -4916,11 +5088,12 @@ impl App {
         }
         .map(std::path::Path::to_path_buf);
         phases.mark("actions_history_audio");
+        let screen = self.screen();
         let frame = if self.chrome() {
             self.editor
                 .as_ref()
                 .unwrap()
-                .render_frame(&mut self.runtime, ctx.screen_rect())
+                .render_frame(&mut self.runtime, screen)
         } else {
             self.runtime.render_frame()
         };
@@ -5022,13 +5195,18 @@ impl App {
                 .as_mut()
                 .map(|huds| (huds, hud_scale, f64::from(elapsed) * 1000.0)),
             self.content_hud.as_mut().map(|hud| (hud, hud_scale)),
-            self.ui_host.as_mut().map(|host| {
-                (
+            match (&mut self.ui_host, &mut self.bars) {
+                (Some(host), _) => Some(crate::render::Overlay::Readout(
                     host,
                     window.scale_factor() as f32,
                     f64::from(elapsed) * 1000.0,
-                )
-            }),
+                )),
+                (None, Some(bars)) => Some(crate::render::Overlay::Bars(
+                    bars,
+                    f64::from(elapsed) * 1000.0,
+                )),
+                (None, None) => None,
+            },
             capture_path.as_deref(),
         )?;
         self.renderer.as_mut().unwrap().grab |= held_grab;
@@ -5049,6 +5227,10 @@ impl App {
         }
         if let Some(error) = self.plugin_huds.as_mut().and_then(|h| h.take_failure()) {
             self.drop_plugin_huds(&error);
+            retake |= capturing;
+        }
+        if let Some(error) = self.bars.as_mut().and_then(|bars| bars.take_failure()) {
+            self.drop_bars(&error);
             retake |= capturing;
         }
         if retake {
@@ -5257,6 +5439,10 @@ impl ApplicationHandler for App {
             if crate::ui_host::UiHost::draws_on(renderer.config.format) {
                 let hud = crate::content_hud::ContentHud::new();
                 self.plugin_huds = Some(crate::plugin_hud::PluginHuds::with_fonts(hud.fonts()));
+                if self.editor.is_some() {
+                    let scale = window.scale_factor() as f32;
+                    self.bars = Some(editor::bars::Bars::new(hud.fonts(), scale)?);
+                }
                 self.content_hud = Some(hud);
                 self.ui.content_hud = true;
                 self.ui.plugin_hud = true;
@@ -5274,6 +5460,36 @@ impl ApplicationHandler for App {
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         self.ui_host_window(&event);
+        let route = self.bars_event(&event);
+        if route != editor::bars::Route::Pass {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+        let taken = route == editor::bars::Route::Take;
+        if let WindowEvent::CursorMoved { device_id, .. } = &event {
+            // Under an open menu nothing is hovered.
+            if taken && !std::mem::replace(&mut self.bars_cursor.1, taken) {
+                let left = WindowEvent::CursorLeft {
+                    device_id: *device_id,
+                };
+                self.ui_host_window(&left);
+                if let (Some(egui), Some(window)) = (&mut self.egui_state, &self.window) {
+                    let _ = egui.on_window_event(window, &left);
+                }
+            }
+            self.bars_cursor.1 = taken;
+        }
+        if taken {
+            if let WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } = &event
+            {
+                self.yield_press_to_others();
+            }
+            return;
+        }
         if self.ui_host_pointer(&event) {
             if let Some(window) = &self.window {
                 window.request_redraw();
@@ -5300,7 +5516,13 @@ impl ApplicationHandler for App {
             },
             _ => false,
         };
-        let consumed = if hud_took {
+        let consumed = if route == editor::bars::Route::Share {
+            // egui draws nothing under the bars: a press there ends an edit or closes a pop-up.
+            if let (Some(egui), Some(window)) = (&mut self.egui_state, &self.window) {
+                let _ = egui.on_window_event(window, &event);
+            }
+            true
+        } else if hud_took {
             true
         } else if let (Some(egui), Some(window)) = (&mut self.egui_state, &self.window) {
             egui.on_window_event(window, &event).consumed
@@ -5773,8 +5995,41 @@ mod tests {
         assert!(app.game_input, "the click gives the game the keyboard");
         assert!(app.take_plugin_action([1280, 720], 1.0).is_some());
         assert!(app.hud_keys());
+        // With the keyboard, Tab and Enter run the buttons as in the shipped player.
+        assert!(app.plugin_hud_key(KeyCode::Tab, false, false));
+        assert!(app.plugin_hud_key(KeyCode::Enter, false, false));
+        assert!(app.take_plugin_action([1280, 720], 1.0).is_some());
         app.set_game_input(false);
         assert!(!app.hud_keys(), "the keys are the editor's");
+        assert!(!app.plugin_hud_key(KeyCode::Tab, false, false));
+
+        // Focus lost with a press held, or an editor pop-up that came up over it: the release
+        // is the HUD's, runs nothing, and the keyboard stays the editor's.
+        assert!(button(&mut app, on, ElementState::Pressed));
+        app.ui_host_window(&WindowEvent::Focused(false));
+        assert!(button(&mut app, on, ElementState::Released));
+        assert!(!app.game_input && app.plugin_actions.is_empty());
+        assert!(button(&mut app, on, ElementState::Pressed));
+        let popup = |app: &App, open: bool| {
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let _ = app.ctx.run(input, |ctx| {
+                    if open {
+                        let area = egui::Area::new("palette".into()).fixed_pos([300.0, 120.0]);
+                        area.show(ctx, |ui| ui.allocate_space(egui::vec2(640.0, 360.0)));
+                    }
+                });
+            }
+        };
+        popup(&app, true);
+        assert!(app.egui_under_pointer());
+        assert!(button(&mut app, on, ElementState::Released));
+        assert!(!app.game_input && app.plugin_actions.is_empty());
+        popup(&app, false);
+        assert!(!app.egui_under_pointer());
 
         // The tab goes into the background with a press held: its release runs nothing.
         assert!(button(&mut app, on, ElementState::Pressed));
@@ -6279,6 +6534,32 @@ mod tests {
         assert!(right(&mut app, ElementState::Released));
         let click = AreaInput::Click(crate::plugin_hud::AreaButton::Secondary);
         assert_eq!(given(&mut app), [click]);
+        // A modal page that the content HUD opens before the frame covers what waits.
+        let left = |app: &mut App| {
+            for state in [ElementState::Pressed, ElementState::Released] {
+                assert!(app.ui_host_pointer(&WindowEvent::MouseInput {
+                    device_id: winit::event::DeviceId::dummy(),
+                    state,
+                    button: MouseButton::Left,
+                }));
+            }
+        };
+        left(&mut app);
+        assert_eq!(app.plugin_area_frame([1280, 720], 1.0).len(), 1);
+        assert!(app.plugin_area_frame([1280, 720], 1.0).is_empty(), "once");
+        left(&mut app);
+        assert!(app.plugin_huds.as_ref().unwrap().has_area_events());
+        let own = app.content_hud.take();
+        let mut town = play_app("axiom-town");
+        let open = axiom_core::gameplay::RuntimeCommand::Open {
+            page: "pause".into(),
+        };
+        town.runtime.command(&open).unwrap();
+        town.prepare_content_hud(1280, 720, 1.0).unwrap();
+        app.content_hud = town.content_hud.take();
+        app.cover_plugin_huds();
+        assert!(app.plugin_area_frame([1280, 720], 1.0).is_empty());
+        app.content_hud = own;
         // The game takes the pointer, or the window loses the focus, in between: the release
         // does nothing and is still the HUD's.
         assert!(right(&mut app, ElementState::Pressed));

@@ -452,3 +452,15 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
   - 外掛 HUD 畫不出來時改畫通用的開始／暫停列(之前退回 egui 版 HUD)。
   - `tests/effects.rs` 三個操作 egui HUD 的測試移除,它們的保證改由 `plugin_hud.rs` 的測試負責:拖曳總覽地圖只平移、不進展台;拖著滑桿時來了新修訂就取消拖曳,不送出編輯(egui 版是送出後被 `expected_rev` 擋下)。
 - 新缺口:G-64(自動寬度的 `Text` 折行,必要)、G-65、G-66。
+- **M4 第 3 步:選單列、工具列、狀態列改由 Axiom UI 畫**(完成,2026-12-24)。`editor/bars.rs` 的 `Bars`:一個 session,畫在每幀最後、編輯器的 egui 之上。
+  - egui 的畫面範圍縮成三條之間的空間(`Bars::middle`),所以 egui 的視窗與彈出層不會跑到它們底下;三條自己的選單可以開在面板之上。
+  - 滑鼠分流(`bars::Route`):在列上時 egui 也看得到事件(按下會結束欄位編輯、關閉彈出層,和以前一樣);在開著的選單上時,底下什麼都收不到。Esc、失去焦點、按在面板上、Play Maximized 都會關閉選單。
+  - 按鈕與選單給出 `BarRun`,在編輯器下一幀的最後執行,欄位的編輯先送出。
+  - 長選單分成子選單(G-78):Object 的「Create」「Physics and Navigation」「Tween」「Behavior and Graphs」,View 的「Direction」「Camera Bookmarks」,World 的「World Structure」「UI …」,Window 的「Authoring Panels」「UI Editor」「Console, Trace and Profiler」「Layouts」。
+  - 沒選的做法:三條各一個 session(多兩次繪製與命中判定);讓 egui 保留整個視窗、只把上下留白(egui 的彈出層會畫到列的底下)。
+  - 量測(debug,1920×1080,200 次,`measure_bars_frame_cost`,中位數／p95):沒有變化時 `prepare` 0.032／0.038 ms;即時數字(最多每 0.1 秒更新一次)1.86／2.28 ms;連同送 GPU 0.13／0.21 ms 與 3.00／3.57 ms。
+  - 與 egui 版不同:沒有標誌(G-80)、下拉按鈕沒有箭頭(G-81)、停用的選單項目不顯示原因(G-77)、狀態列沒有分隔線。對照圖 `barsnew2.png`/`barsold.png`。
+- **Codex 第 16 輪**(`05f3a59..37f52c4`,0 P0、6 P1、1 P2):6 條 P1 全修。
+  - 按住 HUD 時失去焦點,放開不再把鍵盤交給遊戲;Game 分頁拿到鍵盤後,Tab 與 Enter 可以操作 HUD 的按鈕(內容 HUD 也是);按住時上面出現編輯器的彈出視窗,放開不再算點擊(滑桿仍保留拖到的值);Game 分頁位置改變時取消進行中的拖曳與排隊的事件;內容 HUD 同一幀打開 modal 時,排隊的小地圖命令作廢;點展台進入時,3D 視窗在同一幀讓出面板的位置。
+  - P2(停止 Play 時多一次 submit):不再適用。編輯器每幀都要畫三條列,本來就需要這次 submit。
+- **M4 的 dock:記錄並跳過**(2026-12-24)。Axiom UI 的 `Dock` 沒有浮動視窗(G-82),分頁不能有標題與圖示、放不下的到不了(G-83);換過去會少掉現有功能。`egui_dock` 留到這兩項補上。後面的面板批次不受影響:每個面板畫在自己分頁的內容區,與 Game 分頁的 HUD 相同。

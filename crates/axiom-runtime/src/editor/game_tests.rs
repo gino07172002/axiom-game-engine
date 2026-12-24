@@ -362,7 +362,8 @@ fn play_keeps_the_editor_routes_input_on_capture_and_esc_releases() {
     let out = h.frame(vec![]).1;
     assert!(drawn(&out, "Inspector") && drawn(&out, "Hierarchy"));
     // The top bar Play group: Stop is an icon button.
-    assert!(h.editor.rects.contains_key("play:play.stop"));
+    let bars = super::bars::drive::Driver::new(&h.editor);
+    assert!(bars.shown("stop") && bars.shown("pause") && !bars.shown("resume"));
     assert!(h.editor.command_blocked("play.stop").is_none());
     assert!(drawn(&out, "click game for input"));
     // Click in the game area: the host is asked to give the game the input.
@@ -581,7 +582,7 @@ fn camera_preview_composes_one_view_only_while_shown() {
         .any(|(r, f)| *f == surface && r.contains(h.editor.camera_preview.rect.center())));
     // Partly scrolled / clipped out of the Inspector: no preview (it would be squashed).
     let tall = h.screen;
-    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 330.0));
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 232.0));
     h.settle();
     assert_eq!(h.editor.camera_preview.rect, Rect::NOTHING);
     h.screen = tall;

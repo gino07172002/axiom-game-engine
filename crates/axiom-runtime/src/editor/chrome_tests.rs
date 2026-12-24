@@ -1,10 +1,10 @@
 //! M-UI chrome driven by real egui input: the top bar, the Hierarchy toolbar, card menus and
 //! the status bar run the same registry commands (and produce the same writes) as the menus,
 //! the palette and `editor_view {command}`.
-use super::{Action, Editor};
+use super::{bars::drive::Driver, Action, Editor};
 use crate::world::WorldRuntime;
 use axiom_core::{Request, Store, World};
-use egui::{epaint::Shape, vec2, Event, Modifiers, PointerButton, Pos2, Rect};
+use egui::{vec2, Event, Modifiers, PointerButton, Pos2, Rect};
 
 fn lab() -> World {
     serde_json::from_str(include_str!("../../../../content/editor-lab/world.json")).unwrap()
@@ -69,17 +69,6 @@ impl Harness {
     }
 }
 
-fn drawn(out: &egui::FullOutput, needle: &str) -> bool {
-    fn find(shape: &Shape, needle: &str) -> bool {
-        match shape {
-            Shape::Text(t) => t.galley.text().contains(needle),
-            Shape::Vec(list) => list.iter().any(|s| find(s, needle)),
-            _ => false,
-        }
-    }
-    out.shapes.iter().any(|c| find(&c.shape, needle))
-}
-
 /// The edits of the single write in `actions`.
 fn edits(actions: &[Action]) -> String {
     match actions {
@@ -93,24 +82,28 @@ fn edits(actions: &[Action]) -> String {
 
 #[test]
 fn top_bar_runs_the_play_and_undo_commands() {
-    let mut h = Harness::new();
-    let out = h.frame();
+    let editor = &mut Harness::new().editor;
+    let mut d = Driver::new(editor);
     // Edit mode: no stray "Maximized" toggle; Run is the registry's play.start.
-    assert!(!drawn(&out, "Maximized"));
-    assert!(drawn(&out, "Run") && drawn(&out, "REV 1") && drawn(&out, "Agent API"));
-    assert!(matches!(h.click("play:start").as_slice(), [Action::Play]));
+    assert!(!d.shown("chip"));
+    assert!(d.text("Run").is_some() && d.text("REV 1").is_some());
+    assert!(d.text("Agent API  off").is_some());
+    assert!(matches!(d.click(editor, "play").as_slice(), [Action::Play]));
     // The target drop-down flips the Play Maximized preference (play.maximize) and then shows
-    // it next to Run.
-    assert!(h.pick("play:target", "play:maximized:true").is_empty());
-    assert!(h.editor.prefs.play_maximized);
-    assert!(drawn(&h.frame(), "Maximized"));
+    // it next to Run; picking it again changes nothing.
+    let maximized = "Play Maximized (whole window)";
+    for _ in 0..2 {
+        assert!(d.pick(editor, d.place("target"), maximized).is_empty());
+        assert!(editor.prefs.play_maximized);
+        assert!(d.text("Maximized").is_some());
+    }
     // Pause / Step / Stop are disabled outside Play (their commands say why).
-    assert!(h.editor.command_blocked("play.stop").is_some());
-    assert!(h.click("play:play.stop").is_empty());
+    assert!(editor.command_blocked("play.stop").is_some());
+    assert!(d.click(editor, "stop").is_empty());
     // Undo after a write: the icon sends the same restore as Edit > Undo.
-    h.editor.undo.push(1);
-    h.frame();
-    let undo = h.click("top:edit.undo");
+    assert!(d.click(editor, "undo").is_empty());
+    editor.undo.push(1);
+    let undo = d.click(editor, "undo");
     assert!(matches!(
         undo.as_slice(),
         [Action::Restore {
@@ -119,10 +112,20 @@ fn top_bar_runs_the_play_and_undo_commands() {
         }]
     ));
     // Gear = Preferences; Agent API = the AI / Protocol tab.
-    h.click("top:edit.preferences");
-    assert!(h.editor.show_prefs);
-    h.click("top:agent");
-    assert!(h.editor.dock_shows(super::Dock::Agent));
+    d.click(editor, "preferences");
+    assert!(editor.show_prefs);
+    d.click(editor, "agent");
+    assert!(editor.dock_shows(super::Dock::Agent));
+}
+
+#[test]
+fn a_click_on_the_bars_runs_at_the_end_of_the_next_frame() {
+    let mut h = Harness::new();
+    h.frame();
+    let run = super::bars::BarRun::Command("play.start", None);
+    h.editor.bar_runs.push(run);
+    assert!(matches!(h.run(vec![]).0.as_slice(), [Action::Play]));
+    assert!(h.run(vec![]).0.is_empty(), "once");
 }
 
 #[test]
@@ -187,23 +190,30 @@ fn status_bar_shows_the_render_counters_and_switches_mode() {
         local_lights_dropped: 0,
     };
     h.editor.gpu_alloc = Some(256 * 1024 * 1024);
-    let out = h.frame();
-    assert!(drawn(&out, "Draw 7 + 3 UI"));
-    assert!(drawn(&out, "Tris 1,234,567"));
-    assert!(drawn(&out, "GPU alloc 256 MiB"));
-    assert!(drawn(&out, "Entities 6"));
-    h.editor.gpu_alloc = None;
-    assert!(drawn(&h.frame(), "VRAM –"));
-    h.editor.vram = Some(crate::vram::VramReading::Bytes {
+    let editor = &mut h.editor;
+    let mut d = Driver::new(editor);
+    for text in [
+        "Draw 7 + 3 UI",
+        "Tris 1,234,567",
+        "GPU alloc 256 MiB",
+        "Entities 6",
+    ] {
+        assert!(d.text(text).is_some(), "{text}");
+    }
+    editor.gpu_alloc = None;
+    d.frame(editor);
+    assert!(d.text("VRAM –").is_some());
+    editor.vram = Some(crate::vram::VramReading::Bytes {
         local: 300 << 20,
         shared: 0,
         budget: 2 << 30,
     });
-    assert!(drawn(&h.frame(), "VRAM 300 MiB"));
+    d.frame(editor);
+    assert!(d.text("VRAM 300 MiB").is_some());
     // Play Mode = play.start; while editing, Edit Mode does nothing.
-    assert!(h.click("status:play.stop").is_empty());
+    assert!(d.click(editor, "edit_mode").is_empty());
     assert!(matches!(
-        h.click("status:play.start").as_slice(),
+        d.click(editor, "play_mode").as_slice(),
         [Action::Play]
     ));
 }

@@ -7,12 +7,9 @@ use axiom_core::{
 use egui::{Color32, Frame, Layout, Margin, RichText, ScrollArea, Ui};
 use serde_json::{json, Value};
 
+use super::theme::BACKDROP;
 pub(super) use super::theme::{ACCENT, MUTED, SURFACE, WARNING};
-use super::theme::{BACKDROP, HEADER};
 
-pub(super) fn panel(color: Color32, padding: i8) -> Frame {
-    Frame::new().fill(color).inner_margin(Margin::same(padding))
-}
 pub(super) fn caption(ui: &mut Ui, text: impl Into<String>) {
     ui.label(RichText::new(text.into()).size(11.0).color(MUTED));
 }
@@ -130,26 +127,6 @@ impl Editor {
         self.rects.clear();
         self.tuning.begin_frame();
         self.chrome_setup(ctx);
-        egui::TopBottomPanel::top("editor_menu")
-            .frame(panel(BACKDROP, 3))
-            .show_separator_line(false)
-            .show(ctx, |ui| self.menu_row(ui, &mut actions));
-        egui::TopBottomPanel::top("editor_toolbar")
-            .frame(
-                Frame::new()
-                    .fill(HEADER)
-                    .inner_margin(Margin::symmetric(8, 5)),
-            )
-            .show_separator_line(false)
-            .show(ctx, |ui| self.top_bar(ui, &mut actions));
-        egui::TopBottomPanel::bottom("editor_status")
-            .frame(
-                Frame::new()
-                    .fill(HEADER)
-                    .inner_margin(Margin::symmetric(8, 3)),
-            )
-            .show_separator_line(false)
-            .show(ctx, |ui| self.status_bar(ui, &mut actions));
         // Play preview: the timeline playhead follows the runtime.
         self.tween_ui.live = if self.previewing {
             self.selected
@@ -266,6 +243,9 @@ impl Editor {
         actions.extend(self.ghost_request());
         self.take_reveal(ctx, &mut actions);
         self.command_windows(ctx, &mut actions);
+        for run in std::mem::take(&mut self.bar_runs) {
+            self.run_bar(run, &mut actions);
+        }
         // Not while a button is held (dragging a separator or a window would write the
         // preferences file every frame); the change is saved on release.
         if !ctx.input(|i| i.pointer.any_down()) {
