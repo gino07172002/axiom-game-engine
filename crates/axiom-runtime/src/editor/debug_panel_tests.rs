@@ -1,4 +1,5 @@
-//! The Event Trace as an Axiom UI panel (plan M9): input through egui, the rows and the picture.
+//! The Event Trace and the Profiler as Axiom UI panels (plan M9): input through egui, the rows
+//! and the pictures.
 use super::panel_tests::{colored, picture, Harness};
 use crate::world::ActionMap;
 use egui::{pos2, Event, Key, Modifiers};
@@ -139,4 +140,139 @@ fn the_trace_is_drawn_in_its_colours() {
         colored(&h, &pixels, row, super::theme::ACCENT) > 8,
         "its object"
     );
+}
+
+fn measured(h: &mut Harness) {
+    use crate::gpu_timing::{GpuFrame, Section};
+    h.runtime.set_system_profiling(true);
+    h.runtime.step(&ActionMap::default());
+    let profiler = &mut h.editor.debug.profiler;
+    profiler.take_systems(&mut h.runtime);
+    profiler.gpu_timing = Some(Ok(()));
+    profiler.gpu_dropped = 3;
+    for i in 0..150 {
+        let slow = if i % 40 == 0 { 15.0 } else { 0.0 };
+        let phases = [
+            ("simulate", 1.5),
+            ("extract", 2.0),
+            ("render_present", 6.0 + slow),
+            ("render_present_acquire_wait", 3.0),
+        ];
+        profiler.push_frame(&phases, 9.5 + slow + f64::from(i % 7) * 0.3, 2);
+        let mut frame = GpuFrame::default();
+        for s in Section::ALL {
+            frame.ms[s as usize] = 0.2 + s as usize as f32 * 0.3;
+            frame.total += frame.ms[s as usize];
+        }
+        profiler.push_gpu(&frame);
+    }
+}
+
+/// The values of the panel's body are drawn: the text of its commands is not reachable from
+/// here, their colours are.
+#[test]
+fn the_profiler_draws_its_graph_and_tables() {
+    use super::theme::{ACCENT, ERROR, SUCCESS};
+    for (tab, alone) in [("profiler", false), ("profiler-tall", true)] {
+        let mut h = Harness::played("window.profiler");
+        measured(&mut h);
+        if alone {
+            h.alone("profiler");
+        }
+        let Some((pixels, draws)) = picture(&mut h, tab) else {
+            return;
+        };
+        assert_eq!(draws[3], 0, "nothing measured since: {draws:?}");
+        let graph = h.editor.rects["profiler:graph"];
+        // The bars are 80% of the colour over the field.
+        let over = |c: egui::Color32| {
+            let f = super::theme::FIELD;
+            let mix = |c: u8, f: u8| ((u32::from(c) * 8 + u32::from(f) * 2) / 10) as u8;
+            egui::Color32::from_rgb(mix(c.r(), f.r()), mix(c.g(), f.g()), mix(c.b(), f.b()))
+        };
+        let (slow, fine) = (
+            colored(&h, &pixels, graph, over(ERROR)),
+            colored(&h, &pixels, graph, over(SUCCESS)),
+        );
+        assert!(slow > 40 && fine > slow, "{tab}: {slow} slow, {fine} fine");
+        let total = h.editor.rects["profiler:gpu:frame"];
+        assert!(colored(&h, &pixels, total, ACCENT) > 8, "{tab}");
+    }
+}
+
+#[test]
+fn the_profiler_runs_its_commands_and_is_drawn_only_for_new_numbers() {
+    let mut h = Harness::played("window.profiler");
+    measured(&mut h);
+    h.frame();
+    let tip = |h: &mut Harness, at| {
+        h.run(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+        h.run(vec![Event::PointerMoved(at)]);
+        for _ in 0..60 {
+            h.frame();
+        }
+        h.editor.panels.tooltip("profiler").unwrap_or_default()
+    };
+    // What each part means.
+    for (key, start) in [
+        ("profiler:pause", "Pause (profiler.pause)"),
+        ("profiler:reset", "Reset (profiler.reset)"),
+        ("profiler:frames", "Main-thread wall time"),
+        ("profiler:build", "Debug builds are several times slower"),
+        ("profiler:graph", "CPU ms per frame, last 240 frames"),
+        (
+            "profiler:gpu",
+            "Timestamp queries: 150 frames measured, 3 not",
+        ),
+    ] {
+        let at = h.at(key);
+        let shown = tip(&mut h, at);
+        assert!(shown.starts_with(start), "{key}: {shown}");
+    }
+    h.run(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+    h.frame();
+    h.editor.panels.mark_drawn();
+    for _ in 0..30 {
+        h.frame();
+    }
+    assert!(!h.editor.panels.stale("profiler"));
+    h.editor
+        .debug
+        .profiler
+        .push_frame(&[("simulate", 1.0)], 2.0, 1);
+    h.frame();
+    assert!(h.editor.panels.stale("profiler"));
+    h.click(h.at("profiler:pause"));
+    assert!(h.editor.debug.profiler.paused);
+    let at = h.at("profiler:pause");
+    assert_eq!(tip(&mut h, at), "Resume (profiler.pause)");
+    h.click(h.at("profiler:reset"));
+    assert_eq!(
+        (h.editor.debug.profiler.len, h.editor.debug.profiler.gpu_len),
+        (0, 0)
+    );
+    // Without a GPU table there is none to point at.
+    h.editor.debug.profiler.gpu_timing = None;
+    h.frame();
+    assert!(!h.editor.rects.contains_key("profiler:gpu"));
+}
+
+/// The body is longer than a short dock: the wheel scrolls it.
+#[test]
+fn the_profiler_body_scrolls() {
+    let mut h = Harness::played("window.profiler");
+    measured(&mut h);
+    h.frame();
+    h.frame();
+    let body = h.editor.rects["profiler:body"];
+    let end = |h: &mut Harness| {
+        let sheet = h.editor.panels.rect("profiler", "sheet").unwrap();
+        (sheet.height(), h.editor.panels.scrolled("profiler", "body"))
+    };
+    let (height, at) = end(&mut h);
+    assert!(height > body.height() && at == 0.0, "{height} {at}");
+    h.wheel(body.center(), -1000.0);
+    h.frame();
+    let (_, at) = end(&mut h);
+    assert!((at - (height - body.height())).abs() < 2.0, "{at}");
 }

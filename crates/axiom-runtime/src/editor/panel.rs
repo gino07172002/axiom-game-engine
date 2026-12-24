@@ -325,6 +325,12 @@ impl Panel {
         self.session.layout_rect(id).map_or(0.0, |r| r.h.max(0.0))
     }
 
+    /// The size the last layout gave the control `id`.
+    pub(crate) fn size(&self, id: &str) -> egui::Vec2 {
+        let size = |r: axiom_ui::Rect| egui::vec2(r.w.max(0.0), r.h.max(0.0));
+        self.session.layout_rect(id).map_or(egui::Vec2::ZERO, size)
+    }
+
     /// The host changed what a widget draws without changing a property of it.
     pub(crate) fn redraw(&mut self) {
         self.revision += 1;
@@ -566,7 +572,7 @@ impl Panel {
     }
 
     /// Brings the panel up to date and shows it. `write` writes the values; it is called again
-    /// if that changed the height of the widget `list`, whose rows depend on it.
+    /// if that changed the size of the widget `list`, whose content depends on it.
     pub(crate) fn end(
         &mut self,
         ui: &Ui,
@@ -581,11 +587,11 @@ impl Panel {
             return Ok(());
         }
         for _ in 0..3 {
-            let before = list.map(|id| self.height(id));
+            let before = list.map(|id| self.size(id));
             write(self);
             self.stale |= self.session.needs_redraw();
             self.session.resolve_display_list_ref(w, h, 0.0)?;
-            if list.map(|id| self.height(id)) == before {
+            if list.map(|id| self.size(id)) == before {
                 break;
             }
         }
@@ -718,6 +724,11 @@ impl Panels {
     }
     pub(super) fn tooltip(&self, name: &str) -> Option<String> {
         self.get(name).session.active_tooltip(1)
+    }
+    /// How far the `ScrollView` `id` of the panel is scrolled down.
+    pub(super) fn scrolled(&self, name: &str, id: &str) -> f32 {
+        let offset = self.get(name).session.scroll_offset(1, id);
+        offset.map_or(0.0, |(_, y)| y)
     }
     /// Times the rows of the panel were written.
     pub(super) fn fills(&self, name: &str) -> usize {

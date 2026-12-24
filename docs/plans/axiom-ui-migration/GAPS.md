@@ -30,6 +30,7 @@
 | F10 次要 | `Button` 右側可以再放一個圖示;量寬度時算進備援字型的字 | 下拉按鈕右邊有箭頭;文字含 `▾` 時不折行 | G-81 |
 | F11 次要 | 顯示清單部分改變時,沿用沒變的文字的整形結果(例如以「文字、字型、大小」快取) | 150 段文字整張下移 7 px,繪製端 CPU 時間明顯低於第一次畫 | G-87 |
 | F5 次要 | `Slider` 的讀數可以設小數位數或關掉 | 範圍 0.02–1 的滑桿顯示 `0.28`,或不顯示讀數 | G-74 |
+| A1 必要 | 提示框的文字自動折行(設最大寬度),並且畫得出 session 的範圍 | 停在有 300 字  的元件上,整段文字都看得到,不用自己斷行 | G-100、G-84 |
 | H1 次要 | `axiom_ui` 再匯出 `DisplayCmd` 欄位用到的型別(`NineSlice`、`NineSliceCenter`、`GlyphItem`) | 引擎拿掉對 `axiom-ui-core` 的直接依賴仍可編譯 | G-71 |
 
 ### 上游已加、引擎還沒接上的
@@ -134,3 +135,4 @@ B 組(`encode_to_view`、`prepare`、`hit_test`、`release_gpu_resources`、共�
 | G-85 | 不啟用 `desktop` 功能時,`UiSession` 沒有輸入法的組字接口:`on_ime_preedit`、`on_ime_commit`、`ime_cursor_area` 都只在 `impl StandaloneUiApp for UiSession` 裡(`axiom-ui/src/lib.rs`,讀碼) | M4b:Console 篩選欄打中文 | 卡(看不到正在組的字;候選字視窗只能放在整個欄位下方,不在游標處) | 跳過:確認後的字照常輸入,組字過程不顯示 | 待 Axiom UI |
 | G-86 | 有雙向綁定的 `Input` 編輯的是上次排版時的文字:兩次排版之間來了兩個輸入事件,第二個會蓋掉第一個 | M4b:Console 篩選欄在同一幀收到 `AGE ` 和 `2`,只剩 `2`(測試實測) | 錯(幀率低或打字快時掉字) | 引擎端在同一幀的兩個編輯事件之間多排版一次(`Panel::input`) | 已繞過,待 Axiom UI |
 | G-87 | 顯示清單只要有一處改變,繪製端就整張重建:每段文字重新整形、全部頂點重新上傳(`build_fast_batch`,讀碼) | M4b:1920×1080 的清單每幀捲動 7 px,約 50 列、150 段文字:引擎端排版 0.09 ms,加上繪製 2.4 ms(debug、依賴 opt-level 2,中位數,200 幀) | 小(只在內容改變的幀;不變時不重畫) | 不繞過 | 待 Axiom UI |
+| G-100 | 提示框不折行:寬度跟著最長的一行走,高度只算 `lines()`;長過 session 的部分被切掉 | M9 的 Profiler:說明量測範圍的提示有 300 到 600 字,egui 版會自動折行(讀碼:`pipeline.rs` 的提示框;實測:`target/panel-png/profiler.png` 的面板只有約 800×180) | 卡(要手動斷行;矮的分頁裡長提示仍會被切掉) | 這些說明在程式裡自己分行 | 部分繞過,待 Axiom UI |

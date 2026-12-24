@@ -99,7 +99,7 @@ impl Row {
 }
 
 /// The state Axiom UI takes the tooltip of a part of a widget from.
-const TIP: &str = "__hover_tooltip";
+pub(super) const TIP: &str = "__hover_tooltip";
 
 impl Rows {
     pub(crate) fn new(scale: f32) -> Self {
@@ -231,7 +231,7 @@ impl RowsWidget {
     }
 }
 
-fn color(c: Color32) -> Color {
+pub(super) fn color(c: Color32) -> Color {
     let [r, g, b, a] = c.to_srgba_unmultiplied();
     Color::rgba(r, g, b, a)
 }
@@ -252,7 +252,7 @@ fn block(rect: Rect, radius: f32, fill: Color32) -> DisplayCmd {
     }
 }
 
-fn family(mono: bool) -> &'static str {
+pub(super) fn family(mono: bool) -> &'static str {
     if mono {
         "monospace"
     } else {

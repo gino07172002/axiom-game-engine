@@ -61,6 +61,13 @@ impl Harness {
         h.frame();
         h
     }
+    /// The tab in the whole window.
+    pub(super) fn alone(&mut self, tab: &str) {
+        let spec = serde_json::json!({"v":1,"main":{"tabs":[tab],"active":0},"windows":[]});
+        self.editor.layout.dock = Some(super::layout::from_spec(&spec).unwrap().0);
+        self.frame();
+        self.frame();
+    }
     pub(super) fn output(&mut self, events: Vec<Event>) -> (Vec<Action>, egui::FullOutput) {
         let mut actions = vec![];
         let (editor, runtime, window) = (&mut self.editor, &self.runtime, self.window);

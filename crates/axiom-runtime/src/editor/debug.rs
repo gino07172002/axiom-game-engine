@@ -12,16 +12,16 @@ use super::panel::{self, Panel, PanelItem, PanelMenu, Spec};
 use super::record::Recorder;
 use super::rows::{Cell, Row, Text};
 use super::theme::{self, ACCENT, CARD, ERROR, MUTED, SUCCESS, TEXT, WARNING};
-use super::ui::caption;
 use super::{Action, Editor};
 use crate::gpu_timing::{GpuFrame, Section, SECTIONS};
 use crate::world::WorldRuntime;
-use egui::{RichText, Ui};
+use egui::Ui;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+mod profiler_panel;
 mod trace_panel;
 
 /// Console entries kept (oldest dropped first).
@@ -909,6 +909,10 @@ pub(crate) struct Profiler {
     pub gpu_len: usize,
     /// Frames the renderer could not measure (readbacks still pending) or discarded.
     pub gpu_dropped: u64,
+    /// Counts what was measured, or thrown away: the panel is as old as its number.
+    measured: u64,
+    /// What the panel shows, made anew when that changes.
+    sheet: Arc<Mutex<profiler_panel::Sheet>>,
 }
 
 impl Default for Profiler {
@@ -929,6 +933,8 @@ impl Default for Profiler {
             gpu_head: 0,
             gpu_len: 0,
             gpu_dropped: 0,
+            measured: 0,
+            sheet: Default::default(),
         }
     }
 }
@@ -964,6 +970,7 @@ impl Profiler {
             count += 1;
         }
         self.phase_count = count;
+        self.measured += 1;
         self.frames[self.head] = sample;
         self.head = (self.head + 1) % FRAMES;
         self.len = (self.len + 1).min(FRAMES);
@@ -986,6 +993,7 @@ impl Profiler {
                 }));
         }
         self.window += 1;
+        self.measured += 1;
         let reset = self.window >= PEAK_WINDOW;
         if reset {
             self.window = 0;
@@ -1020,6 +1028,7 @@ impl Profiler {
         self.gpu[self.gpu_head] = *frame;
         self.gpu_head = (self.gpu_head + 1) % FRAMES;
         self.gpu_len = (self.gpu_len + 1).min(FRAMES);
+        self.measured += 1;
     }
 
     /// GPU section means over the window: (`[mean ms; SECTIONS]`, mean total, max of each,
@@ -1092,6 +1101,7 @@ impl Profiler {
     }
 
     pub(crate) fn reset(&mut self) {
+        self.measured += 1;
         self.gpu_len = 0;
         self.gpu_dropped = 0;
         self.len = 0;
@@ -1174,17 +1184,6 @@ impl Debug {
             "last_recording":self.last_recording,
         })
     }
-}
-
-fn header(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::new()
-        .fill(CARD)
-        .corner_radius(theme::RADIUS)
-        .inner_margin(egui::Margin::symmetric(6, 3))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(add);
-        });
 }
 
 impl Editor {
@@ -1480,408 +1479,11 @@ impl Editor {
                 .extend(rect.map(|r| (format!("console:row:{seq}"), r)));
         }
     }
-
-    /// Profiler tab body.
-    pub(super) fn profiler_tab(&mut self, ui: &mut Ui) {
-        let icons = self.icons;
-        self.debug.profiler.visible = true;
-        let mut command = None;
-        let build = if cfg!(debug_assertions) {
-            "debug build"
-        } else {
-            "release build"
-        };
-        header(ui, |ui| {
-            let paused = self.debug.profiler.paused;
-            let r = theme::icon_button(
-                ui,
-                icons,
-                if paused { Icon::Play } else { Icon::Pause },
-                if paused {
-                    "Resume (profiler.pause)"
-                } else {
-                    "Pause (profiler.pause)"
-                },
-                paused,
-            );
-            self.rects.insert("profiler:pause".into(), r.rect);
-            if r.clicked() {
-                command = Some("profiler.pause");
-            }
-            let r = theme::icon_button(ui, icons, Icon::Reset, "Reset (profiler.reset)", false);
-            self.rects.insert("profiler:reset".into(), r.rect);
-            if r.clicked() {
-                command = Some("profiler.reset");
-            }
-            theme::chip(
-                ui,
-                build,
-                if cfg!(debug_assertions) {
-                    WARNING
-                } else {
-                    SUCCESS
-                },
-            )
-            .on_hover_text("Debug builds are several times slower; compare release numbers only");
-            ui.label(
-                RichText::new(format!(
-                    "{} frames · CPU wall time (main thread) · hover for scope",
-                    self.debug.profiler.len
-                ))
-                .size(11.0)
-                .color(MUTED),
-            )
-            .on_hover_text(MEASURED);
-            if let Some((_, gpu, _, worst)) = self.debug.profiler.gpu_stats() {
-                ui.label(
-                    RichText::new(format!(
-                        "GPU {gpu:.2} ms mean · {worst:.2} max (timestamp queries)"
-                    ))
-                    .size(11.0)
-                    .color(ACCENT),
-                )
-                .on_hover_text(GPU_MEASURED);
-            }
-        });
-        let previewing = self.previewing;
-        // A short dock (the Default bottom dock: about 110 points at 1366x768, about 240 at
-        // 1920x1080, where the vertical tables also ran below the fold): the GPU pass groups as
-        // a four-row strip on top, a thin graph and tight rows, so every GPU number is visible
-        // without scrolling.
-        let compact = ui.available_height() < FULL_BODY;
-        let (debug, rects) = (&self.debug, &mut self.rects);
-        egui::ScrollArea::vertical()
-            .id_salt("profiler_body")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                #[cfg(test)]
-                rects.insert("profiler:body".into(), ui.clip_rect());
-                if compact {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                }
-                let p = &debug.profiler;
-                match p.gpu_timing {
-                    Some(Ok(())) => {}
-                    Some(Err(why)) => {
-                        ui.label(
-                            RichText::new(format!("GPU timing unavailable: {why}."))
-                                .size(11.0)
-                                .color(WARNING),
-                        );
-                    }
-                    None => {
-                        ui.label(
-                            RichText::new("GPU timing unavailable: no GPU renderer.")
-                                .size(11.0)
-                                .color(WARNING),
-                        );
-                    }
-                }
-                let gpu_on = p.gpu_timing == Some(Ok(()));
-                let strip = (compact && gpu_on && ui.available_width() >= STRIP_WIDTH)
-                    .then(|| gpu_strip(p, ui));
-                // Rolling graph: CPU (frame minus swapchain wait) per frame, 16.7 ms budget line.
-                if !compact {
-                    caption(ui, GRAPH);
-                }
-                let height = if compact { 28.0 } else { 64.0 };
-                let (rect, graph) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width().max(60.0), height),
-                    egui::Sense::hover(),
-                );
-                if compact {
-                    graph.on_hover_text(GRAPH);
-                }
-                rects.insert("profiler:graph".into(), rect);
-                let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 4.0, theme::FIELD);
-                let scale = 33.4_f32;
-                let y = |ms: f32| rect.max.y - (ms / scale).clamp(0.0, 1.0) * (rect.height() - 4.0);
-                painter.hline(
-                    rect.x_range(),
-                    y(16.7),
-                    egui::Stroke::new(1.0_f32, ERROR.gamma_multiply(0.5)),
-                );
-                let bar = rect.width() / FRAMES as f32;
-                let start = FRAMES - p.len;
-                for (i, s) in p.samples().enumerate() {
-                    let x = rect.min.x + (start + i) as f32 * bar;
-                    let cpu = (s.total - s.acquire).max(0.0);
-                    let color = if cpu > 16.7 { ERROR } else { SUCCESS };
-                    painter.rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(x, y(cpu)),
-                            egui::pos2(x + bar.max(1.0), rect.max.y),
-                        ),
-                        0.0,
-                        color.gamma_multiply(0.8),
-                    );
-                    if s.acquire > 0.0 {
-                        painter.rect_filled(
-                            egui::Rect::from_min_max(
-                                egui::pos2(x, y(s.total)),
-                                egui::pos2(x + bar.max(1.0), y(cpu)),
-                            ),
-                            0.0,
-                            MUTED.gamma_multiply(0.35),
-                        );
-                    }
-                }
-                // CPU phases and GPU pass groups side by side whenever two tables fit, both above the
-                // fold.
-                let (title, last) = if let Some(strip) = strip {
-                    cpu_table(p, ui);
-                    strip
-                } else if gpu_on && ui.available_width() >= 760.0 {
-                    ui.columns(2, |columns| {
-                        cpu_table(p, &mut columns[0]);
-                        gpu_table(p, &mut columns[1])
-                    })
-                } else {
-                    cpu_table(p, ui);
-                    if gpu_on {
-                        gpu_table(p, ui)
-                    } else {
-                        (egui::Rect::NOTHING, None)
-                    }
-                };
-                if gpu_on {
-                    rects.insert("profiler:gpu".into(), title);
-                }
-                #[cfg(test)]
-                if let Some(last) = last {
-                    rects.insert("profiler:gpu:frame".into(), last);
-                }
-                #[cfg(not(test))]
-                let _ = last;
-                ui.add_space(4.0);
-                if p.systems.is_empty() || !previewing {
-                    caption(
-                        ui,
-                        "Systems: measured while playing (the edit runtime does not step).",
-                    );
-                } else {
-                    table_row(ui, "system step()", ["last ms", "avg ms", "peak ms"], MUTED);
-                    for row in &p.systems {
-                        let v = [row.last, row.avg, row.peak];
-                        table_row(ui, &row.name, v.map(|v| format!("{v:.3}")), TEXT);
-                    }
-                }
-            });
-        if let Some(id) = command {
-            if let Err(e) = self.run_command(id) {
-                self.set_error(format!("{e:#}"));
-            }
-        }
-    }
-}
-
-/// The main-thread phase table (last, mean and max over the window).
-fn cpu_table(p: &Profiler, ui: &mut Ui) {
-    if p.len == 0 {
-        caption(ui, if p.paused { "Paused." } else { "Collecting…" });
-    } else {
-        // Phase table: last, mean and max over the window.
-        let mut sum = [0.0f32; PHASES];
-        let mut max = [0.0f32; PHASES];
-        let (mut total, mut acquire, mut steps, mut worst) = (0.0f32, 0.0f32, 0u32, 0.0f32);
-        for s in p.samples() {
-            for i in 0..p.phase_count {
-                sum[i] += s.phases[i];
-                max[i] = max[i].max(s.phases[i]);
-            }
-            total += s.total;
-            acquire += s.acquire;
-            steps += u32::from(s.steps);
-            worst = worst.max(s.total - s.acquire);
-        }
-        let n = p.len as f32;
-        let last = p.frames[(p.head + FRAMES - 1) % FRAMES];
-        ui.add_space(4.0);
-        table_row(ui, "phase", ["last ms", "mean ms", "max ms"], MUTED);
-        for i in 0..p.phase_count {
-            let v = [last.phases[i], sum[i] / n, max[i]];
-            table_row(ui, p.names[i], v.map(|v| format!("{v:.2}")), TEXT);
-        }
-        let v = [last.acquire, acquire / n];
-        table_row(
-            ui,
-            "acquire wait",
-            [
-                format!("{:.2}", v[0]),
-                format!("{:.2}", v[1]),
-                String::new(),
-            ],
-            MUTED,
-        );
-        let v = [last.total - last.acquire, (total - acquire) / n, worst];
-        table_row(ui, "frame CPU", v.map(|v| format!("{v:.2}")), ACCENT);
-        caption(
-            ui,
-            format!("{:.2} fixed steps / frame (mean)", steps as f32 / n),
-        );
-    }
-}
-
-/// The GPU pass-group table (timestamp queries); returns its title's rect and, once measured,
-/// its last row's (frame GPU).
-fn gpu_table(p: &Profiler, ui: &mut Ui) -> (egui::Rect, Option<egui::Rect>) {
-    ui.add_space(4.0);
-    let r = ui.label(
-        RichText::new(format!(
-            "GPU (timestamp queries) · {} frames measured · {} not measured · hover for scope",
-            p.gpu_len, p.gpu_dropped
-        ))
-        .size(11.0)
-        .color(MUTED),
-    );
-    let rect = r.rect;
-    r.on_hover_text(GPU_MEASURED);
-    let last = match p.gpu_stats() {
-        None => {
-            caption(
-                ui,
-                if p.paused {
-                    "Paused."
-                } else {
-                    "Waiting for the first readback…"
-                },
-            );
-            None
-        }
-        Some((mean, total, max, worst)) => {
-            let last = p.gpu_last();
-            table_row(
-                ui,
-                "GPU pass group",
-                ["last ms", "mean ms", "max ms"],
-                MUTED,
-            );
-            for s in Section::ALL {
-                let i = s as usize;
-                if max[i] > 0.0 {
-                    let v = [last.ms[i], mean[i], max[i]];
-                    table_row(ui, s.name(), v.map(|v| format!("{v:.3}")), TEXT);
-                }
-            }
-            let v = [last.total, total, worst];
-            Some(table_row(
-                ui,
-                "frame GPU",
-                v.map(|v| format!("{v:.3}")),
-                ACCENT,
-            ))
-        }
-    };
-    (rect, last)
-}
-
-/// Short dock: the GPU pass groups as columns and last / mean / max as rows (four rows, so
-/// it fits the 1366x768 bottom dock); returns the title cell's rect and the last row's.
-fn gpu_strip(p: &Profiler, ui: &mut Ui) -> (egui::Rect, Option<egui::Rect>) {
-    let Some((mean, total, max, worst)) = p.gpu_stats() else {
-        let r = ui.label(
-            RichText::new(if p.paused {
-                "GPU (timestamp queries): paused."
-            } else {
-                "GPU (timestamp queries): waiting for the first readback…"
-            })
-            .size(11.0)
-            .color(MUTED),
-        );
-        return (r.rect, None);
-    };
-    let last = p.gpu_last();
-    let shown = |s: &Section| max[*s as usize] > 0.0;
-    let columns = Section::ALL.iter().filter(|s| shown(s)).count() + 1;
-    let width = ((ui.available_width() - NAME_WIDTH) / columns as f32 - 6.0).clamp(44.0, 96.0);
-    let mut title = egui::Rect::NOTHING;
-    let mut bottom = None;
-    for row in 0..4 {
-        let rect = ui
-            .horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.spacing_mut().interact_size.y = 16.0;
-                if row == 0 {
-                    let r = cell(ui, NAME_WIDTH, egui::Align::Min, mono("GPU ms", MUTED));
-                    title = r.rect;
-                    r.on_hover_ui(|ui| {
-                        ui.label(format!(
-                            "Timestamp queries: {} frames measured, {} not measured.",
-                            p.gpu_len, p.gpu_dropped
-                        ));
-                        ui.label(GPU_MEASURED);
-                    });
-                } else {
-                    let name = ["last", "mean", "max"][row - 1];
-                    cell(ui, NAME_WIDTH, egui::Align::Min, mono(name, MUTED));
-                }
-                let value = |v: [f32; 3]| format!("{:.3}", v[row - 1]);
-                for s in Section::ALL.into_iter().filter(shown) {
-                    let i = s as usize;
-                    let text = if row == 0 {
-                        mono(s.name(), MUTED)
-                    } else {
-                        mono(value([last.ms[i], mean[i], max[i]]), TEXT)
-                    };
-                    cell(ui, width, egui::Align::Max, text);
-                }
-                let text = if row == 0 {
-                    mono("frame", ACCENT)
-                } else {
-                    mono(value([last.total, total, worst]), ACCENT)
-                };
-                cell(ui, width, egui::Align::Max, text);
-            })
-            .response
-            .rect;
-        if row == 3 {
-            bottom = Some(rect);
-        }
-    }
-    (title, bottom)
 }
 
 /// Milliseconds with three decimals for `observe` (f32 noise trimmed).
 fn round3(v: f32) -> f64 {
     (f64::from(v) * 1000.0).round() / 1000.0
-}
-
-/// One profiler table row: a name column and three right-aligned value columns (fixed
-/// widths, no `Grid`: a new Grid discards its first pass and with it that frame's clicks).
-fn table_row(
-    ui: &mut Ui,
-    name: &str,
-    values: [impl Into<String>; 3],
-    color: egui::Color32,
-) -> egui::Rect {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let name_width = (ui.available_width() - 3.0 * 70.0).clamp(90.0, 220.0);
-        cell(ui, name_width, egui::Align::Min, mono(name, color));
-        for v in values {
-            cell(ui, 64.0, egui::Align::Max, mono(v, color));
-        }
-    })
-    .response
-    .rect
-}
-
-/// One fixed-width, truncated table cell.
-fn cell(ui: &mut Ui, width: f32, align: egui::Align, text: RichText) -> egui::Response {
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, 16.0),
-        egui::Layout::left_to_right(egui::Align::Center).with_main_align(align),
-        |ui| {
-            ui.set_min_width(width);
-            ui.add(egui::Label::new(text).truncate())
-        },
-    )
-    .inner
-}
-
-fn mono(text: impl Into<String>, color: egui::Color32) -> RichText {
-    RichText::new(text).monospace().size(11.5).color(color)
 }
 
 fn parse_seq(arg: Option<&str>) -> anyhow::Result<u64> {
@@ -1906,16 +1508,3 @@ fn kinds_arg(kinds: &[bool; 5]) -> String {
         .collect();
     format!("kinds={}", names.join(","))
 }
-
-/// Profiler body height below which the graph is thin and rows are tight (graph, captions and
-/// two full tables need about this much).
-const FULL_BODY: f32 = 300.0;
-/// Row-name column of the short-dock GPU strip.
-const NAME_WIDTH: f32 = 56.0;
-/// Narrowest body the strip fits with every pass group and the frame total (8 columns of at
-/// least 44 + 6 spacing); narrower docks keep the vertical table.
-const STRIP_WIDTH: f32 = NAME_WIDTH + 8.0 * 50.0;
-const GRAPH: &str = "CPU ms per frame, last 240 frames (grey = swapchain wait; red line = 16.7 ms; bars over it are red)";
-/// What the Profiler measures (its header's tooltip).
-const MEASURED: &str = "Main-thread wall time of each frame phase (Instant). render_present = world + UI encoding, submit and present, including the swapchain wait shown separately as \"acquire wait\" (grey in the graph). Systems = each runtime system's step(), summed over this frame's fixed steps (Play only). Not GPU time.";
-const GPU_MEASURED: &str = "GPU time from timestamp queries the renderer writes between its pass groups (only while this tab is visible): vfx_compute, shadows (sun depth), world (each camera view), vfx_draw, post, game_ui (Game tab interface), ui (editor interface). Each value is the GPU time between the previous timestamp and the one after that group, summed per frame. Results are read back asynchronously a few frames late; a frame is not measured while every readback slot is still busy. Not CPU time.";
