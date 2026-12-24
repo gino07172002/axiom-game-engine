@@ -1409,7 +1409,10 @@ impl Default for ContentHud {
 /// A device and a target of `size` a HUD can be drawn on; none on a machine without a GPU.
 #[cfg(test)]
 pub(crate) fn test_target(size: [u32; 2]) -> Option<(wgpu::Device, wgpu::Queue, wgpu::Texture)> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    // Kept for the process: with the last instance the driver is unloaded, and tests in other
+    // threads crash in it now and then.
+    static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+    let instance = INSTANCE.get_or_init(|| wgpu::Instance::new(&Default::default()));
     let Some(gpu) =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
     else {
