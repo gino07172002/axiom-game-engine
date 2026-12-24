@@ -3,6 +3,7 @@ use super::panel::testing::{picture, picture_of};
 use super::Editor;
 use crate::world::WorldRuntime;
 use axiom_core::World;
+use egui::pos2;
 
 const SIZE: [u32; 2] = [1600, 900];
 
@@ -68,9 +69,48 @@ fn the_graphs_are_drawn() {
         e.run_command_with(command, Some(id)).unwrap();
         e.previewing = true;
         let name = format!("{name}_overlay");
-        let pixels = picture_of(&mut e, &name, [1024, 512], |e, ctx| {
+        let pixels = picture_of(&mut e, &name, [1024, 512], None, |e, ctx| {
             e.play_graph_overlay(ctx, &r);
         });
         assert!(has(&pixels.unwrap(), [120, 220, 140]), "{name}");
+    }
+}
+
+/// The keys, the markers and the playhead of both timelines.
+#[test]
+fn the_timelines_are_drawn() {
+    let (mut e, r) = editor("axiom-town", ["animation", "problems"]);
+    e.run_command_with("anim.target", Some("hero wave"))
+        .unwrap();
+    let Some(pixels) = picture(&mut e, &r, "animation", SIZE) else {
+        return;
+    };
+    for color in [super::theme::SUCCESS, super::theme::ERROR] {
+        assert!(has(&pixels, [color.r(), color.g(), color.b()]), "{color:?}");
+    }
+    let mut store = axiom_core::Store::memory_with(
+        crate::installed_registry().authoring,
+        package("editor-lab"),
+    )
+    .unwrap();
+    store
+        .execute(axiom_core::Request::Acl {
+            text: "create cube id=door\ntween door clip open\ntween door clip shut".into(),
+            preview: false,
+            expected_rev: None,
+            propose: false,
+        })
+        .unwrap();
+    let (mut e, r) = editor_of(store.current().unwrap().1, ["inspector", "problems"]);
+    e.select(Some("door".into()));
+    let pixels = picture_of(&mut e, "tween", SIZE, Some(pos2(80.0, 420.0)), |e, ctx| {
+        e.draw(ctx, &r);
+    })
+    .unwrap();
+    // The tooltip of "Record key" hangs out below the timeline.
+    assert!(e.panels.tooltip("tween").is_some());
+    assert!(has(&pixels, [72, 86, 114]));
+    for color in [[105, 222, 195], [240, 72, 72]] {
+        assert!(has(&pixels, color), "{color:?}");
     }
 }

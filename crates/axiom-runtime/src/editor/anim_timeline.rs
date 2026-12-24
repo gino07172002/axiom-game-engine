@@ -5,13 +5,15 @@
 //! `action.abilities` ability plays its clip stretched over `duration` ticks and fires
 //! `events [{tick, sound}]`; add at the playhead / drag (one revision on release) / delete =
 //! `ACL: ability ID event add|move|sound|remove`. Ability windows are drawn read-only.
-use super::icons::Icon;
-use super::tuning::mark;
-use super::{theme, Action, Dock, Editor};
+use super::canvas::CanvasCell;
+use super::{Action, Dock, Editor};
 use crate::world::WorldRuntime;
 use axiom_core::ops::{self, AbilityEventEdit};
-use egui::{pos2, vec2, Color32, Rect, RichText, Sense, Stroke, Ui};
+use egui::Ui;
 use serde_json::{json, Value};
+
+#[path = "anim_panel.rs"]
+mod panel;
 
 const RULER: f32 = 18.0;
 const ROW: f32 = 26.0;
@@ -42,6 +44,7 @@ pub(crate) struct AnimUi {
     /// The selection the model last followed (a new selection with a player switches to it).
     followed: Option<String>,
     cache: Option<Model>,
+    strip: CanvasCell,
     /// Times the ability model was rebuilt (tests: not per frame).
     pub builds: usize,
 }
@@ -113,6 +116,10 @@ impl Model {
             abilities,
             cues,
         }
+    }
+    /// The abilities that play `clip`.
+    fn rows<'a>(&'a self, clip: &'a str) -> impl Iterator<Item = &'a Ability> + Clone {
+        self.abilities.iter().filter(move |a| a.clip == clip)
     }
 }
 
@@ -281,36 +288,11 @@ impl Editor {
             self.tuning.anim.clip = None;
         }
         let mut intents = vec![];
-        match self.tuning.anim.entity.clone() {
-            None => {
-                ui.label(
-                    RichText::new(
-                        "No object with an animation.player (and a loaded model) in this world.",
-                    )
-                    .color(theme::MUTED),
-                );
-            }
-            Some(entity) => {
-                let clips = &catalog[&entity];
-                if self
-                    .tuning
-                    .anim
-                    .clip
-                    .as_ref()
-                    .is_none_or(|c| !clips.contains_key(c))
-                {
-                    // Prefer a clip an ability plays (its events are what the tab edits).
-                    self.tuning.anim.clip = model
-                        .abilities
-                        .iter()
-                        .map(|a| &a.clip)
-                        .find(|c| clips.contains_key(*c))
-                        .or_else(|| clips.keys().next())
-                        .cloned();
-                }
-                self.animation_body(ui, &entity, catalog, &model, &mut intents);
-            }
-        }
+        let strip = self.tuning.anim.strip.clone();
+        let spec = |scale| panel::spec(scale, &strip);
+        self.show_panel(ui, "animation", spec, |e, ui, panel| {
+            e.animation_frame(ui, panel, catalog, &model, &mut intents)
+        });
         self.tuning.anim.cache = Some(model);
         for intent in intents {
             match intent {
@@ -359,437 +341,5 @@ impl Editor {
                 }
             }
         }
-    }
-
-    fn animation_body(
-        &mut self,
-        ui: &mut Ui,
-        entity: &str,
-        catalog: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, f32>>,
-        model: &Model,
-        intents: &mut Vec<Intent>,
-    ) {
-        let icons = self.icons;
-        let editable = !self.previewing;
-        let clips = &catalog[entity];
-        let clip = self.tuning.anim.clip.clone().unwrap_or_default();
-        let length = clips.get(&clip).copied().unwrap_or(0.0).max(1e-3);
-        // Toolbar: model, clip, preview, playhead readout.
-        ui.horizontal(|ui| {
-            icons.show(ui, Icon::Animation, 16.0, theme::ACCENT);
-            egui::ComboBox::from_id_salt("anim_entity")
-                .selected_text(entity)
-                .width(150.0)
-                .show_ui(ui, |ui| {
-                    for e in catalog.keys() {
-                        let r = ui.selectable_label(e == entity, e);
-                        mark!(self.rects, format!("anim:entity:{e}"), r.rect);
-                        if r.clicked() {
-                            self.tuning.anim.entity = Some(e.clone());
-                            self.tuning.anim.clip = None;
-                            self.tuning.anim.selected = None;
-                        }
-                    }
-                });
-            let combo = egui::ComboBox::from_id_salt("anim_clip")
-                .selected_text(format!(
-                    "{clip}  {:.2} s",
-                    clips.get(&clip).copied().unwrap_or(0.0)
-                ))
-                .width(170.0)
-                .show_ui(ui, |ui| {
-                    for (c, d) in clips {
-                        let used = model.abilities.iter().filter(|a| &a.clip == c).count();
-                        let text = if used > 0 {
-                            format!("{c}  {d:.2} s  · {used} ability")
-                        } else {
-                            format!("{c}  {d:.2} s")
-                        };
-                        let r = ui.selectable_label(*c == clip, text);
-                        mark!(self.rects, format!("anim:clip:{c}"), r.rect);
-                        if r.clicked() {
-                            self.tuning.anim.clip = Some(c.clone());
-                            self.tuning.anim.time = 0.0;
-                            self.tuning.anim.selected = None;
-                        }
-                    }
-                });
-            mark!(self.rects, "anim:clip".into(), combo.response.rect);
-            let eye = theme::icon_button(
-                ui,
-                icons,
-                if self.tuning.anim.preview {
-                    Icon::Eye
-                } else {
-                    Icon::EyeOff
-                },
-                "Pose the model at the playhead in the Scene view (edit mode; nothing is written)",
-                self.tuning.anim.preview,
-            );
-            mark!(self.rects, "anim:preview".into(), eye.rect);
-            if eye.clicked() {
-                self.tuning.anim.preview = !self.tuning.anim.preview;
-            }
-            let t = self.tuning.anim.time.min(length);
-            ui.label(
-                RichText::new(format!(
-                    "{t:.3} / {length:.2} s · {:.0}%",
-                    t / length * 100.0
-                ))
-                .monospace()
-                .color(theme::TEXT),
-            );
-        });
-        let rows: Vec<&Ability> = model.abilities.iter().filter(|a| a.clip == clip).collect();
-        if rows.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("No ability plays this clip, so it has no events. Abilities:")
-                        .size(12.0)
-                        .color(theme::MUTED),
-                );
-                for a in &model.abilities {
-                    if clips.contains_key(&a.clip)
-                        && ui.small_button(format!("{} ({})", a.id, a.clip)).clicked()
-                    {
-                        self.tuning.anim.clip = Some(a.clip.clone());
-                        self.tuning.anim.time = 0.0;
-                    }
-                }
-            });
-        }
-        // Timeline: ruler, clip row (scrub), one row per ability (windows + event markers).
-        let width = ui.available_width().max(240.0);
-        let (rect, response) = ui.allocate_exact_size(
-            vec2(width, RULER + ROW * (1 + rows.len()) as f32 + 4.0),
-            Sense::click_and_drag(),
-        );
-        mark!(self.rects, "anim:strip".into(), rect);
-        let lane = Rect::from_min_max(pos2(rect.left() + LABELS, rect.top()), rect.right_bottom());
-        let span = (lane.width() - 10.0).max(1.0);
-        let x_of = |f: f32| lane.left() + 5.0 + f.clamp(0.0, 1.0) * span;
-        let f_of = |x: f32| ((x - lane.left() - 5.0) / span).clamp(0.0, 1.0);
-        let row_top = |r: usize| rect.top() + RULER + ROW * r as f32;
-        let pointer = response.interact_pointer_pos();
-        let hit_marker = |p: egui::Pos2| -> Option<(usize, usize)> {
-            let r = ((p.y - rect.top() - RULER) / ROW).floor();
-            if r < 1.0 || r as usize > rows.len() {
-                return None;
-            }
-            let a = rows[r as usize - 1];
-            a.events
-                .iter()
-                .position(|(tick, _)| {
-                    (x_of(*tick as f32 / a.duration.max(1) as f32) - p.x).abs() <= MARKER + 1.0
-                })
-                .map(|i| (r as usize - 1, i))
-        };
-        // A drag whose release was never seen here (tab switched mid-drag) must not turn the
-        // next press into a move of that old marker.
-        if response.drag_started()
-            || response.clicked()
-            || !(response.dragged() || response.drag_stopped())
-        {
-            self.tuning.anim.drag = None;
-        }
-        if response.drag_started() || response.clicked() {
-            if let Some(p) = ui.input(|i| i.pointer.press_origin()).or(pointer) {
-                match hit_marker(p) {
-                    Some((r, i)) => {
-                        let a = rows[r];
-                        intents.push(Intent::Select(Some((a.id.clone(), i))));
-                        self.tuning.anim.ability = Some(a.id.clone());
-                        if editable && response.drag_started() {
-                            self.tuning.anim.drag = Some((a.id.clone(), i, a.events[i].0));
-                        }
-                    }
-                    None if p.x >= lane.left() => {
-                        let r = ((p.y - rect.top() - RULER) / ROW).floor();
-                        if r >= 1.0 && (r as usize) <= rows.len() {
-                            self.tuning.anim.ability = Some(rows[r as usize - 1].id.clone());
-                        }
-                        intents.push(Intent::Select(None));
-                        self.tuning.anim.time = f_of(p.x) * length;
-                        self.tuning.anim.preview = true;
-                    }
-                    None => {}
-                }
-            }
-        }
-        if response.dragged() {
-            if let Some(p) = pointer {
-                match &mut self.tuning.anim.drag {
-                    Some((id, _, tick)) => {
-                        if let Some(a) = rows.iter().find(|a| &a.id == id) {
-                            *tick = tick_at(f_of(p.x), a.duration);
-                        }
-                    }
-                    None if p.x >= lane.left() => {
-                        self.tuning.anim.time = f_of(p.x) * length;
-                        self.tuning.anim.preview = true;
-                    }
-                    None => {}
-                }
-            }
-        }
-        if response.drag_stopped() {
-            if let Some((id, index, tick)) = self.tuning.anim.drag.take() {
-                let moved = rows
-                    .iter()
-                    .find(|a| a.id == id)
-                    .and_then(|a| a.events.get(index))
-                    .is_some_and(|(t, _)| *t != tick);
-                if moved {
-                    intents.push(Intent::Edit(id, AbilityEventEdit::Move { index, tick }));
-                }
-            }
-        }
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, theme::RADIUS, theme::FIELD);
-        // Ruler: a tick every tenth of the clip, labelled every fifth (seconds).
-        for i in 0..=10 {
-            let f = i as f32 / 10.0;
-            let x = x_of(f);
-            painter.line_segment(
-                [
-                    pos2(x, rect.top() + if i % 5 == 0 { 3.0 } else { 10.0 }),
-                    pos2(x, rect.bottom()),
-                ],
-                Stroke::new(1.0_f32, theme::BORDER),
-            );
-            if i % 5 == 0 {
-                let align = if i == 10 {
-                    egui::Align2::RIGHT_TOP
-                } else {
-                    egui::Align2::LEFT_TOP
-                };
-                painter.text(
-                    pos2(x + if i == 10 { -3.0 } else { 3.0 }, rect.top() + 2.0),
-                    align,
-                    format!("{:.2}s", f * length),
-                    egui::FontId::monospace(10.0),
-                    theme::MUTED,
-                );
-            }
-        }
-        // Clip row.
-        let top = row_top(0);
-        painter.text(
-            pos2(rect.left() + 8.0, top + ROW * 0.5),
-            egui::Align2::LEFT_CENTER,
-            &clip,
-            egui::FontId::proportional(12.0),
-            theme::TEXT,
-        );
-        painter.rect_filled(
-            Rect::from_min_max(pos2(x_of(0.0), top + 6.0), pos2(x_of(1.0), top + ROW - 6.0)),
-            4.0,
-            theme::CONTROL,
-        );
-        // Ability rows.
-        for (r, a) in rows.iter().enumerate() {
-            let top = row_top(r + 1);
-            let current = self.tuning.anim.ability.as_deref() == Some(a.id.as_str());
-            if current {
-                painter.rect_filled(
-                    Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), top + ROW)),
-                    0.0,
-                    theme::ACCENT_SOFT.gamma_multiply(0.5),
-                );
-            }
-            painter.text(
-                pos2(rect.left() + 8.0, top + ROW * 0.5),
-                egui::Align2::LEFT_CENTER,
-                &a.id,
-                egui::FontId::proportional(12.0),
-                if current { theme::ACCENT } else { theme::TEXT },
-            );
-            painter.text(
-                pos2(lane.left() - 6.0, top + ROW * 0.5),
-                egui::Align2::RIGHT_CENTER,
-                format!("{}t", a.duration),
-                egui::FontId::monospace(10.0),
-                theme::MUTED,
-            );
-            let d = a.duration.max(1) as f32;
-            for (name, start, end) in &a.windows {
-                let color = match *name {
-                    "active" => theme::ACCENT,
-                    "invulnerable" => theme::PREFAB,
-                    "dodge_window" => theme::SUCCESS,
-                    _ => theme::WARNING,
-                };
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        pos2(x_of(*start as f32 / d), top + ROW - 7.0),
-                        pos2(
-                            x_of(*end as f32 / d).max(x_of(*start as f32 / d) + 2.0),
-                            top + ROW - 3.0,
-                        ),
-                    ),
-                    1.0,
-                    color.gamma_multiply(0.7),
-                );
-            }
-            for (i, (tick, sound)) in a.events.iter().enumerate() {
-                let dragged = self
-                    .tuning
-                    .anim
-                    .drag
-                    .as_ref()
-                    .filter(|(id, j, _)| *id == a.id && *j == i)
-                    .map(|(.., t)| *t);
-                let tick = dragged.unwrap_or(*tick);
-                let x = x_of(tick as f32 / d);
-                let y = top + ROW * 0.42;
-                let selected = self
-                    .tuning
-                    .anim
-                    .selected
-                    .as_ref()
-                    .is_some_and(|(id, j)| *id == a.id && *j == i);
-                let color = if selected || dragged.is_some() {
-                    theme::WARNING
-                } else {
-                    theme::SUCCESS
-                };
-                painter.add(egui::Shape::convex_polygon(
-                    vec![
-                        pos2(x, y - MARKER),
-                        pos2(x + MARKER, y),
-                        pos2(x, y + MARKER),
-                        pos2(x - MARKER, y),
-                    ],
-                    color,
-                    Stroke::new(1.0_f32, Color32::BLACK),
-                ));
-                painter.text(
-                    pos2(x + MARKER + 2.0, y),
-                    egui::Align2::LEFT_CENTER,
-                    sound,
-                    egui::FontId::proportional(10.0),
-                    theme::TEXT,
-                );
-                mark!(
-                    self.rects,
-                    format!("anim:event:{}:{i}", a.id),
-                    Rect::from_center_size(pos2(x, y), vec2(MARKER * 2.0, MARKER * 2.0))
-                );
-            }
-        }
-        let px = x_of(self.tuning.anim.time / length);
-        painter.line_segment(
-            [pos2(px, rect.top()), pos2(px, rect.bottom())],
-            Stroke::new(1.5_f32, theme::ERROR),
-        );
-        // Event controls: add at the playhead; the selected event's cue / delete.
-        if rows.is_empty() {
-            return;
-        }
-        if self
-            .tuning
-            .anim
-            .ability
-            .as_ref()
-            .is_none_or(|id| !rows.iter().any(|a| &a.id == id))
-        {
-            self.tuning.anim.ability = Some(rows[0].id.clone());
-        }
-        if self.tuning.anim.sound.is_empty() || !model.cues.contains(&self.tuning.anim.sound) {
-            self.tuning.anim.sound = model.cues.first().cloned().unwrap_or_default();
-        }
-        let ability = rows
-            .iter()
-            .find(|a| Some(&a.id) == self.tuning.anim.ability.as_ref())
-            .copied()
-            .expect("chosen above");
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(editable, |ui| {
-                let tick = tick_at(self.tuning.anim.time / length, ability.duration);
-                let add = ui
-                    .add_enabled(
-                        !model.cues.is_empty(),
-                        egui::Button::new(format!("+ Event at tick {tick}")),
-                    )
-                    .on_hover_text(format!(
-                        "Adds a {} cue to {} at the playhead",
-                        self.tuning.anim.sound, ability.id
-                    ));
-                mark!(self.rects, "anim:add_event".into(), add.rect);
-                if add.clicked() {
-                    intents.push(Intent::Edit(
-                        ability.id.clone(),
-                        AbilityEventEdit::Add {
-                            tick,
-                            sound: self.tuning.anim.sound.clone(),
-                        },
-                    ));
-                }
-                egui::ComboBox::from_id_salt("anim_sound")
-                    .selected_text(self.tuning.anim.sound.as_str())
-                    .width(110.0)
-                    .show_ui(ui, |ui| {
-                        for c in &model.cues {
-                            if ui
-                                .selectable_label(*c == self.tuning.anim.sound, c)
-                                .clicked()
-                            {
-                                self.tuning.anim.sound = c.clone();
-                            }
-                        }
-                    });
-                ui.label(RichText::new(format!("to {}", ability.id)).color(theme::MUTED));
-                let Some((id, index)) = self.tuning.anim.selected.clone() else {
-                    return;
-                };
-                let Some((tick, sound)) = rows
-                    .iter()
-                    .find(|a| a.id == id)
-                    .and_then(|a| a.events.get(index))
-                else {
-                    return;
-                };
-                theme::divider(ui);
-                ui.label(
-                    RichText::new(format!(
-                        "{id} #{index} · tick {tick} ({:.3} s)",
-                        *tick as f32 * crate::world::FIXED_DT
-                    ))
-                    .color(theme::TEXT),
-                );
-                let combo = egui::ComboBox::from_id_salt("anim_event_sound")
-                    .selected_text(sound.as_str())
-                    .width(110.0)
-                    .show_ui(ui, |ui| {
-                        for c in &model.cues {
-                            let r = ui.selectable_label(c == sound, c);
-                            mark!(self.rects, format!("anim:event_sound:{c}"), r.rect);
-                            if r.clicked() && c != sound {
-                                intents.push(Intent::Edit(
-                                    id.clone(),
-                                    AbilityEventEdit::Sound {
-                                        index,
-                                        sound: c.clone(),
-                                    },
-                                ));
-                            }
-                        }
-                    });
-                mark!(self.rects, "anim:event_sound".into(), combo.response.rect);
-                let delete = theme::icon_text_button(
-                    ui,
-                    icons,
-                    Icon::Delete,
-                    "Delete event",
-                    None,
-                    theme::TEXT,
-                );
-                mark!(self.rects, "anim:delete_event".into(), delete.rect);
-                if delete.clicked() {
-                    intents.push(Intent::Edit(id, AbilityEventEdit::Remove { index }));
-                }
-            });
-        });
     }
 }

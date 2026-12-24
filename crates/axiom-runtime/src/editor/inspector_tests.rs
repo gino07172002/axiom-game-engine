@@ -2,6 +2,7 @@
 //! cancels, arrays, mixed multi-object values, the entity picker and Hierarchy drops, the
 //! component header and the create-command options dialogs. Every write is compared with
 //! the ACL line an agent would send.
+use super::bars::drive::Driver;
 use super::{Action, Editor};
 use crate::world::WorldRuntime;
 use axiom_core::{Edit, Request, Store, World};
@@ -119,6 +120,14 @@ impl Harness {
             );
         }
         self.frame(vec![press(at, false)])
+    }
+    /// Picks `label` in the menu a panel opened.
+    fn pick(&mut self, label: &str) -> Vec<Action> {
+        let mut bars = Driver::sized(&self.editor, [1400, 1300], 1.0);
+        assert!(bars.open_panel_menu(&mut self.editor), "no menu");
+        let mut actions = bars.pick_open(&mut self.editor, label);
+        actions.extend(self.frame(vec![]));
+        actions
     }
     /// Commits the single write in `actions` like the host and shows the new revision.
     fn commit(&mut self, actions: Vec<Action>) -> Vec<Edit> {
@@ -492,6 +501,7 @@ fn play_on_field_binds_and_unbinds_a_clip_like_acl() {
     let mut h = Harness::new(start.clone());
     h.editor.select(Some("door".into()));
     h.frame(vec![]);
+    h.frame(vec![]);
     h.click("tween:play_on");
     h.frame(vec![Event::Text("door_open".into())]);
     let bound = h.click("tween:bind");
@@ -505,6 +515,98 @@ fn play_on_field_binds_and_unbinds_a_clip_like_acl() {
         &start,
         "tween door clip open set play_on=door_open\nremove resources[id=runtime.bindings] events 0",
     );
+}
+
+#[test]
+fn the_tween_timeline_scrubs_moves_keys_and_has_its_controls() {
+    let start = acl(&lab(), "create cube id=door\ntween door clip open");
+    let mut h = Harness::new(start.clone());
+    h.editor.select(Some("door".into()));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let mut script = String::new();
+    let mut check = |h: &mut Harness, actions: Vec<Action>, line: &str| {
+        h.commit(actions);
+        script += &format!("{line}\n");
+        assert_same(h, &start, &script);
+        h.frame(vec![]);
+        h.frame(vec![]);
+    };
+    // A click between the keys: the playhead moves there and the scene previews it.
+    let strip = h.rect("tween:strip");
+    let (first, last) = (h.rect("tween:key:0:0"), h.rect("tween:key:0:1"));
+    let (first, last) = (first.center(), last.center());
+    let x = |t: f32| first.x + (last.x - first.x) * t;
+    let click = |h: &mut Harness, at: Pos2| {
+        let mut actions = h.frame(vec![Event::PointerMoved(at), press(at, true)]);
+        actions.extend(h.frame(vec![press(at, false)]));
+        actions
+    };
+    assert!(click(&mut h, pos2(x(0.5), first.y)).is_empty());
+    let length = h.editor.tween_clips("door").unwrap().clips["open"].length();
+    let time = h.editor.tween_ui.time;
+    assert!((time / length - 0.5).abs() < 0.01, "{time}");
+    assert!(h.editor.tween_ui.preview && h.editor.tween_ui.key.is_none());
+    // Record there, then drag the new key: one write on release, snapped to 0.01 s.
+    let actions = h.click("tween:record_key");
+    let line = format!("tween door key open 0 add {time}");
+    check(&mut h, actions, &line);
+    let actions = h.drag("tween:key:0:1", (last.x - first.x) * 0.25, 4);
+    let to = (length * 0.75 * 100.0).round() / 100.0;
+    check(
+        &mut h,
+        actions,
+        &format!("tween door key open 0 move 1 {to}"),
+    );
+    // Select it and delete it.
+    assert!(h.click("tween:remove_key").is_empty(), "none is selected");
+    assert!(h.click("tween:key:0:1").is_empty());
+    assert_eq!(h.editor.tween_ui.key, Some(1));
+    h.frame(vec![]);
+    let actions = h.click("tween:remove_key");
+    check(&mut h, actions, "tween door key open 0 remove 1");
+    // Options and tracks.
+    let actions = h.click("tween:autoplay");
+    check(&mut h, actions, "tween door clip open set autoplay=true");
+    h.click("tween:mode");
+    let actions = h.pick("ping_pong");
+    check(&mut h, actions, "tween door clip open set mode=ping_pong");
+    h.click("tween:add_track");
+    let actions = h.pick("core.transform/scale");
+    let line = "tween door track open add core.transform/scale";
+    check(&mut h, actions, line);
+    assert!(
+        h.rect("tween:strip").height() > strip.height(),
+        "a row more"
+    );
+    // Events to pick from, and none.
+    h.click("tween:events");
+    let menu = h.editor.panel_menu.take().unwrap();
+    assert!(menu.items.len() == 1 && menu.items[0].disabled);
+    assert!(h.click("tween:stop").is_empty());
+    assert!(!h.editor.tween_ui.preview);
+    // Nothing happens: nothing is drawn.
+    h.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+    h.frame(vec![]);
+    h.editor.panels.mark_drawn();
+    for _ in 0..30 {
+        assert!(h.frame(vec![]).is_empty());
+    }
+    assert!(!h.editor.panels.stale("tween"));
+    // A draft in the form waits for its edit: the keys stay where they are.
+    h.editor.prefs.live_inspector = false;
+    h.editor.draft.as_mut().unwrap().label_dirty = true;
+    h.frame(vec![]);
+    let key = h.rect("tween:key:0:1").center();
+    let actions = h.drag("tween:key:0:1", -40.0, 3);
+    assert!(actions.is_empty());
+    h.frame(vec![]);
+    assert_eq!(h.rect("tween:key:0:1").center(), key);
+    h.editor.draft.as_mut().unwrap().label_dirty = false;
+    h.frame(vec![]);
+    let actions = h.click("tween:remove_clip");
+    check(&mut h, actions, "tween door clip open remove");
+    assert!(!h.editor.rects.contains_key("tween:strip"));
 }
 
 #[test]

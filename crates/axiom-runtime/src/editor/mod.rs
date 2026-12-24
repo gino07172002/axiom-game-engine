@@ -634,6 +634,7 @@ pub(crate) struct Editor {
     scene_input: SceneInput,
     /// Inspector tween timeline: clip, playhead, selected key, scrub preview.
     tween_ui: timeline::TweenUi,
+    tween_strip: canvas::CanvasCell,
     /// Editor writes queued or running on the background writer (set by the host). While
     /// non-zero, `world` is the optimistic result of those writes and `rev` the last
     /// revision this editor adopted.
@@ -824,6 +825,7 @@ impl Editor {
             rects: Default::default(),
             scene_input: SceneInput::default(),
             tween_ui: Default::default(),
+            tween_strip: Default::default(),
             saving: 0,
             error_seq: (0, false),
             writes: Value::Null,

@@ -854,7 +854,7 @@ pub(crate) const CONTENT_COMMANDS: &[&str] = &[
     "asset.place",
     "asset.rename",
 ];
-const PLAY_BLOCKED: &str =
+pub(super) const PLAY_BLOCKED: &str =
     "stop Play first (Play runs a pinned revision; edits would not show in it)";
 
 pub(crate) fn command(id: &str) -> Option<&'static Command> {

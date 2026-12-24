@@ -1178,8 +1178,10 @@ impl Editor {
             bindings_cache = None;
         }
         let bindings = bindings_cache.as_ref().map_or(&no_bindings, |c| &c.1);
-        let mut tween_ui = self.tween_ui.clone();
-        let mut tween_request = None;
+        // Where the section below keeps room for the timeline, and if it can be edited there.
+        let tween_live = self.tween_ui.live.is_some();
+        let tween_height = self.panels.bar_height("tween");
+        let mut tween_room = None;
         let audio = self.selected.as_deref().and_then(|id| self.audio_clips(id));
         let audio_file = audio
             .as_ref()
@@ -1367,20 +1369,13 @@ impl Editor {
                         ui.add_space(8.0);
                         // First for animated objects: the inspector is short on laptop screens
                         // and the timeline is what one edits on them (Transform follows).
-                        if let Some(clips) = &tween {
+                        if tween.is_some() {
                             theme::section(ui, icons, Icon::Tween, "Tween timeline", true, |ui| {
-                                    let live = tween_ui.live.clone();
-                                    let editable = !draft.dirty() && live.is_none();
-                                    tween_request = super::timeline::timeline(
-                                        ui,
-                                        clips,
-                                        &mut tween_ui,
-                                        live.as_ref().map(|(c, t)| (c.as_str(), *t)),
-                                        editable,
-                                        bindings,
-                                        Some(&mut self.rects),
-                                    );
-                                });
+                                let size = egui::vec2(ui.available_width(), tween_height);
+                                let (place, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                                let editable = !draft.dirty() && !tween_live;
+                                tween_room = Some(([place, ui.clip_rect()], editable, ui.is_enabled()));
+                            });
                         }
                         // Components: the header ("+ Add Component…"), Transform as the first
                         // card, then one card per component.
@@ -1770,7 +1765,12 @@ impl Editor {
             self.options = super::options::OptionsDialog::for_command(self, "audio.new_clip");
         }
         self.scene_input.path_point = path_point;
-        self.tween_ui = tween_ui;
+        let mut tween_request = None;
+        if let (Some(clips), Some((room, editable, enabled))) = (&tween, tween_room) {
+            self.tween_strip.get().inert = !enabled;
+            let editable = editable && enabled;
+            tween_request = self.tween_timeline(ui, room, clips, bindings, editable);
+        }
         match tween_request {
             Some(super::timeline::TweenRequest::Command(command)) => {
                 match self.run_command(command) {

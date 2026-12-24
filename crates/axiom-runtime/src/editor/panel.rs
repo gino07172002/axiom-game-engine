@@ -10,7 +10,7 @@
 //! input gave ([`Panel::take`]), [`Panel::end`] (values, layout).
 use super::bars::{BarRun, Values};
 use super::icons::{self, Icon};
-use super::rows::{Rows, RowsWidget};
+use super::rows::{self, Rows, RowsWidget};
 use super::{theme, Editor};
 use anyhow::{Context, Result};
 use axiom_ui::{
@@ -27,6 +27,10 @@ pub(crate) const ICONS: u32 = 1;
 
 /// The texture a panel draws into.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+/// How much higher than its place a bar is laid out: what it has more to show makes it higher in
+/// the next frame, and its tooltips have room below it.
+const SLACK: f32 = 400.0;
 
 /// What a panel is made of.
 pub(crate) struct Spec {
@@ -76,6 +80,8 @@ pub(crate) struct Panel {
     scale: f32,
     /// Its place in the window, in egui points on whole pixels.
     place: egui::Rect,
+    /// [`SLACK`] of a bar, 0 of a panel that fills its tab.
+    slack: f32,
     /// Buttons held that went down in the panel (left, right, middle).
     held: [bool; 3],
     hovered: bool,
@@ -138,7 +144,7 @@ impl Panels {
         }
     }
 
-    fn bar_height(&self, name: &str) -> f32 {
+    pub(super) fn bar_height(&self, name: &str) -> f32 {
         let panel = self.list.iter().find(|(n, _)| *n == name);
         let height = panel.map_or(0.0, |(_, panel)| panel.height("bar"));
         // One not laid out yet gets a line.
@@ -250,8 +256,25 @@ impl Editor {
         let before = self.panels.bar_height(name);
         let size = egui::vec2(ui.available_width(), before);
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-        self.show_panel(&mut inside, name, spec, frame);
+        self.show_bar_at(ui, [rect, ui.clip_rect()], name, spec, frame);
+    }
+
+    /// The same at `place`, seen through `clip`; the caller keeps `Panels::bar_height` free.
+    pub(super) fn show_bar_at(
+        &mut self,
+        ui: &mut Ui,
+        [place, clip]: [egui::Rect; 2],
+        name: &'static str,
+        spec: impl FnOnce(f32) -> Spec,
+        frame: impl FnOnce(&mut Self, &mut Ui, &mut Panel) -> Result<()>,
+    ) {
+        let before = self.panels.bar_height(name);
+        let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(place));
+        inside.set_clip_rect(clip);
+        self.show_panel(&mut inside, name, spec, |editor, ui, panel| {
+            panel.slack = SLACK;
+            frame(editor, ui, panel)
+        });
         if self.panels.bar_height(name) != before {
             ui.ctx().request_repaint();
         }
@@ -315,6 +338,7 @@ impl Panel {
             scratch: String::new(),
             scale,
             place: egui::Rect::NOTHING,
+            slack: 0.0,
             held: [false; 3],
             hovered: false,
             keys: false,
@@ -346,6 +370,33 @@ impl Panel {
         let r = self.session.layout_rect(id)?;
         let at = self.place.min + egui::vec2(r.x, r.y);
         (r.w > 0.0 && r.h > 0.0).then(|| egui::Rect::from_min_size(at, egui::vec2(r.w, r.h)))
+    }
+
+    /// Where the text `label` is drawn in the window, each time: the items of a `for` have no
+    /// ID of their own.
+    #[cfg(test)]
+    pub(super) fn text_places(&mut self, label: &str) -> Result<Vec<egui::Rect>> {
+        use axiom_ui::DisplayCmd as C;
+        fn walk(commands: &[C], label: &str, out: &mut Vec<Pos2>) {
+            for command in commands {
+                match command {
+                    C::Group { children, .. }
+                    | C::Clip { children, .. }
+                    | C::Layer { children, .. } => walk(children, label, out),
+                    C::DrawGlyphRun { text, x, y, .. } if text == label => {
+                        out.push(egui::pos2(*x, *y));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let [w, h] = self.room();
+        let list = self.session.resolve_display_list_ref(w, h, 0.0)?;
+        let mut places = vec![];
+        walk(&list.commands, label, &mut places);
+        let to = self.place.min.to_vec2();
+        let rect = |at: Pos2| egui::Rect::from_center_size(at + to, egui::Vec2::splat(4.0));
+        Ok(places.into_iter().map(rect).collect())
     }
 
     /// The place of row `row` of the widget `id` in the window, if it is on screen.
@@ -453,7 +504,7 @@ impl Panel {
             if edits && edited {
                 // A field edits the text of the last layout (GAPS.md G-86): the second edit of a
                 // frame would undo the first.
-                let [w, h] = [self.place.width(), self.place.height()];
+                let [w, h] = self.room();
                 self.session.resolve_display_list_ref(w, h, 0.0)?;
             }
             edited |= edits;
@@ -631,11 +682,11 @@ impl Panel {
     ) -> Result<()> {
         let now = ui.input(|i| (i.time * 1000.0) as u64);
         self.session.tick_time(1, now);
-        let [w, h] = [self.place.width(), self.place.height()];
-        self.shown = w >= 1.0 && h >= 1.0;
+        self.shown = self.place.width() >= 1.0 && self.place.height() >= 1.0;
         if !self.shown {
             return Ok(());
         }
+        let [w, h] = self.room();
         for _ in 0..3 {
             let before = list.map(|id| self.size(id));
             write(self);
@@ -651,13 +702,37 @@ impl Panel {
             ui.ctx().request_repaint();
         }
         if let Some(image) = self.image {
-            let all = egui::Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
-            ui.painter().image(image, self.place, all, Color32::WHITE);
+            let [_, all] = self.pixels(f32::INFINITY);
+            let part = self.pixels(0.0)[1] as f32 / all as f32;
+            let uv = |from: f32, to: f32| egui::Rect::from_x_y_ranges(0.0..=1.0, from..=to);
+            (ui.painter()).image(image, self.place, uv(0.0, part), Color32::WHITE);
+            if part < 1.0 {
+                // A tooltip hangs out of the bar.
+                let size = egui::vec2(self.place.width(), self.slack);
+                let below = egui::Rect::from_min_size(self.place.left_bottom(), size);
+                let layer = egui::LayerId::new(egui::Order::Tooltip, ui.id().with("tip"));
+                let painter = ui.ctx().layer_painter(layer);
+                painter.image(image, below, uv(part, 1.0), Color32::WHITE);
+            }
         } else {
             // The first frame makes the image.
             ui.ctx().request_repaint();
         }
         Ok(())
+    }
+
+    /// The size it is laid out in.
+    fn room(&self) -> [f32; 2] {
+        [self.place.width(), self.place.height() + self.slack]
+    }
+
+    /// The size of its texture: a bar with a tooltip has up to `more` of the slack too.
+    fn pixels(&self, more: f32) -> [u32; 2] {
+        let mut size = self.place.size();
+        if self.slack > 0.0 && self.session.active_tooltip(1).is_some() {
+            size.y += self.slack.min(more);
+        }
+        [size.x, size.y].map(|v| (v * self.scale).round() as u32)
     }
 
     fn render(
@@ -667,9 +742,9 @@ impl Panel {
         fonts: &FontSystem,
         egui: &mut egui_wgpu::Renderer,
     ) -> Result<u32> {
-        let logical = [self.place.width(), self.place.height()];
+        let logical = self.room();
         let limit = gpu.device.limits().max_texture_dimension_2d;
-        let size = logical.map(|v| ((v * self.scale).round() as u32).clamp(1, limit));
+        let size = self.pixels(f32::INFINITY).map(|v| v.clamp(1, limit));
         let fits = |t: &wgpu::Texture| [t.width(), t.height()] == size;
         let kept = self.texture.take_if(|t| fits(t));
         if let (Some(_), false) = (&kept, self.stale) {
@@ -684,8 +759,12 @@ impl Panel {
         let mut encoder = (gpu.device).create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("editor panel"),
         });
-        let ground = theme::SURFACE;
-        let ground = Color::rgba(ground.r(), ground.g(), ground.b(), 255);
+        // A bar is part of what egui draws around it.
+        let ground = if self.slack > 0.0 {
+            Color::rgba(0, 0, 0, 0)
+        } else {
+            rows::color(theme::SURFACE)
+        };
         let stats = gpu
             .renderer
             .encode_to_view(
@@ -836,28 +915,32 @@ pub(super) mod testing {
         name: &str,
         size: [u32; 2],
     ) -> Option<Vec<u8>> {
-        picture_of(editor, name, size, |editor, ctx| {
+        picture_of(editor, name, size, None, |editor, ctx| {
             editor.draw(ctx, runtime);
         })
     }
 
-    /// The same of what `draw` draws.
+    /// The same of what `draw` draws, with the pointer resting at `pointer`.
     pub(in crate::editor) fn picture_of(
         editor: &mut Editor,
         name: &str,
         size: [u32; 2],
+        pointer: Option<Pos2>,
         mut draw: impl FnMut(&mut Editor, &egui::Context),
     ) -> Option<Vec<u8>> {
         let (device, queue, target) = crate::content_hud::test_target(size)?;
         let mut egui = egui_wgpu::Renderer::new(&device, target.format(), None, 1, false);
         let ctx = egui::Context::default();
         let mut draws = 0;
-        for _ in 0..6 {
+        for frame in 0..8 {
+            let moved = pointer.filter(|_| frame == 2);
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     Pos2::ZERO,
                     egui::vec2(size[0] as f32, size[1] as f32),
                 )),
+                time: Some(f64::from(frame)),
+                events: moved.map(Event::PointerMoved).into_iter().collect(),
                 ..Default::default()
             };
             let out = ctx.run(input, |ctx| draw(editor, ctx));

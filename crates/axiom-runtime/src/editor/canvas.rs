@@ -116,6 +116,9 @@ impl Key {
     pub(crate) fn view(&mut self, view: View) -> &mut Self {
         self.nums([view.pan.x, view.pan.y, view.zoom])
     }
+    pub(crate) fn finish(&self) -> u64 {
+        self.0.finish()
+    }
 }
 
 #[derive(Default)]
@@ -204,7 +207,7 @@ impl Canvas {
 
     /// Draws it anew if `key` is not the one of the last drawing. `true`: it did.
     pub(crate) fn paint(&mut self, key: Key, draw: impl FnOnce(&mut Painter)) -> bool {
-        let key = Some(key.0.finish());
+        let key = Some(key.finish());
         if key == self.key {
             return false;
         }
@@ -331,8 +334,20 @@ impl Painter<'_> {
         self.shape(Shape::circle(at.x, at.y, radius), fill, edge);
     }
 
+    /// A key on a timeline.
+    pub(crate) fn diamond(&mut self, at: Pos2, radius: f32, fill: Color32, edge: Color32) {
+        let corners = [(0.0, -radius), (radius, 0.0), (0.0, radius), (-radius, 0.0)];
+        let points = corners.map(|(x, y)| [at.x + x, at.y + y]).to_vec();
+        self.shape(Shape::polygon(points), fill, Some((1.0, edge)));
+    }
+
     pub(crate) fn text(&mut self, at: Pos2, align: Align2, text: &str, size: f32, ink: Color32) {
         self.run(at, align, text, size, ink, false);
+    }
+
+    /// A text in the fixed-width font.
+    pub(crate) fn mono(&mut self, at: Pos2, align: Align2, text: &str, size: f32, ink: Color32) {
+        self.run(at, align, text, size, ink, true);
     }
 
     fn run(&mut self, at: Pos2, align: Align2, text: &str, size: f32, ink: Color32, mono: bool) {

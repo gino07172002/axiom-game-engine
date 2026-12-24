@@ -1,7 +1,11 @@
 //! The controls most panels have: their line in the document, and the values it reads.
-use super::bars::{hex, Values};
+use super::bars::{hex, BarRun, Values};
+use super::canvas::Key;
 use super::icons::Icon;
-use super::{panel, theme};
+use super::panel::{self, Panel, PanelItem, PanelMenu};
+use super::{theme, Editor};
+use axiom_ui::TypedValue;
+use egui::{Color32, Ui};
 
 /// A control of a panel, by its ID. Its action has the same name, its values start with it.
 pub(super) struct Control {
@@ -93,3 +97,78 @@ pub(super) fn opens(scale: f32) -> String {
 
 /// A text field without its `<->`.
 pub(super) const FIELD: &str = "h=24 font=12.5";
+
+/// The items of a `for` of the document, under `name`. They are made only when `key` is not the
+/// one of the last time (kept under `name_key`).
+pub(super) fn list(
+    v: &mut Values,
+    [name, name_key]: [&str; 2],
+    key: Key,
+    items: impl FnOnce() -> Vec<TypedValue>,
+) {
+    let key = TypedValue::Int(key.finish() as i64);
+    if v.session.state(name_key) != Some(&key) {
+        v.session.set_state(name, TypedValue::List(items()));
+        v.session.set_state(name_key, key);
+    }
+}
+
+/// An item of a [`list`].
+pub(super) fn record<const N: usize>(fields: [(&str, TypedValue); N]) -> TypedValue {
+    let field = |(name, value): (&str, TypedValue)| (name.to_owned(), value);
+    TypedValue::Record(fields.into_iter().map(field).collect())
+}
+
+pub(super) fn text(value: impl std::fmt::Display) -> TypedValue {
+    TypedValue::String(value.to_string())
+}
+
+pub(super) fn ink(value: Color32) -> TypedValue {
+    TypedValue::Color(super::rows::color(value))
+}
+
+/// What was typed into the field `name`, if it is not what the panel wrote there (it keeps that
+/// under `shown`).
+pub(super) fn typed<'a>(panel: &'a mut Panel, [name, shown]: [&str; 2]) -> Option<&'a str> {
+    let session = &*panel.session();
+    let text = session.state_str(name)?;
+    (session.state_str(shown)? != text).then_some(text)
+}
+
+/// What an entry of a drop-down says, what it stands for, and whether it is the one now.
+pub(super) type Choice = (String, String, bool);
+
+impl Editor {
+    /// Opens the menu `menu` under the control `under` of `panel`; what is picked comes to
+    /// [`Editor::take_pick`].
+    pub(super) fn drop_down(
+        &mut self,
+        ui: &Ui,
+        panel: &Panel,
+        under: &str,
+        menu: &'static str,
+        items: impl Iterator<Item = Choice>,
+    ) {
+        let Some(place) = panel.rect(under) else {
+            return;
+        };
+        let item = |(label, value, checked)| PanelItem {
+            label,
+            checked,
+            disabled: false,
+            run: BarRun::Pick(menu, value),
+        };
+        let mut items: Vec<PanelItem> = items.map(item).collect();
+        if items.is_empty() {
+            let mut none = item(("(none)".into(), String::new(), false));
+            none.disabled = true;
+            items.push(none);
+        }
+        self.panel_menu = Some(PanelMenu {
+            id: menu,
+            at: place.left_bottom() + egui::vec2(0.0, 2.0),
+            items,
+        });
+        ui.ctx().request_repaint();
+    }
+}

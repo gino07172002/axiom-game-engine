@@ -2,6 +2,7 @@
 //! Localization grid editing / warnings / filter, Animation scrub preview and ability event
 //! markers, VFX size curve and gradient, and the material shader source check. Every write is
 //! compared with the ACL line an agent would send, and drags write once on release.
+use super::bars::drive::Driver;
 use super::{Action, Dock, Editor, Tool};
 use crate::world::{RuntimeSystem, WorldRuntime};
 use axiom_core::{Request, Store, World};
@@ -131,6 +132,18 @@ impl Harness {
             );
         }
         self.frame(vec![press(to, false)])
+    }
+    /// Picks `label` in the menu a panel opened.
+    fn pick(&mut self, label: &str) -> Vec<Action> {
+        let mut bars = Driver::sized(
+            &self.editor,
+            [self.screen.x as u32, self.screen.y as u32],
+            1.0,
+        );
+        assert!(bars.open_panel_menu(&mut self.editor), "no menu");
+        let mut actions = bars.pick_open(&mut self.editor, label);
+        actions.extend(self.frame(vec![]));
+        actions
     }
     /// Commits exactly one write and syncs the editor; returns the new world.
     #[track_caller]
@@ -432,8 +445,7 @@ fn animation_scrub_previews_without_writing_and_event_markers_match_acl() {
     // The selected event's cue, then delete it.
     let other = if sound == "pop" { "chime" } else { "pop" };
     assert!(h.click("anim:event_sound").is_empty());
-    h.frame(vec![]);
-    let actions = h.click(&format!("anim:event_sound:{other}"));
+    let actions = h.pick(other);
     let cued = h.commit(actions);
     assert_eq!(
         cued,
@@ -447,6 +459,69 @@ fn animation_scrub_previews_without_writing_and_event_markers_match_acl() {
         h.frame(vec![]);
     }
     assert_eq!(h.editor.tuning.anim.builds, builds);
+}
+
+#[test]
+fn the_animation_tab_picks_scrubs_and_lets_go() {
+    let start = package("axiom-town");
+    let mut h = Harness::new(start.clone(), "window.animation");
+    h.editor
+        .run_command_with("anim.target", Some("hero wave"))
+        .unwrap();
+    h.frame(vec![]);
+    // The drop-downs, and the eye.
+    h.click("anim:clip");
+    let clips = &h.runtime.state.animation_cues.catalog["hero"];
+    assert!(h.editor.panel_menu.as_ref().unwrap().items.len() == clips.len());
+    let walk = format!("walk  {:.2} s", clips["walk"]);
+    h.pick(&walk);
+    assert_eq!(h.editor.tuning.anim.clip.as_deref(), Some("walk"));
+    assert!(!h.editor.rects.contains_key("anim:add_event"), "no ability");
+    let mut others = h.runtime.state.animation_cues.catalog.keys();
+    let other = others.find(|k| *k != "hero").unwrap().clone();
+    h.click("anim:entity");
+    h.pick(&other);
+    assert_eq!(h.editor.tuning.anim.entity.as_ref(), Some(&other));
+    h.editor
+        .run_command_with("anim.target", Some("hero wave"))
+        .unwrap();
+    h.frame(vec![]);
+    let posing = h.editor.tuning.anim.preview;
+    for on in [!posing, posing] {
+        h.click("anim:preview");
+        assert_eq!(h.editor.tuning.anim.preview, on);
+        h.frame(vec![]);
+    }
+    // A scrub goes on past the end of the strip.
+    let strip = h.rect("anim:strip");
+    let from = strip.min + vec2(300.0, 31.0);
+    assert!(h.drag(from, strip.max + vec2(40.0, 60.0), 4).is_empty());
+    let length = h.runtime.state.animation_cues.catalog["hero"]["wave"];
+    assert_eq!(h.editor.tuning.anim.time, length);
+    // The window loses the pointer while a marker is dragged: nothing is written.
+    let marker = h.rect("anim:event:wave:0").center();
+    h.frame(vec![Event::PointerMoved(marker), press(marker, true)]);
+    h.frame(vec![Event::PointerMoved(marker + vec2(90.0, 0.0))]);
+    assert_ne!(h.rect("anim:event:wave:0").center(), marker);
+    let mut actions = h.frame(vec![Event::WindowFocused(false)]);
+    actions.extend(h.frame(vec![press(marker, false)]));
+    assert!(actions.is_empty());
+    assert_eq!(h.rect("anim:event:wave:0").center(), marker);
+    // Nothing happens: nothing is drawn.
+    h.frame(vec![Event::PointerMoved(strip.max + vec2(9.0, 90.0))]);
+    h.frame(vec![]);
+    h.editor.panels.mark_drawn();
+    for _ in 0..30 {
+        assert!(h.frame(vec![]).is_empty());
+    }
+    assert!(!h.editor.panels.stale("animation"));
+    // Play: the marker does not move, and adding is refused with the reason.
+    h.editor.previewing = true;
+    h.frame(vec![]);
+    let marker = h.rect("anim:event:wave:0").center();
+    assert!(h.drag(marker, marker + vec2(90.0, 0.0), 3).is_empty());
+    assert!(h.click("anim:add_event").is_empty());
+    assert_eq!(h.world(), start);
 }
 
 #[test]

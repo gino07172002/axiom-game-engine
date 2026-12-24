@@ -1409,15 +1409,26 @@ impl Default for ContentHud {
 /// A device and a target of `size` a HUD can be drawn on; none on a machine without a GPU.
 #[cfg(test)]
 pub(crate) fn test_target(size: [u32; 2]) -> Option<(wgpu::Device, wgpu::Queue, wgpu::Texture)> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-    let Some(gpu) =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-    else {
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+    // One device for all these tests: with many made and dropped in parallel the process crashed
+    // now and then. One test at a time has it, until its thread ends: with several, a picture was
+    // sometimes black.
+    static GPU: OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = OnceLock::new();
+    static TURN: Mutex<()> = Mutex::new(());
+    thread_local! {
+        static MINE: MutexGuard<'static, ()> = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    }
+    MINE.with(|_| ());
+    let gpu = GPU.get_or_init(|| {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions::default());
+        let adapter = pollster::block_on(adapter)?;
+        Some(pollster::block_on(adapter.request_device(&Default::default(), None)).unwrap())
+    });
+    let Some((device, queue)) = gpu.clone() else {
         eprintln!("no GPU adapter: skipped");
         return None;
     };
-    let (device, queue) =
-        pollster::block_on(gpu.request_device(&Default::default(), None)).unwrap();
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("HUD target"),
         size: wgpu::Extent3d {
