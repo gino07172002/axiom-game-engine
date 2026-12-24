@@ -1,3 +1,4 @@
+use super::panel::{PanelItem, PanelMenu};
 use super::{Action, Editor};
 use crate::{presentation::RenderView, world::WorldRuntime};
 use axiom_core::{Camera, Projection, Transform};
@@ -325,8 +326,6 @@ pub(super) struct SceneInput {
     pub nav_pick: bool,
     /// The current right-button press flew the camera (its release opens no context menu).
     pub flew: bool,
-    /// Object context menu opened by a right click at this position.
-    pub menu: Option<Pos2>,
 }
 
 /// Dragging one path control point on the horizontal plane through it (world Y kept).
@@ -1642,10 +1641,9 @@ impl Editor {
         .project(point)
     }
 
-    /// The Scene-view object context menu (right click): registry commands on the selection,
-    /// including handing it to an agent (Copy Context for AI). Closes on a pick, Esc or a
-    /// press outside it.
-    fn scene_context_menu(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    /// The menu of the selection in the Scene view (right click on an object): registry
+    /// commands, including handing it to an agent (Copy Context for AI).
+    fn scene_menu(&mut self, ctx: &egui::Context, at: Pos2) {
         const ITEMS: [(&str, &str); 9] = [
             ("file.copy_context", "Copy Context for AI"),
             ("edit.copy", "Copy ID"),
@@ -1657,47 +1655,26 @@ impl Editor {
             ("edit.toggle_hidden", "Hide / Show (Editor View)"),
             ("edit.toggle_locked", "Lock / Unlock (Editor View)"),
         ];
-        let Some(at) = self.scene_input.menu else {
-            return;
+        // It is about the selection it was opened on: another one closes it.
+        let of = self.selection();
+        let items = move |editor: &Editor| {
+            if editor.selection() != of {
+                return vec![];
+            }
+            let item = |(n, (id, label)): (usize, (&'static str, &str))| PanelItem {
+                line: n == 3 || n == 7,
+                ..PanelItem::command(editor, id, label)
+            };
+            ITEMS.into_iter().enumerate().map(item).collect()
         };
-        let mut run = None;
-        let area = egui::Area::new(egui::Id::new("scene_context_menu"))
-            .fixed_pos(at)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::menu(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(220.0);
-                    for (i, (cmd, title)) in ITEMS.into_iter().enumerate() {
-                        if i == 3 || i == 7 {
-                            ui.separator();
-                        }
-                        let blocked = self.command_blocked(cmd);
-                        let r = ui
-                            .add_enabled(
-                                blocked.is_none(),
-                                egui::Button::new(title).shortcut_text(self.shortcut_text(cmd)),
-                            )
-                            .on_disabled_hover_text(blocked.unwrap_or_default());
-                        self.rects.insert(format!("scene_menu:{cmd}"), r.rect);
-                        if r.clicked() {
-                            run = Some(cmd);
-                        }
-                    }
-                });
-            });
-        let outside = ctx.input(|i| {
-            i.key_pressed(egui::Key::Escape)
-                || (i.pointer.any_pressed()
-                    && i.pointer
-                        .interact_pos()
-                        .is_some_and(|p| !area.response.rect.contains(p)))
+        self.panel_menu = Some(PanelMenu {
+            // It is shown as long as the Scene tab is.
+            panel: "scene_bar",
+            id: "scene_menu",
+            at,
+            items: Box::new(items),
         });
-        if run.is_some() || outside {
-            self.scene_input.menu = None;
-        }
-        if let Some(cmd) = run {
-            self.run_into(cmd, actions);
-        }
+        ctx.request_repaint();
     }
 
     pub(super) fn scene_view(
@@ -2142,10 +2119,11 @@ impl Editor {
                         self.click_select(hit.clone(), egui::Modifiers::NONE);
                     }
                 }
-                self.scene_input.menu = hit.is_some().then_some(pos);
+                if hit.is_some() {
+                    self.scene_menu(ui.ctx(), pos);
+                }
             }
         }
-        self.scene_context_menu(ui.ctx(), actions);
         if let Some(start) = self.scene_input.marquee {
             let (latest, down, escape, modifiers) = ui.input(|i| {
                 (

@@ -279,7 +279,6 @@ impl Editor {
         self.scene_input.marquee = None;
         self.scene_input.flying = false;
         self.scene_input.point_drag = None;
-        self.scene_input.menu = None;
         if self.drag.is_some() {
             // Same as Escape during a gizmo drag: back to the committed transform.
             self.select(self.selected.clone());

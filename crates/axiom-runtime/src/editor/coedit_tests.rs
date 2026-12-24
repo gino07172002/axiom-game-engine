@@ -491,18 +491,33 @@ fn right_click_menus_hand_the_selection_to_an_agent() {
     h.click(at, PointerButton::Secondary);
     assert_eq!(h.editor.selected.as_deref(), Some("stage/crate"));
     h.frame(vec![]);
-    let item = h.rect("scene_menu:file.copy_context").center();
-    let copy = h.click(item, PointerButton::Primary);
-    assert!(copy.is_empty(), "copying writes nothing");
+    let mut bars = super::bars::drive::Driver::new(&h.editor);
+    assert!(bars.open_panel_menu(&mut h.editor));
+    bars.pick_open(&mut h.editor, "Copy Context for AI");
+    assert!(h.frame(vec![]).is_empty(), "copying writes nothing");
     assert!(
         h.editor.status.starts_with("Copied context for 1 object"),
         "{}",
         h.editor.status
     );
-    assert!(
-        h.editor.scene_input.menu.is_none(),
-        "the menu closes after a pick"
-    );
+    // It is about what was selected: gone with another selection, and with the tab.
+    for hide in [false, true] {
+        h.click(at, PointerButton::Secondary);
+        assert!(bars.open_panel_menu(&mut h.editor));
+        if hide {
+            h.editor.run_command("window.game").unwrap();
+        } else {
+            h.editor.select(Some("stage/beacon".into()));
+        }
+        h.frame(vec![]);
+        h.frame(vec![]);
+        bars.frame(&h.editor);
+        let ctx = h.ctx.clone();
+        assert!(!bars.check_panel_menu(&h.editor, &ctx), "{hide}");
+    }
+    h.editor.run_command("window.scene").unwrap();
+    h.frame(vec![]);
+    h.frame(vec![]);
     // A right-button press that flew the camera (RMB + W) opens no menu on release.
     let press = |pressed| Event::PointerButton {
         pos: at,
@@ -521,13 +536,12 @@ fn right_click_menus_hand_the_selection_to_an_agent() {
     h.frame(vec![w(true)]);
     h.frame(vec![w(false), press(false)]);
     h.frame(vec![]);
-    assert!(h.editor.scene_input.menu.is_none(), "no menu after flying");
+    assert!(h.editor.panel_menu.is_none(), "no menu after flying");
     // Hierarchy: the row's context menu has the same entry.
     h.editor.status.clear();
     let row = h.rect("label:stage/beacon").center();
     h.click(row, PointerButton::Secondary);
     h.frame(vec![]);
-    let mut bars = super::bars::drive::Driver::new(&h.editor);
     assert!(bars.open_panel_menu(&mut h.editor));
     bars.pick_open(&mut h.editor, "Copy Context for AI");
     assert_eq!(h.editor.selected.as_deref(), Some("stage/beacon"));

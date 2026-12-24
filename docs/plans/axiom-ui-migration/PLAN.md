@@ -559,4 +559,10 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
   - 圖:`target/ui-m3/l-options-tween.png`、`l-options-camera.png`、`l-options-audio.png`、`l-options-none.png`(離屏)。
   - 自審找到 `325a00d` 的一個錯:面板縮到沒有畫面、再回到原本的大小時,不會再出現(G-94 的繞法不完整)。已修,有測試。
   - 變異測試 18 個:12 個第一次就被抓到,4 個補測試後抓到,2 個是多餘的一行(刪除)。
+- **Scene 畫面的右鍵選單**(完成,2026-12-25)。`viewport.rs` 的 `scene_menu`:改用面板的選單(`PanelMenu`),和 Hierarchy 的列選單同一套。選取改變或 Scene 分頁不在時關閉。與 egui 版不同:停用的項目沒有原因提示(G-77)。
+- **不受缺口阻擋的部分都換完了**(2026-12-25 盤點)。剩下的 egui 與各自等的缺口:
+  - G-75(數字欄可拖曳、滑桿):Inspector 與它的表單(`form.rs`,Graphs 與 Animator 的右欄、Resource、Material 也用它)、World、Input Map、Preferences、吸附間距、VFX/Shader/UI Editor 的欄位;升級本身等 G-90。
+  - G-84(提示框畫不出面板):Scene 右下角的 Frame/Fullscreen 按鈕(面板只有 66 px 寬,貼著視窗底邊)。
+  - G-82、G-83:dock 與所有對話框的視窗外框、Graphs 的 live 視窗。
+  - 3D 畫面上的線、把手、標籤與 FPS 用 egui 的 painter 畫,和 dock 一起在 M4 收尾時換。
 - **送 Codex 之前先自審**(2026-12-25 起,使用者要求):重讀完整 diff,直到連續一輪沒有新發現。這一批自審三輪,自己找到並修掉 5 個問題;變異測試 14 個:12 個被抓到,1 個補測試,1 個是多餘的一行(刪除)。
