@@ -25,6 +25,8 @@ pub(crate) enum Face {
 
 #[derive(Default)]
 pub(crate) struct Tile {
+    /// What the pointer's hits report: the thing, wherever its tile is.
+    pub id: u64,
     pub label: String,
     /// At the right end of a row of the list.
     pub detail: String,
@@ -49,9 +51,9 @@ pub(crate) struct Look {
 /// What the pointer did to a tile.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Hit {
-    Click(usize, PointerButton),
+    Click(u64, PointerButton),
     /// The left button took it along.
-    Drag(usize),
+    Drag(u64),
 }
 
 #[derive(Default)]
@@ -66,7 +68,7 @@ pub(crate) struct Grid {
     first: usize,
     hovered: Option<usize>,
     /// The tile a button went down on, the button and where.
-    pressed: Option<(usize, PointerButton, [f32; 2])>,
+    pressed: Option<(u64, PointerButton, [f32; 2])>,
     /// The pointer holds the scroll bar.
     bar: bool,
     hits: Vec<Hit>,
@@ -123,10 +125,24 @@ impl Grid {
         self.hits.drain(..)
     }
 
-    /// The place of the tile `at` in a grid at `rect`.
+    /// Lets go of whatever the pointer holds.
+    pub(crate) fn release(&mut self) {
+        (self.pressed, self.bar) = (None, false);
+        self.lines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release();
+    }
+
+    fn id(&self, at: usize) -> Option<u64> {
+        let tile = self.tiles.get(at.checked_sub(self.first)?)?;
+        Some(tile.id)
+    }
+
+    /// The place of the tile `at` in a grid at `rect`, when it was last painted.
     fn place(&self, lines: &Rows, rect: Rect, at: usize) -> Rect {
         let [w, h] = self.look.tile;
-        let y = rect.y + (at / self.columns.max(1)) as f32 * lines.height - lines.scroll;
+        let y = rect.y + (at / self.columns.max(1)) as f32 * lines.height - lines.painted;
         if self.look.list {
             return Rect::new(rect.x, y, lines.width(rect), h);
         }
@@ -295,7 +311,8 @@ impl WidgetPaintProvider for GridWidget {
     fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
         let mut grid = self.grid();
         let grid = &mut *grid;
-        let lines = self.lines.rows();
+        let mut lines = self.lines.rows();
+        lines.painted = lines.scroll;
         let mut children = Vec::with_capacity(grid.tiles.len() * 2 + 1);
         let mut tiles = std::mem::take(&mut grid.tiles);
         for (at, tile) in (grid.first..).zip(&mut tiles) {
@@ -363,8 +380,9 @@ impl WidgetPaintProvider for GridWidget {
         }
         match kind {
             "pointerdown" => {
-                grid.pressed = over.map(|at| (at, button, [x, y]));
-                if button == PointerButton::Left && over.is_some() {
+                let id = over.and_then(|at| grid.id(at));
+                grid.pressed = id.map(|id| (id, button, [x, y]));
+                if button == PointerButton::Left && id.is_some() {
                     // It may be dragged out of the panel.
                     ctx.request_capture = Some(true);
                 }
@@ -372,11 +390,11 @@ impl WidgetPaintProvider for GridWidget {
             }
             "pointermove" => {
                 let far = |[px, py]: [f32; 2]| (x - px).hypot(y - py) > DRAG;
-                let left = |(_, b, from): &mut (usize, PointerButton, [f32; 2])| {
+                let left = |(_, b, from): &mut (u64, PointerButton, [f32; 2])| {
                     *b == PointerButton::Left && far(*from)
                 };
-                if let Some((at, ..)) = grid.pressed.take_if(left) {
-                    grid.hits.push(Hit::Drag(at));
+                if let Some((id, ..)) = grid.pressed.take_if(left) {
+                    grid.hits.push(Hit::Drag(id));
                     ctx.state
                         .insert(TIP.into(), TypedValue::String(String::new()));
                 }
@@ -392,10 +410,11 @@ impl WidgetPaintProvider for GridWidget {
                 if button == PointerButton::Left {
                     ctx.request_capture = Some(false);
                 }
-                if let Some((at, pressed, _)) = grid.pressed.take() {
+                if let Some((id, pressed, _)) = grid.pressed.take() {
                     // Released on another tile, or on none: no click.
-                    if ctx.press_matched && pressed == button && over == Some(at) {
-                        grid.hits.push(Hit::Click(at, button));
+                    let same = over.and_then(|at| grid.id(at)) == Some(id);
+                    if ctx.press_matched && pressed == button && same {
+                        grid.hits.push(Hit::Click(id, button));
                     }
                 }
                 true

@@ -119,7 +119,7 @@ impl Editor {
 
     /// While a key is being captured for the Input Map, the editor's shortcuts stand down
     /// (the key goes to the binding instead).
-    pub(super) fn keys_captured(&self, ctx: &egui::Context) -> bool {
+    pub(crate) fn keys_captured(&self, ctx: &egui::Context) -> bool {
         !self.previewing && self.tuning.input.capturing(ctx)
     }
 

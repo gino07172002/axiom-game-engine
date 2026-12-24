@@ -341,6 +341,13 @@ fn write_folder(
     }
 }
 
+/// The ID of a row or a tile, from what it stands for.
+fn id_of(thing: impl Hash) -> u64 {
+    let mut id = std::hash::DefaultHasher::new();
+    thing.hash(&mut id);
+    id.finish()
+}
+
 fn indent(depth: usize) -> f32 {
     depth.min(8) as f32 * LEVEL
 }
@@ -422,15 +429,15 @@ impl AssetBrowser {
         let Some(rows) = &self.rows else { return };
         let mut tree = locked(&self.view.tree);
         let x = tree.clicked_x;
-        for (row, button) in tree.clicks() {
+        for (id, button) in tree.clicks() {
             if button != PointerButton::Left {
                 continue;
             }
-            let Some(at) = row.checked_sub(1) else {
+            if id == id_of("") {
                 intents.push(Intent::Folder(String::new()));
                 continue;
-            };
-            let Some(node) = (self.view.folders.get(at)).map(|at| &rows.tree[*at as usize]) else {
+            }
+            let Some(node) = rows.tree.iter().find(|node| id_of(&*node.path) == id) else {
                 continue;
             };
             let arrow = FOLD + indent(node.depth + 1);
@@ -442,20 +449,23 @@ impl AssetBrowser {
         }
         drop(tree);
         if let Some(view) = &self.usages {
-            for (row, button) in locked(&self.view.usages).clicks() {
-                if let (Some(usage), PointerButton::Left) = (view.rows.get(row), button) {
+            for (id, button) in locked(&self.view.usages).clicks() {
+                let at = view.lines.iter().position(|line| id_of(line) == id);
+                let usage = at.and_then(|at| view.rows.get(at));
+                if let (Some(usage), PointerButton::Left) = (usage, button) {
                     intents.push(Intent::Jump(usage.owner.clone()));
                 }
             }
         }
         let shown = self.shown.as_ref().map_or(&[][..], |(_, shown)| shown);
         for hit in locked(&self.view.grid).hits() {
-            let (Hit::Click(at, _) | Hit::Drag(at)) = hit;
-            let Some(entry) = shown.get(at).map(|i| &rows.entries[*i as usize]) else {
+            let (Hit::Click(id, _) | Hit::Drag(id)) = hit;
+            let mut entries = shown.iter().map(|i| &rows.entries[*i as usize]);
+            let Some(entry) = entries.find(|e| id_of((e.kind.name(), &e.id)) == id) else {
                 continue;
             };
             let this = (entry.kind, entry.id.clone());
-            if hit == Hit::Click(at, PointerButton::Right) {
+            if hit == Hit::Click(id, PointerButton::Right) {
                 self.view.menu = Some(this);
                 intents.push(Intent::Menu(TILE_MENU));
                 continue;
@@ -464,7 +474,7 @@ impl AssetBrowser {
                 // The Scene and the reference fields take it from egui.
                 let (kind, id) = this.clone();
                 egui::DragAndDrop::set_payload(ui.ctx(), AssetDrag { kind, id });
-            } else if hit != Hit::Click(at, PointerButton::Left) {
+            } else if hit != Hit::Click(id, PointerButton::Left) {
                 continue;
             } else if ui.input(|i| {
                 i.pointer
@@ -691,9 +701,11 @@ impl AssetBrowser {
         list.fill(height, count, key.finish(), |at, row| {
             let Some(at) = at.checked_sub(1) else {
                 let all = rows.entries.len();
+                row.id(id_of(""));
                 return write_folder(row, "Assets/", all, 0, open.is_empty(), None);
             };
             let node = &rows.tree[self.view.folders[at] as usize];
+            row.id(id_of(&*node.path));
             let fold = (node.children).then(|| !self.collapsed.contains(&node.path));
             let selected = open == node.path;
             write_folder(row, &node.name, node.count, node.depth + 1, selected, fold);
@@ -737,6 +749,7 @@ impl AssetBrowser {
             }
             (tile.face, tile.selected) = (face, selected);
             let entry = &rows.entries[i];
+            tile.id = id_of((entry.kind.name(), &entry.id));
             let (badge, ink) = badge(entry.kind);
             (tile.badge, tile.ink) = (badge, ink);
             tile.icon = Some(kind_icon(entry.kind));
@@ -769,6 +782,7 @@ fn write_usages(list: &Mutex<List>, height: f32, view: &UsageView) -> bool {
     let mut list = locked(list);
     list.height = USAGE_ROW;
     list.fill(height, view.rows.len(), key.finish(), |at, row| {
+        row.id(id_of(&view.lines[at]));
         row.add(Cell::Text(Text {
             cut: true,
             ..text(view.lines[at].clone(), theme::TEXT, 11.0)
@@ -801,6 +815,13 @@ impl Editor {
         }
         let mut intents = vec![];
         self.assets.input(ui, panel, &mut intents);
+        if !panel.holds() {
+            // Also when the panel was hidden with a button down.
+            let view = &self.assets.view;
+            locked(&view.grid).release();
+            locked(&view.tree).release();
+            locked(&view.usages).release();
+        }
         for menu in [FILTER_MENU, NEW_MENU, TILE_MENU] {
             if let Some(at) = self.take_pick(menu) {
                 intents.extend(self.assets.picked(menu, at, ui.ctx()));
@@ -867,27 +888,48 @@ impl Editor {
 
     fn asset_menu(&self, menu: &'static str, ui: &Ui, panel: &Panel) -> Option<PanelMenu> {
         let below = |id: &str| panel.rect(id).map(|r| r.left_bottom() + vec2(0.0, 2.0));
+        let at = match menu {
+            FILTER_MENU => below("filter"),
+            NEW_MENU => below("new"),
+            _ => ui.ctx().pointer_latest_pos(),
+        }?;
+        Some(PanelMenu {
+            panel: "assets",
+            id: menu,
+            at,
+            items: Box::new(move |editor| editor.asset_items(menu)),
+        })
+    }
+
+    /// The entries of a menu now; none when what it is about is gone.
+    fn asset_items(&self, menu: &'static str) -> Vec<PanelItem> {
         let busy = self.dirty() || self.previewing;
-        let (at, items): (_, Vec<(String, bool, bool)>) = match menu {
+        let rows = self.assets.rows.as_ref();
+        let items: Vec<(String, bool, bool)> = match menu {
             FILTER_MENU => {
                 let filter = &self.assets.filter;
-                let kinds = &self.assets.rows.as_ref()?.kind_titles;
                 let all = ("All kinds".to_owned(), *filter == Filter::All, false);
                 let kind = |(kind, title, _): &(AssetKind, String, usize)| {
                     (title.clone(), *filter == Filter::Kind(*kind), false)
                 };
-                let items = std::iter::once(all).chain(kinds.iter().map(kind));
-                (below("filter")?, items.collect())
+                let kinds = rows.map_or(&[][..], |rows| &rows.kind_titles);
+                std::iter::once(all).chain(kinds.iter().map(kind)).collect()
             }
             NEW_MENU => {
                 let item = |(command, title): (&str, &str)| {
                     let blocked = self.asset_command_blocked(command).is_some();
                     (title.to_owned(), false, blocked)
                 };
-                (below("new")?, NEW.into_iter().map(item).collect())
+                NEW.into_iter().map(item).collect()
             }
             _ => {
-                let (kind, _) = self.assets.view.menu.as_ref()?;
+                let tile = self.assets.view.menu.as_ref();
+                let there = |(kind, id): &&(AssetKind, String)| {
+                    rows.is_some_and(|rows| rows.find(*kind, id).is_some())
+                };
+                let Some((kind, _)) = tile.filter(there) else {
+                    return vec![];
+                };
                 let items = [
                     ("Open", busy),
                     ("Place in Scene", busy || !kind.placeable()),
@@ -896,8 +938,7 @@ impl Editor {
                     ("Copy reference", false),
                 ];
                 let item = |(title, off): (&str, bool)| (title.to_owned(), false, off);
-                let at = ui.ctx().pointer_latest_pos()?;
-                (at, items.into_iter().map(item).collect())
+                items.into_iter().map(item).collect()
             }
         };
         let item = |(n, (label, checked, disabled))| PanelItem {
@@ -906,11 +947,7 @@ impl Editor {
             disabled,
             run: BarRun::Pick(menu, n),
         };
-        Some(PanelMenu {
-            id: menu,
-            at,
-            items: items.into_iter().enumerate().map(item).collect(),
-        })
+        items.into_iter().enumerate().map(item).collect()
     }
 
     #[cfg(test)]

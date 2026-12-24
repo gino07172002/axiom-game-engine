@@ -63,9 +63,10 @@ fn the_menus_of_the_assets_open_over_the_window() {
         ("All kinds", Filter::All),
     ] {
         h.click(h.at("assets:filter"));
-        let mut items = h.editor.panel_menu.as_ref().unwrap().items.iter();
+        let menu = h.editor.panel_menu.as_ref().unwrap();
+        let mut items = (menu.items)(&h.editor).into_iter();
         let label = items.find(|item| item.label.starts_with(entry));
-        let label = label.unwrap().label.clone();
+        let label = label.unwrap().label;
         assert!(d.open_panel_menu(&mut h.editor), "{entry}");
         d.pick_open(&mut h.editor, &label);
         h.frame();
@@ -122,9 +123,9 @@ fn the_menus_of_the_assets_open_over_the_window() {
     let mut h = opened();
     h.click(h.at("assets:new"));
     let menu = h.editor.panel_menu.as_ref().unwrap();
-    let off: Vec<&str> = (menu.items.iter())
+    let off: Vec<String> = ((menu.items)(&h.editor).into_iter())
         .filter(|item| item.disabled)
-        .map(|item| &*item.label)
+        .map(|item| item.label)
         .collect();
     assert_eq!(off, ["UI Document…", "Input Map…"]);
     assert!(d.open_panel_menu(&mut h.editor));
@@ -224,6 +225,65 @@ fn a_dragged_asset_is_dropped_only_where_it_can_be() {
     assert!(actions.is_empty());
     h.frame();
     assert!(!egui::DragAndDrop::has_any_payload(&h.ctx));
+}
+
+#[test]
+fn a_press_is_for_the_asset_that_was_under_it() {
+    let mut h = opened();
+    let bench = h.at("asset:prefab:bench");
+    h.run(vec![Event::PointerMoved(bench)]);
+    h.press(bench, true);
+    // Meanwhile an agent adds a prefab before it: another asset is under the pointer.
+    let mut world = town();
+    let prefab = world.prefabs["bench"].clone();
+    world.prefabs.insert("aaa".into(), prefab);
+    h.editor.update(2, world, true);
+    h.frame();
+    h.frame();
+    assert!(h.editor.rects["asset:prefab:aaa"].contains(bench));
+    h.press(bench, false);
+    h.frame();
+    assert_eq!(h.editor.assets.selected, None);
+    // A tile's menu closes with its asset.
+    let at = h.at("asset:prefab:aaa");
+    right_click(&mut h, at);
+    let mut d = Driver::new(&h.editor);
+    assert!(d.open_panel_menu(&mut h.editor));
+    h.editor.update(3, town(), true);
+    h.frame();
+    d.frame(&h.editor);
+    assert!(!d.check_panel_menu(&h.editor, &h.ctx));
+}
+
+#[test]
+fn a_hidden_panel_holds_nothing() {
+    let mut h = Harness::with(town(), "window.assets");
+    let at = h.at(SHORT);
+    h.run(vec![Event::PointerMoved(at)]);
+    h.press(at, true);
+    h.editor.run_command("window.console").unwrap();
+    h.frame();
+    h.frame();
+    h.editor.run_command("window.assets").unwrap();
+    h.frame();
+    h.run(vec![Event::PointerMoved(at + vec2(20.0, 0.0))]);
+    h.run(vec![Event::PointerMoved(at + vec2(40.0, 0.0))]);
+    assert!(!egui::DragAndDrop::has_any_payload(&h.ctx));
+    h.press(at, false);
+    h.frame();
+    assert_eq!(h.editor.assets.selected, None);
+}
+
+#[test]
+fn delete_in_the_fields_is_no_shortcut() {
+    let mut h = opened();
+    h.delete_in_a_field_is_no_shortcut("assets:search", "npc/rin");
+    assert_eq!(h.editor.assets.query, "xb");
+    let mut h = opened();
+    h.click(h.at(SHORT));
+    h.click(h.at("assets:rename"));
+    h.delete_in_a_field_is_no_shortcut("assets:rename_text", "npc/rin");
+    assert_eq!(h.editor.assets.rename.as_deref(), Some("xb"));
 }
 
 #[test]

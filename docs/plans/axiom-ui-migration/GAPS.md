@@ -23,6 +23,7 @@
 | D2 必要 | `Dock` 的分頁可以有自己的標題與圖示(和 ID 分開)、個別設定能不能關閉;放不下的分頁從「…」選得到 | 15 個分頁的一組在 600 px 寬時,每個分頁都到得了 | G-83 |
 | I1 必要 | 內嵌的 `UiSession`(沒有 `desktop` 功能)也有 `ime_preedit(surface, text, cursor)` 與 `ime_cursor_area(surface)` | 引擎視窗裡打注音:組字中的字顯示在欄位內並有底線,候選字視窗在游標旁 | G-85 |
 | I2 必要 | 綁定的文字欄連續收到多個輸入事件時,以最新的值接著編輯,不必先排版 | 不呼叫 `resolve_*`,連送 `text_input("a")`、`text_input("b")`,綁定值是 `ab` | G-86 |
+| I3 必要 | `MenuBar` 與下拉選單可以用鍵盤操作:取得焦點、方向鍵移動、Enter 執行、Esc 關閉 | 不用滑鼠:Tab 到選單列,右鍵到 Edit,下鍵開啟並選到 Undo,Enter 執行 | G-88 |
 | F6 必要 | 選單(`MenuBar`、`ContextMenu`)高過視窗時可以捲動 | 40 個項目的選單在 600 px 高的視窗裡,每一項都點得到 | G-78 |
 | F7 必要 | 選單項目可以有 `tooltip`,停用的項目也顯示(`disabled_tooltip`) | 滑鼠停在停用的項目上,看得到為什麼停用 | G-77 |
 | F8 次要 | `icon_uv` 接受 0–1 的比例,或在文件寫明是貼圖像素 | 512 px 圖集裡的一格用一種寫明的單位就能畫對 | G-79 |
@@ -137,6 +138,7 @@ B 組(`encode_to_view`、`prepare`、`hit_test`、`release_gpu_resources`、共�
 | G-85 | 不啟用 `desktop` 功能時,`UiSession` 沒有輸入法的組字接口:`on_ime_preedit`、`on_ime_commit`、`ime_cursor_area` 都只在 `impl StandaloneUiApp for UiSession` 裡(`axiom-ui/src/lib.rs`,讀碼) | M4b:Console 篩選欄打中文 | 卡(看不到正在組的字;候選字視窗只能放在整個欄位下方,不在游標處) | 跳過:確認後的字照常輸入,組字過程不顯示 | 待 Axiom UI |
 | G-86 | 有雙向綁定的 `Input` 編輯的是上次排版時的文字:兩次排版之間來了兩個輸入事件,第二個會蓋掉第一個 | M4b:Console 篩選欄在同一幀收到 `AGE ` 和 `2`,只剩 `2`(測試實測) | 錯(幀率低或打字快時掉字) | 引擎端在同一幀的兩個編輯事件之間多排版一次(`Panel::input`) | 已繞過,待 Axiom UI |
 | G-87 | 顯示清單只要有一處改變,繪製端就整張重建:每段文字重新整形、全部頂點重新上傳(`build_fast_batch`,讀碼) | M4b:1920×1080 的清單每幀捲動 7 px,約 50 列、150 段文字:引擎端排版 0.09 ms,加上繪製 2.4 ms(debug、依賴 opt-level 2,中位數,200 幀) | 小(只在內容改變的幀;不變時不重畫) | 不繞過 | 待 Axiom UI |
+| G-88 | `MenuBar`、`ContextMenu` 沒有鍵盤操作:`MenuBar` 不能取得焦點,`ContextMenu` 能取得焦點但沒有選中的項目(讀碼) | Codex 第 17 輪:編輯器的列無法用鍵盤到達 | 中(選單列與開啟後的下拉清單只能用滑鼠;每個命令仍可從命令面板執行) | 工具列按鈕由引擎端接上 Tab、Enter、Space(`Bars::key`);選單跳過 | 待 Axiom UI |
 | G-100 | 提示框不折行:寬度跟著最長的一行走,高度只算 `lines()`;長過 session 的部分被切掉 | M9 的 Profiler:說明量測範圍的提示有 300 到 600 字,egui 版會自動折行(讀碼:`pipeline.rs` 的提示框;實測:`target/panel-png/profiler.png` 的面板只有約 800×180) | 卡(要手動斷行;矮的分頁裡長提示仍會被切掉) | 這些說明在程式裡自己分行 | 部分繞過,待 Axiom UI |
 | G-101 | `Splitter` 寫出的是 `(x / 1200).clamp(0.15, 0.85)`:分母固定 1200 px,不看容器多寬,也只有比例沒有像素 | M9 的 Assets:資料夾樹、使用處、詳細資料三條欄寬(讀碼:`standard_widgets.rs` 的 `SplitterWidget`) | 卡(內建的不能用) | 編輯器自己的元件 `Split`(`asset_browser/view.rs`)寫出指標的位置,欄寬由宿主算 | 已繞過,待 Axiom UI |
 | G-102 | 沒有虛擬化的圖塊格或帶貼圖的清單;拖放只在同一個 session 內,拖不到別的 session 或宿主的畫面 | M9 的 Assets:縮圖格,拖到 Scene 與 Inspector 的欄位(讀碼) | 中 | 編輯器自己的元件 `Grid`(`rows/grid.rs`)只排看得到的格子;拖出的東西交給 egui 的拖放,指標旁的名稱也由 egui 畫,等 Scene 與 Inspector 換過去再改 | 已繞過,待 Axiom UI |

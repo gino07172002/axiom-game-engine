@@ -109,6 +109,7 @@ pub(crate) struct LogEntry {
 
 impl LogEntry {
     fn write(&self, row: &mut Row) {
+        row.id(self.seq);
         let small = |text: String, color| Text {
             text,
             color,
@@ -1398,28 +1399,31 @@ impl Editor {
         panel.begin(ui)?;
         let mut command: Option<(&'static str, String)> = None;
         for action in panel.take() {
-            let console = &self.debug.console;
             match action.name.as_str() {
                 "clear" => command = Some(("console.clear", String::new())),
                 "source" => {
-                    let all = std::iter::once(("all", None));
-                    let named = Source::ALL.into_iter().map(|s| (s.name(), Some(s)));
-                    let items = all.chain(named).map(|(name, value)| PanelItem {
-                        label: name.to_owned(),
-                        checked: console.source == value,
-                        disabled: false,
-                        run: BarRun::Command("console.filter", Some(format!("source={name}"))),
-                    });
+                    let items = |editor: &Editor| {
+                        let all = std::iter::once(("all", None));
+                        let named = Source::ALL.into_iter().map(|s| (s.name(), Some(s)));
+                        let item = |(name, value): (&str, _)| PanelItem {
+                            label: name.to_owned(),
+                            checked: editor.debug.console.source == value,
+                            disabled: false,
+                            run: BarRun::Command("console.filter", Some(format!("source={name}"))),
+                        };
+                        all.chain(named).map(item).collect()
+                    };
                     self.panel_menu = panel.rect("source").map(|r| PanelMenu {
+                        panel: "console",
                         id: "console_source",
                         at: r.left_bottom() + egui::vec2(0.0, 2.0),
-                        items: items.collect(),
+                        items: Box::new(items),
                     });
                     ui.ctx().request_repaint();
                 }
                 name => {
                     if let Some(at) = Level::ALL.iter().position(|l| l.name() == name) {
-                        let mut levels = console.levels;
+                        let mut levels = self.debug.console.levels;
                         levels[at] = !levels[at];
                         command = Some(("console.filter", levels_arg(&levels)));
                     }
@@ -1435,11 +1439,10 @@ impl Editor {
             .rows()
             .clicks()
             .find(|(_, b)| *b == axiom_ui::PointerButton::Left);
-        if let Some((row, _)) = clicked {
-            let console = &self.debug.console;
-            let entry = console.view.get(row).and_then(|seq| console.get(*seq));
-            if let Some(entry) = entry.filter(|e| e.entity.is_some()) {
-                command = Some(("console.open", entry.seq.to_string()));
+        if let Some((seq, _)) = clicked {
+            let entry = self.debug.console.get(seq);
+            if entry.is_some_and(|e| e.entity.is_some()) {
+                command = Some(("console.open", seq.to_string()));
             }
         }
         if let Some((id, arg)) = command {

@@ -73,10 +73,12 @@ pub(crate) struct Bars {
     /// The drop-down the press under way closed: its own button does not open it again.
     closing: Option<&'static str>,
     /// The open menu of a panel, and the one the last press closed.
-    panel_menu: Option<&'static str>,
+    panel_menu: Option<super::panel::PanelMenu>,
     panel_closed: Option<&'static str>,
     /// A menu may be open: its entries follow the editor.
     live: bool,
+    /// A button has the keyboard.
+    keys: bool,
     /// Whose the held buttons are (left, right, middle).
     held: [Option<Route>; 3],
     hovered: bool,
@@ -583,6 +585,7 @@ impl Bars {
             panel_menu: None,
             panel_closed: None,
             live: false,
+            keys: false,
             held: [None; 3],
             hovered: false,
             last_live: None,
@@ -638,8 +641,17 @@ impl Bars {
         };
         menu_entries(editor, &mut self.menu);
         set("menu".into(), &self.menu);
-        if let Some(name) = self.open.filter(|name| *name != PANEL) {
-            popup_entries(editor, name, &mut self.popup);
+        if let Some(name) = self.open {
+            if let (PANEL, Some(menu)) = (name, &self.panel_menu) {
+                self.popup.clear();
+                for item in (menu.items)(editor) {
+                    let mut entry = self.popup.entry("popup", &item.label, item.run);
+                    (entry.checked, entry.disabled) = (item.checked, item.disabled);
+                    self.popup.items.push(entry.value());
+                }
+            } else {
+                popup_entries(editor, name, &mut self.popup);
+            }
             set(format!("{name}_items"), &self.popup);
         }
     }
@@ -708,14 +720,17 @@ impl Bars {
             if left {
                 self.send("pointerup", x, y)?;
                 self.run_given(editor, runs);
+                // Only the menu row and the drop-downs have entries to keep up to date.
+                self.live &= self.open.is_some() || self.on_menu(x, y);
             }
             return Ok(route);
         }
         let route = self.route(x, y);
         self.panel_closed = None;
+        self.leave_keys();
         if route == Route::Pass {
             self.held[slot] = None;
-            let panel = self.panel_menu;
+            let panel = self.panel_menu.as_ref().map(|menu| menu.id);
             if self.close() {
                 self.panel_closed = panel;
             }
@@ -732,6 +747,82 @@ impl Bars {
             }
         }
         Ok(route)
+    }
+
+    /// A point (window pixels) is on the menu row or on one of its drop-downs.
+    fn on_menu(&self, x: f32, y: f32) -> bool {
+        let hit = (self.session).hit_test(1, x / self.scale, y / self.scale);
+        hit.is_some_and(|hit| hit.author_id == "menu")
+    }
+
+    fn leave_keys(&mut self) {
+        if std::mem::take(&mut self.keys) {
+            self.session.set_focus(1, None, false);
+        }
+    }
+
+    /// A key went down while nothing else wants the keyboard. Tab goes through the buttons of the
+    /// bars and then on to the panels; Enter and Space use the focused one. Menus have no keyboard
+    /// (GAPS.md G-88). `true`: nothing else may see the key.
+    pub(crate) fn key(
+        &mut self,
+        key: &str,
+        shift: bool,
+        editor: &Editor,
+        runs: &mut Vec<BarRun>,
+    ) -> Result<bool> {
+        if self.hidden || !self.drawn || !(key == "Tab" || self.keys) {
+            return Ok(false);
+        }
+        match key {
+            "Tab" => {
+                let at = self.session.focused_id(1).map(str::to_owned);
+                self.session.set_focus(1, None, false);
+                // Where a round begins is where it ends.
+                let first = self.next_button(shift)?;
+                let mut next = first.clone();
+                if let Some(at) = at.filter(|_| self.keys) {
+                    self.session.set_focus(1, Some(&at), true);
+                    next = self
+                        .next_button(shift)?
+                        .filter(|next| Some(next) != first.as_ref());
+                }
+                self.keys = true;
+                if next.is_none() {
+                    self.leave_keys();
+                }
+                Ok(next.is_some())
+            }
+            "Enter" | "Space" => {
+                self.press_key(key, false)?;
+                self.run_given(editor, runs);
+                Ok(true)
+            }
+            "Escape" => {
+                self.leave_keys();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Focuses the next button, past the closed drop-downs, which can be focused too.
+    fn next_button(&mut self, back: bool) -> Result<Option<String>> {
+        for _ in 0..=POPUPS.len() {
+            self.press_key("Tab", back)?;
+            let id = self.session.focused_id(1);
+            if let Some(id) = id.filter(|id| !id.ends_with("_menu")) {
+                return Ok(Some(id.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn press_key(&mut self, key: &str, shift: bool) -> Result<()> {
+        let mut event = axiom_ui::UiKeyEvent::press(key);
+        event.modifiers.shift = shift;
+        self.session.key_event_on_surface(1, &event)?;
+        Ok(())
     }
 
     /// The wheel over the bars or a menu of theirs scrolls nothing under it.
@@ -752,6 +843,7 @@ impl Bars {
             self.session.cancel_pointer_on_surface(1);
         }
         self.close();
+        self.leave_keys();
         self.hovered = false;
     }
 
@@ -825,23 +917,27 @@ impl Bars {
 
     /// Opens a panel's menu, over the whole window. Not one that the press on its own button just
     /// closed.
-    pub(crate) fn open_panel_menu(&mut self, menu: super::panel::PanelMenu) {
+    pub(crate) fn open_panel_menu(&mut self, menu: super::panel::PanelMenu, editor: &Editor) {
         if self.panel_closed.take() == Some(menu.id) {
             return;
         }
-        self.popup.clear();
-        for item in menu.items {
-            let mut entry = self.popup.entry("popup", &item.label, item.run);
-            (entry.checked, entry.disabled) = (item.checked, item.disabled);
-            self.popup.items.push(entry.value());
-        }
-        let items = TypedValue::List(self.popup.items.clone());
-        self.session.set_state(format!("{PANEL}_items"), items);
+        let at = menu.at;
         self.open = Some(PANEL);
-        self.panel_menu = Some(menu.id);
+        self.panel_menu = Some(menu);
         self.live = true;
+        self.refresh_menus(editor);
         let id = format!("{PANEL}_menu");
-        (self.session).open_context_menu(1, &id, menu.at.x, menu.at.y);
+        (self.session).open_context_menu(1, &id, at.x, at.y);
+    }
+
+    /// Closes the menu of a panel that `shown` says is gone, or that has nothing to offer.
+    pub(crate) fn check_panel_menu(&mut self, shown: impl FnOnce(&str) -> bool) {
+        let Some(menu) = &self.panel_menu else {
+            return;
+        };
+        if !shown(menu.panel) || self.popup.items.is_empty() {
+            self.close();
+        }
     }
 
     pub(crate) fn take_failure(&mut self) -> Option<anyhow::Error> {
@@ -1029,9 +1125,37 @@ pub(super) mod drive {
         pub(in crate::editor) fn open_panel_menu(&mut self, editor: &mut Editor) -> bool {
             self.frame(editor);
             if let Some(menu) = editor.panel_menu.take() {
-                self.bars.open_panel_menu(menu);
+                self.bars.open_panel_menu(menu, editor);
             }
             self.frame(editor);
+            self.bars.open == Some(PANEL)
+        }
+        /// The checked entries of the menu a panel opened.
+        pub(in crate::editor) fn checked(&self) -> Vec<String> {
+            let entries = self
+                .bars
+                .popup
+                .items
+                .iter()
+                .filter_map(|entry| match entry {
+                    TypedValue::Record(entry) => Some(entry),
+                    _ => None,
+                });
+            let on = entries.filter(|e| e.get("checked") == Some(&TypedValue::Bool(true)));
+            on.filter_map(|e| match &e["label"] {
+                TypedValue::String(label) => Some(label.to_string()),
+                _ => None,
+            })
+            .collect()
+        }
+        /// Closes the menu of a panel that is gone, as the window does. `true`: one is open.
+        pub(in crate::editor) fn check_panel_menu(
+            &mut self,
+            editor: &Editor,
+            ctx: &egui::Context,
+        ) -> bool {
+            self.bars
+                .check_panel_menu(|panel| editor.panels.shows(panel, ctx));
             self.bars.open == Some(PANEL)
         }
         /// Clicks an entry of the menu that is open.
@@ -1143,6 +1267,67 @@ mod tests {
         let one = editor.world.scenes[0].id.clone();
         d.pick(&mut editor, d.place("scene"), &one);
         assert_eq!(editor.scene.as_deref(), Some(one.as_str()));
+    }
+
+    #[test]
+    fn the_keyboard_goes_through_the_buttons_and_on() {
+        let editor = editor();
+        let mut d = Driver::new(&editor);
+        let mut runs = vec![];
+        let mut key = |d: &mut Driver, key: &str, shift| {
+            let took = d.bars.key(key, shift, &editor, &mut runs).unwrap();
+            d.frame(&editor);
+            (took, std::mem::take(&mut runs))
+        };
+        for other in ["Enter", "Space", "Escape"] {
+            assert_eq!(key(&mut d, other, false), (false, vec![]), "{other}");
+        }
+        let mut round = |back: bool| {
+            let mut ids = vec![];
+            while key(&mut d, "Tab", back).0 {
+                ids.push(d.bars.session.focused_id(1).unwrap().to_owned());
+                assert!(ids.len() < 60, "{ids:?}");
+            }
+            assert!(d.bars.session.focused_id(1).is_none() && !d.bars.keys);
+            ids
+        };
+        let forth = round(false);
+        let mut back = round(true);
+        back.reverse();
+        assert_eq!(forth, back);
+        for id in ["world", "play", "preferences"] {
+            assert!(forth.iter().any(|f| f == id), "{id} in {forth:?}");
+        }
+        assert!(!forth.iter().any(|f| f == "stop"), "disabled");
+        // Enter and Space use the focused button; a press anywhere takes the keyboard back.
+        let play = BarRun::Command("play.start", None);
+        for (press, runs) in [("Enter", vec![play.clone()]), ("Space", vec![play])] {
+            while d.bars.session.focused_id(1) != Some("play") {
+                assert!(key(&mut d, "Tab", false).0);
+            }
+            assert_eq!(key(&mut d, press, false), (true, runs), "{press}");
+            assert!(key(&mut d, "Escape", false).0);
+            assert!(!key(&mut d, "Enter", false).0);
+        }
+        assert!(key(&mut d, "Tab", false).0);
+        d.click_at(&editor, [900.0, 500.0]);
+        assert!(!key(&mut d, "Enter", false).0);
+        d.bars.hide();
+        assert!(!d.bars.key("Tab", false, &editor, &mut vec![]).unwrap());
+    }
+
+    #[test]
+    fn a_toolbar_click_leaves_no_menu_to_keep_up_to_date() {
+        let editor = editor();
+        let mut d = Driver::new(&editor);
+        d.click_at(&editor, d.place("preferences"));
+        assert!(!d.bars.live);
+        d.click_at(&editor, d.place("world"));
+        assert!(d.bars.live);
+        d.bars.close();
+        let file = d.text("File").unwrap();
+        d.click_at(&editor, file);
+        assert!(d.bars.live);
     }
 
     #[test]

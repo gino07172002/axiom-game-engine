@@ -82,6 +82,16 @@ fn the_trace_is_filtered_paused_and_picked_from_its_panel() {
 }
 
 #[test]
+fn delete_in_the_trace_filter_is_no_shortcut() {
+    let mut h = Harness::new();
+    h.editor.run_command("window.trace").unwrap();
+    h.frame();
+    h.frame();
+    h.delete_in_a_field_is_no_shortcut("trace:text", "stage/crate");
+    assert_eq!(h.editor.debug.trace.text, "xb");
+}
+
+#[test]
 fn the_trace_follows_its_end_and_is_idle_without_events() {
     let mut h = Harness::played("window.trace");
     emit(&mut h, 60);

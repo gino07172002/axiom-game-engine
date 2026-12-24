@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-24 — Claude (Opus 5.6) — Codex round 17 fixes (branch `engine-separation`, local only, never pushed)
+
+**Done:** round 17 on M4b (0 P0, 9 P1, 1 P2), all fixed; list in PLAN. For panel authors: `PanelMenu` names its `panel` and its `items` are a function of the editor, asked again while the menu is open; `Row::id` is what `clicks()` reports (default: the row's number); `panel::typing(ctx)` replaces checks for a focused egui text field. New gap G-88 (menus have no keyboard).
+
+**Verification (debug):** tests 1570 passed / 0 failed / 9 ignored; fmt, B1-B3 and the external plugin fixture exit 0; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261224-173629-562`). Clippy failed in that run on one long type in `panel.rs`; after giving it an alias fmt and clippy exit 0. The `editor::` tests were then run three times on the same executable: the first process ended without a result line (its output was filtered, no Windows error event, cause unknown; perhaps the access violation in `vulkan-1.dll` seen once before), the next two runs passed (285). The other tests and the smoke were not repeated after the alias. Mutations: 12, all caught (one only after a stronger test).
+
+**Not verified:** the window's part of the toolbar keyboard (`App::bars_event`) has no automatic test and was not tried in a live window; real mouse and input method as before.
+
+**Next:** both panel lines (`ui-line-ad`, `ui-line-bc`) merge this commit; when they report, merge them, full gate, Codex round 18. Then M5.
+
 ## 2026-12-24 — Claude (Opus 5.6) — M4b: Axiom UI panels, the Console first (branch `engine-separation`, local only, never pushed)
 
 **Done:** `editor/panel.rs` (a panel is a session drawn into its own texture, shown by its egui tab; input comes through egui), `editor/rows.rs` (virtual list), menus of panels opened by the bars, the Console on top of them. Gaps G-84 to G-87.

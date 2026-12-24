@@ -157,6 +157,8 @@ impl Trace {
             self.builds as u64,
             |at, row| match self.rows[at] {
                 TraceRow::Tick(session, tick) => {
+                    // No entry has it.
+                    row.id(u64::MAX);
                     row.add(Cell::Text(Text {
                         mono: true,
                         ..text(format!("tick {tick}"), TEXT, 12.0)
@@ -164,6 +166,7 @@ impl Trace {
                     row.add(Cell::Text(text(format!("Play #{session}"), MUTED, 11.0)));
                 }
                 TraceRow::Entry(seq) => {
+                    row.id(seq);
                     if let Some(entry) = self.get(seq) {
                         entry.write(row);
                     }
@@ -208,12 +211,10 @@ impl Editor {
             .rows()
             .clicks()
             .find(|(_, b)| *b == axiom_ui::PointerButton::Left);
-        if let Some((row, _)) = clicked {
-            let trace = &self.debug.trace;
-            if let Some(TraceRow::Entry(seq)) = trace.rows.get(row) {
-                if trace.get(*seq).is_some_and(|e| e.entity.is_some()) {
-                    command = Some(("trace.open", seq.to_string()));
-                }
+        if let Some((seq, _)) = clicked {
+            let entry = self.debug.trace.get(seq);
+            if entry.is_some_and(|e| e.entity.is_some()) {
+                command = Some(("trace.open", seq.to_string()));
             }
         }
         if let Some((id, arg)) = command {

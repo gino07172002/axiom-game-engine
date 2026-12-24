@@ -1161,8 +1161,9 @@ impl App {
         let size = [window.width(), window.height()].map(|v| (v * points).round() as u32);
         let ready = ready.and_then(|()| bars.prepare(editor, size));
         if let Some(menu) = editor.panel_menu.take() {
-            bars.open_panel_menu(menu);
+            bars.open_panel_menu(menu, editor);
         }
+        bars.check_panel_menu(|panel| editor.panels.shows(panel, &self.ctx));
         match ready {
             Ok(()) => {
                 let [x, y, w, h] = bars.middle();
@@ -1202,6 +1203,12 @@ impl App {
             return Route::Pass;
         }
         let [x, y] = self.bars_cursor.0;
+        // Nobody else has the keyboard, and the key is no shortcut of the window system.
+        let free = !self.game_input
+            && !self.modifiers.control_key()
+            && !self.modifiers.alt_key()
+            && !editor.keys_captured(&self.ctx)
+            && self.ctx.memory(|m| m.focused()).is_none();
         let result = match event {
             WindowEvent::CursorMoved { .. } => bars.moved(x, y),
             WindowEvent::CursorLeft { .. } => bars.leave().map(|()| Route::Pass),
@@ -1230,6 +1237,23 @@ impl App {
                     && bars.close() =>
             {
                 Ok(Route::Take)
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state == ElementState::Pressed && free => {
+                let key = match event.physical_key {
+                    PhysicalKey::Code(KeyCode::Tab) => "Tab",
+                    PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => "Enter",
+                    PhysicalKey::Code(KeyCode::Space) => "Space",
+                    PhysicalKey::Code(KeyCode::Escape) => "Escape",
+                    _ => return Route::Pass,
+                };
+                let mut runs = std::mem::take(&mut editor.bar_runs);
+                let took = bars.key(key, self.modifiers.shift_key(), editor, &mut runs);
+                editor.bar_runs = runs;
+                took.map(|took| if took { Route::Take } else { Route::Pass })
             }
             _ => Ok(Route::Pass),
         };

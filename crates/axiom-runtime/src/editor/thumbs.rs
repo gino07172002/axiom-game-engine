@@ -4,9 +4,8 @@
 //! material colours) and materials (a sphere in the material tint) are rendered off-screen on
 //! the editor's GPU device from the worker thread and read back. The main thread only uploads
 //! finished pixels (as pictures of the editor's panels), a few per frame, and keeps at most
-//! [`TEXTURE_BUDGET`]
-//! (more only while more cells are visible; the least recently drawn are evicted and come back
-//! from the disk cache). Nothing here is ever written to a world revision.
+//! [`TEXTURE_BUDGET`] (more only while more cells are visible; the least recently drawn are
+//! evicted and come back from the disk cache). Nothing here is ever written to a world revision.
 use super::panel::{Image, Images};
 use crate::jobs::{Job, Outcome, Progress};
 use axiom_core::assets::{AssetEntry, AssetKind};

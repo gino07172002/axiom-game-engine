@@ -66,10 +66,13 @@ pub(crate) struct Rows {
     /// Where on the thumb the pointer holds it.
     drag: Option<f32>,
     hovered: Option<usize>,
-    pressed: Option<usize>,
-    clicks: Vec<(usize, PointerButton)>,
+    /// The IDs of the rows the held buttons (left, right, middle) went down on.
+    pressed: [Option<u64>; 3],
+    clicks: Vec<(u64, PointerButton)>,
     /// Where in its row the last click was, from the left.
     pub clicked_x: f32,
+    /// Where the list was scrolled to when it was last painted: what a click is aimed at.
+    painted: f32,
     /// Times rows were written (tests: not per frame).
     #[cfg(test)]
     pub fills: usize,
@@ -77,6 +80,7 @@ pub(crate) struct Rows {
 
 #[derive(Default)]
 pub(crate) struct Row {
+    id: u64,
     cells: Vec<Cell>,
     selected: bool,
     tip: String,
@@ -89,6 +93,12 @@ pub(crate) struct Row {
 impl Row {
     pub(crate) fn add(&mut self, cell: Cell) -> &mut Self {
         self.cells.push(cell);
+        self
+    }
+    /// What a click reports; without one the row's number. Rows that can move need it: a click
+    /// is a press and a release on the same row.
+    pub(crate) fn id(&mut self, id: u64) -> &mut Self {
+        self.id = id;
         self
     }
     /// Shown while the pointer rests on the row.
@@ -164,6 +174,7 @@ impl Rows {
             row.tip.clear();
             row.selected = false;
             row.laid_for = [0.0; 2];
+            row.id = at as u64;
             write(at, row);
         }
         #[cfg(test)]
@@ -173,9 +184,15 @@ impl Rows {
         true
     }
 
-    /// The rows clicked since this was last asked.
-    pub(crate) fn clicks(&mut self) -> std::vec::Drain<'_, (usize, PointerButton)> {
+    /// The IDs of the rows clicked since this was last asked.
+    pub(crate) fn clicks(&mut self) -> std::vec::Drain<'_, (u64, PointerButton)> {
         self.clicks.drain(..)
+    }
+
+    /// Lets go of whatever the pointer holds.
+    pub(crate) fn release(&mut self) {
+        self.drag = None;
+        self.pressed = [None; 3];
     }
 
     /// Scrolls so that `row` is on screen.
@@ -231,8 +248,12 @@ impl Rows {
 
     fn at(&self, rect: Rect, x: f32, y: f32) -> Option<usize> {
         let inside = rect.contains(x, y) && x < rect.x + self.width(rect);
-        let row = ((y - rect.y + self.scroll) / self.height.max(1.0)) as usize;
+        let row = ((y - rect.y + self.painted) / self.height.max(1.0)) as usize;
         (inside && row < self.count).then_some(row)
+    }
+
+    fn line(&self, row: usize) -> Option<&Row> {
+        self.lines.get(row.checked_sub(self.first)?)
     }
 }
 
@@ -412,6 +433,7 @@ impl WidgetPaintProvider for RowsWidget {
         let mut rows = self.rows();
         let rows = &mut *rows;
         let (width, scale) = (rows.width(ctx.rect), rows.scale);
+        rows.painted = rows.scroll;
         let mut children = Vec::with_capacity(rows.lines.len() * 4 + 2);
         for (at, row) in (rows.first..).zip(&mut rows.lines) {
             let y = ctx.rect.y + at as f32 * rows.height - rows.scroll;
@@ -452,9 +474,15 @@ impl WidgetPaintProvider for RowsWidget {
         let mut rows = self.rows();
         let left = button == PointerButton::Left;
         let over = rows.at(ctx.rect, x, y);
+        let id = over.and_then(|row| rows.line(row)).map(|row| row.id);
+        let slot = match button {
+            PointerButton::Left => 0,
+            PointerButton::Right => 1,
+            _ => 2,
+        };
         match kind {
             "pointerdown" => {
-                rows.pressed = over;
+                rows.pressed[slot] = id;
                 if let Some(thumb) = rows.thumb(ctx.rect).filter(|t| left && x >= t.x - 2.0) {
                     // Beside the thumb, its middle comes to the pointer.
                     let inside = (thumb.y..thumb.bottom()).contains(&y);
@@ -475,7 +503,7 @@ impl WidgetPaintProvider for RowsWidget {
                 }
                 if std::mem::replace(&mut rows.hovered, over) != over {
                     ctx.dirty_paint = true;
-                    let row = over.and_then(|at| rows.lines.get(at.checked_sub(rows.first)?));
+                    let row = over.and_then(|row| rows.line(row));
                     let tip = row.map_or(String::new(), |row| row.tip.clone());
                     ctx.state.insert(TIP.into(), TypedValue::String(tip));
                 }
@@ -485,9 +513,9 @@ impl WidgetPaintProvider for RowsWidget {
                 if left && rows.drag.take().is_some() {
                     ctx.request_capture = Some(false);
                     ctx.dirty_paint = true;
-                } else if let Some(row) = rows.pressed.take().filter(|_| ctx.press_matched) {
+                } else if let Some(row) = rows.pressed[slot].take().filter(|_| ctx.press_matched) {
                     // Released on another row, or on none: no click.
-                    if over == Some(row) {
+                    if id == Some(row) {
                         rows.clicked_x = x - ctx.rect.x;
                         rows.clicks.push((row, button));
                     }
@@ -495,7 +523,7 @@ impl WidgetPaintProvider for RowsWidget {
                 true
             }
             "pointercancel" => {
-                rows.drag = None;
+                rows.release();
                 ctx.dirty_paint = true;
                 true
             }

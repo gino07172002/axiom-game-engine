@@ -92,6 +92,16 @@ fn the_dialog_is_filled_with_the_mouse_and_the_keyboard() {
 }
 
 #[test]
+fn delete_in_the_fields_is_no_shortcut() {
+    for field in ["out", "title"] {
+        let mut h = opened();
+        h.delete_in_a_field_is_no_shortcut(&format!("build:{field}"), "stage/crate");
+        let (out, title, _) = dialog(&h);
+        assert_eq!(if field == "out" { out } else { title }, "xb");
+    }
+}
+
+#[test]
 fn a_running_build_shows_its_progress_and_is_cancelled() {
     let mut h = opened();
     assert!(shown(&h, "build") && !shown(&h, "cancel"));
