@@ -203,6 +203,22 @@ fn plugin(gpu: Option<&(wgpu::Device, wgpu::Queue, wgpu::Texture)>) -> Value {
     json!({"first_prepare_ms": first_ms, "steady": steady, "relayout": relayout, "render_cpu": render_cpu})
 }
 
+/// Marks systems paint every frame (plan M3): the name tags of `content/axiom-town`, with the
+/// camera still. `frame` is painting and drawing them.
+fn marks(gpu: Option<&(wgpu::Device, wgpu::Queue, wgpu::Texture)>) -> Value {
+    let town = runtime("axiom-town");
+    let mut huds = PluginHuds::default();
+    let view = HudView::default();
+    let paint = measure(|_| huds.prepare(&town, view, SIZE[0], SIZE[1], 1.0).unwrap());
+    let frame = gpu.map(|(device, queue, target)| {
+        measure(|_| {
+            huds.prepare(&town, view, SIZE[0], SIZE[1], 1.0).unwrap();
+            assert!(huds.render_or_fail(device, queue, target, 1.0, 16.0) > 0);
+        })
+    });
+    json!({"paint": paint, "frame": frame})
+}
+
 fn main() {
     let gpu = gpu();
     println!(
@@ -213,6 +229,7 @@ fn main() {
             "adv": scene("adv", gpu.as_ref()),
             "axiom_town": scene("axiom-town", gpu.as_ref()),
             "action_plugin": plugin(gpu.as_ref()),
+            "town_marks": marks(gpu.as_ref()),
         })
     );
 }

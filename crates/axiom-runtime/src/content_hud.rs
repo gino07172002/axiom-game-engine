@@ -2806,6 +2806,33 @@ mod tests {
         }
     }
 
+    /// The labels of the save and load buttons fit on one line (Axiom UI GAPS G-67).
+    #[test]
+    fn the_session_buttons_hold_their_labels_on_one_line() {
+        let h = hud(&pack("adv"), true);
+        let mut seen = 0;
+        for c in &h.list.as_ref().unwrap().commands {
+            let DisplayCmd::DrawGlyphRun {
+                text,
+                size,
+                weight,
+                font_family,
+                max_width: Some(max),
+                ..
+            } = c
+            else {
+                continue;
+            };
+            if ["SAVE / 存檔", "LOAD / 讀檔"].contains(&text.as_str()) {
+                let fonts: &dyn axiom_ui::TextMeasurer = &*h.fonts;
+                let line = fonts.measure_text_weighted(text, font_family, *size, *weight, None);
+                assert!(line.0 <= *max, "{text}: {} in {max}", line.0);
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 2);
+    }
+
     /// `ui_layout` reports the document's own panels and widgets, not the HUD's additions.
     #[test]
     fn ui_layout_leaves_out_the_hud_additions() {

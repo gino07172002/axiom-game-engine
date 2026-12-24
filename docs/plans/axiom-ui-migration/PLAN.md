@@ -425,5 +425,7 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
   - 畫不出來的標記(空的、NaN)直接略過:一個壞指令會讓 Axiom UI 拒絕整份清單,全部 HUD 就會退回 egui。
   - 內容 HUD 與外掛 HUD 共用一份 `FontSystem`:名牌可以用內容的字型,字型檔也只載入一次。
   - 沒選的做法:另開一個 `RuntimeSystem` 介面(FPS、RTS 同時需要文件與標記,會多一套開關規則);每個標記一個 AUL 節點(數量變動就要重建文件)。
-- **第 2 片:標記介面 + nameplate**(2026-12-24)。
+- **第 2 片:標記介面 + nameplate**(完成,2026-12-24)。對照圖 `target/ui-m3/s2-town-egui.png`、`s2-axiom-town.png`:位置、字型、外框、陰影、淡出一致。
+  - 量測(debug,1280×720,`content_hud_bench` 的 `town_marks`,一次):畫 axiom-town 的名牌每幀 0.03 ms、53 次配置;連同送 GPU 0.12 ms、101 次配置。配置來自文字指令自帶的 `String`(字型名與內容)。
+- **升級到 Axiom UI `c2595a0`**(tag `v0.10.0-m10e`,2026-12-24,使用者通知):G-67、G-68、G-69、G-70 驗收通過(見 GAPS)。外掛 HUD 現在可以用 `ScrollView` 和 `on press: emit`。
 - 新缺口:G-64(自動寬度的 `Text` 折行,必要)、G-65、G-66。

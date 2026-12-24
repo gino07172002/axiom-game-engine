@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2026-12-24 — Claude (Opus 5.6) — M2 closed, M3 slice 2 (name tags), Axiom UI `c2595a0` (branch `engine-separation`, local only, never pushed)
+
+**Done:** M2 closed by the user; `target/ui-m2/before/` deleted (screenshot kept as `target/ui-m2/after/start-egui.png`). `Hud::paint` + `axiom_runtime::marks` (`Painter`): what systems draw anew each frame, below all HUD documents, without input; name tags use it. Content and plugin HUDs share one `FontSystem`. Axiom UI pin `dbfb6be` → `c2595a0` (tag `v0.10.0-m10e`): G-67, G-68, G-69, G-70 accepted (GAPS); new G-71 (missing re-exports, worked around with a direct `axiom-ui-core` dependency).
+
+**Verification (debug):** gate 1538/0/7, fmt, clippy, B1–B3, fixture 10/10; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261224-092201-539`, no screenshot inspected). After it only one test in `marks.rs` got more assertions: the marks tests, fmt and clippy rerun. Mutations: 8 run, 6 caught; of the other two, one is equivalent (fully faded tags are skipped twice) and one was a missing assertion, added and then caught, with one more on the fade. Screenshots compared: `target/ui-m3/s2-town-egui.png` / `s2-axiom-town.png`, `s2-action.png`, `u4-adv.png`.
+
+**Not verified:** keyboard, gamepad, right click, wheel, touch in a live window. Not reviewed by Codex yet: the round 14 fix, slice 2 and this upgrade (review them with the next slice).
+
+**Next:** M3 slice 3: the FPS HUD. Its egui HUD also replaces the host's bar and pause button (it returns `Some` without `draw_generic`, as showcase does), so the new HUD needs a way to say that; `bg=linear(90, ..)` gives the menu's shade; the host's FPS readout makes the HUD's own FPS number unnecessary. Then rhythm, showcase, RTS (minimap needs input).
+
+**Gotchas:** two wgpu instances in one test can give devices that compare equal: use one device per test. After the intermediate build files are deleted a full debug build takes about 25 minutes.
+
 ## 2026-12-23 — Claude (Opus 5.6) — Axiom UI upgraded to `dbfb6be` (branch `engine-separation`, local only, never pushed)
 
 **Done:** pin `282369f` → `dbfb6be` (tag `v0.10.0-m10d`); host uses the new status text, focus order, scroll-to-focus, slider step and stacking order; the page filter (G-59) and the fixed label widths (G-64) are gone. GAPS: the reported 11 items checked one by one; new G-67 (session buttons measured at 13 px, drawn at 14: "SAVE / 存檔" still wraps in ADV).
@@ -18,7 +30,7 @@
 
 **Codex round 14** (0 P0, 5 P1; 1 reachable in shipped content): that one fixed with a test (a press held over a reload); 4 hypothetical ones to backlog (PLAN). Mutation 1/1 caught. Gate (debug) 1533/0/7, fmt, clippy, B1–B3, fixture passed (a first run failed: the runtime unit test process died with an access violation inside `vulkan-1.dll`, the system Vulkan loader, right after `hdr_build::tests::detached_post_worker_blocks_overlap_through_gpu_cleanup_and_complete_timeout_succeeds` failed; neither file changed, cause not found; log `target/ui-m3/gate14-crash.log`); `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261224-050055-932`, no screenshot inspected).
 
-**Next:** ask the user whether another review round is wanted; ask the user to close M2; clean the intermediate build files (user's wish, keep the exes); then M3 slice 2.
+**Next:** done or moved to the entry above.
 
 **Gotchas:** D: was completely full (0 GB); the gate failed at linking. `target/debug/incremental` alone held over 30 GB. Check free space before a gate. 2026-12-23: all intermediate build files deleted at the user's request (29 → 144 GB free); build with `CARGO_INCREMENTAL=0` to keep them small.
 

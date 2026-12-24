@@ -976,27 +976,10 @@ Window #root \"\" pointer_events=none:
         }
     }
 
-    /// Axiom UI refuses an authored `emit` (GAPS G-70). The press stays the HUD's all the same.
-    #[test]
-    fn a_press_whose_handler_fails_is_still_the_huds() {
-        struct Emits;
-        impl Hud for Emits {
-            fn document(&self) -> Cow<'_, str> {
-                "use Studio
-
-Window #root \"\" pointer_events=none:
-  Box #a anchor=top-left offset=20,20 w=80 h=22 pointer_events=auto:
-    on press:
-      emit a
-"
-                .into()
-            }
-            fn update(&self, _: &RuntimeState, _: &HudView, _: &mut HudValues) -> bool {
-                true
-            }
-        }
+    /// HUDs with one document, laid out in a 1280 × 720 window.
+    fn written(document: &str) -> PluginHuds {
         let mut huds = PluginHuds::default();
-        huds.entry(0, ID, Emits.document()).unwrap();
+        huds.entry(0, ID, document.into()).unwrap();
         huds.mark_drawn();
         let entry = &mut huds.entries[0];
         entry
@@ -1004,11 +987,53 @@ Window #root \"\" pointer_events=none:
             .resolve_display_list(1280.0, 720.0, 0.0)
             .unwrap();
         entry.shown = true;
+        huds
+    }
+
+    /// A press handler can `emit` a command; the release gives it. One that does what it may
+    /// not (here: write a value of the host) fails, and the press stays the HUD's all the same.
+    #[test]
+    fn a_press_handler_emits_its_command_and_a_failing_one_keeps_the_press() {
+        let document = |command: &str| {
+            format!(
+                "use Studio
+
+Window #root \"\" pointer_events=none:
+  Box #a anchor=top-left offset=20,20 w=80 h=22 pointer_events=auto:
+    on press:
+      {command}
+"
+            )
+        };
+        let mut huds = written(&document("emit a"));
+        let at = centre(&huds, "a");
+        assert_eq!(click(&mut huds, at), Some((ID.into(), "a".into())));
+
+        let mut huds = written(&document("set value = 1"));
         let (x, y) = centre(&huds, "a");
         let error = huds.pointer(Pointer::Down, x, y).unwrap_err();
         assert!(format!("{error:#}").contains("not permitted"), "{error:#}");
         assert!(huds.owns_release());
         assert_eq!(huds.pointer(Pointer::Up, x, y).unwrap(), (true, None));
+    }
+
+    /// A list squeezed to nothing does not end the game (Axiom UI GAPS G-68).
+    #[test]
+    fn a_tiny_scroll_view_is_laid_out() {
+        for (w, h) in [(4, 4), (16, 16), (200, 20), (20, 200)] {
+            for bars in ["vertical", "horizontal", "both"] {
+                let huds = written(&format!(
+                    "use Studio
+
+Window #root \"\":
+  ScrollView #list w={w} h={h} scroll_bars={bars}:
+    Column w=900 h=900:
+      Text \"a\"
+"
+                ));
+                assert!(huds.rect(ID, "list").is_some(), "{w} {h} {bars}");
+            }
+        }
     }
 
     /// With two HUDs Tab goes from the last button of one to the first of the other, and

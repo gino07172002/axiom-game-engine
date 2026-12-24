@@ -429,6 +429,21 @@ mod tests {
         assert_eq!(huds.marks.images.len(), 1, "one image for all of them");
         assert!(frames.iter().all(|(_, slice)| slice.iter().any(|m| *m > 0)));
 
+        // Each text starts at the padding of its frame; far tags are fainter than near ones.
+        let mut frame = Rect::new(0.0, 0.0, 0.0, 0.0);
+        let mut alphas = std::collections::BTreeSet::new();
+        for c in &huds.marks.list.commands {
+            match c {
+                DisplayCmd::DrawImage { dst_rect, .. } => frame = *dst_rect,
+                DisplayCmd::DrawGlyphRun { x, color, .. } if color.r > 0 => {
+                    assert!((x - frame.x - 8.0).abs() < 0.01, "{x} in {frame:?}");
+                    alphas.insert(color.a);
+                }
+                _ => {}
+            }
+        }
+        assert!(alphas.len() > 1 && alphas.contains(&255), "{alphas:?}");
+
         // Where the head is, in logical pixels.
         let state = runtime.state();
         let (slot, entity) = (state.compiled.entities.iter().enumerate())
