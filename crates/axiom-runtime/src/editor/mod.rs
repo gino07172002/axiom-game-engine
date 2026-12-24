@@ -53,6 +53,8 @@ mod chrome_tests;
 #[cfg(test)]
 mod coedit_tests;
 #[cfg(test)]
+mod debug_panel_tests;
+#[cfg(test)]
 mod debug_tests;
 #[cfg(test)]
 mod dock_tests;

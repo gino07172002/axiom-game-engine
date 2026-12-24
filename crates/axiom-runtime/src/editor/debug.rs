@@ -22,6 +22,8 @@ use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+mod trace_panel;
+
 /// Console entries kept (oldest dropped first).
 pub(crate) const CONSOLE_CAPACITY: usize = 512;
 /// Event trace entries kept.
@@ -515,6 +517,8 @@ pub(crate) struct Trace {
     order: Vec<(u32, u64, u64)>,
     rows_key: (u64, u64),
     pub builds: usize,
+    /// The filter text last written into the panel's field.
+    field: String,
     // Collection state for the current runtime.
     runtime_session: String,
     session: u32,
@@ -540,6 +544,7 @@ impl Default for Trace {
             order: vec![],
             rows_key: (u64::MAX, u64::MAX),
             builds: 0,
+            field: String::new(),
             runtime_session: String::new(),
             session: 0,
             gameplay_seq: 0,
@@ -1473,157 +1478,6 @@ impl Editor {
             let rect = panel.row_rect("rows", row);
             self.rects
                 .extend(rect.map(|r| (format!("console:row:{seq}"), r)));
-        }
-    }
-
-    /// Event trace tab body.
-    pub(super) fn trace_tab(&mut self, ui: &mut Ui) {
-        let icons = self.icons;
-        let mut command: Option<(&'static str, Option<String>)> = None;
-        header(ui, |ui| {
-            let paused = self.debug.trace.paused;
-            let r = theme::icon_button(
-                ui,
-                icons,
-                if paused { Icon::Play } else { Icon::Pause },
-                if paused {
-                    "Resume (trace.pause)"
-                } else {
-                    "Pause (trace.pause)"
-                },
-                paused,
-            );
-            self.rects.insert("trace:pause".into(), r.rect);
-            if r.clicked() {
-                command = Some(("trace.pause", None));
-            }
-            let r = theme::icon_button(ui, icons, Icon::Delete, "Clear (trace.clear)", false);
-            self.rects.insert("trace:clear".into(), r.rect);
-            if r.clicked() {
-                command = Some(("trace.clear", None));
-            }
-            theme::divider(ui);
-            for kind in TraceKind::ALL {
-                let on = self.debug.trace.kinds[kind as usize];
-                let r = ui.selectable_label(
-                    on,
-                    RichText::new(kind.name()).color(if on { kind.color() } else { MUTED }),
-                );
-                self.rects
-                    .insert(format!("trace:kind:{}", kind.name()), r.rect);
-                if r.clicked() {
-                    let mut kinds = self.debug.trace.kinds;
-                    kinds[kind as usize] = !on;
-                    command = Some(("trace.filter", Some(kinds_arg(&kinds))));
-                }
-            }
-            let mut text = self.debug.trace.text.clone();
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut text)
-                    .hint_text("Filter name / object")
-                    .desired_width(150.0),
-            );
-            self.rects.insert("trace:text".into(), edit.rect);
-            if edit.changed() {
-                command = Some(("trace.filter", Some(format!("text={text}"))));
-            }
-            let t = &self.debug.trace;
-            let mut info = format!("{} kept", t.len());
-            if t.paused || t.skipped > 0 {
-                info.push_str(&format!(" · {} skipped while paused", t.skipped));
-            }
-            if t.dropped > 0 {
-                info.push_str(&format!(" · {} older dropped", t.dropped));
-            }
-            if t.missed > 0 {
-                info.push_str(&format!(
-                    " · {} missed (runtime keeps only the newest 128 / 64)",
-                    t.missed
-                ));
-            }
-            caption(ui, info);
-        });
-        self.debug.trace.refresh_rows();
-        if self.debug.trace.rows.is_empty() {
-            caption(
-                ui,
-                if self.previewing {
-                    "No events yet. Gameplay events, rules, narrative steps, cross-package events and FSM state changes appear here, grouped by tick."
-                } else {
-                    "Recorded during Play: gameplay events, rules, narrative steps, cross-package events and FSM state changes, grouped by tick."
-                },
-            );
-        }
-        let mut open = None;
-        let trace = &self.debug.trace;
-        let rects = &mut self.rects;
-        egui::ScrollArea::vertical()
-            .id_salt("trace_rows")
-            .auto_shrink([false, false])
-            .stick_to_bottom(!trace.paused)
-            .show_rows(ui, ROW, trace.rows.len(), |ui, range| {
-                // Rows are clicked as a whole (selectable labels would take the click).
-                ui.style_mut().interaction.selectable_labels = false;
-                for row in &trace.rows[range] {
-                    match row {
-                        TraceRow::Tick(session, tick) => {
-                            ui.horizontal(|ui| {
-                                ui.set_min_height(ROW - 2.0);
-                                ui.label(
-                                    RichText::new(format!("tick {tick}"))
-                                        .monospace()
-                                        .strong()
-                                        .color(TEXT),
-                                );
-                                caption(ui, format!("Play #{session}"));
-                            });
-                        }
-                        TraceRow::Entry(seq) => {
-                            let Some(e) = trace.get(*seq) else { continue };
-                            let r = ui
-                                .horizontal(|ui| {
-                                    ui.set_min_height(ROW - 2.0);
-                                    ui.add_space(14.0);
-                                    ui.label(
-                                        RichText::new(format!("{:<9}", e.kind.name()))
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(e.kind.color()),
-                                    );
-                                    ui.label(RichText::new(&*e.name).color(TEXT));
-                                    if let Some(d) = &e.detail {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&**d).size(11.0).color(MUTED),
-                                            )
-                                            .truncate(),
-                                        );
-                                    }
-                                    if let Some(id) = &e.entity {
-                                        ui.label(
-                                            RichText::new(format!("→ {id}"))
-                                                .size(11.0)
-                                                .color(ACCENT),
-                                        );
-                                    }
-                                })
-                                .response
-                                .interact(egui::Sense::click());
-                            rects.insert(format!("trace:row:{seq}"), r.rect);
-                            if r.clicked() && e.entity.is_some() {
-                                open = Some(*seq);
-                            }
-                        }
-                    }
-                }
-            });
-        if let Some(seq) = open {
-            command = Some(("trace.open", Some(seq.to_string())));
-        }
-        if let Some((id, arg)) = command {
-            if let Err(e) = self.run_command_with(id, arg.as_deref()) {
-                self.set_error(format!("{e:#}"));
-            }
         }
     }
 
