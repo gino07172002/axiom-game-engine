@@ -9,12 +9,14 @@
 需要、但 Axiom UI 目前做不到或不完整的功能,依「擋住哪個階段」排序。每項的「完成條件」是引擎這邊回來驗收的方式;細節與發生位置見下面紀錄的同號條目。
 
 - **對照版本**:引擎固定在 `c2595a0`(tag `v0.10.0-m10e`)。上一份清單(對照 `dbfb6be` 的 F0–F2)已逐項驗收,狀態見下方各條目;更早的清單在 git 歷史裡。
+- **`v0.11.0-m11b`(`4f198e6`)試升級**(2026-12-24):引擎不用改就能編譯,但 12 個測試失敗,全部來自下面的 R1。引擎先留在 `c2595a0`;R1 修好後再升級並逐項驗收 M11 與 M11b 的功能,在那之前下表各項都還沒有驗收。
 - **做完之後**:提交到 Axiom UI 並給 commit,引擎升級固定的 rev,逐項驗收、更新狀態。
 
 ### 還缺的
 
 | 優先 | 功能 | 完成條件 | 缺口 |
 |---|---|---|---|
+| R1 必要(擋住升級) | 宿主用 `set_state` 改了影響版面的綁定值(`visible=@x`、`w=@x`、`h=@x`、`text=@x`…),下一次 `resolve` 要重新排版 | `Panel #p visible=@show`:先以 `show=false` 排版一次,`set_state(show, true)` 後再排版,`layout_rect("p")` 有值;`w=@w` 從 100 改成 200,矩形寬變成 200。兩者都要在「第一次排版之後」測 | G-90 |
 | F1 必要 | `Slider` 用過之後仍跟著綁定值走(宿主改值、撤銷、寫入失敗時滑塊要回到真正的值);拖曳中才用自己的草稿 | 拖一次滑桿後由宿主 `set_state` 同一路徑,滑塊畫在新值 | G-75 |
 | F2 必要 | `Button` 文字可以靠左(`text_align=left`) | 清單式按鈕(展場目錄、之後編輯器的清單)文字靠左對齊 | G-73 |
 | F3 必要 | 查詢元件在畫面上的矩形(含捲動與裁切),以及「捲到看得見」(`scroll_into_view(id)`) | `ScrollView` 捲動後,宿主拿到的矩形跟著動;不用自己算捲動量 | G-76 |
@@ -144,6 +146,7 @@ B 組(`encode_to_view`、`prepare`、`hit_test`、`release_gpu_resources`、共�
 | G-87 | 顯示清單只要有一處改變,繪製端就整張重建:每段文字重新整形、全部頂點重新上傳(`build_fast_batch`,讀碼) | M4b:1920×1080 的清單每幀捲動 7 px,約 50 列、150 段文字:引擎端排版 0.09 ms,加上繪製 2.4 ms(debug、依賴 opt-level 2,中位數,200 幀) | 小(只在內容改變的幀;不變時不重畫) | 不繞過 | 待 Axiom UI |
 | G-88 | `MenuBar`、`ContextMenu` 沒有鍵盤操作:`MenuBar` 不能取得焦點,`ContextMenu` 能取得焦點但沒有選中的項目(讀碼) | Codex 第 17 輪:編輯器的列無法用鍵盤到達 | 中(選單列與開啟後的下拉清單只能用滑鼠;每個命令仍可從命令面板執行) | 工具列按鈕由引擎端接上 Tab、Enter、Space(`Bars::key`);選單跳過 | 待 Axiom UI |
 | G-89 | 任何一個按鍵放開都會解除滑鼠捕捉(`pipeline.rs` 的 `pointerup` 結尾,`e67b0e9` 仍是如此),進行中的左鍵拖曳就斷了 | Codex 第 18 輪:Assets 的捲軸拖到一半按放右鍵(測試實測) | 小(少見;滑桿、分隔線、捲軸都受影響) | 引擎端的面板一次只接受一個按鍵的按壓(`Panel::event`) | 已繞過,待 Axiom UI |
+| G-90 | m11 起的退步:`UiSession::set_state` 呼叫 `sync_bound_resolved_props`(`crates/axiom-ui-core/src/pipeline.rs`),把新值直接寫進 `resolved_props`;接著 `resolve` 拿它當「舊值」和新解析的比較(`layout_relevant_props_changed(&prev_resolved, &self.resolved_props)`),看不出差別,`dirty_layout` 維持 false,畫面用新值、版面用舊的 | 試升級 `4f198e6`:Assets 欄寬與圖塊大小、Build 進度與取消、Graphs 工具列、動畫分頁、內容 HUD(隱藏的 HUD 仍吃掉點擊)等 12 個測試失敗;在暫存複本拿掉寫入 `resolved_props` 的那段迴圈後,12 個都通過 | 做不到(不能升級) | 建議:同步時若改到的是影響版面的屬性(`LAYOUT_KEYS`),同時設 `dirty_layout = true`;或只同步 `EditBuffer`,不碰 `resolved_props`(G-86 只需要前者,引擎的連續輸入測試在拿掉後仍通過)。另外,這個函式每次 `set_state` 都走訪整棵樹,節點多、每幀改很多值時成本會放大(讀碼,未量測) | 待 Axiom UI |
 | G-100 | 提示框不折行:寬度跟著最長的一行走,高度只算 `lines()`;長過 session 的部分被切掉 | M9 的 Profiler:說明量測範圍的提示有 300 到 600 字,egui 版會自動折行(讀碼:`pipeline.rs` 的提示框;實測:`target/panel-png/profiler.png` 的面板只有約 800×180) | 卡(要手動斷行;矮的分頁裡長提示仍會被切掉) | 這些說明在程式裡自己分行 | 部分繞過,待 Axiom UI |
 | G-101 | `Splitter` 寫出的是 `(x / 1200).clamp(0.15, 0.85)`:分母固定 1200 px,不看容器多寬,也只有比例沒有像素 | M9 的 Assets:資料夾樹、使用處、詳細資料三條欄寬(讀碼:`standard_widgets.rs` 的 `SplitterWidget`) | 卡(內建的不能用) | 編輯器自己的元件 `Split`(`asset_browser/view.rs`)寫出指標的位置,欄寬由宿主算 | 已繞過,待 Axiom UI |
 | G-102 | 沒有虛擬化的圖塊格或帶貼圖的清單;拖放只在同一個 session 內,拖不到別的 session 或宿主的畫面 | M9 的 Assets:縮圖格,拖到 Scene 與 Inspector 的欄位(讀碼) | 中 | 編輯器自己的元件 `Grid`(`rows/grid.rs`)只排看得到的格子;拖出的東西交給 egui 的拖放,指標旁的名稱也由 egui 畫,等 Scene 與 Inspector 換過去再改 | 已繞過,待 Axiom UI |
