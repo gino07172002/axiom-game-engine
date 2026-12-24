@@ -166,8 +166,9 @@ pub(crate) struct Panel {
     composing: bool,
     modifiers: KeyModifiers,
     revision: i64,
-    /// The egui pass it was last shown in.
+    /// The egui pass it was last shown in, and the layer.
     pass: u64,
+    layer: egui::LayerId,
     /// Drawn this frame.
     shown: bool,
     /// The texture is behind the session.
@@ -219,6 +220,36 @@ impl Panels {
                 Ok(new)
             }
         }
+    }
+
+    /// Whether a text field is pressed in this frame and something typed after it: that is for
+    /// the field, although it does not have the keyboard yet.
+    pub(super) fn typed_after_a_press(&self, ctx: &egui::Context) -> bool {
+        let presses = presses(ctx);
+        let now = ctx.cumulative_pass_nr();
+        let field = |at: &Pos2| {
+            let shown = |panel: &&Panel| panel.pass + 1 >= now && panel.owns(ctx, *at);
+            let mut panels = self.list.iter().map(|(_, panel)| panel);
+            let hit = panels.find(shown).and_then(|panel| {
+                let [x, y] = panel.local(*at);
+                panel.session.hit_test(1, x, y)
+            });
+            hit.is_some_and(|hit| matches!(&*hit.kind, "Input" | "NumberInput" | "TextArea"))
+        };
+        let Some(at) = presses.iter().copied().find(field) else {
+            return false;
+        };
+        ctx.input(|i| {
+            let press = |e: &Event| matches!(e, Event::PointerButton { pos, pressed: true, .. } if *pos == at);
+            let after = i.events.iter().skip_while(|e| !press(e));
+            let typed = |e: &Event| {
+                matches!(
+                    e,
+                    Event::Key { pressed: true, .. } | Event::Copy | Event::Cut | Event::Paste(_)
+                )
+            };
+            after.into_iter().any(typed)
+        })
     }
 
     fn bar_height(&self, name: &str) -> f32 {
@@ -273,6 +304,9 @@ impl Panels {
             self.images = Images::default();
             for (_, panel) in &mut self.list {
                 (panel.image, panel.texture) = (None, None);
+                // What was written this frame names pictures of the old device: from the next
+                // one on.
+                (panel.stale, panel.shown) = (true, false);
             }
         }
         if self.gpu.is_none() && self.list.iter().any(|(_, panel)| panel.shown) {
@@ -421,6 +455,7 @@ impl Panel {
             modifiers: KeyModifiers::default(),
             revision: 0,
             pass: 0,
+            layer: egui::LayerId::background(),
             shown: false,
             stale: true,
             texture: None,
@@ -509,7 +544,15 @@ impl Panel {
             self.leave();
             response.surrender_focus();
         }
+        self.layer = response.layer_id;
         self.input(ui, &response)
+    }
+
+    /// Whether what happens at `at` is for the panel: it is there, and nothing over it.
+    fn owns(&self, ctx: &egui::Context, at: Pos2) -> bool {
+        let top = ctx.layer_id_at(at);
+        let background = self.layer.order == egui::Order::Background;
+        self.place.contains(at) && top.map_or(background, |top| top == self.layer)
     }
 
     /// A mouse button is held that went down on the panel.
@@ -551,11 +594,14 @@ impl Panel {
             };
             ctx.memory_mut(|m| m.set_focus_lock_filter(response.id, filter));
         }
-        let busy = over || self.hovered || self.held.contains(&true);
+        // The pointer can be elsewhere by the end of the frame.
+        let pressed = over && ctx.input(|i| i.pointer.any_pressed())
+            || presses(ctx).into_iter().any(|at| self.owns(ctx, at));
+        let busy = over || pressed || self.hovered || self.held.contains(&true);
         // The Tab that brought the keyboard here is not for the panel's controls. A press can
         // give a field the keyboard for what comes after it in the same frame.
         let arrived = self.keys && !had;
-        let keys = !arrived && (self.keys || (over && ctx.input(|i| i.pointer.any_pressed())));
+        let keys = !arrived && (self.keys || pressed);
         // Nothing is copied while the pointer is elsewhere.
         let events: Vec<Event> = ctx.input(|i| {
             let wanted = |e: &&Event| match e {
@@ -659,7 +705,14 @@ impl Panel {
                     _ => return Ok(()),
                 };
                 if *pressed {
-                    if !(over && self.place.contains(*pos)) {
+                    // Where the pointer still is, egui has the last word.
+                    let still = ctx.input(|i| i.pointer.latest_pos()) == Some(*pos);
+                    if !self.owns(ctx, *pos) || (still && !over) {
+                        return Ok(());
+                    }
+                    // One at a time: the release of any button ends the session's hold of the
+                    // pointer (GAPS.md G-89), and with it the drag of another.
+                    if self.holds() {
                         return Ok(());
                     }
                     self.held[slot] = true;
@@ -856,6 +909,17 @@ impl Panel {
         self.stale = false;
         Ok(stats.draw_calls)
     }
+}
+
+/// Where buttons went down in this frame.
+fn presses(ctx: &egui::Context) -> Vec<Pos2> {
+    let press = |e: &Event| match e {
+        Event::PointerButton {
+            pos, pressed: true, ..
+        } => Some(*pos),
+        _ => None,
+    };
+    ctx.input(|i| i.events.iter().filter_map(press).collect())
 }
 
 /// The last pass a panel's text field had the keyboard in, in egui's memory.

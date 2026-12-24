@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-24 — Claude (Opus 5.6) — Line A+D merged; Codex round 18 fixes (branch `engine-separation`, local only, never pushed)
+
+**Done:** Event Trace, Profiler, Build Game and Assets are Axiom UI panels (written by a subagent, merged as `45d380b`). Round 18 on that range: 1 P0 and 7 P1 fixed, the P2 to backlog (list in PLAN). New gaps G-89, G-100 to G-102.
+
+**Verification (debug):** `45d380b`: full gate 1591 passed / 0 failed / 9 ignored, fmt, clippy, B1-B3, fixture exit 0, `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261224-204156-100`). The round 18 fixes on top: fmt, workspace clippy and all `axiom-runtime` lib tests pass; the other crates and the smoke are repeated with the Axiom UI upgrade that follows. Mutations: 10, all caught. Assets, Profiler and Build compared with their egui pictures (offscreen).
+
+**Not verified:** the four panels in a live window; the toolbar keyboard in a live window; no performance measurement of the new panels.
+
+**Next:** Axiom UI `e67b0e9` (tag `v0.11.0-m11`: G-71 to G-88): upgrade, accept each gap, remove the workarounds; then the M4 dock. Line B+C still runs (VFX, Shader, UI Editor).
+
 ## 2026-12-24 — Claude (Opus 5.6) — Codex round 17 fixes (branch `engine-separation`, local only, never pushed)
 
 **Done:** round 17 on M4b (0 P0, 9 P1, 1 P2), all fixed; list in PLAN. For panel authors: `PanelMenu` names its `panel` and its `items` are a function of the editor, asked again while the menu is open; `Row::id` is what `clicks()` reports (default: the row's number); `panel::typing(ctx)` replaces checks for a focused egui text field. New gap G-88 (menus have no keyboard).

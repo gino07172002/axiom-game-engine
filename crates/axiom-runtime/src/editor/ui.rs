@@ -62,7 +62,7 @@ impl Editor {
             }
         }
         self.poll_look();
-        let text_focused = super::panel::typing(ctx);
+        let text_focused = super::panel::typing(ctx) || self.panels.typed_after_a_press(ctx);
         // While RMB is held in the scene view, WASD/QE fly the camera instead of switching
         // tools; a box selection in progress keeps Escape for itself.
         let scene_owns_keys = self.scene_input.marquee.is_some()
@@ -241,6 +241,8 @@ impl Editor {
         actions.extend(self.ghost_request());
         self.take_reveal(ctx, &mut actions);
         self.command_windows(ctx, &mut actions);
+        // One that no panel took: it was hidden meanwhile.
+        self.panel_pick = None;
         for run in std::mem::take(&mut self.bar_runs) {
             self.run_bar(run, &mut actions);
         }

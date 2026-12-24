@@ -1190,6 +1190,16 @@ impl Editor {
             .filter_map(Shortcut::parse)
             .collect()
     }
+    /// Whether a command has `key` without Ctrl or Alt as its shortcut.
+    pub(crate) fn bound(&self, key: Key, shift: bool) -> bool {
+        let it = Shortcut {
+            ctrl: false,
+            shift,
+            alt: false,
+            key,
+        };
+        COMMANDS.iter().any(|c| self.shortcuts(c.id).contains(&it))
+    }
     pub(crate) fn shortcut_text(&self, id: &str) -> String {
         self.prefs
             .shortcuts

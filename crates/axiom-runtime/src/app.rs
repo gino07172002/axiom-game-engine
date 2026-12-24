@@ -7896,7 +7896,7 @@ mod tests {
         app.editor_action(action).unwrap();
         drain(&mut app);
         let editor = app.editor.as_mut().unwrap();
-        assert!(!editor.dirty());
+        assert!(!editor.dirty(), "{}", editor.status);
         assert!(!editor.restore_submitted(), "nothing left to restore");
     }
 

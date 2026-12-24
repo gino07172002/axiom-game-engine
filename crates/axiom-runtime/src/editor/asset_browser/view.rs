@@ -58,6 +58,8 @@ pub(super) struct View {
     thumb: f64,
     /// The folder the breadcrumb was made for.
     crumbs: String,
+    /// The asset the details were last written for: what their buttons are about.
+    details: Option<(AssetKind, String)>,
     /// The tile whose menu is open.
     menu: Option<(AssetKind, String)>,
 }
@@ -75,6 +77,7 @@ impl Default for View {
             rename: String::new(),
             thumb: 0.0,
             crumbs: String::new(),
+            details: None,
             menu: None,
         }
     }
@@ -356,7 +359,9 @@ impl AssetBrowser {
     /// The input of a frame, as what it asks for.
     fn input(&mut self, ui: &Ui, panel: &mut Panel, intents: &mut Vec<Intent>) {
         for action in panel.take() {
+            // Another one was selected since: the button pressed was not about it.
             let selected = self.selected.clone();
+            let selected = selected.filter(|s| self.view.details.as_ref() == Some(s));
             let of_selected = |intent: fn(AssetKind, String) -> Intent| {
                 selected.clone().map(|(kind, id)| intent(kind, id))
             };
@@ -377,8 +382,12 @@ impl AssetBrowser {
                 "open" => intents.extend(of_selected(Intent::Open)),
                 "place" => intents.extend(of_selected(Intent::Place)),
                 "find" => intents.extend(of_selected(Intent::Usages)),
-                "rename" => self.rename = selected.map(|(_, id)| id),
-                "apply" => {
+                "rename" => {
+                    if let Some((_, id)) = selected {
+                        self.rename = Some(id);
+                    }
+                }
+                "apply" if self.rename.is_some() => {
                     // The text field's Enter, too: with what is in the field now.
                     let typed = panel.session().state_str("rename").map(str::to_owned);
                     if let (Some((kind, id)), Some(new)) = (selected, typed) {
@@ -457,11 +466,14 @@ impl AssetBrowser {
                 }
             }
         }
-        let shown = self.shown.as_ref().map_or(&[][..], |(_, shown)| shown);
         for hit in locked(&self.view.grid).hits() {
             let (Hit::Click(id, _) | Hit::Drag(id)) = hit;
-            let mut entries = shown.iter().map(|i| &rows.entries[*i as usize]);
-            let Some(entry) = entries.find(|e| id_of((e.kind.name(), &e.id)) == id) else {
+            // Not through `shown`, which is still of the revision before.
+            let Some(entry) = rows
+                .entries
+                .iter()
+                .find(|e| id_of((e.kind.name(), &e.id)) == id)
+            else {
                 continue;
             };
             let this = (entry.kind, entry.id.clone());
@@ -502,6 +514,8 @@ impl AssetBrowser {
             NEW_MENU => NEW.get(at).map(|(command, _)| Intent::Command(command)),
             _ => {
                 let (kind, id) = self.view.menu.take()?;
+                // It may be gone since the menu was drawn.
+                self.rows.as_ref()?.find(kind, &id)?;
                 Some(match at {
                     0 => Intent::Open(kind, id),
                     1 => Intent::Place(kind, id),
@@ -855,6 +869,9 @@ impl Editor {
         });
         b.thumbs.end();
         b.view.query.clone_from(&b.query);
+        if b.view.details != b.selected {
+            b.view.details.clone_from(&b.selected);
+        }
         if let Some(new) = &b.rename {
             b.view.rename.clone_from(new);
         }

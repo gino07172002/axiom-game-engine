@@ -775,6 +775,11 @@ impl Bars {
             return Ok(false);
         }
         match key {
+            // The user gave it to a command.
+            "Tab" if editor.bound(egui::Key::Tab, shift) => {
+                self.leave_keys();
+                Ok(false)
+            }
             "Tab" => {
                 let at = self.session.focused_id(1).map(str::to_owned);
                 self.session.set_focus(1, None, false);
@@ -1312,6 +1317,12 @@ mod tests {
         assert!(key(&mut d, "Tab", false).0);
         d.click_at(&editor, [900.0, 500.0]);
         assert!(!key(&mut d, "Enter", false).0);
+        // A command that has Tab keeps it.
+        let mut bound = self::editor();
+        let keys = ("view.grid".to_owned(), "Tab".to_owned());
+        bound.prefs.shortcuts.extend([keys]);
+        assert!(!d.bars.key("Tab", false, &bound, &mut vec![]).unwrap());
+        assert!(d.bars.key("Tab", true, &bound, &mut vec![]).unwrap());
         d.bars.hide();
         assert!(!d.bars.key("Tab", false, &editor, &mut vec![]).unwrap());
     }

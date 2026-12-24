@@ -696,3 +696,40 @@ fn a_dropped_picture_is_released_and_one_not_uploaded_is_forgotten() {
     h.editor.panels.render(&device, &queue, &mut egui);
     assert_eq!(ours.waiting(), (0, 0));
 }
+
+#[test]
+fn a_shortcut_typed_right_after_the_click_is_the_fields() {
+    let mut h = Harness::new();
+    h.editor.selected = Some("stage/crate".into());
+    h.frame();
+    let at = h.at("console:text");
+    let left = PointerButton::Primary;
+    let click = |then: Event| {
+        vec![
+            Event::PointerMoved(at),
+            button(at, left, true),
+            button(at, left, false),
+            then,
+        ]
+    };
+    let actions = h.run(click(key(Key::Delete, true)));
+    assert!(actions.is_empty(), "{} actions", actions.len());
+    let mut h = Harness::new();
+    h.editor.clipboard = vec!["stage/crate".into()];
+    let actions = h.run(click(Event::Paste("x".into())));
+    assert!(actions.is_empty(), "{} actions", actions.len());
+    assert_eq!(h.text(), "x");
+    // Typed before the click, or with a click elsewhere, it is the editor's.
+    for elsewhere in [false, true] {
+        let mut h = Harness::new();
+        h.editor.selected = Some("stage/crate".into());
+        h.frame();
+        let events = if elsewhere {
+            let at = h.at("console:level:warn");
+            vec![button(at, left, true), key(Key::Delete, true)]
+        } else {
+            vec![key(Key::Delete, true), button(at, left, true)]
+        };
+        assert!(!h.run(events).is_empty(), "{elsewhere}");
+    }
+}

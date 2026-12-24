@@ -3,6 +3,7 @@
 //! `asset_browser_tests`.
 use super::asset_browser::Filter;
 use super::bars::drive::Driver;
+use super::panel::testing::{draw_egui, read};
 use super::panel_tests::{colored, picture, Harness};
 use axiom_core::assets::AssetKind;
 use axiom_core::World;
@@ -351,5 +352,185 @@ fn the_thumbnails_are_drawn() {
             let card = colored(&h, &pixels, face, super::theme::CARD);
             assert!((card as f32) < face.area() * 0.5, "{name}: {card}");
         }
+    }
+}
+
+fn without_the_prefabs() -> World {
+    let mut world = town();
+    world.prefabs.clear();
+    world
+}
+
+#[test]
+fn a_click_on_an_asset_that_is_gone_does_nothing() {
+    let mut h = opened();
+    // The prefabs alone, so that the list made for them ends past the new one's.
+    h.editor.assets.filter = Filter::Kind(AssetKind::Prefab);
+    h.frame();
+    h.frame();
+    let bench = h.at("asset:prefab:bench");
+    h.run(vec![Event::PointerMoved(bench)]);
+    h.press(bench, true);
+    let lab = include_str!("../../../../content/editor-lab/world.json");
+    h.editor
+        .update(2, serde_json::from_str::<World>(lab).unwrap(), true);
+    h.press(bench, false);
+    h.frame();
+    assert_eq!(h.editor.assets.selected, None);
+}
+
+#[test]
+fn a_menu_entry_is_for_the_panel_and_the_asset_it_was_opened_on() {
+    let copies = |h: &mut Harness| {
+        let (_, out) = h.output(vec![]);
+        let copy = |c: &egui::OutputCommand| matches!(c, egui::OutputCommand::CopyText(_));
+        out.platform_output.commands.iter().any(copy)
+    };
+    for gone in [false, true] {
+        let mut h = opened();
+        let mut d = Driver::new(&h.editor);
+        let at = h.at("asset:prefab:bench");
+        right_click(&mut h, at);
+        assert!(d.open_panel_menu(&mut h.editor));
+        d.pick_open(&mut h.editor, "Copy reference");
+        if gone {
+            h.editor.update(2, without_the_prefabs(), true);
+        } else {
+            // Hidden before it was taken, and shown again.
+            let dock = h.editor.layout.dock.clone();
+            h.alone("console");
+            h.editor.layout.dock = dock;
+        }
+        assert!(!copies(&mut h), "gone {gone}");
+        assert!(!copies(&mut h), "gone {gone}");
+    }
+}
+
+#[test]
+fn apply_renames_only_the_asset_it_was_shown_for() {
+    let mut h = opened();
+    h.click(h.at(SHORT));
+    h.click(h.at("assets:rename"));
+    h.click(h.at("assets:rename_text"));
+    h.key(Key::A, Modifiers::COMMAND);
+    h.run(vec![Event::Text("shorty".into())]);
+    h.frame();
+    let apply = h.at("assets:rename_apply");
+    h.run(vec![Event::PointerMoved(apply)]);
+    h.press(apply, true);
+    let reveal = Some("prefab:bench");
+    h.editor.run_command_with("asset.reveal", reveal).unwrap();
+    let up = Event::PointerButton {
+        pos: apply,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    };
+    let actions = h.run(vec![up]);
+    assert!(actions.is_empty(), "{} actions", actions.len());
+}
+
+#[test]
+fn a_press_that_leaves_the_panel_in_the_same_frame_drags() {
+    let mut h = Harness::with(town(), "window.assets");
+    let at = h.at(SHORT);
+    let press = Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    };
+    let scene = pos2(620.0, 300.0);
+    h.run(vec![
+        Event::PointerMoved(at),
+        press.clone(),
+        Event::PointerMoved(scene),
+    ]);
+    assert!(egui::DragAndDrop::has_any_payload(&h.ctx));
+    // Not when a window is over the tile.
+    let mut h = Harness::with(town(), "window.assets");
+    h.window = Some(egui::Rect::from_center_size(at, vec2(200.0, 80.0)));
+    h.frame();
+    h.frame();
+    h.run(vec![
+        Event::PointerMoved(at),
+        press,
+        Event::PointerMoved(scene),
+    ]);
+    assert!(!egui::DragAndDrop::has_any_payload(&h.ctx));
+}
+
+#[test]
+fn another_button_leaves_a_held_tile_and_scroll_bar_alone() {
+    let mut h = opened();
+    let send = |h: &mut Harness, at, button, pressed| {
+        h.run(vec![Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]);
+    };
+    let (left, right) = (PointerButton::Primary, PointerButton::Secondary);
+    let at = h.at(SHORT);
+    h.run(vec![Event::PointerMoved(at)]);
+    for (button, pressed) in [(left, true), (right, true), (right, false), (left, false)] {
+        send(&mut h, at, button, pressed);
+    }
+    h.frame();
+    let selected = h.editor.assets.selected.clone();
+    assert_eq!(selected, Some((AssetKind::Model, "axiom-short".into())));
+    // The scroll bar, in the tab as high as it is.
+    let mut h = Harness::with(town(), "window.assets");
+    let grid = h.editor.panels.rect("assets", "grid").unwrap();
+    let bar = |y: f32| pos2(grid.right() - 4.0, y);
+    h.run(vec![Event::PointerMoved(bar(grid.top() + 4.0))]);
+    send(&mut h, bar(grid.top() + 4.0), left, true);
+    send(&mut h, bar(grid.top() + 4.0), right, true);
+    send(&mut h, bar(grid.top() + 4.0), right, false);
+    assert!(shown(&h, SHORT));
+    h.run(vec![Event::PointerMoved(bar(grid.bottom()))]);
+    h.frame();
+    assert!(!shown(&h, SHORT), "still dragged");
+}
+
+#[test]
+fn the_thumbnails_come_back_on_another_device() {
+    let mut h = opened();
+    let Some((device, queue, _)) = crate::content_hud::test_target([64, 64]) else {
+        return;
+    };
+    h.editor.set_gpu(device, queue);
+    h.editor.run_command("asset.thumbnails").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while h.editor.assets.thumbs.running().is_some() {
+        assert!(Instant::now() < deadline);
+        h.editor.poll_jobs();
+        h.frame();
+    }
+    let first = picture(&mut h, "assets-device-1").unwrap().0;
+    let size = [1280, 768];
+    let (device, queue, target) = crate::content_hud::test_target(size).unwrap();
+    let mut egui = egui_wgpu::Renderer::new(&device, target.format(), None, 1, false);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut frames = 0;
+    // They are read from the disk cache again, a few in a frame.
+    while frames < 40 || h.editor.assets.thumbs.running().is_some() {
+        assert!(Instant::now() < deadline);
+        h.editor.poll_jobs();
+        let (_, mut out) = h.output(vec![]);
+        out.textures_delta = std::mem::take(&mut h.textures);
+        h.editor.panels.render(&device, &queue, &mut egui);
+        assert!(h.editor.panels.take_failure().is_none(), "frame {frames}");
+        draw_egui((&device, &queue), &mut egui, &h.ctx, out, &target);
+        frames += 1;
+    }
+    let second = read(&device, &queue, &target);
+    let tile = h.editor.rects[SHORT];
+    let edge = tile.width() - 12.0;
+    let face = egui::Rect::from_min_size(tile.min + vec2(6.0, 4.0), vec2(edge, edge));
+    for pixels in [&first, &second] {
+        let card = colored(&h, pixels, face, super::theme::CARD);
+        assert!((card as f32) < face.area() * 0.5, "{card}");
     }
 }
