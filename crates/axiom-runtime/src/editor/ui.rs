@@ -62,9 +62,7 @@ impl Editor {
             }
         }
         self.poll_look();
-        let text_focused = ctx
-            .memory(|memory| memory.focused())
-            .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+        let text_focused = super::panel::typing(ctx);
         // While RMB is held in the scene view, WASD/QE fly the camera instead of switching
         // tools; a box selection in progress keeps Escape for itself.
         let scene_owns_keys = self.scene_input.marquee.is_some()

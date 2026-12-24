@@ -312,6 +312,219 @@ fn a_window_over_the_panel_gets_the_pointer() {
     assert_eq!(h.editor.debug.console.levels, [true, false, true]);
 }
 
+fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn key(key: Key, pressed: bool) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn keys_for_the_filter_are_no_shortcuts() {
+    let mut h = Harness::new();
+    h.editor.selected = Some("stage/crate".into());
+    h.frame();
+    h.click(h.at("console:text"));
+    h.run(vec![Event::Text("ab".into())]);
+    h.key(Key::Home, Modifiers::NONE);
+    let actions = h.run(vec![key(Key::Delete, true)]);
+    assert!(actions.is_empty(), "{} actions", actions.len());
+    assert_eq!(h.text(), "b");
+    let actions = h.run(vec![Event::Paste("x".into())]);
+    assert!(actions.is_empty(), "{} actions", actions.len());
+    assert_eq!(h.text(), "xb");
+    assert_eq!(h.editor.selected.as_deref(), Some("stage/crate"));
+    // Without the field the same key is the editor's.
+    h.key(Key::Escape, Modifiers::NONE);
+    h.frame();
+    h.frame();
+    assert!(!h.run(vec![key(Key::Delete, true)]).is_empty());
+}
+
+#[test]
+fn what_is_typed_right_after_the_click_arrives() {
+    let mut h = Harness::new();
+    let at = h.at("console:text");
+    h.run(vec![Event::PointerMoved(at)]);
+    let left = PointerButton::Primary;
+    h.run(vec![
+        Event::Text("before".into()),
+        button(at, left, true),
+        button(at, left, false),
+        Event::Text("a".into()),
+        Event::Paste("b".into()),
+    ]);
+    assert_eq!(h.text(), "ab");
+}
+
+#[test]
+fn a_release_under_a_window_that_opened_meanwhile_is_no_click() {
+    let mut h = Harness::new();
+    let warn = h.at("console:level:warn");
+    h.run(vec![Event::PointerMoved(warn)]);
+    h.press(warn, true);
+    h.window = Some(Rect::from_center_size(warn, vec2(200.0, 120.0)));
+    h.frame();
+    h.frame();
+    h.press(warn, false);
+    h.window = None;
+    h.frame();
+    assert_eq!(h.editor.debug.console.levels, [true; 3]);
+    h.click(warn);
+    assert_eq!(h.editor.debug.console.levels, [true, false, true]);
+}
+
+#[test]
+fn a_drag_and_the_keyboard_end_when_the_panel_is_hidden_or_the_window_loses_focus() {
+    let first = |h: &Harness| (1..=300).find(|seq| h.shows(*seq)).unwrap();
+    for hide in [true, false] {
+        let mut h = Harness::new();
+        h.log(300);
+        h.frame();
+        h.click(h.at("console:text"));
+        assert!(h.keyboard);
+        let rows = h.editor.panels.rect("console", "rows").unwrap();
+        let bar = |y: f32| pos2(rows.right() - 4.0, y);
+        h.run(vec![Event::PointerMoved(bar(rows.bottom() - 3.0))]);
+        h.press(bar(rows.bottom() - 3.0), true);
+        h.run(vec![Event::PointerMoved(bar(rows.center().y))]);
+        h.frame();
+        let at = first(&h);
+        assert!(at > 1 && !h.shows(300), "dragged to {at}");
+        if hide {
+            h.editor.run_command("window.history").unwrap();
+            h.frame();
+            h.press(pos2(5.0, 5.0), false);
+            h.editor.run_command("window.console").unwrap();
+            h.frame();
+            assert!(!h.keyboard);
+        } else {
+            // Outside the list: the widget itself hears nothing of it.
+            h.run(vec![Event::PointerMoved(bar(rows.top() - 60.0))]);
+            h.run(vec![Event::PointerMoved(bar(rows.center().y))]);
+            h.run(vec![Event::PointerMoved(bar(rows.top() - 60.0))]);
+            h.run(vec![Event::WindowFocused(false)]);
+            h.run(vec![Event::WindowFocused(true)]);
+        }
+        h.frame();
+        let at = first(&h);
+        h.run(vec![Event::PointerMoved(bar(rows.bottom() - 9.0))]);
+        h.frame();
+        assert_eq!(first(&h), at, "hide {hide}: nothing is held");
+    }
+}
+
+#[test]
+fn a_click_is_for_the_row_that_was_shown_under_it() {
+    let object = |h: &mut Harness, message: &str| {
+        let path = "/entities/@stage~1crate";
+        let problem = axiom_core::Diagnostic::error("a", path, message);
+        h.editor.problem(&problem);
+    };
+    let (left, right) = (PointerButton::Primary, PointerButton::Secondary);
+    // The ring is full: the next message moves every row up by one.
+    let mut h = Harness::new();
+    h.log(super::debug::CONSOLE_CAPACITY - 2);
+    object(&mut h, "one");
+    object(&mut h, "two");
+    h.frame();
+    let last = super::debug::CONSOLE_CAPACITY;
+    let one = h.at(&format!("console:row:{}", last - 1));
+    h.run(vec![Event::PointerMoved(one)]);
+    h.press(one, true);
+    h.log(1);
+    h.frame();
+    h.press(one, false);
+    h.frame();
+    assert_eq!(h.editor.selected, None, "another row came under the press");
+    // Each button has its own press.
+    let mut h = Harness::new();
+    object(&mut h, "one");
+    object(&mut h, "two");
+    h.frame();
+    let (one, two) = (h.at("console:row:1"), h.at("console:row:2"));
+    h.run(vec![Event::PointerMoved(one)]);
+    h.run(vec![button(one, left, true)]);
+    h.run(vec![Event::PointerMoved(two), button(two, right, true)]);
+    h.run(vec![button(two, left, false)]);
+    h.run(vec![button(two, right, false)]);
+    h.frame();
+    assert_eq!(h.editor.selected, None, "pressed on one, released on two");
+    // A click in the same frame as the wheel is for what was on screen.
+    let mut h = Harness::new();
+    h.log(100);
+    object(&mut h, "one");
+    h.log(2);
+    h.frame();
+    let at = h.at("console:row:101");
+    h.run(vec![Event::PointerMoved(at)]);
+    h.run(vec![
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, 3.0),
+            modifiers: Modifiers::NONE,
+        },
+        button(at, left, true),
+        button(at, left, false),
+    ]);
+    h.frame();
+    assert_eq!(h.editor.selected.as_deref(), Some("stage/crate"));
+}
+
+#[test]
+fn a_caret_moved_by_a_short_key_press_is_drawn() {
+    let mut h = Harness::new();
+    h.click(h.at("console:text"));
+    h.run(vec![Event::Text("abc".into())]);
+    h.frame();
+    h.editor.panels.mark_drawn();
+    h.run(vec![key(Key::ArrowLeft, true), key(Key::ArrowLeft, false)]);
+    assert!(h.editor.panels.stale("console"));
+    h.editor.panels.mark_drawn();
+    h.run(vec![
+        key(Key::ArrowLeft, true),
+        key(Key::ArrowLeft, false),
+        // Does nothing itself.
+        key(Key::F5, true),
+    ]);
+    assert!(h.editor.panels.stale("console"));
+    h.run(vec![Event::Text("x".into())]);
+    assert_eq!(h.text(), "axbc");
+}
+
+#[test]
+fn an_open_panel_menu_follows_the_editor_and_its_panel() {
+    let mut h = Harness::new();
+    let mut d = Driver::new(&h.editor);
+    h.click(h.at("console:source"));
+    assert!(d.open_panel_menu(&mut h.editor));
+    assert_eq!(d.checked(), ["all"]);
+    let set = h
+        .editor
+        .run_command_with("console.filter", Some("source=game"));
+    set.unwrap();
+    d.frame(&h.editor);
+    assert_eq!(d.checked(), ["game"]);
+    h.frame();
+    assert!(d.check_panel_menu(&h.editor, &h.ctx), "still shown");
+    h.editor.run_command("window.history").unwrap();
+    h.frame();
+    h.frame();
+    assert!(!d.check_panel_menu(&h.editor, &h.ctx), "its panel is gone");
+}
+
 /// What egui shows of the panel is the panel, on whole pixels, at 100% and 150%. Writes the
 /// pictures to `AXIOM_PANEL_PNG`.
 #[test]

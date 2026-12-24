@@ -36,13 +36,19 @@ pub(crate) struct Spec {
     pub widgets: Vec<(&'static str, Arc<dyn WidgetPaintProvider>)>,
 }
 
-/// A menu a panel opens. The bars show it, over the whole window: a panel can be too small.
+pub(crate) type PanelItems = dyn Fn(&Editor) -> Vec<PanelItem>;
+
+/// A menu a panel opens. The bars show it, over the whole window: a panel can be too small. It
+/// closes when its panel is no longer shown.
 pub(crate) struct PanelMenu {
+    /// The name of the panel ([`Editor::show_panel`]).
+    pub panel: &'static str,
     /// A press that closes it does not open the same one again.
     pub id: &'static str,
     /// Window points.
     pub at: Pos2,
-    pub items: Vec<PanelItem>,
+    /// The entries as the editor is now; asked again while the menu is open. None closes it.
+    pub items: Box<PanelItems>,
 }
 
 pub(crate) struct PanelItem {
@@ -85,6 +91,8 @@ pub(crate) struct Panel {
     composing: bool,
     modifiers: KeyModifiers,
     revision: i64,
+    /// The egui pass it was last shown in.
+    pass: u64,
     /// Drawn this frame.
     shown: bool,
     /// The texture is behind the session.
@@ -140,6 +148,12 @@ impl Panels {
 
     pub(crate) fn take_failure(&mut self) -> Option<anyhow::Error> {
         self.failure.take()
+    }
+
+    /// Whether the panel `name` was shown in the last frame of `ctx`.
+    pub(crate) fn shows(&self, name: &str, ctx: &egui::Context) -> bool {
+        let mut panels = self.list.iter().filter(|(n, _)| *n == name);
+        panels.any(|(_, panel)| panel.pass + 1 >= ctx.cumulative_pass_nr())
     }
 
     /// Draws the panels that changed into their textures, before egui (`egui`) shows them. One
@@ -285,6 +299,7 @@ impl Panel {
             composing: false,
             modifiers: KeyModifiers::default(),
             revision: 0,
+            pass: 0,
             shown: false,
             stale: true,
             texture: None,
@@ -347,19 +362,41 @@ impl Panel {
         let max = room.max.to_vec2() * scale;
         let (min, max) = (min.ceil() / scale, max.floor() / scale);
         self.place = egui::Rect::from_min_max(min.to_pos2(), max.max(min).to_pos2());
+        let pass = ui.ctx().cumulative_pass_nr();
+        if std::mem::replace(&mut self.pass, pass) + 1 < pass {
+            // It was hidden: whatever was held or focused then is not any more.
+            self.release();
+            self.leave();
+            response.surrender_focus();
+        }
         self.input(ui, &response)
+    }
+
+    /// Ends every press without a click.
+    fn release(&mut self) {
+        if std::mem::take(&mut self.held) != [false; 3] {
+            self.session.cancel_pointer_on_surface(1);
+        }
+        // The widget hears of a cancelled press only while the pointer is on it.
+        self.rows().release();
+    }
+
+    /// The keyboard is no longer the panel's.
+    fn leave(&mut self) {
+        self.composing = false;
+        if std::mem::take(&mut self.keys) {
+            self.session.set_focus(1, None, false);
+        }
     }
 
     fn input(&mut self, ui: &Ui, response: &egui::Response) -> Result<()> {
         let ctx = ui.ctx();
         let over = response.contains_pointer();
         let had = self.keys;
-        self.keys = response.has_focus();
-        if had && !self.keys {
-            self.composing = false;
-            self.session.set_focus(1, None, false);
-        }
-        if self.keys {
+        if !response.has_focus() {
+            self.leave();
+        } else {
+            self.keys = true;
             // Tab and the arrows move in the panel; Escape leaves it.
             let filter = egui::EventFilter {
                 tab: true,
@@ -369,10 +406,11 @@ impl Panel {
             };
             ctx.memory_mut(|m| m.set_focus_lock_filter(response.id, filter));
         }
-        let (busy, keys) = (
-            over || self.hovered || self.held.contains(&true),
-            had && self.keys,
-        );
+        let busy = over || self.hovered || self.held.contains(&true);
+        // The Tab that brought the keyboard here is not for the panel's controls. A press can
+        // give a field the keyboard for what comes after it in the same frame.
+        let arrived = self.keys && !had;
+        let keys = !arrived && (self.keys || (over && ctx.input(|i| i.pointer.any_pressed())));
         // Nothing is copied while the pointer is elsewhere.
         let events: Vec<Event> = ctx.input(|i| {
             let wanted = |e: &&Event| match e {
@@ -398,20 +436,30 @@ impl Panel {
                 self.session.set_modifiers(1, modifiers);
             }
         }
-        if self.keys && !had {
-            // Tab came to the panel: on to its first control.
+        if arrived {
+            // On to its first control.
             self.key("Tab")?;
         }
         let mut edited = false;
         for event in &events {
-            let edits = matches!(
+            let typed = matches!(
                 event,
-                Event::Text(_) | Event::Key { .. } | Event::Paste(_) | Event::Cut | Event::Ime(_)
+                Event::Text(_)
+                    | Event::Key { .. }
+                    | Event::Paste(_)
+                    | Event::Copy
+                    | Event::Cut
+                    | Event::Ime(_)
             );
+            if typed && !self.keys {
+                continue;
+            }
+            let edits = typed && !matches!(event, Event::Copy | Event::Key { pressed: false, .. });
             if edits && edited {
                 // A field edits the text of the last layout (GAPS.md G-86): the second edit of a
                 // frame would undo the first.
                 let [w, h] = [self.place.width(), self.place.height()];
+                self.stale |= self.session.needs_redraw();
                 self.session.resolve_display_list_ref(w, h, 0.0)?;
             }
             edited |= edits;
@@ -426,6 +474,8 @@ impl Panel {
             ctx.set_cursor_icon(cursor(self.session.current_cursor_icon(1)));
         }
         if self.keys && self.session.is_text_input_focused(1) {
+            let pass = ctx.cumulative_pass_nr();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(TYPING), pass));
             // Lets the system's input method work, and puts its window at the field.
             let field = self.session.focused_id(1).map(str::to_owned);
             if let Some(rect) = field.and_then(|id| self.rect(&id)) {
@@ -477,15 +527,14 @@ impl Panel {
                         response.surrender_focus();
                     }
                     self.keys = field;
+                } else if self.held[slot] && !over && self.place.contains(*pos) {
+                    // Something came over the panel meanwhile.
+                    self.release();
                 } else if std::mem::take(&mut self.held[slot]) {
                     self.pointer("pointerup", button, Some(*pos))?;
                 }
             }
-            Event::PointerGone | Event::WindowFocused(false) => {
-                if std::mem::take(&mut self.held) != [false; 3] {
-                    self.session.cancel_pointer_on_surface(1);
-                }
-            }
+            Event::PointerGone | Event::WindowFocused(false) => self.release(),
             Event::MouseWheel { unit, delta, .. } if over => {
                 let step = match unit {
                     egui::MouseWheelUnit::Point => 1.0,
@@ -662,6 +711,18 @@ impl Panel {
         self.stale = false;
         Ok(stats.draw_calls)
     }
+}
+
+/// The last pass a panel's text field had the keyboard in, in egui's memory.
+const TYPING: &str = "axiom_ui_typing";
+
+/// Whether the keyboard goes to a text field, of egui or of a panel: then keys and the clipboard
+/// are not the editor's.
+pub(super) fn typing(ctx: &egui::Context) -> bool {
+    let field = ctx.memory(|m| m.focused());
+    let field = field.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+    let last = ctx.data(|d| d.get_temp::<u64>(egui::Id::new(TYPING)));
+    field || last.is_some_and(|pass| pass + 1 >= ctx.cumulative_pass_nr())
 }
 
 fn modifiers(m: egui::Modifiers) -> KeyModifiers {
