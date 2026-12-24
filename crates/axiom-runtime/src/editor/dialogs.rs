@@ -147,7 +147,9 @@ impl Editor {
             }
             for click in rows.clicks().filter(|c| c.button == PointerButton::Left) {
                 let clicked = COMMANDS.iter().find(|c| id_of(c) == click.id);
-                let ready = clicked.filter(|c| self.command_blocked(c.id).is_none());
+                // Could be used when it was pressed, and still can.
+                let same = click.part(|_, _| ()).is_some();
+                let ready = clicked.filter(|c| same && self.command_blocked(c.id).is_none());
                 run = run.or(ready.map(|c| c.id));
             }
         }
@@ -175,10 +177,13 @@ impl Editor {
         let index = palette.index;
         let mut key = Key::default();
         key.add((&palette.query, index));
+        let mut usable = Key::default();
         for c in found {
-            key.add((self.command_blocked(c.id), self.shortcut(c.id)));
+            let blocked = self.command_blocked(c.id);
+            usable.add(blocked.is_none());
+            key.add((blocked, self.shortcut(c.id)));
         }
-        let key = key.finish();
+        let (key, usable) = (key.finish(), usable.finish());
         let write = |at: usize, row: &mut Row| {
             let c = found[at];
             let blocked = self.command_blocked(c.id);
@@ -204,6 +209,9 @@ impl Editor {
             let height = panel.height("rows");
             let mut rows = panel.rows();
             rows.height = ROW;
+            // After a click on one that cannot be used, what is typed is for the query.
+            rows.fields = true;
+            rows.shape = usable;
             let mut changed = rows.fill(height, count, key, write);
             if height > 0.0 && std::mem::take(&mut palette.reveal) {
                 rows.reveal(index);

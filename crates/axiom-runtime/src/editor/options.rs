@@ -3,10 +3,14 @@
 //! call as the ACL line shown under the fields. Only fields changed from their default are
 //! passed, exactly like an ACL line that names only those options. From a shortcut or the
 //! bridge (`editor_view {command}`) these commands still run at once with the defaults.
-use super::{Action, Editor};
+use super::bars::hex;
+use super::canvas::Key as Hash;
+use super::panel::{Panel, Spec};
+use super::parts::{self, control, opens, Control, FIELD};
+use super::{theme, Action, Editor};
 use axiom_core::assets::AssetKind;
 use axiom_core::ops::{self, NewAsset};
-use egui::{Key, RichText};
+use egui::{Key, Ui};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Input {
@@ -66,6 +70,112 @@ impl Field {
     }
 }
 
+/// The names of what a field of the dialog is made of. Its panel has a line for each field any
+/// command has; the dialog that is open says what is in them.
+struct Slot {
+    row: &'static str,
+    label: &'static str,
+    /// The text typed into the field, and what the panel wrote there.
+    text: [&'static str; 2],
+    input: &'static str,
+    typed: &'static str,
+    ink: &'static str,
+    hint: &'static str,
+    /// Its choices, and the menu they are in.
+    choice: Control,
+    value: &'static str,
+    chosen: &'static str,
+    /// The names it can be filled with.
+    more: Control,
+    has_more: &'static str,
+    menu: &'static str,
+    check: &'static str,
+    checked: &'static str,
+    is_check: &'static str,
+}
+
+macro_rules! slots {
+    ($($n:literal)*) => {
+        [$(Slot {
+            row: concat!("row_", $n),
+            label: concat!("label_", $n),
+            text: [concat!("text_", $n), concat!("shown_", $n)],
+            input: concat!("input_", $n),
+            typed: concat!("typed_", $n),
+            ink: concat!("color_", $n),
+            hint: concat!("hint_", $n),
+            choice: control!(concat!("choice_", $n)),
+            value: concat!("value_", $n),
+            chosen: concat!("chosen_", $n),
+            more: control!(concat!("more_", $n)),
+            has_more: concat!("has_more_", $n),
+            menu: concat!("options_", $n),
+            check: concat!("check_", $n),
+            checked: concat!("checked_", $n),
+            is_check: concat!("is_check_", $n),
+        }),*]
+    };
+}
+
+static SLOTS: [Slot; 10] = slots!(0 1 2 3 4 5 6 7 8 9);
+
+const CREATE: Control = control!("create");
+const CANCEL: Control = control!("cancel");
+const LABEL: f32 = 250.0;
+const WIDTH: f32 = 500.0;
+
+fn spec(scale: f32) -> Spec {
+    let [text, muted] = [theme::TEXT, theme::MUTED].map(hex);
+    let chevron = opens(scale);
+    let mut document =
+        format!("use Studio\n\nWindow #root \"\":\n  Column #bar w={WIDTH} gap=6 pad=0:\n");
+    for s in &SLOTS {
+        let (input, [bound, _]) = (s.input, s.text);
+        let choice = (s.choice).button(
+            &format!("@{}", s.value),
+            &format!("{chevron} visible=@{}", s.chosen),
+        );
+        let more = s.more.button(
+            "\"…\"",
+            &format!("w=26 visible=@{} tooltip=\"Declared events\"", s.has_more),
+        );
+        for line in [
+            format!("    Row visible=@{} gap=8 align=center:", s.row),
+            format!(
+                "      Text @{} pad=0 w={LABEL} h=24 font=12.5 color={text}",
+                s.label
+            ),
+            format!(
+                "      Input #{input} placeholder=@{} w=200 {FIELD} color=@{} visible=@{} <-> {bound}",
+                s.hint, s.ink, s.typed
+            ),
+            format!("      {}", choice.trim_end()),
+            format!("      {}", more.trim_end()),
+            format!(
+                "      Checkbox #{0} \"\" h=24 checked=@{1} visible=@{2} -> {0}",
+                s.check, s.checked, s.is_check
+            ),
+        ] {
+            document += &line;
+            document.push('\n');
+        }
+    }
+    for line in [
+        format!("Text \"Play on event: the clip plays whenever the event fires (runtime.bindings)\" visible=@is_tween pad=0 wrap=true font=11 color={muted}"),
+        format!("Column h=1 bg={}", hex(theme::BORDER)),
+        format!("Text @acl pad=0 wrap=true font=11 color={muted}"),
+        format!("Row gap=6 align=center:\n      {}      {}", CREATE.button("\"Create\"", ""), CANCEL.button("\"Cancel\"", "").trim_end()),
+    ] {
+        document += "    ";
+        document += &line;
+        document.push('\n');
+    }
+    Spec {
+        document,
+        widgets: vec![],
+    }
+}
+
 /// An open create-command options dialog.
 #[derive(Clone, Debug)]
 pub(crate) struct OptionsDialog {
@@ -73,6 +183,10 @@ pub(crate) struct OptionsDialog {
     title: &'static str,
     fields: Vec<Field>,
     focused: bool,
+    /// The egui pass it was first shown in: another one open later is not this one.
+    opened: u64,
+    /// The field that opened a menu.
+    menu: Option<usize>,
 }
 
 fn on_off(b: bool) -> &'static str {
@@ -413,6 +527,8 @@ impl OptionsDialog {
             title,
             fields,
             focused: false,
+            opened: 0,
+            menu: None,
         })
     }
 
@@ -745,125 +861,21 @@ impl Editor {
         let Some(mut dialog) = self.options.take() else {
             return;
         };
-        let events: Vec<String> = self
-            .world
-            .resources
-            .get("behavior.program")
-            .and_then(|p| p.get("events"))
-            .and_then(serde_json::Value::as_object)
-            .map(|e| e.keys().cloned().collect())
-            .unwrap_or_default();
-        let clips: Vec<String> = self
-            .world
-            .resources
-            .get("audio.library")
-            .and_then(|l| l.get("clips"))
-            .and_then(serde_json::Value::as_object)
-            .map(|c| c.keys().cloned().collect())
-            .unwrap_or_default();
-        let machines: Vec<String> = self
-            .world
-            .resources
-            .get(ops::FSM_RESOURCE)
-            .and_then(|r| r["machines"].as_object())
-            .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default();
-        let shaders: Vec<String> = axiom_core::assets::map(&self.world, AssetKind::Shader)
-            .map(|s| s.keys().cloned().collect())
-            .unwrap_or_default();
-        dialog.sync(&self.world);
-        let acl = dialog.acl(self);
-        let first_frame = !dialog.focused;
-        let mut create = false;
-        let mut cancel = false;
-        let mut problem = None;
+        let (mut create, mut cancel) = (false, false);
         egui::Window::new(dialog.title)
             .id(egui::Id::new("create_options"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_TOP, [0.0, 90.0])
             .show(ctx, |ui| {
-                egui::Grid::new("create_options_grid")
-                    .num_columns(2)
-                    .spacing([10.0, 6.0])
-                    .show(ui, |ui| {
-                        for (n, f) in dialog.fields.iter_mut().enumerate() {
-                            ui.label(f.label);
-                            let r = match f.input {
-                                Input::Text => ui.add(egui::TextEdit::singleline(&mut f.value).desired_width(180.0)),
-                                Input::Number => {
-                                    let ok = f.number().is_ok();
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut f.value)
-                                            .desired_width(80.0)
-                                            .text_color(if ok { egui::Color32::LIGHT_GRAY } else { egui::Color32::from_rgb(240, 96, 96) }),
-                                    )
-                                }
-                                Input::Bool => {
-                                    let mut b = f.on();
-                                    let r = ui.checkbox(&mut b, "");
-                                    if r.changed() {
-                                        f.value = on_off(b).into();
-                                    }
-                                    r
-                                }
-                                Input::Choice(options) => choice(ui, n, &mut f.value, options.iter().copied()),
-                                Input::Clip => choice(ui, n, &mut f.value, clips.iter().map(String::as_str)),
-                                Input::Machine if !machines.is_empty() => choice(ui, n, &mut f.value, machines.iter().map(String::as_str)),
-                                Input::Machine => ui.add(egui::TextEdit::singleline(&mut f.value).desired_width(140.0).hint_text("new machine id")),
-                                Input::Shader => choice(ui, n, &mut f.value, axiom_core::assets::BUILTIN_SHADERS.into_iter().chain(shaders.iter().map(String::as_str))),
-                                Input::Event => {
-                                    ui.horizontal(|ui| {
-                                        let r = ui.add(egui::TextEdit::singleline(&mut f.value).desired_width(140.0).hint_text("(none)"));
-                                        ui.menu_button("…", |ui| {
-                                            for e in &events {
-                                                if ui.button(e).clicked() {
-                                                    f.value = e.clone();
-                                                    ui.close_menu();
-                                                }
-                                            }
-                                            if events.is_empty() {
-                                                ui.label("No declared events");
-                                            }
-                                        });
-                                        r
-                                    })
-                                    .inner
-                                }
-                            };
-                            if n == 0 && !dialog.focused {
-                                r.request_focus();
-                                dialog.focused = true;
-                            }
-                            #[cfg(test)]
-                            self.rects.insert(format!("options:{}", f.label), r.rect);
-                            ui.end_row();
-                        }
-                    });
-                // A dialog without fields (New Input Map) has nothing to focus.
-                dialog.focused |= dialog.fields.is_empty();
-                if dialog.command == "object.tween_clip" {
-                    ui.label(RichText::new("Play on event: the clip plays whenever the event fires (runtime.bindings)").small().weak());
-                }
-                ui.separator();
-                ui.label(RichText::new(format!("ACL: {acl}")).monospace().small().weak());
-                ui.horizontal(|ui| {
-                    let r = ui.button("Create");
-                    #[cfg(test)]
-                    self.rects.insert("options:create".into(), r.rect);
-                    create = r.clicked();
-                    cancel = ui.button("Cancel").clicked();
+                ui.set_width(WIDTH);
+                self.show_bar(ui, "options", spec, |e, ui, panel| {
+                    (create, cancel) = e.options_frame(ui, panel, &mut dialog)?;
+                    Ok(())
                 });
             });
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            cancel = true;
-        }
-        if !first_frame
-            && ctx.input(|i| i.key_pressed(Key::Enter))
-            && !ctx.memory(|m| m.any_popup_open())
-        {
-            create = true;
-        }
+        cancel |= ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut problem = None;
         if create && !cancel {
             match dialog.run(self) {
                 Ok(Some(action)) => {
@@ -881,22 +893,177 @@ impl Editor {
             self.options = Some(dialog);
         }
     }
-}
 
-fn choice<'a>(
-    ui: &mut egui::Ui,
-    n: usize,
-    value: &mut String,
-    options: impl Iterator<Item = &'a str>,
-) -> egui::Response {
-    egui::ComboBox::from_id_salt(("create_option", n))
-        .selected_text(value.as_str())
-        .show_ui(ui, |ui| {
-            for option in options {
-                if ui.selectable_label(value == option, option).clicked() {
-                    *value = option.to_owned();
+    /// The names a field can be filled with (what the entry says and is).
+    fn option_names(&self, input: Input) -> Vec<(String, String)> {
+        let resource = |name: &str, part: &str| -> Vec<String> {
+            let of = self.world.resources.get(name).and_then(|r| r.get(part));
+            let of = of.and_then(serde_json::Value::as_object);
+            of.map(|of| of.keys().cloned().collect())
+                .unwrap_or_default()
+        };
+        let names = match input {
+            Input::Choice(options) => options.iter().map(|o| (*o).to_owned()).collect(),
+            Input::Clip => resource("audio.library", "clips"),
+            Input::Event => resource("behavior.program", "events"),
+            Input::Machine => resource(ops::FSM_RESOURCE, "machines"),
+            Input::Shader => {
+                let ours = axiom_core::assets::map(&self.world, AssetKind::Shader);
+                let ours = ours.into_iter().flat_map(|s| s.keys().cloned());
+                let builtin = axiom_core::assets::BUILTIN_SHADERS.into_iter();
+                builtin.map(str::to_owned).chain(ours).collect()
+            }
+            Input::Text | Input::Number | Input::Bool => vec![],
+        };
+        names.into_iter().map(|n| (n.clone(), n)).collect()
+    }
+
+    /// Whether to create it, and whether to close the dialog.
+    fn options_frame(
+        &mut self,
+        ui: &mut Ui,
+        panel: &mut Panel,
+        dialog: &mut OptionsDialog,
+    ) -> anyhow::Result<(bool, bool)> {
+        if dialog.opened == 0 {
+            dialog.opened = ui.ctx().cumulative_pass_nr().max(1);
+        }
+        // A button is for the dialog it was pressed in.
+        let subject = Hash::default().add(dialog.opened).finish();
+        panel.begin(ui)?;
+        // Until it was drawn, the panel holds what another dialog had.
+        let ours = dialog.focused;
+        let (mut create, mut cancel) = (false, false);
+        for (n, (slot, f)) in SLOTS.iter().zip(&mut dialog.fields).enumerate() {
+            let typed = parts::typed(panel, slot.text).filter(|_| ours);
+            if let Some(typed) = typed {
+                typed.clone_into(&mut f.value);
+            }
+            let pick = self.take_pick(slot.menu);
+            if let Some(pick) = pick.filter(|_| dialog.menu == Some(n)) {
+                f.value = pick;
+                dialog.menu = None;
+            }
+        }
+        // Enter on a control in focus is that control's.
+        let mut used = false;
+        for action in panel.take() {
+            used |= ours;
+            let name = &*action.name;
+            match name {
+                _ if !ours => {}
+                "create" => create = true,
+                "cancel" => cancel = true,
+                _ => {
+                    let at = SLOTS
+                        .iter()
+                        .position(|s| [s.choice.id, s.more.id, s.check].contains(&name));
+                    let Some((n, slot)) = at.map(|n| (n, &SLOTS[n])) else {
+                        continue;
+                    };
+                    let Some(f) = dialog.fields.get_mut(n) else {
+                        continue;
+                    };
+                    if name == slot.check {
+                        f.value = on_off(!f.on()).into();
+                        continue;
+                    }
+                    let more = name == slot.more.id;
+                    let under = [slot.choice.id, slot.more.id][usize::from(more)];
+                    let (names, value) = (self.option_names(f.input), f.value.clone());
+                    dialog.menu = Some(n);
+                    let from = ["options", under, slot.menu];
+                    self.drop_down(ui, panel, from, names, move |_, v| v == value);
+                    // It is gone with the dialog, also when another one is open by then.
+                    if let Some(menu) = &mut self.panel_menu {
+                        let items = std::mem::replace(&mut menu.items, Box::new(|_| vec![]));
+                        let of = Some((dialog.opened, dialog.menu));
+                        menu.items = Box::new(move |editor| {
+                            let open = editor.options.as_ref().map(|d| (d.opened, d.menu));
+                            if open == of {
+                                items(editor)
+                            } else {
+                                vec![]
+                            }
+                        });
+                    }
                 }
             }
-        })
-        .response
+        }
+        // A menu that is open has Enter for itself.
+        create |= ours && !used && !self.menu_open && ui.input(|i| i.key_pressed(Key::Enter));
+        dialog.sync(&self.world);
+        let machines = self.world.resources.get(ops::FSM_RESOURCE);
+        let machines = machines.and_then(|r| r["machines"].as_object());
+        let no_machines = machines.is_none_or(|m| m.is_empty());
+        let acl = dialog.acl(self);
+        panel.end(ui, None, |panel| {
+            let v = &mut panel.values();
+            for (n, slot) in SLOTS.iter().enumerate() {
+                let field = dialog.fields.get(n);
+                v.flag(slot.row, field.is_some());
+                let Some(f) = field else { continue };
+                let check = f.input == Input::Bool;
+                let typed = match f.input {
+                    Input::Text | Input::Number | Input::Event => true,
+                    Input::Machine => no_machines,
+                    _ => false,
+                };
+                v.text(slot.label, f.label);
+                let hint = match f.input {
+                    Input::Event => "(none)",
+                    Input::Machine => "new machine id",
+                    _ => "",
+                };
+                v.text(slot.hint, hint);
+                v.flag(slot.typed, typed);
+                v.flag(slot.is_check, check);
+                v.flag(slot.checked, check && f.on());
+                v.flag(slot.chosen, !typed && !check);
+                v.flag(slot.has_more, f.input == Input::Event);
+                for name in slot.text {
+                    v.text(name, &f.value);
+                }
+                v.text(slot.value, &f.value);
+                let wrong = f.input == Input::Number && f.number().is_err();
+                v.ink(slot.ink, if wrong { theme::ERROR } else { theme::TEXT });
+                slot.choice.blocked(v, None);
+                slot.more.blocked(v, None);
+            }
+            v.flag("is_tween", dialog.command == "object.tween_clip");
+            v.text("acl", format_args!("ACL: {acl}"));
+            CREATE.blocked(v, None);
+            CANCEL.blocked(v, None);
+        })?;
+        panel.drew(subject);
+        if !ours && panel.rect("create").is_some() {
+            for slot in &SLOTS {
+                panel.start_anew(slot.input);
+            }
+            // Keys are for the dialog from now on: its first field, if it is one to type in.
+            if panel.rect(SLOTS[0].input).is_some() {
+                panel.focus(ui.ctx(), SLOTS[0].input);
+            } else {
+                ui.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id)));
+            }
+            dialog.focused = true;
+            ui.ctx().request_repaint();
+        }
+        #[cfg(test)]
+        {
+            self.rects.retain(|key, _| !key.starts_with("options:"));
+            for (slot, f) in SLOTS.iter().zip(&dialog.fields) {
+                let parts = [slot.input, slot.choice.id, slot.check];
+                let rect = parts.into_iter().find_map(|id| panel.rect(id));
+                (self.rects).extend(rect.map(|r| (format!("options:{}", f.label), r)));
+                let more = panel.rect(slot.more.id);
+                (self.rects).extend(more.map(|r| (format!("options:{}:more", f.label), r)));
+            }
+            for id in ["create", "cancel"] {
+                let rect = panel.rect(id).map(|r| (format!("options:{id}"), r));
+                self.rects.extend(rect);
+            }
+        }
+        Ok((create, cancel))
+    }
 }

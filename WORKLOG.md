@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2026-12-25 — Claude (Opus 5.6) — Codex round 24 fixes; options of the create commands in Axiom UI (branch `engine-separation`, local only, never pushed)
+
+**Done:** round 24 (0 P0, 8 P1): 6 fixed, 1 declined with its reason in PLAN, 1 recorded as gap G-95 (no mouse selection in `Input`). The options dialogs of the create commands are an Axiom UI panel (`editor/options.rs`). The self-review found a bug of `325a00d`: a panel that had shrunk until it could not be drawn did not come back at its old size (`Panel::lay_out` now marks the layout dirty after a failure).
+
+**Verification (debug):** `325a00d` (the commit before): 1684 passed / 0 failed / 9 ignored, fmt, clippy, B1-B3, fixture exit 0, `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261225-044615-213`). This commit: `axiom-runtime` lib tests 754 passed / 0 failed / 8 ignored in one process, fmt and workspace clippy pass, 18 mutations (see PLAN). The full gate and smoke of this commit: next entry.
+
+**Open:** the picture tests that fail now and then (seen three times before) can be repeated: with four test processes of 8 threads each at the same time, 9 of 48 runs failed in one stress run and 9 of 120 in another; one process of 8 threads 0 of 12, four of one thread 0 of 16. Each time one whole panel, or one HUD layer, is missing from the picture and no error is reported; it also happens to the content HUD, so it is not the editor's panels. It looks like too many GPU devices at once on this 2 GB card (not proven). Do not run the picture tests in several processes. Not seen in a window, which has one device.
+
+**Not verified:** a live window (real mouse, keyboard, input method); performance of the new panels; the long smokes since `37f52c4`.
+
+**Next:** Codex round 25. Then the viewport overlay (`ui.rs::viewport_overlay`). World, Input Map, Preferences and the Inspector wait for the Axiom UI upgrade (G-75, G-90).
+
 ## 2026-12-25 — Claude (Opus 5.6) — Codex round 23 fixes; palette, Save Layout As, shortcuts and merge in Axiom UI (branch `engine-separation`, local only, never pushed)
 
 **Done:** round 23 (0 P0, 9 P1, 1 P2): 7 P1 and the P2 fixed, 2 P1 declined with reasons in PLAN. Four dialogs moved (`editor/dialogs.rs`, `editor/merge.rs`). New gap G-94: a part of a panel without height made the whole panel fail; `Panel::lay_out` now leaves such a panel out until it has room. New rule from the user: review the whole diff yourself until a pass finds nothing, only then send it to Codex.

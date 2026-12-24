@@ -135,7 +135,7 @@ pub(crate) struct MergeState {
     pub source: Option<MergeSource>,
     pub job: Option<Job<anyhow::Result<Prepared>>>,
     pub prepared: Option<Prepared>,
-    /// A hash of what is in it and of the lists before it: a new one has no picks.
+    /// The lists there were in this editor, this one included: a new one has no picks.
     listed: u64,
     /// Conflict paths picked "theirs" (the rest take mine).
     pub theirs: BTreeSet<String>,
@@ -274,6 +274,7 @@ impl Editor {
 
     pub(crate) fn close_merge(&mut self) {
         let m = std::mem::take(&mut self.merge);
+        self.merge.listed = m.listed;
         if let Some(job) = m.job {
             job.detach();
         }
@@ -399,12 +400,7 @@ impl Editor {
                     } => {
                         self.merge.theirs.clear();
                         self.merge.error = None;
-                        let mut key = Key::default();
-                        key.add((self.merge.listed, prepared.base_rev, prepared.rev));
-                        for c in &prepared.view.conflicts {
-                            key.add((&c.path, [&c.base, &c.mine, &c.theirs].map(short)));
-                        }
-                        self.merge.listed = key.finish();
+                        self.merge.listed += 1;
                         self.merge.prepared = Some(prepared);
                     }
                     Outcome::Done { value: Err(e), .. } => {
@@ -698,7 +694,9 @@ impl MergeState {
         key.nums([columns.field, columns.value]);
         let mut rows = panel.rows();
         rows.height = ROW;
-        rows.shape = self.listed;
+        rows.shape = (Key::default().add(self.listed))
+            .nums([columns.field, columns.value])
+            .finish();
         let changed = rows.fill(height, count, key.finish(), |at, row| {
             let c = &conflicts.unwrap_or_default()[at];
             let path = field_label(&c.path);

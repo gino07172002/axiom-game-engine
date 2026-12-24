@@ -819,3 +819,41 @@ fn a_panel_with_no_room_for_a_part_comes_back() {
         }
     }
 }
+
+#[test]
+fn a_panel_that_is_not_drawn_takes_no_click_and_no_keys() {
+    let lab = include_str!("../../../../content/editor-lab/world.json");
+    let mut h = Harness::with(serde_json::from_str(lab).unwrap(), "window.assets");
+    h.alone("assets");
+    let filter = h.at("assets:filter");
+    let search = h.at("assets:search");
+    h.click(search);
+    assert!(h.keyboard);
+    h.screen.y = 74.0;
+    h.frame();
+    h.run(vec![Event::Text("x".into())]);
+    assert!(!h.keyboard);
+    h.screen.y = 768.0;
+    h.frame();
+    assert_eq!(h.editor.assets.query, "");
+    // Held as it goes: that is no click either.
+    h.press(filter, true);
+    h.screen.y = 74.0;
+    h.frame();
+    assert!(!h.editor.panels.drawn("assets") && filter.y < 74.0);
+    h.press(filter, false);
+    h.frame();
+    assert!(!h.keyboard && h.editor.panel_menu.is_none());
+    for _ in 0..3 {
+        assert!(!h.editor.panels.drawn("assets"));
+        h.click(filter);
+        assert!(h.editor.panel_menu.is_none());
+        h.click(search);
+        assert!(!h.keyboard);
+    }
+    h.screen.y = 768.0;
+    h.frame();
+    assert!(h.editor.panels.drawn("assets"));
+    h.click(filter);
+    assert!(h.editor.panel_menu.is_some());
+}

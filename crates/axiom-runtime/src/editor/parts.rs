@@ -18,7 +18,7 @@ pub(super) struct Control {
 
 /// [`Control`] of a literal ID.
 macro_rules! control {
-    ($id:literal) => {
+    ($id:expr) => {
         $crate::editor::parts::Control::new(
             $id,
             [

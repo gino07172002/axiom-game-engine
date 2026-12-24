@@ -17,7 +17,7 @@ use axiom_ui::{
     wgpu, ActionRef, App, AxiomWgpuRenderer, Color, FontSystem, KeyModifiers, PointerButton,
     ResourceHandle, UiKeyEvent, UiSession, WidgetPaintProvider,
 };
-use egui::{Color32, Event, ImeEvent, Pos2, TextureId, Ui};
+use egui::{Color32, Event, ImeEvent, Key, Pos2, TextureId, Ui};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -209,6 +209,10 @@ pub(crate) struct Panel {
     /// Typed after the click that opens a field ([`Rows::fields`]), which has the keyboard from
     /// the next frame on.
     early: Vec<Event>,
+    /// The keys of those this frame.
+    replayed: Vec<Key>,
+    /// There is no picture ([`Panel::lay_out`]): nothing is there to be used.
+    blank: bool,
     /// An input method is composing text.
     composing: bool,
     modifiers: KeyModifiers,
@@ -549,6 +553,8 @@ impl Panel {
             hovered: false,
             keys: false,
             early: vec![],
+            replayed: vec![],
+            blank: false,
             composing: false,
             modifiers: KeyModifiers::default(),
             revision: 0,
@@ -706,7 +712,7 @@ impl Panel {
     pub(super) fn owns(&self, ctx: &egui::Context, at: Pos2) -> bool {
         let top = ctx.layer_id_at(at);
         let background = self.layer.order == egui::Order::Background;
-        self.seen.contains(at) && top.map_or(background, |top| top == self.layer)
+        !self.blank && self.seen.contains(at) && top.map_or(background, |top| top == self.layer)
     }
 
     /// A text field is at a place of the window.
@@ -729,7 +735,17 @@ impl Panel {
     /// Gives the keyboard to the control `id`, which was laid out.
     /// It starts anew: what was typed into it for another subject cannot be brought back in it.
     pub(crate) fn focus(&mut self, ctx: &egui::Context, id: &str) {
-        // Its own list of undone texts outlives a new value (GAPS.md G-92).
+        self.start_anew(id);
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(TYPING), pass));
+        ctx.memory_mut(|m| m.request_focus(self.id));
+        self.keys = true;
+        self.session.set_focus(1, Some(id), false);
+    }
+
+    /// The text field `id` is for another subject now: nothing typed for the one before can be
+    /// brought back in it. Its own list of undone texts outlives a new value (GAPS.md G-92).
+    pub(crate) fn start_anew(&mut self, id: &str) {
         let engine = &mut self.session.engine;
         let field = engine.instance_id_by_author(id);
         if let Some(state) = field.and_then(|id| engine.instances.state_mut(&id)) {
@@ -737,11 +753,11 @@ impl Panel {
                 state.shift_remove(old);
             }
         }
-        let pass = ctx.cumulative_pass_nr();
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new(TYPING), pass));
-        ctx.memory_mut(|m| m.request_focus(self.id));
-        self.keys = true;
-        self.session.set_focus(1, Some(id), false);
+    }
+
+    /// A key went down for the panel, also one typed before the field it is for was open.
+    pub(crate) fn pressed(&self, ui: &Ui, key: Key) -> bool {
+        self.replayed.contains(&key) || ui.input(|i| i.key_pressed(key))
     }
 
     /// The control `id` has the keyboard.
@@ -769,7 +785,7 @@ impl Panel {
 
     fn input(&mut self, ui: &Ui, response: &egui::Response) -> Result<()> {
         let ctx = ui.ctx();
-        let over = response.contains_pointer();
+        let over = response.contains_pointer() && !self.blank;
         let had = self.keys;
         if !response.has_focus() {
             self.leave();
@@ -795,6 +811,13 @@ impl Panel {
         let keys = !arrived && (self.keys || pressed);
         // Nothing is copied while the pointer is elsewhere.
         let mut events = std::mem::take(&mut self.early);
+        self.replayed.clear();
+        self.replayed.extend(events.iter().filter_map(|e| match e {
+            Event::Key {
+                key, pressed: true, ..
+            } => Some(*key),
+            _ => None,
+        }));
         ctx.input(|i| {
             let wanted = |e: &&Event| match e {
                 Event::PointerMoved(_)
@@ -919,6 +942,8 @@ impl Panel {
                     if self.holds() {
                         return Ok(());
                     }
+                    // What was typed for a field that the last click opened is not for the next.
+                    self.early.clear();
                     self.held[slot] = true;
                     self.aimed = self.drawn;
                     self.pointer("pointerdown", button, Some(*pos))?;
@@ -1055,7 +1080,13 @@ impl Panel {
                 break;
             }
         }
-        if !self.shown {
+        self.blank = !self.shown;
+        if self.blank {
+            // Nor is what is typed for a field of it.
+            if self.keys {
+                ui.memory_mut(|m| m.surrender_focus(self.id));
+            }
+            self.leave();
             return Ok(());
         }
         if self.session.needs_redraw() {
@@ -1092,6 +1123,9 @@ impl Panel {
             Err(e) => {
                 let why = format!("{e:#}");
                 if why.contains("invalid rect shape") && !why.contains("NaN") {
+                    // It keeps this layout as that of the size before it: back at that size,
+                    // it would fail again, or give the picture of then.
+                    self.session.engine.mark_dirty_layout();
                     return Ok(false);
                 }
                 Err(e)
@@ -1307,6 +1341,11 @@ impl Panels {
     /// Times the rows of the panel were written.
     pub(super) fn fills(&self, name: &str) -> usize {
         self.get(name).rows().fills
+    }
+    /// The panel `name` has a picture.
+    pub(super) fn drawn(&self, name: &str) -> bool {
+        let panel = self.list.iter().find(|(n, _)| *n == name);
+        panel.is_some_and(|(_, panel)| !panel.blank)
     }
     /// As if every panel had just been drawn.
     pub(super) fn mark_drawn(&mut self) {

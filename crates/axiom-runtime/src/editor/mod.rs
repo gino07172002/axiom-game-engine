@@ -598,6 +598,8 @@ pub(crate) struct Editor {
     pub(crate) panel_menu: Option<panel::PanelMenu>,
     /// The panel that opened a menu last.
     menu_of: Option<&'static str>,
+    /// It is open (host-supplied).
+    pub(crate) menu_open: bool,
     panel_pick: Option<(&'static str, String)>,
     /// This process's video memory on the render adapter (host-supplied, every 2 s).
     pub(crate) vram: Option<crate::vram::VramReading>,
@@ -814,6 +816,7 @@ impl Editor {
             panels: Default::default(),
             panel_menu: None,
             menu_of: None,
+            menu_open: false,
             panel_pick: None,
             vram: None,
             bridge_activity: (0, None),

@@ -1,4 +1,6 @@
-//! The palette, Save Layout As, the list of shortcuts and the merge window driven by real input.
+//! The palette, Save Layout As, the list of shortcuts, the merge window and the options of the
+//! create commands driven by real input.
+use super::bars::drive::Driver;
 use super::panel_tests::{picture, Harness};
 use super::Action;
 use axiom_core::{Request, Store, World};
@@ -246,6 +248,23 @@ fn a_merge_listed_anew_is_not_committed_by_a_press_on_the_list_before() {
     assert!(!closed && h.editor.merge.prepared.is_some());
     // Cancel is for any list.
     assert!(listed_anew_under("merge:cancel").0);
+    // Nor after it was cancelled and opened again meanwhile.
+    let (store, mut h) = merging();
+    let commit = h.at("merge:commit");
+    h.press(commit, true);
+    h.editor.run_command("merge.cancel").unwrap();
+    super::merge::prepare_proposal(&mut h.editor, &store, 1).unwrap();
+    while h.editor.merge.prepared.is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        h.editor.poll_jobs();
+    }
+    h.press(commit, false);
+    h.frame();
+    assert!(h.editor.merge.prepared.is_some());
+    // The next click is for the list there is.
+    settle(&mut h);
+    let at = h.at("merge:commit");
+    assert_eq!(click(&mut h, at).len(), 1);
 }
 
 /// The button `key` pressed on one list and let go on the next: whether that closed the merge.
@@ -309,4 +328,252 @@ fn the_dialogs_are_drawn_and_an_idle_one_is_not_drawn_again() {
     click(&mut h, at);
     picture(&mut h, "merge");
     idle(&mut h, "merge");
+}
+
+#[test]
+fn a_pick_pressed_before_the_merge_window_changed_its_width_is_none() {
+    let (_, mut h) = merging();
+    let theirs = |h: &Harness| h.editor.merge.theirs.len();
+    let at = h.at("merge:theirs:0");
+    click(&mut h, at);
+    assert_eq!(theirs(&h), 1);
+    h.screen.x = 500.0;
+    settle(&mut h);
+    // As far from the left as the other value is in the wide window.
+    let at = h.rects("merge:theirs:0").right_center() - egui::vec2(6.0, 0.0);
+    h.press(at, true);
+    h.screen.x = 1280.0;
+    settle(&mut h);
+    let at = h.at("merge:mine:0");
+    h.press(at, false);
+    h.frame();
+    assert_eq!(theirs(&h), 1);
+    click(&mut h, at);
+    assert_eq!(theirs(&h), 0);
+}
+
+#[test]
+fn a_command_that_could_not_be_used_when_pressed_is_not_run() {
+    let mut h = palette();
+    type_in(&mut h, "edit.delete");
+    h.editor.selected = None;
+    h.frame();
+    let at = h.at("palette:edit.delete");
+    h.press(at, true);
+    h.editor.selected = Some("stage/crate".into());
+    h.frame();
+    let up = Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: NONE,
+    };
+    let mut actions = h.run(vec![up]);
+    actions.extend(h.run(vec![]));
+    assert!(actions.is_empty());
+    assert!(h.editor.palette.is_some());
+    assert_eq!(click(&mut h, at).len(), 1);
+}
+
+#[test]
+fn what_is_pasted_right_after_a_click_in_the_palette_is_for_its_query() {
+    let mut h = palette();
+    h.editor.selected = None;
+    type_in(&mut h, "edit.duplicate");
+    let at = h.at("palette:edit.duplicate");
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: NONE,
+    };
+    let paste = Event::Paste("-x".into());
+    let events = vec![Event::PointerMoved(at), button(true), button(false), paste];
+    assert!(h.run(events).is_empty());
+    h.frame();
+    h.frame();
+    let query = &h.editor.palette.as_ref().unwrap().query;
+    assert_eq!(query, "edit.duplicate-x");
+}
+
+fn options(h: &mut Harness, command: &'static str) {
+    h.editor.selected = Some("stage/crate".into());
+    let mut actions = vec![];
+    h.editor.invoke(command, &mut actions);
+    assert!(
+        actions.is_empty() && h.editor.options.is_some(),
+        "{command}"
+    );
+    settle(h);
+}
+
+fn line(h: &Harness) -> String {
+    h.editor.options.as_ref().unwrap().acl(&h.editor)
+}
+
+#[test]
+fn the_options_of_a_command_are_typed_picked_and_checked() {
+    let mut h = Harness::new();
+    let program = serde_json::json!({"events":{"rang":{}}});
+    let world = std::sync::Arc::make_mut(&mut h.editor.world);
+    world.resources.insert("behavior.program".into(), program);
+    options(&mut h, "object.tween_clip");
+    let mut d = Driver::new(&h.editor);
+    // Its first field has the keyboard.
+    h.key(Key::A, Modifiers::COMMAND);
+    type_in(&mut h, "slide");
+    assert!(line(&h).starts_with("tween stage/crate clip slide"));
+    let at = h.at("options:Mode");
+    click(&mut h, at);
+    assert!(d.open_panel_menu(&mut h.editor));
+    assert_eq!(d.checked(), ["once"]);
+    d.pick_open(&mut h.editor, "ping_pong");
+    h.frame();
+    assert!(line(&h).ends_with("mode=ping_pong"), "{}", line(&h));
+    let at = h.at("options:Autoplay");
+    click(&mut h, at);
+    assert!(line(&h).ends_with("autoplay=on"), "{}", line(&h));
+    click(&mut h, at);
+    assert!(!line(&h).contains("autoplay"));
+    // The events the world has.
+    let at = h.at("options:Play on event:more");
+    click(&mut h, at);
+    assert!(d.open_panel_menu(&mut h.editor));
+    d.pick_open(&mut h.editor, "rang");
+    h.frame();
+    assert!(line(&h).ends_with("play_on=rang"), "{}", line(&h));
+    // Not a number: said, and the dialog stays.
+    let at = h.at("options:Speed");
+    click(&mut h, at);
+    type_in(&mut h, "x");
+    let create = h.at("options:create");
+    assert!(click(&mut h, create).is_empty());
+    assert!(h.editor.options.is_some());
+    assert!(h.editor.status.contains("Speed must be a number"));
+    let at = h.at("options:Speed");
+    click(&mut h, at);
+    h.key(Key::A, Modifiers::COMMAND);
+    type_in(&mut h, "2");
+    let enter = Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: NONE,
+    };
+    assert_eq!(h.run(vec![enter]).len(), 1);
+    assert!(h.editor.options.is_none());
+}
+
+#[test]
+fn a_dialog_has_nothing_of_the_one_before_it() {
+    let mut h = Harness::new();
+    options(&mut h, "object.tween_clip");
+    let mut d = Driver::new(&h.editor);
+    let first = line(&h);
+    h.key(Key::A, Modifiers::COMMAND);
+    type_in(&mut h, "slide");
+    let at = h.at("options:Target (child ID)");
+    click(&mut h, at);
+    type_in(&mut h, "door");
+    // A menu it opened is gone with it.
+    let at = h.at("options:Property");
+    click(&mut h, at);
+    assert!(d.open_panel_menu(&mut h.editor));
+    let mut actions = vec![];
+    h.editor.invoke("object.camera_follow", &mut actions);
+    settle(&mut h);
+    d.frame(&h.editor);
+    let ctx = h.ctx.clone();
+    assert!(!d.check_panel_menu(&h.editor, &ctx));
+    let camera = line(&h);
+    assert!(!camera.contains('='), "{camera}");
+    // All ten are there.
+    for label in ["Distance (m)", "Stop at walls", "Look at bone"] {
+        assert!(h.editor.rects.contains_key(&format!("options:{label}")));
+    }
+    // Undo has nothing of the dialog before to bring back.
+    h.key(Key::Z, Modifiers::COMMAND);
+    h.frame();
+    assert_eq!(line(&h), camera);
+    let at = h.at("options:Max distance (m)");
+    click(&mut h, at);
+    h.key(Key::Z, Modifiers::COMMAND);
+    h.frame();
+    assert_eq!(line(&h), camera);
+    h.key(Key::Escape, NONE);
+    assert!(h.editor.options.is_none());
+    options(&mut h, "object.tween_clip");
+    assert_eq!(line(&h), first);
+    // The same one opened again: what was picked for the one before is not for it.
+    let at = h.at("options:Property");
+    click(&mut h, at);
+    assert!(d.open_panel_menu(&mut h.editor));
+    let ctx = h.ctx.clone();
+    assert!(d.check_panel_menu(&h.editor, &ctx));
+    options(&mut h, "object.tween_clip");
+    d.frame(&h.editor);
+    assert!(!d.check_panel_menu(&h.editor, &ctx));
+    // Nor is a press on the button of the one before.
+    let create = h.at("options:create");
+    h.press(create, true);
+    options(&mut h, "object.tween_clip");
+    h.press(create, false);
+    h.frame();
+    assert!(h.editor.options.is_some());
+    assert_eq!(click(&mut h, create).len(), 1);
+}
+
+#[test]
+fn enter_on_a_control_or_in_a_menu_creates_nothing() {
+    let mut h = Harness::new();
+    let field = h.at("console:text");
+    h.click(field);
+    assert!(h.keyboard);
+    options(&mut h, "object.rigid_body");
+    // No text field comes first: nothing else has the keyboard either.
+    assert_eq!(h.ctx.memory(|m| m.focused()), None);
+    let tab = h.at("options:Mass (kg)");
+    click(&mut h, tab);
+    h.key(Key::Tab, NONE);
+    h.key(Key::Enter, NONE);
+    assert!(h.editor.options.is_some());
+    assert!(
+        h.editor.panel_menu.take().is_some(),
+        "Enter opened its menu"
+    );
+    click(&mut h, tab);
+    h.editor.menu_open = true;
+    h.key(Key::Enter, NONE);
+    assert!(h.editor.options.is_some());
+    h.editor.menu_open = false;
+    h.key(Key::Enter, NONE);
+    assert!(h.editor.options.is_none());
+    // One without a field.
+    h.frame();
+    options(&mut h, "asset.new_input_map");
+    h.key(Key::Enter, NONE);
+    assert!(h.editor.options.is_none());
+}
+
+/// Writes `options-*.png` to `AXIOM_PANEL_PNG`.
+#[test]
+fn the_options_are_drawn_and_idle_ones_are_not_drawn_again() {
+    for (command, name) in [
+        ("object.tween_clip", "options-tween"),
+        ("object.camera_follow", "options-camera"),
+        ("audio.new_clip", "options-audio"),
+        ("asset.new_input_map", "options-none"),
+    ] {
+        let mut h = Harness::new();
+        options(&mut h, command);
+        picture(&mut h, name);
+        h.run(vec![Event::PointerMoved(egui::pos2(5.0, 5.0))]);
+        settle(&mut h);
+        h.editor.panels.mark_drawn();
+        for _ in 0..10 {
+            h.frame();
+        }
+        assert!(!h.editor.panels.stale("options"), "{command}");
+    }
 }

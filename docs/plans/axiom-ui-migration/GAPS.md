@@ -40,6 +40,7 @@
 | A8 必要 | 寬或高是 0 的裁切區與矩形照常處理(不畫),不是整個畫面回錯誤 | `Column fill` 裡放一個固定 40 px 的列和一個 `ScrollView fill`(或 `Overlay fill clip=true`),在 40 px 高的視窗裡排版不回錯誤,固定的列照常畫出來 | G-94 |
 | A6 次要 | 宿主可以讓文字欄從頭開始:換了編輯的對象時清掉它自己的復原紀錄與選取 | `Input` 打幾個字後,宿主呼叫這個接口並換掉綁定值,再按 Ctrl+Z,文字不變 | G-92 |
 | A7 次要 | `Overlay` 裡蓋在清單上的元件沒處理的滾輪,交給它下面的元件 | `Overlay` 內一個自訂的可捲動元件上放一個 `Input`,指標在 `Input` 上轉滾輪,清單會捲動 | G-93 |
+| A9 必要 | `Input` 可以用滑鼠拖曳選取文字(按住拖動時延伸選取範圍;`TextArea` 同,見 G-122) | 在 `hello world` 的 `w` 前按下、拖到字尾放開,再按 Ctrl+C,剪貼簿是 `world` | G-95 |
 | A4 次要 | 只有取得捕捉的那個按鍵放開時才解除捕捉 | 左鍵拖著滑桿,期間按放一次右鍵,繼續拖曳仍有反應 | G-89 |
 | B1 必要 | 幾何圖形(線、多邊形、圓、圓角)在 GPU 上反鋸齒,`antialias` 真的有作用 | 一條 30° 的 1.5 px 線放大看,邊緣有中間色,不是階梯 | G-120 |
 | B2 次要 | 按下後,指標在同一個元件上再移動就重新計時顯示 `tooltip`;元件可以說「提示的對象換了」 | 畫布上點一下空白處,再移到有問題的節點停住,看得到它的說明 | G-121 |
@@ -154,7 +155,8 @@ B 組(`encode_to_view`、`prepare`、`hit_test`、`release_gpu_resources`、共�
 | G-91 | `Row fill` 裡並排的 `Column fill` 中,`Text wrap=true` 畫成兩行,高度卻只有一行,第二行蓋到下一個元件。看起來高度是用整列(分欄之前)的寬度量的;原因待證實 | Proposals 分頁右欄的「base revision」警告,1280 px 寬(2026-12-24,`c2595a0`,見到畫面) | 小(改成一行短字) | 欄寬決定後再量折行文字的高度 | 已繞過(文字縮成一行,說明放在提示) |
 | G-92 | `Input` 的復原紀錄存在元件狀態裡(`undo_stack`、`redo_stack`),宿主換掉綁定值時不會清;一個欄位輪流編輯不同的對象時,Ctrl+Z 會把前一個對象的文字放進現在這個。`UiSession` 沒有公開的接口可以清 | Codex 第 22 輪:Localization 的格子、Hierarchy 的改名(測試實測) | 錯(可能寫入別格的文字) | 引擎端在 `Panel::focus` 經由 `session.engine.instances` 直接移除這兩個狀態 | 已繞過,待 Axiom UI |
 | G-93 | 滾輪事件只往上傳給祖先:`Overlay` 裡蓋在清單上的 `Input` 不處理滾輪時,下面同層的清單也收不到 | Codex 第 22 輪:Localization 編輯中的格子(測試實測) | 小(清單在那一格上捲不動) | 引擎端看到指標在清單範圍內的文字欄上時,直接捲動清單(`Panel::event`) | 已繞過,待 Axiom UI |
-| G-94 | 裁切區或矩形的寬或高變成 0 時,`resolve_display_list` 整個失敗:`[invalid_clip] invalid rect shape (0,38,1260,0,r=0)`,內建元件的矩形則是 `[invalid_shape]` | Codex 第 23 輪:分頁縮到沒有空間給清單時(Localization、Assets;掃過 15 個分頁、50 到 260 px 的測試實測) | 錯(原本面板會停用到重新開啟編輯器) | 引擎端在這種大小時不畫這個面板,有空間就回來(`Panel::lay_out`);放得下的部分也看不到 | 部分繞過,待 Axiom UI |
+| G-94 | 裁切區或矩形的寬或高變成 0 時,`resolve_display_list` 整個失敗:`[invalid_clip] invalid rect shape (0,38,1260,0,r=0)`,內建元件的矩形則是 `[invalid_shape]` | Codex 第 23 輪:分頁縮到沒有空間給清單時(Localization、Assets;掃過 15 個分頁、50 到 260 px 的測試實測) | 錯(原本面板會停用到重新開啟編輯器) | 引擎端在這種大小時不畫這個面板,有空間就回來(`Panel::lay_out`);失敗時 `last_viewport` 沒有更新但版面已經換成失敗的那個大小,回到原本的大小不會重新排版、一直失敗(第 25 輪前自審的測試實測),所以失敗後要 `mark_dirty_layout`;放得下的部分也看不到 | 部分繞過,待 Axiom UI |
+| G-95 | `Input` 的滑鼠事件只處理按下:`pointerdown` 把 `caret` 和 `sel_anchor` 設在同一處,沒有處理按住移動,所以拖曳選不到文字(`standard_widgets.rs` 的 `on_pointer_event`,讀碼) | Codex 第 24 輪:命令面板的查詢與版面名稱;編輯器裡所有改用 `Input` 的欄位都一樣 | 中(egui 版可以拖曳選取) | 用鍵盤選取:Ctrl+A、Shift+方向鍵 | 待 Axiom UI |
 | G-100 | 提示框不折行:寬度跟著最長的一行走,高度只算 `lines()`;長過 session 的部分被切掉 | M9 的 Profiler:說明量測範圍的提示有 300 到 600 字,egui 版會自動折行(讀碼:`pipeline.rs` 的提示框;實測:`target/panel-png/profiler.png` 的面板只有約 800×180) | 卡(要手動斷行;矮的分頁裡長提示仍會被切掉) | 這些說明在程式裡自己分行 | 部分繞過,待 Axiom UI |
 | G-101 | `Splitter` 寫出的是 `(x / 1200).clamp(0.15, 0.85)`:分母固定 1200 px,不看容器多寬,也只有比例沒有像素 | M9 的 Assets:資料夾樹、使用處、詳細資料三條欄寬(讀碼:`standard_widgets.rs` 的 `SplitterWidget`) | 卡(內建的不能用) | 編輯器自己的元件 `Split`(`asset_browser/view.rs`)寫出指標的位置,欄寬由宿主算 | 已繞過,待 Axiom UI |
 | G-102 | 沒有虛擬化的圖塊格或帶貼圖的清單;拖放只在同一個 session 內,拖不到別的 session 或宿主的畫面 | M9 的 Assets:縮圖格,拖到 Scene 與 Inspector 的欄位(讀碼) | 中 | 編輯器自己的元件 `Grid`(`rows/grid.rs`)只排看得到的格子;拖出的東西交給 egui 的拖放,指標旁的名稱也由 egui 畫,等 Scene 與 Inspector 換過去再改 | 已繞過,待 Axiom UI |

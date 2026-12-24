@@ -390,3 +390,25 @@ fn a_tab_with_no_room_for_the_rows_comes_back() {
         assert!(shown && !h.editor.error, "{}", h.editor.status);
     }
 }
+
+#[test]
+fn what_is_pasted_after_the_click_on_a_cell_is_not_for_the_next_one() {
+    let mut h = open(20, &["en", "zh-TW"]);
+    let mut events = click_events(h.at("loc:cell:en:0key003"));
+    events.push(Event::Paste("好".into()));
+    events.extend(click_events(h.at("loc:cell:en:0key005")));
+    h.run(events);
+    h.frame();
+    h.frame();
+    let editing = h.editor.tuning.loc.editing.as_ref().unwrap();
+    assert_eq!((&*editing.0, &*editing.2), ("0key005", "Line 5"));
+    // Enter after it writes the cell.
+    let mut events = click_events(h.at("loc:cell:en:0key007"));
+    events.extend([Event::Paste("好".into()), key(Key::Enter)]);
+    let mut actions = h.run(events);
+    for _ in 0..3 {
+        actions.extend(h.run(vec![]));
+    }
+    assert!(h.editor.tuning.loc.editing.is_none());
+    assert_eq!(actions.len(), 1);
+}

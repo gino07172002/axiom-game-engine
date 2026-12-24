@@ -422,9 +422,9 @@ impl Editor {
                 typed.clone_into(text);
             }
         }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) || self.previewing {
+        if panel.pressed(ui, egui::Key::Escape) || self.previewing {
             st.editing = None;
-        } else if !panel.has_focus("cell") || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        } else if !panel.has_focus("cell") || panel.pressed(ui, egui::Key::Enter) {
             // One revision, none if it is unchanged.
             let (key, locale, text, _) = st.editing.take().expect("matched above");
             edits.push(LocEdit::Set { locale, key, text });

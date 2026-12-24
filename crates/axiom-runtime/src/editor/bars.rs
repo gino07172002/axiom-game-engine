@@ -978,6 +978,10 @@ impl Bars {
         (self.session).open_context_menu(1, &id, at.x, at.y);
     }
 
+    pub(crate) fn has_panel_menu(&self) -> bool {
+        self.panel_menu.is_some()
+    }
+
     /// Closes the menu of a panel that `shown` says is gone, or that has nothing to offer.
     pub(crate) fn check_panel_menu(&mut self, shown: impl FnOnce(&str) -> bool) {
         let Some(menu) = &self.panel_menu else {

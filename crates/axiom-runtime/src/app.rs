@@ -1145,6 +1145,9 @@ impl App {
     fn prepare_bars(&mut self, window: egui::Rect) -> egui::Rect {
         let chrome = self.chrome();
         let points = self.ctx.pixels_per_point();
+        if let Some(editor) = &mut self.editor {
+            editor.menu_open = false;
+        }
         let (Some(bars), Some(editor)) = (&mut self.bars, &mut self.editor) else {
             return window;
         };
@@ -1164,6 +1167,7 @@ impl App {
             bars.open_panel_menu(menu, editor);
         }
         bars.check_panel_menu(|panel| editor.panels.shows(panel, &self.ctx));
+        editor.menu_open = bars.has_panel_menu();
         match ready {
             Ok(()) => {
                 let [x, y, w, h] = bars.middle();
