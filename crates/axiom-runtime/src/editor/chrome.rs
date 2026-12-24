@@ -41,6 +41,7 @@ impl Editor {
             BarRun::Scene(scene) => self.scene = scene,
             BarRun::BuildDialog => self.open_build_dialog(),
             BarRun::OpenBuilt => self.open_built(),
+            BarRun::Pick(menu, value) => self.panel_pick = Some((menu, value)),
         }
     }
 

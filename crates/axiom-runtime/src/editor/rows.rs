@@ -231,7 +231,7 @@ impl RowsWidget {
     }
 }
 
-fn color(c: Color32) -> Color {
+pub(super) fn color(c: Color32) -> Color {
     let [r, g, b, a] = c.to_srgba_unmultiplied();
     Color::rgba(r, g, b, a)
 }
@@ -252,7 +252,7 @@ fn block(rect: Rect, radius: f32, fill: Color32) -> DisplayCmd {
     }
 }
 
-fn family(mono: bool) -> &'static str {
+pub(super) fn family(mono: bool) -> &'static str {
     if mono {
         "monospace"
     } else {
@@ -260,7 +260,7 @@ fn family(mono: bool) -> &'static str {
     }
 }
 
-fn wide(m: &dyn TextMeasurer, text: &str, size: f32, mono: bool) -> f32 {
+pub(super) fn wide(m: &dyn TextMeasurer, text: &str, size: f32, mono: bool) -> f32 {
     m.cursor_x_for_byte(text, text.len(), family(mono), size, 400)
 }
 

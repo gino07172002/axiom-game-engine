@@ -11,13 +11,16 @@
 //! version or the open machine changes; drawing is bounded by `MAX_DRAW_*`.
 #[path = "anim_graph.rs"]
 mod anim;
+#[path = "graph_panel.rs"]
+mod canvas_panel;
+use super::canvas::{CanvasCell, View as Look};
 use super::{form, Action, Dock, Editor};
 use crate::world::WorldRuntime;
 #[cfg(test)]
 pub(crate) use anim::{next_direction, state_label as anim_state_label};
 use axiom_core::ops::{self, FsmEdit, GraphDoc, GraphProblem};
 use axiom_core::World;
-use egui::{pos2, vec2, Color32, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{pos2, vec2, Color32, Pos2, RichText, Sense, Ui, Vec2};
 use serde_json::{json, Map, Value};
 
 /// Node size on the canvas (canvas units = points at the default zoom).
@@ -56,7 +59,7 @@ pub(crate) enum View {
 }
 
 /// The selected graph element.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Sel {
     State(String),
     /// Index into the machine's `transitions`.
@@ -88,9 +91,10 @@ pub(crate) struct GraphUi {
     /// A transition being dragged out of a node's port (`None` = the Any state).
     link: Option<Option<usize>>,
     panning: bool,
-    pan: Vec2,
-    /// Canvas scale (screen points per canvas unit); 0 before the first use = 100 %.
-    zoom: f32,
+    look: Look,
+    canvas: CanvasCell,
+    /// The canvas of the graph over the game during Play.
+    overlay: CanvasCell,
     /// Size of the canvas when last drawn (`graph.zoom` zooms around its center).
     canvas_size: Vec2,
     /// Graph ▸ Frame: zoom out (never past 100 %) and pan so every state is in view on the
@@ -110,7 +114,10 @@ pub(crate) struct GraphUi {
     kinds: Option<Kinds>,
     /// Agents in each node's state this frame (Play), parallel to the model's nodes.
     live: Vec<u16>,
-    context: Option<Hit>,
+    /// What the entries of the open context menu do.
+    menu: Vec<(&'static str, Menu)>,
+    /// The ID of a new machine is being typed.
+    naming: bool,
     /// The editor's world plus the graph writes queued since it last changed: several edits
     /// in one frame (or before the write is shown) build on each other instead of the
     /// later whole-resource write erasing the earlier one.
@@ -527,41 +534,6 @@ impl Model {
     }
 }
 
-/// Point where the segment from `center` toward `other` leaves a node rectangle.
-fn boundary(center: Pos2, other: Pos2, half: Vec2) -> Pos2 {
-    let d = other - center;
-    if d.length_sq() < 1e-6 {
-        return center;
-    }
-    let tx = if d.x.abs() > 1e-6 {
-        half.x / d.x.abs()
-    } else {
-        f32::INFINITY
-    };
-    let ty = if d.y.abs() > 1e-6 {
-        half.y / d.y.abs()
-    } else {
-        f32::INFINITY
-    };
-    center + d * tx.min(ty).min(1.0)
-}
-
-fn segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
-    let ab = b - a;
-    let t = ((p - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
-    p.distance(a + ab * t)
-}
-
-/// What the canvas asked for this frame.
-#[derive(Default)]
-struct CanvasOut {
-    select: Option<Option<Sel>>,
-    moved: Option<(String, Pos2)>,
-    link: Option<(String, String)>,
-    add_at: Option<Pos2>,
-    menu: Option<Menu>,
-}
-
 enum Menu {
     Initial(String),
     Rename(String),
@@ -584,502 +556,10 @@ pub(super) fn parse_zoom(number: &str, min: f32, max: f32) -> Option<f32> {
 /// Size of the "Any state" pseudo node in canvas units.
 const ANY_SIZE: Vec2 = vec2(110.0, 30.0);
 
-impl GraphUi {
-    /// Screen points per canvas unit.
-    pub(super) fn zoom(&self) -> f32 {
-        if self.zoom > 0.0 {
-            self.zoom
-        } else {
-            1.0
-        }
-    }
-
-    /// Sets the zoom (clamped) keeping the canvas point under `anchor` (relative to the
-    /// canvas' top-left corner, screen points) where it is.
-    fn zoom_around(&mut self, anchor: Vec2, zoom: f32) {
-        let old = self.zoom();
-        let new = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
-        let canvas = (anchor - self.pan) / old;
-        self.pan = anchor - canvas * new;
-        self.zoom = new;
-    }
-
-    /// Canvas position -> screen, with `origin` = canvas top-left + pan.
-    fn to_screen(&self, origin: Pos2, at: Pos2) -> Pos2 {
-        origin + at.to_vec2() * self.zoom()
-    }
-
-    /// Screen -> canvas position.
-    fn to_canvas(&self, origin: Pos2, p: Pos2) -> Pos2 {
-        ((p - origin) / self.zoom()).to_pos2()
-    }
-
-    fn node_at(&self, model: &Model, origin: Pos2, i: usize) -> Rect {
-        let at = match &self.drag {
-            Some(d) if d.node == i => d.at,
-            _ => model.nodes[i].at,
-        };
-        Rect::from_min_size(self.to_screen(origin, at), NODE * self.zoom())
-    }
-
-    fn any_rect(&self, origin: Pos2) -> Rect {
-        Rect::from_min_size(self.to_screen(origin, ANY_AT), ANY_SIZE * self.zoom())
-    }
-
-    /// Bounds of every state (and the Any state) in canvas units.
-    fn bounds(&self, model: &Model) -> Rect {
-        let mut bounds = (0..model.nodes.len())
-            .map(|i| {
-                let at = match &self.drag {
-                    Some(d) if d.node == i => d.at,
-                    _ => model.nodes[i].at,
-                };
-                Rect::from_min_size(at, NODE)
-            })
-            .fold(Rect::NOTHING, |a, b| a.union(b));
-        if model.any {
-            bounds = bounds.union(Rect::from_min_size(ANY_AT, ANY_SIZE));
-        }
-        bounds
-    }
-
-    /// Graph ▸ Frame: the largest zoom up to 100 % that shows `bounds` inside `size` with a
-    /// margin, centered; when even the smallest zoom does not fit, its top-left corner just
-    /// inside the canvas.
-    fn frame_bounds(&mut self, bounds: Rect, size: Vec2) {
-        if !bounds.is_positive() {
-            return;
-        }
-        let room = size - Vec2::splat(2.0 * FIT_MARGIN);
-        let fit = (room.x / bounds.width()).min(room.y / bounds.height());
-        let zoom = fit.clamp(ZOOM_MIN, 1.0);
-        self.zoom = zoom;
-        self.pan = if fit >= ZOOM_MIN {
-            size / 2.0 - bounds.center().to_vec2() * zoom
-        } else {
-            Vec2::splat(FIT_MARGIN) - bounds.min.to_vec2() * zoom
-        };
-    }
-
-    fn hit(&self, model: &Model, origin: Pos2, p: Pos2) -> Hit {
-        if let Some(i) = (0..model.nodes.len())
-            .rev()
-            .find(|&i| self.node_at(model, origin, i).contains(p))
-        {
-            return Hit::Node(i);
-        }
-        if model.any && self.any_rect(origin).contains(p) {
-            return Hit::Any;
-        }
-        let mut best = (7.0, None);
-        for (k, e) in model.edges.iter().enumerate() {
-            let (a, b) = self.edge_ends(model, origin, e);
-            let d = segment_distance(p, a, b);
-            if d < best.0 {
-                best = (d, Some(k));
-            }
-        }
-        match best.1 {
-            Some(k) => Hit::Edge(k),
-            None => Hit::Empty(self.to_canvas(origin, p)),
-        }
-    }
-
-    /// Output port of a node (right edge, middle), or of the Any state.
-    fn port(rect: Rect) -> Pos2 {
-        pos2(rect.right(), rect.center().y)
-    }
-
-    fn edge_ends(&self, model: &Model, origin: Pos2, e: &EdgeView) -> (Pos2, Pos2) {
-        let to = self.node_at(model, origin, e.to);
-        let from = match e.from {
-            Some(i) => self.node_at(model, origin, i),
-            None => self.any_rect(origin),
-        };
-        let (fc, tc) = (from.center(), to.center());
-        let dir = (tc - fc).normalized();
-        let offset = vec2(-dir.y, dir.x) * e.lane * self.zoom();
-        let a = boundary(fc + offset, tc + offset, from.size() / 2.0);
-        let b = boundary(tc + offset, fc + offset, to.size() / 2.0);
-        (a, b)
-    }
-
-    /// Draws the machine graph; with `interactive` it also handles selection, node drags,
-    /// linking, panning and the context menu.
-    fn canvas(&mut self, ui: &mut Ui, model: &Model, size: Vec2, interactive: bool) -> CanvasOut {
-        let mut out = CanvasOut::default();
-        let sense = if interactive {
-            Sense::click_and_drag()
-        } else {
-            Sense::hover()
-        };
-        let (rect, response) = ui.allocate_exact_size(size, sense);
-        if interactive {
-            self.canvas_size = rect.size();
-        }
-        if interactive && std::mem::take(&mut self.fit) {
-            let bounds = self.bounds(model);
-            self.frame_bounds(bounds, rect.size());
-        }
-        // Wheel (or pinch / Ctrl+wheel) over the canvas zooms around the pointer, before
-        // anything is placed this frame; the scroll is used up so no parent scrolls too. Not
-        // while a node drag, link or pan is held (their offsets are in this zoom's points).
-        let held = self.drag.is_some() || self.link.is_some() || self.panning;
-        if interactive && !held {
-            if let Some(p) = response.hover_pos() {
-                // egui reports Ctrl+wheel both as zoom and as scroll: one of them only.
-                let (wheel, pinch) = ui.input(|i| (i.raw_scroll_delta.y, i.zoom_delta()));
-                let factor = if (pinch - 1.0).abs() > 1e-4 {
-                    pinch
-                } else {
-                    (wheel * 0.003).exp()
-                };
-                if (factor - 1.0).abs() > 1e-4 {
-                    let zoom = self.zoom() * factor;
-                    self.zoom_around(p - rect.min, zoom);
-                    ui.input_mut(|i| {
-                        i.raw_scroll_delta = Vec2::ZERO;
-                        i.smooth_scroll_delta = Vec2::ZERO;
-                    });
-                }
-            }
-        }
-        let zoom = self.zoom();
-        let origin = rect.min + self.pan;
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 4.0, CANVAS);
-        // Background grid (bounded by the canvas size; none when it would be denser than
-        // one line per 10 points).
-        let step = 40.0 * zoom;
-        let grid = Stroke::new(1.0_f32, Color32::from_rgb(26, 31, 40));
-        if step >= 10.0 {
-            let mut x = rect.left() + self.pan.x.rem_euclid(step);
-            while x < rect.right() {
-                painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], grid);
-                x += step;
-            }
-            let mut y = rect.top() + self.pan.y.rem_euclid(step);
-            while y < rect.bottom() {
-                painter.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], grid);
-                y += step;
-            }
-        }
-        if interactive {
-            self.interact(ui, model, origin, &response, &mut out);
-        }
-        // A release this canvas did not see (another tab, a non-interactive frame) must not
-        // leave a drag, link or pan behind for the next one to finish.
-        if !ui.input(|i| i.pointer.any_down()) {
-            self.drag = None;
-            self.link = None;
-            self.panning = false;
-        }
-        // Transitions.
-        let selected_edge = match &self.selected {
-            Some(Sel::Transition(i)) => Some(*i),
-            _ => None,
-        };
-        for e in &model.edges {
-            let (a, b) = self.edge_ends(model, origin, e);
-            if !rect.intersects(Rect::from_two_pos(a, b).expand(4.0)) {
-                continue;
-            }
-            let selected = selected_edge == Some(e.index);
-            let color = if selected { ACCENT } else { EDGE };
-            let stroke = Stroke::new(if selected { 2.5_f32 } else { 1.5 }, color);
-            painter.line_segment([a, b], stroke);
-            let dir = (b - a).normalized();
-            let side = vec2(-dir.y, dir.x);
-            for s in [-1.0, 1.0] {
-                painter.line_segment([b, b - dir * 10.0 * zoom + side * 5.0 * zoom * s], stroke);
-            }
-            // Parallel / opposite transitions put their labels nearer their own start, so
-            // the two labels of an A<->B pair do not cover each other.
-            let mid = a + (b - a) * if e.lane != 0.0 { 0.35 } else { 0.5 };
-            let galley = painter.layout_no_wrap(
-                e.label.clone(),
-                egui::FontId::proportional(11.0 * zoom),
-                if selected { ACCENT } else { MUTED },
-            );
-            let label = Rect::from_center_size(mid, galley.size() + vec2(8.0, 2.0) * zoom);
-            painter.rect_filled(label, 3.0, Color32::from_black_alpha(190));
-            painter.galley(label.min + vec2(4.0, 1.0) * zoom, galley, MUTED);
-            #[cfg(test)]
-            GRAPH_RECTS.with(|r| {
-                r.borrow_mut()
-                    .push((format!("graph:edge:{}", e.index), label))
-            });
-        }
-        // A transition being dragged out.
-        if let (Some(from), Some(p)) = (self.link, ui.input(|i| i.pointer.latest_pos())) {
-            let start = match from {
-                Some(i) => Self::port(self.node_at(model, origin, i)),
-                None => Self::port(self.any_rect(origin)),
-            };
-            painter.line_segment([start, p], Stroke::new(2.0_f32, ACCENT));
-        }
-        // Any state.
-        if model.any {
-            let r = self.any_rect(origin);
-            painter.rect(
-                r,
-                6.0,
-                Color32::from_rgb(44, 40, 66),
-                Stroke::new(1.0_f32, MUTED),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                r.center(),
-                egui::Align2::CENTER_CENTER,
-                "Any state",
-                egui::FontId::proportional(12.0 * zoom),
-                Color32::WHITE,
-            );
-            painter.circle_filled(Self::port(r), PORT * 0.7, MUTED);
-        }
-        // States.
-        let selected_state = match &self.selected {
-            Some(Sel::State(s)) => Some(s.as_str()),
-            _ => None,
-        };
-        for (i, node) in model.nodes.iter().enumerate() {
-            let r = self.node_at(model, origin, i);
-            if !rect.intersects(r.expand(PORT)) {
-                continue;
-            }
-            let live = self.live.get(i).copied().unwrap_or(0);
-            let fill = if live > 0 {
-                Color32::from_rgb(34, 82, 58)
-            } else {
-                NODE_FILL
-            };
-            let stroke = if selected_state == Some(node.name.as_str()) {
-                Stroke::new(2.5_f32, ACCENT)
-            } else if node.problem.is_some() {
-                Stroke::new(2.0_f32, WARNING)
-            } else if live > 0 {
-                Stroke::new(2.0_f32, LIVE)
-            } else {
-                Stroke::new(1.0_f32, Color32::from_rgb(70, 84, 104))
-            };
-            painter.rect(r, 6.0 * zoom, fill, stroke, egui::StrokeKind::Inside);
-            if node.name == model.initial {
-                // Initial state: green bar on the left edge.
-                painter.rect_filled(
-                    Rect::from_min_size(r.min, vec2(5.0 * zoom, r.height())),
-                    3.0 * zoom,
-                    LIVE,
-                );
-            }
-            // Names and subtitles longer than the node are cut at its edge.
-            let text = painter.with_clip_rect(r.shrink(3.0 * zoom).intersect(rect));
-            text.text(
-                r.min + vec2(12.0, 7.0) * zoom,
-                egui::Align2::LEFT_TOP,
-                &node.name,
-                egui::FontId::proportional(14.0 * zoom),
-                Color32::WHITE,
-            );
-            text.text(
-                r.min + vec2(12.0, 27.0) * zoom,
-                egui::Align2::LEFT_TOP,
-                &node.detail,
-                egui::FontId::proportional(10.5 * zoom),
-                MUTED,
-            );
-            if live > 0 {
-                painter.text(
-                    pos2(r.right() - 8.0 * zoom, r.top() + 7.0 * zoom),
-                    egui::Align2::RIGHT_TOP,
-                    format!("live {live}"),
-                    egui::FontId::proportional(11.0 * zoom),
-                    LIVE,
-                );
-            } else if node.problem.is_some() {
-                painter.text(
-                    pos2(r.right() - 9.0 * zoom, r.top() + 6.0 * zoom),
-                    egui::Align2::RIGHT_TOP,
-                    "!",
-                    egui::FontId::proportional(15.0 * zoom),
-                    WARNING,
-                );
-            }
-            // Animator in Play: how far the current state has faded in.
-            if let Some((_, w)) = self
-                .anim_live
-                .as_ref()
-                .and_then(|l| l.fade)
-                .filter(|(n, _)| *n == i)
-            {
-                painter.rect_filled(
-                    Rect::from_min_size(
-                        pos2(r.left(), r.bottom() - 4.0 * zoom),
-                        vec2(r.width() * w, 4.0 * zoom),
-                    ),
-                    0.0,
-                    LIVE,
-                );
-            }
-            if interactive {
-                painter.circle_filled(Self::port(r), PORT * 0.7, ACCENT);
-            }
-            #[cfg(test)]
-            GRAPH_RECTS.with(|g| {
-                let mut g = g.borrow_mut();
-                g.push((format!("graph:node:{}", node.name), r));
-                g.push((
-                    format!("graph:port:{}", node.name),
-                    Rect::from_center_size(Self::port(r), Vec2::splat(PORT * 2.0)),
-                ));
-            });
-        }
-        // Problem / live tooltips.
-        if let Some(p) = response.hover_pos() {
-            if let Hit::Node(i) = self.hit(model, origin, p) {
-                if let Some(problem) = &model.nodes[i].problem {
-                    response.clone().on_hover_text_at_pointer(problem);
-                }
-            }
-        }
-        #[cfg(test)]
-        GRAPH_RECTS.with(|g| g.borrow_mut().push(("graph:canvas".into(), rect)));
-        if !model.exists {
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "Pick or create a state machine above",
-                egui::FontId::proportional(14.0),
-                MUTED,
-            );
-        }
-        out
-    }
-
-    fn interact(
-        &mut self,
-        ui: &mut Ui,
-        model: &Model,
-        origin: Pos2,
-        response: &egui::Response,
-        out: &mut CanvasOut,
-    ) {
-        let latest = ui.input(|i| i.pointer.latest_pos());
-        if response.drag_started_by(PointerButton::Primary) {
-            if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
-                // Smaller nodes when zoomed out: the port's grab radius shrinks with them.
-                let reach = (PORT + 2.0) * self.zoom().clamp(0.5, 1.0);
-                let port = (0..model.nodes.len())
-                    .find(|&i| Self::port(self.node_at(model, origin, i)).distance(p) <= reach)
-                    .map(Some)
-                    .or_else(|| {
-                        (model.any && Self::port(self.any_rect(origin)).distance(p) <= reach)
-                            .then_some(None)
-                    });
-                match (port, self.hit(model, origin, p)) {
-                    (Some(from), _) => self.link = Some(from),
-                    (None, Hit::Node(i)) => {
-                        let r = self.node_at(model, origin, i);
-                        self.drag = Some(NodeDrag {
-                            node: i,
-                            grab: p - r.min,
-                            at: self.to_canvas(origin, r.min),
-                        });
-                        out.select = Some(Some(Sel::State(model.nodes[i].name.clone())));
-                    }
-                    _ => self.panning = true,
-                }
-            }
-        }
-        if response.dragged_by(PointerButton::Primary) {
-            let zoom = self.zoom();
-            if let (Some(d), Some(p)) = (self.drag.as_mut(), latest) {
-                // The grab offset is in screen points; positions are canvas units.
-                d.at = ((p - d.grab - origin) / zoom).to_pos2();
-            } else if self.panning {
-                self.pan += response.drag_delta();
-            }
-        }
-        if response.dragged_by(PointerButton::Middle) {
-            self.pan += response.drag_delta();
-        }
-        if response.drag_stopped() {
-            if let Some(d) = self.drag.take() {
-                let node = &model.nodes[d.node];
-                if (d.at - node.at).length() > 0.5 {
-                    out.moved = Some((node.name.clone(), d.at));
-                }
-            }
-            if let (Some(from), Some(p)) = (self.link.take(), latest) {
-                if let Hit::Node(to) = self.hit(model, origin, p) {
-                    let from = from.map_or("*", |i| model.nodes[i].name.as_str());
-                    if from != model.nodes[to].name {
-                        out.link = Some((from.to_owned(), model.nodes[to].name.clone()));
-                    }
-                }
-            }
-            self.panning = false;
-        }
-        if response.clicked() {
-            if let Some(p) = response.interact_pointer_pos() {
-                out.select = Some(match self.hit(model, origin, p) {
-                    Hit::Node(i) => Some(Sel::State(model.nodes[i].name.clone())),
-                    Hit::Edge(k) => Some(Sel::Transition(model.edges[k].index)),
-                    Hit::Any | Hit::Empty(_) => None,
-                });
-            }
-        }
-        if response.double_clicked() {
-            if let Some(p) = response.interact_pointer_pos() {
-                if let Hit::Empty(at) = self.hit(model, origin, p) {
-                    out.add_at = Some(at);
-                }
-            }
-        }
-        if response.secondary_clicked() {
-            self.context = response
-                .interact_pointer_pos()
-                .map(|p| self.hit(model, origin, p));
-        }
-        let context = self.context.clone();
-        response.context_menu(|ui| {
-            let mut item = |ui: &mut Ui, title: &str, menu: Menu| {
-                let r = ui.button(title);
-                #[cfg(test)]
-                GRAPH_RECTS.with(|g| g.borrow_mut().push((format!("graph:menu:{title}"), r.rect)));
-                if r.clicked() {
-                    out.menu = Some(menu);
-                    ui.close_menu();
-                }
-            };
-            match &context {
-                Some(Hit::Node(i)) => {
-                    let name = model.nodes[*i].name.clone();
-                    item(ui, "Set as initial state", Menu::Initial(name.clone()));
-                    item(ui, "Rename…", Menu::Rename(name.clone()));
-                    item(ui, "Delete state", Menu::Delete(Sel::State(name)));
-                }
-                Some(Hit::Edge(k)) => {
-                    let index = model.edges[*k].index;
-                    item(ui, "Raise priority", Menu::Raise(index));
-                    item(
-                        ui,
-                        "Delete transition",
-                        Menu::Delete(Sel::Transition(index)),
-                    );
-                }
-                Some(Hit::Empty(at)) => item(ui, "Add state here", Menu::AddState(*at)),
-                _ => {
-                    ui.label(RichText::new("Drag from a port to add a transition").small());
-                }
-            }
-        });
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     /// Screen rects of graph widgets drawn this frame (tests copy them into `Editor::rects`).
-    pub(super) static GRAPH_RECTS: std::cell::RefCell<Vec<(String, Rect)>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(super) static GRAPH_RECTS: std::cell::RefCell<Vec<(String, egui::Rect)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The value of `kind`'s fields other than `kind` and the `nested` ones: drawn with the typed
@@ -1316,7 +796,7 @@ impl Editor {
                 self.graph.selected = None;
             }
             // A context menu points at a node / edge of the old model.
-            self.graph.context = None;
+            self.graph.menu.clear();
         }
     }
 
@@ -1445,8 +925,7 @@ impl Editor {
         self.graph.element = None;
         self.graph.drag = None;
         self.graph.link = None;
-        self.graph.pan = Vec2::ZERO;
-        self.graph.zoom = 1.0;
+        self.graph.look = Look::default();
         self.graph.anim_live = None;
         // Problems are per kind: rebuilt on the next refresh.
         self.graph.problems = None;
@@ -1470,8 +949,7 @@ impl Editor {
             self.graph_flush();
             self.graph.selected = None;
             self.graph.element = None;
-            self.graph.pan = Vec2::ZERO;
-            self.graph.zoom = 1.0;
+            self.graph.look = Look::default();
         }
         self.graph.machine = Some(machine.to_owned());
         self.graph.view = match doc {
@@ -1777,7 +1255,8 @@ impl Editor {
                 };
                 // Around the canvas center (the last drawn size).
                 let center = self.graph.canvas_size / 2.0;
-                self.graph.zoom_around(center, zoom);
+                let limits = ZOOM_MIN..=ZOOM_MAX;
+                self.graph.look.zoom_around(center.to_pos2(), zoom, limits);
                 None
             }
             ("graph.add_state", _) => {
@@ -1857,157 +1336,7 @@ impl Editor {
         self.graph_refresh();
         #[cfg(test)]
         GRAPH_RECTS.with(|g| g.borrow_mut().clear());
-        let mut pick = None;
-        let mut create = None;
-        let mut command = None;
-        let problems = self.graph.problems.as_ref().map_or(0, |(_, p)| p.len());
-        let buttons = [
-            ("graph.add_state", "+ State"),
-            ("graph.set_initial", "Set initial"),
-            ("graph.delete", "Delete"),
-            ("graph.frame", "Frame"),
-        ]
-        .map(|(cmd, title)| (cmd, title, self.command_blocked(cmd)));
-        let frame_blocked = self.command_blocked("graph.zoom");
-        let mut zoom_reset = false;
-        let mut view = self.graph.view;
-        ui.horizontal_wrapped(|ui| {
-            for (v, title) in [
-                (View::Machine, "State machine"),
-                (View::Animator, "Animator"),
-                (View::Rules, "Rules"),
-                (View::Overview, "Overview"),
-            ] {
-                let r = ui.selectable_label(view == v, title);
-                #[cfg(test)]
-                GRAPH_RECTS.with(|g| g.borrow_mut().push((format!("graph:view:{title}"), r.rect)));
-                if r.clicked() {
-                    view = v;
-                }
-            }
-            ui.separator();
-            // The machine / controller toolbar (skipped the frame the view switches kind).
-            let animator = self.graph.doc == GraphDoc::Animator;
-            if (view == View::Machine && !animator) || (view == View::Animator && animator) {
-                let model = self.graph.model.as_ref().expect("refreshed");
-                let current = self.graph.machine.clone().unwrap_or_default();
-                egui::ComboBox::from_id_salt("graph_machine")
-                    .selected_text(if current.is_empty() {
-                        if animator {
-                            "(no controller)"
-                        } else {
-                            "(no machine)"
-                        }
-                    } else {
-                        current.as_str()
-                    })
-                    .show_ui(ui, |ui| {
-                        for m in &model.machines {
-                            if ui.selectable_label(*m == current, m).clicked() {
-                                pick = Some(m.clone());
-                            }
-                        }
-                    });
-                ui.menu_button(
-                    if animator {
-                        "New controller…"
-                    } else {
-                        "New machine…"
-                    },
-                    |ui| {
-                        let id = egui::Id::new("graph_new_machine");
-                        let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
-                        let r = ui.add(
-                            egui::TextEdit::singleline(&mut text)
-                                .hint_text(if animator {
-                                    "controller id"
-                                } else {
-                                    "machine id"
-                                })
-                                .desired_width(140.0),
-                        );
-                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if (ui.button("Create").clicked() || enter) && !text.trim().is_empty() {
-                            create = Some(text.trim().to_owned());
-                            text.clear();
-                            ui.close_menu();
-                        }
-                        ui.data_mut(|d| d.insert_temp(id, text));
-                        ui.label(
-                            RichText::new(if animator {
-                                "ACL: animctl ID create"
-                            } else {
-                                "ACL: fsm ID create"
-                            })
-                            .small()
-                            .weak(),
-                        );
-                    },
-                );
-                for (cmd, title, blocked) in buttons {
-                    let r = ui
-                        .add_enabled(blocked.is_none(), egui::Button::new(title))
-                        .on_disabled_hover_text(blocked.unwrap_or_default());
-                    #[cfg(test)]
-                    GRAPH_RECTS.with(|g| g.borrow_mut().push((format!("graph:{cmd}"), r.rect)));
-                    if r.clicked() {
-                        command = Some(cmd);
-                    }
-                }
-                let zoom = self.graph.zoom();
-                let r = ui
-                    .add_enabled(
-                        frame_blocked.is_none(),
-                        egui::Button::new(format!("{:.0}%", zoom * 100.0)),
-                    )
-                    .on_hover_text(
-                        "Zoom: wheel over the graph (around the pointer); click for 100 %",
-                    );
-                #[cfg(test)]
-                GRAPH_RECTS.with(|g| g.borrow_mut().push(("graph:zoom".into(), r.rect)));
-                if r.clicked() {
-                    zoom_reset = true;
-                }
-            }
-            let text = if problems == 0 {
-                RichText::new("no graph problems").small().color(MUTED)
-            } else {
-                RichText::new(format!("{problems} problem(s) · see Problems"))
-                    .small()
-                    .color(WARNING)
-            };
-            ui.label(text);
-        });
-        self.graph.view = view;
-        match view {
-            View::Machine => self.graph_set_doc(GraphDoc::Fsm),
-            View::Animator => self.graph_set_doc(GraphDoc::Animator),
-            View::Rules | View::Overview => {}
-        }
-        if let Some(m) = pick {
-            if let Err(e) = self.graph_open_doc(self.graph.doc, &m) {
-                self.problem(&e);
-            }
-        }
-        let animator = self.graph.doc == GraphDoc::Animator;
-        if let Some(id) = create.as_ref().filter(|_| animator) {
-            actions.extend(self.anim_new_controller(id));
-        } else if let Some(id) = create {
-            let result = ops::fsm_create_machine(self.graph_world(), &self.registry, &id, None);
-            if let Some(action) = self.graph_write(result) {
-                actions.push(action);
-                self.graph.machine = Some(id);
-                self.graph_select(None);
-            }
-        }
-        if let Some(cmd) = command {
-            self.run_into(cmd, actions);
-        }
-        if zoom_reset {
-            if let Err(e) = self.run_command_with("graph.zoom", Some("reset")) {
-                self.set_error(format!("{e:#}"));
-            }
-        }
+        self.graph_bar(ui, actions);
         match self.graph.view {
             View::Overview => {
                 egui::ScrollArea::vertical()
@@ -2067,79 +1396,26 @@ impl Editor {
         } else {
             vec2(available.x, (available.y * 0.6).max(120.0))
         };
-        let model = self.graph.model.take().expect("refreshed");
-        let mut out = CanvasOut::default();
         let layout = if side {
             egui::Layout::left_to_right(egui::Align::Min)
         } else {
             egui::Layout::top_down(egui::Align::Min)
         };
-        let interactive = !self.dirty();
-        ui.with_layout(layout, |ui| {
-            out = self.graph.canvas(ui, &model, canvas, interactive);
+        let asked = ui.with_layout(layout, |ui| {
+            let (place, _) = ui.allocate_exact_size(canvas, Sense::hover());
+            let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(place));
+            let asked = self.graph_canvas(&mut inside);
             ui.vertical(|ui| {
                 ui.set_width(if side { SIDE } else { available.x });
                 egui::ScrollArea::vertical()
                     .id_salt("graph_side")
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        self.graph.model = Some(model);
-                        self.element_panel(ui, actions);
-                    });
+                    .show(ui, |ui| self.element_panel(ui, actions));
             });
+            asked
         });
-        if self.graph.model.is_none() {
-            return;
-        }
-        // Canvas requests (after the panel, which may have selected something itself).
-        if let Some(sel) = out.select {
-            self.graph_select(sel);
-        }
-        if let Some((name, at)) = out.moved {
-            let machine = self.graph.machine.clone().unwrap_or_default();
-            let result = ops::graph_set_node(
-                self.graph_world(),
-                self.graph.doc,
-                &machine,
-                &name,
-                [at.x, at.y],
-            );
-            actions.extend(self.graph_write(result));
-        }
-        if let Some((from, to)) = out.link {
-            let action = self.graph_edit(FsmEdit::AddTransition {
-                from,
-                to,
-                when: None,
-            });
-            if let Some(action) = action {
-                actions.push(action);
-                let index = self.graph.model.as_ref().map_or(0, |m| m.transitions);
-                self.graph_select(Some(Sel::Transition(index)));
-            }
-        }
-        if let Some(at) = out.add_at {
-            actions.extend(self.graph_add_state(Some(at)));
-        }
-        match out.menu {
-            Some(Menu::Initial(s)) => actions.extend(self.graph_edit(FsmEdit::SetInitial(s))),
-            Some(Menu::Rename(s)) => {
-                self.graph_select(Some(Sel::State(s.clone())));
-                self.graph.name = s;
-                ui.ctx()
-                    .memory_mut(|m| m.request_focus(egui::Id::new("graph_rename")));
-            }
-            Some(Menu::Delete(sel)) => actions.extend(self.graph_delete(sel)),
-            Some(Menu::Raise(i)) if i > 0 => {
-                let action = self.graph_edit(FsmEdit::MoveTransition(i, i - 1));
-                if action.is_some() {
-                    self.graph_select(Some(Sel::Transition(i - 1)));
-                }
-                actions.extend(action);
-            }
-            Some(Menu::AddState(at)) => actions.extend(self.graph_add_state(Some(at))),
-            _ => {}
-        }
+        // After the panel, which may have selected something itself.
+        self.graph_asked(ui, asked.inner, actions);
     }
 
     /// Inspector of the selected state or transition (typed forms; live commit).
@@ -2951,11 +2227,9 @@ impl Editor {
                         e.max(n.at.to_vec2() + NODE + vec2(16.0, 16.0))
                     });
                     let size = extent.min(vec2(720.0, 360.0));
-                    // The overlay is sized in canvas units: drawn at 100 %, whatever the
-                    // Graphs tab's zoom.
-                    let zoom = std::mem::replace(&mut self.graph.zoom, 1.0);
-                    self.graph.canvas(ui, &model, size, false);
-                    self.graph.zoom = zoom;
+                    let (place, _) = ui.allocate_exact_size(size, Sense::hover());
+                    let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(place));
+                    self.graph_overlay_canvas(&mut inside, &model);
                 });
         }
         self.graph.model = Some(model);

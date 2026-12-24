@@ -138,6 +138,17 @@ impl Panels {
         }
     }
 
+    fn bar_height(&self, name: &str) -> f32 {
+        let panel = self.list.iter().find(|(n, _)| *n == name);
+        let height = panel.map_or(0.0, |(_, panel)| panel.height("bar"));
+        // One not laid out yet gets a line.
+        if height > 0.0 {
+            height.ceil()
+        } else {
+            32.0
+        }
+    }
+
     pub(crate) fn take_failure(&mut self) -> Option<anyhow::Error> {
         self.failure.take()
     }
@@ -218,6 +229,31 @@ impl Editor {
         if let Err(error) = result {
             self.panels.broken.push(name);
             self.problem(&error);
+        }
+    }
+
+    /// What was picked in the menu `menu` of a panel.
+    pub(super) fn take_pick(&mut self, menu: &str) -> Option<String> {
+        let pick = self.panel_pick.take_if(|(m, _)| *m == menu);
+        pick.map(|(_, value)| value)
+    }
+
+    /// Shows the panel `name` across `ui`, as high as its control `bar`: the controls above or
+    /// below a part of the tab that is still egui's.
+    pub(super) fn show_bar(
+        &mut self,
+        ui: &mut Ui,
+        name: &'static str,
+        spec: impl FnOnce(f32) -> Spec,
+        frame: impl FnOnce(&mut Self, &mut Ui, &mut Panel) -> Result<()>,
+    ) {
+        let before = self.panels.bar_height(name);
+        let size = egui::vec2(ui.available_width(), before);
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        self.show_panel(&mut inside, name, spec, frame);
+        if self.panels.bar_height(name) != before {
+            ui.ctx().request_repaint();
         }
     }
 }
@@ -325,6 +361,12 @@ impl Panel {
         self.session.layout_rect(id).map_or(0.0, |r| r.h.max(0.0))
     }
 
+    /// The size the last layout gave the control `id`.
+    pub(crate) fn size(&self, id: &str) -> egui::Vec2 {
+        let size = |r: axiom_ui::Rect| egui::vec2(r.w.max(0.0), r.h.max(0.0));
+        self.session.layout_rect(id).map_or(egui::Vec2::ZERO, size)
+    }
+
     /// The host changed what a widget draws without changing a property of it.
     pub(crate) fn redraw(&mut self) {
         self.revision += 1;
@@ -417,6 +459,10 @@ impl Panel {
             edited |= edits;
             self.event(ctx, response, over, event)?;
         }
+        if self.holds() && !ctx.input(|i| i.pointer.any_down()) {
+            // Released while the panel was hidden.
+            self.let_go();
+        }
         if self.hovered && !over && !self.held.contains(&true) {
             // Something is over the panel, or the pointer left: hover ends.
             self.pointer("pointermove", PointerButton::Left, None)?;
@@ -482,8 +528,8 @@ impl Panel {
                 }
             }
             Event::PointerGone | Event::WindowFocused(false) => {
-                if std::mem::take(&mut self.held) != [false; 3] {
-                    self.session.cancel_pointer_on_surface(1);
+                if self.holds() {
+                    self.let_go();
                 }
             }
             Event::MouseWheel { unit, delta, .. } if over => {
@@ -530,6 +576,16 @@ impl Panel {
         Ok(())
     }
 
+    /// A button that went down in the panel is held.
+    pub(crate) fn holds(&self) -> bool {
+        self.held.contains(&true)
+    }
+
+    fn let_go(&mut self) {
+        self.held = [false; 3];
+        self.session.cancel_pointer_on_surface(1);
+    }
+
     fn local(&self, at: Pos2) -> [f32; 2] {
         (at - self.place.min).into()
     }
@@ -566,7 +622,7 @@ impl Panel {
     }
 
     /// Brings the panel up to date and shows it. `write` writes the values; it is called again
-    /// if that changed the height of the widget `list`, whose rows depend on it.
+    /// if that changed the size of the widget `list`, whose content depends on it.
     pub(crate) fn end(
         &mut self,
         ui: &Ui,
@@ -581,11 +637,11 @@ impl Panel {
             return Ok(());
         }
         for _ in 0..3 {
-            let before = list.map(|id| self.height(id));
+            let before = list.map(|id| self.size(id));
             write(self);
             self.stale |= self.session.needs_redraw();
             self.session.resolve_display_list_ref(w, h, 0.0)?;
-            if list.map(|id| self.height(id)) == before {
+            if list.map(|id| self.size(id)) == before {
                 break;
             }
         }
@@ -770,6 +826,58 @@ pub(super) mod testing {
         let _ = device.poll(wgpu::Maintain::Wait);
         let pixels = buffer.slice(..).get_mapped_range().to_vec();
         pixels
+    }
+
+    /// The editor as the window shows it (without the bars), and its BGRA bytes. Written to
+    /// `AXIOM_PANEL_PNG` + `name` + `.png`. `None`: no GPU.
+    pub(in crate::editor) fn picture(
+        editor: &mut Editor,
+        runtime: &crate::world::WorldRuntime,
+        name: &str,
+        size: [u32; 2],
+    ) -> Option<Vec<u8>> {
+        picture_of(editor, name, size, |editor, ctx| {
+            editor.draw(ctx, runtime);
+        })
+    }
+
+    /// The same of what `draw` draws.
+    pub(in crate::editor) fn picture_of(
+        editor: &mut Editor,
+        name: &str,
+        size: [u32; 2],
+        mut draw: impl FnMut(&mut Editor, &egui::Context),
+    ) -> Option<Vec<u8>> {
+        let (device, queue, target) = crate::content_hud::test_target(size)?;
+        let mut egui = egui_wgpu::Renderer::new(&device, target.format(), None, 1, false);
+        let ctx = egui::Context::default();
+        let mut draws = 0;
+        for _ in 0..6 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(size[0] as f32, size[1] as f32),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| draw(editor, ctx));
+            draws = editor.panels.render(&device, &queue, &mut egui);
+            if let Some(error) = editor.panels.take_failure() {
+                panic!("{name}: {error:#}");
+            }
+            assert!(
+                editor.panels.broken.is_empty(),
+                "{:?}",
+                editor.panels.broken
+            );
+            draw_egui((&device, &queue), &mut egui, &ctx, out, &target);
+        }
+        assert_eq!(draws, 0, "{name}: nothing new, drawn again");
+        let pixels = read(&device, &queue, &target);
+        if let Ok(path) = std::env::var("AXIOM_PANEL_PNG") {
+            write_png(&format!("{path}{name}.png"), size, &pixels);
+        }
+        Some(pixels)
     }
 
     /// Writes the bytes of a BGRA target.

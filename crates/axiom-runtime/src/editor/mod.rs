@@ -1,6 +1,7 @@
 mod asset_browser;
 mod assets;
 pub(crate) mod bars;
+mod canvas;
 mod chrome;
 mod commands;
 pub(crate) mod debug;
@@ -14,6 +15,7 @@ mod layout;
 mod options;
 pub(crate) mod panel;
 mod panels;
+mod parts;
 pub(crate) mod record;
 mod resource;
 mod rig;
@@ -48,6 +50,8 @@ pub(crate) use reload::AssetReloadAsk;
 use crate::world::WorldRuntime;
 #[cfg(test)]
 mod asset_browser_tests;
+#[cfg(test)]
+mod canvas_tests;
 #[cfg(test)]
 mod chrome_tests;
 #[cfg(test)]
@@ -574,6 +578,7 @@ pub(crate) struct Editor {
     /// The panels Axiom UI draws, and the menu one of them opens over the window.
     pub(crate) panels: panel::Panels,
     pub(crate) panel_menu: Option<panel::PanelMenu>,
+    panel_pick: Option<(&'static str, String)>,
     /// This process's video memory on the render adapter (host-supplied, every 2 s).
     pub(crate) vram: Option<crate::vram::VramReading>,
     /// Bridge requests accepted so far and the time since the last one (host-supplied).
@@ -784,6 +789,7 @@ impl Editor {
             bar_runs: Vec::new(),
             panels: Default::default(),
             panel_menu: None,
+            panel_pick: None,
             vram: None,
             bridge_activity: (0, None),
             component_hints: Default::default(),
