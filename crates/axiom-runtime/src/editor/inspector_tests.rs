@@ -504,6 +504,8 @@ fn play_on_field_binds_and_unbinds_a_clip_like_acl() {
     h.frame(vec![]);
     h.click("tween:play_on");
     h.frame(vec![Event::Text("door_open".into())]);
+    assert!(h.key(Key::Delete).is_empty(), "the field has the key");
+    assert_eq!(h.editor.selected.as_deref(), Some("door"));
     let bound = h.click("tween:bind");
     h.commit(bound);
     assert_same(&h, &start, "tween door clip open set play_on=door_open");
@@ -582,7 +584,8 @@ fn the_tween_timeline_scrubs_moves_keys_and_has_its_controls() {
     // Events to pick from, and none.
     h.click("tween:events");
     let menu = h.editor.panel_menu.take().unwrap();
-    assert!(menu.items.len() == 1 && menu.items[0].disabled);
+    let items = (menu.items)(&h.editor);
+    assert!(items.len() == 1 && items[0].disabled);
     assert!(h.click("tween:stop").is_empty());
     assert!(!h.editor.tween_ui.preview);
     // Nothing happens: nothing is drawn.

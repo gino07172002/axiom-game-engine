@@ -139,12 +139,7 @@ impl GraphUi {
 
     /// Selection, node drags, linking, panning, zooming and the context menu. Returns where a
     /// menu is wanted.
-    fn interact(
-        &mut self,
-        model: &Model,
-        gestures: Vec<Gesture>,
-        out: &mut Asked,
-    ) -> Option<(Pos2, Vec<PanelItem>)> {
+    fn interact(&mut self, model: &Model, gestures: Vec<Gesture>, out: &mut Asked) -> Option<Pos2> {
         use PointerButton::{Left, Middle, Right};
         let mut opened = None;
         for gesture in gestures {
@@ -200,7 +195,10 @@ impl GraphUi {
                 }
                 Gesture::Click {
                     button: Right, at, ..
-                } => opened = Some((at, self.menu_at(model, at))),
+                } => {
+                    self.menu_at(model, at);
+                    opened = Some(at);
+                }
                 _ => {}
             }
         }
@@ -240,8 +238,8 @@ impl GraphUi {
     }
 
     /// The context menu for the canvas point `at`; what its entries do is kept in `menu`.
-    fn menu_at(&mut self, model: &Model, at: Pos2) -> Vec<PanelItem> {
-        let entries = match self.hit(model, at) {
+    fn menu_at(&mut self, model: &Model, at: Pos2) {
+        self.menu = match self.hit(model, at) {
             Hit::Node(i) => {
                 let name = &model.nodes[i].name;
                 vec![
@@ -259,20 +257,19 @@ impl GraphUi {
                 ]
             }
             Hit::Empty(at) => vec![("Add state here", Menu::AddState(at))],
-            Hit::Any => vec![],
+            Hit::Any => vec![("Drag from a port to add a transition", Menu::Hint)],
         };
-        let item = |label: &str, disabled| PanelItem {
-            label: label.to_owned(),
+    }
+
+    /// None once the graph was built anew: what they were for may be gone.
+    fn menu_items(&self) -> Vec<PanelItem> {
+        let item = |(label, menu): &(&str, Menu)| PanelItem {
+            label: (*label).to_owned(),
             checked: false,
-            disabled,
-            run: BarRun::Pick("graph", label.to_owned()),
+            disabled: matches!(menu, Menu::Hint),
+            run: BarRun::Pick("graph", (*label).to_owned()),
         };
-        self.menu = entries;
-        if self.menu.is_empty() {
-            return vec![item("Drag from a port to add a transition", true)];
-        }
-        let entries = self.menu.iter();
-        entries.map(|(label, _)| item(label, false)).collect()
+        self.menu.iter().map(item).collect()
     }
 
     /// Draws the graph on `canvas` if it changed.
@@ -626,23 +623,27 @@ impl Editor {
     }
 
     fn graph_machine_menu(&mut self, ui: &Ui, panel: &Panel) {
-        let Some(model) = &self.graph.model else {
-            return;
+        let items = |e: &Editor| {
+            let command = match e.graph.doc {
+                GraphDoc::Fsm => "graph.open",
+                GraphDoc::Animator => "graph.open_controller",
+            };
+            let item = |now: &str, m: &String| PanelItem {
+                label: m.clone(),
+                checked: m == now,
+                disabled: false,
+                run: BarRun::Command(command, Some(m.clone())),
+            };
+            let model = e.graph.model.iter();
+            model
+                .flat_map(|model| model.machines.iter().map(|m| item(&model.machine, m)))
+                .collect()
         };
-        let command = match self.graph.doc {
-            GraphDoc::Fsm => "graph.open",
-            GraphDoc::Animator => "graph.open_controller",
-        };
-        let items = model.machines.iter().map(|m| PanelItem {
-            label: m.clone(),
-            checked: *m == model.machine,
-            disabled: false,
-            run: BarRun::Command(command, Some(m.clone())),
-        });
         self.panel_menu = panel.rect("machine").map(|r| PanelMenu {
+            panel: "graph_bar",
             id: "graph_machine",
             at: r.left_bottom() + vec2(0.0, 2.0),
-            items: items.collect(),
+            items: Box::new(items),
         });
         ui.ctx().request_repaint();
     }
@@ -699,11 +700,12 @@ impl Editor {
         let gestures = canvas.take(ui.input(|i| i.time), panel.holds());
         if interactive {
             let opened = graph.interact(model, gestures, asked);
-            if let (Some((at, items)), Some(place)) = (opened, panel.rect("canvas")) {
+            if let (Some(at), Some(place)) = (opened, panel.rect("canvas")) {
                 self.panel_menu = Some(PanelMenu {
+                    panel: "graph",
                     id: "graph",
                     at: place.min + at.to_vec2(),
-                    items,
+                    items: Box::new(|e| e.graph.menu_items()),
                 });
                 ui.ctx().request_repaint();
             }

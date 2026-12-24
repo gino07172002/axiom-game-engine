@@ -135,39 +135,44 @@ pub(super) fn typed<'a>(panel: &'a mut Panel, [name, shown]: [&str; 2]) -> Optio
     (session.state_str(shown)? != text).then_some(text)
 }
 
-/// What an entry of a drop-down says, what it stands for, and whether it is the one now.
-pub(super) type Choice = (String, String, bool);
-
 impl Editor {
-    /// Opens the menu `menu` under the control `under` of `panel`; what is picked comes to
-    /// [`Editor::take_pick`].
+    /// Opens the menu `menu` under the control `under` of the panel `name`. `choices`: what an
+    /// entry says and what it stands for, which comes to [`Editor::take_pick`] when picked;
+    /// `now`: whether it is the one now.
     pub(super) fn drop_down(
         &mut self,
         ui: &Ui,
         panel: &Panel,
-        under: &str,
-        menu: &'static str,
-        items: impl Iterator<Item = Choice>,
+        [name, under, menu]: [&'static str; 3],
+        choices: Vec<(String, String)>,
+        now: impl Fn(&Editor, &str) -> bool + 'static,
     ) {
         let Some(place) = panel.rect(under) else {
             return;
         };
-        let item = |(label, value, checked)| PanelItem {
-            label,
-            checked,
-            disabled: false,
-            run: BarRun::Pick(menu, value),
+        let items = move |editor: &Editor| {
+            if choices.is_empty() {
+                let run = BarRun::Pick(menu, String::new());
+                return vec![PanelItem {
+                    label: "(none)".into(),
+                    checked: false,
+                    disabled: true,
+                    run,
+                }];
+            }
+            let item = |(label, value): &(String, String)| PanelItem {
+                label: label.clone(),
+                checked: now(editor, value),
+                disabled: false,
+                run: BarRun::Pick(menu, value.clone()),
+            };
+            choices.iter().map(item).collect()
         };
-        let mut items: Vec<PanelItem> = items.map(item).collect();
-        if items.is_empty() {
-            let mut none = item(("(none)".into(), String::new(), false));
-            none.disabled = true;
-            items.push(none);
-        }
         self.panel_menu = Some(PanelMenu {
+            panel: name,
             id: menu,
             at: place.left_bottom() + egui::vec2(0.0, 2.0),
-            items,
+            items: Box::new(items),
         });
         ui.ctx().request_repaint();
     }

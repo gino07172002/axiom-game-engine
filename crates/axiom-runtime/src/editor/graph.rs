@@ -540,6 +540,8 @@ enum Menu {
     Delete(Sel),
     Raise(usize),
     AddState(Pos2),
+    /// Says something, and cannot be picked.
+    Hint,
 }
 
 /// A zoom argument (`1.5` or `150%`) within `min..=max` (`graph.zoom`, `ui.zoom`).
@@ -698,10 +700,7 @@ fn variant(
 /// Live commit point: nothing held, nothing being typed, no write in flight.
 fn settled(ui: &Ui, saving: usize) -> bool {
     let held = ui.input(|i| i.pointer.any_down());
-    let typing = ui
-        .ctx()
-        .memory(|m| m.focused())
-        .is_some_and(|f| egui::TextEdit::load_state(ui.ctx(), f).is_some());
+    let typing = super::panel::typing(ui.ctx());
     !held && !typing && saving == 0 && !ui.ctx().memory(|m| m.any_popup_open())
 }
 

@@ -416,10 +416,7 @@ impl Editor {
         };
         // A running capture: the key pressed this frame (the prompt itself is in the row).
         let pass = ui.ctx().cumulative_pass_nr();
-        let typing = ui
-            .ctx()
-            .memory(|m| m.focused())
-            .is_some_and(|f| egui::TextEdit::load_state(ui.ctx(), f).is_some());
+        let typing = super::panel::typing(ui.ctx());
         if let Some(c) = self.tuning.input.capture.as_mut() {
             // Hidden for a while: keys pressed meanwhile went elsewhere; start listening anew.
             let fresh = std::mem::take(&mut c.fresh) || c.drawn + 2 < pass;

@@ -844,14 +844,17 @@ fn context_menus_name_what_is_under_the_pointer() {
     h.frame(vec![Event::Text("rest".into())]);
     let actions = h.frame(vec![key(Key::Enter, Modifiers::NONE)]);
     h.commit(actions, "fsm lumi state rename state rest");
-    // A revision while a menu is open: its entry does nothing to another element.
+    // A revision while a menu is open closes it: no entry is for another element.
     let node = h.rect("graph:node:rest").center();
     h.click_at(node, right);
+    let mut bars = Driver::new(&h.editor);
+    assert!(bars.open_panel_menu(&mut h.editor));
+    assert!(bars.check_panel_menu(&h.editor, &h.ctx));
     let external = acl(&h.store.current().unwrap().1, "fsm lumi state add aaa");
     h.editor.update(h.editor.rev + 1, external, false);
     h.frame(vec![]);
-    h.pick("Delete state");
-    assert!(h.frame(vec![]).is_empty());
+    bars.frame(&h.editor);
+    assert!(!bars.check_panel_menu(&h.editor, &h.ctx));
 }
 
 #[test]
@@ -891,6 +894,68 @@ fn a_lost_drag_writes_nothing_and_an_idle_graph_is_not_drawn_again() {
     assert!(!h.editor.panels.stale("graph"));
     assert!(!h.editor.panels.stale("graph_bar"));
     assert_eq!(h.editor.graph.paints_for_test(), paints);
+}
+
+#[test]
+fn a_drag_ends_when_the_graph_is_hidden() {
+    let mut h = Harness::lumi_open(town());
+    let left = |at, down| Harness::press(at, PointerButton::Primary, down);
+    // A node, a link from its port, and the view.
+    for (key, right) in [
+        ("graph:node:stroll", 0.0),
+        ("graph:node:stroll", 0.5),
+        ("", 0.0),
+    ] {
+        let from = if key.is_empty() {
+            h.rect("graph:canvas").min + vec2(500.0, 300.0)
+        } else {
+            h.rect(key).center() + vec2(h.rect(key).width() * right, 0.0)
+        };
+        let (node, pan) = (
+            h.rect("graph:node:stroll"),
+            h.editor.graph.canvas_view_for_test().pan,
+        );
+        h.frame(vec![Event::PointerMoved(from), left(from, true)]);
+        h.frame(vec![Event::PointerMoved(from + vec2(9.0, 9.0))]);
+        for layout in ["Tall Inspector", "graph-test"] {
+            h.editor
+                .run_command_with("layout.load", Some(layout))
+                .unwrap();
+            assert!(h.frame(vec![]).is_empty());
+        }
+        let to = h.rect("graph:node:idle").center();
+        let mut actions = h.frame(vec![Event::PointerMoved(to)]);
+        actions.extend(h.frame(vec![left(to, false)]));
+        actions.extend(h.frame(vec![]));
+        assert!(actions.is_empty(), "{key} {right}");
+        let after = (
+            h.rect("graph:node:stroll"),
+            h.editor.graph.canvas_view_for_test().pan,
+        );
+        // The view may have moved by the 9 points before it was hidden, no more.
+        let moved = (after.0.min - node.min)
+            .length()
+            .max((after.1 - pan).length());
+        assert!(moved < 13.0, "{key} {right}: {moved}");
+        assert!(key.is_empty() || moved == 0.0, "{key} {right}: {moved}");
+    }
+}
+
+#[test]
+fn keys_for_the_name_field_are_no_shortcuts() {
+    let mut h = Harness::lumi_open(town());
+    h.editor.select(Some("npc/lumi".into()));
+    h.frame(vec![]);
+    h.click("graph:new");
+    h.click("graph:new:name");
+    let delete = || vec![key(Key::Delete, Modifiers::NONE)];
+    h.frame(vec![Event::Text("ab".into())]);
+    assert!(h.frame(delete()).is_empty());
+    assert!(h.frame(vec![Event::Cut]).is_empty());
+    // Without the field the same key is the editor's.
+    h.click("graph:new");
+    h.frame(vec![]);
+    assert!(!h.frame(delete()).is_empty());
 }
 
 #[test]

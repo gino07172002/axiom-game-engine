@@ -355,19 +355,26 @@ impl Editor {
                 "remove_clip" => *request = Some(TweenRequest::RemoveClip(name.clone())),
                 "stop" => state.preview = false,
                 "mode" => {
-                    let modes = MODES.iter();
-                    let items = modes.map(|(m, n)| (n.to_string(), n.to_string(), *m == clip.mode));
-                    self.drop_down(ui, panel, "mode", "tween_mode", items);
+                    let modes = MODES.iter().map(|(_, n)| (n.to_string(), n.to_string()));
+                    let mode = clip.mode;
+                    let now = move |_: &Editor, name: &str| MODES.contains(&(mode, name));
+                    self.drop_down(
+                        ui,
+                        panel,
+                        ["tween", "mode", "tween_mode"],
+                        modes.collect(),
+                        now,
+                    );
                 }
                 "events" => {
-                    let events = bindings.events.iter();
-                    let items = events.map(|e| (e.clone(), e.clone(), false));
-                    self.drop_down(ui, panel, "events", "tween_events", items);
+                    let events = bindings.events.iter().map(|e| (e.clone(), e.clone()));
+                    let place = ["tween", "events", "tween_events"];
+                    self.drop_down(ui, panel, place, events.collect(), |_, _| false);
                 }
                 "add_track" => {
-                    let properties = PROPERTIES.iter();
-                    let items = properties.map(|p| (p.to_string(), p.to_string(), false));
-                    self.drop_down(ui, panel, "add_track", "tween_track", items);
+                    let properties = PROPERTIES.iter().map(|p| (p.to_string(), p.to_string()));
+                    let place = ["tween", "add_track", "tween_track"];
+                    self.drop_down(ui, panel, place, properties.collect(), |_, _| false);
                 }
                 _ => {}
             }

@@ -437,11 +437,7 @@ impl Editor {
         intents: &mut Vec<Intent>,
     ) {
         let a = &mut self.tuning.anim;
-        let cues = |now: &str| {
-            let now = now.to_owned();
-            let cues = model.cues.iter();
-            cues.map(move |c| (c.clone(), c.clone(), *c == now))
-        };
+        let same = |names: &[String]| names.iter().map(|n| (n.clone(), n.clone())).collect();
         match action.name.as_str() {
             "posed" | "unposed" => a.preview = !a.preview,
             "open" => {
@@ -465,31 +461,51 @@ impl Editor {
                 }
             }
             "entity" => {
-                let now = a.entity.clone();
-                let names = catalog.keys();
-                let items = names.map(|e| (e.clone(), e.clone(), Some(e) == now.as_ref()));
-                self.drop_down(ui, panel, "entity", "anim_entity", items);
+                let names = catalog.keys().map(|e| (e.clone(), e.clone())).collect();
+                let now = |e: &Editor, name: &str| e.tuning.anim.entity.as_deref() == Some(name);
+                self.drop_down(
+                    ui,
+                    panel,
+                    ["animation", "entity", "anim_entity"],
+                    names,
+                    now,
+                );
             }
             "clip" => {
-                let now = a.clip.clone();
                 let items = clips.iter().map(|(c, d)| {
                     let mut label = format!("{c}  {d:.2} s");
                     let used = model.rows(c).count();
                     if used > 0 {
                         label += &format!("  · {used} ability");
                     }
-                    (label, c.clone(), Some(c) == now.as_ref())
+                    (label, c.clone())
                 });
-                self.drop_down(ui, panel, "clip", "anim_clip", items);
+                let now = |e: &Editor, clip: &str| e.tuning.anim.clip.as_deref() == Some(clip);
+                self.drop_down(
+                    ui,
+                    panel,
+                    ["animation", "clip", "anim_clip"],
+                    items.collect(),
+                    now,
+                );
             }
             "sound" => {
-                let items = cues(&a.sound);
-                self.drop_down(ui, panel, "sound", "anim_sound", items);
+                let now = |e: &Editor, cue: &str| e.tuning.anim.sound == cue;
+                self.drop_down(
+                    ui,
+                    panel,
+                    ["animation", "sound", "anim_sound"],
+                    same(&model.cues),
+                    now,
+                );
             }
             "event_sound" => {
-                let event = a.event(model).map_or("", |(_, sound)| sound);
-                let items = cues(event);
-                self.drop_down(ui, panel, "event_sound", "anim_event_sound", items);
+                let event = a
+                    .event(model)
+                    .map_or(String::new(), |(_, sound)| sound.clone());
+                let now = move |_: &Editor, cue: &str| cue == event;
+                let place = ["animation", "event_sound", "anim_event_sound"];
+                self.drop_down(ui, panel, place, same(&model.cues), now);
             }
             _ => {}
         }

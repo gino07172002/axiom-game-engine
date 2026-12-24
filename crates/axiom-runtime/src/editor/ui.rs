@@ -62,9 +62,7 @@ impl Editor {
             }
         }
         self.poll_look();
-        let text_focused = ctx
-            .memory(|memory| memory.focused())
-            .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+        let text_focused = super::panel::typing(ctx);
         // While RMB is held in the scene view, WASD/QE fly the camera instead of switching
         // tools; a box selection in progress keeps Escape for itself.
         let scene_owns_keys = self.scene_input.marquee.is_some()
@@ -1627,10 +1625,7 @@ impl Editor {
         if draft.dirty() && !stale && self.drag.is_none() && write.is_none() && !copy {
             let (escape, held) =
                 ui.input(|i| (i.key_pressed(egui::Key::Escape), i.pointer.any_down()));
-            let typing = ui
-                .ctx()
-                .memory(|m| m.focused())
-                .is_some_and(|f| egui::TextEdit::load_state(ui.ctx(), f).is_some());
+            let typing = super::panel::typing(ui.ctx());
             if escape && live && !esc_taken && !draft.component_dirty {
                 cancel = true;
                 // The drag or typing in progress ends with the cancel.

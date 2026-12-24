@@ -231,7 +231,11 @@ impl Canvas {
     fn pointer(&mut self, kind: &str, button: PointerButton, at: Pos2, over: bool) -> Option<bool> {
         self.pointer = at;
         match kind {
-            "pointerdown" if self.press.is_none() && !self.inert => {
+            // One of the same button never came up here: its panel was hidden or covered.
+            "pointerdown"
+                if !self.inert && self.press.as_ref().is_none_or(|p| p.button == button) =>
+            {
+                self.cancel();
                 self.press = Some(Press {
                     button,
                     from: at,
@@ -592,6 +596,15 @@ mod tests {
         send(&mut c, "pointercancel", 30.0);
         send(&mut c, "pointerup", 30.0);
         assert_eq!(c.take(0.0, false).last(), Some(&Gesture::Cancel));
+        // Its end was never heard of: the next press of the button is a new one.
+        send(&mut c, "pointerdown", 10.0);
+        send(&mut c, "pointermove", 30.0);
+        send(&mut c, "pointerdown", 50.0);
+        send(&mut c, "pointermove", 52.0);
+        send(&mut c, "pointerup", 52.0);
+        let got = c.take(9.0, false);
+        assert_eq!(got[2], Gesture::Cancel);
+        assert!(matches!(got[3..], [Gesture::Click { .. }]));
         c.inert = true;
         send(&mut c, "pointerdown", 10.0);
         send(&mut c, "pointerup", 10.0);

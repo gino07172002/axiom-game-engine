@@ -472,7 +472,8 @@ fn the_animation_tab_picks_scrubs_and_lets_go() {
     // The drop-downs, and the eye.
     h.click("anim:clip");
     let clips = &h.runtime.state.animation_cues.catalog["hero"];
-    assert!(h.editor.panel_menu.as_ref().unwrap().items.len() == clips.len());
+    let menu = h.editor.panel_menu.as_ref().unwrap();
+    assert_eq!((menu.items)(&h.editor).len(), clips.len());
     let walk = format!("walk  {:.2} s", clips["walk"]);
     h.pick(&walk);
     assert_eq!(h.editor.tuning.anim.clip.as_deref(), Some("walk"));
