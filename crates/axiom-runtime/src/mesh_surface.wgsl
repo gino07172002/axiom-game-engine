@@ -18,11 +18,12 @@ fn axiom_toon_style() -> AxiomToonStyle {
     let t_raw = v.tangent.xyz - n * dot(n, v.tangent.xyz);
     let t_dir = select(vec3<f32>(1.0, 0.0, 0.0), normalize(t_raw), length(t_raw) > 1e-5);
     let light = g.suns[0].direction_shadow.xyz;
+    axiom_shaded_normal = n;
     let color = mesh_decal(textureSample(base, base_sampler, uv) * d.color, uv, v.world, n)
         * material_surface.tint;
     let result = surface(SurfaceInput(color, v.world, n, uv,
         normalize(g.eye_time.xyz - v.world), g.eye_time.w, max(dot(n, light), 0.0),
-        mesh_shadow(v.world), material_surface.params, vec4<f32>(t_dir, v.tangent.w), v.uv1,
+        mesh_shadow(v.world, n), material_surface.params, vec4<f32>(t_dir, v.tangent.w), v.uv1,
         material_surface.params1, material_surface.params2, material_surface.params3));
     let inherit = material_surface.alpha.x < 0.0;
     return surface_alpha(

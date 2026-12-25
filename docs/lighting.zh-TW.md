@@ -57,7 +57,7 @@
 
 | 種類 | 狀態 |
 |---|---|
-| directional | 第一盞啟用的 directional 可投射陰影(2048² PCF,和舊版相同) |
+| directional | 第一盞啟用的 directional 可投射陰影(2048²,3×3 PCF) |
 | spot | `shadows: true`:一張 **1024²** 透視陰影貼圖(涵蓋外錐角 + PCF 邊距),3×3 PCF。外錐角必須 ≤ 160°(`spot light shadows require outer_degrees <= 160`) |
 | point | `shadows: true`:**cube 陰影**,6 個 90° 透視面,每面 **512²**,3×3 PCF(存成 2D 陣列的 6 層,shader 依主軸選面) |
 | area | **不支援**,`shadows: true` 會被拒絕:`area light shadows not supported yet` |
@@ -65,7 +65,8 @@
 - **預算**(`World::compile` 檢查,和燈光數量預算一樣計算所有帶 `render.light` 的實體,不論啟用與否):`shadows: true` 的 spot 最多 **2** 盞、point 最多 **1** 盞;超過時交易失敗(`light_budget`:`spot light shadow budget exceeded (3 > 2)` / `point light shadow budget exceeded (2 > 1)`)。directional 的 `shadows` 不計入(只有第一盞會投影)。
 - 投影的燈光:啟用中、在作用場景裡、`shadows: true` 的 spot / point,依實體編寫順序。編輯器 Inspector 尚未提交的草稿預覽不經過 compile,所以畫面上可能暫時超過預算:超出的燈光照明但不投影,`observe` 的 `local_shadows.ignored` 會計數。
 - 誰會遮光 / 被遮:方塊部件(不透明,和平行光陰影同一條規則:自訂材質 alpha opaque / inherit)與匯入 / 程序網格的不透明 primitive 都會**投射**;方塊、網格(含 `render.toon`)、自訂材質的 `axiom_local_light` 都會**接收**。網格投影到局部燈光陰影**不需要**編寫平行光(和太陽陰影不同:局部陰影是新內容,沒有舊畫面要保留)。VFX 粒子不接收局部陰影,也不投影。每個 view 自己的 instance(編輯器輔助線)不投影。
-- 偏移:shader 沿法線移 1.5 個陰影貼圖 texel、再往燈光方向移 1 個 texel(以該點到燈光的距離換算成公尺),加上深度 pass 本身的 slope bias(和太陽相同)。很靠近燈光的牆角會有些許 peter-panning;燈光放在物體**裡面**時會被該物體完全擋住(近平面 = range 的 1%,夾在 0.01–0.1 m)。
+- 太陽的偏移:沿法線移 1.5 個 texel、再往太陽方向移 1 個 texel(一個 texel = `shadow_extent` × 2 ÷ 2048 公尺,最多算 0.136 m),加上深度 pass 的 slope bias。離遮擋物比這更近的地方照得到光:`shadow_extent` 13 m 時約 3 cm、33 m 時約 8 cm、120 m 時約 29 cm,所以薄牆旁、桌腳邊需要貼合的影子時把範圍縮小(可搭配 `shadow_follow_camera`)。沒有編寫燈光的世界保留舊畫面:固定 0.34 m。
+- 聚光燈 / 點光源的偏移:shader 沿法線移 1.5 個陰影貼圖 texel、再往燈光方向移 1 個 texel(以該點到燈光的距離換算成公尺),加上深度 pass 本身的 slope bias(和太陽相同)。很靠近燈光的牆角會有些許 peter-panning;燈光放在物體**裡面**時會被該物體完全擋住(近平面 = range 的 1%,夾在 0.01–0.1 m)。
 - 每幀都重畫有投影燈光的陰影面(沒有偵測靜態場景):要正確偵測就得比對每幀所有方塊 instance、網格變形與燈光矩陣,而角色、轉動的方塊、VFX 幾乎每幀都在變;量測見下方「量測(聚光燈 / 點光源陰影)」。沒有投影燈光時不跑任何 pass,也不配置貼圖。
 - 記憶體:第一次出現投影燈光時才配置 spot 陣列(1024² × 2 層 Depth32,8 MiB)與 point 陣列(512² × 6 層,6 MiB),之後保留;之前綁的是 1×1 佔位貼圖。陰影 pass 重用平行光的兩條深度 pipeline(每個面把矩陣寫進相機 globals 後面的額外槽位),**沒有新增 pipeline 變體**;陰影貼圖大小與視窗無關,所以改變視窗大小不影響。
 - `observe` 的 `metrics.local_shadows`(只在有投影燈光的 GPU 執行時出現):`casters`(id、kind)、`faces`(這幀的深度 pass 數)、`ignored`、`resolution`。GPU 時間在 Profiler(`editor.debug.profiler.gpu.mean_ms.local_shadows`),或 Play 時設 `AXIOM_GPU_TIMING=1` 搭配 `--smoke-frames`,最後的 JSON 會有 `gpu_timing.mean_ms`。
@@ -140,6 +141,7 @@
 
 - 沒有 `render.light` directional、也沒有 `render.environment` 的世界,畫面跟改動前一樣:axiom-town、fps、shader-lab、action、effects-tour 在同一個視窗大小下前後截圖逐像素比對,576,000 像素中最多 2 個像素差 1/255(浮點捨入)。
 - 天空 / 反射 / 網格陰影這一版(工作線 R):沒有編寫燈光的內容包逐像素比對不變(axiom-town、fps、shader-lab、light-lab、effects-tour、action、two-cameras、mascot、rts,1440×900 smoke 截圖:同一 exe 連跑兩次的雜訊只有 fps HUD 右上角 16×13 的數字區;改動前後其餘差異最多 2 個像素差 1/255)。**已經編寫燈光**的內容包裡的網格會開始接收 / 投射陰影,這是刻意的改變(light-lab 沒有網格,所以不變)。
+- 太陽陰影偏移改成跟著 texel 大小這一版:沒有編寫燈光的內容包畫面不變(fps、two-cameras、shader-lab,1805×950 截圖比對,色差最多 1/255)。**已經編寫燈光**的內容包會多出離遮擋物 34 cm 以內的影子:腳底、桌腳、薄牆內側,以及角色臉上的頭髮影子(light-lab、plaza、style-lab 看得到)。面數很低的平滑球體(8 段)在明暗交界處會露出面的形狀。
 - 匯入的三角網格(角色、glTF、`render.geometry`):沒有編寫燈光時仍用原本的平光公式(不接收也不投射陰影,舊畫面不變);世界一旦編寫了 directional、`render.environment`(ambient / fog / sky 任一項),網格改用和方塊相同的模型(環境光 + 平行光 + 局部光 + 霧 + 色調曲線),並且:
   - **接收** sun 0 的陰影(同一張 2048² 陰影貼圖、同樣的 3×3 PCF;網格的 camera bind group 多了陰影貼圖與比較取樣器,自訂材質的 `SurfaceInput.shadow` 也是實際值);
   - **投射**陰影:不透明的 primitive(材質 alpha opaque,或自訂材質 alpha opaque)在 sun depth pass 畫進陰影貼圖(不剔除背面,深度偏移和方塊相同);mask / blend 不投射。自訂材質的 `vertex_offset` 不影響投影(陰影用未位移的幾何)。

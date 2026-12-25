@@ -6,7 +6,7 @@ fn axiom_sun(i: u32, p: vec3<f32>) -> AxiomLight {
     if i >= axiom_sun_count() { return AxiomLight(); }
     let sun = g.suns[i];
     var shadow = 1.0;
-    if i == 0u { shadow = min(sun_shadow(g.light_vp * vec4<f32>(p, 1.0)), 1.0); }
+    if i == 0u { shadow = min(sun_shadow(g.light_vp * vec4<f32>(p, 1.0), p, axiom_shaded_normal), 1.0); }
     return AxiomLight(sun.direction_shadow.xyz, sun.color.rgb, 1.0, shadow);
 }
 

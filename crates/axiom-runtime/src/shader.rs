@@ -1105,7 +1105,8 @@ fn surface(s: SurfaceInput) -> vec4<f32> {
 {}
 {}
 fn axiom_local_shadow(l: LocalLight, p: vec3<f32>, n: vec3<f32>) -> f32 {{ return 0.25; }}
-fn sun_shadow(light: vec4<f32>) -> f32 {{ return 0.75; }}
+var<private> axiom_shaded_normal: vec3<f32>;
+fn sun_shadow(light: vec4<f32>, p: vec3<f32>, n: vec3<f32>) -> f32 {{ return 0.75; }}
 fn old_ramp(ndl: f32, toon: vec4<f32>) -> f32 {{
     let bands=toon.x;
     let x=((ndl+toon.w)/(1.0+toon.w)-toon.z)/(1.0-toon.z);

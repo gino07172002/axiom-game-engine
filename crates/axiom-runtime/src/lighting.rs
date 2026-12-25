@@ -1248,4 +1248,148 @@ pub(crate) mod tests {
             "nearby lights must survive priority sorting"
         );
     }
+
+    /// The real `sun_shadow` against a shadow map that holds one wall across the light: what is
+    /// close behind the wall is in its shadow, and the wall itself is lit at any angle.
+    #[test]
+    fn the_sun_shadow_starts_close_behind_what_casts_it() {
+        use wgpu::util::DeviceExt;
+        let instance = wgpu::Instance::new(&Default::default());
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
+        else {
+            eprintln!("skipping sun shadow readback: no GPU adapter");
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default(), None)).unwrap();
+        // Behind the wall (m), and the normal there.
+        let points: [([f32; 4], [f32; 4]); 5] = [
+            ([0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]),
+            ([0.0, 0.0, 0.0, 0.0], [0.0, 0.98, 0.199, 0.0]),
+            ([0.0, 0.0, -0.05, 0.0], [0.0, 1.0, 0.0, 0.0]),
+            ([0.0, 0.0, -0.15, 0.0], [0.0, 0.0, 1.0, 0.0]),
+            ([0.0, 0.0, -0.4, 0.0], [0.0, 0.0, 1.0, 0.0]),
+        ];
+        let source = [
+            include_str!("lighting.wgsl"),
+            include_str!("toon.wgsl"),
+            include_str!("shadow.wgsl"),
+            "struct Point { p: vec4<f32>, n: vec4<f32> }
+@group(0) @binding(3) var<storage, read_write> points: array<Point, 5>;
+@compute @workgroup_size(1) fn shade() {
+    for (var i = 0; i < 5; i = i + 1) {
+        let p = points[i].p.xyz;
+        points[i].p.w = sun_shadow(g.light_vp * vec4<f32>(p, 1.0), p, points[i].n.xyz);
+    }
+}",
+        ]
+        .concat();
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sun shadow readback"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some("shade"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let shade = |extent: f32, authored: bool| -> Vec<f32> {
+            let light_vp = sun_light_vp(Vec3::Z, extent);
+            let map = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: SUN_SHADOW_TEXELS,
+                    height: SUN_SHADOW_TEXELS,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = map.create_view(&Default::default());
+            let mut globals = crate::render::Globals::zeroed();
+            globals.light_vp = light_vp.to_cols_array_2d();
+            globals.suns[0].direction_shadow = [0.0, 0.0, 1.0, 1.0];
+            globals.ambient[1][3] = f32::from(u8::from(authored));
+            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::bytes_of(&globals),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let storage = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(points.map(|(p, n)| [p, n]).as_flattened()),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            });
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: storage.size(),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    entry(0, uniform.as_entire_binding()),
+                    entry(1, wgpu::BindingResource::TextureView(&view)),
+                    entry(2, wgpu::BindingResource::Sampler(&sampler)),
+                    entry(3, storage.as_entire_binding()),
+                ],
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(light_vp.project_point3(Vec3::ZERO).z),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&storage, 0, &readback, 0, storage.size());
+            queue.submit([encoder.finish()]);
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+            device.poll(wgpu::Maintain::Wait);
+            rx.recv().unwrap().unwrap();
+            let bytes = slice.get_mapped_range();
+            let values: &[f32] = bytemuck::cast_slice(&bytes);
+            values.iter().skip(3).step_by(8).copied().collect()
+        };
+        for extent in [13.0, 33.0] {
+            assert_eq!(shade(extent, true), [1.0, 1.0, 0.0, 0.0, 0.0], "{extent}");
+        }
+        // A coarse map keeps more distance, but never more than the old bias of 0.34 m.
+        assert_eq!(shade(600.0, true)[..2], [1.0, 1.0]);
+        assert_eq!(shade(600.0, true)[4], 0.0);
+        // The look of worlds without authored lighting stays.
+        assert_eq!(shade(13.0, false), [1.0, 1.0, 1.0, 1.0, 0.0]);
+    }
 }

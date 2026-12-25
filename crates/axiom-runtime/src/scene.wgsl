@@ -32,7 +32,7 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) world: vec3<f3
     if debug_mode > 3.5 {
         return vec4<f32>(0.25, 0.92, 0.78, 1.0);
     }
-    let shadow=sun_shadow(v.light);
+    let shadow=sun_shadow(v.light,v.world,n);
     var base=v.color.rgb;
     let emission=v.material.x;
     let grid_width=max(fwidth(v.world.xz/2.0),vec2<f32>(0.001));

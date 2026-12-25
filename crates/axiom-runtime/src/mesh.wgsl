@@ -48,9 +48,9 @@ struct Out { @builtin(position) clip:vec4<f32>, @location(0) normal:vec3<f32>, @
  return vec4<f32>(unpack4x8unorm(d.colors.w).rgb,1.0);
 }
 // Sun-0 shadow at a world position; 1 without authored lighting (the legacy look has none).
-fn mesh_shadow(world:vec3<f32>)->f32{
+fn mesh_shadow(world:vec3<f32>,n:vec3<f32>)->f32{
  if g.ambient_equator.w<0.5 {return 1.0;}
- return sun_shadow(g.light_vp*vec4<f32>(world,1.0));
+ return sun_shadow(g.light_vp*vec4<f32>(world,1.0),world,n);
 }
 // render.decal over a base colour (alpha unchanged). `n` is the shaded side's normal.
 fn mesh_decal(color:vec4<f32>,uv:vec2<f32>,world:vec3<f32>,n:vec3<f32>)->vec4<f32>{
@@ -82,7 +82,7 @@ fn toon_fragment(color:vec4<f32>,n:vec3<f32>,world:vec3<f32>,alpha:f32)->vec4<f3
  var key=vec3<f32>(0.0);var lit0=0.0;var term=0.0;var sun0=vec3<f32>(0.33);
  if authored {
   ambient=axiom_ambient(ns);
-  let shadow=smoothstep(0.35,0.65,mesh_shadow(world));
+  let shadow=smoothstep(0.35,0.65,mesh_shadow(world,n));
   for(var i=0u;i<min(u32(g.ambient_sky.w),4u);i=i+1u){
    let sun=g.suns[i];
    let ndl=dot(ns,sun.direction_shadow.xyz);
@@ -222,7 +222,7 @@ fn pbr_ggx(n:vec3<f32>,v:vec3<f32>,l:vec3<f32>,f0:vec3<f32>,roughness:f32)->vec3
  }
  if g.ambient_equator.w>0.5 {
   // Authored lighting: ambient (with AO) + suns (GGX specular when PBR) + local + sky reflection + emissive.
-  let shadow=mesh_shadow(v.world);
+  let shadow=mesh_shadow(v.world,select(-n_geom,n_geom,front));
   let view=normalize(g.eye_time.xyz-v.world);
   var ao=1.0;
   if d.pbr_flags.w>0.5 {ao=mix(1.0,textureSample(ao_map,base_sampler,uv_a).r,d.pbr.w);}
