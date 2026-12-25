@@ -966,8 +966,11 @@ impl App {
                 files.sort();
                 files.truncate(64);
                 editor.set_scenarios(files);
-                // Per-user editor preferences live beside the database, outside revisions.
-                editor.set_prefs_path(options.db.with_extension("editor-prefs.json"));
+                // Per-user editor preferences live beside the database, outside revisions; a
+                // database in memory has no place for them.
+                if options.db.file_name().is_some() {
+                    editor.set_prefs_path(options.db.with_extension("editor-prefs.json"));
+                }
                 editor.bridge = (options.port > 0).then_some(options.port);
                 editor.set_build_pack(pack.clone());
                 editor.set_build_plugins(registry.plugins.clone());
