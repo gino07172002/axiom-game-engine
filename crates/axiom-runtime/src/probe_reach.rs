@@ -83,6 +83,7 @@ impl Reach {
 }
 
 /// The lights of a frame that cast shadows.
+#[derive(Clone, Copy)]
 pub(crate) struct Casting {
     /// Directions to the sun, by the shadow map a capture may use.
     suns: [Option<Vec3>; 2],
@@ -99,14 +100,21 @@ struct Lamp {
 }
 
 impl Casting {
-    pub(crate) fn of(frame: &RenderFrame) -> Self {
-        Self::with_plan(frame, &crate::shadow_local::plan(&frame.scene_lights))
+    /// Those that cast shadows of meshes.
+    pub(crate) fn of_meshes(frame: &RenderFrame) -> Self {
+        Self::with_plan(frame, &crate::shadow_local::plan(&frame.scene_lights)).for_meshes(frame)
     }
 
-    pub(crate) fn with_plan(
-        frame: &RenderFrame,
-        plan: &crate::shadow_local::LocalShadowPlan,
-    ) -> Self {
+    /// Without authored lighting only cubes are in the shadow map of the sun.
+    fn for_meshes(mut self, frame: &RenderFrame) -> Self {
+        if !crate::lighting::authored(frame) {
+            self.suns = [None; 2];
+        }
+        self
+    }
+
+    /// Those that cast shadows of cubes.
+    fn with_plan(frame: &RenderFrame, plan: &crate::shadow_local::LocalShadowPlan) -> Self {
         let mut lamps = [None; MAX_SPOT_SHADOWS + MAX_POINT_SHADOWS];
         let chosen = plan.spot.iter().chain(&plan.point);
         let texels = plan.spot_texel.iter().chain(&plan.point_texel);
@@ -135,8 +143,8 @@ impl Casting {
         })
     }
 
-    /// Whether `item` can be in the shadow map of the sun (`sun_map` is its matrix, when there
-    /// is one) or of a local light: out of the first, no shadow of it falls into the map.
+    /// Whether a mesh can be in the shadow map of the sun (`sun_map` is its matrix, when meshes
+    /// are in one) or of a local light: out of the first, no shadow of it falls into the map.
     pub(crate) fn maps(&self, sun_map: Option<Mat4>, item: Bounds) -> bool {
         let in_sun_map = sun_map.is_some_and(|map| {
             let (min, max) = crate::static_mesh::transform_aabb(map, item.0, item.1);
@@ -159,7 +167,7 @@ impl Casting {
 /// What the passes of a frame that are not probe captures can show.
 pub(crate) struct MainPasses {
     views: [Option<[Vec4; 6]>; axiom_core::MAX_CAMERAS],
-    /// The matrix of the sun shadow map, when there is one.
+    /// The matrix of the sun shadow map, when meshes are in one.
     sun_map: Option<Mat4>,
     casting: Casting,
 }
@@ -181,7 +189,7 @@ impl MainPasses {
         }
         Self {
             views: planes,
-            sun_map: lighting.shadow.then_some(lighting.light_vp),
+            sun_map: (lighting.shadow && lighting.authored).then_some(lighting.light_vp),
             casting: Casting::with_plan(frame, &lighting.local_shadows),
         }
     }
@@ -262,7 +270,8 @@ fn vertex_bounds(vertices: &[axiom_animation::SkinnedVertex]) -> Bounds {
     }
 }
 
-fn mesh_bounds(mesh: &MeshFrame) -> Bounds {
+/// World-space bounds of a mesh; those of a static one are a box round its turned box.
+pub(crate) fn mesh_bounds(mesh: &MeshFrame) -> Bounds {
     let local = if mesh.static_geometry {
         let mut cache = STATIC_BOUNDS
             .lock()
@@ -327,12 +336,12 @@ impl Signed {
         });
     }
 
-    fn reached_by(&self, item: Bounds, casts: bool, casting: &Casting) -> bool {
+    /// `casting` are the lights that cast a shadow of the item.
+    fn reached_by(&self, item: Bounds, casting: Option<&Casting>) -> bool {
         overlaps(item, self.reach.cube())
-            || casts
-                && self
-                    .receivers
-                    .is_some_and(|onto| casting.shades(item, onto, self.reach.sun_blur))
+            || casting
+                .zip(self.receivers)
+                .is_some_and(|(casting, onto)| casting.shades(item, onto, self.reach.sun_blur))
     }
 
     fn add(&mut self, hash: u64) {
@@ -418,11 +427,12 @@ pub(crate) fn signatures(
     };
     let local_shadows = crate::shadow_local::plan(&frame.scene_lights);
     let casting = Casting::with_plan(frame, &local_shadows);
+    let casting_meshes = casting.for_meshes(frame);
     let (cubes, meshes) = bounds.split_at(frame.instances.len());
-    let mut add = |item: Bounds, casts: bool, hash: &dyn Fn() -> u64| {
+    let mut add = |item: Bounds, casting: Option<&Casting>, hash: &dyn Fn() -> u64| {
         let mut value = None;
         for probe in signed.iter_mut().flatten() {
-            if probe.reached_by(item, casts, &casting) {
+            if probe.reached_by(item, casting) {
                 probe.add(*value.get_or_insert_with(hash));
             }
         }
@@ -435,7 +445,7 @@ pub(crate) fn signatures(
         ((index as u32) < range.end).then_some(id.as_str())
     };
     for (index, (instance, item)) in frame.instances.iter().zip(cubes).enumerate() {
-        add(*item, true, &|| {
+        add(*item, Some(&casting), &|| {
             hash_of(|h| {
                 1u8.hash(h);
                 bytemuck::bytes_of(instance).hash(h);
@@ -444,7 +454,8 @@ pub(crate) fn signatures(
         });
     }
     for (mesh, item) in frame.meshes.iter().zip(meshes) {
-        add(*item, mesh.cast_shadow, &|| {
+        let casting = mesh.cast_shadow.then_some(&casting_meshes);
+        add(*item, casting, &|| {
             hash_of(|h| {
                 2u8.hash(h);
                 crate::ibl::hash_mesh(mesh, h);
@@ -769,6 +780,11 @@ mod tests {
     fn a_mesh_kept_for_a_probe_is_drawn_when_another_camera_sees_it() {
         let mut frame = frame([6.0, 0.9, 0.0]);
         frame.scene_lights.clear();
+        // Authored lighting, and still the legacy sun.
+        frame.environment.ambient = Some(axiom_core::light::Ambient::Color {
+            color: [0.2; 3],
+            intensity: 1.0,
+        });
         frame.settings.shadow_extent = 10.0;
         let view = |forward: Vec3| RenderView {
             id: "camera".into(),
@@ -792,9 +808,15 @@ mod tests {
             (at - Vec3::ONE, at + Vec3::ONE)
         };
         assert!(away.shadow(caster(60.0)));
+        let ambient = frame.environment.ambient.take();
+        let legacy = crate::lighting::pack(&frame);
+        let without = MainPasses::of(&frame, &[view(-Vec3::Z)], size, &legacy);
+        assert!(!without.shadow(caster(60.0)), "only cubes are in that map");
+        assert!(crate::lighting::sun_map_for_culling(&frame).is_none());
+        frame.environment.ambient = ambient;
         // The map ends somewhere, also up the light: 92 m before the origin and 77 m behind it.
         let culled_by = crate::lighting::sun_map_for_culling(&frame);
-        let casting = Casting::of(&frame);
+        let casting = Casting::of_meshes(&frame);
         for (distance, drawn, kept) in [
             (90.0, true, true),
             (96.0, false, true),
@@ -882,6 +904,11 @@ mod tests {
     /// shadow follows it, so a camera walk changed the signature in every frame.
     #[test]
     fn a_walking_and_turning_camera_changes_no_signature() {
+        walk(true);
+        walk(false);
+    }
+
+    fn walk(authored: bool) {
         let glb = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../content/animation/rigify.glb");
         let mut world = World::empty("test");
@@ -897,6 +924,12 @@ mod tests {
             "render.settings".into(),
             json!({"accent": [1.0, 1.0, 1.0], "shadow_extent": 20.0, "shadow_follow_camera": true}),
         );
+        if authored {
+            world.resources.insert(
+                "render.environment".into(),
+                json!({"fog": {"color": [0.1, 0.1, 0.1], "density": 0.01}}),
+            );
+        }
         let mut entity = |id: &str, at: [f32; 3], component: &str, value: serde_json::Value| {
             let mut e = Entity::new(id);
             e.components
@@ -960,9 +993,11 @@ mod tests {
                 }
             }
             let ids: Vec<String> = frame.meshes.iter().map(|m| m.id.clone()).collect();
-            for kept in ["near", "high", "between"] {
+            for kept in ["near", "between"] {
                 assert!(ids.contains(&kept.into()), "{kept}: {ids:?}");
             }
+            // The map of the legacy sun has only cubes in it without authored lighting.
+            assert!(!authored || ids.contains(&"high".into()), "{ids:?}");
             seen.insert(ids);
             let common = crate::ibl::frame_world_signature(&frame);
             let content = signatures(&frame, &frame.probes, &|_| None);
@@ -970,7 +1005,8 @@ mod tests {
         }
         // Where the camera is far away nothing but the probe needs "high". The other two are in
         // the shadow map of the lamp in every frame.
-        assert_eq!(probe_only, BTreeSet::from(["high".to_string()]));
+        let only = authored.then(|| "high".to_string());
+        assert_eq!(probe_only, BTreeSet::from_iter(only));
         assert!(seen.len() > 2, "the camera must cull something: {seen:?}");
         assert!(centers.windows(2).all(|pair| pair[0] != pair[1]));
         assert!(plans.iter().all(|plan| *plan == plans[0]), "{plans:?}");

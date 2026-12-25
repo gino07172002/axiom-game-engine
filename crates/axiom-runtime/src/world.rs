@@ -1887,6 +1887,15 @@ pub struct ReconcileTimings {
 fn ms(since: std::time::Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
 }
+/// What the systems may leave out of a frame.
+enum Culling<'a> {
+    /// What neither the cameras of the world nor these views need.
+    Views(&'a [RenderView]),
+    Nothing,
+}
+/// Id of the views that are only there while the systems cull.
+const ONLY_CULLS: &str = "engine.culling";
+
 /// Engine-level free review/inspection camera override (`camera.override`, G-15).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CameraOverride {
@@ -1895,6 +1904,34 @@ pub struct CameraOverride {
     pub fov_degrees: f32,
     pub near: f32,
     pub far: f32,
+}
+
+impl CameraOverride {
+    pub(crate) fn view(&self) -> RenderView {
+        let forward = (self.target - self.eye).normalize_or(-Vec3::Z);
+        let up = if forward.y.abs() > 0.98 {
+            Vec3::Z
+        } else {
+            Vec3::Y
+        };
+        let right = forward.cross(up).normalize_or(Vec3::X);
+        RenderView {
+            id: "engine.override".into(),
+            eye: self.eye,
+            forward,
+            up: right.cross(forward).normalize_or(Vec3::Y),
+            camera: Camera {
+                projection: axiom_core::Projection::Perspective {
+                    fov_degrees: self.fov_degrees,
+                },
+                near: self.near,
+                far: self.far,
+                viewport: [0.0, 0.0, 1.0, 1.0],
+                active: true,
+            },
+            instances: vec![],
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -4019,6 +4056,17 @@ impl WorldRuntime {
         Some(v.eye + v.forward * look_dist)
     }
     pub fn render_frame(&self) -> RenderFrame {
+        self.extract(Culling::Views(&[]))
+    }
+    /// [`Self::render_frame`] for a host that also shows it from `others`: what they see is kept.
+    pub(crate) fn render_frame_seen_by(&self, others: &[RenderView]) -> RenderFrame {
+        self.extract(Culling::Views(others))
+    }
+    /// The meshes of the world, whether a camera sees them or not.
+    pub(crate) fn every_mesh(&self) -> Vec<crate::presentation::MeshFrame> {
+        self.extract(Culling::Nothing).meshes
+    }
+    fn extract(&self, culling: Culling<'_>) -> RenderFrame {
         let matrices = self.state.matrices();
         let settings = self.effective_settings();
         let environment = self.effective_environment();
@@ -4209,38 +4257,29 @@ impl WorldRuntime {
         // Systems cull by the shadow centre; the views can still change until they are done.
         let shadow_center = self.shadow_center(&frame);
         frame.shadow_center = shadow_center;
+        let override_view = self.camera_override.as_ref().map(CameraOverride::view);
+        let mut unused = vec![];
+        match culling {
+            Culling::Views(others) => {
+                let others = others.iter().chain(&override_view);
+                frame.views.extend(others.map(|v| RenderView {
+                    id: ONLY_CULLS.into(),
+                    ..v.clone()
+                }));
+            }
+            Culling::Nothing => std::mem::swap(&mut frame.views, &mut unused),
+        }
         for (_, s) in &self.systems {
             s.extract(&self.state, &mut frame);
         }
+        frame.views.retain(|v| v.id != ONLY_CULLS);
+        frame.views.append(&mut unused);
         if let Some(contexts) = &self.state.contexts {
             frame.views.retain(|v| contexts.camera(&v.id));
         }
-        if let Some(ov) = &self.camera_override {
-            let forward = (ov.target - ov.eye).normalize_or(-Vec3::Z);
-            let up = if forward.y.abs() > 0.98 {
-                Vec3::Z
-            } else {
-                Vec3::Y
-            };
-            let right = forward.cross(up).normalize_or(Vec3::X);
-            let true_up = right.cross(forward).normalize_or(Vec3::Y);
-            frame.views = vec![RenderView {
-                id: "engine.override".into(),
-                eye: ov.eye,
-                forward,
-                up: true_up,
-                camera: Camera {
-                    projection: axiom_core::Projection::Perspective {
-                        fov_degrees: ov.fov_degrees,
-                    },
-                    near: ov.near,
-                    far: ov.far,
-                    viewport: [0.0, 0.0, 1.0, 1.0],
-                    active: true,
-                },
-                instances: vec![],
-            }];
-            frame.shadow_center = Some(ov.target);
+        if let Some(view) = override_view {
+            frame.views = vec![view];
+            frame.shadow_center = shadow_center;
         } else if frame.shadow_center == shadow_center {
             // No system chose another one.
             frame.shadow_center = self.shadow_center(&frame);

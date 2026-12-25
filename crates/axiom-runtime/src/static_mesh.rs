@@ -401,7 +401,7 @@ impl RuntimeSystem for StaticMeshSystem {
         let matrices = state.matrices();
         let view_frustums: Vec<[Vec4; 6]> = frame.views.iter().map(widest_frustum).collect();
         let sun_map = crate::lighting::sun_map_for_culling(frame);
-        let casting = crate::probe_reach::Casting::of(frame);
+        let casting = crate::probe_reach::Casting::of_meshes(frame);
         for entry in &self.entries {
             if !state.compiled.enabled[entry.slot] {
                 continue;
@@ -644,7 +644,7 @@ pub fn register(r: &mut RuntimeRegistry) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::WorldRuntime;
+    use crate::world::{CameraOverride, WorldRuntime};
     use axiom_core::{Camera, Entity, Scene, Transform, World};
 
     #[test]
@@ -766,6 +766,35 @@ mod tests {
         );
         assert!(frame2.debug_overlay.colliders);
         assert!((frame2.environment.fog.unwrap().density - 0.03).abs() < 1e-4);
+        let ids = |frame: &RenderFrame| -> Vec<String> {
+            frame.meshes.iter().map(|m| m.id.clone()).collect()
+        };
+        assert_eq!(ids(&frame2), ["prop_near"]);
+
+        // Meshes are culled by the views that are drawn: the override instead of the authored
+        // camera, and the views of a host.
+        let far_view = CameraOverride {
+            eye: Vec3::new(0.0, 1.0, 140.0),
+            target: Vec3::new(0.0, 1.0, 150.0),
+            fov_degrees: 45.0,
+            near: 0.1,
+            far: 100.0,
+        };
+        rt.set_camera_override(None);
+        assert_eq!(ids(&rt.render_frame()), ["prop_near"]);
+        let host = rt.render_frame_seen_by(&[far_view.view()]);
+        assert_eq!(ids(&host), ["prop_near", "prop_far"]);
+        assert_eq!(host.views.len(), 1);
+        assert_eq!(host.views[0].id, "cam");
+        rt.set_camera_override(Some(far_view));
+        let frame3 = rt.render_frame();
+        assert!(ids(&frame3).contains(&"prop_far".to_string()));
+        assert_eq!(frame3.views.len(), 1);
+        assert_eq!(frame3.views[0].id, "engine.override");
+        rt.set_camera_override(None);
+        let every: Vec<String> = rt.every_mesh().iter().map(|m| m.id.clone()).collect();
+        assert_eq!(every, ["prop_near", "prop_far"]);
+        assert_eq!(rt.render_frame().views[0].id, "cam");
 
         // camera.override rejects non-finite f32, identical eye/target, and bad near/far.
         for bad in [

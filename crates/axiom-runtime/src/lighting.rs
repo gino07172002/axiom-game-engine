@@ -405,11 +405,13 @@ fn sun_map_vp(frame: &RenderFrame, extent: f32, texels: u32) -> Mat4 {
     }
 }
 
-/// The volume of the sun shadow map for culling, a bit larger than the map; `None` when the sun
-/// casts no shadow. The centre may still move a little until the frame is drawn.
+/// The volume of the sun shadow map for culling meshes, a bit larger than the map; `None` when
+/// the sun casts no shadow of them. The centre may still move a little until the frame is drawn.
 pub(crate) fn sun_map_for_culling(frame: &RenderFrame) -> Option<Mat4> {
     const LARGER: f32 = 8.0;
-    shadow_suns(frame)[0]?;
+    if !authored(frame) || shadow_suns(frame)[0].is_none() {
+        return None;
+    }
     let map = sun_map_vp(
         frame,
         frame.settings.shadow_extent + LARGER,
@@ -429,7 +431,7 @@ pub(crate) fn light_reach(light: &crate::presentation::SceneLight) -> f32 {
         .light
         .area
         .filter(|_| light.light.kind == LightKind::Area)
-        .map_or(0.0, |area| area.size[0].max(area.size[1]) * 0.5);
+        .map_or(0.0, |area| area.size[0].hypot(area.size[1]) * 0.5);
     light.light.range.unwrap_or(1.0) + emitter
 }
 
@@ -477,7 +479,7 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
     let view_frustums: Vec<[glam::Vec4; 6]> = frame
         .views
         .iter()
-        .map(crate::static_mesh::widest_frustum)
+        .map(|v| crate::static_mesh::frustum_planes(v, 3.6))
         .collect();
     let camera_anchors: Vec<(Vec3, Vec3)> = frame
         .views
@@ -540,13 +542,7 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
             casts_shadow = true;
         }
         let range = l.range.unwrap_or(1.0);
-        // Area lights have half-extents adding to their bounding sphere radius.
-        let cull_radius = range
-            + if l.kind == LightKind::Area {
-                params[2].max(params[3])
-            } else {
-                0.0
-            };
+        let cull_radius = light_reach(s);
         // Shadow casters use a 1.4x margin so lights just outside the screen that still throw
         // shadows into view stay kept, while distant off-screen shadow casters don't waste slots.
         let effective_radius = if casts_shadow {

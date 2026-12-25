@@ -351,6 +351,29 @@ impl Editor {
         self.scene_visible || self.game.visible || self.camera_preview.rect.is_positive()
     }
 
+    /// The views of the cameras chosen in the Game tab and the camera preview, which the world
+    /// itself may not show.
+    pub(crate) fn cameras_beside_play(
+        &self,
+        runtime: &WorldRuntime,
+        screen: Rect,
+    ) -> Vec<RenderView> {
+        let chosen = (
+            self.game.visible.then_some(self.game.rect),
+            &self.game.camera,
+        );
+        let preview = (Some(self.camera_preview.rect), &self.camera_preview.camera);
+        [chosen, preview]
+            .into_iter()
+            .filter_map(|(rect, id)| {
+                let viewport = fraction(usable(rect?, screen)?, screen);
+                let id = id.as_ref()?;
+                let &slot = runtime.state.compiled.indices.get(id)?;
+                camera_view(runtime, slot, id, viewport)
+            })
+            .collect()
+    }
+
     /// The Game tab's and the camera preview's views, appended to `frame.views` after the
     /// Scene view. `game` holds the runtime's own camera views (fractions of the game
     /// screen). The renderer draws at most `MAX_CAMERAS` views; Game views come first, then

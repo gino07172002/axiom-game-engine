@@ -557,7 +557,7 @@ fn pick(
     }
     // Imported/skinned meshes (glTF, procedural geometry) have no render.mesh parts; test the
     // ray against the world-space bounds of their current pose. Only runs on click.
-    for mesh in runtime.render_frame().meshes {
+    for mesh in runtime.every_mesh() {
         let Some(&slot) = state.indices.get(&mesh.id).filter(|_| !skip(&mesh.id)) else {
             continue;
         };
@@ -567,6 +567,13 @@ fn pick(
             .copied()
             .unwrap_or(false)
         {
+            continue;
+        }
+        // Every vertex of a mesh is looked at only where the ray can hit it.
+        let (min, max) = crate::probe_reach::mesh_bounds(&mesh);
+        // As thick as `mesh_bounds` makes something flat.
+        let thick = Vec3::splat(0.01);
+        if !ray_meets(origin, direction, (min - thick, max + thick)) {
             continue;
         }
         if let Some(bounds) = mesh_bounds(&mesh) {
@@ -579,6 +586,24 @@ fn pick(
         }
     }
     best
+}
+
+/// Whether a ray meets a box, which can be endless.
+fn ray_meets(origin: Vec3, direction: Vec3, (min, max): (Vec3, Vec3)) -> bool {
+    let (mut start, mut end) = (0.0_f32, f32::INFINITY);
+    for axis in 0..3 {
+        let (low, high) = (min[axis] - origin[axis], max[axis] - origin[axis]);
+        if direction[axis].abs() < 1e-9 {
+            if low > 0.0 || high < 0.0 {
+                return false;
+            }
+            continue;
+        }
+        let (a, b) = (low / direction[axis], high / direction[axis]);
+        start = start.max(a.min(b));
+        end = end.min(a.max(b));
+    }
+    start <= end
 }
 
 /// Unit-box matrix covering a mesh frame's world-space vertex bounds.
@@ -839,10 +864,14 @@ fn marquee_hits(
 ) -> Vec<String> {
     let state = &runtime.state.compiled;
     let skinned: std::collections::HashMap<String, Vec3> = runtime
-        .render_frame()
-        .meshes
+        .every_mesh()
         .iter()
-        .filter_map(|m| Some((m.id.clone(), mesh_bounds(m)?.transform_point3(Vec3::ZERO))))
+        .filter_map(|m| {
+            // Those of a static mesh are known already.
+            let (min, max) = crate::probe_reach::mesh_bounds(m);
+            let center = (min + max) * 0.5;
+            center.is_finite().then(|| (m.id.clone(), center))
+        })
         .collect();
     state
         .entities
@@ -1776,8 +1805,7 @@ impl Editor {
                     .is_none()
                     .then(|| {
                         runtime
-                            .render_frame()
-                            .meshes
+                            .every_mesh()
                             .iter()
                             .find(|m| m.id == state.entities[i].id)
                             .and_then(mesh_bounds)
@@ -2695,6 +2723,74 @@ mod tests {
             .as_deref(),
             Some(target.id.as_str())
         );
+    }
+
+    /// The Scene view has a camera of its own: what the cameras of the game leave out is drawn
+    /// in it and can be clicked, with and without a sun that casts shadows.
+    #[test]
+    fn a_static_mesh_behind_the_game_camera_is_in_the_scene_view() {
+        let glb = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../content/animation/rigify.glb");
+        for shadows in [false, true] {
+            let mut world = World::empty("test");
+            for capability in ["render", "camera"] {
+                world.capabilities.insert(capability.into(), 1);
+            }
+            world.systems.push(crate::static_mesh::SYSTEM.into());
+            world.resources.insert(
+                crate::static_mesh::LIBRARY.into(),
+                serde_json::json!({"meshes": {"prop": {"path": glb}}}),
+            );
+            for (id, components) in [
+                (
+                    "camera",
+                    serde_json::json!({"core.transform": {"position": [0.0, 1.0, -60.0]},
+                        "render.camera": axiom_core::Camera::perspective()}),
+                ),
+                (
+                    "sun",
+                    serde_json::json!({"core.transform": {"position": [0.0, 0.0, 0.0]},
+                        "render.light": {"kind": "directional", "shadows": shadows}}),
+                ),
+                (
+                    "prop",
+                    serde_json::json!({"core.transform": {"position": [0.0, 0.0, 0.0]},
+                        "render.static_mesh": {"mesh": "prop"}}),
+                ),
+            ] {
+                let mut e = axiom_core::Entity::new(id);
+                e.components = serde_json::from_value(components).unwrap();
+                world.entities.push(e);
+            }
+            let mut runtime =
+                WorldRuntime::new(world.clone(), 1, crate::installed_registry()).unwrap();
+            let mut editor = Editor::new(world, 1, None);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+            editor.viewport = screen;
+            editor.scene_visible = true;
+            let drawn = |editor: &Editor, runtime: &mut WorldRuntime| {
+                let frame = editor.render_frame(runtime, screen);
+                assert_eq!(frame.views[0].id, "editor.orbit");
+                frame.meshes.iter().any(|m| m.id == "prop")
+            };
+            assert!(drawn(&editor, &mut runtime), "shadows: {shadows}");
+            if !shadows {
+                assert!(runtime.render_frame().meshes.is_empty());
+                // Turned away from it.
+                editor.orbit.target = -editor.orbit.dir() * 100.0;
+                assert!(!drawn(&editor, &mut runtime));
+            }
+            let mesh = runtime.every_mesh().remove(0);
+            let center = mesh_bounds(&mesh).unwrap().transform_point3(Vec3::ZERO);
+            editor.orbit.target = center;
+            let view = ProjectionView {
+                matrix: editor.orbit.matrix(screen),
+                rect: screen,
+            };
+            let matrices = runtime.state.matrices();
+            let hit = pick(&runtime, &matrices, &view, screen.center(), &|_| false);
+            assert_eq!(hit.as_deref(), Some("prop"));
+        }
     }
 
     #[test]

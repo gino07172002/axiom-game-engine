@@ -3231,6 +3231,13 @@ impl Editor {
             self.game.dropped.set(0);
             return runtime.interface_frame();
         }
+        // What is drawn beside the cameras of the game. Those chosen here are drawn where they are
+        // without the drafts below, so they cull from there.
+        let scene = self
+            .scene_visible
+            .then(|| self.orbit.view(self.viewport, screen));
+        let mut others = self.cameras_beside_play(runtime, screen);
+        others.extend(scene.clone());
         // While the runtime for the editor's newest revision is still being built in the
         // background, show the selected object where that revision put it (no snap-back
         // after a gizmo commit). Play shows the simulation as it is.
@@ -3296,7 +3303,7 @@ impl Editor {
         } else {
             self.draft_component_preview(runtime)
         };
-        let mut frame = runtime.render_frame();
+        let mut frame = runtime.render_frame_seen_by(&others);
         if let Some(restore) = component {
             restore(runtime);
         }
@@ -3322,9 +3329,7 @@ impl Editor {
         }
         // The runtime's camera views go to the Game tab; the Scene tab gets the editor camera.
         let game = std::mem::take(&mut frame.views);
-        if self.scene_visible {
-            frame.views.push(self.orbit.view(self.viewport, screen));
-        }
+        frame.views.extend(scene);
         self.compose_views(&mut frame, game, runtime, screen);
         if frame.views.is_empty() {
             // E.g. a Game tab without an active camera: no world pass (no fallback view over
