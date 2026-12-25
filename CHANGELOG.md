@@ -22,6 +22,9 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 行為:編輯器的 Game 分頁拿到鍵盤後,Tab 與 Enter 可以操作 HUD 的按鈕,與發行版玩家程式相同。
 - 行為:有編寫燈光的世界,太陽陰影的偏移從固定 0.34 m 改成跟著陰影貼圖一格的大小(`shadow_extent` 13 m 時約 3 cm)。薄牆不再漏光,腳底和桌腳有接觸陰影,角色臉上會出現頭髮的影子(含 `render.toon`)。沒有編寫燈光的世界不變。見 `docs/lighting.zh-TW.md` 的「陰影」。
 - 行為:`refresh: on_change` 的反射探針只在拍得到的東西改變時重拍,攝影機移動不再觸發;一直重拍時 `observe` 的 `ibl.warning` 會說明。見 `docs/lighting.zh-TW.md` 的「反射探針」。
+- 效能:只有反射探針用得到的 `render.static_mesh` 不再每幀送進畫面與陰影,只在探針拍攝時畫。**破壞性**(只影響自己建立 `MeshFrame` 的程式):多了欄位 `probe_bounds`,填 `None` 就是原本的行為。
+- 修正:`shadow_follow_camera` 開啟時,`render.static_mesh` 以世界原點(不是攝影機附近)判斷要不要投影,離原點遠的地方,看不到的牆不投影。現在以陰影貼圖實際涵蓋的範圍判斷,低太陽時遠處沿著光線方向的物體也會投影。
+- `render.mesh_library` 的上限從 128 個模型提高到 512 個。
 - **破壞性**(只影響自己組 IBL 的程式):移除 `ibl::with_lightmap_atlases`、`lightmap::atlas_signature`、`MeshRenderer::lightmap_signature`,改用 `IblPlan::build_with_atlases` 與 `MeshRenderer::lightmap_content`;`IblPlan` 多了欄位 `content`。
 - 行為:系統的 HUD 畫不出來時(例如 GPU 不支援),宿主改畫通用的開始／暫停列,不再有 egui 版的 HUD。
 

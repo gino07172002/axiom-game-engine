@@ -633,6 +633,11 @@ struct ActiveMesh {
     model: glam::Mat4,
     /// The bound `render.lightmap` atlas (else the black default group).
     lightmap: Option<wgpu::BindGroup>,
+    /// `MeshFrame::probe_bounds`, and by it: whether the cameras and the frame's shadow maps
+    /// need the mesh. Probe captures draw it anyway.
+    probe_bounds: Option<(glam::Vec3, glam::Vec3)>,
+    in_view: bool,
+    in_shadow_map: bool,
 }
 
 impl ActiveMesh {
@@ -1538,6 +1543,9 @@ impl MeshRenderer {
                 cast_shadow: frame.cast_shadow,
                 model: frame.model,
                 lightmap: lightmap_bind,
+                probe_bounds: frame.probe_bounds,
+                in_view: true,
+                in_shadow_map: true,
             });
         }
         if !uniforms.is_empty() {
@@ -1562,11 +1570,25 @@ impl MeshRenderer {
         self.active = active;
         Ok(())
     }
+    /// Leaves the meshes that are there for probes out of the passes that cannot show them.
+    /// `passes` is only asked for when there are such meshes.
+    pub(crate) fn cull(&mut self, passes: impl FnOnce() -> crate::probe_reach::MainPasses) {
+        if self.active.iter().all(|a| a.probe_bounds.is_none()) {
+            return;
+        }
+        let passes = passes();
+        for active in &mut self.active {
+            if let Some(bounds) = active.probe_bounds {
+                active.in_view = passes.show(bounds);
+                active.in_shadow_map = passes.shadow(bounds);
+            }
+        }
+    }
     /// True if any active visible mesh primitive uses alpha blending (used by SSAO pass splitting
     /// so worlds with zero blended meshes avoid opening a second transparent pass).
     pub fn has_blended(&self, shaders: &crate::shader_gpu::ShaderGpu) -> bool {
         use crate::shader::Alpha;
-        for active in &self.active {
+        for active in self.active.iter().filter(|a| a.in_view) {
             let mesh = &self.meshes[&active.key];
             for (i, m) in mesh.materials.iter().enumerate() {
                 if m.range.is_empty() || axiom_animation::part_set(&active.hidden, i) {
@@ -1610,7 +1632,7 @@ impl MeshRenderer {
             None
         };
         pass.set_bind_group(0, &self.camera, &[camera * crate::render::GLOBALS_STRIDE]);
-        for active in &self.active {
+        for active in self.active.iter().filter(|a| a.in_view) {
             let mesh = &self.meshes[&active.key];
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -1667,7 +1689,7 @@ impl MeshRenderer {
     ) -> (u32, u64) {
         let (mut calls, mut triangles) = (0, 0);
         let mut bound = false;
-        for active in &self.active {
+        for active in self.active.iter().filter(|a| a.in_view) {
             let Some(style) = &active.outline else {
                 continue;
             };
@@ -1705,12 +1727,14 @@ impl MeshRenderer {
     }
     /// Draws the opaque mesh primitives (after any surface material's alpha) into a depth pass
     /// whose `light_vp` is in the globals slot at `camera_offset` (0 = the sun). Masked and
-    /// blended primitives do not cast.
+    /// blended primitives do not cast. `probe`: the pass is for a probe capture, which also shows
+    /// what the frame's own shadow maps leave out.
     pub fn draw_shadow(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         shaders: &crate::shader_gpu::ShaderGpu,
         camera_offset: u32,
+        probe: bool,
     ) -> (u32, u64) {
         let (mut calls, mut triangles) = (0, 0);
         if self.active.is_empty() {
@@ -1719,7 +1743,7 @@ impl MeshRenderer {
         pass.set_pipeline(&self.shadow_pipeline);
         pass.set_bind_group(0, &self.shadow_camera, &[camera_offset]);
         for active in &self.active {
-            if !active.cast_shadow {
+            if !active.cast_shadow || !(probe || active.in_shadow_map) {
                 continue;
             }
             let mesh = &self.meshes[&active.key];

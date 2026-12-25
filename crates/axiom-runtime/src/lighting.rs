@@ -367,6 +367,30 @@ pub(crate) fn shadow_sun(frame: &RenderFrame) -> Option<Vec3> {
     }
 }
 
+/// The matrix of the sun 0 shadow map reaching `extent` around the frame's shadow centre.
+fn sun_map_vp(frame: &RenderFrame, extent: f32, texels: u32) -> Mat4 {
+    let sun = frame
+        .scene_lights
+        .iter()
+        .find(|l| l.light.kind == LightKind::Directional);
+    let toward = sun.map_or_else(
+        || Vec3::from_array(DEFAULT_SUN_TOWARD).normalize(),
+        |l| -l.direction,
+    );
+    match frame.shadow_center {
+        Some(c) => sun_light_vp_at(toward, extent, c, texels),
+        None if sun.is_none() => legacy_light_vp(extent),
+        None => sun_light_vp(toward, extent),
+    }
+}
+
+/// The volume of the sun shadow map for culling, a bit larger than the map; `None` when the sun
+/// casts no shadow. The centre may still move a little until the frame is drawn.
+pub(crate) fn sun_map_for_culling(frame: &RenderFrame) -> Option<Mat4> {
+    shadow_sun(frame)
+        .map(|_| sun_map_vp(frame, frame.settings.shadow_extent + 8.0, SUN_SHADOW_TEXELS))
+}
+
 /// How far from its position a local light can light something.
 pub(crate) fn light_reach(light: &crate::presentation::SceneLight) -> f32 {
     let emitter = light
@@ -391,7 +415,8 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
         .filter(|l| l.light.kind == LightKind::Directional)
         .take(GPU_SUNS)
         .collect();
-    let (sun_count, shadow, light_vp) = if directional.is_empty() {
+    let light_vp = sun_map_vp(frame, extent, texels);
+    let (sun_count, shadow) = if directional.is_empty() {
         let toward = Vec3::from_array(DEFAULT_SUN_TOWARD).normalize();
         let [r, g, b] = DEFAULT_SUN_COLOR;
         suns[0] = GpuSun {
@@ -399,11 +424,7 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
             color: [r, g, b, 1.0],
             specular: [1.0; 4],
         };
-        let vp = match frame.shadow_center {
-            Some(c) => sun_light_vp_at(toward, extent, c, texels),
-            None => legacy_light_vp(extent),
-        };
-        (1, true, vp)
+        (1, true)
     } else {
         for (out, l) in suns.iter_mut().zip(&directional) {
             let toward = -l.direction;
@@ -416,14 +437,7 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
         }
         let shadow = directional[0].light.shadows;
         suns[0].direction_shadow[3] = f32::from(u8::from(shadow));
-        (
-            directional.len(),
-            shadow,
-            match frame.shadow_center {
-                Some(c) => sun_light_vp_at(-directional[0].direction, extent, c, texels),
-                None => sun_light_vp(-directional[0].direction, extent),
-            },
-        )
+        (directional.len(), shadow)
     };
 
     let mut locals = [GpuLocalLight::zeroed(); GPU_LOCAL_LIGHTS];
@@ -1249,6 +1263,42 @@ pub(crate) mod tests {
         );
     }
 
+    /// A probe captures all round: a lamp the camera does not see lights its picture too.
+    #[test]
+    fn a_probe_capture_is_lit_by_lamps_behind_the_camera() {
+        let mut frame = frame();
+        frame.scene_lights.push(light(
+            "lamp",
+            json!({"kind":"point","range":5.0,"shadows":true}),
+            Vec3::new(0.0, 2.0, 60.0),
+            -Vec3::Z,
+        ));
+        let mut packed = Vec::new();
+        for forward in [-Vec3::Z, Vec3::Z] {
+            frame.views = vec![crate::presentation::RenderView {
+                id: "cam".into(),
+                eye: Vec3::ZERO,
+                forward,
+                up: Vec3::Y,
+                camera: axiom_core::Camera::perspective(),
+                instances: vec![],
+            }];
+            let lighting = pack(&frame);
+            packed.push((
+                lighting.local_count,
+                pack_local_lights_for_point(
+                    &frame,
+                    &lighting.local_shadows,
+                    Vec3::new(0.0, 2.0, 58.0),
+                    10.0,
+                ),
+            ));
+        }
+        assert_eq!((packed[0].0, packed[1].0), (0, 1));
+        assert_eq!(packed[0].1 .1, 1);
+        assert_eq!(packed[0].1, packed[1].1);
+    }
+
     /// The real `sun_shadow` against a shadow map that holds one wall across the light: what is
     /// close behind the wall is in its shadow, and the wall itself is lit at any angle.
     #[test]
@@ -1274,7 +1324,8 @@ pub(crate) mod tests {
             include_str!("lighting.wgsl"),
             include_str!("toon.wgsl"),
             include_str!("shadow.wgsl"),
-            "struct Point { p: vec4<f32>, n: vec4<f32> }
+            "fn axiom_local_shadow(l: LocalLight, p: vec3<f32>, n: vec3<f32>) -> f32 { return 1.0; }
+struct Point { p: vec4<f32>, n: vec4<f32> }
 @group(0) @binding(3) var<storage, read_write> points: array<Point, 5>;
 @compute @workgroup_size(1) fn shade() {
     for (var i = 0; i < 5; i = i + 1) {

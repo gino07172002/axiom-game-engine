@@ -25,9 +25,10 @@ pub const LIBRARY: &str = "render.mesh_library";
 pub const COMPONENT: &str = "render.static_mesh";
 pub const SYSTEM: &str = "static_mesh.prepare";
 
-pub const MAX_LIBRARY_MESHES: usize = 128;
+pub const MAX_LIBRARY_MESHES: usize = 512;
 pub const MAX_STATIC_ENTITIES: usize = 2048;
 const MAX_SCENE_STATIC_VERTICES: usize = 2_000_000;
+/// Above this the cache drops what no world uses; what is in use stays, up to a full library.
 const STATIC_CACHE_ENTRIES: usize = 64;
 const STATIC_CACHE_DIR_FILES: usize = 512;
 
@@ -240,7 +241,7 @@ fn load_cached(source: &MeshSource) -> Result<Arc<BakedStaticMesh>> {
         if cache.len() >= STATIC_CACHE_ENTRIES {
             cache.retain(|_, v| Arc::strong_count(v) > 1);
         }
-        if cache.len() < STATIC_CACHE_ENTRIES {
+        if cache.len() < MAX_LIBRARY_MESHES {
             cache.insert(sig, baked.clone());
         }
     }
@@ -366,7 +367,7 @@ pub(crate) fn transform_aabb(m: Mat4, min: Vec3, max: Vec3) -> (Vec3, Vec3) {
     (wmin, wmax)
 }
 
-fn aabb_in_frustum(planes: &[Vec4; 6], min: Vec3, max: Vec3) -> bool {
+pub(crate) fn aabb_in_frustum(planes: &[Vec4; 6], min: Vec3, max: Vec3) -> bool {
     for p in planes {
         let px = if p.x >= 0.0 { max.x } else { min.x };
         let py = if p.y >= 0.0 { max.y } else { min.y };
@@ -395,31 +396,30 @@ impl RuntimeSystem for StaticMeshSystem {
         // culling since actual swapchain aspect may be wider than 16:9; never cull visible edges.
         let view_frustums: Vec<[Vec4; 6]> =
             frame.views.iter().map(|v| frustum_planes(v, 3.6)).collect();
-        let shadow_center = frame.shadow_center.unwrap_or(Vec3::ZERO);
-        let shadow_r = frame.settings.shadow_extent + 8.0;
+        let sun_map = crate::lighting::sun_map_for_culling(frame);
         let casting = crate::probe_reach::Casting::of(frame);
         for entry in &self.entries {
             if !state.compiled.enabled[entry.slot] {
                 continue;
             }
             let model = matrices[entry.slot];
+            let mut probe_bounds = None;
             if !view_frustums.is_empty() {
                 let (wmin, wmax) =
                     transform_aabb(model, entry.baked.local_min, entry.baked.local_max);
                 let in_view = view_frustums
                     .iter()
                     .any(|planes| aabb_in_frustum(planes, wmin, wmax));
-                let in_shadow = entry.cast_shadow
-                    && wmax.x >= shadow_center.x - shadow_r
-                    && wmin.x <= shadow_center.x + shadow_r
-                    && wmax.z >= shadow_center.z - shadow_r
-                    && wmin.z <= shadow_center.z + shadow_r;
+                let in_shadow = entry.cast_shadow && casting.maps(sun_map, (wmin, wmax));
                 let in_probe = frame.probes.iter().any(|sp| {
                     crate::probe_reach::Reach::of(sp)
                         .is_some_and(|reach| reach.needs((wmin, wmax), entry.cast_shadow, &casting))
                 });
-                if !in_view && !in_shadow && !in_probe {
-                    continue;
+                if !in_view && !in_shadow {
+                    if !in_probe {
+                        continue;
+                    }
+                    probe_bounds = Some((wmin, wmax));
                 }
             }
             let e = &state.compiled.entities[entry.slot];
@@ -437,6 +437,7 @@ impl RuntimeSystem for StaticMeshSystem {
                 cast_shadow: entry.cast_shadow,
                 static_geometry: true,
                 lightmap: entry.lightmap.clone(),
+                probe_bounds,
             });
         }
     }
@@ -554,7 +555,7 @@ pub fn register(r: &mut RuntimeRegistry) {
         LIBRARY,
         "render",
         json!({
-            "meshes": "id -> {path: relative .glb/.gltf path, external?: bool, options?: ImportOptions}; up to 128 static meshes",
+            "meshes": "id -> {path: relative .glb/.gltf path, external?: bool, options?: ImportOptions}; up to 512 static meshes",
             "note": "First-class unskinned GLB/glTF asset library; does not share animation.player quota and supports full mesh/material hot reload"
         }),
         |v| serde_json::from_value::<MeshLibrary>(v.clone())?.validate(),

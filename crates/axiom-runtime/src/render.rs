@@ -1460,6 +1460,8 @@ impl Renderer {
                 &strict_images.atlases,
                 &mut |path| ibl.request_atlas(path),
             )?;
+            self.meshes
+                .cull(|| crate::probe_reach::MainPasses::of(snapshot, views, &lighting));
             if strict {
                 if let Some((reason, entity, lightmap)) = self.meshes.lightmap_unready() {
                     let error = self
@@ -1597,7 +1599,7 @@ impl Renderer {
                 if lighting.authored {
                     let (calls, triangles) =
                         self.meshes
-                            .draw_shadow(&mut pass, &self.shaders, camera_offset);
+                            .draw_shadow(&mut pass, &self.shaders, camera_offset, false);
                     stats.add(calls, triangles);
                 }
             };
@@ -1619,7 +1621,8 @@ impl Renderer {
                     pass.set_vertex_buffer(0, self.vertices.slice(..));
                     pass.set_vertex_buffer(1, self.instances.slice(..));
                     cast_cubes(pass, &mut stats);
-                    let (calls, triangles) = self.meshes.draw_shadow(pass, &self.shaders, offset);
+                    let (calls, triangles) =
+                        self.meshes.draw_shadow(pass, &self.shaders, offset, false);
                     stats.add(calls, triangles);
                 },
             );
@@ -1674,7 +1677,8 @@ impl Renderer {
                     }
                 }
                 if authored_lighting {
-                    meshes_ref.draw_shadow(&mut spass, shaders_ref, cam_offset);
+                    // Offset 0 is the frame's own shadow map again.
+                    meshes_ref.draw_shadow(&mut spass, shaders_ref, cam_offset, cam_offset != 0);
                 }
             };
             let blended_meshes = meshes_ref.blended_capture_items(shaders_ref);

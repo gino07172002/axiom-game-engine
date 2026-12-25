@@ -342,6 +342,10 @@ pub struct MeshFrame {
     pub static_geometry: bool,
     /// `render.lightmap` of the entity (static and procedural meshes only).
     pub lightmap: Option<std::sync::Arc<crate::lightmap::MeshLightmap>>,
+    /// World-space `(min, max)` of a mesh that is here for reflection probes only: the renderer
+    /// leaves it out of the camera and shadow passes these bounds do not touch. `None`: it is
+    /// drawn in all of them.
+    pub probe_bounds: Option<(Vec3, Vec3)>,
 }
 
 impl MeshFrame {

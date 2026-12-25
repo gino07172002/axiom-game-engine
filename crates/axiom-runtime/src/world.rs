@@ -4004,6 +4004,20 @@ impl WorldRuntime {
             probe_bake_epoch: self.probe_bake_epoch,
         }
     }
+    /// What the sun shadow map is centred on (`None`: the world origin).
+    fn shadow_center(&self, frame: &RenderFrame) -> Option<Vec3> {
+        if let Some(ov) = &self.camera_override {
+            return Some(ov.target);
+        }
+        if !frame.settings.shadow_follow_camera {
+            return None;
+        }
+        let contexts = self.state.contexts.as_ref();
+        let drawn = |v: &&RenderView| contexts.is_none_or(|c| c.camera(&v.id));
+        let v = frame.views.iter().find(drawn)?;
+        let look_dist = (frame.settings.shadow_extent * 0.4).min(12.0);
+        Some(v.eye + v.forward * look_dist)
+    }
     pub fn render_frame(&self) -> RenderFrame {
         let matrices = self.state.matrices();
         let settings = self.effective_settings();
@@ -4192,6 +4206,9 @@ impl WorldRuntime {
                 }
             }
         }
+        // Systems cull by the shadow centre; the views can still change until they are done.
+        let shadow_center = self.shadow_center(&frame);
+        frame.shadow_center = shadow_center;
         for (_, s) in &self.systems {
             s.extract(&self.state, &mut frame);
         }
@@ -4224,11 +4241,9 @@ impl WorldRuntime {
                 instances: vec![],
             }];
             frame.shadow_center = Some(ov.target);
-        } else if frame.shadow_center.is_none() && frame.settings.shadow_follow_camera {
-            if let Some(v) = frame.views.first() {
-                let look_dist = (frame.settings.shadow_extent * 0.4).min(12.0);
-                frame.shadow_center = Some(v.eye + v.forward * look_dist);
-            }
+        } else if frame.shadow_center == shadow_center {
+            // No system chose another one.
+            frame.shadow_center = self.shadow_center(&frame);
         }
         if self.debug_overlay.camera_trail && self.camera_trail.len() >= 2 {
             let mut iter = self.camera_trail.iter();

@@ -8,11 +8,11 @@
 //!
 //! Like the culling, this goes by the bounds of a mesh as authored: a `vertex_offset` hook that
 //! moves something from outside into the volume is not seen.
-use crate::presentation::{MeshFrame, RenderFrame, SceneLight, SceneProbe};
+use crate::presentation::{MeshFrame, RenderFrame, RenderView, SceneLight, SceneProbe};
 use axiom_core::{
     LightKind, ProbeRefresh, ReflectionProbeSource, MAX_POINT_SHADOWS, MAX_SPOT_SHADOWS,
 };
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -78,7 +78,10 @@ impl Casting {
         Self::with_plan(frame, &crate::shadow_local::plan(&frame.scene_lights))
     }
 
-    fn with_plan(frame: &RenderFrame, plan: &crate::shadow_local::LocalShadowPlan) -> Self {
+    pub(crate) fn with_plan(
+        frame: &RenderFrame,
+        plan: &crate::shadow_local::LocalShadowPlan,
+    ) -> Self {
         let mut lamps = [None; MAX_SPOT_SHADOWS + MAX_POINT_SHADOWS];
         let chosen = plan.spot.iter().chain(&plan.point);
         for (lamp, index) in lamps.iter_mut().zip(chosen) {
@@ -93,6 +96,24 @@ impl Casting {
         }
     }
 
+    /// Whether `item` can be in the shadow map of a spot or point light.
+    fn lamp_reaches(&self, item: Bounds) -> bool {
+        self.lamps.iter().flatten().any(|(position, range)| {
+            let reach = Vec3::splat(*range);
+            overlaps(item, (*position - reach, *position + reach))
+        })
+    }
+
+    /// Whether `item` can be in the shadow map of the sun (`sun_map` is its matrix, when there
+    /// is one) or of a local light: beside the first, no shadow of it falls into the map.
+    pub(crate) fn maps(&self, sun_map: Option<Mat4>, item: Bounds) -> bool {
+        let in_sun_map = sun_map.is_some_and(|map| {
+            let (min, max) = crate::static_mesh::transform_aabb(map, item.0, item.1);
+            min.x <= 1.0 && max.x >= -1.0 && min.y <= 1.0 && max.y >= -1.0
+        });
+        in_sun_map || self.lamp_reaches(item)
+    }
+
     /// Whether a shadow of the box `item` can fall on the box `onto`.
     fn shades(&self, item: Bounds, onto: Bounds) -> bool {
         self.sun
@@ -102,6 +123,47 @@ impl Casting {
                 .iter()
                 .flatten()
                 .any(|(position, range)| lamp_shadow_falls_on(*position, *range, item, onto))
+    }
+}
+
+/// What the passes of a frame that are not probe captures can show.
+pub(crate) struct MainPasses {
+    views: [Option<[Vec4; 6]>; axiom_core::MAX_CAMERAS],
+    /// The matrix of the sun shadow map, when there is one.
+    sun_map: Option<Mat4>,
+    casting: Casting,
+}
+
+impl MainPasses {
+    /// `views` are those the renderer draws: they can differ from `frame.views`, by which the
+    /// static meshes were culled.
+    pub(crate) fn of(
+        frame: &RenderFrame,
+        views: &[RenderView],
+        lighting: &crate::lighting::PackedLighting,
+    ) -> Self {
+        let mut planes = [None; axiom_core::MAX_CAMERAS];
+        for (out, view) in planes.iter_mut().zip(views) {
+            *out = Some(crate::static_mesh::frustum_planes(view, 3.6));
+        }
+        Self {
+            views: planes,
+            sun_map: lighting.shadow.then_some(lighting.light_vp),
+            casting: Casting::with_plan(frame, &lighting.local_shadows),
+        }
+    }
+
+    /// Whether a camera can see `item`.
+    pub(crate) fn show(&self, item: Bounds) -> bool {
+        self.views
+            .iter()
+            .flatten()
+            .any(|planes| crate::static_mesh::aabb_in_frustum(planes, item.0, item.1))
+    }
+
+    /// Whether `item` can be in the shadow map of the sun or of a local light.
+    pub(crate) fn shadow(&self, item: Bounds) -> bool {
+        self.casting.maps(self.sun_map, item)
     }
 }
 
@@ -376,6 +438,7 @@ mod tests {
     use crate::presentation::Instance;
     use axiom_core::{Entity, World};
     use serde_json::json;
+    use std::collections::BTreeSet;
 
     fn probe(position: Vec3, far: f32) -> SceneProbe {
         SceneProbe {
@@ -550,6 +613,91 @@ mod tests {
         assert_eq!((before[2], after[2]), (0, 0));
     }
 
+    /// The renderer's cameras can differ from those the meshes were culled by (`camera.override`,
+    /// the editor's Scene view): it goes by its own.
+    #[test]
+    fn a_mesh_kept_for_a_probe_is_drawn_when_another_camera_sees_it() {
+        let mut frame = frame([6.0, 0.9, 0.0]);
+        frame.scene_lights.clear();
+        frame.settings.shadow_extent = 10.0;
+        let view = |forward: Vec3| RenderView {
+            id: "camera".into(),
+            eye: Vec3::new(0.0, 1.0, 0.0),
+            forward,
+            up: Vec3::Y,
+            camera: axiom_core::Camera::perspective(),
+            instances: vec![],
+        };
+        let lighting = crate::lighting::pack(&frame);
+        let behind = (Vec3::new(-1.0, 0.0, 49.0), Vec3::new(1.0, 2.0, 51.0));
+        let away = MainPasses::of(&frame, &[view(-Vec3::Z)], &lighting);
+        assert!(!away.show(behind) && !away.shadow(behind));
+        let both = MainPasses::of(&frame, &[view(-Vec3::Z), view(Vec3::Z)], &lighting);
+        assert!(both.show(behind));
+        // Far out, but on the way of the sun light to the shadow map.
+        let toward = crate::lighting::shadow_sun(&frame).unwrap();
+        let up = toward * 60.0;
+        assert!(away.shadow((up - Vec3::ONE, up + Vec3::ONE)));
+    }
+
+    /// The shadow map follows the camera: what throws a shadow into it from behind the camera is
+    /// kept there and not round the world origin.
+    #[test]
+    fn meshes_out_of_view_cast_into_the_shadow_map_that_follows_the_camera() {
+        let glb = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../content/animation/rigify.glb");
+        let mut world = World::empty("test");
+        for capability in ["render", "camera"] {
+            world.capabilities.insert(capability.into(), 1);
+        }
+        world.systems.push(crate::static_mesh::SYSTEM.into());
+        world.resources.insert(
+            crate::static_mesh::LIBRARY.into(),
+            json!({"meshes": {"prop": {"path": glb}}}),
+        );
+        world.resources.insert(
+            "render.settings".into(),
+            json!({"accent": [1.0, 1.0, 1.0], "shadow_extent": 13.0, "shadow_follow_camera": true}),
+        );
+        let mut entity = |id: &str, components: serde_json::Value| {
+            let mut e = Entity::new(id);
+            e.components = serde_json::from_value(components).unwrap();
+            world.entities.push(e);
+        };
+        let at = |x: f32, y: f32, z: f32| json!({"position": [x, y, z]});
+        // Looks along -z from x = 200; the sun stands behind it, 9 degrees high.
+        entity(
+            "camera",
+            json!({"core.transform": at(200.0, 1.6, 0.0),
+                "render.camera": axiom_core::Camera::perspective()}),
+        );
+        let low = glam::Quat::from_rotation_x(-9.0_f32.to_radians());
+        entity(
+            "sun",
+            json!({"core.transform": {"position": [0.0, 0.0, 0.0], "rotation": low.to_array()},
+                "render.light": {"kind": "directional", "color": [1.0, 1.0, 1.0],
+                    "intensity": 1.0, "shadows": true}}),
+        );
+        let rise = 9.0_f32.to_radians().tan();
+        for (id, x, y, z) in [
+            ("behind", 200.0, 0.0, 6.0),
+            ("far_up_the_light", 200.0, 60.0 * rise, 60.0),
+            ("beside", 240.0, 0.0, 6.0),
+            ("origin", 0.0, 0.0, 6.0),
+        ] {
+            entity(
+                id,
+                json!({"core.transform": at(x, y, z), "render.static_mesh": {"mesh": "prop"}}),
+            );
+        }
+        let registry = crate::installed_registry();
+        let rt = crate::world::WorldRuntime::new(&world, 1, registry).unwrap();
+        let frame = rt.render_frame();
+        let ids: Vec<&str> = frame.meshes.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["behind", "far_up_the_light"]);
+        assert!(frame.meshes.iter().all(|m| m.probe_bounds.is_none()));
+    }
+
     /// The bug this module exists for: static meshes are culled by the camera, and the sun
     /// shadow follows it, so a camera walk changed the signature in every frame.
     #[test]
@@ -600,8 +748,9 @@ mod tests {
                 "range": 60.0, "shadows": true}),
         );
         entity("between", [25.0, 0.0, 25.0], "render.static_mesh", mesh);
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         let mut centers = Vec::new();
+        let mut probe_only = BTreeSet::new();
         let mut plans = Vec::new();
         for step in 0..16 {
             let turn = glam::Quat::from_rotation_y(step as f32 * 0.7);
@@ -620,6 +769,16 @@ mod tests {
             let rt = crate::world::WorldRuntime::new(&world, 1, registry).unwrap();
             let frame = rt.render_frame();
             centers.push(frame.shadow_center.unwrap());
+            // What only the probe needs is in no other pass.
+            let lighting = crate::lighting::pack(&frame);
+            let passes = MainPasses::of(&frame, &frame.views, &lighting);
+            for m in &frame.meshes {
+                if let Some(item) = m.probe_bounds {
+                    let drawn = passes.show(item) || passes.shadow(item);
+                    assert!(!drawn, "{} at step {step}", m.id);
+                    probe_only.insert(m.id.clone());
+                }
+            }
             let ids: Vec<String> = frame.meshes.iter().map(|m| m.id.clone()).collect();
             for kept in ["near", "high", "between"] {
                 assert!(ids.contains(&kept.into()), "{kept}: {ids:?}");
@@ -629,6 +788,9 @@ mod tests {
             let content = signatures(&frame, &frame.probes, &|_| None);
             plans.push((common, content));
         }
+        // Where the camera is far away nothing but the probe needs "high". The other two are in
+        // the shadow map of the lamp in every frame.
+        assert_eq!(probe_only, BTreeSet::from(["high".to_string()]));
         assert!(seen.len() > 2, "the camera must cull something: {seen:?}");
         assert!(centers.windows(2).all(|pair| pair[0] != pair[1]));
         assert!(plans.iter().all(|plan| *plan == plans[0]), "{plans:?}");
@@ -661,6 +823,7 @@ mod tests {
             cast_shadow: true,
             static_geometry: true,
             lightmap: None,
+            probe_bounds: None,
         };
         // Freed buffers are allocated again at the same addresses.
         for i in 0..200 {
