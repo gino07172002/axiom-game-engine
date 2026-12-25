@@ -431,6 +431,25 @@ fn apply_renames_only_the_asset_it_was_shown_for() {
 }
 
 #[test]
+fn a_press_cancelled_off_the_list_starts_no_drag() {
+    for resized in [false, true] {
+        let mut h = Harness::with(town(), "window.assets");
+        h.alone("assets");
+        // The first tile begins where the grid does.
+        let tile = h.editor.rects["asset:model:axiom-long"];
+        let at = pos2(tile.left() + 1.0, tile.center().y);
+        let out = at - vec2(3.0, 0.0);
+        h.press(at, true);
+        h.run(vec![Event::PointerMoved(out)]);
+        if resized {
+            h.screen.y -= 40.0;
+        }
+        h.run(vec![Event::PointerMoved(at + vec2(40.0, 0.0))]);
+        assert_eq!(egui::DragAndDrop::has_any_payload(&h.ctx), !resized);
+    }
+}
+
+#[test]
 fn a_drag_that_begins_as_the_panel_loses_its_room_is_none() {
     for low in [false, true] {
         let mut h = Harness::with(town(), "window.assets");

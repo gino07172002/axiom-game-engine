@@ -388,8 +388,10 @@ impl WidgetPaintProvider for GridWidget {
             }
             "pointermove" => {
                 let far = |[px, py]: [f32; 2]| (x - px).hypot(y - py) > DRAG;
+                // A press can be cancelled while the pointer is not on the widget: it is not told.
+                let held = ctx.pressed;
                 let left = |(_, b, from): &mut (u64, PointerButton, [f32; 2])| {
-                    *b == PointerButton::Left && far(*from)
+                    held && *b == PointerButton::Left && far(*from)
                 };
                 if let Some((id, ..)) = grid.pressed.take_if(left) {
                     grid.hits.push(Hit::Drag(id));

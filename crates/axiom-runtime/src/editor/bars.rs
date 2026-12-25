@@ -800,7 +800,7 @@ impl Bars {
         if left {
             self.live = true;
             self.refresh_menus(editor);
-            if self.undrawn && self.open == Some(PANEL) {
+            if self.undrawn && self.on(x, y, |id| id.strip_suffix("_menu") == Some(PANEL)) {
                 // It was aimed at an entry that can be somewhere else now.
                 return Ok(route);
             }
@@ -815,8 +815,12 @@ impl Bars {
 
     /// A point (window pixels) is on the menu row or on one of its drop-downs.
     fn on_menu(&self, x: f32, y: f32) -> bool {
+        self.on(x, y, |id| id == "menu")
+    }
+
+    fn on(&self, x: f32, y: f32, what: impl FnOnce(&str) -> bool) -> bool {
         let hit = (self.session).hit_test(1, x / self.scale, y / self.scale);
-        hit.is_some_and(|hit| hit.author_id == "menu")
+        hit.is_some_and(|hit| what(&hit.author_id))
     }
 
     fn leave_keys(&mut self) {

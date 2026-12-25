@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-25 — Claude (Opus 5.6) — Codex round 28 fixes (branch `engine-separation`, local only, never pushed)
+
+**Done:** round 28 (0 P0, 3 P1): 2 fixed (one of them came from the round 27 fix), 1 declined with its reason in PLAN.
+
+**Verification (debug):** this commit: `axiom-runtime` lib tests 760 passed / 0 failed / 8 ignored in one process, fmt and clippy of `axiom-runtime` pass, 3 mutations all caught. `277fbb8`: its full gate and smoke run now: next entry. In an earlier run of the suite, with the gate running beside it, `the_thumbnails_are_drawn` failed once with the whole panel missing from the picture (the known failure under load, see the entry of round 24); it passed in 8 runs of its group and in the whole suite after that.
+
+**Not verified:** a live window (real mouse, keyboard, input method); performance of the new panels; the long smokes since `37f52c4`.
+
+**Next:** Codex round 29 on `277fbb8..HEAD`. Then wait for an Axiom UI with G-90 fixed.
+
 ## 2026-12-25 — Claude (Opus 5.6) — Codex round 27 fixes (branch `engine-separation`, local only, never pushed)
 
 **Done:** round 27 (1 P0, 4 P1, 1 P2): all fixed, list in PLAN. The P0 came from the round 26 fix (`4c1f78b`): laying a panel out at its new size before its input let a press on a localization key become a click on Delete. Now a panel whose size changed cancels what is held. Do not lay out between a press and its release: rows are read with the columns of the last layout.

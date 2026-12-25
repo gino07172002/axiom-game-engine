@@ -739,7 +739,7 @@ fn a_menu_whose_entries_moved_under_a_held_button_gives_none() {
     );
     // Nor one that could not be used when it was pressed.
     h.editor.selected = None;
-    h.editor.panel_menu = Some(super::panel::PanelMenu {
+    let menu = || super::panel::PanelMenu {
         panel: "options",
         id: "test",
         at: Pos2::new(400.0, 300.0),
@@ -750,10 +750,22 @@ fn a_menu_whose_entries_moved_under_a_held_button_gives_none() {
                 ..super::panel::PanelItem::new("Only entry", run)
             }]
         }),
-    });
+    };
+    h.editor.panel_menu = Some(menu());
     assert!(d.open_panel_menu(&mut h.editor));
     let at = d.entry("Only entry").unwrap();
     runs.clear();
+    // A button of the bars is used all the same.
+    let build = d.place("preferences");
+    h.editor.selected = Some("stage/crate".into());
+    for down in [true, false] {
+        (d.bars.button(left, down, build, &h.editor, &mut runs)).unwrap();
+    }
+    assert_eq!((runs.len(), d.bars.has_panel_menu()), (1, false));
+    runs.clear();
+    h.editor.selected = None;
+    h.editor.panel_menu = Some(menu());
+    assert!(d.open_panel_menu(&mut h.editor));
     for given in [0, 1] {
         d.bars.moved(at[0], at[1]).unwrap();
         (d.bars.button(left, true, at, &h.editor, &mut runs)).unwrap();
