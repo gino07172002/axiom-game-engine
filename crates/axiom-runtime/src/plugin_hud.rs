@@ -456,7 +456,7 @@ impl PluginHuds {
                         fonts,
                         gameplay: state.gameplay.as_ref(),
                         pointer: (self.area_hover.as_deref() == Some(system))
-                            .then(|| [px / self.scale, py / self.scale]),
+                            .then_some([px / self.scale, py / self.scale]),
                     },
                 );
             }

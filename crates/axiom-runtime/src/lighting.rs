@@ -1010,8 +1010,8 @@ mod tests {
         let p = pack(&f);
         assert_eq!(p.local_count, 32);
         assert_eq!(p.dropped, 8);
-        for i in 0..20 {
-            assert_eq!(p.locals[i].position_range, [i as f32, 5.0, 0.0, 5.0]);
+        for (i, local) in p.locals[..20].iter().enumerate() {
+            assert_eq!(local.position_range, [i as f32, 5.0, 0.0, 5.0]);
         }
         for i in 0..12 {
             assert_eq!(p.locals[20 + i].position_range, [i as f32, 1.0, 0.0, 2.0]);

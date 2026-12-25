@@ -3088,8 +3088,8 @@ impl IblGpu {
         }
 
         // Clear cached ownership for now-unused probe slots.
-        for slot in plan.probes.len()..MAX_PROBES {
-            self.slot_state[slot] = None;
+        for slot in &mut self.slot_state[plan.probes.len().min(MAX_PROBES)..MAX_PROBES] {
+            *slot = None;
         }
 
         self.last_active_probes = ready_probe_count;
