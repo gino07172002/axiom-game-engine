@@ -79,6 +79,10 @@ pub(crate) struct Bars {
     /// What the entries of the menu row and of the open drop-down do, by their number.
     menu: Entries,
     popup: Entries,
+    /// What `popup` had before.
+    before: Entries,
+    /// The menu of a panel has other entries than the picture shows.
+    undrawn: bool,
     open: Option<&'static str>,
     /// The drop-down the press under way closed: its own button does not open it again.
     closing: Option<&'static str>,
@@ -100,7 +104,7 @@ pub(crate) struct Bars {
     failure: Option<anyhow::Error>,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Entries {
     items: Vec<TypedValue>,
     runs: Vec<BarRun>,
@@ -614,6 +618,8 @@ impl Bars {
             drawn: false,
             menu: Entries::default(),
             popup: Entries::default(),
+            before: Entries::default(),
+            undrawn: false,
             open: None,
             closing: None,
             panel_menu: None,
@@ -667,8 +673,7 @@ impl Bars {
         Ok(())
     }
 
-    /// `true`: the menu of a panel has other entries than before.
-    fn refresh_menus(&mut self, editor: &Editor) -> bool {
+    fn refresh_menus(&mut self, editor: &Editor) {
         let mut set = |name: String, entries: &Entries| {
             let items = TypedValue::List(entries.items.clone());
             if self.session.state(&name) != Some(&items) {
@@ -680,7 +685,7 @@ impl Bars {
         let mut moved = false;
         if let Some(name) = self.open {
             if let (PANEL, Some(menu)) = (name, &self.panel_menu) {
-                let before = std::mem::take(&mut self.popup.runs);
+                std::mem::swap(&mut self.popup, &mut self.before);
                 self.popup.clear();
                 let mut items = (menu.items)(editor).into_iter().peekable();
                 while let Some(item) = items.next() {
@@ -698,7 +703,7 @@ impl Bars {
                     }
                     self.popup.items.push(submenu(name, entries));
                 }
-                moved = before != self.popup.runs;
+                moved = self.before != self.popup;
             } else {
                 popup_entries(editor, name, &mut self.popup);
             }
@@ -708,7 +713,7 @@ impl Bars {
         if moved && self.held[0].is_some() {
             self.session.cancel_pointer_on_surface(1);
         }
-        moved
+        self.undrawn |= moved;
     }
 
     /// The space between the bars (logical pixels: x, y, width, height).
@@ -794,8 +799,9 @@ impl Bars {
         self.held[slot] = Some(route);
         if left {
             self.live = true;
-            if self.refresh_menus(editor) {
-                // It was aimed at an entry that is somewhere else now.
+            self.refresh_menus(editor);
+            if self.undrawn && self.open == Some(PANEL) {
+                // It was aimed at an entry that can be somewhere else now.
                 return Ok(route);
             }
             self.send("pointerdown", x, y)?;
@@ -1081,6 +1087,7 @@ impl Bars {
         )?;
         queue.submit([encoder.finish()]);
         self.drawn = true;
+        self.undrawn = false;
         Ok(stats.draw_calls)
     }
 }
@@ -1125,6 +1132,7 @@ pub(super) mod drive {
             self.bars.last_live = None;
             self.bars.prepare(editor, self.size).unwrap();
             self.bars.drawn = true;
+            self.bars.undrawn = false;
         }
         /// The window points of a text drawn now.
         fn texts(&mut self, label: &str) -> Vec<[f32; 2]> {
@@ -1208,8 +1216,8 @@ pub(super) mod drive {
         /// As the window tells the editor before each frame.
         pub(in crate::editor) fn menu_open(&mut self, editor: &mut Editor) -> bool {
             self.frame(editor);
-            editor.menu_open = self.bars.has_panel_menu();
-            editor.menu_open
+            editor.set_menu_open(self.bars.has_panel_menu());
+            self.bars.has_panel_menu()
         }
         /// The checked entries of the menu a panel opened.
         pub(in crate::editor) fn checked(&self) -> Vec<String> {

@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-25 — Claude (Opus 5.6) — Codex round 27 fixes (branch `engine-separation`, local only, never pushed)
+
+**Done:** round 27 (1 P0, 4 P1, 1 P2): all fixed, list in PLAN. The P0 came from the round 26 fix (`4c1f78b`): laying a panel out at its new size before its input let a press on a localization key become a click on Delete. Now a panel whose size changed cancels what is held. Do not lay out between a press and its release: rows are read with the columns of the last layout.
+
+**Verification (debug):** the round 27 fixes: `axiom-runtime` lib tests 759 passed / 0 failed / 8 ignored in one process, fmt and clippy of `axiom-runtime` pass, 7 mutations all caught; after that run one test was rewritten (it did not repeat the P0; now it fails with the round 26 code) and run with the localization and panel tests, 64 passed. `54269e6`: 1695 passed / 0 failed / 9 ignored, fmt, clippy, B1-B3, fixture exit 0, `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261225-081212-978`). The full gate and smoke of this commit: next entry. `4c1f78b` gets none of its own.
+
+**Not verified:** a live window (real mouse, keyboard, input method); performance of the new panels; the long smokes since `37f52c4`.
+
+**Next:** Codex round 28 on `4c1f78b..HEAD`. Then wait for an Axiom UI with G-90 fixed.
+
 ## 2026-12-25 — Claude (Opus 5.6) — Codex round 26 fixes (branch `engine-separation`, local only, never pushed)
 
 **Done:** round 26 (0 P0, 6 P1, 1 P2): all 6 P1 fixed (4 wrong behaviours in narrow moments, 2 gaps in tests), the P2 in the backlog; list in PLAN. The self-review added one case: entries of a menu that changed just before the press.

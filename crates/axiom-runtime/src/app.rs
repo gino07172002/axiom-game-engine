@@ -1167,7 +1167,7 @@ impl App {
             bars.open_panel_menu(menu, editor);
         }
         bars.check_panel_menu(|panel| editor.panels.shows(panel, &self.ctx));
-        editor.menu_open = bars.has_panel_menu();
+        editor.set_menu_open(bars.has_panel_menu());
         match ready {
             Ok(()) => {
                 let [x, y, w, h] = bars.middle();

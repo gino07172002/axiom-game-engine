@@ -348,6 +348,36 @@ fn a_narrow_tab_still_shows_a_locale() {
 }
 
 #[test]
+fn a_key_pressed_before_the_tab_changed_its_width_is_not_deleted() {
+    let mut h = open(20, &["en", "de", "zh-TW"]);
+    let sized = |h: &mut Harness, width| {
+        h.screen.x = width;
+        h.frame();
+        h.frame();
+        h.at("loc:remove_key:0key003")
+    };
+    // The row is at one height in both: the bar over it has as many lines.
+    let [wide, narrow] = [380.0, 340.0];
+    let at = sized(&mut h, narrow);
+    let bin = sized(&mut h, wide);
+    assert!(bin.y == at.y && bin.x > at.x + 30.0, "{bin:?} {at:?}");
+    // The key is there in a wide tab.
+    assert!(click_at(&mut h, at).is_empty());
+    h.press(at, true);
+    h.screen.x = narrow;
+    let mut actions = h.run(vec![Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    actions.extend(h.run(vec![]));
+    actions.extend(h.run(vec![]));
+    assert!(actions.is_empty());
+    assert_eq!(click_at(&mut h, at).len(), 1);
+}
+
+#[test]
 fn what_is_pasted_right_after_the_click_on_a_cell_goes_into_it() {
     let mut h = open(20, &["en", "zh-TW"]);
     let mut events = click_events(h.at("loc:cell:en:0key003"));

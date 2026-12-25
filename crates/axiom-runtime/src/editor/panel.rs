@@ -708,12 +708,9 @@ impl Panel {
             response.surrender_focus();
         }
         (self.layer, self.id) = (response.layer_id, response.id);
-        // What came with a new size is for what can be seen in it.
-        if self.laid != [0.0; 2] && self.laid != self.room() {
-            self.stale = true;
-            let room = self.place.width() >= 1.0 && self.place.height() >= 1.0;
-            // `end` tells whether it stays so.
-            self.blank |= !room || !self.lay_out()?;
+        // Its parts are about to be elsewhere, or gone: what was pressed or dragged ends.
+        if self.holds() && self.laid != self.room() {
+            self.release();
         }
         self.input(ui, &response)
     }

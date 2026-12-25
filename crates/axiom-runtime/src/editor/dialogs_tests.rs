@@ -584,6 +584,10 @@ fn enter_on_a_control_or_in_a_menu_creates_nothing() {
     assert!(d.open_panel_menu(&mut h.editor) && d.menu_open(&mut h.editor));
     d.click_at(&h.editor, [5.0, 700.0]);
     assert!(!d.menu_open(&mut h.editor));
+    // Enter came before that press.
+    h.key(Key::Enter, NONE);
+    assert!(h.editor.options.is_some());
+    d.menu_open(&mut h.editor);
     // A menu egui still has.
     h.ctx.memory_mut(|m| m.open_popup("snap".into()));
     h.key(Key::Enter, NONE);
@@ -654,7 +658,9 @@ fn what_was_just_picked_is_created_and_what_is_gone_is_not_offered() {
     click(&mut h, at);
     let mut d = Driver::new(&h.editor);
     assert!(d.open_panel_menu(&mut h.editor));
+    assert!(d.menu_open(&mut h.editor));
     d.pick_early(&mut h.editor, "dynamic");
+    assert!(!d.menu_open(&mut h.editor));
     // Enter can have come before the pick.
     let enter = Event::Key {
         key: Key::Enter,
@@ -709,9 +715,8 @@ fn a_menu_whose_entries_moved_under_a_held_button_gives_none() {
     // Gone before the press, or while it is held.
     clips(&mut h, &["bell", "whistle"]);
     d.bars.moved(horn[0], horn[1]).unwrap();
-    for down in [true, false] {
+    for down in [true, false, true, false] {
         (d.bars.button(left, down, horn, &h.editor, &mut runs)).unwrap();
-        d.frame(&h.editor);
     }
     assert_eq!(runs, []);
     clips(&mut h, &["bell", "horn", "whistle"]);
@@ -732,6 +737,32 @@ fn a_menu_whose_entries_moved_under_a_held_button_gives_none() {
         runs,
         [super::bars::BarRun::Pick("options_0", "whistle".into())]
     );
+    // Nor one that could not be used when it was pressed.
+    h.editor.selected = None;
+    h.editor.panel_menu = Some(super::panel::PanelMenu {
+        panel: "options",
+        id: "test",
+        at: Pos2::new(400.0, 300.0),
+        items: Box::new(|editor| {
+            let run = super::bars::BarRun::Pick("test", "it".into());
+            vec![super::panel::PanelItem {
+                disabled: editor.selected.is_none(),
+                ..super::panel::PanelItem::new("Only entry", run)
+            }]
+        }),
+    });
+    assert!(d.open_panel_menu(&mut h.editor));
+    let at = d.entry("Only entry").unwrap();
+    runs.clear();
+    for given in [0, 1] {
+        d.bars.moved(at[0], at[1]).unwrap();
+        (d.bars.button(left, true, at, &h.editor, &mut runs)).unwrap();
+        h.editor.selected = Some("stage/crate".into());
+        d.frame(&h.editor);
+        (d.bars.button(left, false, at, &h.editor, &mut runs)).unwrap();
+        d.frame(&h.editor);
+        assert_eq!(runs.len(), given);
+    }
 }
 
 #[test]

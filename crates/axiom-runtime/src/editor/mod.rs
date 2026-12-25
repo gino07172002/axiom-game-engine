@@ -599,8 +599,9 @@ pub(crate) struct Editor {
     pub(crate) panel_menu: Option<panel::PanelMenu>,
     /// The panel that opened a menu last.
     menu_of: Option<&'static str>,
-    /// It is open (host-supplied).
+    /// It is open, or was at the last frame: a key that came since was for it (host-supplied).
     pub(crate) menu_open: bool,
+    menu_was_open: bool,
     panel_pick: Option<(&'static str, String)>,
     /// This process's video memory on the render adapter (host-supplied, every 2 s).
     pub(crate) vram: Option<crate::vram::VramReading>,
@@ -818,6 +819,7 @@ impl Editor {
             panel_menu: None,
             menu_of: None,
             menu_open: false,
+            menu_was_open: false,
             panel_pick: None,
             vram: None,
             bridge_activity: (0, None),
@@ -913,6 +915,11 @@ impl Editor {
 
     /// Runs what was picked in the bars and their menus at the end of the next frame. `runs`:
     /// `bar_runs` and what was picked since.
+    /// Told before each frame.
+    pub(crate) fn set_menu_open(&mut self, open: bool) {
+        self.menu_open = std::mem::replace(&mut self.menu_was_open, open) || open;
+    }
+
     pub(crate) fn queue_runs(&mut self, runs: Vec<bars::BarRun>) {
         self.queue_runs_of(runs, false);
     }

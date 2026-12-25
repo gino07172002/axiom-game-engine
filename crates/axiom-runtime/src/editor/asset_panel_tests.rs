@@ -431,6 +431,23 @@ fn apply_renames_only_the_asset_it_was_shown_for() {
 }
 
 #[test]
+fn a_drag_that_begins_as_the_panel_loses_its_room_is_none() {
+    for low in [false, true] {
+        let mut h = Harness::with(town(), "window.assets");
+        h.alone("assets");
+        let at = h.at(SHORT);
+        h.press(at, true);
+        if low {
+            h.screen.y = 74.0;
+        }
+        h.run(vec![Event::PointerMoved(at - vec2(60.0, 80.0))]);
+        assert_eq!(egui::DragAndDrop::has_any_payload(&h.ctx), !low);
+        h.run(vec![Event::PointerMoved(at - vec2(80.0, 90.0))]);
+        assert_eq!(egui::DragAndDrop::has_any_payload(&h.ctx), !low);
+    }
+}
+
+#[test]
 fn a_press_that_leaves_the_panel_in_the_same_frame_drags() {
     let mut h = Harness::with(town(), "window.assets");
     let at = h.at(SHORT);
