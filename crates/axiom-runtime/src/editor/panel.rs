@@ -211,7 +211,7 @@ pub(crate) struct Panel {
     early: Vec<Event>,
     /// The keys of those this frame.
     replayed: Vec<Key>,
-    /// There is no picture ([`Panel::lay_out`]): nothing is there to be used.
+    /// There is no picture ([`Panel::out_of_sight`]): nothing is there to be used.
     blank: bool,
     /// The room of its last layout ([`Panel::room`]); none before the first.
     laid: [f32; 2],
@@ -609,9 +609,7 @@ impl Panel {
                 }
             }
         }
-        if !self.lay_out()? {
-            return Ok(vec![]);
-        }
+        self.lay_out()?;
         let mut places = vec![];
         let [w, h] = self.room();
         let list = self.session.resolve_display_list_ref(w, h, 0.0)?;
@@ -1083,14 +1081,10 @@ impl Panel {
             let before = list.map(|id| self.size(id));
             write(self);
             self.stale |= self.session.needs_redraw();
-            self.shown = self.lay_out()?;
+            self.lay_out()?;
             if list.map(|id| self.size(id)) == before {
                 break;
             }
-        }
-        if !self.shown {
-            self.out_of_sight(ui);
-            return Ok(());
         }
         self.blank = false;
         if self.session.needs_redraw() {
@@ -1129,24 +1123,11 @@ impl Panel {
         self.leave();
     }
 
-    /// `false`: a part of it has no width or height left, and then Axiom UI gives no
-    /// picture (GAPS.md G-94).
-    fn lay_out(&mut self) -> Result<bool> {
+    fn lay_out(&mut self) -> Result<()> {
         let [w, h] = self.room();
         self.laid = [w, h];
-        match self.session.resolve_display_list_ref(w, h, 0.0) {
-            Ok(_) => Ok(true),
-            Err(e) => {
-                let why = format!("{e:#}");
-                if why.contains("invalid rect shape") && !why.contains("NaN") {
-                    // It keeps this layout as that of the size before it: back at that size,
-                    // it would fail again, or give the picture of then.
-                    self.session.engine.mark_dirty_layout();
-                    return Ok(false);
-                }
-                Err(e)
-            }
-        }
+        self.session.resolve_display_list_ref(w, h, 0.0)?;
+        Ok(())
     }
 
     /// The size it is laid out in.

@@ -820,16 +820,36 @@ fn a_panel_with_no_room_for_a_part_comes_back() {
     }
 }
 
+/// As much of a panel as fits is drawn, and works.
+#[test]
+fn a_panel_with_room_for_its_toolbar_only_can_be_used() {
+    let lab = include_str!("../../../../content/editor-lab/world.json");
+    let mut h = Harness::with(serde_json::from_str(lab).unwrap(), "window.assets");
+    h.alone("assets");
+    let (filter, search) = (h.at("assets:filter"), h.at("assets:search"));
+    h.screen.y = 74.0;
+    h.frame();
+    assert!(h.editor.panels.drawn("assets") && filter.y < 74.0);
+    h.click(search);
+    h.run(vec![Event::Text("x".into())]);
+    assert!(h.keyboard);
+    assert_eq!(h.editor.assets.query, "x");
+    h.click(filter);
+    assert!(h.editor.panel_menu.is_some());
+}
+
 #[test]
 fn a_panel_that_is_not_drawn_takes_no_click_and_no_keys() {
     let lab = include_str!("../../../../content/editor-lab/world.json");
     let mut h = Harness::with(serde_json::from_str(lab).unwrap(), "window.assets");
     h.alone("assets");
+    // The dock bar takes all of it.
+    let none = 54.0;
     let filter = h.at("assets:filter");
     let search = h.at("assets:search");
     h.click(search);
     assert!(h.keyboard);
-    h.screen.y = 74.0;
+    h.screen.y = none;
     h.frame();
     h.run(vec![Event::Text("x".into())]);
     assert!(!h.keyboard);
@@ -838,9 +858,9 @@ fn a_panel_that_is_not_drawn_takes_no_click_and_no_keys() {
     assert_eq!(h.editor.assets.query, "");
     // Held as it goes: that is no click either.
     h.press(filter, true);
-    h.screen.y = 74.0;
+    h.screen.y = none;
     h.frame();
-    assert!(!h.editor.panels.drawn("assets") && filter.y < 74.0);
+    assert!(!h.editor.panels.drawn("assets"));
     h.press(filter, false);
     h.frame();
     assert!(!h.keyboard && h.editor.panel_menu.is_none());
@@ -848,7 +868,7 @@ fn a_panel_that_is_not_drawn_takes_no_click_and_no_keys() {
     h.screen.y = 768.0;
     h.frame();
     h.press(filter, true);
-    h.screen.y = 74.0;
+    h.screen.y = none;
     h.press(filter, false);
     h.frame();
     assert!(h.editor.panel_menu.is_none());
@@ -856,14 +876,14 @@ fn a_panel_that_is_not_drawn_takes_no_click_and_no_keys() {
     h.screen.y = 768.0;
     h.frame();
     h.press(filter, true);
-    h.screen.y = 74.0;
+    h.screen.y = none;
     h.frame();
     h.screen.y = 768.0;
     h.frame();
     h.press(filter, false);
     h.frame();
     assert!(h.editor.panel_menu.is_none());
-    h.screen.y = 74.0;
+    h.screen.y = none;
     h.frame();
     for _ in 0..3 {
         assert!(!h.editor.panels.drawn("assets"));

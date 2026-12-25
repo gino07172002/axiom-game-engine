@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-26 — Claude (Opus 5.6) — Axiom UI `e2b175e`: the first batch of gaps is in the engine (branch `ui-pin-m12`, pushed to `main`)
+
+**Done:** the pin of Axiom UI moved from `2fc6ae9` to `e2b175e` (also `fixtures/external-plugin/Cargo.lock`). The workaround of G-94 is gone: a panel with little room shows what fits and works. Two tests changed as foreseen, one new. New gaps: G-132, G-133. Reviewed by myself (Codex has no quota left).
+
+**Verification (debug):** whole workspace 1713 passed / 0 failed / 9 ignored, doc tests, fmt, clippy, B1-B3, fixture exit 0; `scripts/m1-smoke-test.ps1` (`artifacts/m1-20261226-064703-986`) and `scripts/editor-smoke-test.ps1` passed. Pictures of the editor and of 8 packs with the old and the new version side by side: same layout, smoother borders and thin lines. The toolbar names that break into two lines in the first frames do so with both versions (G-133).
+
+**Not verified:** a live window (real mouse, keyboard, input method); performance of the new panels; the long smokes since `37f52c4`.
+
+**Next:** remove the other workarounds one by one (in `editor/panel.rs`: G-85, G-86, G-89, G-92, G-93; then G-71 to G-84, G-91, G-100 to G-102), then the panels that waited (PLAN: what is left). Next batch for Axiom UI so far: G-126 to G-130, G-132, G-133.
+
 ## 2026-12-25 — Claude (Opus 5.6) — Gate of `53f74aa`; first batch of gaps in Axiom UI (branch `engine-separation`, local only, never pushed)
 
 **Done:** documents only in this repository. In `D:\Axiom_UI`, local branch `engine-gaps-1` (not pushed): G-89, G-91 to G-96, G-120 to G-122, G-124, G-125, G-131, with regression tests; Codex reviews it there round by round. New gaps found on the way: G-126 to G-130.

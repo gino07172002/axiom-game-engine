@@ -340,15 +340,18 @@ mod tests {
                 };
                 p.text([0.0; 2], [0.0; 2], "a", &size);
             }
-            p.rect([0.0, 0.0, 0.0, 5.0], 0.0, white);
             p.rect([0.0, 0.0, 5.0, 5.0], 0.0, [255, 255, 255, 0]);
             p.outline([0.0, 0.0, 3.0, 3.0], 4.0, white);
             p.outline([0.0, 0.0, 9.0, 9.0], 0.0, white);
-            p.circle([0.0, 0.0], 0.0, white);
             p.line([0.0, 0.0], [1.0, 1.0], 0.0, white);
             p.text([0.0; 2], [0.0; 2], "", &TextStyle::default());
         });
         assert_eq!(commands, []);
+        // What has no extent is no mistake: it covers nothing.
+        painted(|p| {
+            p.rect([0.0, 0.0, 0.0, 5.0], 0.0, white);
+            p.circle([0.0, 0.0], 0.0, white);
+        });
     }
 
     #[test]
