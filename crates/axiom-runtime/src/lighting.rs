@@ -354,6 +354,29 @@ fn sphere_in_frustum(planes: &[glam::Vec4; 6], center: Vec3, radius: f32) -> boo
     true
 }
 
+/// Direction to the sun that casts shadows (the first directional light, or the legacy sun of a
+/// world without one); `None` when it casts none.
+pub(crate) fn shadow_sun(frame: &RenderFrame) -> Option<Vec3> {
+    match frame
+        .scene_lights
+        .iter()
+        .find(|l| l.light.kind == LightKind::Directional)
+    {
+        Some(l) => l.light.shadows.then_some(-l.direction),
+        None => Some(Vec3::from_array(DEFAULT_SUN_TOWARD).normalize()),
+    }
+}
+
+/// How far from its position a local light can light something.
+pub(crate) fn light_reach(light: &crate::presentation::SceneLight) -> f32 {
+    let emitter = light
+        .light
+        .area
+        .filter(|_| light.light.kind == LightKind::Area)
+        .map_or(0.0, |area| area.size[0].max(area.size[1]) * 0.5);
+    light.light.range.unwrap_or(1.0) + emitter
+}
+
 pub fn pack(frame: &RenderFrame) -> PackedLighting {
     pack_with_texels(frame, SUN_SHADOW_TEXELS)
 }
@@ -687,12 +710,7 @@ pub fn pack_local_lights_for_point(
             casts_shadow = true;
         }
         let range = l.range.unwrap_or(1.0);
-        let extra = if l.kind == LightKind::Area {
-            params[2].max(params[3])
-        } else {
-            0.0
-        };
-        if s.position.distance(center) > corner_far + range + extra {
+        if s.position.distance(center) > corner_far + light_reach(s) {
             continue;
         }
         cands.push(Cand {
@@ -768,13 +786,13 @@ pub fn pack_local_lights_for_point(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::presentation::SceneLight;
     use axiom_core::{RenderEnvironment, RenderLight, RenderSettings};
     use serde_json::json;
 
-    fn frame() -> RenderFrame {
+    pub(crate) fn frame() -> RenderFrame {
         RenderFrame {
             draw_world: true,
             tick: 0,

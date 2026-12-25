@@ -996,24 +996,21 @@ impl Renderer {
             self.ibl.poll_images(snapshot.probe_bake_epoch);
         }
         let ibl_plan = if has_ibl_sources {
-            Some(crate::ibl::IblPlan::build_filtered(
+            Some(crate::ibl::IblPlan::build_with_atlases(
                 snapshot,
+                crate::ibl::frame_world_signature_with_shadow(snapshot, self.shadow_texels),
+                self.ibl.failed_paths(),
                 // The atlases of the previous `prepare`: a probe captured while an atlas
                 // was loading re-bakes on the next frame. A strict capture uses the atlases it
                 // revalidated, so its probes never keep reflections of a replaced atlas.
-                crate::ibl::with_lightmap_atlases(
-                    crate::ibl::frame_world_signature_with_shadow(snapshot, self.shadow_texels),
+                &|path| {
                     if strict {
-                        crate::lightmap::atlas_signature(strict_images.atlases.iter().map(
-                            |(path, image)| {
-                                (path.as_str(), (image.width, image.height, image.bytes_hash))
-                            },
-                        ))
+                        let image = strict_images.atlases.get(path)?;
+                        Some((image.width, image.height, image.bytes_hash))
                     } else {
-                        self.meshes.lightmap_signature()
-                    },
-                ),
-                self.ibl.failed_paths(),
+                        self.meshes.lightmap_content(path)
+                    }
+                },
             ))
         } else {
             None
@@ -1358,7 +1355,6 @@ impl Renderer {
                     // Linear HDR radiance output for Rgba16Float cubemap faces.
                     cap_ambient[2][3] = 1.0;
                     let uses_sky_ambient = snapshot.environment.sky_ambient().is_some();
-                    let main_shadow_center = snapshot.shadow_center.unwrap_or(Vec3::ZERO);
                     let main_shadow_extent = snapshot.settings.shadow_extent;
                     let sun_dir = Vec3::from_slice(&lighting.suns[0].direction_shadow[..3]);
                     for &slot in prepared.scene_slots() {
@@ -1387,8 +1383,11 @@ impl Renderer {
                                     [bg_color[0], bg_color[1], bg_color[2], face_ambient[2][3]];
                             }
                         }
+                        // A moving shadow centre (it follows the camera) must not decide what a
+                        // capture shows: its signature leaves the centre out.
                         let probe_light_vp = if lighting.shadow
-                            && sp.position.distance(main_shadow_center) > main_shadow_extent * 0.25
+                            && (snapshot.shadow_center.is_some()
+                                || sp.position.length() > main_shadow_extent * 0.25)
                         {
                             probe_custom_shadow[slot] = true;
                             crate::lighting::sun_light_vp_at(

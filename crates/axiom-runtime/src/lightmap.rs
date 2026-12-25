@@ -64,17 +64,6 @@ pub fn atlas_pointers(compiled: &axiom_core::CompiledWorld) -> BTreeMap<String, 
         .collect()
 }
 
-/// Probe-signature hash of sampled atlases: `(path, (width, height, bytes_hash))` in path order.
-pub fn atlas_signature<'a>(atlases: impl Iterator<Item = (&'a str, (u32, u32, u64))>) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for (path, source) in atlases {
-        path.hash(&mut h);
-        source.hash(&mut h);
-    }
-    h.finish()
-}
-
 /// The `Draw` uniform fields of a primitive: `lightmap` (scale_offset) and `lightmap_params`
 /// (`x` = 1 when the atlas is bound, `y` = intensity). An atlas that is not uploaded yet
 /// leaves the primitive on the ambient / IBL diffuse light.

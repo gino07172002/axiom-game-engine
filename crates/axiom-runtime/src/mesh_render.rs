@@ -256,8 +256,6 @@ struct LightmapAtlases {
     epoch: u64,
     /// The last `prepare`'s use of `render.lightmap`, for `observe`.
     stats: LightmapStats,
-    /// Hash of the atlases (path, size, content) sampled by the last `prepare`.
-    signature: u64,
 }
 /// Why an entity's `render.lightmap` did not light (some of) its primitives in the last
 /// `prepare`; `observe` reports each with a count of entities and one example ID.
@@ -465,7 +463,6 @@ impl LightmapAtlases {
             atlases: BTreeMap::new(),
             epoch: 0,
             stats: LightmapStats::default(),
-            signature: 0,
         }
     }
     /// The atlas group of `path`: uploads the decode when it differs from the uploaded one.
@@ -1007,9 +1004,9 @@ impl MeshRenderer {
             "unused": unused,
         }))
     }
-    /// Hash of the atlases the last `prepare` sampled (`crate::ibl::with_lightmap_atlases`).
-    pub fn lightmap_signature(&self) -> u64 {
-        self.lightmaps.signature
+    /// `(width, height, bytes hash)` of the uploaded atlas of `path`.
+    pub fn lightmap_content(&self, path: &str) -> Option<(u32, u32, u64)> {
+        self.lightmaps.atlases.get(path).map(|atlas| atlas.source)
     }
     /// An entity of the last `prepare` whose atlas failed, was over budget or was still
     /// loading: `(reason, entity ID, lightmap)`.
@@ -1562,12 +1559,6 @@ impl MeshRenderer {
             };
             atlases.remove(&oldest);
         }
-        self.lightmaps.signature = crate::lightmap::atlas_signature(
-            atlases
-                .iter()
-                .filter(|(_, a)| a.used == epoch)
-                .map(|(path, a)| (path.as_str(), a.source)),
-        );
         self.active = active;
         Ok(())
     }

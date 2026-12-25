@@ -47,6 +47,7 @@ pub mod plugin_hud;
 pub mod postfx;
 mod postfx_gpu;
 pub mod presentation;
+pub mod probe_reach;
 pub mod render;
 pub mod scenario;
 mod screenshot;

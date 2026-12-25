@@ -1144,6 +1144,9 @@ pub struct IblPlan {
     pub uniform: IblUniform,
     pub equirect_sky: Option<(String, f32, f32, f32)>,
     pub world_sig: FrameWorldSig,
+    /// Signature of the cubes, meshes and local lights each probe captures
+    /// ([`crate::probe_reach::signatures`]).
+    pub content: Vec<u64>,
     pub world_instance_id: u64,
     pub bake_epoch: u64,
 }
@@ -1159,6 +1162,18 @@ impl IblPlan {
         frame: &RenderFrame,
         world_sig: FrameWorldSig,
         failed_paths: &BTreeMap<String, String>,
+    ) -> Self {
+        Self::build_with_atlases(frame, world_sig, failed_paths, &|_| None)
+    }
+
+    /// [`Self::build_filtered`] with the content of the lightmap atlases the renderer samples,
+    /// so an `OnChange` scene probe re-bakes once an atlas of a mesh it captures finishes
+    /// loading, is replaced on disk, or falls back.
+    pub fn build_with_atlases(
+        frame: &RenderFrame,
+        world_sig: FrameWorldSig,
+        failed_paths: &BTreeMap<String, String>,
+        atlas: crate::probe_reach::AtlasContent<'_>,
     ) -> Self {
         let mut active: Vec<SceneProbe> = frame
             .probes
@@ -1232,11 +1247,13 @@ impl IblPlan {
             _ => None,
         };
 
+        let content = crate::probe_reach::signatures(frame, &active, atlas);
         Self {
             probes: active,
             uniform,
             equirect_sky,
             world_sig,
+            content,
             world_instance_id: frame.world_instance_id,
             bake_epoch: frame.probe_bake_epoch,
         }
@@ -1253,21 +1270,21 @@ impl IblPlan {
     }
 }
 
-/// Computes a fast, 100% value-based deterministic signature of the visible rendered scene
-/// split into `(scene, sky)`:
-/// - `scene`: shadow settings & camera-following shadow center, cubes, custom shader/material
-///   full texture content hashes & active time dependency, meshes (including skinned poses,
-///   bone-driven style transforms, full decal content hash, and odd-strided all-channel texture
-///   samples), lights, and non-sky environment settings (`ambient`, `fog`, `post`).
+/// The value-based signature of what every scene probe capture depends on, split into
+/// `(scene, sky)`:
+/// - `scene`: shadow settings, accent, custom shader/material content (full texture content
+///   hashes), directional lights, and non-sky environment settings (`ambient`, `fog`, `post`).
 /// - `sky`: `environment.sky` only (ignored by `capture_sky: false` scene probes).
+///
+/// Cubes, meshes and local lights are signed per probe ([`IblPlan`]'s `content`).
 pub fn frame_world_signature(frame: &RenderFrame) -> FrameWorldSig {
     frame_world_signature_with_shadow(frame, 2048)
 }
 
 /// A mesh's `render.lightmap` placement, so `OnChange` scene probes re-bake after lightmap
 /// edits. (Not the atlas decode: evicting it from the shared image cache must not re-bake
-/// while the renderer keeps sampling the uploaded atlas; the sampled atlases are folded in by
-/// [`with_lightmap_atlases`].)
+/// while the renderer keeps sampling the uploaded atlas, whose content
+/// [`IblPlan::build_with_atlases`] folds in.)
 fn hash_mesh_lightmap(lightmap: Option<&crate::lightmap::MeshLightmap>, h: &mut impl Hasher) {
     let Some(lm) = lightmap else {
         0u8.hash(h);
@@ -1281,16 +1298,152 @@ fn hash_mesh_lightmap(lightmap: Option<&crate::lightmap::MeshLightmap>, h: &mut 
     lm.intensity.to_bits().hash(h);
 }
 
-/// `sig` with the `render.lightmaps` atlases the mesh renderer sampled in its last `prepare`
-/// (`MeshRenderer::lightmap_signature`), so `OnChange` scene probes re-bake once an atlas
-/// finishes loading, is replaced on disk, or falls back.
-pub fn with_lightmap_atlases(sig: FrameWorldSig, atlases: u64) -> FrameWorldSig {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    sig.scene.hash(&mut h);
-    atlases.hash(&mut h);
-    FrameWorldSig {
-        scene: h.finish(),
-        sky: sig.sky,
+pub(crate) fn hash_scene_light(l: &crate::presentation::SceneLight, h: &mut impl Hasher) {
+    l.id.hash(h);
+    // Where a sun stands (it may follow a player) lights nothing differently.
+    if l.light.kind != axiom_core::LightKind::Directional {
+        for v in l.position.to_array() {
+            v.to_bits().hash(h);
+        }
+    }
+    for v in l
+        .direction
+        .to_array()
+        .into_iter()
+        .chain(l.right.to_array())
+        .chain(l.light.color)
+    {
+        v.to_bits().hash(h);
+    }
+    l.light.intensity.to_bits().hash(h);
+    l.light.range.map(f32::to_bits).hash(h);
+    l.light.source_radius.map(f32::to_bits).hash(h);
+    l.light.shadows.hash(h);
+    std::mem::discriminant(&l.light.kind).hash(h);
+    if let Some(spot) = l.light.spot {
+        spot.inner_degrees.to_bits().hash(h);
+        spot.outer_degrees.to_bits().hash(h);
+    }
+    if let Some(area) = l.light.area {
+        std::mem::discriminant(&area.shape).hash(h);
+        area.size[0].to_bits().hash(h);
+        area.size[1].to_bits().hash(h);
+    }
+}
+
+/// Everything of a mesh that a capture can show, except its custom material's time and its
+/// atlas's content ([`crate::probe_reach`] adds those).
+pub(crate) fn hash_mesh(m: &crate::presentation::MeshFrame, h: &mut impl Hasher) {
+    m.id.hash(h);
+    m.asset.key.hash(h);
+    m.asset.indices.len().hash(h);
+    m.asset.materials.len().hash(h);
+    for am in &m.asset.materials {
+        am.id.hash(h);
+        for c in am.color {
+            c.to_bits().hash(h);
+        }
+        am.texture.hash(h);
+        am.double_sided.hash(h);
+    }
+    m.asset.textures.len().hash(h);
+    for at in &m.asset.textures {
+        at.width.hash(h);
+        at.height.hash(h);
+        at.rgba.len().hash(h);
+        // Odd stride is coprime with 4 (RGBA), so sampling covers all 4 color channels.
+        let step = (at.rgba.len() / 64).max(1) | 1;
+        for &b in at.rgba.iter().step_by(step) {
+            b.hash(h);
+        }
+    }
+    for f in m.model.to_cols_array() {
+        f.to_bits().hash(h);
+    }
+    // Hash bone-driven face & decal projector spaces (`style_space`).
+    for mat in &m.style_space {
+        for f in mat.to_cols_array() {
+            f.to_bits().hash(h);
+        }
+    }
+    // Hash exact normalized float bits (position, normal, AND tangent) for every vertex of
+    // deformed/procedural meshes so zero sub-quantization or tangent deformations are missed;
+    // immutable static meshes are already uniquely identified by `m.asset.key`.
+    m.static_geometry.hash(h);
+    m.vertices.len().hash(h);
+    if !m.static_geometry {
+        let norm_bits = |f: f32| if f == 0.0 { 0u32 } else { f.to_bits() };
+        for v in m.vertices.iter() {
+            for f in v
+                .position
+                .to_array()
+                .into_iter()
+                .chain(v.normal.to_array())
+                .chain(v.tangent)
+            {
+                norm_bits(f).hash(h);
+            }
+        }
+    }
+    m.hidden.hash(h);
+    m.material.hash(h);
+    if let Some(s) = m.surface {
+        1u8.hash(h);
+        s.metallic.to_bits().hash(h);
+        s.smoothness.to_bits().hash(h);
+    } else {
+        0u8.hash(h);
+    }
+    m.cast_shadow.hash(h);
+    hash_mesh_lightmap(m.lightmap.as_deref(), h);
+    if let Some(st) = &m.style {
+        1u8.hash(h);
+        st.primitives.len().hash(h);
+        for p in &st.primitives {
+            for f in p.toon {
+                f.to_bits().hash(h);
+            }
+            p.rim_power.to_bits().hash(h);
+            p.face_blend.to_bits().hash(h);
+            p.outline.to_bits().hash(h);
+            p.decal.hash(h);
+            p.colors.hash(h);
+        }
+        if let Some((bone, axis)) = st.face {
+            1u8.hash(h);
+            bone.hash(h);
+            for f in axis.to_array() {
+                f.to_bits().hash(h);
+            }
+        } else {
+            0u8.hash(h);
+        }
+        if let Some(d) = &st.decal {
+            1u8.hash(h);
+            d.blend.to_bits().hash(h);
+            d.opacity.to_bits().hash(h);
+            d.image.width.hash(h);
+            d.image.height.hash(h);
+            d.image.content_hash.hash(h);
+            match d.mapping {
+                crate::mesh_style::Mapping::Uv(uv) => {
+                    0u8.hash(h);
+                    for f in uv {
+                        f.to_bits().hash(h);
+                    }
+                }
+                crate::mesh_style::Mapping::Project(pm) => {
+                    1u8.hash(h);
+                    for f in pm.to_cols_array() {
+                        f.to_bits().hash(h);
+                    }
+                }
+            }
+        } else {
+            0u8.hash(h);
+        }
+    } else {
+        0u8.hash(h);
     }
 }
 
@@ -1303,44 +1456,13 @@ pub fn frame_world_signature_with_shadow(frame: &RenderFrame, shadow_texels: u32
     for c in frame.settings.accent {
         c.to_bits().hash(&mut h);
     }
-    if let Some(sc) = frame.shadow_center {
-        1u8.hash(&mut h);
-        for f in sc.to_array() {
-            f.to_bits().hash(&mut h);
-        }
-    } else {
-        0u8.hash(&mut h);
-    }
-    frame.instances.len().hash(&mut h);
-    for inst in &frame.instances {
-        bytemuck::bytes_of(inst).hash(&mut h);
-    }
-    frame.cube_materials.len().hash(&mut h);
-    for (range, id) in &frame.cube_materials {
-        range.start.hash(&mut h);
-        range.end.hash(&mut h);
-        id.hash(&mut h);
-    }
+    // Not where it is: a capture in a world with a moving shadow centre renders its own shadow.
+    frame.shadow_center.is_some().hash(&mut h);
     // Hash custom shader/material value content (stable across unrelated WorldRuntime rebuilds).
     frame.shaders.programs.len().hash(&mut h);
     for (k, hook) in &frame.shaders.programs {
         k.hash(&mut h);
         hook.hash(&mut h);
-    }
-    let mut uses_shader_time = false;
-    let check_mat_time = |mat_id: &str| -> bool {
-        frame
-            .shaders
-            .materials
-            .get(mat_id)
-            .and_then(|m| frame.shaders.programs.get(&m.shader))
-            .is_some_and(|hook| hook.contains("time"))
-    };
-    for (_, id) in &frame.cube_materials {
-        if check_mat_time(id) {
-            uses_shader_time = true;
-            break;
-        }
     }
     frame.shaders.materials.len().hash(&mut h);
     for (k, mat) in &frame.shaders.materials {
@@ -1363,165 +1485,10 @@ pub fn frame_world_signature_with_shadow(frame: &RenderFrame, shadow_texels: u32
             }
         }
     }
-    frame.meshes.len().hash(&mut h);
-    for m in &frame.meshes {
-        if !uses_shader_time {
-            if let Some(id) = &m.material {
-                if check_mat_time(id) {
-                    uses_shader_time = true;
-                }
-            }
-        }
-        m.id.hash(&mut h);
-        m.asset.key.hash(&mut h);
-        m.asset.indices.len().hash(&mut h);
-        m.asset.materials.len().hash(&mut h);
-        for am in &m.asset.materials {
-            am.id.hash(&mut h);
-            for c in am.color {
-                c.to_bits().hash(&mut h);
-            }
-            am.texture.hash(&mut h);
-            am.double_sided.hash(&mut h);
-        }
-        m.asset.textures.len().hash(&mut h);
-        for at in &m.asset.textures {
-            at.width.hash(&mut h);
-            at.height.hash(&mut h);
-            at.rgba.len().hash(&mut h);
-            // Odd stride is coprime with 4 (RGBA), so sampling covers all 4 color channels.
-            let step = (at.rgba.len() / 64).max(1) | 1;
-            for &b in at.rgba.iter().step_by(step) {
-                b.hash(&mut h);
-            }
-        }
-        for f in m.model.to_cols_array() {
-            f.to_bits().hash(&mut h);
-        }
-        // Hash bone-driven face & decal projector spaces (`style_space`).
-        for mat in &m.style_space {
-            for f in mat.to_cols_array() {
-                f.to_bits().hash(&mut h);
-            }
-        }
-        // Hash exact normalized float bits (position, normal, AND tangent) for every vertex of
-        // deformed/procedural meshes so zero sub-quantization or tangent deformations are missed;
-        // immutable static meshes are already uniquely identified by `m.asset.key`.
-        m.static_geometry.hash(&mut h);
-        m.vertices.len().hash(&mut h);
-        if !m.static_geometry {
-            let norm_bits = |f: f32| if f == 0.0 { 0u32 } else { f.to_bits() };
-            for v in m.vertices.iter() {
-                for f in v
-                    .position
-                    .to_array()
-                    .into_iter()
-                    .chain(v.normal.to_array())
-                    .chain(v.tangent)
-                {
-                    norm_bits(f).hash(&mut h);
-                }
-            }
-        }
-        m.hidden.hash(&mut h);
-        m.material.hash(&mut h);
-        if let Some(s) = m.surface {
-            1u8.hash(&mut h);
-            s.metallic.to_bits().hash(&mut h);
-            s.smoothness.to_bits().hash(&mut h);
-        } else {
-            0u8.hash(&mut h);
-        }
-        m.cast_shadow.hash(&mut h);
-        hash_mesh_lightmap(m.lightmap.as_deref(), &mut h);
-        if let Some(st) = &m.style {
-            1u8.hash(&mut h);
-            st.primitives.len().hash(&mut h);
-            for p in &st.primitives {
-                for f in p.toon {
-                    f.to_bits().hash(&mut h);
-                }
-                p.rim_power.to_bits().hash(&mut h);
-                p.face_blend.to_bits().hash(&mut h);
-                p.outline.to_bits().hash(&mut h);
-                p.decal.hash(&mut h);
-                p.colors.hash(&mut h);
-            }
-            if let Some((bone, axis)) = st.face {
-                1u8.hash(&mut h);
-                bone.hash(&mut h);
-                for f in axis.to_array() {
-                    f.to_bits().hash(&mut h);
-                }
-            } else {
-                0u8.hash(&mut h);
-            }
-            if let Some(d) = &st.decal {
-                1u8.hash(&mut h);
-                d.blend.to_bits().hash(&mut h);
-                d.opacity.to_bits().hash(&mut h);
-                d.image.width.hash(&mut h);
-                d.image.height.hash(&mut h);
-                d.image.content_hash.hash(&mut h);
-                match d.mapping {
-                    crate::mesh_style::Mapping::Uv(uv) => {
-                        0u8.hash(&mut h);
-                        for f in uv {
-                            f.to_bits().hash(&mut h);
-                        }
-                    }
-                    crate::mesh_style::Mapping::Project(pm) => {
-                        1u8.hash(&mut h);
-                        for f in pm.to_cols_array() {
-                            f.to_bits().hash(&mut h);
-                        }
-                    }
-                }
-            } else {
-                0u8.hash(&mut h);
-            }
-        } else {
-            0u8.hash(&mut h);
-        }
-    }
-    if uses_shader_time {
-        frame.tick.hash(&mut h);
-    }
-    frame.scene_lights.len().hash(&mut h);
     for l in &frame.scene_lights {
-        l.id.hash(&mut h);
-        for v in l
-            .position
-            .to_array()
-            .into_iter()
-            .chain(l.direction.to_array())
-            .chain(l.right.to_array())
-            .chain(l.light.color)
-        {
-            v.to_bits().hash(&mut h);
+        if l.light.kind == axiom_core::LightKind::Directional {
+            hash_scene_light(l, &mut h);
         }
-        l.light.intensity.to_bits().hash(&mut h);
-        l.light.range.map(f32::to_bits).hash(&mut h);
-        l.light.source_radius.map(f32::to_bits).hash(&mut h);
-        l.light.shadows.hash(&mut h);
-        std::mem::discriminant(&l.light.kind).hash(&mut h);
-        if let Some(spot) = l.light.spot {
-            spot.inner_degrees.to_bits().hash(&mut h);
-            spot.outer_degrees.to_bits().hash(&mut h);
-        }
-        if let Some(area) = l.light.area {
-            std::mem::discriminant(&area.shape).hash(&mut h);
-            area.size[0].to_bits().hash(&mut h);
-            area.size[1].to_bits().hash(&mut h);
-        }
-    }
-    frame.lights.len().hash(&mut h);
-    for l in &frame.lights {
-        for v in l.position.to_array().into_iter().chain(l.color) {
-            v.to_bits().hash(&mut h);
-        }
-        l.intensity.to_bits().hash(&mut h);
-        l.radius.to_bits().hash(&mut h);
     }
     if let Ok(amb_s) = serde_json::to_string(&frame.environment.ambient) {
         amb_s.hash(&mut h);
@@ -1546,6 +1513,7 @@ fn probe_signature(
     sp: &SceneProbe,
     world_instance_id: u64,
     world_sig: FrameWorldSig,
+    content: u64,
     bake_epoch: u64,
     sky_baked_sig: Option<u64>,
 ) -> u64 {
@@ -1572,6 +1540,7 @@ fn probe_signature(
             }
             if sp.probe.refresh == ProbeRefresh::OnChange {
                 world_sig.scene.hash(&mut h);
+                content.hash(&mut h);
                 if *capture_sky {
                     world_sig.sky.hash(&mut h);
                 }
@@ -1756,7 +1725,15 @@ pub struct IblGpu {
     pub total_bakes: u64,
     pub last_has_sky_ibl: bool,
     pub last_pending_bakes: usize,
+    /// One bit per frame, newest lowest: an `OnChange` scene probe that was already baked was
+    /// captured again.
+    refresh_history: u128,
+    /// The probe of the newest set bit.
+    last_refreshed: String,
 }
+
+/// A scene probe re-baked in this many of the last 128 frames is reported by `observe`.
+const CONTINUOUS_REFRESH: u32 = 32;
 
 /// Shutdown: a bounded join of the running `ibl_build` worker, then its queued `BuiltIbl` (bake
 /// textures and pipelines) is destroyed on the drop reaper, never on the renderer's thread.
@@ -1912,6 +1889,8 @@ impl IblGpu {
             total_bakes: 0,
             last_has_sky_ibl: false,
             last_pending_bakes: 0,
+            refresh_history: 0,
+            last_refreshed: String::new(),
         }
     }
 
@@ -1968,6 +1947,7 @@ impl IblGpu {
         self.last_bakes = 0;
         self.last_has_sky_ibl = false;
         self.last_pending_bakes = 0;
+        self.refresh_history = 0;
         self.was_active = false;
     }
 
@@ -2530,6 +2510,7 @@ impl IblGpu {
                 sp,
                 plan.world_instance_id,
                 plan.world_sig,
+                plan.content[slot],
                 plan.bake_epoch,
                 sky_target_sig,
             );
@@ -2965,6 +2946,7 @@ impl IblGpu {
             queue.write_buffer(&self.capture_uniforms, 0, bytemuck::cast_slice(&cap_pair));
         }
 
+        self.refresh_history <<= 1;
         // 3. Execute scheduled local probe bakes (unbaked first, then round-robin refreshes).
         for &slot in &prepared.selected_slots {
             let sp = &plan.probes[slot];
@@ -2997,6 +2979,15 @@ impl IblGpu {
                         );
                     }
                     filter_slot(encoder, bake, &mut bake_bytes, slot);
+                    if self.slot_state[slot]
+                        .as_ref()
+                        .is_some_and(|(world, owner, _)| {
+                            *world == plan.world_instance_id && *owner == sp.id
+                        })
+                    {
+                        self.refresh_history |= 1;
+                        self.last_refreshed.clone_from(&sp.id);
+                    }
                     self.slot_state[slot] = Some((plan.world_instance_id, sp.id.clone(), sig));
                     self.last_bakes += 1;
                     self.total_bakes += 1;
@@ -3318,6 +3309,15 @@ impl IblGpu {
             return None;
         }
         let round = |v: f64| (v * 1000.0).round() / 1000.0;
+        let refreshed = self.refresh_history.count_ones();
+        let warning = (refreshed >= CONTINUOUS_REFRESH).then(|| {
+            format!(
+                "scene probes were captured again in {refreshed} of the last 128 frames (last: \
+                 '{}'): something within their reach changes all the time, such as a moving \
+                 object, a light or a shader that uses time; use refresh on_load or a smaller far",
+                self.last_refreshed
+            )
+        });
         Some(serde_json::json!({
             "active_probes": self.last_active_probes,
             "sky_ibl": self.last_has_sky_ibl,
@@ -3329,6 +3329,7 @@ impl IblGpu {
             "building_pipelines": building,
             "build_job": self.build_job.as_ref().map(|j| j.job.observation()),
             "pipeline_builds": self.pipeline_builds,
+            "warning": warning,
             "worker_ms": round(self.last_build_ms),
             "build_error": build_error,
         }))
@@ -4196,7 +4197,7 @@ mod tests {
         frame.shaders = Arc::new(crate::shader::Prepared::default());
         assert_eq!(frame_world_signature(&frame), sig1);
 
-        // Changing shadow_extent, shadow_center, or shadow_texels invalidates scene signature.
+        // Changing shadow_extent or shadow_texels invalidates scene signature.
         frame.settings.shadow_extent += 10.0;
         assert_ne!(frame_world_signature(&frame).scene, sig1.scene);
         frame.settings.shadow_extent -= 10.0;
@@ -4207,8 +4208,11 @@ mod tests {
             "shadow map resolution change must invalidate scene signature"
         );
 
+        // A moving shadow centre does not (captures then use their own sun shadow projection).
         frame.shadow_center = Some(Vec3::new(12.0, 0.0, -4.0));
-        assert_ne!(frame_world_signature(&frame).scene, sig1.scene);
+        let followed = frame_world_signature(&frame);
+        frame.shadow_center = Some(Vec3::new(-3.0, 1.0, 40.0));
+        assert_eq!(frame_world_signature(&frame), followed);
         frame.shadow_center = None;
         assert_eq!(frame_world_signature(&frame), sig1);
 
@@ -4222,7 +4226,7 @@ mod tests {
         assert_eq!(sig_sky.scene, sig1.scene);
         assert_ne!(sig_sky.sky, sig1.sky);
 
-        // Active custom shader using `time` makes `frame.tick` invalidate `scene`; changing a
+        // Active custom shader using `time` makes `frame.tick` invalidate the content; changing a
         // ShaderTexture `content_hash` (same dimensions, different pixels) also invalidates `scene`.
         let make_book = |tex_hash: u64| -> Arc<crate::shader::Prepared> {
             let mut book = crate::shader::Prepared::default();
@@ -4252,11 +4256,15 @@ mod tests {
         };
         frame.shaders = make_book(111);
         frame.cube_materials = vec![(0..1, "anim_m".into())];
-        let sig_t0 = frame_world_signature(&frame);
+        let content = |frame: &RenderFrame| {
+            IblPlan::build_filtered(frame, sig1, &failed).content[..2].to_vec()
+        };
+        let sig_t0 = content(&frame);
         frame.tick = 10;
         let sig_t1 = frame_world_signature(&frame);
         assert_ne!(
-            sig_t0.scene, sig_t1.scene,
+            sig_t0,
+            content(&frame),
             "time-using shader must invalidate on tick"
         );
         frame.shaders = make_book(222);
@@ -4268,40 +4276,45 @@ mod tests {
         frame.cube_materials.clear();
         frame.shaders = Arc::new(crate::shader::Prepared::default());
 
-        // Moving a cube instance invalidates world_sig.
+        // Moving a cube instance invalidates the content of the probes that see it.
+        assert_eq!(content(&frame), plan.content[..2]);
+        assert_eq!(plan.content[2], 0, "on_load ignores the content");
         frame.instances[0] = crate::presentation::Instance::new(
             Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)),
             [1.0, 1.0, 1.0],
             0.0,
             false,
         );
-        let sig2 = frame_world_signature(&frame);
-        assert_ne!(sig1.scene, sig2.scene);
+        let moved = content(&frame);
+        assert!(moved.iter().zip(&plan.content).all(|(a, b)| a != b));
 
-        // Rotating a spotlight invalidates world_sig.
+        // Rotating a spotlight invalidates the content too.
         frame.scene_lights[0].direction = Vec3::new(0.5, -0.866, 0.0).normalize();
-        let sig3 = frame_world_signature(&frame);
-        assert_ne!(sig2.scene, sig3.scene);
+        let turned = content(&frame);
+        assert!(turned.iter().zip(&moved).all(|(a, b)| a != b));
+        let on_change = |content| probe_signature(&plan.probes[0], 1, sig1, content, 0, None);
+        assert_ne!(on_change(moved[0]), on_change(turned[0]));
+        let sig3 = sig_tex;
 
         // OnLoad ignores world_sig changes within the same world_instance_id, responds to
         // world_instance_id change (world switch / restart), bake_epoch (`render.bake_probes`),
         // and sky_baked_sig changes when `capture_sky: true`.
         assert_eq!(
-            probe_signature(&plan.probes[2], 1, sig1, 0, Some(77)),
-            probe_signature(&plan.probes[2], 1, sig3, 0, Some(77))
+            probe_signature(&plan.probes[2], 1, sig1, 1, 0, Some(77)),
+            probe_signature(&plan.probes[2], 1, sig3, 2, 0, Some(77))
         );
         assert_ne!(
-            probe_signature(&plan.probes[2], 1, sig3, 0, Some(77)),
-            probe_signature(&plan.probes[2], 2, sig3, 0, Some(77)),
+            probe_signature(&plan.probes[2], 1, sig3, 2, 0, Some(77)),
+            probe_signature(&plan.probes[2], 2, sig3, 2, 0, Some(77)),
             "fresh world_instance_id must invalidate OnLoad probe"
         );
         assert_ne!(
-            probe_signature(&plan.probes[2], 1, sig3, 0, Some(77)),
-            probe_signature(&plan.probes[2], 1, sig3, 1, Some(77))
+            probe_signature(&plan.probes[2], 1, sig3, 2, 0, Some(77)),
+            probe_signature(&plan.probes[2], 1, sig3, 2, 1, Some(77))
         );
         assert_ne!(
-            probe_signature(&plan.probes[2], 1, sig3, 0, Some(77)),
-            probe_signature(&plan.probes[2], 1, sig3, 0, Some(88))
+            probe_signature(&plan.probes[2], 1, sig3, 2, 0, Some(77)),
+            probe_signature(&plan.probes[2], 1, sig3, 2, 0, Some(88))
         );
     }
 

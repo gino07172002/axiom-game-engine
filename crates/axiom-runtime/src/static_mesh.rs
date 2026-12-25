@@ -345,7 +345,7 @@ pub(crate) fn frustum_planes(view: &RenderView, aspect: f32) -> [Vec4; 6] {
     planes
 }
 
-fn transform_aabb(m: Mat4, min: Vec3, max: Vec3) -> (Vec3, Vec3) {
+pub(crate) fn transform_aabb(m: Mat4, min: Vec3, max: Vec3) -> (Vec3, Vec3) {
     let corners = [
         Vec3::new(min.x, min.y, min.z),
         Vec3::new(max.x, min.y, min.z),
@@ -397,6 +397,7 @@ impl RuntimeSystem for StaticMeshSystem {
             frame.views.iter().map(|v| frustum_planes(v, 3.6)).collect();
         let shadow_center = frame.shadow_center.unwrap_or(Vec3::ZERO);
         let shadow_r = frame.settings.shadow_extent + 8.0;
+        let casting = crate::probe_reach::Casting::of(frame);
         for entry in &self.entries {
             if !state.compiled.enabled[entry.slot] {
                 continue;
@@ -414,18 +415,8 @@ impl RuntimeSystem for StaticMeshSystem {
                     && wmax.z >= shadow_center.z - shadow_r
                     && wmin.z <= shadow_center.z + shadow_r;
                 let in_probe = frame.probes.iter().any(|sp| {
-                    if let axiom_core::ReflectionProbeSource::Scene { far, .. } = sp.probe.source {
-                        // sqrt(3) * far bounds the far corners of all 6 90-degree capture faces.
-                        let r = far * 1.732_050_8;
-                        wmax.x >= sp.position.x - r
-                            && wmin.x <= sp.position.x + r
-                            && wmax.y >= sp.position.y - r
-                            && wmin.y <= sp.position.y + r
-                            && wmax.z >= sp.position.z - r
-                            && wmin.z <= sp.position.z + r
-                    } else {
-                        false
-                    }
+                    crate::probe_reach::Reach::of(sp)
+                        .is_some_and(|reach| reach.needs((wmin, wmax), entry.cast_shadow, &casting))
                 });
                 if !in_view && !in_shadow && !in_probe {
                     continue;

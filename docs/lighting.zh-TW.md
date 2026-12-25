@@ -122,6 +122,20 @@
 - 沒有 `render.surface` 的物件畫面完全不變。
 - 編輯器:Inspector ▸ Add component ▸ `render.surface`(滑桿範圍來自 schema);ACL `add SEL render.surface [JSON]`、`set SEL render.surface/smoothness 0.9`。
 
+### 反射探針(`render.reflection_probe`)什麼時候重拍
+
+`source: {mode: "scene"}` 的探針有兩種 `refresh`:
+
+- `on_load`:載入世界時拍一次;之後只在 `render.bake_probes`、探針的 `source` 設定改變,或(`capture_sky: true` 時)天空改變時重拍。移動探針不會重拍。
+- `on_change`(預設):**拍得到的東西**改變時才重拍。每個探針各自判斷,算進去的有:
+  - 與探針範圍(中心各向約 1.73 × `far`)相交的方塊與網格;
+  - 範圍外、但太陽或投影的聚光燈 / 點光源會把它的影子投進範圍內的物件;
+  - 照得到範圍的局部光(含粒子光)、平行光、環境設定、材質與 shader、探針自己的位置;用到 `time` 的材質每個 tick 都算改變。
+
+攝影機走動或轉向不會觸發重拍,範圍外的角色走動也不會。範圍內有一直在動的東西(角色、閃爍的燈、用 `time` 的材質)時仍會一直重拍,這很花 GPU:把 `far` 縮到房間大小(預設是 120 公尺,通常太大),或改用 `on_load`。最近 128 幀裡有 32 幀以上重拍時,`observe` 的 IBL 指標會出現 `warning` 並寫出探針 ID。
+
+限制:範圍以網格原本的包圍盒計算,`vertex_offset` 把頂點推進範圍內不會觸發重拍。
+
 ## 和舊版的相容性
 
 - 沒有 `render.light` directional、也沒有 `render.environment` 的世界,畫面跟改動前一樣:axiom-town、fps、shader-lab、action、effects-tour 在同一個視窗大小下前後截圖逐像素比對,576,000 像素中最多 2 個像素差 1/255(浮點捨入)。

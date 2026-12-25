@@ -1162,7 +1162,8 @@ impl Default for ReflectionProbeSource {
 pub enum ProbeRefresh {
     /// Bake once when loaded (or when `render.bake_probes` is called).
     OnLoad,
-    /// Automatically re-bake when the world revision, scene activation, or probe transform changes.
+    /// Bake again when something the capture can show changes: an object, light or shadow within
+    /// its reach (about 1.7 × `far`), the sky, or the probe itself. The camera does not count.
     #[default]
     OnChange,
 }
@@ -1280,7 +1281,7 @@ pub fn reflection_probe_schema() -> Value {
         "diffuse_intensity": "optional 0..2 (default 0.5): blends prefiltered diffuse irradiance over global ambient inside the probe volume",
         "priority": "optional integer -100..100 (default 0): higher priority wins where volumes overlap (tie-broken by smaller volume)",
         "source": "{mode: scene, near? 0.1, far? 120, capture_sky? true, background_color? [0,0,0]} | {mode: equirectangular, path: '.hdr/.png', rotation_degrees? 0} | {mode: gradient, sky, equator, ground: rgb}",
-        "refresh": "optional on_load | on_change (default on_change) for scene probes",
+        "refresh": "optional on_load | on_change (default on_change) for scene probes; on_change captures again whenever something within about 1.7*far of the probe changes, so keep far small or use on_load near things that always move",
         "enabled": "optional bool (default true)",
         "budget": format!("up to {MAX_AUTHORED_REFLECTION_PROBES} authored probes per world; top {MAX_REFLECTION_PROBES} active probes packed on GPU ({IBL_CUBEMAP_RES}x{IBL_CUBEMAP_RES} Rgba16Float, {IBL_PREFILTER_MIPS} GGX mips + {IBL_IRRADIANCE_RES}x{IBL_IRRADIANCE_RES} irradiance)")
     })
