@@ -1037,16 +1037,21 @@ impl Editor {
         let previous = std::mem::replace(&mut self.world, world);
         self.world_version += 1;
         self.forget_missing();
-        // Live Inspector: an edit or drag started while the earlier write was staging stays
-        // (its baseline is that write's values); it commits once the queue drains.
-        let busy = self.dirty() || self.drag.is_some() || self.scene_input.point_drag.is_some();
-        if !(self.prefs.live_inspector && busy) {
-            self.reset_draft();
-        }
+        self.settle_draft();
         if let Some(id) = select {
             self.select(Some(id));
         }
         previous
+    }
+
+    /// The world now has the write the draft was sent with.
+    /// Live Inspector: an edit or drag started while that write was staging stays (its
+    /// baseline is that write's values); it commits once the queue drains.
+    pub(crate) fn settle_draft(&mut self) {
+        let busy = self.dirty() || self.drag.is_some() || self.scene_input.point_drag.is_some();
+        if !(self.prefs.live_inspector && busy) {
+            self.reset_draft();
+        }
     }
 
     /// The writer committed this editor's own queued writes up to `rev` and nothing else is

@@ -2415,6 +2415,10 @@ impl App {
                     if idle {
                         // Adopt the committed world (same content as the optimistic one).
                         self.reload_after(Some(chain_rev))?;
+                        if matches!(item.stage, Stage::Staging) {
+                            // Committed before its optimistic world was shown.
+                            self.editor.as_mut().unwrap().settle_draft();
+                        }
                         if let Some(id) = select {
                             self.editor.as_mut().unwrap().select(Some(id));
                         }
@@ -7905,6 +7909,38 @@ mod tests {
         let editor = app.editor.as_mut().unwrap();
         assert!(!editor.dirty(), "{}", editor.status);
         assert!(!editor.restore_submitted(), "nothing left to restore");
+    }
+
+    #[test]
+    fn a_draft_is_saved_also_when_the_commit_overtakes_its_staging() {
+        let mut app = writer_app("draft-overtaken.sqlite", None);
+        let action = app
+            .editor
+            .as_mut()
+            .unwrap()
+            .test_inspector_apply_position([6.0, 1.0, 0.0]);
+        app.editor_action(action).unwrap();
+        // The optimistic world does not arrive before the commit.
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let staging = &mut app.writes.as_mut().unwrap().staging;
+        let (seq, job) = staging.take().unwrap();
+        job.detach();
+        let late = crate::jobs::Job::spawn(
+            "stage",
+            "held".to_owned(),
+            std::time::Duration::from_secs(60),
+            move |_| {
+                let _ = held.recv();
+                anyhow::bail!("too late")
+            },
+        );
+        *staging = Some((seq, late.unwrap()));
+        drain(&mut app);
+        drop(hold);
+        let editor = app.editor.as_ref().unwrap();
+        assert!(editor.status.contains("Committed"), "{}", editor.status);
+        assert_eq!(box_x(&editor.world), 6.0);
+        assert!(!editor.dirty(), "what was saved is no unsaved draft");
     }
 
     fn editor_view(
