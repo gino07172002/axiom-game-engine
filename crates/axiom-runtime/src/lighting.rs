@@ -305,7 +305,7 @@ impl PackedLighting {
 /// The legacy sun shadow matrix (eye (-45, 75, 35) looking at the origin).
 pub fn legacy_light_vp(extent: f32) -> Mat4 {
     Mat4::orthographic_rh(-extent, extent, -extent, extent, 1.0, 170.0)
-        * Mat4::look_at_rh(Vec3::new(-45.0, 75.0, 35.0), Vec3::ZERO, Vec3::Y)
+        * Mat4::look_at_rh(LEGACY_SUN_EYE, Vec3::ZERO, Vec3::Y)
 }
 
 /// Orthographic shadow matrix for a sun shining from `toward` (unit, pointing at the
@@ -354,17 +354,38 @@ fn sphere_in_frustum(planes: &[glam::Vec4; 6], center: Vec3, radius: f32) -> boo
     true
 }
 
-/// Direction to the sun that casts shadows (the first directional light, or the legacy sun of a
-/// world without one); `None` when it casts none.
-pub(crate) fn shadow_sun(frame: &RenderFrame) -> Option<Vec3> {
+/// Where the legacy sun shadow map is seen from. Not quite the direction of the light
+/// ([`DEFAULT_SUN_TOWARD`]), which other maps of the same sun use.
+const LEGACY_SUN_EYE: Vec3 = Vec3::new(-45.0, 75.0, 35.0);
+
+/// Directions to the sun in the shadow maps of a frame (that of the first directional light, or
+/// of the legacy sun of a world without one); none when it casts no shadow.
+pub(crate) fn shadow_suns(frame: &RenderFrame) -> [Option<Vec3>; 2] {
     match frame
         .scene_lights
         .iter()
         .find(|l| l.light.kind == LightKind::Directional)
     {
-        Some(l) => l.light.shadows.then_some(-l.direction),
-        None => Some(Vec3::from_array(DEFAULT_SUN_TOWARD).normalize()),
+        Some(l) => [l.light.shadows.then_some(-l.direction), None],
+        None => [
+            Some(Vec3::from_array(DEFAULT_SUN_TOWARD).normalize()),
+            frame
+                .shadow_center
+                .is_none()
+                .then(|| LEGACY_SUN_EYE.normalize()),
+        ],
     }
+}
+
+/// Whether a world authors its lighting: its meshes then use the shared lighting model instead
+/// of the legacy flat key light.
+pub(crate) fn authored(frame: &RenderFrame) -> bool {
+    let env = &frame.environment;
+    let sun = |l: &crate::presentation::SceneLight| l.light.kind == LightKind::Directional;
+    frame.scene_lights.iter().any(sun)
+        || env.ambient.is_some()
+        || env.fog.is_some()
+        || env.sky.is_some()
 }
 
 /// The matrix of the sun 0 shadow map reaching `extent` around the frame's shadow centre.
@@ -387,8 +408,19 @@ fn sun_map_vp(frame: &RenderFrame, extent: f32, texels: u32) -> Mat4 {
 /// The volume of the sun shadow map for culling, a bit larger than the map; `None` when the sun
 /// casts no shadow. The centre may still move a little until the frame is drawn.
 pub(crate) fn sun_map_for_culling(frame: &RenderFrame) -> Option<Mat4> {
-    shadow_sun(frame)
-        .map(|_| sun_map_vp(frame, frame.settings.shadow_extent + 8.0, SUN_SHADOW_TEXELS))
+    const LARGER: f32 = 8.0;
+    shadow_suns(frame)[0]?;
+    let map = sun_map_vp(
+        frame,
+        frame.settings.shadow_extent + LARGER,
+        SUN_SHADOW_TEXELS,
+    );
+    // Its depth goes from 0 to 1 over 169 m (the legacy map) or more.
+    let deeper = LARGER / 169.0;
+    let depth = 1.0 / (1.0 + 2.0 * deeper);
+    let widen = Mat4::from_translation(Vec3::Z * (deeper * depth))
+        * Mat4::from_scale(Vec3::new(1.0, 1.0, depth));
+    Some(widen * map)
 }
 
 /// How far from its position a local light can light something.
@@ -445,7 +477,7 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
     let view_frustums: Vec<[glam::Vec4; 6]> = frame
         .views
         .iter()
-        .map(|v| crate::static_mesh::frustum_planes(v, 3.6))
+        .map(crate::static_mesh::widest_frustum)
         .collect();
     let camera_anchors: Vec<(Vec3, Vec3)> = frame
         .views
@@ -616,8 +648,7 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
     }
 
     let env = &frame.environment;
-    let authored =
-        !directional.is_empty() || env.ambient.is_some() || env.fog.is_some() || env.sky.is_some();
+    let authored = authored(frame);
     // The procedural sky follows sun 0 (the first directional light or the default sun).
     let sky_params = SkyParams::new(
         env.sky.as_ref(),

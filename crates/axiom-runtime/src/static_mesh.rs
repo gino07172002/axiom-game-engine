@@ -306,6 +306,13 @@ impl StaticMeshSystem {
     }
 }
 
+/// What a view can show on any screen: the actual aspect is not known yet, so this takes a
+/// super-ultrawide one (3.6 covers 32:9 monitors), wider still for a flat viewport.
+pub(crate) fn widest_frustum(view: &RenderView) -> [Vec4; 6] {
+    let [_, _, w, h] = view.camera.viewport;
+    frustum_planes(view, 3.6 * (w / h).max(1.0))
+}
+
 /// Extracts 6 frustum planes `(nx, ny, nz, d)` where `n.dot(p) + d >= 0` is inside.
 pub(crate) fn frustum_planes(view: &RenderView, aspect: f32) -> [Vec4; 6] {
     let projection = match view.camera.projection {
@@ -392,10 +399,7 @@ impl RuntimeSystem for StaticMeshSystem {
             return;
         }
         let matrices = state.matrices();
-        // Use a conservative super-ultrawide aspect (3.6, covers 32:9 monitors) for frustum
-        // culling since actual swapchain aspect may be wider than 16:9; never cull visible edges.
-        let view_frustums: Vec<[Vec4; 6]> =
-            frame.views.iter().map(|v| frustum_planes(v, 3.6)).collect();
+        let view_frustums: Vec<[Vec4; 6]> = frame.views.iter().map(widest_frustum).collect();
         let sun_map = crate::lighting::sun_map_for_culling(frame);
         let casting = crate::probe_reach::Casting::of(frame);
         for entry in &self.entries {
@@ -412,7 +416,7 @@ impl RuntimeSystem for StaticMeshSystem {
                     .any(|planes| aabb_in_frustum(planes, wmin, wmax));
                 let in_shadow = entry.cast_shadow && casting.maps(sun_map, (wmin, wmax));
                 let in_probe = frame.probes.iter().any(|sp| {
-                    crate::probe_reach::Reach::of(sp)
+                    crate::probe_reach::Reach::of(sp, frame.settings.shadow_extent)
                         .is_some_and(|reach| reach.needs((wmin, wmax), entry.cast_shadow, &casting))
                 });
                 if !in_view && !in_shadow {

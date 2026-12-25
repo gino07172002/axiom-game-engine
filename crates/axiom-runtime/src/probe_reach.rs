@@ -20,6 +20,12 @@ use std::sync::{Arc, Mutex, Weak};
 
 /// Depth range of the sun shadow projection (`crate::lighting::sun_light_vp_at`).
 const SUN_SHADOW_RANGE: f32 = 190.0;
+/// How many texels beside a point a shadow map is still read for it: the corner of the bilinear
+/// 3x3 filter and the offset along the normal (shadow.wgsl, shadow_local.wgsl).
+const FILTER_TEXELS: f32 = 4.5;
+/// The smallest sun shadow map a renderer uses (`Renderer::set_shadow_texels`): the shadow
+/// quality of the player decides nothing here.
+const COARSEST_SUN_MAP: f32 = 512.0;
 
 /// A world-space box `(min, max)`.
 pub(crate) type Bounds = (Vec3, Vec3);
@@ -34,43 +40,62 @@ pub type AtlasContent<'a> = &'a dyn Fn(&str) -> Option<(u32, u32, u64)>;
 #[derive(Clone, Copy)]
 pub(crate) struct Reach {
     center: Vec3,
-    radius: f32,
+    far: f32,
+    /// How far beside a shadow of the sun its filtered edge reaches in the capture.
+    sun_blur: f32,
 }
 
 impl Reach {
-    pub(crate) fn of(sp: &SceneProbe) -> Option<Self> {
+    /// `shadow_extent` is that of the frame's settings.
+    pub(crate) fn of(sp: &SceneProbe, shadow_extent: f32) -> Option<Self> {
         match sp.probe.source {
-            // sqrt(3) * far bounds the far corners of all 6 90-degree capture faces.
             ReflectionProbeSource::Scene { far, .. } => Some(Self {
                 center: sp.position,
-                radius: far * 1.732_050_8,
+                far,
+                // A capture with a shadow map of its own widens it (render.rs).
+                sun_blur: FILTER_TEXELS * 2.0 * shadow_extent.max(far.min(120.0))
+                    / COARSEST_SUN_MAP,
             }),
             _ => None,
         }
     }
 
+    /// The six 90-degree capture faces, each ending at a plane `far` away, fill a cube.
     fn cube(&self) -> Bounds {
-        let r = Vec3::splat(self.radius);
+        let r = Vec3::splat(self.far);
         (self.center - r, self.center + r)
+    }
+
+    /// Distance to the corners of the cube (`crate::lighting::pack_local_lights_for_point`).
+    fn radius(&self) -> f32 {
+        self.far * 1.732_050_8
     }
 
     /// Whether the static-mesh culling must keep a mesh for this probe: it is in the volume, or
     /// its shadow may fall into it. (Conservative: it does not know the receivers.)
     pub(crate) fn needs(&self, item: Bounds, casts: bool, casting: &Casting) -> bool {
-        overlaps(item, self.cube()) || casts && casting.shades(item, self.cube())
+        overlaps(item, self.cube()) || casts && casting.shades(item, self.cube(), self.sun_blur)
     }
 
     fn lit_by(&self, light: &SceneLight) -> bool {
-        light.position.distance(self.center) <= self.radius + crate::lighting::light_reach(light)
+        light.position.distance(self.center) <= self.radius() + crate::lighting::light_reach(light)
     }
 }
 
 /// The lights of a frame that cast shadows.
 pub(crate) struct Casting {
-    /// Direction to the sun.
-    sun: Option<Vec3>,
-    /// Position and range of the spot and point lights that got a shadow map.
-    lamps: [Option<(Vec3, f32)>; MAX_SPOT_SHADOWS + MAX_POINT_SHADOWS],
+    /// Directions to the sun, by the shadow map a capture may use.
+    suns: [Option<Vec3>; 2],
+    /// The spot and point lights that got a shadow map.
+    lamps: [Option<Lamp>; MAX_SPOT_SHADOWS + MAX_POINT_SHADOWS],
+}
+
+#[derive(Clone, Copy)]
+struct Lamp {
+    position: Vec3,
+    range: f32,
+    /// How far beside a shadow its filtered edge reaches, at most.
+    blur: f32,
 }
 
 impl Casting {
@@ -84,45 +109,50 @@ impl Casting {
     ) -> Self {
         let mut lamps = [None; MAX_SPOT_SHADOWS + MAX_POINT_SHADOWS];
         let chosen = plan.spot.iter().chain(&plan.point);
-        for (lamp, index) in lamps.iter_mut().zip(chosen) {
+        let texels = plan.spot_texel.iter().chain(&plan.point_texel);
+        for ((lamp, index), texel) in lamps.iter_mut().zip(chosen).zip(texels) {
             *lamp = index.map(|i| {
                 let light = &frame.scene_lights[i];
-                (light.position, light.light.range.unwrap_or(1.0))
+                let range = light.light.range.unwrap_or(1.0);
+                Lamp {
+                    position: light.position,
+                    range,
+                    blur: FILTER_TEXELS * texel * range,
+                }
             });
         }
         Self {
-            sun: crate::lighting::shadow_sun(frame),
+            suns: crate::lighting::shadow_suns(frame),
             lamps,
         }
     }
 
     /// Whether `item` can be in the shadow map of a spot or point light.
     fn lamp_reaches(&self, item: Bounds) -> bool {
-        self.lamps.iter().flatten().any(|(position, range)| {
-            let reach = Vec3::splat(*range);
-            overlaps(item, (*position - reach, *position + reach))
+        self.lamps.iter().flatten().any(|lamp| {
+            let reach = Vec3::splat(lamp.range);
+            overlaps(item, (lamp.position - reach, lamp.position + reach))
         })
     }
 
     /// Whether `item` can be in the shadow map of the sun (`sun_map` is its matrix, when there
-    /// is one) or of a local light: beside the first, no shadow of it falls into the map.
+    /// is one) or of a local light: out of the first, no shadow of it falls into the map.
     pub(crate) fn maps(&self, sun_map: Option<Mat4>, item: Bounds) -> bool {
         let in_sun_map = sun_map.is_some_and(|map| {
             let (min, max) = crate::static_mesh::transform_aabb(map, item.0, item.1);
-            min.x <= 1.0 && max.x >= -1.0 && min.y <= 1.0 && max.y >= -1.0
+            let map = (Vec3::new(-1.0, -1.0, 0.0), Vec3::ONE);
+            overlaps((min, max), map)
         });
         in_sun_map || self.lamp_reaches(item)
     }
 
     /// Whether a shadow of the box `item` can fall on the box `onto`.
-    fn shades(&self, item: Bounds, onto: Bounds) -> bool {
-        self.sun
-            .is_some_and(|toward| shadow_falls_on(toward, item, onto))
-            || self
-                .lamps
-                .iter()
-                .flatten()
-                .any(|(position, range)| lamp_shadow_falls_on(*position, *range, item, onto))
+    fn shades(&self, item: Bounds, onto: Bounds, sun_blur: f32) -> bool {
+        let suns = || self.suns.iter().flatten();
+        suns().any(|toward| shadow_falls_on(*toward, item, grown(onto, sun_blur)))
+            || self.lamps.iter().flatten().any(|lamp| {
+                lamp_shadow_falls_on(lamp.position, lamp.range, item, grown(onto, lamp.blur))
+            })
     }
 }
 
@@ -135,16 +165,19 @@ pub(crate) struct MainPasses {
 }
 
 impl MainPasses {
-    /// `views` are those the renderer draws: they can differ from `frame.views`, by which the
-    /// static meshes were culled.
+    /// `views` are those the renderer draws, on a target of `size` pixels: they can differ from
+    /// `frame.views`, by which the static meshes were culled.
     pub(crate) fn of(
         frame: &RenderFrame,
         views: &[RenderView],
+        size: [u32; 2],
         lighting: &crate::lighting::PackedLighting,
     ) -> Self {
         let mut planes = [None; axiom_core::MAX_CAMERAS];
         for (out, view) in planes.iter_mut().zip(views) {
-            *out = Some(crate::static_mesh::frustum_planes(view, 3.6));
+            let (viewport, _) = crate::render::pixel_rect(view.camera.viewport, size[0], size[1]);
+            let aspect = viewport[2] / viewport[3];
+            *out = Some(crate::static_mesh::frustum_planes(view, aspect));
         }
         Self {
             views: planes,
@@ -165,6 +198,10 @@ impl MainPasses {
     pub(crate) fn shadow(&self, item: Bounds) -> bool {
         self.casting.maps(self.sun_map, item)
     }
+}
+
+fn grown(item: Bounds, by: f32) -> Bounds {
+    (item.0 - Vec3::splat(by), item.1 + Vec3::splat(by))
 }
 
 fn overlaps(a: Bounds, b: Bounds) -> bool {
@@ -272,6 +309,9 @@ struct Signed {
     receivers: Option<Bounds>,
     sum: u64,
     count: u64,
+    /// The local lights in the order of the frame, and how many they are.
+    lights: DefaultHasher,
+    light_count: usize,
 }
 
 impl Signed {
@@ -292,12 +332,29 @@ impl Signed {
             || casts
                 && self
                     .receivers
-                    .is_some_and(|onto| casting.shades(item, onto))
+                    .is_some_and(|onto| casting.shades(item, onto, self.reach.sun_blur))
     }
 
     fn add(&mut self, hash: u64) {
         self.sum = self.sum.wrapping_add(hash);
         self.count += 1;
+    }
+
+    fn add_light(&mut self, hash: u64) {
+        self.add(hash);
+        hash.hash(&mut self.lights);
+        self.light_count += 1;
+    }
+
+    fn finish(&self) -> u64 {
+        hash_of(|h| {
+            self.sum.hash(h);
+            self.count.hash(h);
+            // Of more lights than fit, the order can decide which ones light the capture.
+            if self.light_count > crate::lighting::GPU_LOCAL_LIGHTS {
+                self.lights.finish().hash(h);
+            }
+        })
     }
 }
 
@@ -312,13 +369,15 @@ pub(crate) fn signatures(
         .iter()
         .map(|sp| {
             (sp.probe.refresh == ProbeRefresh::OnChange)
-                .then(|| Reach::of(sp))
+                .then(|| Reach::of(sp, frame.settings.shadow_extent))
                 .flatten()
                 .map(|reach| Signed {
                     reach,
                     receivers: None,
                     sum: 0,
                     count: 0,
+                    lights: DefaultHasher::new(),
+                    light_count: 0,
                 })
         })
         .collect();
@@ -368,17 +427,19 @@ pub(crate) fn signatures(
             }
         }
     };
+    let cube_material = |index: usize| {
+        // In ascending order, as the renderer needs them to be.
+        let ranges = &frame.cube_materials;
+        let next = ranges.partition_point(|(range, _)| range.start as usize <= index);
+        let (range, id) = ranges[..next].last()?;
+        ((index as u32) < range.end).then_some(id.as_str())
+    };
     for (index, (instance, item)) in frame.instances.iter().zip(cubes).enumerate() {
         add(*item, true, &|| {
             hash_of(|h| {
                 1u8.hash(h);
                 bytemuck::bytes_of(instance).hash(h);
-                let id = frame
-                    .cube_materials
-                    .iter()
-                    .find(|(range, _)| range.contains(&(index as u32)))
-                    .map(|(_, id)| id.as_str());
-                material(id, h);
+                material(cube_material(index), h);
             })
         });
     }
@@ -397,7 +458,7 @@ pub(crate) fn signatures(
     for probe in signed.iter_mut().flatten() {
         for (index, light) in frame.scene_lights.iter().enumerate() {
             if light.light.kind != LightKind::Directional && probe.reach.lit_by(light) {
-                probe.add(hash_of(|h| {
+                probe.add_light(hash_of(|h| {
                     3u8.hash(h);
                     crate::ibl::hash_scene_light(light, h);
                     // Lights elsewhere can take or free the few shadow maps.
@@ -407,8 +468,8 @@ pub(crate) fn signatures(
         }
         for light in &frame.lights {
             let distance = light.position.distance(probe.reach.center);
-            if distance <= probe.reach.radius + light.radius {
-                probe.add(hash_of(|h| {
+            if distance <= probe.reach.radius() + light.radius {
+                probe.add_light(hash_of(|h| {
                     4u8.hash(h);
                     for v in light.position.to_array().into_iter().chain(light.color) {
                         v.to_bits().hash(h);
@@ -421,14 +482,7 @@ pub(crate) fn signatures(
     }
     signed
         .iter()
-        .map(|probe| {
-            probe.as_ref().map_or(0, |p| {
-                hash_of(|h| {
-                    p.sum.hash(h);
-                    p.count.hash(h);
-                })
-            })
-        })
+        .map(|probe| probe.as_ref().map_or(0, Signed::finish))
         .collect()
 }
 
@@ -495,9 +549,9 @@ mod tests {
 
     #[test]
     fn only_what_a_probe_can_capture_counts() {
-        // The volume ends at 17.3 m.
+        // The volume ends at 10 m.
         let base = signature(&frame([30.0, 0.9, 0.0]));
-        for elsewhere in [[31.0, 0.9, 0.0], [-60.0, 0.9, 4.0], [22.0, 0.9, 0.0]] {
+        for elsewhere in [[31.0, 0.9, 0.0], [-60.0, 0.9, 4.0], [0.0, 0.9, 12.0]] {
             assert_eq!(signature(&frame(elsewhere)), base, "{elsewhere:?}");
         }
         let near = signature(&frame([6.0, 0.9, 0.0]));
@@ -538,7 +592,7 @@ mod tests {
         let base = signature(&a);
         a.scene_lights.push(light("lamp", "point", Vec3::X * 40.0));
         assert_eq!(signature(&a), base);
-        // 17.3 m and a range of 5 m.
+        // The corners of the volume are 17.3 m away, the lamp shines 5 m.
         a.scene_lights[1].position = Vec3::X * 21.0;
         let lit = signature(&a);
         assert_ne!(lit, base);
@@ -567,7 +621,7 @@ mod tests {
 
     #[test]
     fn what_a_lamp_throws_shadows_of_counts() {
-        // Lamp at 30 m, the volume ends at 17.3 m, the walker between them.
+        // Lamp at 30 m, the volume ends at 10 m, the walker between them.
         let lit = |walker: [f32; 3], shadows: bool, range: f32| {
             let mut a = frame(walker);
             let mut lamp = light("lamp", "point", Vec3::new(30.0, 3.0, 0.0));
@@ -596,6 +650,102 @@ mod tests {
         other.light.shadows = true;
         a.scene_lights[1] = other;
         assert_ne!(signature(&a), behind);
+    }
+
+    /// The capture takes 32 lamps; of equal ones the first in the frame.
+    #[test]
+    fn the_order_of_more_lamps_than_fit_counts() {
+        let lamps = |count: usize, swapped: bool| {
+            let mut a = frame([6.0, 0.9, 0.0]);
+            for i in 0..count {
+                let mut lamp = light(&format!("lamp_{i}"), "point", Vec3::Y);
+                lamp.light.color = [1.0, 0.0, (i + 1 == count) as u8 as f32];
+                a.scene_lights.push(lamp);
+            }
+            if swapped {
+                a.scene_lights.swap(count - 1, count);
+            }
+            let plan = crate::shadow_local::plan(&a.scene_lights);
+            let at = a.probes[0].position;
+            let (packed, _) = crate::lighting::pack_local_lights_for_point(&a, &plan, at, 10.0);
+            let blue = packed.iter().any(|l| l.color_intensity[2] > 0.0);
+            (signature(&a), blue)
+        };
+        let max = crate::lighting::GPU_LOCAL_LIGHTS;
+        assert_eq!(lamps(max, false), lamps(max, true));
+        let (last, first) = (lamps(max + 1, false), lamps(max + 1, true));
+        assert_eq!((last.1, first.1), (false, true));
+        assert_ne!(last.0, first.0);
+    }
+
+    /// Without a directional light a probe near the origin shares the legacy shadow map, which
+    /// is not seen from quite where the other maps of that sun are.
+    #[test]
+    fn a_caster_on_the_axis_of_the_legacy_map_counts() {
+        let cast = |x: f32, center: Option<Vec3>| {
+            let mut a = frame([x, 50.0, 23.33]);
+            a.scene_lights.clear();
+            a.instances[0] = block([0.0, 0.0, 0.0], [0.5, 0.1, 0.5]);
+            a.instances.remove(1);
+            a.probes = vec![probe(Vec3::Y * 0.5, 5.0)];
+            a.shadow_center = center;
+            signature(&a)
+        };
+        assert_ne!(cast(-30.0, None), cast(-40.0, None));
+        assert_eq!(cast(-40.0, None), cast(-41.0, None));
+        // A map that follows the camera never is the legacy one.
+        assert_eq!(cast(-30.0, Some(Vec3::ZERO)), cast(-40.0, Some(Vec3::ZERO)));
+    }
+
+    #[test]
+    fn a_caster_beside_what_its_filtered_shadow_reaches_counts() {
+        let cast = |edge: f32| {
+            let mut a = frame([edge + 0.25, 20.0, 0.0]);
+            a.scene_lights[0].direction = Vec3::NEG_Y;
+            a.settings.shadow_extent = 33.0;
+            a.instances[0] = block([0.0, 0.0, 0.0], [0.05, 0.1, 0.05]);
+            a.instances.remove(1);
+            a.probes = vec![probe(Vec3::Y * 0.5, 5.0)];
+            signature(&a)
+        };
+        assert_ne!(cast(0.035), cast(0.085));
+        assert_eq!(cast(1.0), cast(1.05));
+
+        // As wide as the texels of a lamp are where it still shines.
+        let lamp = |edge: f32| {
+            let mut a = frame([edge + 0.25, 20.0, 0.0]);
+            a.scene_lights = vec![light("lamp", "point", Vec3::Y * 30.0)];
+            a.scene_lights[0].light.shadows = true;
+            a.scene_lights[0].light.range = Some(40.0);
+            a.instances[0] = block([0.0, 0.0, 0.0], [0.05, 0.1, 0.05]);
+            a.instances.remove(1);
+            a.probes = vec![probe(Vec3::Y * 0.5, 5.0)];
+            // Out of the light of the legacy sun, which shines from -X.
+            a.instances[1].model[3][2] = -0.2;
+            signature(&a)
+        };
+        assert_ne!(lamp(0.1), lamp(0.15));
+        assert_eq!(lamp(2.0), lamp(2.05));
+    }
+
+    #[test]
+    fn a_first_sky_switches_the_lighting_also_for_an_indoor_probe() {
+        let mut a = frame([6.0, 0.9, 0.0]);
+        a.scene_lights.clear();
+        let legacy = crate::ibl::frame_world_signature(&a);
+        let sky = |zenith: f32| {
+            serde_json::from_value(json!({"mode": "gradient",
+                "zenith_color": [zenith, 0.4, 0.8], "horizon_color": [0.7, 0.8, 0.9],
+                "ground_color": [0.3, 0.3, 0.3]}))
+            .unwrap()
+        };
+        a.environment.sky = Some(sky(0.2));
+        let lit = crate::ibl::frame_world_signature(&a);
+        assert_ne!(lit.scene, legacy.scene);
+        a.environment.sky = Some(sky(0.3));
+        let other = crate::ibl::frame_world_signature(&a);
+        assert_eq!(other.scene, lit.scene);
+        assert_ne!(other.sky, lit.sky);
     }
 
     #[test]
@@ -630,14 +780,44 @@ mod tests {
         };
         let lighting = crate::lighting::pack(&frame);
         let behind = (Vec3::new(-1.0, 0.0, 49.0), Vec3::new(1.0, 2.0, 51.0));
-        let away = MainPasses::of(&frame, &[view(-Vec3::Z)], &lighting);
+        let size = [1920, 1080];
+        let away = MainPasses::of(&frame, &[view(-Vec3::Z)], size, &lighting);
         assert!(!away.show(behind) && !away.shadow(behind));
-        let both = MainPasses::of(&frame, &[view(-Vec3::Z), view(Vec3::Z)], &lighting);
+        let both = MainPasses::of(&frame, &[view(-Vec3::Z), view(Vec3::Z)], size, &lighting);
         assert!(both.show(behind));
         // Far out, but on the way of the sun light to the shadow map.
-        let toward = crate::lighting::shadow_sun(&frame).unwrap();
-        let up = toward * 60.0;
-        assert!(away.shadow((up - Vec3::ONE, up + Vec3::ONE)));
+        let toward = crate::lighting::shadow_suns(&frame)[1].unwrap();
+        let caster = |distance: f32| {
+            let at = toward * distance;
+            (at - Vec3::ONE, at + Vec3::ONE)
+        };
+        assert!(away.shadow(caster(60.0)));
+        // The map ends somewhere, also up the light: 92 m before the origin and 77 m behind it.
+        let culled_by = crate::lighting::sun_map_for_culling(&frame);
+        let casting = Casting::of(&frame);
+        for (distance, drawn, kept) in [
+            (90.0, true, true),
+            (96.0, false, true),
+            (110.0, false, false),
+            (-74.0, true, true),
+            (-80.0, false, true),
+            (-95.0, false, false),
+        ] {
+            let item = caster(distance);
+            assert_eq!(away.shadow(item), drawn, "{distance}");
+            assert_eq!(casting.maps(culled_by, item), kept, "{distance}");
+        }
+
+        // A third of the height at the full width: 5.33 to 1, and 26.7 m to each side.
+        let mut flat = view(-Vec3::Z);
+        flat.camera.projection = axiom_core::Projection::Orthographic { height: 10.0 };
+        flat.camera.viewport = [0.0, 0.0, 1.0, 1.0 / 3.0];
+        let beside = |x: f32| (Vec3::new(x, 0.0, -11.0), Vec3::new(x + 1.0, 2.0, -9.0));
+        let widest = crate::static_mesh::widest_frustum(&flat);
+        let flat = MainPasses::of(&frame, &[flat], size, &lighting);
+        assert!(flat.show(beside(22.0)) && !flat.show(beside(28.0)));
+        let (min, max) = beside(22.0);
+        assert!(crate::static_mesh::aabb_in_frustum(&widest, min, max));
     }
 
     /// The shadow map follows the camera: what throws a shadow into it from behind the camera is
@@ -771,7 +951,7 @@ mod tests {
             centers.push(frame.shadow_center.unwrap());
             // What only the probe needs is in no other pass.
             let lighting = crate::lighting::pack(&frame);
-            let passes = MainPasses::of(&frame, &frame.views, &lighting);
+            let passes = MainPasses::of(&frame, &frame.views, [1280, 720], &lighting);
             for m in &frame.meshes {
                 if let Some(item) = m.probe_bounds {
                     let drawn = passes.show(item) || passes.shadow(item);

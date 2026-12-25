@@ -1458,6 +1458,8 @@ pub fn frame_world_signature_with_shadow(frame: &RenderFrame, shadow_texels: u32
     }
     // Not where it is: a capture in a world with a moving shadow centre renders its own shadow.
     frame.shadow_center.is_some().hash(&mut h);
+    // A first sky counts here, also for the probes that do not capture the sky.
+    crate::lighting::authored(frame).hash(&mut h);
     // Hash custom shader/material value content (stable across unrelated WorldRuntime rebuilds).
     frame.shaders.programs.len().hash(&mut h);
     for (k, hook) in &frame.shaders.programs {

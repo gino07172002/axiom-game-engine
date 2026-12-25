@@ -1460,8 +1460,9 @@ impl Renderer {
                 &strict_images.atlases,
                 &mut |path| ibl.request_atlas(path),
             )?;
+            let size = [self.config.width, self.config.height];
             self.meshes
-                .cull(|| crate::probe_reach::MainPasses::of(snapshot, views, &lighting));
+                .cull(|| crate::probe_reach::MainPasses::of(snapshot, views, size, &lighting));
             if strict {
                 if let Some((reason, entity, lightmap)) = self.meshes.lightmap_unready() {
                     let error = self
