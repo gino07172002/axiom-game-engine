@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-25 — Claude (Opus 5.6) — Axiom UI `v0.11.0-m11c`; Codex round 29 (branch `engine-separation`, local only, never pushed)
+
+**Done:** the pin of Axiom UI moved from `c2595a0` to `2fc6ae9` (also `fixtures/external-plugin/Cargo.lock`); no engine code changed. G-90 is fixed there. Round 29 had one P1, which does not happen with this version (a test covers it); the review of this segment is closed. New rule of the user (AGENTS.md, PLAN): gaps are filled in `D:\Axiom_UI` itself in batches.
+
+**Verification (debug):** `277fbb8`: 1698 passed / 0 failed / 9 ignored, fmt, clippy, B1-B3, fixture exit 0, `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261225-094624-749`). The upgrade: `axiom-runtime` lib tests 760 passed / 0 failed / 8 ignored; frame cost with the old and the new version measured in turn, no difference beyond noise (GAPS G-90). The full gate and smoke of this commit: next entry.
+
+**Not verified:** a live window (real mouse, keyboard, input method); performance of the new panels; the long smokes since `37f52c4`; most features of m11 to m11c in the engine (accepted one by one as their workarounds go).
+
+**Next:** the first batch in `D:\Axiom_UI`: G-89, G-91 to G-95, G-120 to G-122. Beside it, in the engine: remove the workarounds of G-71 to G-88 and G-100 to G-102, then the panels that waited (PLAN: what is left).
+
 ## 2026-12-25 — Claude (Opus 5.6) — Codex round 28 fixes (branch `engine-separation`, local only, never pushed)
 
 **Done:** round 28 (0 P0, 3 P1): 2 fixed (one of them came from the round 27 fix), 1 declined with its reason in PLAN.

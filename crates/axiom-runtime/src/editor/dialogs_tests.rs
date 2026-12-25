@@ -763,6 +763,25 @@ fn a_menu_whose_entries_moved_under_a_held_button_gives_none() {
     }
     assert_eq!((runs.len(), d.bars.has_panel_menu()), (1, false));
     runs.clear();
+    // The menu of a panel goes when the menu row or a drop-down is opened, changed or not.
+    let file = d.text("File").unwrap();
+    let scene = d.place("scene");
+    for (changed, at) in [(false, file), (false, scene), (true, file), (true, scene)] {
+        h.editor.selected = None;
+        h.editor.panel_menu = Some(menu());
+        assert!(d.open_panel_menu(&mut h.editor));
+        assert!(d.entry("Only entry").is_some());
+        h.editor.selected = changed.then(|| "stage/crate".into());
+        for down in [true, false] {
+            (d.bars.button(left, down, at, &h.editor, &mut runs)).unwrap();
+        }
+        d.frame(&h.editor);
+        assert!(d.entry("Only entry").is_none(), "{changed} {at:?}");
+        assert!(!d.bars.has_panel_menu());
+        assert_eq!(runs, []);
+        d.bars.close();
+        d.frame(&h.editor);
+    }
     h.editor.selected = None;
     h.editor.panel_menu = Some(menu());
     assert!(d.open_panel_menu(&mut h.editor));

@@ -8,15 +8,14 @@
 
 需要、但 Axiom UI 目前做不到或不完整的功能,依「擋住哪個階段」排序。每項的「完成條件」是引擎這邊回來驗收的方式;細節與發生位置見下面紀錄的同號條目。
 
-- **對照版本**:引擎固定在 `c2595a0`(tag `v0.10.0-m10e`)。上一份清單(對照 `dbfb6be` 的 F0–F2)已逐項驗收,狀態見下方各條目;更早的清單在 git 歷史裡。
-- **`v0.11.0-m11b`(`4f198e6`)試升級**(2026-12-24):引擎不用改就能編譯,但 12 個測試失敗,全部來自下面的 R1。引擎先留在 `c2595a0`;R1 修好後再升級並逐項驗收 M11 與 M11b 的功能,在那之前下表各項都還沒有驗收。
+- **對照版本**:引擎固定在 `2fc6ae9`(tag `v0.11.0-m11c`,2026-12-25 起)。更早的清單在 git 歷史裡。
+- **升級**(2026-12-25):引擎不用改;上次試 `v0.11.0-m11b` 失敗的 12 個測試都通過。下表由上游的測試涵蓋的項目(G-71 到 G-88、G-100 到 G-102),引擎用到、拿掉繞法時再逐項驗收;上游沒有提到 G-89、G-91 到 G-95、G-120 到 G-122,這 9 條是我們自己去 `D:\Axiom_UI` 補的第一批。
 - **做完之後**:提交到 Axiom UI 並給 commit,引擎升級固定的 rev,逐項驗收、更新狀態。
 
 ### 還缺的
 
 | 優先 | 功能 | 完成條件 | 缺口 |
 |---|---|---|---|
-| R1 必要(擋住升級) | 宿主用 `set_state` 改了影響版面的綁定值(`visible=@x`、`w=@x`、`h=@x`、`text=@x`…),下一次 `resolve` 要重新排版 | `Panel #p visible=@show`:先以 `show=false` 排版一次,`set_state(show, true)` 後再排版,`layout_rect("p")` 有值;`w=@w` 從 100 改成 200,矩形寬變成 200。兩者都要在「第一次排版之後」測 | G-90 |
 | F1 必要 | `Slider` 用過之後仍跟著綁定值走(宿主改值、撤銷、寫入失敗時滑塊要回到真正的值);拖曳中才用自己的草稿 | 拖一次滑桿後由宿主 `set_state` 同一路徑,滑塊畫在新值 | G-75 |
 | F2 必要 | `Button` 文字可以靠左(`text_align=left`) | 清單式按鈕(展場目錄、之後編輯器的清單)文字靠左對齊 | G-73 |
 | F3 必要 | 查詢元件在畫面上的矩形(含捲動與裁切),以及「捲到看得見」(`scroll_into_view(id)`) | `ScrollView` 捲動後,宿主拿到的矩形跟著動;不用自己算捲動量 | G-76 |
@@ -151,7 +150,7 @@ B 組(`encode_to_view`、`prepare`、`hit_test`、`release_gpu_resources`、共�
 | G-87 | 顯示清單只要有一處改變,繪製端就整張重建:每段文字重新整形、全部頂點重新上傳(`build_fast_batch`,讀碼) | M4b:1920×1080 的清單每幀捲動 7 px,約 50 列、150 段文字:引擎端排版 0.09 ms,加上繪製 2.4 ms(debug、依賴 opt-level 2,中位數,200 幀) | 小(只在內容改變的幀;不變時不重畫) | 不繞過 | 待 Axiom UI |
 | G-88 | `MenuBar`、`ContextMenu` 沒有鍵盤操作:`MenuBar` 不能取得焦點,`ContextMenu` 能取得焦點但沒有選中的項目(讀碼) | Codex 第 17 輪:編輯器的列無法用鍵盤到達 | 中(選單列與開啟後的下拉清單只能用滑鼠;每個命令仍可從命令面板執行) | 工具列按鈕由引擎端接上 Tab、Enter、Space(`Bars::key`);選單跳過 | 待 Axiom UI |
 | G-89 | 任何一個按鍵放開都會解除滑鼠捕捉(`pipeline.rs` 的 `pointerup` 結尾,`e67b0e9` 仍是如此),進行中的左鍵拖曳就斷了 | Codex 第 18 輪:Assets 的捲軸拖到一半按放右鍵(測試實測) | 小(少見;滑桿、分隔線、捲軸都受影響) | 引擎端的面板一次只接受一個按鍵的按壓(`Panel::event`) | 已繞過,待 Axiom UI |
-| G-90 | m11 起的退步:`UiSession::set_state` 呼叫 `sync_bound_resolved_props`(`crates/axiom-ui-core/src/pipeline.rs`),把新值直接寫進 `resolved_props`;接著 `resolve` 拿它當「舊值」和新解析的比較(`layout_relevant_props_changed(&prev_resolved, &self.resolved_props)`),看不出差別,`dirty_layout` 維持 false,畫面用新值、版面用舊的 | 試升級 `4f198e6`:Assets 欄寬與圖塊大小、Build 進度與取消、Graphs 工具列、動畫分頁、內容 HUD(隱藏的 HUD 仍吃掉點擊)等 12 個測試失敗;在暫存複本拿掉寫入 `resolved_props` 的那段迴圈後,12 個都通過 | 做不到(不能升級) | 建議:同步時若改到的是影響版面的屬性(`LAYOUT_KEYS`),同時設 `dirty_layout = true`;或只同步 `EditBuffer`,不碰 `resolved_props`(G-86 只需要前者,引擎的連續輸入測試在拿掉後仍通過)。另外,這個函式每次 `set_state` 都走訪整棵樹,節點多、每幀改很多值時成本會放大(讀碼,未量測) | 待 Axiom UI |
+| G-90 | m11 起的退步:`UiSession::set_state` 呼叫 `sync_bound_resolved_props`(`crates/axiom-ui-core/src/pipeline.rs`),把新值直接寫進 `resolved_props`;接著 `resolve` 拿它當「舊值」和新解析的比較(`layout_relevant_props_changed(&prev_resolved, &self.resolved_props)`),看不出差別,`dirty_layout` 維持 false,畫面用新值、版面用舊的 | 試升級 `4f198e6`:Assets 欄寬與圖塊大小、Build 進度與取消、Graphs 工具列、動畫分頁、內容 HUD(隱藏的 HUD 仍吃掉點擊)等 12 個測試失敗;在暫存複本拿掉寫入 `resolved_props` 的那段迴圈後,12 個都通過 | 做不到(不能升級) | 建議:同步時若改到的是影響版面的屬性(`LAYOUT_KEYS`),同時設 `dirty_layout = true`;或只同步 `EditBuffer`,不碰 `resolved_props`(G-86 只需要前者,引擎的連續輸入測試在拿掉後仍通過)。另外,這個函式每次 `set_state` 都走訪整棵樹,節點多、每幀改很多值時成本會放大(讀碼,未量測) | 上游已修(`2fc6ae9`):同步時留下舊值,排版時拿舊值比較。那 12 個測試通過。`set_state` 走訪整棵樹的成本量過(debug,新舊版交替各兩次、每種操作 800 幀):閒置、換選取、工具列每幀換一個數字,中位數都在雜訊內(約 0.8、2.0、2.2 ms) |
 | G-91 | `Row fill` 裡並排的 `Column fill` 中,`Text wrap=true` 畫成兩行,高度卻只有一行,第二行蓋到下一個元件。看起來高度是用整列(分欄之前)的寬度量的;原因待證實 | Proposals 分頁右欄的「base revision」警告,1280 px 寬(2026-12-24,`c2595a0`,見到畫面) | 小(改成一行短字) | 欄寬決定後再量折行文字的高度 | 已繞過(文字縮成一行,說明放在提示) |
 | G-92 | `Input` 的復原紀錄存在元件狀態裡(`undo_stack`、`redo_stack`),宿主換掉綁定值時不會清;一個欄位輪流編輯不同的對象時,Ctrl+Z 會把前一個對象的文字放進現在這個。`UiSession` 沒有公開的接口可以清 | Codex 第 22 輪:Localization 的格子、Hierarchy 的改名(測試實測) | 錯(可能寫入別格的文字) | 引擎端在 `Panel::focus` 經由 `session.engine.instances` 直接移除這兩個狀態 | 已繞過,待 Axiom UI |
 | G-93 | 滾輪事件只往上傳給祖先:`Overlay` 裡蓋在清單上的 `Input` 不處理滾輪時,下面同層的清單也收不到 | Codex 第 22 輪:Localization 編輯中的格子(測試實測) | 小(清單在那一格上捲不動) | 引擎端看到指標在清單範圍內的文字欄上時,直接捲動清單(`Panel::event`) | 已繞過,待 Axiom UI |
