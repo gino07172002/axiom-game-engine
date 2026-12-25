@@ -41,7 +41,18 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        shell: pwsh
+        # The log is only for people who are signed in; what failed is written as annotations,
+        # which everybody can read.
+        run: |
+          cargo test --workspace --no-fail-fast 2>&1 | Tee-Object -FilePath test.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Select-String -Path test.log -Pattern '^test .* FAILED$', 'panicked at', '\(exit code' -Context 0, 2 |
+              Select-Object -First 9 |
+              ForEach-Object { "::error::$((@($_.Line) + $_.Context.PostContext) -join ' | ')" }
+            exit $code
+          }
 
       # Engine/gameplay boundary (docs/plans/engine-separation): the generic runtime and the
       # neutral player depend on no gameplay crate, and the single-genre RTS player on no other
