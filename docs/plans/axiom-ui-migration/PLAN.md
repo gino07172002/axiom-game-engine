@@ -28,7 +28,7 @@
 ### 約束
 
 - AGENTS.md 的全部規則仍然有效,只有 egui 那一條按使用者決定修改:headless/editor parity、transaction、hot reload、scenario 重播、存檔相容、16 ms 主執行緒預算、不在熱路徑每幀配置、量測前不宣稱效能。
-- `D:\Axiom_UI` 唯讀。以 git 依賴引用(GitHub `gino07172002/Axiom_UI`),版本固定在一個 commit(見決策 #1)。
+- `D:\Axiom_UI` 不和引擎的修改一起動(缺口成批補,見上面 2026-12-25 的規則)。以 git 依賴引用(GitHub `gino07172002/Axiom_UI`),版本固定在一個 commit(見決策 #1)。
 - 共用版本已對齊:wgpu 24、winit 0.30、glam 0.29。
 - 引擎的 `ui.document`(v1/v2)是內容格式,**不改格式**;換的是它的執行與繪製後端。
 - 生成的內容與既有存檔不得因為換 UI 而失效。

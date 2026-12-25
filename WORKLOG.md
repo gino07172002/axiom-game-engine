@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-25 — Claude (Opus 5.6) — Gate of `53f74aa`; first batch of gaps in Axiom UI (branch `engine-separation`, local only, never pushed)
+
+**Done:** documents only in this repository. In `D:\Axiom_UI`, local branch `engine-gaps-1` (not pushed): G-89, G-91 to G-96, G-120 to G-122, G-124, G-125, G-131, with regression tests; Codex reviews it there round by round. New gaps found on the way: G-126 to G-130.
+
+**Verification (debug):** `53f74aa`: 1698 passed / 1 failed / 9 ignored; the failure, `agent_timeout_is_a_failed_task_and_never_a_zero_token_success` (a 10 s limit, other builds ran beside it), passed alone in 1.28 s; clippy, B1-B3, fixture exit 0, `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261225-105908-951`). `axiom-runtime` lib tests against the first commit of that branch (`d517a8d`): 758 passed / 2 failed / 8 ignored, both failures expected from G-94 (see GAPS, first batch).
+
+**Not verified:** the engine with the later commits of that branch; a live window (real mouse, keyboard, input method); performance of the new panels; the long smokes since `37f52c4`.
+
+**Next:** when the branch passes review and the user agrees to push it: move the pin, adapt the two tests, remove the workarounds one by one, then the panels that waited (PLAN: what is left).
+
 ## 2026-12-25 — Claude (Opus 5.6) — Axiom UI `v0.11.0-m11c`; Codex round 29 (branch `engine-separation`, local only, never pushed)
 
 **Done:** the pin of Axiom UI moved from `c2595a0` to `2fc6ae9` (also `fixtures/external-plugin/Cargo.lock`); no engine code changed. G-90 is fixed there. Round 29 had one P1, which does not happen with this version (a test covers it); the review of this segment is closed. New rule of the user (AGENTS.md, PLAN): gaps are filled in `D:\Axiom_UI` itself in batches.
