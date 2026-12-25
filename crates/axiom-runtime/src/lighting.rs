@@ -1326,6 +1326,27 @@ pub(crate) mod tests {
         assert_eq!(packed[0].1, packed[1].1);
     }
 
+    /// The light of an area light starts at its corners, not at the middle of its sides.
+    #[test]
+    fn an_area_light_reaches_as_far_from_its_corners() {
+        let mut frame = frame();
+        frame.scene_lights.push(light(
+            "panel",
+            json!({"kind":"area","range":2.0,"area":{"shape":"rect","size":[6.0,8.0]}}),
+            Vec3::ZERO,
+            -Vec3::Z,
+        ));
+        assert_eq!(light_reach(&frame.scene_lights[0]), 7.0);
+        let plan = pack(&frame).local_shadows;
+        // Half a side reaches 6 m, a corner 7 m.
+        let far = 10.0;
+        let lit = |beyond: f32| {
+            let at = Vec3::X * (far * 3.0_f32.sqrt() + beyond);
+            pack_local_lights_for_point(&frame, &plan, at, far).1
+        };
+        assert_eq!((lit(6.5), lit(7.5)), (1, 0));
+    }
+
     /// The real `sun_shadow` against a shadow map that holds one wall across the light: what is
     /// close behind the wall is in its shadow, and the wall itself is lit at any angle.
     #[test]
