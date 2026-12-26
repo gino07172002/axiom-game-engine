@@ -5413,6 +5413,9 @@ mod tests {
         rr_ibl.reset_if_active(&queue);
         assert!(rr_ibl.failed_images.is_empty() && rr_ibl.failed_tokens.is_empty());
 
+        // The bakes above may still run. wgpu waits only 6 s for them when the queue is dropped,
+        // then destroys the device they use: with the debug layer that ends the process.
+        device.poll(wgpu::Maintain::Wait);
         axiom_core::forget_verified_env_path(&hdr_path_str);
         let _ = std::fs::remove_file(&hdr_path);
     }
