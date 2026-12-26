@@ -1324,9 +1324,11 @@ fn hash_mesh_lightmap(
         }
         layer.intensity.to_bits().hash(h);
         let amount = layer.amount(weights);
-        (amount.settled.to_bits(), amount.changes).hash(h);
+        // Which one, too: a capture made in the middle of its fade does not hold for another.
+        (layer.weight, amount.settled.to_bits(), amount.changes).hash(h);
     }
     let ambient = lm.ambient.and_then(|i| weights.get(i));
+    lm.ambient.hash(h);
     ambient.map(|w| (w.settled.to_bits(), w.changes)).hash(h);
 }
 
@@ -3912,9 +3914,16 @@ mod tests {
     /// Every `render.lightmap` input of a mesh changes the scene signature of `OnChange` probes.
     #[test]
     fn scene_signature_covers_mesh_lightmaps() {
+        // Two weights that look the same.
+        let off = crate::lightmap::LightmapWeight {
+            value: 0.0,
+            settled: 0.0,
+            changes: 0,
+            keep: false,
+        };
         let sig = |lm: Option<&crate::lightmap::MeshLightmap>| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            hash_mesh_lightmap(lm, &[], &mut h);
+            hash_mesh_lightmap(lm, &[off, off], &mut h);
             h.finish()
         };
         let base = crate::lightmap::MeshLightmap {
@@ -3928,7 +3937,11 @@ mod tests {
             ambient: None,
         };
         let mut seen = vec![sig(None), sig(Some(&base))];
-        let mut edits = vec![base.clone(), base.clone(), base.clone()];
+        let mut edits = vec![base.clone(); 7];
+        for i in 0..2 {
+            edits[3 + i].layers[0].weight = Some(i);
+            edits[5 + i].ambient = Some(i);
+        }
         edits[0].layers[0].path = "D:/nowhere/e3_other_atlas.hdr".into();
         edits[1].layers[0].scale_offset[2] = 0.5;
         edits[2].layers[0].intensity = 0.0;

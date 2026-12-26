@@ -556,7 +556,7 @@ impl Weights {
             let now = &mut Arc::make_mut(&mut self.frame.weights)[i];
             // What the next step shows is what the budget is checked with.
             now.value = saved.fade.map_or(saved.value, |f| f.value());
-            now.settled = saved.settled.unwrap_or(saved.value);
+            now.settled = saved.fade.and(saved.settled).unwrap_or(saved.value);
             // Not as the world started: a layer that still loads is not lit by the ambient light.
             now.changes = now.changes.wrapping_add(1);
         }

@@ -310,11 +310,12 @@ type KnownHash = (u64, SystemTime, u64);
 
 impl KnownHashes {
     fn stamp(&self, path: &std::path::Path) -> Result<(u64, Option<SystemTime>), String> {
-        let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{e}"))?;
+        // Opened all the same: one that cannot be read any more is reported.
+        let (_, meta) = axiom_core::open_verified_env_file(path).map_err(|e| format!("{e:#}"))?;
         let mtime = meta.modified().ok();
         let known = self.0.lock().ok().and_then(|all| all.get(path).copied());
         if let Some((size, time, hash)) = known {
-            if size == meta.len() && Some(time) == mtime && meta.is_file() {
+            if size == meta.len() && Some(time) == mtime {
                 return Ok((hash, mtime));
             }
         }
