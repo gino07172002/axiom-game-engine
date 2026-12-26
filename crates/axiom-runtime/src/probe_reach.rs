@@ -1040,6 +1040,7 @@ mod tests {
             static_geometry: true,
             lightmap: None,
             probe_bounds: None,
+            unseen: false,
         };
         // Freed buffers are allocated again at the same addresses.
         for i in 0..200 {

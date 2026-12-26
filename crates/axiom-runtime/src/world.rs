@@ -1895,6 +1895,8 @@ enum Culling<'a> {
 }
 /// Id of the views that are only there while the systems cull.
 const ONLY_CULLS: &str = "engine.culling";
+/// `ONLY_CULLS` for the Scene view of the editor, which `render.rooms` hides nothing from.
+pub(crate) const CULLS_THROUGH_WALLS: &str = "engine.culling.through_walls";
 
 /// Engine-level free review/inspection camera override (`camera.override`, G-15).
 #[derive(Clone, Debug, PartialEq)]
@@ -4263,7 +4265,11 @@ impl WorldRuntime {
             Culling::Views(others) => {
                 let others = others.iter().chain(&override_view);
                 frame.views.extend(others.map(|v| RenderView {
-                    id: ONLY_CULLS.into(),
+                    id: if v.id == crate::presentation::EDITOR_SCENE_VIEW {
+                        CULLS_THROUGH_WALLS.into()
+                    } else {
+                        ONLY_CULLS.into()
+                    },
                     ..v.clone()
                 }));
             }
@@ -4272,7 +4278,9 @@ impl WorldRuntime {
         for (_, s) in &self.systems {
             s.extract(&self.state, &mut frame);
         }
-        frame.views.retain(|v| v.id != ONLY_CULLS);
+        frame
+            .views
+            .retain(|v| v.id != ONLY_CULLS && v.id != CULLS_THROUGH_WALLS);
         frame.views.append(&mut unused);
         if let Some(contexts) = &self.state.contexts {
             frame.views.retain(|v| contexts.camera(&v.id));

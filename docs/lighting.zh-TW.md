@@ -21,6 +21,7 @@
 | `spot` | 只限 `spot`(且 spot 必填):`{inner_degrees, outer_degrees}`,**整個錐角**(Unity spotAngle、Blender spot_size 的定義),`0 ≤ inner ≤ outer`、`outer` 1..179。內外角之間用 smoothstep 漸弱 |
 | `area` | 只限 `area`(且 area 必填):`{shape: rect\|disk, size:[w,h]}`,公尺 0.01..100;rect 沿本地 X / Y,disk 必須是 `[直徑, 直徑]`。大小不受 transform scale 影響 |
 | `source_radius` | 選填,只限 point / spot,0..range:讓明暗交界變柔和(近似球形光源) |
+| `clip` | 選填,只限 point / spot / area:`{half:[x,y,z], offset?:[x,y,z]}`,公尺,沿實體的本地軸(面光源朝下時,本地 Z 就是上下)。盒子外面完全照不到,用來讓燈不穿過牆和樓板。邊界是硬的,讓盒子伸進牆裡幾公分,牆面才不會落在邊界上。比陰影便宜,也不佔陰影名額;盒子裡的東西仍然不會互相遮光 |
 | `shadows` | 預設 false。見下方「陰影」 |
 | `enabled` | 預設 true |
 
@@ -29,7 +30,7 @@
 ### 預算
 
 - 每個世界最多 **4 盞 directional**、**32 盞 point / spot / area**(所有帶 `render.light` 的實體都算,不論啟用與否或場景狀態,結果因此是確定的)。超過時交易失敗(`directional light budget exceeded` / `point/spot/area light budget exceeded`)。
-- GPU 的局部光陣列有 32 格,由編寫的燈光和 VFX 粒子光源(`vfx.library` renderer `light`)共用:**編寫的燈光先放(依實體編寫順序),VFX 光源接在後面(依 emitter 順序)**,放不下的丟棄。32 格沒有改:每格從 32 bytes 增加到 80 bytes,每個 view 的 uniform 從 1280 bytes 增加到 3072 bytes(8 個相機共 24 KB);加入天空後再增加到 3328 bytes(8 個相機共 26 KB)。
+- GPU 的局部光陣列有 32 格,由編寫的燈光和 VFX 粒子光源(`vfx.library` renderer `light`)共用:**編寫的燈光先放(依實體編寫順序),VFX 光源接在後面(依 emitter 順序)**,放不下的丟棄。32 格沒有改:每格從 32 bytes 增加到 80 bytes,每個 view 的 uniform 從 1280 bytes 增加到 3072 bytes(8 個相機共 24 KB);加入天空後再增加到 3328 bytes(8 個相機共 26 KB);加入 `clip` 後每格 112 bytes,每個 view 4352 bytes(8 個相機共 34 KB)。有 `clip` 的燈,盒子不在畫面裡時不佔格子。
 
 ### 平行光(directional)
 
@@ -122,6 +123,33 @@
 - 反射內容:有 `sky` 時是天空(smoothness 越低越往 trilight 模糊,smoothness > 0.95 時看得到日盤),沒有 `sky` 時是 trilight。Fresnel 用 Schlick + 依 smoothness 的掠射項。**不會反射其他物體**(沒有反射探針、沒有 SSR,理由見 `docs/plan-engine-next.zh-TW.md` 的 R ADR);陰影裡的表面仍反射天空(沒有反射遮蔽)。
 - 沒有 `render.surface` 的物件畫面完全不變。
 - 編輯器:Inspector ▸ Add component ▸ `render.surface`(滑桿範圍來自 schema);ACL `add SEL render.surface [JSON]`、`set SEL render.surface/smoothness 0.9`。
+
+### 房間(`render.rooms`):牆後面的東西不畫
+
+攝影機的視錐擋不住牆:站在房間裡,整棟建築都在視錐內。把房間和開口寫成資源,引擎就只畫從開口看得到的 `render.static_mesh`:
+
+```json
+"render.rooms": {
+  "rooms": {
+    "library":  {"min":[4.5,3.3,-39.5], "max":[18,7,-32]},
+    "corridor": {"min":[0,3.3,-42],     "max":[58.5,7,-39.5]}
+  },
+  "portals": [
+    {"rooms":["library","corridor"], "min":[6,3.3,-39.6], "max":[8,5.4,-39.4]},
+    {"rooms":["library"], "min":[5,4.2,-32.1], "max":[17.5,6.3,-31.9]}
+  ]
+}
+```
+
+- `rooms`:世界座標的盒子,最多 512 個,可以相接或重疊。`portals`:門、窗、樓梯口的盒子,最多 2048 個;寫兩個房間,或只寫一個表示開向室外。門一律當成開著。
+- 做法:從攝影機所在的房間出發,每穿過一個開口,看得到的範圍就縮小到那個開口的外框,走到沒有新的範圍為止。模型碰到(含 0.3 m 以內)看得到的房間,而且落在那個範圍裡,才畫。
+- 沒有完全放進任何一個房間的模型(外牆、屋頂、跨房間的牆)同時算室外:看得到室外時也會畫。
+- 只影響攝影機的畫面;影子與反射探針照舊看得到它們。
+- 有沒有效看 `observe` 的 `draw`:`calls`(這一幀畫了幾次,含影子)、其中畫進影子貼圖的 `shadow_calls`(隔壁房間的物件仍要投影子,房間功能不減少它),以及 `triangles`。
+- **適合什麼場景**:開口又少又小的室內(地城、地下室、只有門的走廊)。每面牆都是大片窗戶的建築幾乎省不到:隔著窗本來就看得到對面,而家具、窗台、樓板擋住的東西不在這個方法的範圍內。實測見 `docs/perf-baseline.zh-TW.md`。
+- 不受影響:正交攝影機、編輯器的 Scene 視角、動畫與程序模型(仍然全部畫)。
+- **漏寫一個開口,後面的東西就會消失**;攝影機站在牆裡(不在任何房間、離開口也超過 0.3 m)時算室外。拿不準時把開口寫大一點,只會多畫,不會畫錯。
+- 編寫:ACL `resource create render.rooms [JSON]`、協定的 `set_resource`,或編輯器的 World 視窗與 Inspector,和其他資源相同;錯誤的房間名稱或盒子在寫入時就會被拒絕。內容套件合併時,房間與開口各自併在一起。
 
 ### 反射探針(`render.reflection_probe`)什麼時候重拍
 

@@ -79,6 +79,17 @@ pub struct AreaLight {
     pub size: [f32; 2],
 }
 
+/// A box the light stays in: outside of it, it lights nothing.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LightClip {
+    /// Half its size along the local axes of the entity.
+    pub half: [f32; 3],
+    /// Its middle from the light, along the same axes.
+    #[serde(default)]
+    pub offset: [f32; 3],
+}
+
 fn white() -> [f32; 3] {
     [1.0; 3]
 }
@@ -105,6 +116,8 @@ pub struct RenderLight {
     pub area: Option<AreaLight>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_radius: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<LightClip>,
     #[serde(default)]
     pub shadows: bool,
     #[serde(default = "yes")]
@@ -121,6 +134,7 @@ impl RenderLight {
             spot: None,
             area: None,
             source_radius: None,
+            clip: None,
             shadows,
             enabled: true,
         }
@@ -189,6 +203,17 @@ impl RenderLight {
                 "source_radius must be 0..range"
             );
         }
+        if let Some(clip) = self.clip {
+            ensure!(local, "directional light has no clip box");
+            ensure!(
+                clip.half.iter().all(|v| (0.01..=500.0).contains(v)),
+                "clip half must be 0.01..500 meters"
+            );
+            ensure!(
+                clip.offset.iter().all(|v| (-500.0..=500.0).contains(v)),
+                "clip offset must be -500..500 meters"
+            );
+        }
         if self.shadows {
             match (self.kind, self.spot) {
                 (LightKind::Spot, Some(s)) => ensure!(
@@ -213,6 +238,7 @@ pub fn light_schema() -> Value {
         "spot": "kind spot only: {inner_degrees, outer_degrees} full cone angles, 0 <= inner <= outer, outer 1..179; smooth falloff between them",
         "area": "kind area only: {shape: rect|disk, size: [w,h] meters 0.01..100; disk = [d,d]}. APPROXIMATE: lit from the point on the shape closest to the surface (not LTC-accurate), one-sided along -Z",
         "source_radius": "optional, point/spot only, 0..range: softens the light terminator (approximate sphere light)",
+        "clip": "optional, point/spot/area only: {half: [x,y,z], offset?: [x,y,z]} meters along the entity's local axes, a box outside of which the light has no effect, so that it does not shine through the walls of its room. Let it reach a few cm into the walls",
         "shadows": format!("bool, default false. Directional: the first enabled directional light casts the shadow map, others are unshadowed. Spot: one {SPOT_SHADOW_RESOLUTION}^2 perspective map (outer_degrees <= {MAX_SHADOW_SPOT_DEGREES}). Point: cube map, six {POINT_SHADOW_RESOLUTION}^2 faces. Area shadows are not supported (rejected)"),
         "enabled": "bool, default true",
         "budget": format!("per world: {MAX_DIRECTIONAL_LIGHTS} directional, {MAX_LOCAL_LIGHTS} point/spot/area; GPU array 32 local lights shared with VFX lights (authored first, then VFX in emitter order); shadows: true on at most {MAX_SPOT_SHADOWS} spot and {MAX_POINT_SHADOWS} point lights")
@@ -1624,6 +1650,8 @@ mod tests {
             .unwrap();
         light(json!({"kind":"area","range":6,"area":{"shape":"rect","size":[2,1]}})).unwrap();
         light(json!({"kind":"area","range":6,"area":{"shape":"disk","size":[1,1]}})).unwrap();
+        let boxed = json!({"kind":"point","range":6,"clip":{"half":[2,3,4]}});
+        assert_eq!(light(boxed).unwrap().clip.unwrap().offset, [0.0; 3]);
     }
 
     #[test]
@@ -1665,6 +1693,11 @@ mod tests {
         assert!(err(json!({"kind":"point","range":3,"color":[2,0,0]})).contains("color"));
         assert!(err(json!({"kind":"point","range":3,"intensity":-1})).contains("intensity"));
         assert!(err(json!({"kind":"point","range":900})).contains("range"));
+        let clip = |v| err(json!({"kind":"point","range":3,"clip":v}));
+        assert!(clip(json!({"half":[1,0,1]})).contains("clip half"));
+        assert!(clip(json!({"half":[1,1,1],"offset":[0,900,0]})).contains("clip offset"));
+        assert!(clip(json!({"offset":[0,1,0]})).contains("half"));
+        assert!(err(json!({"kind":"directional","clip":{"half":[1,1,1]}})).contains("no clip"));
         assert!(err(json!({"kind":"point","range":1,"source_radius":2})).contains("source_radius"));
         assert!(err(json!({"kind":"area","range":3,"source_radius":0.1,"area":{"shape":"rect","size":[1,1]}})).contains("source_radius"));
         assert!(err(

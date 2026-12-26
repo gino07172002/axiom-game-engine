@@ -1,4 +1,6 @@
 //! Textured indexed triangles from immutable mesh snapshots; independent of animation/gameplay.
+use crate::blended::Surface;
+use crate::mesh_textures::{upload, MeshTextures, Shared, Use};
 use crate::presentation::MeshFrame;
 use anyhow::{ensure, Result};
 use axiom_animation::AlphaMode;
@@ -194,8 +196,17 @@ struct Draw {
 /// Bytes between two draws' uniforms (dynamic offsets are multiples of 256).
 const DRAW_STRIDE: usize = 512;
 const _: () = assert!(std::mem::size_of::<Draw>() <= DRAW_STRIDE);
-/// Mesh primitive draws per frame (the uniform buffer holds this many strides).
-const MAX_DRAWS: usize = 8192;
+/// Shown mesh parts per frame; the uniform buffer starts with room for `FIRST_DRAWS` and doubles.
+const MAX_DRAWS: usize = 65536;
+const FIRST_DRAWS: usize = 8192;
+fn draw_buffer(device: &wgpu::Device, draws: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("triangle draws"),
+        size: (draws * DRAW_STRIDE) as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
 struct Material {
     name: Option<String>,
     bind: wgpu::BindGroup,
@@ -204,8 +215,8 @@ struct Material {
     double_sided: bool,
     color: [f32; 4],
     pbr: axiom_animation::PbrMaterial,
-    /// Local-space AABB center of this primitive's indexed vertices (for per-primitive capture sort).
-    local_center: glam::Vec3,
+    /// The box around its vertices in model space.
+    bounds: (glam::Vec3, glam::Vec3),
 }
 struct Mesh {
     vertices: wgpu::Buffer,
@@ -213,6 +224,8 @@ struct Mesh {
     uploaded: Option<std::sync::Arc<Vec<axiom_animation::SkinnedVertex>>>,
     indices: wgpu::Buffer,
     materials: Vec<Material>,
+    /// What the bind groups of the materials read, held for the other meshes to share.
+    _textures: Vec<std::sync::Arc<Shared>>,
     /// The box around the uploaded vertices.
     bounds: (glam::Vec3, glam::Vec3),
     /// The decal image bound into materials (rebuilt when the entity's decal changes).
@@ -241,6 +254,7 @@ pub struct MeshRenderer {
     /// Clamped sampler of decal images (no repeat bleeding at the image border).
     decal_sampler: wgpu::Sampler,
     meshes: BTreeMap<String, Mesh>,
+    textures: MeshTextures,
     active: Vec<ActiveMesh>,
     /// The distance and index of the meshes in view, nearest first: `shown` of them per camera.
     near_first: Vec<(f32, u32)>,
@@ -643,11 +657,18 @@ struct ActiveMesh {
     /// `MeshFrame::probe_bounds`, and by it: whether the cameras and the frame's shadow maps
     /// need the mesh. Probe captures draw it anyway.
     probe_bounds: Option<(glam::Vec3, glam::Vec3)>,
+    /// `MeshFrame::unseen`.
+    unseen: bool,
     in_view: bool,
     in_shadow_map: bool,
 }
 
 impl ActiveMesh {
+    /// Where the uniforms of the shown part `i` are.
+    fn slot(&self, i: usize) -> u32 {
+        let hidden = axiom_animation::parts_set_before(&self.hidden, i);
+        ((self.first + i - hidden) * DRAW_STRIDE) as u32
+    }
     fn material_for(&self, m: &Material, index: usize) -> Option<&str> {
         crate::presentation::mesh_material(
             self.material.as_deref(),
@@ -657,8 +678,33 @@ impl ActiveMesh {
         )
     }
 }
+/// How many draw slots `frames` take, see [`ActiveMesh::slot`].
+fn shown_parts(frames: &[MeshFrame]) -> usize {
+    let drawn = frames
+        .iter()
+        .filter(|f| !f.vertices.is_empty() && !f.asset.indices.is_empty());
+    drawn
+        .map(|f| {
+            let parts = f.asset.materials.len();
+            parts - axiom_animation::parts_set_before(&f.hidden, parts)
+        })
+        .sum()
+}
+/// The box around the vertices a part uses; empty at the origin without any.
+fn part_bounds(
+    asset: &axiom_animation::Asset,
+    vertices: &[axiom_animation::SkinnedVertex],
+    range: std::ops::Range<u32>,
+) -> (glam::Vec3, glam::Vec3) {
+    let used = asset.indices.get(range.start as usize..range.end as usize);
+    let used = used.unwrap_or_default().iter();
+    used.filter_map(|i| Some(vertices.get(*i as usize)?.position))
+        .map(|p| (p, p))
+        .reduce(|(low, high), (p, _)| (low.min(p), high.max(p)))
+        .unwrap_or_default()
+}
 /// From `eye` to the world box around `bounds` in `model` space; 0 inside it.
-fn distance_squared(
+pub(crate) fn distance_squared(
     eye: glam::Vec3,
     model: &glam::Mat4,
     (low, high): (glam::Vec3, glam::Vec3),
@@ -698,8 +744,10 @@ impl MeshRenderer {
     }
     /// `shadow` / `shadow_sampler`: the sun shadow map the meshes sample (bindings 1 and 2 of
     /// the camera group, like the cube pipeline) and cast into (`draw_shadow`).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
         globals: &wgpu::Buffer,
         shadow: &wgpu::TextureView,
@@ -918,12 +966,7 @@ impl MeshRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let draws = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("triangle draws"),
-            size: (MAX_DRAWS * DRAW_STRIDE) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let draws = draw_buffer(device, FIRST_DRAWS);
         Self {
             camera,
             camera_layout,
@@ -942,6 +985,7 @@ impl MeshRenderer {
             wireframe_hdr: None,
             decal_sampler,
             meshes: BTreeMap::new(),
+            textures: MeshTextures::new(device, queue),
             active: vec![],
             near_first: vec![],
             shown: 0,
@@ -1033,6 +1077,9 @@ impl MeshRenderer {
             "unused": unused,
         }))
     }
+    pub(crate) fn lightmaps_pending(&self) -> bool {
+        self.lightmaps.stats.unused[PENDING].0 > 0
+    }
     /// `(width, height, bytes hash)` of the uploaded atlas of `path`.
     pub fn lightmap_content(&self, path: &str) -> Option<(u32, u32, u64)> {
         self.lightmaps.atlases.get(path).map(|atlas| atlas.source)
@@ -1068,6 +1115,18 @@ impl MeshRenderer {
         let mut keep = BTreeSet::new();
         let mut uniforms = vec![];
         let mut draw_index = 0;
+        // The materials bind the buffer, so with a larger one the meshes are made again. The old
+        // ones keep their textures alive meanwhile.
+        let mut replaced = BTreeMap::new();
+        let needed = shown_parts(frames);
+        ensure!(
+            needed <= MAX_DRAWS,
+            "{needed} mesh parts are shown; the limit is {MAX_DRAWS}"
+        );
+        if (needed * DRAW_STRIDE) as u64 > self.draws.size() {
+            self.draws = draw_buffer(device, needed.next_power_of_two());
+            replaced = std::mem::take(&mut self.meshes);
+        }
         self.lightmaps.epoch = self.lightmaps.epoch.wrapping_add(1);
         self.lightmaps.stats.reset();
         if authored_lighting {
@@ -1121,136 +1180,41 @@ impl MeshRenderer {
                     contents: bytemuck::cast_slice(&asset.indices),
                     usage: wgpu::BufferUsages::INDEX,
                 });
-                let mut need_srgb = vec![false; asset.textures.len()];
-                let mut need_linear = vec![false; asset.textures.len()];
-                for m in &asset.materials {
-                    if let Some(i) = m.texture {
-                        if let Some(f) = need_srgb.get_mut(i) {
-                            *f = true;
-                        }
-                    }
-                    if let Some(i) = m.pbr.emissive_texture {
-                        if let Some(f) = need_srgb.get_mut(i) {
-                            *f = true;
-                        }
-                    }
-                    for idx in [
-                        m.pbr.normal_texture,
-                        m.pbr.metallic_roughness_texture,
-                        m.pbr.occlusion_texture,
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        if let Some(f) = need_linear.get_mut(idx) {
-                            *f = true;
-                        }
-                    }
-                }
-                let images_srgb: Vec<Option<wgpu::TextureView>> = asset
-                    .textures
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| {
-                        need_srgb[i].then(|| {
-                            upload_texture_fmt(
-                                device,
-                                queue,
-                                t.width,
-                                t.height,
-                                &t.rgba,
-                                wgpu::TextureFormat::Rgba8UnormSrgb,
-                            )
-                        })
-                    })
-                    .collect();
-                let images_linear: Vec<Option<wgpu::TextureView>> = asset
-                    .textures
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| {
-                        need_linear[i].then(|| {
-                            upload_texture_fmt(
-                                device,
-                                queue,
-                                t.width,
-                                t.height,
-                                &t.rgba,
-                                wgpu::TextureFormat::Rgba8Unorm,
-                            )
-                        })
-                    })
-                    .collect();
-                let white_srgb = upload_texture_fmt(
-                    device,
-                    queue,
-                    1,
-                    1,
-                    &[255, 255, 255, 255],
-                    wgpu::TextureFormat::Rgba8UnormSrgb,
-                );
-                let white_linear = upload_texture_fmt(
-                    device,
-                    queue,
-                    1,
-                    1,
-                    &[255, 255, 255, 255],
-                    wgpu::TextureFormat::Rgba8Unorm,
-                );
-                let flat_normal = upload_texture_fmt(
-                    device,
-                    queue,
-                    1,
-                    1,
-                    &[128, 128, 255, 255],
-                    wgpu::TextureFormat::Rgba8Unorm,
-                );
-                let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-                    label: Some("material sampler"),
-                    address_mode_u: wgpu::AddressMode::Repeat,
-                    address_mode_v: wgpu::AddressMode::Repeat,
-                    mag_filter: wgpu::FilterMode::Linear,
-                    min_filter: wgpu::FilterMode::Linear,
-                    ..Default::default()
-                });
+                let mut textures = vec![];
                 let overlay = image.as_ref().map(|i| {
-                    upload_texture_fmt(
-                        device,
-                        queue,
-                        i.width,
-                        i.height,
-                        &i.rgba,
-                        wgpu::TextureFormat::Rgba8UnormSrgb,
-                    )
+                    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+                    upload(device, queue, i.width, i.height, &i.rgba, format, 1).1
                 });
+                let shared = &mut self.textures;
                 let materials = asset
                     .materials
                     .iter()
                     .map(|m| {
-                        let texture = m
-                            .texture
-                            .and_then(|i| images_srgb.get(i)?.as_ref())
-                            .unwrap_or(&white_srgb);
-                        let normal_tex = m
-                            .pbr
-                            .normal_texture
-                            .and_then(|i| images_linear.get(i)?.as_ref())
-                            .unwrap_or(&flat_normal);
-                        let mr_tex = m
-                            .pbr
-                            .metallic_roughness_texture
-                            .and_then(|i| images_linear.get(i)?.as_ref())
-                            .unwrap_or(&white_linear);
-                        let ao_tex = m
-                            .pbr
-                            .occlusion_texture
-                            .and_then(|i| images_linear.get(i)?.as_ref())
-                            .unwrap_or(&white_linear);
-                        let emissive_tex = m
-                            .pbr
-                            .emissive_texture
-                            .and_then(|i| images_srgb.get(i)?.as_ref())
-                            .unwrap_or(&white_srgb);
+                        let mut get = |index: Option<usize>, usage| {
+                            let texture =
+                                shared.get(device, queue, asset.textures.get(index?)?, usage);
+                            if !textures.iter().any(|t| Arc::ptr_eq(t, &texture)) {
+                                textures.push(texture.clone());
+                            }
+                            Some(texture)
+                        };
+                        let color = match m.alpha {
+                            AlphaMode::Opaque => Use::Color,
+                            AlphaMode::Mask(_) | AlphaMode::Blend => Use::Cutout,
+                        };
+                        let base = get(m.texture, color);
+                        let normal = get(m.pbr.normal_texture, Use::Normal);
+                        let mr = get(m.pbr.metallic_roughness_texture, Use::Linear);
+                        let ao = get(m.pbr.occlusion_texture, Use::Linear);
+                        let emissive = get(m.pbr.emissive_texture, Use::Color);
+                        let or = |t: &Option<std::sync::Arc<Shared>>, none: &wgpu::TextureView| {
+                            t.as_ref().map_or_else(|| none.clone(), |t| t.view.clone())
+                        };
+                        let texture = &or(&base, &shared.white);
+                        let normal_tex = &or(&normal, &shared.flat_normal);
+                        let mr_tex = &or(&mr, &shared.white_linear);
+                        let ao_tex = &or(&ao, &shared.white_linear);
+                        let emissive_tex = &or(&emissive, &shared.white);
                         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                             label: Some("mesh material"),
                             layout: &self.material_layout,
@@ -1271,12 +1235,12 @@ impl MeshRenderer {
                                 },
                                 wgpu::BindGroupEntry {
                                     binding: 2,
-                                    resource: wgpu::BindingResource::Sampler(&sampler),
+                                    resource: wgpu::BindingResource::Sampler(&shared.sampler),
                                 },
                                 wgpu::BindGroupEntry {
                                     binding: 3,
                                     resource: wgpu::BindingResource::TextureView(
-                                        overlay.as_ref().unwrap_or(&white_srgb),
+                                        overlay.as_ref().unwrap_or(&shared.white),
                                     ),
                                 },
                                 wgpu::BindGroupEntry {
@@ -1301,33 +1265,16 @@ impl MeshRenderer {
                                 },
                             ],
                         });
-                        let idx_end = (m.first_index + m.index_count) as usize;
-                        let mut pmin = glam::Vec3::splat(f32::INFINITY);
-                        let mut pmax = glam::Vec3::splat(f32::NEG_INFINITY);
-                        if let Some(slice) =
-                            frame.asset.indices.get(m.first_index as usize..idx_end)
-                        {
-                            for &vi in slice {
-                                if let Some(v) = frame.vertices.get(vi as usize) {
-                                    pmin = pmin.min(v.position);
-                                    pmax = pmax.max(v.position);
-                                }
-                            }
-                        }
-                        let local_center = if pmin.x.is_finite() {
-                            (pmin + pmax) * 0.5
-                        } else {
-                            glam::Vec3::ZERO
-                        };
+                        let end = m.first_index + m.index_count;
                         Material {
                             name: m.name.clone(),
                             bind,
-                            range: m.first_index..m.first_index + m.index_count,
+                            range: m.first_index..end,
                             alpha: m.alpha,
                             double_sided: m.double_sided,
                             color: m.color,
                             pbr: m.pbr.clone(),
-                            local_center,
+                            bounds: part_bounds(asset, &frame.vertices, m.first_index..end),
                         }
                     })
                     .collect();
@@ -1336,6 +1283,7 @@ impl MeshRenderer {
                     uploaded: None,
                     indices,
                     materials,
+                    _textures: textures,
                     bounds: Default::default(),
                     decal: image,
                 }
@@ -1364,27 +1312,10 @@ impl MeshRenderer {
                     .collect::<Vec<_>>();
                 mesh.bounds = (low, high);
                 queue.write_buffer(&mesh.vertices, 0, bytemuck::cast_slice(&vertices));
-                // Keep per-primitive bounding centers synced with live skinned poses so transparent
-                // capture sorting never lags behind the initial rest/first-frame upload.
+                // The parts of a skinned mesh move with its pose.
                 if mesh.uploaded.is_some() && !frame.static_geometry {
                     for mat in &mut mesh.materials {
-                        let mut pmin = glam::Vec3::splat(f32::INFINITY);
-                        let mut pmax = glam::Vec3::splat(f32::NEG_INFINITY);
-                        if let Some(slice) = frame
-                            .asset
-                            .indices
-                            .get(mat.range.start as usize..mat.range.end as usize)
-                        {
-                            for &vi in slice {
-                                if let Some(v) = frame.vertices.get(vi as usize) {
-                                    pmin = pmin.min(v.position);
-                                    pmax = pmax.max(v.position);
-                                }
-                            }
-                        }
-                        if pmin.x.is_finite() {
-                            mat.local_center = (pmin + pmax) * 0.5;
-                        }
+                        mat.bounds = part_bounds(&frame.asset, &frame.vertices, mat.range.clone());
                     }
                 }
                 mesh.uploaded = Some(frame.vertices.clone());
@@ -1464,7 +1395,10 @@ impl MeshRenderer {
             });
             let mut outline = false;
             for (i, m) in mesh.materials.iter().enumerate() {
-                ensure!(draw_index < MAX_DRAWS, "triangle draw budget exceeded");
+                // A hidden part takes no slot (`ActiveMesh::slot`).
+                if axiom_animation::part_set(&frame.hidden, i) {
+                    continue;
+                }
                 let [metallic, smooth] = crate::presentation::surface_params(frame.surface);
                 let params = match m.alpha {
                     AlphaMode::Opaque => [0., 0., metallic, smooth],
@@ -1488,7 +1422,6 @@ impl MeshRenderer {
                 let pbr = &m.pbr;
                 let samples = lightmap_bind.is_some()
                     && !m.range.is_empty()
-                    && !axiom_animation::part_set(&frame.hidden, i)
                     && frame.material_for(i).is_none()
                     && lightmap_skip(pbr, style.toon[0]).is_none();
                 sampled |= samples;
@@ -1577,14 +1510,21 @@ impl MeshRenderer {
                 bounds: mesh.bounds,
                 lightmap: lightmap_bind,
                 probe_bounds: frame.probe_bounds,
-                in_view: true,
+                unseen: frame.unseen,
+                in_view: !frame.unseen,
                 in_shadow_map: true,
             });
         }
         if !uniforms.is_empty() {
             queue.write_buffer(&self.draws, 0, &uniforms);
         }
+        drop(replaced);
+        self.textures.submit(queue);
+        let before = self.meshes.len();
         self.meshes.retain(|k, _| keep.contains(k));
+        if self.meshes.len() < before {
+            self.textures.prune();
+        }
         let epoch = self.lightmaps.epoch;
         let atlases = &mut self.lightmaps.atlases;
         atlases.retain(|_, a| epoch.wrapping_sub(a.used) < LIGHTMAP_GRACE);
@@ -1603,6 +1543,9 @@ impl MeshRenderer {
         self.active = active;
         Ok(())
     }
+    pub(crate) fn texture_usage(&self) -> (usize, u64, u64) {
+        self.textures.usage()
+    }
     /// Leaves the meshes that are there for probes out of the passes that cannot show them.
     /// `passes` is only asked for when there are such meshes.
     pub(crate) fn cull(&mut self, passes: impl FnOnce() -> crate::probe_reach::MainPasses) {
@@ -1612,7 +1555,7 @@ impl MeshRenderer {
         let passes = passes();
         for active in &mut self.active {
             if let Some(bounds) = active.probe_bounds {
-                active.in_view = passes.show(bounds);
+                active.in_view = !active.unseen && passes.show(bounds);
                 active.in_shadow_map = passes.shadow(bounds);
             }
         }
@@ -1633,109 +1576,103 @@ impl MeshRenderer {
                 .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         }
     }
-    /// True if any active visible mesh primitive uses alpha blending (used by SSAO pass splitting
-    /// so worlds with zero blended meshes avoid opening a second transparent pass).
-    pub fn has_blended(&self, shaders: &crate::shader_gpu::ShaderGpu) -> bool {
-        use crate::shader::Alpha;
-        for active in self.active.iter().filter(|a| a.in_view) {
-            let mesh = &self.meshes[&active.key];
-            for (i, m) in mesh.materials.iter().enumerate() {
-                if m.range.is_empty() || axiom_animation::part_set(&active.hidden, i) {
-                    continue;
-                }
-                let surface = active
-                    .material_for(m, i)
-                    .and_then(|id| shaders.materials.get(id));
-                let is_blended = match surface.map(|s| s.alpha).unwrap_or(Alpha::Inherit) {
-                    Alpha::Inherit => matches!(m.alpha, AlphaMode::Blend),
-                    Alpha::Blend | Alpha::Additive | Alpha::Multiply => true,
-                    _ => false,
-                };
-                if is_blended {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
+    /// The opaque parts, nearest meshes first ([`Self::sort_near_first`]), then their outlines.
     pub fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         camera: u32,
         shaders: &crate::shader_gpu::ShaderGpu,
-        blend: bool,
         wireframe: bool,
     ) -> (u32, u64) {
         let (mut calls, mut triangles) = (0, 0);
         if self.active.is_empty() {
             return (calls, triangles);
         }
-        let wire_pipe = if wireframe {
-            if self.use_hdr {
-                self.wireframe_hdr.as_ref()
-            } else {
-                self.wireframe_ldr.as_ref()
-            }
-        } else {
-            None
-        };
         pass.set_bind_group(0, &self.camera, &[camera * crate::render::GLOBALS_STRIDE]);
-        // Blended meshes keep the order of the world.
         let run = camera as usize * self.shown..(camera as usize + 1) * self.shown;
-        let sorted = self.near_first.get(run).filter(|_| !blend);
-        let in_view = self.active.iter().filter(|a| sorted.is_none() && a.in_view);
-        let near_first = sorted.unwrap_or_default().iter();
-        for active in near_first
-            .map(|(_, i)| &self.active[*i as usize])
-            .chain(in_view)
-        {
+        let near_first = self.near_first.get(run).unwrap_or_default().iter();
+        for active in near_first.map(|(_, i)| &self.active[*i as usize]) {
             let mesh = &self.meshes[&active.key];
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
             for (i, m) in mesh.materials.iter().enumerate() {
-                use crate::shader::Alpha;
                 let surface = active
                     .material_for(m, i)
                     .and_then(|id| shaders.materials.get(id));
-                let is_blended = match surface.map(|s| s.alpha).unwrap_or(Alpha::Inherit) {
-                    Alpha::Inherit => matches!(m.alpha, AlphaMode::Blend),
-                    Alpha::Blend | Alpha::Additive | Alpha::Multiply => true,
-                    _ => false,
-                };
-                if is_blended != blend
+                if blends(surface.map(|s| s.alpha), m.alpha)
                     || m.range.is_empty()
                     || axiom_animation::part_set(&active.hidden, i)
                 {
                     continue;
                 }
-                if let Some(wp) = wire_pipe {
-                    pass.set_pipeline(wp);
-                    pass.set_bind_group(2, self.lightmap_group(active), &[]);
-                } else if let Some(surface) = surface {
-                    pass.set_pipeline(surface.pipeline(
-                        true,
-                        blend,
-                        surface.double_sided.unwrap_or(m.double_sided),
-                    ));
-                    pass.set_bind_group(2, shaders.bind_for(surface), &[surface.offset]);
-                } else {
-                    let pipeline = usize::from(blend) * 2 + usize::from(m.double_sided);
-                    pass.set_pipeline(&self.color().0[pipeline]);
-                    pass.set_bind_group(2, self.lightmap_group(active), &[]);
-                }
-                pass.set_bind_group(1, &m.bind, &[((active.first + i) * DRAW_STRIDE) as u32]);
-                pass.draw_indexed(m.range.clone(), 0, 0..1);
+                self.draw_part(pass, active, (i, m), shaders, false, wireframe);
                 calls += 1;
                 triangles += m.range.len() as u64 / 3;
             }
         }
-        if !blend && wire_pipe.is_none() {
+        if self.wireframe(wireframe).is_none() {
             let (c, t) = self.draw_outlines(pass, shaders);
             calls += c;
             triangles += t;
         }
         (calls, triangles)
+    }
+    fn wireframe(&self, on: bool) -> Option<&wgpu::RenderPipeline> {
+        let pipeline = if self.use_hdr {
+            &self.wireframe_hdr
+        } else {
+            &self.wireframe_ldr
+        };
+        pipeline.as_ref().filter(|_| on)
+    }
+    /// One part of a mesh whose buffers and camera are set.
+    fn draw_part(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        active: &ActiveMesh,
+        (i, m): (usize, &Material),
+        shaders: &crate::shader_gpu::ShaderGpu,
+        blend: bool,
+        wireframe: bool,
+    ) {
+        let surface = active
+            .material_for(m, i)
+            .and_then(|id| shaders.materials.get(id));
+        if let Some(wireframe) = self.wireframe(wireframe) {
+            pass.set_pipeline(wireframe);
+            pass.set_bind_group(2, self.lightmap_group(active), &[]);
+        } else if let Some(surface) = surface {
+            pass.set_pipeline(surface.pipeline(
+                true,
+                blend,
+                surface.double_sided.unwrap_or(m.double_sided),
+            ));
+            pass.set_bind_group(2, shaders.bind_for(surface), &[surface.offset]);
+        } else {
+            let pipeline = usize::from(blend) * 2 + usize::from(m.double_sided);
+            pass.set_pipeline(&self.color().0[pipeline]);
+            pass.set_bind_group(2, self.lightmap_group(active), &[]);
+        }
+        pass.set_bind_group(1, &m.bind, &[active.slot(i)]);
+        pass.draw_indexed(m.range.clone(), 0, 0..1);
+    }
+    /// The blended `part` of `mesh` ([`Surface::Part`]) for a camera.
+    pub(crate) fn draw_blended(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera: u32,
+        shaders: &crate::shader_gpu::ShaderGpu,
+        (mesh, part): (u32, u32),
+        wireframe: bool,
+    ) -> (u32, u64) {
+        let active = &self.active[mesh as usize];
+        let mesh = &self.meshes[&active.key];
+        let m = &mesh.materials[part as usize];
+        pass.set_bind_group(0, &self.camera, &[camera * crate::render::GLOBALS_STRIDE]);
+        pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+        pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+        self.draw_part(pass, active, (part as usize, m), shaders, true, wireframe);
+        (1, m.range.len() as u64 / 3)
     }
     /// `render.outline` hulls of the opaque primitives (after any surface material's alpha,
     /// the rule of [casts_shadow]), after the opaque meshes so they fill only around them.
@@ -1774,7 +1711,7 @@ impl MeshRenderer {
                 {
                     continue;
                 }
-                pass.set_bind_group(1, &m.bind, &[((active.first + i) * DRAW_STRIDE) as u32]);
+                pass.set_bind_group(1, &m.bind, &[active.slot(i)]);
                 pass.draw_indexed(m.range.clone(), 0, 0..1);
                 calls += 1;
                 triangles += m.range.len() as u64 / 3;
@@ -1817,7 +1754,7 @@ impl MeshRenderer {
                 {
                     continue;
                 }
-                pass.set_bind_group(1, &m.bind, &[((active.first + i) * DRAW_STRIDE) as u32]);
+                pass.set_bind_group(1, &m.bind, &[active.slot(i)]);
                 pass.draw_indexed(m.range.clone(), 0, 0..1);
                 calls += 1;
                 triangles += m.range.len() as u64 / 3;
@@ -1825,34 +1762,33 @@ impl MeshRenderer {
         }
         (calls, triangles)
     }
-    /// Returns `(active_mesh_index, primitive_index, world_primitive_center)` for every visible
-    /// alpha-blended primitive, enabling per-primitive unified cube+mesh back-to-front capture sort.
-    pub(crate) fn blended_capture_items(
+    /// Adds the blended parts as seen from `eye`, unsorted. `probe`: for a probe capture, which
+    /// also shows what the cameras leave out.
+    pub(crate) fn blended_parts(
         &self,
         shaders: &crate::shader_gpu::ShaderGpu,
-    ) -> Vec<(usize, usize, glam::Vec3)> {
-        use crate::shader::Alpha;
-        let mut out = Vec::new();
-        for (idx, active) in self.active.iter().enumerate() {
-            let mesh = &self.meshes[&active.key];
-            for (i, m) in mesh.materials.iter().enumerate() {
-                let surface_meta = active
+        eye: glam::Vec3,
+        probe: bool,
+        out: &mut Vec<(f32, Surface)>,
+    ) {
+        for (mesh, active) in (0..).zip(&self.active) {
+            if !(probe || active.in_view) {
+                continue;
+            }
+            for (part, m) in (0..).zip(&self.meshes[&active.key].materials) {
+                let i = part as usize;
+                let surface = active
                     .material_for(m, i)
                     .and_then(|id| shaders.materials.get(id));
-                let is_blended = match surface_meta.map(|s| s.alpha).unwrap_or(Alpha::Inherit) {
-                    Alpha::Inherit => matches!(m.alpha, AlphaMode::Blend),
-                    Alpha::Blend | Alpha::Additive | Alpha::Multiply => true,
-                    _ => false,
-                };
-                if is_blended
+                if blends(surface.map(|s| s.alpha), m.alpha)
                     && !m.range.is_empty()
                     && !axiom_animation::part_set(&active.hidden, i)
                 {
-                    out.push((idx, i, active.model.transform_point3(m.local_center)));
+                    let far = crate::blended::distance(eye, &active.model, m.bounds);
+                    out.push((far, Surface::Part { mesh, part }));
                 }
             }
         }
-        out
     }
 
     /// Draws one specific primitive of an active mesh into an `Rgba16Float` capture face.
@@ -1900,11 +1836,7 @@ impl MeshRenderer {
             pass.set_pipeline(&hdr_pipes[pipeline]);
             pass.set_bind_group(2, self.lightmap_group(active), &[]);
         }
-        pass.set_bind_group(
-            1,
-            &m.bind,
-            &[((active.first + prim_idx) * DRAW_STRIDE) as u32],
-        );
+        pass.set_bind_group(1, &m.bind, &[active.slot(prim_idx)]);
         pass.draw_indexed(m.range.clone(), 0, 0..1);
         (1, m.range.len() as u64 / 3)
     }
@@ -1916,7 +1848,6 @@ impl MeshRenderer {
         camera_slot: u32,
         shaders: &crate::shader_gpu::ShaderGpu,
     ) -> (u32, u64) {
-        use crate::shader::Alpha;
         let Some((hdr_pipes, _)) = &self.hdr else {
             return (0, 0);
         };
@@ -1936,12 +1867,9 @@ impl MeshRenderer {
             for (i, m) in mesh.materials.iter().enumerate() {
                 let mat_id = active.material_for(m, i);
                 let surface_meta = mat_id.and_then(|id| shaders.materials.get(id));
-                let is_blended = match surface_meta.map(|s| s.alpha).unwrap_or(Alpha::Inherit) {
-                    Alpha::Inherit => matches!(m.alpha, AlphaMode::Blend),
-                    Alpha::Blend | Alpha::Additive | Alpha::Multiply => true,
-                    _ => false,
-                };
-                if is_blended || m.range.is_empty() || axiom_animation::part_set(&active.hidden, i)
+                if blends(surface_meta.map(|s| s.alpha), m.alpha)
+                    || m.range.is_empty()
+                    || axiom_animation::part_set(&active.hidden, i)
                 {
                     continue;
                 }
@@ -1957,7 +1885,7 @@ impl MeshRenderer {
                     pass.set_pipeline(&hdr_pipes[usize::from(double_sided)]);
                     pass.set_bind_group(2, self.lightmap_group(active), &[]);
                 }
-                pass.set_bind_group(1, &m.bind, &[((active.first + i) * DRAW_STRIDE) as u32]);
+                pass.set_bind_group(1, &m.bind, &[active.slot(i)]);
                 pass.draw_indexed(m.range.clone(), 0, 0..1);
                 calls += 1;
                 triangles += m.range.len() as u64 / 3;
@@ -2009,6 +1937,13 @@ fn camera_bind(
         ],
     })
 }
+/// Whether a part is drawn over what is behind it: its surface material decides, or the glTF one.
+fn blends(surface: Option<crate::shader::Alpha>, primitive: AlphaMode) -> bool {
+    match surface.unwrap_or(crate::shader::Alpha::Inherit) {
+        crate::shader::Alpha::Inherit => matches!(primitive, AlphaMode::Blend),
+        alpha => alpha.blended(),
+    }
+}
 /// A primitive gets its `render.outline` hull when it has a width, is opaque after any surface
 /// material (the [`casts_shadow`] rule) and is single-sided: a double-sided sheet has no inside,
 /// so the hull of a sheet wound away from the camera would cover the sheet itself.
@@ -2030,57 +1965,12 @@ pub(crate) fn casts_shadow(surface: Option<crate::shader::Alpha>, primitive: Alp
         Alpha::Mask | Alpha::Blend | Alpha::Additive | Alpha::Multiply => false,
     }
 }
-fn upload_texture_fmt(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-    format: wgpu::TextureFormat,
-) -> wgpu::TextureView {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("mesh texture"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        rgba,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(width * 4),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-    texture.create_view(&Default::default())
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::shader::Alpha;
 
-    /// Unused-lightmap counts are per entity and reason, keep the first example of a
-    /// `prepare` and reset (reusing the example buffer) on the next one.
     #[test]
     fn meshes_are_as_far_as_the_nearest_side_of_their_box() {
         use glam::{Mat4, Quat, Vec3};
@@ -2098,6 +1988,8 @@ mod tests {
         assert!((at(Vec3::Y, turned) - 16.0).abs() < 1e-3);
     }
 
+    /// Unused-lightmap counts are per entity and reason, keep the first example of a
+    /// `prepare` and reset (reusing the example buffer) on the next one.
     #[test]
     fn lightmap_stats_count_entities_per_reason() {
         let mut stats = LightmapStats::default();

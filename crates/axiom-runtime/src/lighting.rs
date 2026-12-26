@@ -68,6 +68,10 @@ pub struct GpuLocalLight {
     pub direction_kind: [f32; 4],
     pub params: [f32; 4],
     pub axis: [f32; 4],
+    /// `render.light.clip` in world space: the middle, and half the size along the local axes of
+    /// the light (w = 1: it has one).
+    pub clip_middle: [f32; 4],
+    pub clip_half: [f32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -435,6 +439,28 @@ pub(crate) fn light_reach(light: &crate::presentation::SceneLight) -> f32 {
     light.light.range.unwrap_or(1.0) + emitter
 }
 
+/// The middle of the box a light stays in, and the box around it in the world.
+fn clip_box(light: &crate::presentation::SceneLight) -> Option<(Vec3, [Vec3; 2])> {
+    let clip = light.light.clip?;
+    let axes = [
+        light.right,
+        light.right.cross(light.direction),
+        -light.direction,
+    ];
+    let along = |v: [f32; 3]| axes[0] * v[0] + axes[1] * v[1] + axes[2] * v[2];
+    let middle = light.position + along(clip.offset);
+    let half =
+        axes[0].abs() * clip.half[0] + axes[1].abs() * clip.half[1] + axes[2].abs() * clip.half[2];
+    Some((middle, [middle - half, middle + half]))
+}
+fn clip_fields(light: &crate::presentation::SceneLight) -> [[f32; 4]; 2] {
+    let (Some((middle, _)), Some(clip)) = (clip_box(light), light.light.clip) else {
+        return [[0.0; 4]; 2];
+    };
+    let [x, y, z] = clip.half;
+    [middle.extend(1.0).to_array(), [x, y, z, 1.0]]
+}
+
 pub fn pack(frame: &RenderFrame) -> PackedLighting {
     pack_with_texels(frame, SUN_SHADOW_TEXELS)
 }
@@ -558,6 +584,15 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
             culled_frustum += 1;
             continue;
         }
+        // Not in view either when the box it stays in is not.
+        if let Some((_, [low, high])) = clip_box(s).filter(|_| !view_frustums.is_empty()) {
+            let seen = |f: &[glam::Vec4; 6]| crate::static_mesh::aabb_in_frustum(f, low, high);
+            if !view_frustums.iter().any(seen) {
+                culled_frustum += 1;
+                continue;
+            }
+        }
+        let [clip_middle, clip_half] = clip_fields(s);
         let gpu = GpuLocalLight {
             position_range: [s.position.x, s.position.y, s.position.z, range],
             color_intensity: [l.color[0], l.color[1], l.color[2], l.intensity],
@@ -569,6 +604,8 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
                 s.right.z,
                 l.source_radius.unwrap_or(0.0),
             ],
+            clip_middle,
+            clip_half,
         };
         candidates.push(Candidate {
             gpu,
@@ -605,6 +642,8 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
             direction_kind: [0.0, 0.0, 0.0, KIND_POINT],
             params: [0.0; 4],
             axis: [0.0; 4],
+            clip_middle: [0.0; 4],
+            clip_half: [0.0; 4],
         };
         candidates.push(Candidate {
             gpu,
@@ -754,6 +793,7 @@ pub fn pack_local_lights_for_point(
         if s.position.distance(center) > corner_far + light_reach(s) {
             continue;
         }
+        let [clip_middle, clip_half] = clip_fields(s);
         cands.push(Cand {
             gpu: GpuLocalLight {
                 position_range: [s.position.x, s.position.y, s.position.z, range],
@@ -766,6 +806,8 @@ pub fn pack_local_lights_for_point(
                     s.right.z,
                     l.source_radius.unwrap_or(0.0),
                 ],
+                clip_middle,
+                clip_half,
             },
             order,
             casts_shadow,
@@ -795,6 +837,8 @@ pub fn pack_local_lights_for_point(
                 direction_kind: [0.0, 0.0, 0.0, KIND_POINT],
                 params: [0.0; 4],
                 axis: [0.0; 4],
+                clip_middle: [0.0; 4],
+                clip_half: [0.0; 4],
             },
             order,
             casts_shadow: false,
@@ -1324,6 +1368,37 @@ pub(crate) mod tests {
         assert_eq!((packed[0].0, packed[1].0), (0, 1));
         assert_eq!(packed[0].1 .1, 1);
         assert_eq!(packed[0].1, packed[1].1);
+    }
+
+    /// A lamp in the ceiling (its local z is up) whose box is the room below it.
+    #[test]
+    fn a_clipped_light_is_dropped_when_its_box_is_out_of_view() {
+        let mut frame = frame();
+        let clip = json!({"half":[4.0,3.0,1.5],"offset":[0.0,0.0,-1.5]});
+        let lamp = json!({"kind":"area","range":30.0,"area":{"shape":"rect","size":[1.0,1.0]},"clip":clip});
+        frame
+            .scene_lights
+            .push(light("lamp", lamp, Vec3::Y * 3.0, -Vec3::Y));
+        frame.scene_lights[0].right = Vec3::X;
+        let (middle, bounds) = clip_box(&frame.scene_lights[0]).unwrap();
+        assert!(middle.distance(Vec3::Y * 1.5) < 1e-5);
+        // Local y is -z here: right x direction.
+        assert!(bounds[0].distance(Vec3::new(-4.0, 0.0, -3.0)) < 1e-5);
+        assert!(bounds[1].distance(Vec3::new(4.0, 3.0, 3.0)) < 1e-5);
+        let mut lit = |eye: Vec3, forward: Vec3| {
+            frame.views = vec![crate::presentation::RenderView {
+                id: "view".into(),
+                eye,
+                forward,
+                up: Vec3::Y,
+                camera: axiom_core::Camera::perspective(),
+                instances: vec![],
+            }];
+            pack(&frame).local_count
+        };
+        // The lamp reaches both; the room is only in one of them.
+        assert_eq!(lit(Vec3::new(0.0, 1.5, 10.0), -Vec3::Z), 1);
+        assert_eq!(lit(Vec3::new(0.0, 1.5, 10.0), Vec3::Z), 0);
     }
 
     /// The light of an area light starts at its corners, not at the middle of its sides.

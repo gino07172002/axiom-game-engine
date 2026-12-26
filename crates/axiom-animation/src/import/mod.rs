@@ -296,11 +296,8 @@ fn decode(bytes: &[u8], check: impl FnOnce(u32, u32) -> Result<()>) -> Result<Te
     limits.reserve(decoder.total_bytes())?;
     decoder.set_limits(limits)?;
     let image = image::DynamicImage::from_decoder(decoder)?.to_rgba8();
-    Ok(Texture {
-        width: image.width(),
-        height: image.height(),
-        rgba: image.into_raw(),
-    })
+    let (width, height) = image.dimensions();
+    Ok(Texture::new(width, height, image.into_raw()))
 }
 pub fn texture(bytes: &[u8]) -> Result<Texture> {
     decode(bytes, |_, _| Ok(()))

@@ -2311,6 +2311,18 @@ fn lightmap_add_defaults_to_the_first_declared_atlas() {
         code(acl(&mut s, "add ball render.lightmap").unwrap_err()),
         "no_default"
     );
+    // The rooms start empty, and are checked when written.
+    acl(&mut s, "resource create render.rooms").unwrap();
+    assert_eq!(
+        s.current().unwrap().1.resources["render.rooms"],
+        serde_json::json!({"rooms": {}, "portals": []})
+    );
+    let edit = serde_json::json!([{"kind": "set_resource", "id": "render.rooms", "value":
+        {"portals": [{"rooms": ["attic"], "min": [0, 0, 0], "max": [1, 1, 0]}]}}]);
+    let refused = s
+        .apply(None, serde_json::from_value(edit).unwrap())
+        .unwrap_err();
+    assert!(format!("{refused:#}").contains("unknown room 'attic'"));
     // `resource create render.lightmaps` makes an empty list; the default still needs a map.
     acl(&mut s, "resource create render.lightmaps").unwrap();
     let rev = s.current().unwrap().0;

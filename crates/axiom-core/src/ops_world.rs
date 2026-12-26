@@ -422,6 +422,7 @@ pub fn default_value(world: &World, registry: &Registry, id: &str) -> Option<Val
         "input.bindings" => typed::<InputBindings>(),
         "behavior.program" => typed::<crate::gameplay::Program>(),
         crate::lightmap::LIGHTMAPS => Some(json!({"maps":{}})),
+        crate::rooms::ROOMS => typed::<crate::rooms::RenderRooms>(),
         // The alphabetically first atlas with a path (keys are sorted); none -> no default.
         crate::lightmap::LIGHTMAP => world
             .resources

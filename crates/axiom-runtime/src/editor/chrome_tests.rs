@@ -184,6 +184,7 @@ fn status_bar_shows_the_render_counters_and_switches_mode() {
     let mut h = Harness::new();
     h.editor.frame_stats = crate::render::FrameStats {
         draw_calls: 7,
+        shadow_draw_calls: 0,
         triangles: 1_234_567,
         ui_draw_calls: 3,
         local_lights_culled: 0,

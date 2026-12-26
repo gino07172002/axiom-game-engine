@@ -120,4 +120,4 @@ cargo run -p axiom-runtime --example verify_vfx_gpu
 
 PBR 的環境反射使用程序天空／棚燈，不是反射探針、SSR 或即時光追。細分展台是 CPU 均勻網格細分，不是 GPU adaptive tessellation、Phong 或 PN triangles。Forward 展台呈現材質屬性，不提供 deferred G-buffer 採樣。次表面展台是 wrap diffuse／薄表面透射近似，不是屏幕空間 SSS。體積霧採限定體積的密度步進，不是完整全域體積光或多重散射。CPU 位圖發射為二值遮罩，不宣稱 GPU 任意貼圖取樣。
 
-透明粒子與材質仍受繪製順序影響；目前沒有 OIT。程序三角網格沿用既有網格渲染的陰影限制。導覽系統仍會明確拒絕 checkpoint；authoring 修訂仍會保存。
+透明網格以零件為單位由遠到近畫；互相穿插的透明面，以及粒子與網格之間，仍受繪製順序影響；目前沒有 OIT。程序三角網格沿用既有網格渲染的陰影限制。導覽系統仍會明確拒絕 checkpoint；authoring 修訂仍會保存。

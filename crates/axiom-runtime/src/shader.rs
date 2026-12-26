@@ -1123,6 +1123,19 @@ fn zero_light(l: AxiomLight) -> bool {{
     return all(l.direction == vec3<f32>(0.0)) && all(l.color == vec3<f32>(0.0))
         && l.attenuation == 0.0 && l.shadow == 0.0;
 }}
+// The box of light 0 is 0.5 x 0.75 x 1.25 m to each side along x, z and y (it shines down), 0.25 m
+// below the light: from y -0.5 to 2.
+fn clip_ok(p: vec3<f32>, n: vec3<f32>) -> bool {{
+    let inside = array<vec3<f32>, 4>(vec3<f32>(0.49, 0.0, 0.0), vec3<f32>(0.0, 0.0, 0.74), vec3<f32>(0.0, -0.49, 0.0), vec3<f32>(0.49, -0.49, -0.74));
+    let outside = array<vec3<f32>, 4>(vec3<f32>(0.51, 0.0, 0.0), vec3<f32>(0.0, 0.0, 0.76), vec3<f32>(0.0, -0.51, 0.0), vec3<f32>(0.0, 0.0, -0.76));
+    for (var k = 0; k < 4; k++) {{
+        let i = inside[k];
+        let o = outside[k];
+        if all(axiom_local_light(i, n) == vec3<f32>(0.0)) || axiom_additional_light(0u, i, n).attenuation == 0.0 {{ return false; }}
+        if any(axiom_local_light(o, n) != vec3<f32>(0.0)) || axiom_additional_light(0u, o, n).attenuation != 0.0 {{ return false; }}
+    }}
+    return true;
+}}
 @group(0) @binding(1) var<storage, read_write> results: array<u32, 64>;
 @compute @workgroup_size(64) fn compare(@builtin(global_invocation_id) id: vec3<u32>) {{
     let n = vec3<f32>(0.0, 1.0, 0.0);
@@ -1153,6 +1166,7 @@ fn zero_light(l: AxiomLight) -> bool {{
         && all(axiom_finish(vec3<f32>(2.0), p) == vec3<f32>(2.0));
     let ok = toon_ok && abs(actual - old_ramp(x, toon)) <= 1e-6
         && axiom_sun_count() == 1u && axiom_light_count() == 1u
+        && clip_ok(p, n)
         && zero_light(axiom_sun(axiom_sun_count(), p))
         && zero_light(axiom_additional_light(axiom_light_count(), p, n))
         && zero_light(axiom_sun(0xffffffffu, p))
@@ -1189,6 +1203,10 @@ fn zero_light(l: AxiomLight) -> bool {{
         globals.suns[0].color = [0.5; 4];
         globals.lights[0].position_range = [0.0, 1.0, 0.0, 2.0];
         globals.lights[0].color_intensity = [1.0, 0.5, 0.0, 2.0];
+        globals.lights[0].direction_kind = [0.0, -1.0, 0.0, 0.0];
+        globals.lights[0].axis = [1.0, 0.0, 0.0, 0.0];
+        globals.lights[0].clip_middle = [0.0, 0.75, 0.0, 1.0];
+        globals.lights[0].clip_half = [0.5, 0.75, 1.25, 1.0];
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::bytes_of(&globals),

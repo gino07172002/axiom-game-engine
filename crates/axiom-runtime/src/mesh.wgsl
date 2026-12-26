@@ -189,6 +189,16 @@ fn pbr_ggx(n:vec3<f32>,v:vec3<f32>,l:vec3<f32>,f0:vec3<f32>,roughness:f32)->vec3
  let duv1=dpdx(uv_n);
  let duv2=dpdy(uv_n);
  var color=textureSample(base,base_sampler,uv_b)*d.color;
+ // The smaller levels of a cut-out are more even, so less of it would pass the threshold: a fence
+ // would thin out with distance.
+ let texel=vec2<f32>(textureDimensions(base));let across=dpdx(uv_b)*texel;let down=dpdy(uv_b)*texel;
+ if d.params.x>0.5 && d.params.x<1.5 {
+  let widest=sqrt(max(max(dot(across,across),dot(down,down)),1e-8));
+  let narrow=sqrt(max(min(dot(across,across),dot(down,down)),1e-8));
+  // As the sampler takes it with an anisotropy of 8.
+  let level=clamp(log2(max(narrow,widest*0.125)),0.0,f32(textureNumLevels(base))-1.0);
+  color.a*=1.0+level*0.25;
+ }
  if d.params.x>0.5 && color.a<max(d.params.y,0.003){discard;}
  let n_geom=normalize(v.normal);
  var n=mesh_perturb_normal(n_geom,front,v.tangent,uv_n,dp1,dp2,duv1,duv2);

@@ -1318,6 +1318,10 @@ pub(crate) fn hash_scene_light(l: &crate::presentation::SceneLight, h: &mut impl
     l.light.intensity.to_bits().hash(h);
     l.light.range.map(f32::to_bits).hash(h);
     l.light.source_radius.map(f32::to_bits).hash(h);
+    if let Some(clip) = l.light.clip {
+        clip.half.map(f32::to_bits).hash(h);
+        clip.offset.map(f32::to_bits).hash(h);
+    }
     l.light.shadows.hash(h);
     std::mem::discriminant(&l.light.kind).hash(h);
     if let Some(spot) = l.light.spot {
@@ -3290,12 +3294,19 @@ impl IblGpu {
         None
     }
 
+    fn building(&self) -> bool {
+        let workers = self
+            .live_build_workers
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.build_job.is_some() || workers > 0
+    }
+    /// Whether there are probes or a sky to bake, or images or pipelines to come.
+    pub(crate) fn busy(&self) -> bool {
+        self.building() || !self.pending_images.is_empty() || self.last_pending_bakes > 0
+    }
+
     pub fn observation(&self) -> Option<serde_json::Value> {
-        let building = self.build_job.is_some()
-            || self
-                .live_build_workers
-                .load(std::sync::atomic::Ordering::Acquire)
-                > 0;
+        let building = self.building();
         let pending_images = self.pending_images.len();
         let failed = self.failed_images.len();
         let build_error = self.active_build_error();
@@ -4131,6 +4142,7 @@ mod tests {
                     area: None,
                     shadows: false,
                     source_radius: None,
+                    clip: None,
                     enabled: true,
                 },
                 position: Vec3::new(0.0, 3.0, 0.0),

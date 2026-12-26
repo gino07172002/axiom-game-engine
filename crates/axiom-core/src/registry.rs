@@ -322,6 +322,14 @@ impl Registry {
             crate::lightmap::RenderLightmap
         ));
         r.world_validators.push(crate::lightmap::validate_world);
+        typed!(r.resource(
+            crate::rooms::ROOMS,
+            "render",
+            crate::rooms::rooms_schema(),
+            crate::rooms::RenderRooms
+        ));
+        r.resource_mergers
+            .insert(crate::rooms::ROOMS.into(), crate::rooms::merge);
         typed!(r.component(
             "trigger.zone",
             "trigger",

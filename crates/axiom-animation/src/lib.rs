@@ -320,7 +320,37 @@ pub struct SkinnedVertex {
 pub struct Texture {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    /// Equal images made by [`Texture::new`] have the same `Arc`, whichever asset holds them.
+    pub rgba: std::sync::Arc<Vec<u8>>,
+}
+impl Texture {
+    /// Takes the pixels of a live texture with the same content when there is one.
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        use std::hash::{DefaultHasher, Hasher};
+        use std::sync::{Arc, Mutex, PoisonError, Weak};
+        type Pixels = std::collections::HashMap<(u32, u32, u64), Weak<Vec<u8>>>;
+        static LIVE: Mutex<Option<Pixels>> = Mutex::new(None);
+        let mut hasher = DefaultHasher::new();
+        hasher.write(&rgba);
+        let key = (width, height, hasher.finish());
+        let live = |pixels: &Option<Pixels>| pixels.as_ref()?.get(&key)?.upgrade();
+        let known = live(&LIVE.lock().unwrap_or_else(PoisonError::into_inner));
+        // Compared outside the lock.
+        let known = known.filter(|known| **known == rgba);
+        let rgba = known.unwrap_or_else(|| {
+            let rgba = Arc::new(rgba);
+            let mut all = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+            let all = all.get_or_insert_default();
+            all.retain(|_, pixels| pixels.strong_count() > 0);
+            all.insert(key, Arc::downgrade(&rgba));
+            rgba
+        });
+        Self {
+            width,
+            height,
+            rgba,
+        }
+    }
 }
 fn default_uv_scale() -> [f32; 2] {
     [1.0, 1.0]
@@ -460,6 +490,16 @@ pub type PartMask = [u64; 4];
 /// Whether material `i` is set in `mask`.
 pub fn part_set(mask: &PartMask, i: usize) -> bool {
     i < 256 && mask[i / 64] & (1 << (i % 64)) != 0
+}
+/// How many materials before `i` are set in `mask`.
+pub fn parts_set_before(mask: &PartMask, i: usize) -> usize {
+    (0..mask.len())
+        .map(|word| match i.saturating_sub(word * 64) {
+            0 => 0,
+            n if n < 64 => (mask[word] & ((1 << n) - 1)).count_ones() as usize,
+            _ => mask[word].count_ones() as usize,
+        })
+        .sum()
 }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

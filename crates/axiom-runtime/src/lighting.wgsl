@@ -4,7 +4,7 @@
 // point = (0, 0, shadow face, shadow texel) (shadow_local.wgsl; face 0 = unshadowed);
 // area = (0, 0, half width/radius, half height).
 // axis = (area right axis xyz, point/spot source radius).
-struct LocalLight {position_range:vec4<f32>,color_intensity:vec4<f32>,direction_kind:vec4<f32>,params:vec4<f32>,axis:vec4<f32>}
+struct LocalLight {position_range:vec4<f32>,color_intensity:vec4<f32>,direction_kind:vec4<f32>,params:vec4<f32>,axis:vec4<f32>,clip_middle:vec4<f32>,clip_half:vec4<f32>}
 // direction_shadow.xyz points TOWARD the light; w = 1 when this sun samples the shadow map.
 struct SunLight {direction_shadow:vec4<f32>,color:vec4<f32>,specular:vec4<f32>}
 // accent.w = local light count; ambient_sky.w = sun count; ambient_equator.w = 1 when the world
@@ -99,12 +99,18 @@ fn local_light_sample(light:LocalLight,p:vec3<f32>,n:vec3<f32>)->LocalLightSampl
  return LocalLightSample(d,falloff,ndl,cone);
 }
 fn axiom_light_count()->u32 {return min(u32(g.accent.w),32u);}
+// Whether the point is outside the box light `i` stays in (render.light.clip).
+fn axiom_light_clipped(i:u32,p:vec3<f32>)->bool {
+ let half=g.lights[i].clip_half;if half.w<0.5 {return false;}
+ let d=p-g.lights[i].clip_middle.xyz;let x=g.lights[i].axis.xyz;let z=g.lights[i].direction_kind.xyz;
+ return any(abs(vec3<f32>(dot(d,x),dot(d,cross(x,z)),dot(d,z)))>half.xyz);
+}
 // Whether light `i` can light the point: past its range the falloff is 0 anyway. An area light
 // counts from its nearest point, at most the sum of its half sizes away from the middle.
 fn axiom_light_reaches(i:u32,p:vec3<f32>)->bool {
  let at=g.lights[i].position_range;let d=p-at.xyz;var reach=at.w;
  if g.lights[i].direction_kind.w>1.5 {reach+=g.lights[i].params.z+g.lights[i].params.w;}
- return dot(d,d)<reach*reach;
+ return dot(d,d)<reach*reach && !axiom_light_clipped(i,p);
 }
 fn axiom_lighting(p:vec3<f32>,n:vec3<f32>)->vec3<f32> {
  var color=vec3<f32>(0.0);for(var i=0u;i<axiom_light_count();i=i+1u) {

@@ -9,6 +9,68 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+/// What a shot waits for before it is taken.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Wait {
+    /// `wait_frames` frames.
+    #[default]
+    Frames,
+    /// Until nothing is being built, loaded or baked and lights, environment and the look of the
+    /// meshes have stayed the same for [`SETTLED_FRAMES`]; `wait_frames` (else
+    /// [`SETTLED_LIMIT`]) at most. What moves or plays an animation is not waited for.
+    Settled,
+}
+pub const SETTLED_FRAMES: u32 = 3;
+pub const SETTLED_LIMIT: u32 = 300;
+
+/// How long the picture of a shot has been the same.
+#[derive(Debug, Default)]
+pub(crate) struct Settling {
+    look: Option<u64>,
+    same: u32,
+}
+impl Settling {
+    /// A frame was drawn; `busy`: something of it was not ready.
+    pub(crate) fn drawn(&mut self, look: u64, busy: bool) {
+        let same = self.look.replace(look) == Some(look) && !busy;
+        self.same = if same { self.same + 1 } else { 0 };
+    }
+    pub(crate) fn settled(&self) -> bool {
+        self.same >= SETTLED_FRAMES
+    }
+}
+
+/// What light, environment, camera and material changes leave a trace in; not where things are.
+pub(crate) fn look(frame: &crate::presentation::RenderFrame) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let h = &mut DefaultHasher::new();
+    let world = crate::ibl::frame_world_signature(frame);
+    (world.scene, world.sky).hash(h);
+    for light in &frame.scene_lights {
+        crate::ibl::hash_scene_light(light, h);
+    }
+    for view in &frame.views {
+        for v in view
+            .eye
+            .to_array()
+            .into_iter()
+            .chain(view.forward.to_array())
+        {
+            v.to_bits().hash(h);
+        }
+    }
+    frame.cube_materials.hash(h);
+    frame.instances.len().hash(h);
+    for mesh in &frame.meshes {
+        (&mesh.id, &mesh.material, mesh.hidden).hash(h);
+        if let Some(lightmap) = &mesh.lightmap {
+            (&lightmap.path, lightmap.intensity.to_bits()).hash(h);
+        }
+    }
+    h.finish()
+}
+
 fn default_wait() -> u32 {
     4
 }
@@ -20,6 +82,8 @@ fn default_fov() -> f32 {
 pub struct CameraScript {
     #[serde(default = "default_wait")]
     pub default_wait_frames: u32,
+    #[serde(default)]
+    pub wait: Wait,
     #[serde(default = "default_fov")]
     pub default_fov: f32,
     pub shots: Vec<CameraShot>,
@@ -52,6 +116,9 @@ pub struct CameraShot {
     pub debug_overlay: Option<DebugOverlay>,
     #[serde(default)]
     pub wait_frames: Option<u32>,
+    /// Replaces the `wait` of the script.
+    #[serde(default)]
+    pub wait: Option<Wait>,
 }
 
 #[derive(Clone, Debug)]
@@ -66,11 +133,22 @@ pub struct ShotResult {
     pub name: String,
     pub out: PathBuf,
     pub frames_waited: u32,
+    /// Of a shot that waited for it: whether the picture settled within the limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled: Option<bool>,
     pub lights_local: usize,
     pub lights_dropped: usize,
 }
 
 impl CameraScript {
+    pub(crate) fn wait(&self, shot: &CameraShot) -> (Wait, u32) {
+        let wait = shot.wait.unwrap_or(self.wait);
+        let frames = shot.wait_frames.unwrap_or(match wait {
+            Wait::Frames => self.default_wait_frames,
+            Wait::Settled => SETTLED_LIMIT,
+        });
+        (wait, frames)
+    }
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("read camera script {}", path.display()))?;
@@ -191,5 +269,59 @@ mod tests {
             run.shot_output_path(&run.script.shots[0]),
             PathBuf::from("out/front.png")
         );
+    }
+
+    #[test]
+    fn a_shot_waits_for_frames_or_until_the_picture_settles() {
+        let json = r#"{
+            "wait": "settled", "default_wait_frames": 9,
+            "shots": [
+                {"name": "a", "eye": [0, 2, 5], "target": [0, 1, 0]},
+                {"name": "b", "eye": [0, 2, 5], "target": [0, 1, 0], "wait_frames": 40},
+                {"name": "c", "eye": [0, 2, 5], "target": [0, 1, 0], "wait": "frames"}
+            ]
+        }"#;
+        let script: CameraScript = serde_json::from_str(json).unwrap();
+        let waits: Vec<_> = script.shots.iter().map(|s| script.wait(s)).collect();
+        assert_eq!(
+            waits,
+            [
+                (Wait::Settled, SETTLED_LIMIT),
+                (Wait::Settled, 40),
+                (Wait::Frames, 9)
+            ]
+        );
+
+        let mut settling = Settling::default();
+        let mut after = |look, busy| {
+            settling.drawn(look, busy);
+            settling.settled()
+        };
+        // A light fades (1 to 3), then a probe is still to be baked, then nothing happens.
+        for (look, busy) in [(1, false), (2, false), (3, false), (3, true)] {
+            assert!(!after(look, busy));
+        }
+        assert_eq!([0; 4].map(|_| after(3, false)), [false, false, true, true]);
+        assert!(!after(4, false), "it changed again");
+    }
+
+    #[test]
+    fn the_look_of_a_frame_follows_its_light_and_not_what_moves() {
+        let registry = crate::world::RuntimeRegistry::core();
+        let world = axiom_core::World::empty("look");
+        let runtime = crate::world::WorldRuntime::new(&world, 1, registry).unwrap();
+        let mut frame = runtime.render_frame();
+        frame.instances = vec![crate::presentation::Instance::new(
+            glam::Mat4::IDENTITY,
+            [1.0; 3],
+            0.0,
+            false,
+        )];
+        let before = look(&frame);
+        frame.instances[0].model[3][0] = 2.0;
+        frame.tick += 1;
+        assert_eq!(look(&frame), before);
+        frame.environment.ambient = Some(axiom_core::Ambient::Sky { intensity: 0.5 });
+        assert_ne!(look(&frame), before);
     }
 }

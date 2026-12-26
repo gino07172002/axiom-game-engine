@@ -258,6 +258,9 @@ enum Command {
         smoke_frames: Option<u32>,
         #[arg(long)]
         screenshot: Option<PathBuf>,
+        /// Do not show the frame rate in the corner of the window.
+        #[arg(long)]
+        no_fps: bool,
         /// Watch GLB/glTF assets and pack world.json for live hot reload.
         #[arg(long)]
         watch: bool,
@@ -441,6 +444,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
         start: false,
         smoke_frames: None,
         screenshot: None,
+        no_fps: false,
         watch: false,
         debug_overlay: vec![],
     });
@@ -581,6 +585,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
         start,
         smoke_frames,
         screenshot,
+        no_fps,
         watch,
         debug_overlay,
     } = command
@@ -612,6 +617,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             screenshot,
             debug_overlay: overlay,
             watch,
+            hide_fps: no_fps,
             pack_dir: cli.pack,
             ..Default::default()
         };

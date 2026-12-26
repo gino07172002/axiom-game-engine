@@ -155,11 +155,7 @@ impl Geometry {
                     rgba.push(255);
                 }
             }
-            vec![axiom_animation::Texture {
-                width: 64,
-                height: 64,
-                rgba,
-            }]
+            vec![axiom_animation::Texture::new(64, 64, rgba)]
         } else {
             vec![]
         };
@@ -249,6 +245,7 @@ impl RuntimeSystem for GeometrySystem {
                 cast_shadow: true,
                 static_geometry: false,
                 probe_bounds: None,
+                unseen: false,
                 lightmap: lightmap.clone(),
             });
         }

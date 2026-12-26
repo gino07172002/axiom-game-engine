@@ -94,6 +94,8 @@ pub struct RunOptions {
     pub watch: bool,
     /// Source content package directory when launched with `--pack DIR`.
     pub pack_dir: Option<PathBuf>,
+    /// Leaves out the frame-rate readout of a development Play window (`play --no-fps`).
+    pub hide_fps: bool,
 }
 impl Default for RunOptions {
     fn default() -> Self {
@@ -111,6 +113,7 @@ impl Default for RunOptions {
             debug_overlay: None,
             watch: false,
             pack_dir: None,
+            hide_fps: false,
         }
     }
 }
@@ -311,6 +314,7 @@ struct App {
 struct ScriptState {
     shot_index: usize,
     shot_frames: u32,
+    settling: crate::snapshot::Settling,
     configured: bool,
     hidden_by_shot: Vec<String>,
     results: Vec<crate::snapshot::ShotResult>,
@@ -986,6 +990,7 @@ impl App {
         let script_state = options.camera_script.as_ref().map(|_| ScriptState {
             shot_index: 0,
             shot_frames: 0,
+            settling: Default::default(),
             configured: false,
             hidden_by_shot: vec![],
             results: vec![],
@@ -2046,7 +2051,7 @@ impl App {
         }
     }
 
-    fn prepare_current_shot(&mut self) -> Result<Option<u32>> {
+    fn prepare_current_shot(&mut self) -> Result<Option<(crate::snapshot::Wait, u32)>> {
         let Some(run) = self.options.camera_script.clone() else {
             return Ok(None);
         };
@@ -2056,7 +2061,7 @@ impl App {
         let Some(shot) = run.script.shots.get(st.shot_index) else {
             return Ok(None);
         };
-        let wait = shot.wait_frames.unwrap_or(run.script.default_wait_frames);
+        let wait = run.script.wait(shot);
         if !st.configured {
             // Restore entities hidden by the previous shot.
             for id in st.hidden_by_shot.drain(..) {
@@ -2096,6 +2101,7 @@ impl App {
             self.runtime.set_debug_overlay(overlay);
             st.configured = true;
             st.shot_frames = 0;
+            st.settling = Default::default();
         }
         Ok(Some(wait))
     }
@@ -3055,6 +3061,14 @@ impl App {
             }
             if let Some(lighting) = renderer.lighting_observation() {
                 observation.metrics.insert("lighting".into(), lighting);
+            }
+            let drawn = renderer.stats;
+            observation.metrics.insert(
+                "draw".into(),
+                serde_json::json!({"calls":drawn.draw_calls,"shadow_calls":drawn.shadow_draw_calls,"triangles":drawn.triangles}),
+            );
+            if let Some(textures) = renderer.mesh_texture_observation() {
+                observation.metrics.insert("mesh_textures".into(), textures);
             }
             if let Some(lightmaps) = renderer.lightmap_observation() {
                 observation.metrics.insert("lightmaps".into(), lightmaps);
@@ -5118,25 +5132,26 @@ impl App {
         }
         self.frames += 1;
         let final_frame = self.options.smoke_frames.is_some_and(|n| self.frames >= n);
-        let mut script_capture: Option<(String, PathBuf, u32)> = None;
-        if let (Some(wait), Some(run), Some(st)) = (
+        let mut script_capture: Option<(String, PathBuf, u32, Option<bool>)> = None;
+        if let (Some((wait, frames)), Some(run), Some(st)) = (
             script_wait,
             self.options.camera_script.as_ref(),
             self.script_state.as_mut(),
         ) {
             st.shot_frames += 1;
-            if st.shot_frames >= wait {
+            let settled = (wait == crate::snapshot::Wait::Settled).then(|| st.settling.settled());
+            if st.shot_frames >= frames || settled == Some(true) {
                 if let Some(shot) = run.script.shots.get(st.shot_index) {
                     let out = run.shot_output_path(shot);
                     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
                         let _ = std::fs::create_dir_all(parent);
                     }
-                    script_capture = Some((shot.name.clone(), out, st.shot_frames));
+                    script_capture = Some((shot.name.clone(), out, st.shot_frames, settled));
                 }
             }
         }
         // Only the final `--smoke-frames` frame or a ready camera-script shot reads back synchronously.
-        let mut capture_path = if let Some((_, ref path, _)) = script_capture {
+        let mut capture_path = if let Some((_, ref path, ..)) = script_capture {
             Some(path.as_path())
         } else if final_frame {
             self.options.screenshot.as_deref()
@@ -5301,6 +5316,12 @@ impl App {
             self.frames -= 1;
             return Ok(());
         }
+        if let (Some((crate::snapshot::Wait::Settled, _)), Some(st), Some(renderer)) =
+            (script_wait, &mut self.script_state, &self.renderer)
+        {
+            st.settling
+                .drawn(crate::snapshot::look(&frame), renderer.settling());
+        }
         if let Some(host) = &mut self.ui_host {
             // The readout shows wall-clock time between presents, not the capped simulation
             // step.
@@ -5323,6 +5344,7 @@ impl App {
         obs.fps = self.fps_smooth;
         obs.frame_ms_cpu = now.elapsed().as_secs_f32() * 1000.0;
         obs.gpu = self.ui.gpu.clone();
+        obs.metrics.insert(crate::bridge::READY.into(), true.into());
         if let Ok(mut value) = self.observation.write() {
             *value = obs.clone();
         }
@@ -5339,7 +5361,7 @@ impl App {
             self.slow_frames += 1;
             self.last_slow_frame = Some(slow);
         }
-        if let Some((shot_name, shot_out, waited)) = script_capture {
+        if let Some((shot_name, shot_out, waited, settled)) = script_capture {
             let (lights_local, lights_dropped) = self
                 .renderer
                 .as_ref()
@@ -5352,6 +5374,7 @@ impl App {
                     name: shot_name,
                     out: shot_out,
                     frames_waited: waited,
+                    settled,
                     lights_local,
                     lights_dropped,
                 });
@@ -5491,6 +5514,7 @@ impl ApplicationHandler for App {
             // every frame).
             if self.editor.is_none()
                 && !self.ui.player
+                && !self.options.hide_fps
                 && !headless
                 && crate::ui_host::UiHost::draws_on(renderer.config.format)
             {

@@ -1134,7 +1134,7 @@ mod tests {
         else {
             return;
         };
-        let Ok((device, _queue)) =
+        let Ok((device, queue)) =
             pollster::block_on(adapter.request_device(&Default::default(), None))
         else {
             return;
@@ -1231,6 +1231,7 @@ mod tests {
         let ibl = crate::ibl::IblGpu::new(&device);
         let meshes = crate::mesh_render::MeshRenderer::new(
             &device,
+            &queue,
             format,
             &globals,
             &shadow_view,
@@ -1240,7 +1241,7 @@ mod tests {
         );
         let mut shaders = crate::shader_gpu::ShaderGpu::new(
             &device,
-            &_queue,
+            &queue,
             format,
             meshes.layouts()[0],
             meshes.layouts(),

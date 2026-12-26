@@ -1634,7 +1634,7 @@ mod tests {
         // render-pipeline validation concurrently with background workers!
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("test globals"),
-            size: 4096,
+            size: crate::render::GLOBALS_SIZE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1664,6 +1664,7 @@ mod tests {
         let ibl = crate::ibl::IblGpu::new(&device);
         let meshes = crate::mesh_render::MeshRenderer::new(
             &device,
+            &queue,
             format,
             &uniform,
             &shadow,

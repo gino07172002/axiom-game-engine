@@ -11,8 +11,7 @@ use crate::screenshot::{Written, PENDING_LIMIT};
 use serde_json::{json, Value};
 use std::{path::PathBuf, time::Instant};
 
-/// The editor orbit camera's render view id (`viewport.rs`).
-const SCENE_VIEW: &str = "editor.orbit";
+use crate::presentation::EDITOR_SCENE_VIEW as SCENE_VIEW;
 const JOIN_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

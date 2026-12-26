@@ -1,4 +1,5 @@
-use crate::presentation::{RenderFrame, RenderView};
+use crate::blended::Surface;
+use crate::presentation::{Instance, RenderFrame, RenderView};
 use anyhow::{Context, Result};
 use axiom_core::settings::SsaoQuality;
 use bytemuck::{Pod, Zeroable};
@@ -30,7 +31,7 @@ pub(crate) fn cube_vertex_layouts() -> [wgpu::VertexBufferLayout<'static>; 2] {
     ]
 }
 /// Per-view uniform slot (dynamic offset); a multiple of the 256-byte offset alignment.
-pub(crate) const GLOBALS_STRIDE: u32 = 3328;
+pub(crate) const GLOBALS_STRIDE: u32 = 4352;
 /// Bytes of `Globals` (the WGSL struct in lighting.wgsl must match).
 pub(crate) const GLOBALS_SIZE: u64 = std::mem::size_of::<Globals>() as u64;
 const _: () = assert!(GLOBALS_SIZE <= GLOBALS_STRIDE as u64);
@@ -59,6 +60,8 @@ pub(crate) struct Globals {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameStats {
     pub draw_calls: u32,
+    /// How many of them drew into shadow maps.
+    pub shadow_draw_calls: u32,
     pub triangles: u64,
     pub ui_draw_calls: u32,
     pub local_lights_dropped: usize,
@@ -122,6 +125,8 @@ pub struct Renderer {
     post_build: crate::hdr_build::PostBuild,
     /// Headless `--screenshot` runs: the capture frame waits (bounded) for a running build.
     pub wait_post_build: bool,
+    /// The blended surfaces of the view being drawn (reused).
+    blended: Vec<(f32, Surface)>,
     meshes: crate::mesh_render::MeshRenderer,
     shaders: crate::shader_gpu::ShaderGpu,
     /// Time the last `render` waited for the swapchain image (part of its wall time, not CPU
@@ -325,6 +330,30 @@ fn draw_huds(
     failed
 }
 
+/// Cubes with the same material, by their place in the instance buffer.
+type CubeRun<'a> = (
+    std::ops::Range<u32>,
+    Option<(&'a str, &'a crate::shader_gpu::GpuMaterial)>,
+);
+/// Adds the blended cubes as seen from `eye`, unsorted.
+fn blended_cubes(
+    runs: &[CubeRun<'_>],
+    instances: &[Instance],
+    eye: Vec3,
+    out: &mut Vec<(f32, Surface)>,
+) {
+    let bounds = (Vec3::splat(-0.5), Vec3::splat(0.5));
+    for (run, (range, material)) in (0..).zip(runs) {
+        if !material.is_some_and(|(_, m)| m.alpha.blended()) {
+            continue;
+        }
+        for instance in range.clone() {
+            let model = Mat4::from_cols_array_2d(&instances[instance as usize].model);
+            let far = crate::blended::distance(eye, &model, bounds);
+            out.push((far, Surface::Cube { run, instance }));
+        }
+    }
+}
 impl Renderer {
     pub async fn new(window: Arc<Window>) -> Result<Self> {
         let size = window.inner_size();
@@ -517,6 +546,7 @@ impl Renderer {
         let egui = egui_wgpu::Renderer::new(&device, format, None, 1, false);
         let meshes = crate::mesh_render::MeshRenderer::new(
             &device,
+            &queue,
             format,
             &uniform,
             &shadow,
@@ -544,6 +574,7 @@ impl Renderer {
             hdr_scene: None,
             post_build: Default::default(),
             wait_post_build: false,
+            blended: vec![],
             local_lights: (0, 0),
             device,
             queue,
@@ -826,6 +857,50 @@ impl Renderer {
         self.post_build.spawn(need, inputs);
     }
 
+    /// The blended surfaces of a view, in the given order.
+    fn draw_blended(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        view: u32,
+        surfaces: &[(f32, Surface)],
+        runs: &[CubeRun<'_>],
+        wireframe: bool,
+        stats: &mut FrameStats,
+    ) {
+        let mut bound = None;
+        for (_, surface) in surfaces {
+            let (calls, triangles) = match *surface {
+                Surface::Cube { run, instance } => {
+                    let Some((_, material)) = runs[run as usize].1 else {
+                        continue;
+                    };
+                    if bound != Some(run) {
+                        pass.set_bind_group(0, &self.bind, &[view * GLOBALS_STRIDE]);
+                        pass.set_vertex_buffer(0, self.vertices.slice(..));
+                        pass.set_vertex_buffer(1, self.instances.slice(..));
+                        let double_sided = material.double_sided.unwrap_or(false);
+                        pass.set_pipeline(material.pipeline(false, true, double_sided));
+                        let group = self.shaders.bind_for(material);
+                        pass.set_bind_group(1, group, &[material.offset]);
+                        bound = Some(run);
+                    }
+                    pass.draw(0..36, instance..instance + 1);
+                    (1, 12)
+                }
+                Surface::Part { mesh, part } => {
+                    bound = None;
+                    let part = (mesh, part);
+                    self.meshes
+                        .draw_blended(pass, view, &self.shaders, part, wireframe)
+                }
+            };
+            stats.add(calls, triangles);
+        }
+    }
+    /// Whether the picture still changes by itself: pipelines, images or probes are not ready.
+    pub(crate) fn settling(&self) -> bool {
+        self.post_build.running() || self.ibl.busy() || self.meshes.lightmaps_pending()
+    }
     fn record_post_build_frame(
         &mut self,
         render_started: std::time::Instant,
@@ -1524,10 +1599,7 @@ impl Renderer {
             self.queue
                 .write_buffer(&self.instances, 0, bytemuck::cast_slice(&geometry));
         }
-        type CubeRun<'a> = (
-            std::ops::Range<u32>,
-            Option<(&'a str, &'a crate::shader_gpu::GpuMaterial)>,
-        );
+        let mut blended = std::mem::take(&mut self.blended);
         let mut cube_runs: Vec<CubeRun<'_>> =
             Vec::with_capacity(snapshot.cube_materials.len() * 2 + 1);
         let mut first = 0;
@@ -1668,6 +1740,7 @@ impl Renderer {
             self.timer
                 .mark(&mut encoder, crate::gpu_timing::Section::LocalShadows);
         }
+        stats.shadow_draw_calls = stats.draw_calls;
         // Reflection probe & global HDRI IBL baking (Phase E1): runs after shadow maps so captured
         // faces receive real shadows, and before main world views so reflections are live on frame 1.
         let mut shadow_is_main = true;
@@ -1720,7 +1793,7 @@ impl Renderer {
                     meshes_ref.draw_shadow(&mut spass, shaders_ref, cam_offset, cam_offset != 0);
                 }
             };
-            let blended_meshes = meshes_ref.blended_capture_items(shaders_ref);
+            let blended = &mut blended;
             self.ibl.bake_frame(
                 device_ref,
                 queue_ref,
@@ -1811,62 +1884,14 @@ impl Renderer {
                         pass.set_pipeline(hdr_sky_late);
                         pass.draw(0..3, 0..1);
                     }
-                    // Unified back-to-front per-primitive sorted transparency combining blended
-                    // custom cubes and individual blended mesh primitives relative to `probe_pos`.
-                    enum BlendedCap<'a> {
-                        Cube {
-                            idx: u32,
-                            mat_id: &'a str,
-                            mat: &'a crate::shader_gpu::GpuMaterial,
-                            dist2: f32,
-                        },
-                        MeshPrim {
-                            active_idx: usize,
-                            prim_idx: usize,
-                            dist2: f32,
-                        },
-                    }
-                    let mut blended: Vec<BlendedCap<'_>> = Vec::new();
-                    for (range, material) in cube_runs_ref {
-                        if let Some((mat_id, mat)) = material {
-                            if mat.alpha.blended() {
-                                for idx in range.clone() {
-                                    let pos =
-                                        Vec3::from_slice(&geometry_ref[idx as usize].model[3][..3]);
-                                    blended.push(BlendedCap::Cube {
-                                        idx,
-                                        mat_id,
-                                        mat,
-                                        dist2: pos.distance_squared(probe_pos),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    for &(active_idx, prim_idx, center) in &blended_meshes {
-                        blended.push(BlendedCap::MeshPrim {
-                            active_idx,
-                            prim_idx,
-                            dist2: center.distance_squared(probe_pos),
-                        });
-                    }
-                    if !blended.is_empty() {
-                        blended.sort_by(|a, b| {
-                            let da = match a {
-                                BlendedCap::Cube { dist2, .. }
-                                | BlendedCap::MeshPrim { dist2, .. } => *dist2,
-                            };
-                            let db = match b {
-                                BlendedCap::Cube { dist2, .. }
-                                | BlendedCap::MeshPrim { dist2, .. } => *dist2,
-                            };
-                            db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
-                        });
-                        for item in blended {
-                            match item {
-                                BlendedCap::Cube {
-                                    idx, mat_id, mat, ..
-                                } => {
+                    blended.clear();
+                    blended_cubes(cube_runs_ref, geometry_ref, probe_pos, blended);
+                    meshes_ref.blended_parts(shaders_ref, probe_pos, true, blended);
+                    crate::blended::sort(blended);
+                    for (_, surface) in blended.iter() {
+                        match *surface {
+                            Surface::Cube { run, instance } => {
+                                if let (_, Some((mat_id, mat))) = &cube_runs_ref[run as usize] {
                                     if let Some((pipe, gpu_mat)) = shaders_ref.hdr_pipeline(
                                         mat_id,
                                         false,
@@ -1882,23 +1907,19 @@ impl Renderer {
                                             shaders_ref.bind_for(gpu_mat),
                                             &[gpu_mat.offset],
                                         );
-                                        pass.draw(0..36, idx..idx + 1);
+                                        pass.draw(0..36, instance..instance + 1);
                                     }
                                 }
-                                BlendedCap::MeshPrim {
-                                    active_idx,
-                                    prim_idx,
-                                    ..
-                                } => {
-                                    meshes_ref.draw_hdr_capture_primitive(
-                                        &mut pass,
-                                        slot_idx,
-                                        shaders_ref,
-                                        active_idx,
-                                        prim_idx,
-                                        true,
-                                    );
-                                }
+                            }
+                            Surface::Part { mesh, part } => {
+                                meshes_ref.draw_hdr_capture_primitive(
+                                    &mut pass,
+                                    slot_idx,
+                                    shaders_ref,
+                                    mesh as usize,
+                                    part as usize,
+                                    true,
+                                );
                             }
                         }
                     }
@@ -1977,16 +1998,6 @@ impl Renderer {
         } else {
             base_cube_pipeline
         };
-        let (has_blended_cubes, has_blended_meshes) = if ssao_runnable {
-            (
-                cube_runs
-                    .iter()
-                    .any(|(_, mat)| mat.is_some_and(|(_, m)| m.alpha.blended())),
-                self.meshes.has_blended(&self.shaders),
-            )
-        } else {
-            (false, false)
-        };
         for (i, camera_view) in views.iter().enumerate() {
             let ([x, y, w, h], [sx, sy, sw, sh]) =
                 pixel_rect(camera_view.camera.viewport, world_width, world_height);
@@ -1995,6 +2006,11 @@ impl Renderer {
                 && sw > 0
                 && sh > 0;
             let late_sky = lighting.sky.mode != crate::lighting::SKY_NONE;
+            blended.clear();
+            blended_cubes(&cube_runs, &geometry, camera_view.eye, &mut blended);
+            self.meshes
+                .blended_parts(&self.shaders, camera_view.eye, false, &mut blended);
+            crate::blended::sort(&mut blended);
             if apply_ssao {
                 // Pass A: opaque world geometry + sky into color & depth.
                 {
@@ -2062,7 +2078,7 @@ impl Renderer {
                     }
                     let (calls, triangles) =
                         self.meshes
-                            .draw(&mut pass, i as u32, &self.shaders, false, wireframe);
+                            .draw(&mut pass, i as u32, &self.shaders, wireframe);
                     stats.add(calls, triangles);
                     if late_sky {
                         pass.set_bind_group(0, &self.bind, &[i as u32 * GLOBALS_STRIDE]);
@@ -2085,7 +2101,7 @@ impl Renderer {
                 );
                 stats.add(ssao_calls, u64::from(ssao_calls));
                 // Pass B: blended transparent geometry + debug lines (only when present).
-                if has_blended_cubes || has_blended_meshes || debug_vert_count > 0 {
+                if !blended.is_empty() || debug_vert_count > 0 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("world view transparent"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2110,35 +2126,9 @@ impl Renderer {
                     pass.set_viewport(x, y, w, h, 0.0, 1.0);
                     pass.set_scissor_rect(sx, sy, sw, sh);
                     pass.set_bind_group(0, &self.bind, &[i as u32 * GLOBALS_STRIDE]);
-                    if has_blended_cubes {
-                        pass.set_vertex_buffer(0, self.vertices.slice(..));
-                        pass.set_vertex_buffer(1, self.instances.slice(..));
-                        for (range, material) in &cube_runs {
-                            if !material.is_some_and(|(_, m)| m.alpha.blended()) {
-                                continue;
-                            }
-                            if let Some((_, material)) = material {
-                                pass.set_pipeline(material.pipeline(
-                                    false,
-                                    true,
-                                    material.double_sided.unwrap_or(false),
-                                ));
-                                pass.set_bind_group(
-                                    1,
-                                    self.shaders.bind_for(material),
-                                    &[material.offset],
-                                );
-                            }
-                            pass.draw(0..36, range.clone());
-                            stats.add(1, 12 * range.len() as u64);
-                        }
-                    }
-                    if has_blended_meshes {
-                        let (calls, triangles) =
-                            self.meshes
-                                .draw(&mut pass, i as u32, &self.shaders, true, wireframe);
-                        stats.add(calls, triangles);
-                    }
+                    self.draw_blended(
+                        &mut pass, i as u32, &blended, &cube_runs, wireframe, &mut stats,
+                    );
                     if debug_vert_count > 0 {
                         if let Some(gpu) = &self.debug_lines_gpu {
                             let pipe = if hdr {
@@ -2196,49 +2186,42 @@ impl Renderer {
                 pass.set_pipeline(cube_pipeline);
                 pass.set_vertex_buffer(0, self.vertices.slice(..));
                 pass.set_vertex_buffer(1, self.instances.slice(..));
-                for blend in [false, true] {
-                    if blend {
-                        pass.set_bind_group(0, &self.bind, &[i as u32 * GLOBALS_STRIDE]);
-                        // After every opaque draw, before the transparent ones (they blend over it).
-                        if late_sky {
-                            pass.set_pipeline(sky_late_pipeline);
-                            pass.draw(0..3, 0..1);
-                            stats.add(1, 1);
-                        }
-                        pass.set_vertex_buffer(0, self.vertices.slice(..));
-                        pass.set_vertex_buffer(1, self.instances.slice(..));
+                for (range, material) in &cube_runs {
+                    if material.is_some_and(|(_, m)| m.alpha.blended()) {
+                        continue;
                     }
-                    for (range, material) in &cube_runs {
-                        if material.is_some_and(|(_, m)| m.alpha.blended()) != blend {
-                            continue;
-                        }
-                        if let Some((_, material)) = material {
-                            pass.set_pipeline(material.pipeline(
-                                false,
-                                blend,
-                                material.double_sided.unwrap_or(false),
-                            ));
-                            pass.set_bind_group(
-                                1,
-                                self.shaders.bind_for(material),
-                                &[material.offset],
-                            );
-                        } else {
-                            pass.set_pipeline(cube_pipeline);
-                        }
-                        pass.draw(0..36, range.clone());
-                        stats.add(1, 12 * range.len() as u64);
-                    }
-                    if !blend && !ranges[i].is_empty() {
+                    if let Some((_, material)) = material {
+                        pass.set_pipeline(material.pipeline(
+                            false,
+                            false,
+                            material.double_sided.unwrap_or(false),
+                        ));
+                        pass.set_bind_group(1, self.shaders.bind_for(material), &[material.offset]);
+                    } else {
                         pass.set_pipeline(cube_pipeline);
-                        pass.draw(0..36, ranges[i].clone());
-                        stats.add(1, 12 * ranges[i].len() as u64);
                     }
-                    let (calls, triangles) =
-                        self.meshes
-                            .draw(&mut pass, i as u32, &self.shaders, blend, wireframe);
-                    stats.add(calls, triangles);
+                    pass.draw(0..36, range.clone());
+                    stats.add(1, 12 * range.len() as u64);
                 }
+                if !ranges[i].is_empty() {
+                    pass.set_pipeline(cube_pipeline);
+                    pass.draw(0..36, ranges[i].clone());
+                    stats.add(1, 12 * ranges[i].len() as u64);
+                }
+                let (calls, triangles) =
+                    self.meshes
+                        .draw(&mut pass, i as u32, &self.shaders, wireframe);
+                stats.add(calls, triangles);
+                // After every opaque draw, before the transparent ones (they blend over it).
+                if late_sky {
+                    pass.set_bind_group(0, &self.bind, &[i as u32 * GLOBALS_STRIDE]);
+                    pass.set_pipeline(sky_late_pipeline);
+                    pass.draw(0..3, 0..1);
+                    stats.add(1, 1);
+                }
+                self.draw_blended(
+                    &mut pass, i as u32, &blended, &cube_runs, wireframe, &mut stats,
+                );
                 if debug_vert_count > 0 {
                     if let Some(gpu) = &self.debug_lines_gpu {
                         let pipe = if hdr {
@@ -2315,6 +2298,7 @@ impl Renderer {
                     .mark(&mut encoder, crate::gpu_timing::Section::Post);
             }
         }
+        self.blended = blended;
         if post.fxaa && !views.is_empty() {
             let calls = self.finish.fxaa(&mut encoder, &mut self.timer, world_out);
             stats.add(calls, u64::from(calls));
@@ -2696,6 +2680,13 @@ impl Renderer {
     pub fn lighting_observation(&self) -> Option<serde_json::Value> {
         lighting_metrics(self.local_lights)
     }
+    /// `observe` -> `metrics.mesh_textures`: the textures of mesh materials on the GPU, their
+    /// bytes, and those they would have if every mesh had its own.
+    pub fn mesh_texture_observation(&self) -> Option<serde_json::Value> {
+        let (textures, bytes, separate_bytes) = self.meshes.texture_usage();
+        (textures > 0).then(|| serde_json::json!({"textures":textures,"bytes":bytes,"separate_bytes":separate_bytes}))
+    }
+
     /// `observe` -> `metrics.lightmaps` (see `MeshRenderer::lightmap_observation`).
     pub fn lightmap_observation(&self) -> Option<serde_json::Value> {
         self.meshes.lightmap_observation(self.ibl.failed_paths())

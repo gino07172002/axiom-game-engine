@@ -18,7 +18,8 @@ fn axiom_additional_light(i: u32, p: vec3<f32>, n: vec3<f32>) -> AxiomLight {
     if i >= axiom_light_count() { return AxiomLight(); }
     let light = g.lights[i];
     let sample = local_light_sample(light, p, n);
-    let attenuation = sample.falloff * sample.cone;
+    var attenuation = sample.falloff * sample.cone;
+    if axiom_light_clipped(i, p) { attenuation = 0.0; }
     var shadow = 1.0;
     if attenuation > 0.0 { shadow = axiom_local_shadow(light, p, n); }
     var direction = vec3<f32>(0.0, 1.0, 0.0);

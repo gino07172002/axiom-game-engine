@@ -36,6 +36,18 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - **新增**:玩家設定 `display.render_scale`(3D 畫面的解析度比例,0.5–1,介面維持視窗解析度)與 `display.max_fps`(每秒幀數上限)。**破壞性**(只影響用欄位建立 `PlayerSettings` 或 `match` 列舉 `gpu_timing::Section` 的程式):`PlayerSettings` 多了 `render_scale`、`max_fps`,`Section` 多了 `Upscale`。見 `docs/ui-styling.zh-TW.md`「玩家設定」。
 - **新增**:玩家設定 `quality.ssao`(off / low / medium / high,預設 high = 和以前一樣);medium 與 low 只算四分之一的像素。`PlayerSettings` 多了 `ssao`。見 `docs/post-processing.zh-TW.md`。
 - 效能:不透明的模型由近到遠畫,照不到的局部燈光先跳過。畫面不變;兩個面剛好同深度時,改由離鏡頭近的模型(以範圍框算)勝出,以前是世界裡排前面的。量測見 `docs/perf-baseline.zh-TW.md`。
+- **新增**:`render.light.clip`(`{half, offset?}`):燈光只照得到盒子裡面,不再穿牆。自訂材質的 `axiom_additional_light` 在盒子外的 `attenuation` 是 0。**破壞性**(只影響用欄位建立的程式):`RenderLight` 多了 `clip`,`GpuLocalLight`(WGSL `LocalLight`)多了 `clip_middle`、`clip_half`。見 `docs/lighting.zh-TW.md`。
+- **新增**:資源 `render.rooms`(房間與開口):從攝影機所在的房間透過開口看不到的 `render.static_mesh` 不再送進畫面。沒有這個資源的世界不變。**破壞性**(只影響自己建立 `MeshFrame` 的程式):多了欄位 `unseen`,填 `false`。見 `docs/lighting.zh-TW.md`「房間」。
+- 行為:模型貼圖有完整的 mipmap 與 8 倍各向異性過濾,遠處與斜看的表面不再閃爍,畫面會比以前柔和。內容相同的貼圖在 GPU 上只有一份,`observe` 多了 `mesh_textures`。見 `docs/materials.zh-TW.md`。
+- **破壞性**:`axiom_animation::Texture::rgba` 從 `Vec<u8>` 改成 `Arc<Vec<u8>>`,請用新的 `Texture::new(width, height, rgba)` 建立(相同的圖會共用像素)。
+- 行為:主畫面的半透明模型零件與方塊由遠到近畫,不再照世界的順序;反射探針原本就會排,現在兩邊用同一套規則。自己在 `extract` 排序的外掛可以拿掉那一段。
+- 同時顯示的模型零件上限從 8,192 提高到 65,536,`hidden` 藏起來的零件不再計入。
+- **破壞性**(只影響自己組渲染的程式):`MeshRenderer::new` 多了 `queue`,`MeshRenderer::draw` 少了 `blend`(只畫不透明的部分),移除 `MeshRenderer::has_blended`。
+- **新增**:`snapshot` 腳本的 `wait: "settled"`(畫面穩定就拍)。**破壞性**(只影響用欄位建立的程式):`CameraScript` 與 `CameraShot` 多了 `wait`,`ShotResult` 多了 `settled`。見 `docs/user-guide.zh-TW.md`。
+- **新增**:`observe` 多了 `draw`:上一幀的繪製次數 `calls`、其中畫進影子貼圖的 `shadow_calls`、三角形數 `triangles`(含影子與後製)。
+- 效能:鏡頭外、只為投影子而留著的 `render.static_mesh` 不再畫進主畫面(`MeshFrame::unseen`)。
+- **新增**:`play --no-fps` 不顯示左上角的 FPS 讀數(`RunOptions::hide_fps`)。
+- 遠端控制:第一個畫面完成後,`observe` 才有 `"ready": true`;在那之前沒有等到回覆的請求得到 `runtime_loading`(以前是 `runtime_timeout`)。
 - 行為:系統的 HUD 畫不出來時(例如 GPU 不支援),宿主改畫通用的開始／暫停列,不再有 egui 版的 HUD。
 
 ## 未發行(引擎／玩法解耦 M6)

@@ -404,3 +404,33 @@ fn clip_ids_list_gltf_animations_without_importing() {
     assert!(import::clip_ids(&bad).is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn hidden_parts_are_counted_across_the_words_of_a_mask() {
+    let mut mask = axiom_animation::PartMask::default();
+    for i in [0, 3, 63, 64, 130, 255] {
+        mask[i / 64] |= 1 << (i % 64);
+    }
+    let before = |i| axiom_animation::parts_set_before(&mask, i);
+    assert_eq!([0, 1, 3, 4, 63].map(before), [0, 1, 1, 2, 2]);
+    assert_eq!([64, 65, 130, 131, 255].map(before), [3, 4, 4, 5, 5]);
+    // A model can have more parts than a mask has bits; those are never hidden.
+    assert_eq!([256, 300, 5000].map(before), [6; 3]);
+}
+
+#[test]
+fn equal_images_share_their_pixels_while_one_is_alive() {
+    use axiom_animation::Texture;
+    use std::sync::Arc;
+    let image = |width, height, v| Texture::new(width, height, vec![v; 32]);
+    let first = image(4, 2, 201);
+    assert!(Arc::ptr_eq(&first.rgba, &image(4, 2, 201).rgba));
+    assert!(!Arc::ptr_eq(&first.rgba, &image(4, 2, 202).rgba));
+    assert!(
+        !Arc::ptr_eq(&first.rgba, &image(2, 4, 201).rgba),
+        "the same bytes in another shape are another image"
+    );
+    let gone = Arc::downgrade(&first.rgba);
+    drop(first);
+    assert!(gone.upgrade().is_none(), "nothing keeps unused pixels");
+}

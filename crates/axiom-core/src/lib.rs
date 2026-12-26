@@ -35,6 +35,7 @@ pub mod protocol;
 pub mod raycast;
 pub mod registry;
 pub mod retry;
+pub mod rooms;
 pub mod scene_edit;
 pub mod settings;
 pub mod spatial;

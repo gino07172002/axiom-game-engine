@@ -854,6 +854,7 @@ mod tests {
         let ibl = crate::ibl::IblGpu::new(&device);
         let mesh = crate::mesh_render::MeshRenderer::new(
             &device,
+            &queue,
             format,
             &globals,
             &shadow_view,

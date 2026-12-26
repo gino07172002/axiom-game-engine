@@ -212,6 +212,8 @@ impl Instance {
 pub fn surface_params(surface: Option<axiom_core::RenderSurface>) -> [f32; 2] {
     surface.map_or([0.0; 2], |s| [s.metallic, s.smoothness + 1.0])
 }
+/// The view of the editor's Scene camera, which may look at a room from behind its walls.
+pub(crate) const EDITOR_SCENE_VIEW: &str = "editor.orbit";
 #[derive(Clone)]
 pub struct RenderView {
     pub id: String,
@@ -346,6 +348,8 @@ pub struct MeshFrame {
     /// leaves it out of the camera and shadow passes these bounds do not touch. `None`: it is
     /// drawn in all of them.
     pub probe_bounds: Option<(Vec3, Vec3)>,
+    /// No camera sees it: it is here for its shadow or for a reflection probe.
+    pub unseen: bool,
 }
 
 impl MeshFrame {

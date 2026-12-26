@@ -283,6 +283,7 @@ struct StaticEntry {
 
 pub struct StaticMeshSystem {
     entries: Vec<StaticEntry>,
+    rooms: Option<crate::rooms::Rooms>,
 }
 
 impl StaticMeshSystem {
@@ -309,8 +310,11 @@ impl StaticMeshSystem {
 /// What a view can show on any screen: the actual aspect is not known yet, so this takes a
 /// super-ultrawide one (3.6 covers 32:9 monitors), wider still for a flat viewport.
 pub(crate) fn widest_frustum(view: &RenderView) -> [Vec4; 6] {
+    frustum_planes(view, widest_aspect(view))
+}
+pub(crate) fn widest_aspect(view: &RenderView) -> f32 {
     let [_, _, w, h] = view.camera.viewport;
-    frustum_planes(view, 3.6 * (w / h).max(1.0))
+    3.6 * (w / h).max(1.0)
 }
 
 /// Extracts 6 frustum planes `(nx, ny, nz, d)` where `n.dot(p) + d >= 0` is inside.
@@ -374,7 +378,7 @@ pub(crate) fn transform_aabb(m: Mat4, min: Vec3, max: Vec3) -> (Vec3, Vec3) {
     (wmin, wmax)
 }
 
-pub(crate) fn aabb_in_frustum(planes: &[Vec4; 6], min: Vec3, max: Vec3) -> bool {
+pub(crate) fn aabb_in_frustum(planes: &[Vec4], min: Vec3, max: Vec3) -> bool {
     for p in planes {
         let px = if p.x >= 0.0 { max.x } else { min.x };
         let py = if p.y >= 0.0 { max.y } else { min.y };
@@ -399,7 +403,16 @@ impl RuntimeSystem for StaticMeshSystem {
             return;
         }
         let matrices = state.matrices();
-        let view_frustums: Vec<[Vec4; 6]> = frame.views.iter().map(widest_frustum).collect();
+        let view_frustums: Vec<_> = frame
+            .views
+            .iter()
+            .map(|view| {
+                let rooms = self.rooms.as_ref();
+                let rooms = rooms.filter(|_| view.id != crate::world::CULLS_THROUGH_WALLS);
+                let seen = rooms.and_then(|r| Some((r, r.seen_by(view)?)));
+                (widest_frustum(view), seen)
+            })
+            .collect();
         let sun_map = crate::lighting::sun_map_for_culling(frame);
         let casting = crate::probe_reach::Casting::of_meshes(frame);
         for entry in &self.entries {
@@ -408,12 +421,16 @@ impl RuntimeSystem for StaticMeshSystem {
             }
             let model = matrices[entry.slot];
             let mut probe_bounds = None;
+            let mut unseen = false;
             if !view_frustums.is_empty() {
                 let (wmin, wmax) =
                     transform_aabb(model, entry.baked.local_min, entry.baked.local_max);
-                let in_view = view_frustums
-                    .iter()
-                    .any(|planes| aabb_in_frustum(planes, wmin, wmax));
+                let in_view = view_frustums.iter().any(|(planes, seen)| {
+                    aabb_in_frustum(planes, wmin, wmax)
+                        && (seen.as_ref())
+                            .is_none_or(|(rooms, seen)| rooms.shows(seen, (wmin, wmax)))
+                });
+                unseen = !in_view;
                 let in_shadow = entry.cast_shadow && casting.maps(sun_map, (wmin, wmax));
                 let in_probe = frame.probes.iter().any(|sp| {
                     crate::probe_reach::Reach::of(sp, frame.settings.shadow_extent)
@@ -442,6 +459,7 @@ impl RuntimeSystem for StaticMeshSystem {
                 static_geometry: true,
                 lightmap: entry.lightmap.clone(),
                 probe_bounds,
+                unseen,
             });
         }
     }
@@ -637,7 +655,8 @@ pub fn register(r: &mut RuntimeRegistry) {
                 lightmap: atlases.for_slot(state, slot)?,
             });
         }
-        Ok(Box::new(StaticMeshSystem { entries }))
+        let rooms = crate::rooms::Rooms::of(state)?;
+        Ok(Box::new(StaticMeshSystem { entries, rooms }))
     });
 }
 
@@ -810,6 +829,128 @@ mod tests {
             });
             assert!(res.is_err(), "expected camera.override to reject {bad}");
         }
+    }
+
+    /// Two rooms beside each other along x; the camera is in the first and looks at the second.
+    #[test]
+    fn meshes_in_rooms_no_opening_leads_to_are_left_out_of_the_picture() {
+        let glb = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../content/animation/rigify.glb");
+        let mut world = World::empty("rooms");
+        world.capabilities.insert("render".into(), 1);
+        world.capabilities.insert("camera".into(), 1);
+        world.systems.push(SYSTEM.into());
+        world
+            .resources
+            .insert(LIBRARY.into(), json!({"meshes": {"prop": {"path": glb}}}));
+        let mut camera = Entity::new("cam");
+        camera.components.insert(
+            "core.transform".into(),
+            json!(Transform {
+                position: [1.0, 1.0, 5.0],
+                rotation: glam::Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2).to_array(),
+                ..Transform::default()
+            }),
+        );
+        camera
+            .components
+            .insert("render.camera".into(), json!(Camera::perspective()));
+        let prop = |id: &str, x: f32, cast_shadow: bool| {
+            let mut prop = Entity::new(id);
+            prop.components.insert(
+                "core.transform".into(),
+                json!(Transform {
+                    position: [x, 0.5, 5.0],
+                    scale: [0.1; 3],
+                    ..Transform::default()
+                }),
+            );
+            prop.components.insert(
+                COMPONENT.into(),
+                json!({"mesh": "prop", "cast_shadow": cast_shadow}),
+            );
+            prop
+        };
+        let mut sun = Entity::new("sun");
+        let down = glam::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2).to_array();
+        sun.components.insert(
+            "core.transform".into(),
+            json!(Transform {
+                rotation: down,
+                ..Transform::default()
+            }),
+        );
+        sun.components.insert(
+            "render.light".into(),
+            json!({"kind": "directional", "shadows": true}),
+        );
+        world.entities = vec![
+            camera,
+            sun,
+            prop("here", 5.0, false),
+            prop("there", 15.0, false),
+            prop("there_with_shadow", 16.0, true),
+        ];
+        let rooms = |portals: serde_json::Value| {
+            json!({
+                "rooms": {
+                    "a": {"min": [0.0, 0.0, 0.0], "max": [10.0, 3.0, 10.0]},
+                    "b": {"min": [10.0, 0.0, 0.0], "max": [20.0, 3.0, 10.0]}
+                },
+                "portals": portals
+            })
+        };
+        let runtime =
+            |world: &World| WorldRuntime::new(world, 1, crate::installed_registry()).unwrap();
+        let list = |meshes: &[crate::presentation::MeshFrame]| -> Vec<(String, bool)> {
+            meshes.iter().map(|m| (m.id.clone(), m.unseen)).collect()
+        };
+        let all = |unseen: [bool; 3]| -> Vec<(String, bool)> {
+            ["here", "there", "there_with_shadow"]
+                .iter()
+                .zip(unseen)
+                .map(|(id, unseen)| (id.to_string(), unseen))
+                .collect()
+        };
+        assert_eq!(
+            list(&runtime(&world).render_frame().meshes),
+            all([false; 3])
+        );
+        // What is behind the camera is only there for its shadow, with or without rooms.
+        let mut behind = world.clone();
+        for prop in &mut behind.entities[3..] {
+            prop.components.get_mut("core.transform").unwrap()["position"][0] = json!(-3.0);
+        }
+        assert_eq!(
+            list(&runtime(&behind).render_frame().meshes),
+            [("here".into(), false), ("there_with_shadow".into(), true)]
+        );
+
+        world
+            .resources
+            .insert("render.rooms".into(), rooms(json!([])));
+        let shut = runtime(&world);
+        let frame = shut.render_frame();
+        // The one with a shadow stays, for the shadow.
+        assert_eq!(
+            list(&frame.meshes),
+            [("here".into(), false), ("there_with_shadow".into(), true)]
+        );
+        assert_eq!(list(&shut.every_mesh()), all([false; 3]));
+        // The Scene view of the editor looks through walls, another camera of the host does not.
+        let mut other = frame.views[0].clone();
+        assert_eq!(shut.render_frame_seen_by(&[other.clone()]).meshes.len(), 2);
+        other.id = crate::presentation::EDITOR_SCENE_VIEW.into();
+        let seen = shut.render_frame_seen_by(&[other]);
+        assert_eq!(list(&seen.meshes), all([false; 3]));
+        assert_eq!(seen.views.len(), 1);
+
+        let door = json!([{"rooms": ["a", "b"], "min": [9.9, 0.0, 3.0], "max": [10.1, 3.0, 7.0]}]);
+        world.resources.insert("render.rooms".into(), rooms(door));
+        assert_eq!(
+            list(&runtime(&world).render_frame().meshes),
+            all([false; 3])
+        );
     }
 
     #[test]

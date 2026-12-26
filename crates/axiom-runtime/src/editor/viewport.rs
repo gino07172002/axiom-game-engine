@@ -278,7 +278,7 @@ impl Orbit {
             [0.0, 0.0, 1.0, 1.0]
         };
         RenderView {
-            id: "editor.orbit".into(),
+            id: crate::presentation::EDITOR_SCENE_VIEW.into(),
             eye: self.eye(),
             forward: -self.dir(),
             up: self.up(),
@@ -1063,6 +1063,22 @@ fn draw_light_gizmo(
     use std::f32::consts::TAU;
     let forward = -z;
     let range = light.range.unwrap_or(1.0);
+    if let Some(clip) = light.clip {
+        let [hx, hy, hz] = clip.half;
+        let [ox, oy, oz] = clip.offset;
+        let middle = position + x * ox + y * oy + z * oz;
+        let color = color.gamma_multiply(0.5);
+        let face = |side: f32| {
+            [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                .map(|(sx, sy)| middle + x * (sx * hx) + y * (sy * hy) + z * (side * hz))
+        };
+        let (near, far) = (face(1.0), face(-1.0));
+        pen.loop_through(&near, color);
+        pen.loop_through(&far, color);
+        for (a, b) in near.into_iter().zip(far) {
+            pen.line(a, b, color);
+        }
+    }
     match light.kind {
         LightKind::Directional => {
             pen.loop_through(&arc(position, x, y, 0.25, 0.0, TAU, 13)[..12], color);

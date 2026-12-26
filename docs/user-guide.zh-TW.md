@@ -235,6 +235,21 @@ Entity 可沒有空間或生命組件。原生組件包含 Transform、Health、
 
 原有 `enemies.count`、`weapon.damage` 等路徑與障礙物／行為指令，由 FPS 套件的相容 adapter 處理。原本的 `examples/more-enemies.json`、`power-rifle.json`、`passive-ai.json` 可繼續使用。通用引擎不定義這些玩法欄位。
 
+### 一次拍很多張(`snapshot`)
+
+`axiom --db FILE snapshot --camera-script shots.json --out DIR` 開一次 GPU,照腳本逐張拍:
+
+```json
+{"wait":"settled", "default_fov":60, "shots":[
+  {"name":"hall", "eye":[21,1.5,-8.9], "target":[4,1.4,-8.7]},
+  {"name":"night", "eye":[21,1.5,-8.9], "target":[4,1.4,-8.7], "commands":[{"op":"emit","event":"night"}], "wait_frames":120}
+]}
+```
+
+- `wait: "frames"`(預設):每張固定等 `wait_frames` 幀(省略時用 `default_wait_frames`,預設 4)。
+- `wait: "settled"`:沒有東西在建立、載入或烘(管線、探針、天空、光照貼圖),而且燈光、環境、攝影機、材質連續 3 幀沒有變化就拍;最多等 `wait_frames` 幀(省略時 300)。會動的物體與動畫不等。結果的 `settled` 說明是真的穩定了,還是等到上限。
+- 單張可以用自己的 `wait` 蓋過整份腳本的。
+
 ## 即時更新、觀察與版本
 
 遊戲每 250 ms 檢查資料庫。在模擬安全點準備新的 compiled world、系統與呈現資料，遷移既有狀態後才切換；啟用失敗保留上一個世界。
@@ -250,7 +265,7 @@ Observe 分開回報 `rev`（已啟用）、`requested_rev` 與 `activation`。F
 
 原生 Transform 在定義不變時保留執行位置；自訂欄位在 schema／定義不變時保留值，entity references 依穩定邏輯 ID 重新連結。FPS 模組依邏輯 ID 保留傷害、裝填、角色與擊殺狀態；變更地形或出生點會安全重置角色位置。世界 undo 恢復定義，重新開始會重建遊玩狀態。
 
-Adapter 僅綁定 loopback TCP，JSONL 協定不依賴 MCP 或特定 LLM。預設連接埠 4242，`play --port 0` 可停用；多個遊戲使用不同 `--db` 與 `--port`。Stdio 批次使用 `axiom serve`，每行一個 request／response。每行最多讀入 1 MiB(協定上限);超長的行在讀取時就丟棄並回一筆錯誤,之後的行照常處理。CLI 的檔案輸入(`rpc`/`apply`/`preview`/`select`/`dispatch FILE` 1 MiB、`acl FILE` 64 KiB、`scenario`/benchmark suite 1 MiB、`import` 64 MiB)也是有界讀取,超過上限時在配置整份檔案前就回錯。
+Adapter 僅綁定 loopback TCP，JSONL 協定不依賴 MCP 或特定 LLM。預設連接埠 4242，`play --port 0` 可停用；多個遊戲使用不同 `--db` 與 `--port`。`play --no-fps` 不顯示左上角的 FPS 讀數(拍影片或展示用)。Stdio 批次使用 `axiom serve`，每行一個 request／response。每行最多讀入 1 MiB(協定上限);超長的行在讀取時就丟棄並回一筆錯誤,之後的行照常處理。CLI 的檔案輸入(`rpc`/`apply`/`preview`/`select`/`dispatch FILE` 1 MiB、`acl FILE` 64 KiB、`scenario`/benchmark suite 1 MiB、`import` 64 MiB)也是有界讀取,超過上限時在配置整份檔案前就回錯。
 
 ## 舊資料與存取
 

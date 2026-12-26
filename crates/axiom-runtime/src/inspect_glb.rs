@@ -691,6 +691,7 @@ pub fn build_studio_world(
             commands: vec![],
             debug_overlay: None,
             wait_frames: Some(3),
+            wait: None,
         }
     };
 
@@ -751,6 +752,7 @@ pub fn build_studio_world(
 
     let script = CameraScript {
         default_wait_frames: 3,
+        wait: Default::default(),
         default_fov: 45.0,
         shots,
     };

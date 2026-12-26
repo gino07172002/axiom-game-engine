@@ -256,15 +256,26 @@ fn read_request_line(stream: &mut TcpStream, stop: &AtomicBool) -> Result<String
 /// timeout together with the 3 s request deadline.
 pub const RUNTIME_REPLY_GRACE: Duration = Duration::from_secs(1);
 
+/// Set in the observation once the first frame was shown.
+pub(crate) const READY: &str = "ready";
+
 /// Reply when the main thread did not answer a runtime request within its deadline plus
 /// [`RUNTIME_REPLY_GRACE`]: the same code as its own expiry reply, with the revisions last
 /// published in the observation.
 fn runtime_timeout_fallback(observation: &RwLock<Observation>) -> Value {
-    let mut reply = axiom_core::error_response(&axiom_core::Diagnostic::error(
-        "runtime_timeout",
-        "/",
-        "the runtime did not answer within the request deadline (main thread busy); observe before retrying",
-    ));
+    let loading = (observation.read()).is_ok_and(|o| !o.metrics.contains_key(READY));
+    let (code, message) = if loading {
+        (
+            "runtime_loading",
+            "the game is still loading, the request was not run; observe says ready once it can answer",
+        )
+    } else {
+        (
+            "runtime_timeout",
+            "the runtime did not answer within the request deadline (main thread busy); observe before retrying",
+        )
+    };
+    let mut reply = axiom_core::error_response(&axiom_core::Diagnostic::error(code, "/", message));
     if let Ok(observation) = observation.read() {
         reply["requested_rev"] = json!(observation.requested_rev);
         reply["live_rev"] = json!(observation.rev);
@@ -355,6 +366,19 @@ mod tests {
         assert_eq!(queried["enemies"], 12);
         drop(bridge);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_request_nobody_answered_says_whether_the_game_was_still_loading() {
+        let registry = crate::world::RuntimeRegistry::core();
+        let world = axiom_core::World::empty("loading");
+        let runtime = crate::world::WorldRuntime::new(&world, 1, registry).unwrap();
+        let observation = RwLock::new(runtime.observation());
+        let code = |o| runtime_timeout_fallback(o)["diagnostics"][0]["code"].clone();
+        assert_eq!(code(&observation), "runtime_loading");
+        let shown = (READY.to_string(), true.into());
+        observation.write().unwrap().metrics.extend([shown]);
+        assert_eq!(code(&observation), "runtime_timeout");
     }
 
     /// A connection that trickles bytes of a never-terminated line must not hold the single
