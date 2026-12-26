@@ -533,11 +533,9 @@ impl LightmapAtlases {
             }
             let bound = self.bind(device, queue, &layer.path, frame_images, load);
             let weight = layer.amount(weights);
-            // One that only waits for its weight to rise is not missed.
-            if weight.value <= 0.0 {
-                continue;
-            }
+            let shows = weight.value > 0.0;
             let reason = match bound {
+                AtlasBind::Bound(_) if !shows => continue,
                 AtlasBind::Bound(id) => {
                     ids[i] = id;
                     draw.scale_offset[i] = layer.scale_offset;
@@ -545,13 +543,15 @@ impl LightmapAtlases {
                     shown = true;
                     continue;
                 }
+                // One that only waits for its weight to rise is not missed.
+                AtlasBind::Pending if !shows => continue,
                 AtlasBind::Pending => PENDING,
                 AtlasBind::Failed => FAILED,
                 AtlasBind::OverBudget => OVER_BUDGET,
             };
             unused[reason].get_or_insert(i);
             let since_the_start = weight.settled > 0.0 && weight.changes == 0;
-            keep_ambient |= reason != PENDING || since_the_start;
+            keep_ambient |= shows && (reason != PENDING || since_the_start);
         }
         if keep_ambient && !shown {
             return None;
@@ -2248,6 +2248,25 @@ mod tests {
         assert_eq!(switched_on(0.5, 1, || AtlasLoad::Pending), dark);
         assert_eq!(switched_on(0.5, 0, || AtlasLoad::Pending), None);
         assert_eq!(switched_on(0.5, 1, || AtlasLoad::Failed), None);
+        // One that is kept but cannot be read is reported before it is switched on.
+        let weights = [LightmapWeight {
+            value: 0.0,
+            settled: 0.0,
+            changes: 0,
+            keep: true,
+        }];
+        let mut unused: UnusedLayers = Default::default();
+        let baked = LightmapAtlases::new(&device).bind_layers(
+            &device,
+            &queue,
+            &lightmap,
+            &weights,
+            &BTreeMap::new(),
+            &mut |_: &str| AtlasLoad::Failed,
+            &mut unused,
+        );
+        assert_eq!(unused[FAILED], Some(0));
+        assert_eq!(baked.map(|(_, draw)| draw.baked), Some(1.0));
     }
 
     /// Unused-lightmap counts are per entity and reason, keep the first example of a

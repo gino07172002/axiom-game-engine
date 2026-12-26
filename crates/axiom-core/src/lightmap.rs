@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 pub const LIGHTMAPS: &str = "render.lightmaps";
 pub const LIGHTMAP: &str = "render.lightmap";
@@ -561,11 +562,39 @@ fn needed_at_start(world: &crate::World) -> BTreeSet<String> {
     uses.needed(on).into_iter().map(str::to_owned).collect()
 }
 
-/// Texels of an atlas, read from its header; none for one that cannot be read or is too large:
-/// it takes no memory, and the renderer reports it.
+/// What [`atlas_texels`] found, by path.
+static TEXELS: Mutex<BTreeMap<String, Option<u64>>> = Mutex::new(BTreeMap::new());
+
+/// Texels of an atlas; none for one that cannot be read or is too large: it takes no memory, and
+/// the renderer reports it. Its header is read once, so that switching a light does not wait for
+/// a disk; what reads the file again ([`refresh_atlas_texels`], [`record_atlas_size`]) updates it.
 pub fn atlas_texels(path: &str) -> Option<u64> {
-    let (w, h) = atlas_size(path).ok()?;
-    (w <= MAX_LIGHTMAP_SIDE && h <= MAX_LIGHTMAP_SIDE).then(|| u64::from(w) * u64::from(h))
+    let known = TEXELS.lock().ok().and_then(|all| all.get(path).copied());
+    known.unwrap_or_else(|| refresh_atlas_texels(path))
+}
+
+/// [`atlas_texels`] of a file that may have changed.
+pub fn refresh_atlas_texels(path: &str) -> Option<u64> {
+    record_texels(path, atlas_size(path).ok())
+}
+
+/// The size of the image just read from `path`.
+pub fn record_atlas_size(path: &str, width: u32, height: u32) {
+    record_texels(path, Some((width, height)));
+}
+
+fn record_texels(path: &str, size: Option<(u32, u32)>) -> Option<u64> {
+    let texels = size
+        .filter(|(w, h)| *w <= MAX_LIGHTMAP_SIDE && *h <= MAX_LIGHTMAP_SIDE)
+        .map(|(w, h)| u64::from(w) * u64::from(h));
+    if let Ok(mut all) = TEXELS.lock() {
+        // Files of worlds that were open before.
+        if all.len() >= 1024 && !all.contains_key(path) {
+            all.clear();
+        }
+        all.insert(path.to_owned(), texels);
+    }
+    texels
 }
 
 /// Refuses weights that need atlases with `total` texels at the same time.
@@ -575,7 +604,7 @@ pub fn validate_needed_together(total: u64) -> Result<()> {
             "lightmap_budget",
             "/command/args/weights",
             format!(
-                "these weights need {total} texels of lightmaps at the same time; at most {MAX_LIGHTMAP_TEXELS} (8M) fit (bring others to 0 first; a batch is checked before its first command)"
+                "these weights need {total} texels of lightmaps at the same time; at most {MAX_LIGHTMAP_TEXELS} (8M) fit (bring others to 0 first)"
             ),
         ));
     }
@@ -630,7 +659,9 @@ fn atlas_budget<'a>(world: &'a crate::World, needed: &BTreeSet<String>) -> Atlas
                 message,
             )
         };
-        match atlas_size(path) {
+        let size = atlas_size(path);
+        record_texels(path, size.as_ref().ok().copied());
+        match size {
             Err(e) => budget.bad.push((
                 path,
                 error(format!("cannot read the size of lightmap '{id}': {e:#}")),

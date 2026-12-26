@@ -484,7 +484,12 @@ impl Reload {
         let started = Instant::now();
         // Lightmaps nothing shows: there may be many, so they are not decoded before they are
         // switched on.
-        let dormant = runtime.lightmaps.idle().clone();
+        let mut dormant = runtime.lightmaps.idle().clone();
+        if let Some(axiom_core::Sky::Equirectangular { path, .. }) =
+            runtime.effective_environment().sky
+        {
+            dormant.remove(&path);
+        }
         let is_dormant = move |path: &std::path::Path| dormant.contains(&*path.to_string_lossy());
         let world = runtime.state.compiled.source.clone();
         let registry = runtime.registry_clone();
@@ -569,6 +574,7 @@ impl Reload {
                     if let Some(src) = sources.get(id) {
                         if is_dormant(&src.path) {
                             crate::ibl::mark_env_image_changed(&src.path);
+                            axiom_core::lightmap::refresh_atlas_texels(&src.path.to_string_lossy());
                             if !first {
                                 env_changed.push(id.clone());
                             }

@@ -127,6 +127,8 @@ pub(crate) struct Replacing {
     /// `world.id` of the running runtime: only the same world keeps its handles.
     world: String,
     ids: BTreeMap<String, RuntimeEntityId>,
+    /// `FrameLightmaps::idle` of the running runtime: the game may have switched them off.
+    idle_atlases: std::sync::Arc<std::collections::BTreeSet<String>>,
 }
 /// Handle generations left to a running runtime (its spawns) while its replacement is built
 /// on a worker ([`WorldRuntime::replacement`]).
@@ -2356,7 +2358,14 @@ impl WorldRuntime {
         axiom_core::local::at("/command/args", (descriptor.validate)(args))
     }
     /// `check_call_schema` plus the handling system's dry run (`RuntimeSystem::check_command`).
-    fn check_call(&self, capability: &str, action: &str, args: &Value) -> Result<()> {
+    /// `lightmaps` takes the change of a `render.lightmap_weights` that passes.
+    fn check_call(
+        &self,
+        capability: &str,
+        action: &str,
+        args: &Value,
+        lightmaps: &mut Option<crate::lightmap::Weights>,
+    ) -> Result<()> {
         let resolved = axiom_core::gameplay::resolve_call_args(&self.state.compiled.source, args)?;
         let args = &resolved;
         self.check_call_schema(capability, action, args)?;
@@ -2383,7 +2392,9 @@ impl WorldRuntime {
         }
         if capability == "render" && action == "lightmap_weights" {
             let args = axiom_core::lightmap::LightmapWeightsArgs::parse(args)?;
-            return self.lightmaps.check(&args).map(drop);
+            return lightmaps
+                .get_or_insert_with(|| self.lightmaps.clone())
+                .set(&args);
         }
         if matches!(
             (capability, action),
@@ -2402,8 +2413,8 @@ impl WorldRuntime {
         Ok(())
     }
     /// `batch`: every item is checked against the current state (calls by schema and the
-    /// handling system's dry run; gameplay items on a copy, in order) before the first one
-    /// applies, then all apply in order in this tick.
+    /// handling system's dry run; gameplay items and lightmap weights on a copy, in order) before
+    /// the first one applies, then all apply in order in this tick.
     fn batch(&mut self, commands: &[axiom_core::gameplay::RuntimeCommand]) -> Result<Value> {
         use axiom_core::gameplay::{RuntimeCommand, MAX_BATCH};
         ensure!(
@@ -2412,6 +2423,7 @@ impl WorldRuntime {
         );
         let tick = self.state.tick;
         let mut gameplay = self.state.gameplay.clone();
+        let mut lightmaps = None;
         for (i, c) in commands.iter().enumerate() {
             axiom_core::local::at(
                 &format!("/command/commands/{i}"),
@@ -2424,7 +2436,7 @@ impl WorldRuntime {
                             capability,
                             action,
                             args,
-                        } => self.check_call(capability, action, args),
+                        } => self.check_call(capability, action, args, &mut lightmaps),
                         other => {
                             if let RuntimeCommand::Emit { event, .. } = other {
                                 ensure!(
@@ -2494,7 +2506,7 @@ impl WorldRuntime {
             args,
         }) = &call
         {
-            self.check_call(capability, action, args)?;
+            self.check_call(capability, action, args, &mut None)?;
         }
         let result = match &call {
             Some(c) => self.single(c)?.get_mut("result").map(Value::take),
@@ -3099,6 +3111,7 @@ impl WorldRuntime {
                 .iter()
                 .map(|(id, &slot)| (id.clone(), ids[slot]))
                 .collect(),
+            idle_atlases: self.lightmaps.frame().idle,
         }
     }
     /// A runtime built to replace another one (`adopt`): its final entity handles are set
@@ -3150,9 +3163,11 @@ impl WorldRuntime {
         let mut state = RuntimeState::new(compiled, registry.authoring.clone(), first_generation);
         state.contexts = crate::input::Contexts::new(world)?;
         state.revision = rev;
+        let mut idle_before = Default::default();
         if let Some(previous) = replacing.filter(|r| r.world == state.compiled.source.id) {
             // Same world: the handles `transfer_state` carries over, set before the extension
             // constructors and the system factories run.
+            idle_before = previous.idle_atlases;
             for (slot, entity) in state.compiled.entities.iter().enumerate() {
                 match previous.ids.get(&entity.id) {
                     Some(&id) => state.ids[slot] = id,
@@ -3226,8 +3241,12 @@ impl WorldRuntime {
         let lightmaps = crate::lightmap::Weights::of(&state.compiled)?;
         // Kick off non-blocking off-thread prewarming of any uncached IBL images so neither
         // interactive Play/Restart nor the render thread stalls on disk I/O. Not the lightmaps
-        // nothing shows yet: a world may have many times the size of what it needs at once.
-        let at_start = allowed_env_images.difference(lightmaps.idle());
+        // nothing shows yet: a world may have many times the size of what it needs at once. Nor
+        // those the game had switched off: the renderer asks for what it misses.
+        let at_start = allowed_env_images
+            .iter()
+            .filter(|path| !(idle_before.contains(*path) && lightmaps.only_atlas(path)))
+            .filter(|path| !lightmaps.idle().contains(*path));
         crate::ibl::prewarm_world_images_async(&at_start.cloned().collect());
         let build_timings = BuildTimings {
             compile_ms,

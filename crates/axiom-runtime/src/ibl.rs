@@ -965,6 +965,7 @@ fn load_equirectangular_checked(path: &Path, verify_content: bool) -> Result<Arc
                 }));
             }
         };
+        axiom_core::lightmap::record_atlas_size(&path_str, width, height);
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         path_str.hash(&mut hasher);
         (bytes.len() as u64).hash(&mut hasher);
