@@ -347,7 +347,7 @@ impl Weights {
         }
         let now = &self.frame.weights;
         let after = self.needed(|i| match targets.iter().find(|(t, _)| *t == i) {
-            Some((_, to)) => *to > 0.0 || (fixed_steps(args.duration) > 0 && now[i].value > 0.0),
+            Some((_, to)) => *to > 0.0 || (fixed_steps(args.duration) > 1 && now[i].value > 0.0),
             None => now[i].value > 0.0 || self.list[i].target(&now[i]) > 0.0,
         });
         self.validate_needed(&after, &self.needed_now())?;
@@ -780,18 +780,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("axiom_lm_layers_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
-        let png = |name: &str| {
+        let write = |name: &str, side: u32| {
             let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
-            for side in [2048u32, 2048] {
-                b.extend_from_slice(&side.to_be_bytes());
-            }
+            b.extend_from_slice(&side.to_be_bytes());
+            b.extend_from_slice(&side.to_be_bytes());
             b.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
             let path = dir.join(name);
             std::fs::write(&path, b).unwrap();
             let path = path.to_string_lossy().into_owned();
             axiom_core::record_verified_env_path(path.clone(), dir.clone());
+            axiom_core::lightmap::refresh_atlas_texels(&path);
             json!({ "path": path })
         };
+        let png = |name| write(name, 2048);
         // Two of the three fit.
         let maps = json!({"sky": png("s.png"), "lamp": png("l.png"), "hall": png("h.png")});
         let weights = json!({"day": {}, "lamp": {"value": 0}, "hall": {"value": 0}});
@@ -806,6 +807,14 @@ mod tests {
         assert!(set(&mut runtime, json!({"weights": swap, "duration": 1})).is_err());
         set(&mut runtime, json!({ "weights": swap })).unwrap();
         assert_eq!(weight(&runtime, "hall").value, 1.0);
+        // Nor within a single step.
+        let swap = json!({"lamp": 1, "hall": 0});
+        let one = json!({"weights": swap, "duration": crate::world::FIXED_DT});
+        set(&mut runtime, one).unwrap();
+        steps(&mut runtime, 1);
+        let values = ["hall", "lamp"].map(|name| weight(&runtime, name).value);
+        assert_eq!(values, [0.0, 1.0]);
+        batch(&mut runtime, &[json!({"weights": {"lamp": 0, "hall": 1}})]).unwrap();
         // A batch counts them in order, before the first of its commands runs.
         let on = |name: &str| json!({"weights": {name: 1}});
         let off = |name: &str| json!({"weights": {name: 0}});
@@ -838,12 +847,11 @@ mod tests {
         let values = ["day", "hall", "lamp"].map(|name| weight(&runtime, name).value);
         assert_eq!(values, [0.5, 0.0, 1.0]);
         // Saved while the atlas of the hall was small: when it has grown, the authored weights.
-        let hall = dir.join("h.png").to_string_lossy().into_owned();
-        axiom_core::lightmap::record_atlas_size(&hall, 1, 1);
+        write("h.png", 1);
         batch(&mut runtime, &[on("hall")]).unwrap();
         let saved = runtime.checkpoint().unwrap();
         for (side, lamp) in [(1, 1.0), (2048, 0.0)] {
-            axiom_core::lightmap::record_atlas_size(&hall, side, side);
+            write("h.png", side);
             runtime.restore_checkpoint(&saved).unwrap();
             let values = ["hall", "lamp"].map(|name| weight(&runtime, name).value);
             assert_eq!(values, [1.0, lamp]);

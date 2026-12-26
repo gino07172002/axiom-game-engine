@@ -565,9 +565,11 @@ fn needed_at_start(world: &crate::World) -> BTreeSet<String> {
 /// What [`atlas_texels`] found, by path.
 static TEXELS: Mutex<BTreeMap<String, Option<u64>>> = Mutex::new(BTreeMap::new());
 
-/// Texels of an atlas; none for one that cannot be read or is too large: it takes no memory, and
-/// the renderer reports it. Its header is read once, so that switching a light does not wait for
-/// a disk; what reads the file again ([`refresh_atlas_texels`], [`record_atlas_size`]) updates it.
+/// Texels of an atlas by its header; none for one that has none or is too large: it takes no
+/// memory, and the renderer reports it. Read once, so that switching a light does not wait for a
+/// disk, and again only when something asks for the file as it is now: a commit or `verify` that
+/// checks the budget, or a reload of the assets. Not by decodes in the background, or a replay
+/// would depend on when they finish.
 pub fn atlas_texels(path: &str) -> Option<u64> {
     let known = TEXELS.lock().ok().and_then(|all| all.get(path).copied());
     known.unwrap_or_else(|| refresh_atlas_texels(path))
@@ -578,12 +580,7 @@ pub fn refresh_atlas_texels(path: &str) -> Option<u64> {
     record_texels(path, atlas_size(path).ok())
 }
 
-/// The size of the image just read from `path`.
-pub fn record_atlas_size(path: &str, width: u32, height: u32) {
-    record_texels(path, Some((width, height)));
-}
-
-/// The file at `path` cannot be read or decoded.
+/// A reload cannot read the file at `path`.
 pub fn record_unreadable_atlas(path: &str) {
     record_texels(path, None);
 }

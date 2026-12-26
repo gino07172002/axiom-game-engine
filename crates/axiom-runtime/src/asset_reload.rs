@@ -572,9 +572,9 @@ impl Reload {
             for id in &files_changed {
                 if id.starts_with("env:") {
                     if let Some(src) = sources.get(id) {
+                        axiom_core::lightmap::refresh_atlas_texels(&src.path.to_string_lossy());
                         if is_dormant(&src.path) {
                             crate::ibl::mark_env_image_changed(&src.path);
-                            axiom_core::lightmap::refresh_atlas_texels(&src.path.to_string_lossy());
                             if !first {
                                 env_changed.push(id.clone());
                             }
