@@ -849,17 +849,8 @@ impl Bars {
 
     /// The menu that is open, by its ID in the document.
     fn open_menu(&self) -> Option<String> {
-        let engine = &self.session.engine;
-        let state = |id: &str| engine.instances.state(&engine.instance_id_by_author(id)?);
-        let is = |value: Option<&TypedValue>, on| value == Some(&TypedValue::Bool(on));
-        // An entry that does nothing closes a drop-down too, and gives nothing.
-        let popup = self.open.map(|name| format!("{name}_menu"));
-        if let Some(id) = popup.filter(|id| state(id).is_some_and(|s| is(s.get("open"), true))) {
-            return Some(id);
-        }
-        let row = state("menu")?;
-        let open = row.contains_key("open_menu") && !is(row.get("menu_open"), false);
-        open.then(|| "menu".to_owned())
+        // The drop-downs of the toolbar come after the menu row.
+        self.session.open_overlays(1).pop()
     }
 
     /// A key went down while nothing else wants the keyboard. Tab goes through the menu row and the
