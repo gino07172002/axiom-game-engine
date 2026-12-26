@@ -567,9 +567,9 @@ static TEXELS: Mutex<BTreeMap<String, Option<u64>>> = Mutex::new(BTreeMap::new()
 
 /// Texels of an atlas by its header; none for one that has none or is too large: it takes no
 /// memory, and the renderer reports it. Read once, so that switching a light does not wait for a
-/// disk, and again only when something asks for the file as it is now: a commit or `verify` that
-/// checks the budget, or a reload of the assets. Not by decodes in the background, or a replay
-/// would depend on when they finish.
+/// disk, and again ([`refresh_atlas_texels`]) only for a reload of the assets or a world that
+/// replaces the running one. Not by a commit or preview that is only checked, nor by decodes in
+/// the background: a replay would depend on when they finish.
 pub fn atlas_texels(path: &str) -> Option<u64> {
     let known = TEXELS.lock().ok().and_then(|all| all.get(path).copied());
     known.unwrap_or_else(|| refresh_atlas_texels(path))
@@ -661,9 +661,7 @@ fn atlas_budget<'a>(world: &'a crate::World, needed: &BTreeSet<String>) -> Atlas
                 message,
             )
         };
-        let size = atlas_size(path);
-        record_texels(path, size.as_ref().ok().copied());
-        match size {
+        match atlas_size(path) {
             Err(e) => budget.bad.push((
                 path,
                 error(format!("cannot read the size of lightmap '{id}': {e:#}")),

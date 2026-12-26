@@ -484,7 +484,7 @@ impl Reload {
         let started = Instant::now();
         // Lightmaps nothing shows: there may be many, so they are not decoded before they are
         // switched on.
-        let mut dormant = runtime.lightmaps.idle().clone();
+        let mut dormant = runtime.lightmaps.dormant();
         if let Some(axiom_core::Sky::Equirectangular { path, .. }) =
             runtime.effective_environment().sky
         {
@@ -794,8 +794,11 @@ impl Reload {
                     // A deleted or no longer verifiable environment image stops being drawn
                     // from its old decode (renderers fall back and report the failure), also
                     // when a manual reload already recorded the failed stamp.
-                    if is_env && !crate::ibl::env_path_needs_recovery(&path) {
-                        crate::ibl::mark_env_image_unavailable(&path);
+                    if is_env {
+                        axiom_core::lightmap::record_unreadable_atlas(&path.to_string_lossy());
+                        if !crate::ibl::env_path_needs_recovery(&path) {
+                            crate::ibl::mark_env_image_unavailable(&path);
+                        }
                     }
                     self.failed_stamps.insert(path);
                     continue;

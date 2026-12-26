@@ -3,8 +3,9 @@
 //! the weights `render.lightmap_weights` fades.
 use anyhow::{ensure, Context, Result};
 use axiom_core::lightmap::{
-    atlas_texels, validate_needed_together, validate_weight, AtlasUses, LightmapWeightsArgs,
-    RenderLightmap, RenderLightmaps, LIGHTMAP, LIGHTMAPS, MAX_LIGHTMAP_LAYERS, MAX_WEIGHT_SECONDS,
+    atlas_texels, refresh_atlas_texels, validate_needed_together, validate_weight, AtlasUses,
+    LightmapWeightsArgs, RenderLightmap, RenderLightmaps, LIGHTMAP, LIGHTMAPS, MAX_LIGHTMAP_LAYERS,
+    MAX_WEIGHT_SECONDS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -55,7 +56,8 @@ pub struct FrameLightmaps {
     /// By name order. A system may change them in `extract`: `value` is what shows, and reflection
     /// probes are baked again when `settled` or `changes` differ.
     pub weights: Arc<Vec<LightmapWeight>>,
-    /// The declared atlases that only layers with a weight of 0 name, and nothing but lightmaps.
+    /// The declared atlases that only layers with a weight of 0 name, and nothing but lightmaps:
+    /// they do not show. Those in `kept` are on the GPU all the same.
     pub idle: Arc<BTreeSet<String>>,
     /// The atlases of weights with `keep`: on the GPU whether a mesh in view shows them or not.
     pub kept: Arc<BTreeSet<String>>,
@@ -80,7 +82,7 @@ impl LightmapLayer {
             }),
         }
     }
-    /// Its atlas has to be on the GPU.
+    /// It shows, or its atlas has to be on the GPU all the same.
     pub(crate) fn wanted(&self, weights: &[LightmapWeight]) -> bool {
         let amount = self.amount(weights);
         amount.value > 0.0 || amount.keep
@@ -218,7 +220,8 @@ pub(crate) struct Weights {
 }
 
 impl Weights {
-    pub(crate) fn of(compiled: &axiom_core::CompiledWorld) -> Result<Self> {
+    /// `replaces`: the world takes the place of a running one, whose files may have changed.
+    pub(crate) fn of(compiled: &axiom_core::CompiledWorld, replaces: bool) -> Result<Self> {
         let lightmaps = authored(&compiled.source)?;
         let components = compiled.entities.iter();
         let components = components.filter_map(|e| e.components.get(LIGHTMAP));
@@ -235,9 +238,13 @@ impl Weights {
         let ptrs = atlas_pointers(compiled);
         let (mut shared, mut kept) = (BTreeSet::new(), BTreeSet::new());
         if !lightmaps.weights.is_empty() {
-            // Those that the import has not seen: later checks find the size of every atlas.
+            // Later checks find the size of every atlas.
             for path in ptrs.keys() {
-                atlas_texels(path);
+                if replaces {
+                    refresh_atlas_texels(path);
+                } else {
+                    atlas_texels(path);
+                }
             }
             let keep = |name: &str| lightmaps.weights.get(name).is_some_and(|w| w.keep);
             kept.extend(uses.weighted(keep).into_iter().map(str::to_owned));
@@ -273,8 +280,10 @@ impl Weights {
         self.frame.clone()
     }
 
-    pub(crate) fn idle(&self) -> &BTreeSet<String> {
-        &self.frame.idle
+    /// The atlases that neither show nor stay on the GPU.
+    pub(crate) fn dormant(&self) -> BTreeSet<String> {
+        let FrameLightmaps { idle, kept, .. } = &self.frame;
+        idle.difference(kept).cloned().collect()
     }
 
     /// `path` is an atlas, and nothing else.
@@ -299,7 +308,9 @@ impl Weights {
         if self.list.is_empty() {
             return;
         }
-        let needed = self.needed(|i| self.frame.weights[i].value > 0.0);
+        let shows =
+            |name: &str| (self.index(name)).is_some_and(|i| self.frame.weights[i].value > 0.0);
+        let needed = self.uses.needed(shows);
         let idle = self.frame.ptrs.keys();
         let idle: BTreeSet<String> = idle
             .filter(|path| !needed.contains(path.as_str()) && !self.shared.contains(*path))
@@ -347,7 +358,7 @@ impl Weights {
         }
         let now = &self.frame.weights;
         let after = self.needed(|i| match targets.iter().find(|(t, _)| *t == i) {
-            Some((_, to)) => *to > 0.0 || (fixed_steps(args.duration) > 1 && now[i].value > 0.0),
+            Some((_, to)) => *to > 0.0 || (fixed_steps(args.duration) > 0 && now[i].value > 0.0),
             None => now[i].value > 0.0 || self.list[i].target(&now[i]) > 0.0,
         });
         self.validate_needed(&after, &self.needed_now())?;
@@ -536,7 +547,7 @@ pub fn atlas_pointers(compiled: &axiom_core::CompiledWorld) -> BTreeMap<String, 
 }
 
 impl FrameLightmaps {
-    /// The declared atlases that neither the weights of the world nor `meshes` ask for.
+    /// The declared atlases that show neither by the weights of the world nor on `meshes`.
     pub(crate) fn unwanted<'a>(
         &'a self,
         meshes: &[crate::presentation::MeshFrame],
@@ -548,7 +559,7 @@ impl FrameLightmaps {
             .flat_map(|m| &m.lightmap)
             .flat_map(|l| &l.layers)
         {
-            if !idle.is_empty() && layer.wanted(&self.weights) {
+            if !idle.is_empty() && layer.amount(&self.weights).value > 0.0 {
                 idle.remove(layer.path.as_str());
             }
         }
@@ -685,14 +696,15 @@ mod tests {
     #[test]
     fn weights_fade_with_the_fixed_step_and_settle_once() {
         let mut runtime = run(lab());
-        assert_eq!(idle(&runtime), ["D:/nowhere/layers_lamp.hdr"]);
+        let (hall, lamp) = ("D:/nowhere/layers_hall.hdr", "D:/nowhere/layers_lamp.hdr");
+        assert_eq!(idle(&runtime), [hall, lamp]);
         set(&mut runtime, json!({"weights": {"lamp": 2}, "duration": 1})).unwrap();
         assert_eq!(weight(&runtime, "lamp").value, 0.0);
         steps(&mut runtime, 60);
         let half = weight(&runtime, "lamp");
         assert!((half.value - 1.0).abs() < 0.01, "{half:?}");
         assert_eq!((half.settled, half.changes), (0.0, 0));
-        assert!(idle(&runtime).is_empty());
+        assert_eq!(idle(&runtime), [hall]);
         let observed = runtime.observation().metrics["lightmap_weights"].clone();
         assert_eq!(observed["lamp"]["to"], 2.0);
         assert_eq!(observed["day"], 0.25);
@@ -707,7 +719,7 @@ mod tests {
         steps(&mut runtime, 60);
         let off = weight(&runtime, "lamp");
         assert_eq!((off.value, off.settled, off.changes), (0.0, 0.0, 1));
-        assert_eq!(idle(&runtime), ["D:/nowhere/layers_lamp.hdr"]);
+        assert_eq!(idle(&runtime), [hall, lamp]);
         // Without a duration at once, and again to the same value changes nothing.
         for _ in 0..2 {
             set(&mut runtime, json!({"weights": {"lamp": 1.5}})).unwrap();
@@ -807,14 +819,6 @@ mod tests {
         assert!(set(&mut runtime, json!({"weights": swap, "duration": 1})).is_err());
         set(&mut runtime, json!({ "weights": swap })).unwrap();
         assert_eq!(weight(&runtime, "hall").value, 1.0);
-        // Nor within a single step.
-        let swap = json!({"lamp": 1, "hall": 0});
-        let one = json!({"weights": swap, "duration": crate::world::FIXED_DT});
-        set(&mut runtime, one).unwrap();
-        steps(&mut runtime, 1);
-        let values = ["hall", "lamp"].map(|name| weight(&runtime, name).value);
-        assert_eq!(values, [0.0, 1.0]);
-        batch(&mut runtime, &[json!({"weights": {"lamp": 0, "hall": 1}})]).unwrap();
         // A batch counts them in order, before the first of its commands runs.
         let on = |name: &str| json!({"weights": {name: 1}});
         let off = |name: &str| json!({"weights": {name: 0}});
@@ -932,21 +936,26 @@ mod tests {
             "render.environment".into(),
             json!({"sky": {"mode": "equirectangular", "path": "D:/nowhere/layers_lamp.hdr"}}),
         );
-        assert!(idle(&run(world)).is_empty());
+        assert_eq!(idle(&run(world)), ["D:/nowhere/layers_hall.hdr"]);
+        let dormant = runtime.lightmaps.dormant();
+        assert_eq!(
+            dormant.iter().collect::<Vec<_>>(),
+            ["D:/nowhere/layers_lamp.hdr"]
+        );
     }
 
     /// The meshes of a frame decide too: a system may change the weights while extracting.
     #[test]
     fn atlases_that_nothing_shows_are_unwanted() {
         let mut frame = run(lab()).render_frame();
-        let lamp = "D:/nowhere/layers_lamp.hdr";
+        let (hall, lamp) = ("D:/nowhere/layers_hall.hdr", "D:/nowhere/layers_lamp.hdr");
         let unwanted = |frame: &crate::presentation::RenderFrame| -> Vec<String> {
             let unwanted = frame.lightmaps.unwanted(&frame.meshes);
             unwanted.into_iter().map(str::to_owned).collect()
         };
-        assert_eq!(unwanted(&frame), [lamp]);
+        assert_eq!(unwanted(&frame), [hall, lamp]);
         Arc::make_mut(&mut frame.lightmaps.weights)[2].value = 1.0;
-        assert!(unwanted(&frame).is_empty());
+        assert_eq!(unwanted(&frame), [hall]);
     }
 
     /// A probe is baked again once for a lamp that fades in, when it is all there: not for every
