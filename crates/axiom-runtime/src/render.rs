@@ -1075,7 +1075,7 @@ impl Renderer {
             match self.ibl.revalidate_headless_declared_images(snapshot) {
                 Ok(images) => strict_images = images,
                 Err((path, reason)) => {
-                    if let Some(ptr) = snapshot.lightmap_ptrs.get(&path) {
+                    if let Some(ptr) = snapshot.lightmaps.ptrs.get(&path) {
                         return Err(axiom_core::Diagnostic::error(
                             "render_lightmap_not_ready",
                             ptr.clone(),
@@ -1398,7 +1398,7 @@ impl Renderer {
         if ibl_plan.is_none() {
             if has_lightmaps {
                 self.ibl
-                    .reset_keeping_images(&self.queue, &snapshot.lightmap_ptrs);
+                    .reset_keeping_images(&self.queue, &snapshot.lightmaps.ptrs);
             } else {
                 self.ibl.reset_if_active(&self.queue);
             }
@@ -1568,6 +1568,7 @@ impl Renderer {
                 &self.device,
                 &self.queue,
                 &snapshot.meshes,
+                &snapshot.lightmaps.weights,
                 lighting.authored,
                 &strict_images.atlases,
                 &mut |path| ibl.request_atlas(path),
@@ -1577,21 +1578,21 @@ impl Renderer {
                 .cull(|| crate::probe_reach::MainPasses::of(snapshot, views, size, &lighting));
             self.meshes.sort_near_first(views.iter().map(|v| v.eye));
             if strict {
-                if let Some((reason, entity, lightmap)) = self.meshes.lightmap_unready() {
+                if let Some((reason, entity, layer)) = self.meshes.lightmap_unready() {
                     let error = self
                         .ibl
                         .failed_paths()
-                        .get(&lightmap.path)
+                        .get(&layer.path)
                         .map_or_else(String::new, |e| format!(": {e}"));
                     return Err(axiom_core::Diagnostic::error(
                         "render_lightmap_not_ready",
                         format!(
                             "/resources/render.lightmaps/maps/{}/path",
-                            axiom_core::local::escape(&lightmap.map)
+                            axiom_core::local::escape(&layer.map)
                         ),
                         format!(
                             "the --screenshot frame cannot sample lightmap '{}' of '{entity}' ({reason}); no PNG written{error}",
-                            lightmap.map
+                            layer.map
                         ),
                     ));
                 }

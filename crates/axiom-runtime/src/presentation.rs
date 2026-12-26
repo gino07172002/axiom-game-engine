@@ -293,9 +293,8 @@ pub struct RenderFrame {
     /// All declared `.hdr`/`.png` environment/probe paths in the world (including disabled probes
     /// and inactive scenes) for strict headless screenshot validation.
     pub declared_env_images: std::sync::Arc<std::collections::BTreeSet<String>>,
-    /// Declared `render.lightmaps` atlas path -> JSON pointer of its `path` field, so a strict
-    /// headless capture names the map whose atlas failed.
-    pub lightmap_ptrs: std::sync::Arc<std::collections::BTreeMap<String, String>>,
+    /// The atlases and weights of `render.lightmaps`.
+    pub lightmaps: crate::lightmap::FrameLightmaps,
     /// World revision driving change tracking.
     pub world_rev: u64,
     /// Unique per-world-instance ID (changes on world switch / Restart; preserved across same-world

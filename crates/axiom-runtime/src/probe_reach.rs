@@ -461,10 +461,14 @@ pub(crate) fn signatures(
         add(*item, casting, &|| {
             hash_of(|h| {
                 2u8.hash(h);
-                crate::ibl::hash_mesh(mesh, h);
+                let weights = &frame.lightmaps.weights;
+                crate::ibl::hash_mesh(mesh, weights, h);
                 material(mesh.material.as_deref(), h);
-                if let Some(lightmap) = &mesh.lightmap {
-                    atlas(&lightmap.path).hash(h);
+                for layer in mesh.lightmap.iter().flat_map(|l| &l.layers) {
+                    // One that fades in comes with its weight, not when it is uploaded.
+                    if layer.amount(weights).settled > 0.0 {
+                        atlas(&layer.path).hash(h);
+                    }
                 }
             })
         });

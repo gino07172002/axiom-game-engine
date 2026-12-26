@@ -11,3 +11,4 @@
 *.wav binary
 *.sqlite binary
 *.ogg binary
+*.hdr binary

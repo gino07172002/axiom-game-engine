@@ -5,7 +5,19 @@
   "capabilities": {"core": 1, "render": 1},
   "systems": ["geometry.prepare", "static_mesh.prepare"],
   "resources": {
-    "render.lightmaps": {"maps": {"room": {"path": "lightmaps/room.hdr"}}},
+    "render.lightmaps": {
+      "maps": {
+        "lamp": {"path": "lightmaps/lamp.hdr"},
+        "night": {"path": "lightmaps/night.hdr"},
+        "room": {"path": "lightmaps/room.hdr"}
+      },
+      "weights": {
+        "ambient": {"value": 0},
+        "day": {"value": 1},
+        "lamp": {"value": 0, "keep": true},
+        "night": {"value": 0}
+      }
+    },
     "render.mesh_library": {"meshes": {"panel": {"path": "panel.glb"}}},
     "render.environment": {"ambient": {"mode": "color", "color": [0.35, 0.35, 0.35], "intensity": 1}}
   },
@@ -13,12 +25,18 @@
     {"id":"floor/left","label":"Floor, left half of the atlas (render.geometry)","components":{
       "core.transform":{"position":[-2,0,0],"scale":[2,1,4]},
       "render.geometry":{"shape":"plane","segments":8,"rings":8},
-      "render.lightmap":{"map":"room","scale_offset":[0.5,1,0,0]}
+      "render.lightmap":{"map":"room","scale_offset":[0.5,1,0,0],"weight":"day","ambient":"ambient","layers":[
+        {"map":"night","scale_offset":[0.5,1,0,0],"weight":"night"},
+        {"map":"lamp","scale_offset":[0.5,1,0,0],"weight":"lamp"}
+      ]}
     }},
     {"id":"floor/right","label":"Floor, right half of the atlas (render.geometry)","components":{
       "core.transform":{"position":[2,0,0],"scale":[2,1,4]},
       "render.geometry":{"shape":"plane","segments":8,"rings":8},
-      "render.lightmap":{"map":"room","scale_offset":[0.5,1,0.5,0]}
+      "render.lightmap":{"map":"room","scale_offset":[0.5,1,0.5,0],"weight":"day","ambient":"ambient","layers":[
+        {"map":"night","scale_offset":[0.5,1,0.5,0],"weight":"night"},
+        {"map":"lamp","scale_offset":[0.5,1,0.5,0],"weight":"lamp"}
+      ]}
     }},
     {"id":"floor/control","label":"Control floor without a lightmap (ambient only)","components":{
       "core.transform":{"position":[7,0,0],"scale":[2,1,4]},
@@ -27,12 +45,18 @@
     {"id":"panel/left","label":"Shared GLB panel, atlas left half (TEXCOORD_1)","components":{
       "core.transform":{"position":[-2,1,-4.2],"scale":[2,1,1]},
       "render.static_mesh":{"mesh":"panel"},
-      "render.lightmap":{"map":"room","scale_offset":[0.5,1,0,0]}
+      "render.lightmap":{"map":"room","scale_offset":[0.5,1,0,0],"weight":"day","ambient":"ambient","layers":[
+        {"map":"night","scale_offset":[0.5,1,0,0],"weight":"night"},
+        {"map":"lamp","scale_offset":[0.5,1,0,0],"weight":"lamp"}
+      ]}
     }},
     {"id":"panel/right","label":"Shared GLB panel, atlas right half (TEXCOORD_1)","components":{
       "core.transform":{"position":[2,1,-4.2],"scale":[2,1,1]},
       "render.static_mesh":{"mesh":"panel"},
-      "render.lightmap":{"map":"room","scale_offset":[0.5,1,0.5,0]}
+      "render.lightmap":{"map":"room","scale_offset":[0.5,1,0.5,0],"weight":"day","ambient":"ambient","layers":[
+        {"map":"night","scale_offset":[0.5,1,0.5,0],"weight":"night"},
+        {"map":"lamp","scale_offset":[0.5,1,0.5,0],"weight":"lamp"}
+      ]}
     }},
     {"id":"ball","label":"Dynamic sphere (no lightmap)","components":{
       "core.transform":{"position":[0,0.6,0],"scale":[0.6,0.6,0.6]},

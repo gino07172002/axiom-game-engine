@@ -3487,7 +3487,7 @@ fn lightmap_component_and_field_edits_match_acl() {
     axiom_core::record_verified_env_path(hdr.clone(), dir.clone());
     start.resources.insert(
         axiom_core::lightmap::LIGHTMAPS.into(),
-        serde_json::json!({"maps": {"room": {"path": hdr}}}),
+        serde_json::json!({"maps": {"room": {"path": hdr}}, "weights": {"lamp": {"value": 0}}}),
     );
     assert_parity(
         start.clone(),
@@ -3516,11 +3516,13 @@ fn lightmap_component_and_field_edits_match_acl() {
             let form = draft.form.as_mut().unwrap();
             form["intensity"] = serde_json::json!(0.5);
             form["scale_offset"] = serde_json::json!([0.5, 0.5, 0.5, 0.0]);
+            form["ambient"] = serde_json::json!("lamp");
+            form["layers"] = serde_json::json!([{"map": "room", "weight": "lamp"}]);
             draft.form_dirty = true;
             let edits = draft.edits().unwrap();
             vec![vec![e.write(edits, None)]]
         },
-        "set ball render.lightmap/intensity 0.5\nset ball render.lightmap/scale_offset [0.5,0.5,0.5,0.0]",
+        "set ball render.lightmap/intensity 0.5\nset ball render.lightmap/scale_offset [0.5,0.5,0.5,0.0]\nset ball render.lightmap/ambient lamp\nset ball render.lightmap/layers [{\"map\":\"room\",\"weight\":\"lamp\"}]",
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

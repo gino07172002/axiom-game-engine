@@ -1,13 +1,13 @@
 // Regenerates the lightmap-lab test assets: `node generate.js` from this folder.
 // room.hdr: 256x256 Radiance RGBE (uncompressed) baked-indirect atlas — warm (u = 0) to cool
 // (u = 1), brighter toward v = 0, a soft contact shadow at the centre and a white marker at the
-// atlas uv (0,0) corner. ../panel.glb: a 2x2 m wall quad (+Z facing) whose TEXCOORD_0 tiles 4x
+// atlas uv (0,0) corner. night.hdr and lamp.hdr (64x64) are light groups of their own, added as
+// layers with the weights "night" and "lamp": faint blue light from v = 0, and two warm pools of
+// light at (0.25, 0.5) and (0.75, 0.5). ../panel.glb: a 2x2 m wall quad (+Z facing) whose TEXCOORD_0 tiles 4x
 // and whose TEXCOORD_1 spans the unit square (glTF v down), so the lightmap must use UV1.
 const fs = require('fs');
 const path = require('path');
 
-const W = 256, H = 256;
-const parts = [Buffer.from(`#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y ${H} +X ${W}\n`, 'ascii')];
 function rgbe(r, g, b) {
   const v = Math.max(r, g, b);
   if (v < 1e-32) return [0, 0, 0, 0];
@@ -15,24 +15,35 @@ function rgbe(r, g, b) {
   const f = 256 / Math.pow(2, e);
   return [Math.min(255, Math.floor(r * f)), Math.min(255, Math.floor(g * f)), Math.min(255, Math.floor(b * f)), e + 128];
 }
-for (let y = 0; y < H; y++) {
-  const row = Buffer.alloc(W * 4);
-  for (let x = 0; x < W; x++) {
-    const u = (x + 0.5) / W, v = (y + 0.5) / H;
-    const lift = 1.15 - 0.5 * v;
-    let r = (1.7 * (1 - u) + 0.3 * u) * lift, g = (1.05 * (1 - u) + 0.55 * u) * lift, b = (0.5 * (1 - u) + 1.4 * u) * lift;
-    const d = Math.hypot(u - 0.5, v - 0.5);
-    const ao = 0.12 + 0.88 * Math.min(1, Math.max(0, (d - 0.06) / 0.16));
-    r *= ao; g *= ao; b *= ao;
-    if (u < 0.08 && v < 0.08) r = g = b = 3.0;
-    const p = rgbe(r, g, b);
-    // An uncompressed scanline must not start like a new-style RLE marker (2, 2, …).
-    if (x === 0 && p[0] === 2 && p[1] === 2) p[0] = 3;
-    row.set(p, x * 4);
+function write(name, size, light) {
+  const parts = [Buffer.from(`#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y ${size} +X ${size}\n`, 'ascii')];
+  for (let y = 0; y < size; y++) {
+    const row = Buffer.alloc(size * 4);
+    for (let x = 0; x < size; x++) {
+      const p = rgbe(...light((x + 0.5) / size, (y + 0.5) / size));
+      // An uncompressed scanline must not start like a new-style RLE marker (2, 2, …).
+      if (x === 0 && p[0] === 2 && p[1] === 2) p[0] = 3;
+      row.set(p, x * 4);
+    }
+    parts.push(row);
   }
-  parts.push(row);
+  fs.writeFileSync(path.join(__dirname, name), Buffer.concat(parts));
 }
-fs.writeFileSync(path.join(__dirname, 'room.hdr'), Buffer.concat(parts));
+write('room.hdr', 256, (u, v) => {
+  const lift = 1.15 - 0.5 * v;
+  let r = (1.7 * (1 - u) + 0.3 * u) * lift, g = (1.05 * (1 - u) + 0.55 * u) * lift, b = (0.5 * (1 - u) + 1.4 * u) * lift;
+  const d = Math.hypot(u - 0.5, v - 0.5);
+  const ao = 0.12 + 0.88 * Math.min(1, Math.max(0, (d - 0.06) / 0.16));
+  r *= ao; g *= ao; b *= ao;
+  if (u < 0.08 && v < 0.08) r = g = b = 3.0;
+  return [r, g, b];
+});
+write('night.hdr', 64, (u, v) => [0.05, 0.08, 0.16].map((c) => c * (1.2 - v)));
+write('lamp.hdr', 64, (u, v) => {
+  const d = Math.min(Math.hypot(u - 0.25, v - 0.5), Math.hypot(u - 0.75, v - 0.5));
+  const pool = 1.6 / (1 + Math.pow(d / 0.12, 2)) + 0.05;
+  return [1, 0.72, 0.42].map((c) => c * pool);
+});
 
 const f32 = (a) => Buffer.from(new Float32Array(a).buffer);
 const pos = f32([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]);

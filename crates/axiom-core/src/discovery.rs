@@ -166,7 +166,7 @@ pub fn unity_mapping() -> Value {
             },
             {
                 "unity": "Baked Lightmap (Mixed lights, Baked Indirect; LightmapSettings.lightmaps, MeshRenderer.lightmapIndex / lightmapScaleOffset)",
-                "axiom": "render.lightmaps resource (atlases) + render.lightmap component {map, scale_offset, intensity}",
+                "axiom": "render.lightmaps resource (atlases) + render.lightmap component {map, scale_offset, intensity, weight, layers, ambient}; render.lightmap_weights fades light groups (Unity has no weights: it swaps LightmapSettings.lightmaps)",
                 "notes": "Atlases are baked outside the engine (Blender Cycles, UV1 = glTF TEXCOORD_1) and declared by the content package. The atlas replaces ambient / IBL diffuse; direct, local and specular light stay dynamic. Steps, budget and diagnostics: discover lightmaps."
             },
             {

@@ -898,7 +898,7 @@ pub(crate) mod tests {
             debug_lines: vec![],
             probes: vec![],
             declared_env_images: Default::default(),
-            lightmap_ptrs: Default::default(),
+            lightmaps: Default::default(),
             world_rev: 0,
             world_instance_id: 0,
             probe_bake_epoch: 0,

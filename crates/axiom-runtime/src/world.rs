@@ -1755,6 +1755,12 @@ impl RuntimeRegistry {
                 Ok(())
             },
         );
+        authoring.action(
+            "render.lightmap_weights",
+            "render",
+            axiom_core::lightmap::weights_action_schema(),
+            |v| axiom_core::lightmap::LightmapWeightsArgs::parse(v).map(drop),
+        );
         authoring
             .topics
             .insert(PLUGINS_TOPIC.into(), plugins_topic());
@@ -2236,8 +2242,8 @@ pub struct WorldRuntime {
     /// Pre-validated environment image paths declared in this world/scenes/probes (enforces
     /// package containment on runtime `render.set_environment` commands and strict headless checks).
     allowed_env_images: std::sync::Arc<std::collections::BTreeSet<String>>,
-    /// `RenderFrame::lightmap_ptrs`.
-    lightmap_ptrs: std::sync::Arc<std::collections::BTreeMap<String, String>>,
+    /// The weights of `render.lightmaps` and `RenderFrame::lightmaps`.
+    pub(crate) lightmaps: crate::lightmap::Weights,
 }
 impl WorldRuntime {
     /// Run `runtime.bindings` calls for gameplay events that fired since the last scan.
@@ -2334,6 +2340,7 @@ impl WorldRuntime {
                 | ("debug", "overlay")
                 | ("render", "set_environment")
                 | ("render", "bake_probes")
+                | ("render", "lightmap_weights")
         );
         ensure!(
             descriptor.capability == capability
@@ -2373,6 +2380,10 @@ impl WorldRuntime {
                 "unknown entity {entity}"
             );
             return Ok(());
+        }
+        if capability == "render" && action == "lightmap_weights" {
+            let args = axiom_core::lightmap::LightmapWeightsArgs::parse(args)?;
+            return self.lightmaps.check(&args).map(drop);
         }
         if matches!(
             (capability, action),
@@ -2805,6 +2816,13 @@ impl WorldRuntime {
                     serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"result":{"bake_epoch":self.probe_bake_epoch}}),
                 );
             }
+            if capability == "render" && action == "lightmap_weights" {
+                let args = axiom_core::lightmap::LightmapWeightsArgs::parse(args)?;
+                self.lightmaps.set(&args)?;
+                return Ok(
+                    serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"result":self.lightmaps.observation()}),
+                );
+            }
             if capability == "render" && action == "set_environment" {
                 let duration = args
                     .get("duration")
@@ -3205,10 +3223,12 @@ impl WorldRuntime {
         let facing = crate::facing::Monitor::new(&state);
         let allowed_env_images =
             std::sync::Arc::new(crate::ibl::collect_world_env_images(&state.compiled));
+        let lightmaps = crate::lightmap::Weights::of(&state.compiled)?;
         // Kick off non-blocking off-thread prewarming of any uncached IBL images so neither
-        // interactive Play/Restart nor the render thread stalls on disk I/O.
-        crate::ibl::prewarm_world_images_async(&allowed_env_images);
-        let lightmap_ptrs = std::sync::Arc::new(crate::lightmap::atlas_pointers(&state.compiled));
+        // interactive Play/Restart nor the render thread stalls on disk I/O. Not the lightmaps
+        // nothing shows yet: a world may have many times the size of what it needs at once.
+        let at_start = allowed_env_images.difference(lightmaps.idle());
+        crate::ibl::prewarm_world_images_async(&at_start.cloned().collect());
         let build_timings = BuildTimings {
             compile_ms,
             shader_library_ms,
@@ -3270,7 +3290,7 @@ impl WorldRuntime {
                 WORLD_INST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
             allowed_env_images,
-            lightmap_ptrs,
+            lightmaps,
         })
     }
     /// Prepare a complete replacement and migrate state before changing the active runtime.
@@ -3389,6 +3409,7 @@ impl WorldRuntime {
                 .clone()
                 .filter(|b| env_allowed(&b.from) && env_allowed(&b.to));
             next.probe_bake_epoch = self.probe_bake_epoch;
+            next.lightmaps.carry(&self.lightmaps);
             next.state.scene_active_override =
                 self.state.scene_active_override.as_ref().and_then(|flags| {
                     remap_scene_flags(
@@ -3680,6 +3701,7 @@ impl WorldRuntime {
                 self.env_blend = None;
             }
         }
+        self.lightmaps.step(FIXED_DT);
         self.facing.step(&self.state);
         if self.debug_overlay.camera_trail {
             let eye = if let Some(ov) = &self.camera_override {
@@ -4036,7 +4058,7 @@ impl WorldRuntime {
             debug_lines: vec![],
             probes: vec![],
             declared_env_images: self.allowed_env_images.clone(),
-            lightmap_ptrs: self.lightmap_ptrs.clone(),
+            lightmaps: self.lightmaps.frame(),
             world_rev: self.rev as u64,
             world_instance_id: self.world_instance_id,
             probe_bake_epoch: self.probe_bake_epoch,
@@ -4091,7 +4113,7 @@ impl WorldRuntime {
             debug_lines: vec![],
             probes: vec![],
             declared_env_images: self.allowed_env_images.clone(),
-            lightmap_ptrs: self.lightmap_ptrs.clone(),
+            lightmaps: self.lightmaps.frame(),
             world_rev: self.rev as u64,
             world_instance_id: self.world_instance_id,
             probe_bake_epoch: self.probe_bake_epoch,
@@ -4446,6 +4468,9 @@ impl WorldRuntime {
         }
         if let Some(g) = self.state.gameplay.as_ref().filter(|_| self.has_calls) {
             metrics.insert("calls".into(), serde_json::json!(g.call_stats));
+        }
+        if let Some(weights) = self.lightmaps.observation() {
+            metrics.insert("lightmap_weights".into(), weights);
         }
         if !self.shaders.materials.is_empty() {
             metrics.insert("shader".into(), serde_json::json!({"programs": self.shaders.programs.len(), "materials": self.shaders.materials.len()}));

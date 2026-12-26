@@ -1,9 +1,11 @@
 //! Textured indexed triangles from immutable mesh snapshots; independent of animation/gameplay.
 use crate::blended::Surface;
+use crate::lightmap::{DrawLayers, LightmapLayer, LightmapWeight};
 use crate::mesh_textures::{upload, MeshTextures, Shared, Use};
 use crate::presentation::MeshFrame;
 use anyhow::{ensure, Result};
 use axiom_animation::AlphaMode;
+use axiom_core::lightmap::MAX_LIGHTMAP_LAYERS;
 use bytemuck::{Pod, Zeroable};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -189,9 +191,9 @@ struct Draw {
     uv_emissive: [f32; 4],
     uv_rot0: [f32; 4],
     uv_rot1: [f32; 4],
-    /// `render.lightmap` (`crate::lightmap::draw_fields`).
-    lightmap: [f32; 4],
-    lightmap_params: [f32; 4],
+    /// `render.lightmap` (`crate::lightmap::DrawLayers`; its `baked` is `uv_rot1[3]`).
+    lightmap: [[f32; 4]; MAX_LIGHTMAP_LAYERS],
+    lightmap_amount: [f32; MAX_LIGHTMAP_LAYERS],
 }
 /// Bytes between two draws' uniforms (dynamic offsets are multiples of 256).
 const DRAW_STRIDE: usize = 512;
@@ -262,14 +264,21 @@ pub struct MeshRenderer {
     /// `@group(2)` of the built-in lit, outline, wireframe and capture pipelines.
     lightmaps: LightmapAtlases,
 }
+type AtlasIds = [u64; MAX_LIGHTMAP_LAYERS];
 /// Uploaded `render.lightmaps` atlases by canonical path, decoded off-thread by the IBL image
 /// loader (`IblGpu::request_atlas`; headless captures revalidate them first), and the black
 /// default group of primitives without a bound atlas.
 struct LightmapAtlases {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    black: wgpu::TextureView,
     none: wgpu::BindGroup,
     atlases: BTreeMap<String, LightmapAtlas>,
+    /// The atlases together on the meshes, by `LightmapAtlas::id` of each layer (0 = none), and
+    /// the epoch they were last used in.
+    groups: BTreeMap<AtlasIds, (wgpu::BindGroup, u64)>,
+    /// The last `LightmapAtlas::id` given.
+    last_id: u64,
     /// Incremented per `prepare`; atlases unused for `LIGHTMAP_GRACE` of them, and the least
     /// recently used beyond `MAX_LIGHTMAPS`, are released.
     epoch: u64,
@@ -296,8 +305,19 @@ const UNLIT: usize = 4;
 const TOON: usize = 5;
 const MISSING_UV1: usize = 6;
 const FAILED: usize = 7;
-/// Per `LIGHTMAP_UNUSED` reason: entities, the first entity ID (buffer reused) and its lightmap.
-type UnusedLightmaps = (u32, String, Option<Arc<crate::lightmap::MeshLightmap>>);
+/// The layer of an entity's lightmap that each reason of `LIGHTMAP_UNUSED` applies to, if any.
+type UnusedLayers = [Option<usize>; LIGHTMAP_UNUSED.len()];
+/// Per `LIGHTMAP_UNUSED` reason: entities, the first entity ID (buffer reused), its lightmap and
+/// the layer.
+type UnusedLightmaps = (
+    u32,
+    String,
+    Option<(Arc<crate::lightmap::MeshLightmap>, usize)>,
+);
+fn unused_layer(unused: &UnusedLightmaps) -> Option<&LightmapLayer> {
+    let (lightmap, layer) = unused.2.as_ref()?;
+    lightmap.layers.get(*layer)
+}
 #[derive(Default)]
 struct LightmapStats {
     /// Entities with at least one primitive sampling its atlas.
@@ -314,34 +334,31 @@ impl LightmapStats {
     }
     fn count(
         &mut self,
-        reasons: [bool; LIGHTMAP_UNUSED.len()],
+        reasons: UnusedLayers,
         id: &str,
         lightmap: Option<&Arc<crate::lightmap::MeshLightmap>>,
     ) {
-        for (hit, (count, example, example_lightmap)) in reasons.into_iter().zip(&mut self.unused) {
-            if hit {
+        for (layer, (count, example, example_lightmap)) in reasons.into_iter().zip(&mut self.unused)
+        {
+            if let Some(layer) = layer {
                 if *count == 0 {
                     example.clear();
                     example.push_str(id);
-                    *example_lightmap = lightmap.cloned();
+                    *example_lightmap = lightmap.map(|l| (l.clone(), layer));
                 }
                 *count += 1;
             }
         }
     }
     /// The first entity whose atlas could not be sampled (failed, over budget, then still
-    /// loading): its reason, ID and lightmap. Strict headless captures refuse such a frame.
-    fn unready(&self) -> Option<(&'static str, &str, &crate::lightmap::MeshLightmap)> {
+    /// loading): its reason, ID and layer. Strict headless captures refuse such a frame.
+    fn unready(&self) -> Option<(&'static str, &str, &LightmapLayer)> {
         [FAILED, OVER_BUDGET, PENDING]
             .into_iter()
             .find_map(|reason| {
-                let (count, example, lightmap) = &self.unused[reason];
-                match lightmap {
-                    Some(lightmap) if *count > 0 => {
-                        Some((LIGHTMAP_UNUSED[reason], example.as_str(), lightmap.as_ref()))
-                    }
-                    _ => None,
-                }
+                let unused = &self.unused[reason];
+                let layer = unused_layer(unused).filter(|_| unused.0 > 0)?;
+                Some((LIGHTMAP_UNUSED[reason], unused.1.as_str(), layer))
             })
     }
 }
@@ -415,7 +432,8 @@ fn samples_lightmap(frame: &MeshFrame) -> bool {
 }
 /// Result of binding an atlas for this `prepare`.
 enum AtlasBind {
-    Bound(wgpu::BindGroup),
+    /// `LightmapAtlas::id`.
+    Bound(u64),
     /// Not decoded yet (the IBL image loader decodes it off-thread).
     Pending,
     /// The decode failed (`IblGpu::failed_paths` has the error); nothing stays uploaded.
@@ -430,7 +448,9 @@ const LIGHTMAP_GRACE: u64 = 600;
 struct LightmapAtlas {
     /// Width, height and content hash of the uploaded decode (the pixels are not retained).
     source: (u32, u32, u64),
-    bind: wgpu::BindGroup,
+    /// One of its own for every upload, never 0.
+    id: u64,
+    view: wgpu::TextureView,
     used: u64,
     /// Image publish sequence when this decode was taken: a newer publish of the path (a hot
     /// reload) is requested even if the shared cache evicted it before this renderer saw it.
@@ -441,25 +461,26 @@ struct LightmapAtlas {
 }
 impl LightmapAtlases {
     fn new(device: &wgpu::Device) -> Self {
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty,
+            count: None,
+        };
+        let atlas = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let sampler = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("lightmap atlas"),
+            label: Some("lightmap atlases"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                entry(0, sampler),
+                entry(1, atlas),
+                entry(2, atlas),
+                entry(3, atlas),
+                entry(4, atlas),
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -474,17 +495,112 @@ impl LightmapAtlases {
         let black = device
             .create_texture(&lightmap_texture(1, 1))
             .create_view(&Default::default());
-        let none = lightmap_bind(device, &layout, &black, &sampler);
+        let none = lightmap_bind(device, &layout, &sampler, [&black; MAX_LIGHTMAP_LAYERS]);
         Self {
             layout,
             sampler,
+            black,
             none,
             atlases: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            last_id: 0,
             epoch: 0,
             stats: LightmapStats::default(),
         }
     }
-    /// The atlas group of `path`: uploads the decode when it differs from the uploaded one.
+    /// The layers of `lightmap` that show, on the GPU: their group and what goes into the uniform
+    /// of the parts that sample them. None (the ambient light stays) while nothing shows because
+    /// its atlas is not there; a light that was switched on and still loads only comes later, or
+    /// a dark room would flash up in the ambient light. `unused` gets the layers that are missing.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_layers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        lightmap: &crate::lightmap::MeshLightmap,
+        weights: &[LightmapWeight],
+        frame_images: &BTreeMap<String, Arc<crate::ibl::EquirectImage>>,
+        load: &mut dyn FnMut(&str) -> crate::ibl::AtlasLoad,
+        unused: &mut UnusedLayers,
+    ) -> Option<(wgpu::BindGroup, DrawLayers)> {
+        let mut ids: AtlasIds = Default::default();
+        let mut draw = DrawLayers::NONE;
+        let (mut shown, mut keep_ambient) = (false, false);
+        let layers = lightmap.layers.iter().take(MAX_LIGHTMAP_LAYERS);
+        for (i, layer) in layers.enumerate() {
+            if !layer.wanted(weights) {
+                continue;
+            }
+            let bound = self.bind(device, queue, &layer.path, frame_images, load);
+            let weight = layer.amount(weights);
+            // One that only waits for its weight to rise is not missed.
+            if weight.value <= 0.0 {
+                continue;
+            }
+            let reason = match bound {
+                AtlasBind::Bound(id) => {
+                    ids[i] = id;
+                    draw.scale_offset[i] = layer.scale_offset;
+                    draw.amount[i] = weight.value * layer.intensity;
+                    shown = true;
+                    continue;
+                }
+                AtlasBind::Pending => PENDING,
+                AtlasBind::Failed => FAILED,
+                AtlasBind::OverBudget => OVER_BUDGET,
+            };
+            unused[reason].get_or_insert(i);
+            let since_the_start = weight.settled > 0.0 && weight.changes == 0;
+            keep_ambient |= reason != PENDING || since_the_start;
+        }
+        if keep_ambient && !shown {
+            return None;
+        }
+        draw.baked = 1.0 + lightmap.ambient(weights);
+        Some((self.group(device, ids), draw))
+    }
+    fn group(&mut self, device: &wgpu::Device, ids: AtlasIds) -> wgpu::BindGroup {
+        if ids == AtlasIds::default() {
+            return self.none.clone();
+        }
+        if let Some((group, used)) = self.groups.get_mut(&ids) {
+            *used = self.epoch;
+            return group.clone();
+        }
+        let views = ids.map(|id| {
+            let atlas = self.atlases.values().find(|a| a.id == id);
+            atlas.map_or(&self.black, |a| &a.view)
+        });
+        let group = lightmap_bind(device, &self.layout, &self.sampler, views);
+        self.groups.insert(ids, (group.clone(), self.epoch));
+        group
+    }
+    /// Releases what has not been used for a while, and the groups that hold on to a texture
+    /// that is no longer an atlas.
+    fn prune(&mut self) {
+        let epoch = self.epoch;
+        self.atlases
+            .retain(|_, a| epoch.wrapping_sub(a.used) < LIGHTMAP_GRACE);
+        // Atlases replaced by edits within the grace period: keep the most recently used.
+        while self.atlases.len() > axiom_core::lightmap::MAX_LIGHTMAPS {
+            let Some(oldest) = (self.atlases.iter())
+                .filter(|(_, a)| a.used != epoch)
+                .max_by_key(|(_, a)| epoch.wrapping_sub(a.used))
+                .map(|(path, _)| path.clone())
+            else {
+                break;
+            };
+            self.atlases.remove(&oldest);
+        }
+        let atlases = &self.atlases;
+        self.groups.retain(|ids, (_, used)| {
+            epoch.wrapping_sub(*used) < LIGHTMAP_GRACE
+                && ids
+                    .iter()
+                    .all(|id| *id == 0 || atlases.values().any(|a| a.id == *id))
+        });
+    }
+    /// The atlas of `path`: uploads the decode when it differs from the uploaded one.
     /// `frame_images` (a strict capture's revalidated decodes) come first. Otherwise an atlas
     /// not uploaded yet is requested from `load`, and an uploaded one is only compared with the
     /// shared image cache (hot reload publishes there): an eviction keeps it without decoding
@@ -499,6 +615,10 @@ impl LightmapAtlases {
     ) -> AtlasBind {
         use crate::ibl::AtlasLoad;
         use axiom_core::lightmap::MAX_LIGHTMAP_SIDE;
+        // Many meshes share an atlas: it is looked at once per `prepare`.
+        if let Some(atlas) = self.atlases.get(path).filter(|a| a.used == self.epoch) {
+            return AtlasBind::Bound(atlas.id);
+        }
         // Taken before the lookup: a publish racing it stays newer than the recorded token.
         let token = crate::ibl::publish_token();
         let cached = match frame_images.get(path) {
@@ -554,12 +674,13 @@ impl LightmapAtlases {
                 }
                 let view =
                     upload_lightmap(device, queue, image.width, image.height, &image.rgba16f);
-                let bind = lightmap_bind(device, &self.layout, &view, &self.sampler);
+                self.last_id += 1;
                 self.atlases.insert(
                     path.to_string(),
                     LightmapAtlas {
                         source,
-                        bind,
+                        id: self.last_id,
+                        view,
                         used: self.epoch,
                         token,
                         wanted: self.epoch,
@@ -571,7 +692,7 @@ impl LightmapAtlases {
             return AtlasBind::Pending;
         };
         atlas.used = self.epoch;
-        AtlasBind::Bound(atlas.bind.clone())
+        AtlasBind::Bound(atlas.id)
     }
 }
 fn upload_lightmap(
@@ -619,21 +740,20 @@ fn lightmap_texture(width: u32, height: u32) -> wgpu::TextureDescriptor<'static>
 fn lightmap_bind(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
+    [a, b, c, d]: [&wgpu::TextureView; MAX_LIGHTMAP_LAYERS],
 ) -> wgpu::BindGroup {
+    let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+    let atlas = |binding, view| entry(binding, wgpu::BindingResource::TextureView(view));
     device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("lightmap atlas"),
+        label: Some("lightmap atlases"),
         layout,
         entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
+            entry(0, wgpu::BindingResource::Sampler(sampler)),
+            atlas(1, a),
+            atlas(2, b),
+            atlas(3, c),
+            atlas(4, d),
         ],
     })
 }
@@ -652,7 +772,7 @@ struct ActiveMesh {
     model: glam::Mat4,
     /// The box around its vertices in model space.
     bounds: (glam::Vec3, glam::Vec3),
-    /// The bound `render.lightmap` atlas (else the black default group).
+    /// The bound `render.lightmap` atlases (else the black default group).
     lightmap: Option<wgpu::BindGroup>,
     /// `MeshFrame::pass_bounds`, and by it: whether the cameras and the frame's shadow maps
     /// need the mesh. Probe captures draw it anyway.
@@ -1047,11 +1167,11 @@ impl MeshRenderer {
             .iter()
             .zip(&lm.stats.unused)
             .filter(|(_, (count, ..))| *count > 0)
-            .map(|(reason, (count, example, lightmap))| {
-                let mut entry = serde_json::json!({"entities":count,"example":example});
-                if let Some(lightmap) = lightmap {
-                    entry["map"] = lightmap.map.clone().into();
-                    if let Some(error) = failures.get(&lightmap.path) {
+            .map(|(reason, unused)| {
+                let mut entry = serde_json::json!({"entities":unused.0,"example":unused.1});
+                if let Some(layer) = unused_layer(unused) {
+                    entry["map"] = layer.map.clone().into();
+                    if let Some(error) = failures.get(&layer.path) {
                         entry["error"] = error.clone().into();
                     }
                 }
@@ -1083,8 +1203,8 @@ impl MeshRenderer {
         self.lightmaps.atlases.get(path).map(|atlas| atlas.source)
     }
     /// An entity of the last `prepare` whose atlas failed, was over budget or was still
-    /// loading: `(reason, entity ID, lightmap)`.
-    pub fn lightmap_unready(&self) -> Option<(&'static str, &str, &crate::lightmap::MeshLightmap)> {
+    /// loading: `(reason, entity ID, layer)`.
+    pub fn lightmap_unready(&self) -> Option<(&'static str, &str, &LightmapLayer)> {
         self.lightmaps.stats.unready()
     }
     fn lightmap_group<'a>(&'a self, active: &'a ActiveMesh) -> &'a wgpu::BindGroup {
@@ -1097,14 +1217,17 @@ impl MeshRenderer {
             _ => (&self.pipelines, &self.outline_pipeline),
         }
     }
-    /// `authored_lighting`: the world authors lighting, the only look that samples lightmaps.
+    /// `weights`: those of `render.lightmaps`. `authored_lighting`: the world authors lighting, the
+    /// only look that samples lightmaps.
     /// `frame_images`: atlas decodes this frame must use (a strict capture's revalidated
     /// images); `load_atlas` decodes an atlas that is not uploaded (`IblGpu::request_atlas`).
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frames: &[MeshFrame],
+        weights: &[LightmapWeight],
         authored_lighting: bool,
         frame_images: &BTreeMap<String, Arc<crate::ibl::EquirectImage>>,
         load_atlas: &mut dyn FnMut(&str) -> crate::ibl::AtlasLoad,
@@ -1133,8 +1256,11 @@ impl MeshRenderer {
                 let Some(lm) = frame.lightmap.as_deref() else {
                     continue;
                 };
-                if samples_lightmap(frame) {
-                    if let Some(atlas) = self.lightmaps.atlases.get_mut(&lm.path) {
+                if !samples_lightmap(frame) {
+                    continue;
+                }
+                for layer in lm.layers.iter().filter(|l| l.wanted(weights)) {
+                    if let Some(atlas) = self.lightmaps.atlases.get_mut(&layer.path) {
                         atlas.wanted = epoch;
                     }
                 }
@@ -1331,17 +1457,17 @@ impl MeshRenderer {
                 }
                 mesh.uploaded = Some(frame.vertices.clone());
             }
-            let mut unused = [false; LIGHTMAP_UNUSED.len()];
+            let mut unused: UnusedLayers = Default::default();
             // Custom surface materials and the legacy look never sample the atlas group; an
             // atlas is bound only for a drawn primitive that samples it.
-            let lightmap_bind = match frame.lightmap.as_deref() {
+            let baked = match frame.lightmap.as_deref() {
                 None => None,
                 Some(_) if frame.material.is_some() && frame.material_slots.is_none() => {
-                    unused[CUSTOM_MATERIAL] = true;
+                    unused[CUSTOM_MATERIAL] = Some(0);
                     None
                 }
                 Some(_) if !authored_lighting => {
-                    unused[LEGACY_LOOK] = true;
+                    unused[LEGACY_LOOK] = Some(0);
                     None
                 }
                 Some(lm) => {
@@ -1351,40 +1477,33 @@ impl MeshRenderer {
                             continue;
                         }
                         if frame.material_for(i).is_some() {
-                            unused[CUSTOM_MATERIAL] = true;
+                            unused[CUSTOM_MATERIAL] = Some(0);
                             continue;
                         }
                         match lightmap_skip(&m.pbr, toon_bands(frame, i)) {
-                            Some(reason) => unused[reason] = true,
+                            Some(reason) => unused[reason] = Some(0),
                             None => eligible = true,
                         }
                     }
                     if !eligible {
                         None
                     } else {
-                        match self
-                            .lightmaps
-                            .bind(device, queue, &lm.path, frame_images, load_atlas)
-                        {
-                            AtlasBind::Bound(bind) => Some(bind),
-                            AtlasBind::Pending => {
-                                unused[PENDING] = true;
-                                None
-                            }
-                            AtlasBind::Failed => {
-                                unused[FAILED] = true;
-                                None
-                            }
-                            AtlasBind::OverBudget => {
-                                unused[OVER_BUDGET] = true;
-                                None
-                            }
-                        }
+                        self.lightmaps.bind_layers(
+                            device,
+                            queue,
+                            lm,
+                            weights,
+                            frame_images,
+                            load_atlas,
+                            &mut unused,
+                        )
                     }
                 }
             };
-            let (lightmap, lightmap_params) =
-                crate::lightmap::draw_fields(frame.lightmap.as_deref(), lightmap_bind.is_some());
+            let (lightmap_bind, layers) = match baked {
+                Some((bind, layers)) => (Some(bind), layers),
+                None => (None, DrawLayers::NONE),
+            };
             let mut sampled = false;
             let first = draw_index;
             let normal = frame.model.inverse().transpose();
@@ -1436,7 +1555,7 @@ impl MeshRenderer {
                     && frame.material_for(i).is_none()
                     && lightmap_skip(pbr, style.toon[0]).is_none();
                 sampled |= samples;
-                let lightmap_params = if samples { lightmap_params } else { [0.0; 4] };
+                let layers = if samples { layers } else { DrawLayers::NONE };
                 let es = pbr.emissive_strength;
                 let uv4 = |u: &axiom_animation::UvTransform| {
                     [u.offset[0], u.offset[1], u.scale[0], u.scale[1]]
@@ -1494,10 +1613,10 @@ impl MeshRenderer {
                         pbr.uv_emissive.rotation,
                         uv1_mask as f32,
                         f32::from(pbr.emissive_texture.is_some()),
-                        0.0,
+                        layers.baked,
                     ],
-                    lightmap,
-                    lightmap_params,
+                    lightmap: layers.scale_offset,
+                    lightmap_amount: layers.amount,
                 };
                 uniforms.resize((draw_index + 1) * DRAW_STRIDE, 0);
                 let bytes = bytemuck::bytes_of(&draw);
@@ -1535,21 +1654,7 @@ impl MeshRenderer {
         if self.meshes.len() < before {
             self.textures.prune();
         }
-        let epoch = self.lightmaps.epoch;
-        let atlases = &mut self.lightmaps.atlases;
-        atlases.retain(|_, a| epoch.wrapping_sub(a.used) < LIGHTMAP_GRACE);
-        // Atlases replaced by edits within the grace period: keep the most recently used.
-        while atlases.len() > axiom_core::lightmap::MAX_LIGHTMAPS {
-            let Some(oldest) = atlases
-                .iter()
-                .filter(|(_, a)| a.used != epoch)
-                .max_by_key(|(_, a)| epoch.wrapping_sub(a.used))
-                .map(|(path, _)| path.clone())
-            else {
-                break;
-            };
-            atlases.remove(&oldest);
-        }
+        self.lightmaps.prune();
         self.active = active;
         Ok(())
     }
@@ -1998,32 +2103,157 @@ mod tests {
         assert!((at(Vec3::Y, turned) - 16.0).abs() < 1e-3);
     }
 
+    fn lightmap(maps: &[&str]) -> Arc<crate::lightmap::MeshLightmap> {
+        let layer = |map: &&str| LightmapLayer {
+            map: map.to_string(),
+            path: format!("D:/nowhere/{map}.hdr"),
+            scale_offset: [1.0, 1.0, 0.0, 0.0],
+            intensity: 1.0,
+            weight: None,
+        };
+        Arc::new(crate::lightmap::MeshLightmap {
+            layers: maps.iter().map(layer).collect(),
+            ambient: None,
+        })
+    }
+
+    /// Layers with a weight of 0 take no memory, one that is not there yet only misses its own
+    /// light, and what is no longer used goes.
+    #[test]
+    fn the_layers_that_show_are_on_the_gpu() {
+        use crate::ibl::{AtlasLoad, EquirectImage};
+        let Some((device, queue)) = crate::mesh_textures::tests::device() else {
+            return;
+        };
+        let mut atlases = LightmapAtlases::new(&device);
+        let mut lightmap = Arc::unwrap_or_clone(lightmap(&["layers_sky", "layers_lamp"]));
+        lightmap.layers[1].weight = Some(0);
+        lightmap.layers[1].intensity = 2.0;
+        lightmap.ambient = Some(1);
+        let image = |bytes_hash| {
+            Arc::new(EquirectImage {
+                width: 1,
+                height: 1,
+                rgba16f: vec![0; 4],
+                file_sig: 0,
+                bytes_hash,
+            })
+        };
+        let path = |i: usize| lightmap.layers[i].path.clone();
+        let mut images = BTreeMap::from([(path(0), image(1)), (path(1), image(2))]);
+        let bind = |atlases: &mut LightmapAtlases,
+                    images: &BTreeMap<String, Arc<EquirectImage>>,
+                    lamp: f32,
+                    keep: bool| {
+            atlases.epoch += 1;
+            let weight = |value, keep| LightmapWeight {
+                value,
+                settled: value,
+                changes: 0,
+                keep,
+            };
+            let weights = [weight(lamp, keep), weight(0.25, false)];
+            let mut unused: UnusedLayers = Default::default();
+            let mut load = |_: &str| AtlasLoad::Pending;
+            let draw = atlases
+                .bind_layers(
+                    &device,
+                    &queue,
+                    &lightmap,
+                    &weights,
+                    images,
+                    &mut load,
+                    &mut unused,
+                )
+                .map(|(_, draw)| draw);
+            atlases.prune();
+            (draw, unused[PENDING])
+        };
+        let (draw, pending) = bind(&mut atlases, &images, 0.0, false);
+        let draw = draw.unwrap();
+        assert_eq!((draw.amount, draw.baked), ([1.0, 0.0, 0.0, 0.0], 1.25));
+        assert_eq!((atlases.atlases.len(), pending), (1, None));
+        let (draw, _) = bind(&mut atlases, &images, 0.5, false);
+        assert_eq!(draw.unwrap().amount, [1.0, 1.0, 0.0, 0.0]);
+        assert_eq!((atlases.atlases.len(), atlases.groups.len()), (2, 2));
+        bind(&mut atlases, &images, 0.75, false);
+        assert_eq!(
+            atlases.groups.len(),
+            2,
+            "the weight is not part of the group"
+        );
+
+        // A new decode of the sky: the groups with the old texture are gone.
+        images.insert(path(0), image(3));
+        bind(&mut atlases, &images, 0.5, false);
+        assert_eq!((atlases.atlases.len(), atlases.groups.len()), (2, 1));
+
+        // Off for as long as unused atlases stay, then the lamp is released, unless it is kept.
+        atlases.epoch += LIGHTMAP_GRACE;
+        bind(&mut atlases, &images, 0.0, false);
+        assert_eq!((atlases.atlases.len(), atlases.groups.len()), (1, 1));
+        let lamp = images.remove(&path(1)).unwrap();
+        let (draw, pending) = bind(&mut atlases, &images, 0.0, true);
+        assert!(draw.is_some() && pending.is_none(), "nothing waits for it");
+        let (draw, pending) = bind(&mut atlases, &images, 1.0, true);
+        assert_eq!(draw.unwrap().amount, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(pending, Some(1));
+        images.insert(path(1), lamp);
+        let (draw, _) = bind(&mut atlases, &images, 0.0, true);
+        assert_eq!(draw.unwrap().amount, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(atlases.atlases.len(), 2, "kept at 0");
+
+        // While nothing that should show is there, the ambient light stays.
+        let mut empty = LightmapAtlases::new(&device);
+        let (draw, pending) = bind(&mut empty, &BTreeMap::new(), 1.0, false);
+        assert_eq!((draw, pending), (None, Some(0)));
+        // But not in a dark room whose lamp has just been switched on, unless it cannot be read.
+        lightmap.layers.remove(0);
+        lightmap.ambient = None;
+        let switched_on = |settled, changes, load: fn() -> AtlasLoad| {
+            let mut empty = LightmapAtlases::new(&device);
+            let weights = [LightmapWeight {
+                value: 0.5,
+                settled,
+                changes,
+                keep: false,
+            }];
+            let mut load = |_: &str| load();
+            let mut unused: UnusedLayers = Default::default();
+            let images = BTreeMap::new();
+            let baked = empty.bind_layers(
+                &device,
+                &queue,
+                &lightmap,
+                &weights,
+                &images,
+                &mut load,
+                &mut unused,
+            );
+            baked.map(|(_, draw)| (draw.amount, draw.baked))
+        };
+        let dark = Some(([0.0; 4], 1.0));
+        assert_eq!(switched_on(0.0, 0, || AtlasLoad::Pending), dark);
+        assert_eq!(switched_on(0.5, 1, || AtlasLoad::Pending), dark);
+        assert_eq!(switched_on(0.5, 0, || AtlasLoad::Pending), None);
+        assert_eq!(switched_on(0.5, 1, || AtlasLoad::Failed), None);
+    }
+
     /// Unused-lightmap counts are per entity and reason, keep the first example of a
     /// `prepare` and reset (reusing the example buffer) on the next one.
     #[test]
     fn lightmap_stats_count_entities_per_reason() {
         let mut stats = LightmapStats::default();
-        let mut hits = [false; LIGHTMAP_UNUSED.len()];
-        hits[MISSING_UV1] = true;
-        hits[TOON] = true;
-        let lightmap = |map: &str| {
-            Arc::new(crate::lightmap::MeshLightmap {
-                map: map.into(),
-                path: format!("D:/nowhere/{map}.hdr"),
-                scale_offset: [1.0, 1.0, 0.0, 0.0],
-                intensity: 1.0,
-            })
-        };
-        let (a, b) = (lightmap("a"), lightmap("b"));
+        let mut hits: UnusedLayers = Default::default();
+        hits[MISSING_UV1] = Some(1);
+        hits[TOON] = Some(0);
+        let (a, b) = (lightmap(&["other", "a"]), lightmap(&["b"]));
         stats.count(hits, "panel/a", Some(&a));
         stats.count(hits, "panel/b", Some(&b));
-        stats.count([false; LIGHTMAP_UNUSED.len()], "floor", None);
-        let (count, example, example_lightmap) = &stats.unused[MISSING_UV1];
-        assert_eq!((*count, example.as_str()), (2, "panel/a"));
-        assert_eq!(
-            example_lightmap.as_deref().map(|l| l.map.as_str()),
-            Some("a")
-        );
+        stats.count(Default::default(), "floor", None);
+        let unused = &stats.unused[MISSING_UV1];
+        assert_eq!((unused.0, unused.1.as_str()), (2, "panel/a"));
+        assert_eq!(unused_layer(unused).map(|l| l.map.as_str()), Some("a"));
         assert_eq!(stats.unused[TOON].0, 2);
         assert_eq!(stats.unused[PENDING].0, 0);
         stats.reset();
@@ -2031,8 +2261,8 @@ mod tests {
             .unused
             .iter()
             .all(|(count, _, lightmap)| *count == 0 && lightmap.is_none()));
-        let mut hits = [false; LIGHTMAP_UNUSED.len()];
-        hits[MISSING_UV1] = true;
+        let mut hits: UnusedLayers = Default::default();
+        hits[MISSING_UV1] = Some(0);
         stats.count(hits, "x", Some(&b));
         assert_eq!(stats.unused[MISSING_UV1].0, 1);
         assert_eq!(stats.unused[MISSING_UV1].1, "x");
@@ -2045,17 +2275,10 @@ mod tests {
     /// still loading; skipped looks (toon, missing UV1, ...) are never unready.
     #[test]
     fn lightmap_unready_prefers_failed_then_over_budget_then_pending() {
-        let lightmap = |map: &str| {
-            Arc::new(crate::lightmap::MeshLightmap {
-                map: map.into(),
-                path: format!("D:/nowhere/{map}.hdr"),
-                scale_offset: [1.0, 1.0, 0.0, 0.0],
-                intensity: 1.0,
-            })
-        };
+        let lightmap = |map: &str| lightmap(&[map]);
         let hit = |reason: usize| {
-            let mut hits = [false; LIGHTMAP_UNUSED.len()];
-            hits[reason] = true;
+            let mut hits: UnusedLayers = Default::default();
+            hits[reason] = Some(0);
             hits
         };
         let mut stats = LightmapStats::default();
@@ -2146,6 +2369,7 @@ mod tests {
                     &device,
                     &queue,
                     &frames,
+                    &[],
                     true,
                     &BTreeMap::new(),
                     &mut no_atlas,

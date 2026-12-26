@@ -1,6 +1,6 @@
 # 烘焙光照貼圖:UV1 Baked Indirect(`render.lightmaps` + `render.lightmap`)
 
-工作線 E3(計畫:`docs/plan-engine-gaps-e3.zh-TW.md`)。對應 Unity 的 **Baked Lightmaps、Mixed lights 的 Baked Indirect 模式**:引擎外烘好的間接光圖集取代內建 lit shader 的環境光 / IBL 漫射;直接光、點光 / 聚光、高光與自發光照樣即時計算。AI 代理從 `discover lightmaps` 取得同一份流程,`discover unity_mapping` 有對照列。
+工作線 E3(計畫:`docs/plan-engine-gaps-e3.zh-TW.md`)。對應 Unity 的 **Baked Lightmaps、Mixed lights 的 Baked Indirect 模式**:引擎外烘好的間接光圖集取代內建 lit shader 的環境光 / IBL 漫射;直接光、點光 / 聚光、高光與自發光照樣即時計算。會改變的光(電燈、時段)用下面的「分層與權重」。AI 代理從 `discover lightmaps` 取得同一份流程,`discover unity_mapping` 有對照列。
 
 引擎**不會**自己烘焙(沒有 path tracer、沒有 UV 展開)。圖集在 Blender 或其他工具烘好,以內容套件宣告。
 
@@ -20,12 +20,49 @@
 
 | 欄位 | 說明 |
 |---|---|
-| `render.lightmaps.maps.ID.path` | 套件相對路徑,`.hdr`(Radiance RGBE,線性,建議)或 `.png`(8-bit,當作 sRGB 解碼成線性)。最多 8 張 |
+| `render.lightmaps.maps.ID.path` | 套件相對路徑,`.hdr`(Radiance RGBE,線性,建議)或 `.png`(8-bit,當作 sRGB 解碼成線性)。最多 32 張 |
+| `render.lightmaps.weights.NAME` | `{value, keep}`:具名權重的起始值(0..16,預設 1)與是否在 0 時仍留在顯存(預設否)。最多 256 個。見「分層與權重」 |
 | `render.lightmap.map` | 上面的 ID;不存在 = `unknown_lightmap` |
 | `render.lightmap.scale_offset` | `[scale_u, scale_v, offset_u, offset_v]`,預設 `[1,1,0,0]`:圖集 uv = `TEXCOORD_1 * scale + offset`,UV 用 glTF 慣例(v 向下,原點在圖的左上)。意義同 Unity `lightmapScaleOffset`,但 Unity 是 v 向上:從 Unity 搬過來時 scale 與 offset_u 照抄,`offset_v = 1 - scale_v - unity_offset_v`(例:Unity `[1,0.5,0,0.5]` 上半 → `[1,0.5,0,0]`) |
 | `render.lightmap.intensity` | 0..16,預設 1。0 = 沒有間接光(要回到環境光請移除元件) |
+| `render.lightmap.weight` | 縮放這張圖的權重名;省略 = 固定 1 |
+| `render.lightmap.layers` | 最多再加 3 層 `{map, scale_offset, intensity, weight}`,光相加 |
+| `render.lightmap.ambient` | 權重名:保留多少環境光 / IBL 漫射;省略 = 0 |
 
 元件只能放在 `render.static_mesh`(glTF,需要 `TEXCOORD_1`)或 `render.geometry`(程序幾何,UV1 = 表面展開;通常與 UV0 相同,但 `barycentric_uv: true` 時 UV0 改成每個三角形的重心座標,UV1 仍是表面展開)上;方塊 `render.mesh` 與骨架網格沒有烘焙光照,會被拒絕(`lightmap_owner`)。prefab 提供的網格也算。
+
+## 分層與權重:會開關、會變化的光
+
+光可以相加,所以**每一組一起變化的光烘一張圖**,不要替每種組合各烘一張:天空、走廊燈、房間燈三張圖,就涵蓋「走廊開或關 × 房間開或關」四種畫面。
+
+畫面上的間接光 = Σ 圖 × `intensity` × 權重 + 環境光 × `ambient` 的權重。
+
+```json
+"render.lightmaps": {
+  "maps": {"sky": {"path": "lightmaps/sky.hdr"}, "room": {"path": "lightmaps/room.hdr"}},
+  "weights": {"room_lamp": {"value": 0, "keep": true}}
+}
+"render.lightmap": {"map": "sky", "layers": [{"map": "room", "weight": "room_lamp"}]}
+```
+
+執行中用動作切換(玩法規則、`runtime.bindings`、協定、外掛的 `queue_call` 都可以):
+
+```json
+{"kind": "call", "capability": "render", "action": "lightmap_weights",
+ "args": {"weights": {"room_lamp": 1}, "duration": 0.5}}
+```
+
+- 每個權重從**目前的值**線性走到新值,`duration` 0..60 秒,預設 0(立刻)。淡化中途再送一次,就從當下的值轉向。
+- `{"clear": true}` 讓遊戲改過的權重回到 `render.lightmaps` 寫的值,可以和 `weights`、`duration` 一起用。
+- **時段**:日景與夜景各一張,權重一個往 1、一個往 0。白天只靠環境光、晚上才有燈光圖時,用 `ambient` 的權重把環境光淡出。
+- 同一張圖可以用不同 `scale_offset` 放好幾層的內容;不過圖是整張載入的,會各自開關的層分成不同的圖才省得到顯存。
+- **顯存**:權重 0 而且沒有 `keep` 的圖不載入;約 600 幀沒用到就釋放。第一次打開時圖在背景解碼,那一層會晚幾幀出現,其他層不受影響,暗房間也不會先閃一下環境光。開燈要立刻有反應就用 `keep`。
+- **預算**算的是同時需要的圖。動作要求的組合(淡化時含淡出中的)放不下時回 `lightmap_budget`,什麼都不改;先把別的關掉,再送一個動作。
+- 權重是模擬狀態:隨固定步前進、存進檢查點、重播結果相同;編輯內容熱重載後,遊戲改過的值保留。
+- `on_change` 反射探針在淡化**結束後**重拍一次,不是每一幀。
+- 每個像素多一次取樣是一層的成本;權重 0 的層不取樣。
+
+外掛可以在 `extract` 直接改 `RenderFrame::lightmaps.weights`(依名稱排序)或 `MeshFrame::lightmap` 的 `layers`。
 
 ## 代理流程(已實測)
 
@@ -111,7 +148,7 @@
 
 ## 共用圖集與 `scale_offset`
 
-`content/lightmap-lab` 示範兩塊地板與兩片 GLB 面板共用一張 `room.hdr`:左半 `[0.5,1,0,0]`、右半 `[0.5,1,0.5,0]`,另有一塊不掛元件的對照地板。
+`content/lightmap-lab` 示範兩塊地板與兩片 GLB 面板共用一張 `room.hdr`:左半 `[0.5,1,0,0]`、右半 `[0.5,1,0.5,0]`,另有一塊不掛元件的對照地板。它也有 `night` 與 `lamp` 兩層,權重 `day` / `night` / `lamp` / `ambient`,起始畫面只有 `day`。
 
 ## 觀察:`metrics.lightmaps`
 
@@ -121,6 +158,8 @@
 "lightmaps": {"atlases":1,"texels":65536,"gpu_bytes":524288,"budget_texels":8388608,
               "bound_entities":4,"unused":{}}
 ```
+
+`metrics.lightmap_weights` 列出每個權重目前的值,淡化中的是 `{value, to}`:`{"day": 1, "lamp": {"value": 0.4, "to": 1}}`。
 
 `unused` 以原因分組:`{entities, example, map, error?}`。
 
@@ -137,12 +176,13 @@
 
 ## 預算與錯誤
 
-- 最多 8 張圖;每邊 ≤ 2048;不同的圖集合計 ≤ 8M texels(同一個檔案只算一次);每個檔案 ≤ 32 MiB(套件解析時檢查,和天空圖相同)。在改到 `render.lightmaps` 的寫入時讀檔頭檢查(`lightmap_budget`;檔頭讀不出尺寸也是這個錯誤碼),不在每幀檢查。
+- 最多 32 張圖;每邊 ≤ 2048;同時需要的不同圖集合計 ≤ 8M texels(同一個檔案只算一次;只被權重 0 且沒有 `keep` 的層用到的不算,沒有任何物件用到的照算);每個檔案 ≤ 32 MiB(套件解析時檢查,和天空圖相同)。在改到 `render.lightmaps` 或需要更多圖的寫入時,以及 `render.lightmap_weights` 需要更多圖時,讀檔頭檢查(`lightmap_budget`;檔頭讀不出尺寸也是這個錯誤碼),不在每幀檢查。
 - GPU 端每張圖以 `Rgba16Float` 上傳(`gpu_bytes` = texels × 8)。
 
 | 錯誤碼 | 何時 |
 |---|---|
 | `unknown_lightmap` | `render.lightmap/map` 指向不存在的圖 |
+| `unknown_lightmap_weight` | `weight`、`ambient` 或動作的 `weights` 指向不存在的權重 |
 | `lightmap_owner` | 元件放在沒有 `render.static_mesh` / `render.geometry` 的物件上 |
 | `lightmap_budget` | 圖太大、合計超出預算,或檔頭讀不出尺寸 |
 | `unverified_env_path` | 圖集路徑不是套件宣告的 |

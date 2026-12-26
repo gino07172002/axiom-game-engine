@@ -4,9 +4,10 @@
 // decal opacity), face = (face direction xyz in world; decal mode: 0 none, 1 alpha,
 // 2 multiply, 3 add, + 4 projected), decal_u/v/w = rows giving (image u, image v, box depth)
 // from (uv, 0, 1) or (world, 1), colors = RGBA8 shadow, rim (a = strength), skin tint, outline.
-// lightmap = atlas scale_offset of TEXCOORD_1 (uv1 * xy + zw); lightmap_params = (1 = atlas bound,
-// intensity, 0, 0).
-struct Draw { model:mat4x4<f32>, normal:mat4x4<f32>, color:vec4<f32>, params:vec4<f32>, toon:vec4<f32>, style:vec4<f32>, face:vec4<f32>, decal_u:vec4<f32>, decal_v:vec4<f32>, decal_w:vec4<f32>, colors:vec4<u32>, emissive:vec4<f32>, pbr:vec4<f32>, pbr_flags:vec4<f32>, uv_base:vec4<f32>, uv_normal:vec4<f32>, uv_mr:vec4<f32>, uv_ao:vec4<f32>, uv_emissive:vec4<f32>, uv_rot0:vec4<f32>, uv_rot1:vec4<f32>, lightmap:vec4<f32>, lightmap_params:vec4<f32> }
+// lightmap = scale_offset of TEXCOORD_1 (uv1 * xy + zw) in the atlas of each layer;
+// lightmap_amount = its weight times intensity (0 = not sampled); uv_rot1.w = 0: no lightmap, else
+// 1 + the share of the ambient / IBL diffuse light that is added.
+struct Draw { model:mat4x4<f32>, normal:mat4x4<f32>, color:vec4<f32>, params:vec4<f32>, toon:vec4<f32>, style:vec4<f32>, face:vec4<f32>, decal_u:vec4<f32>, decal_v:vec4<f32>, decal_w:vec4<f32>, colors:vec4<u32>, emissive:vec4<f32>, pbr:vec4<f32>, pbr_flags:vec4<f32>, uv_base:vec4<f32>, uv_normal:vec4<f32>, uv_mr:vec4<f32>, uv_ao:vec4<f32>, uv_emissive:vec4<f32>, uv_rot0:vec4<f32>, uv_rot1:vec4<f32>, lightmap:array<vec4<f32>,4>, lightmap_amount:vec4<f32> }
 @group(1) @binding(0) var<uniform> d:Draw;
 @group(1) @binding(1) var base:texture_2d<f32>;
 @group(1) @binding(2) var base_sampler:sampler;
@@ -268,18 +269,21 @@ fn pbr_ggx(n:vec3<f32>,v:vec3<f32>,l:vec3<f32>,f0:vec3<f32>,roughness:f32)->vec3
   }
   let diffuse=select(color.rgb,color.rgb*(1.0-metallic),use_pbr);
   let has_ibl=debug_mode<0.5 && axiom_ibl_has_influence(v.world);
-  // Baked Indirect: a bound lightmap replaces the ambient / IBL diffuse light.
-  let baked=debug_mode<0.5 && d.lightmap_params.x>0.5;
+  // Baked Indirect: a bound lightmap replaces the ambient / IBL diffuse light, or all but a share.
+  var kept=1.0;
   var lightmap=vec3<f32>(0.0);
-  if baked {lightmap=axiom_lightmap(v.uv1*d.lightmap.xy+d.lightmap.zw)*d.lightmap_params.y;}
+  if debug_mode<0.5 && d.uv_rot1.w>0.5 {
+   kept=d.uv_rot1.w-1.0;
+   lightmap=axiom_lightmap(v.uv1,d.lightmap,d.lightmap_amount);
+  }
   var lit:vec3<f32>;
   if has_ibl {
    let ibl_out=axiom_ibl(v.world,n,view,color.rgb,metallic,raw_smoothness,ao,use_pbr);
-   let indirect=select(ibl_out.diffuse,diffuse*lightmap*ao,baked);
+   let indirect=ibl_out.diffuse*kept+diffuse*lightmap*ao;
    lit=indirect+diffuse*(direct+axiom_lighting(v.world,n))+spec+ibl_out.specular+emissive;
   } else {
    let reflection=select(vec3<f32>(0.0),axiom_reflection(color.rgb,n,view,metallic,raw_smoothness)*ao,use_pbr);
-   let ambient=select(axiom_ambient(n),lightmap,baked);
+   let ambient=axiom_ambient(n)*kept+lightmap;
    lit=diffuse*(ambient*ao+direct+axiom_lighting(v.world,n))+spec+reflection+emissive;
   }
   lit=axiom_fog(lit,v.world);

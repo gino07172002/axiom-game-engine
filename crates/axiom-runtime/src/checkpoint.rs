@@ -68,6 +68,9 @@ pub struct Checkpoint {
     pub(crate) dispatch: Option<DispatchState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) events: Option<crate::events::SavedEvents>,
+    /// The weights of `render.lightmaps` that `render.lightmap_weights` changed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lightmap_weights: BTreeMap<String, crate::lightmap::SavedWeight>,
 }
 /// Saved state of one runtime extension (engine separation M4, SAVE-01).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -205,6 +208,7 @@ impl WorldRuntime {
                 bound_seq: self.bound_seq,
             }),
             events: Some(self.state.events.save()),
+            lightmap_weights: self.lightmaps.save(),
         })
     }
     pub fn restore_checkpoint(&mut self, c: &Checkpoint) -> Result<()> {
@@ -302,6 +306,7 @@ impl WorldRuntime {
         if let Some(rng) = c.rng {
             next.state.rng = rng;
         }
+        next.lightmaps.restore(&c.lightmap_weights)?;
         for (id, &bits) in &c.control_suppressed {
             next.state
                 .set_control_suppressed(id, ControlFlags::from_bits(bits)?, true)?;

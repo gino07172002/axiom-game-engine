@@ -1281,21 +1281,31 @@ pub fn frame_world_signature(frame: &RenderFrame) -> FrameWorldSig {
     frame_world_signature_with_shadow(frame, 2048)
 }
 
-/// A mesh's `render.lightmap` placement, so `OnChange` scene probes re-bake after lightmap
-/// edits. (Not the atlas decode: evicting it from the shared image cache must not re-bake
-/// while the renderer keeps sampling the uploaded atlas, whose content
+/// A mesh's `render.lightmap` placement and its weights as they were before a fade that is under
+/// way, so `OnChange` scene probes re-bake after lightmap edits and once after a fade. (Not the
+/// atlas decode: evicting it from the shared image cache must not re-bake while the renderer keeps sampling the uploaded atlas, whose content
 /// [`IblPlan::build_with_atlases`] folds in.)
-fn hash_mesh_lightmap(lightmap: Option<&crate::lightmap::MeshLightmap>, h: &mut impl Hasher) {
+fn hash_mesh_lightmap(
+    lightmap: Option<&crate::lightmap::MeshLightmap>,
+    weights: &[crate::lightmap::LightmapWeight],
+    h: &mut impl Hasher,
+) {
     let Some(lm) = lightmap else {
         0u8.hash(h);
         return;
     };
     1u8.hash(h);
-    lm.path.hash(h);
-    for v in lm.scale_offset {
-        v.to_bits().hash(h);
+    for layer in &lm.layers {
+        layer.path.hash(h);
+        for v in layer.scale_offset {
+            v.to_bits().hash(h);
+        }
+        layer.intensity.to_bits().hash(h);
+        let amount = layer.amount(weights);
+        (amount.settled.to_bits(), amount.changes).hash(h);
     }
-    lm.intensity.to_bits().hash(h);
+    let ambient = lm.ambient.and_then(|i| weights.get(i));
+    ambient.map(|w| (w.settled.to_bits(), w.changes)).hash(h);
 }
 
 pub(crate) fn hash_scene_light(l: &crate::presentation::SceneLight, h: &mut impl Hasher) {
@@ -1337,7 +1347,11 @@ pub(crate) fn hash_scene_light(l: &crate::presentation::SceneLight, h: &mut impl
 
 /// Everything of a mesh that a capture can show, except its custom material's time and its
 /// atlas's content ([`crate::probe_reach`] adds those).
-pub(crate) fn hash_mesh(m: &crate::presentation::MeshFrame, h: &mut impl Hasher) {
+pub(crate) fn hash_mesh(
+    m: &crate::presentation::MeshFrame,
+    weights: &[crate::lightmap::LightmapWeight],
+    h: &mut impl Hasher,
+) {
     m.id.hash(h);
     m.asset.key.hash(h);
     m.asset.indices.len().hash(h);
@@ -1399,7 +1413,7 @@ pub(crate) fn hash_mesh(m: &crate::presentation::MeshFrame, h: &mut impl Hasher)
         0u8.hash(h);
     }
     m.cast_shadow.hash(h);
-    hash_mesh_lightmap(m.lightmap.as_deref(), h);
+    hash_mesh_lightmap(m.lightmap.as_deref(), weights, h);
     if let Some(st) = &m.style {
         1u8.hash(h);
         st.primitives.len().hash(h);
@@ -1909,7 +1923,7 @@ impl IblGpu {
 
     /// [`Self::reset_if_active`] for a frame whose lightmap atlases this loader decodes
     /// ([`Self::request_atlas`]): the pending decodes and recorded failures of the atlas paths
-    /// in `atlases` (`RenderFrame::lightmap_ptrs`) stay.
+    /// in `atlases` (`FrameLightmaps::ptrs`) stay.
     pub fn reset_keeping_images(
         &mut self,
         queue: &wgpu::Queue,
@@ -3112,13 +3126,19 @@ impl IblGpu {
     /// Returns `Ok(path -> file_sig)` on success (clearing any recovered failures so
     /// `IblPlan::build_filtered` includes the recovered probe in this frame's bake), or
     /// `Err((path, reason))` on any unavailable/corrupt image. The decodes of declared lightmap
-    /// atlases (`frame.lightmap_ptrs`, within the atlas budget) are kept so the frame's atlases
+    /// atlases (`frame.lightmaps`, within the atlas budget) are kept so the frame's atlases
     /// do not depend on them staying in the shared image cache; other decodes are dropped.
+    /// Atlases that no layer shows with the frame's weights are left alone: there may be many
+    /// times the budget of them.
     pub fn revalidate_headless_declared_images(
         &mut self,
         frame: &RenderFrame,
     ) -> std::result::Result<HeadlessImages, (String, String)> {
-        let mut all_paths: BTreeSet<String> = frame.declared_env_images.iter().cloned().collect();
+        let unwanted = frame.lightmaps.unwanted(&frame.meshes);
+        let mut all_paths: BTreeSet<String> = (frame.declared_env_images.iter())
+            .filter(|path| !unwanted.contains(path.as_str()))
+            .cloned()
+            .collect();
         if let Some(Sky::Equirectangular { path, .. }) = &frame.environment.sky {
             all_paths.insert(path.clone());
         }
@@ -3131,7 +3151,7 @@ impl IblGpu {
         for path in all_paths {
             match self.resolve_image(&path, true) {
                 ImageState::Ready(img) => {
-                    if frame.lightmap_ptrs.contains_key(&path) {
+                    if frame.lightmaps.ptrs.contains_key(&path) {
                         verified.atlases.insert(path.clone(), img.clone());
                     }
                     verified.sigs.insert(path, img.file_sig);
@@ -3872,20 +3892,24 @@ mod tests {
     fn scene_signature_covers_mesh_lightmaps() {
         let sig = |lm: Option<&crate::lightmap::MeshLightmap>| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            hash_mesh_lightmap(lm, &mut h);
+            hash_mesh_lightmap(lm, &[], &mut h);
             h.finish()
         };
         let base = crate::lightmap::MeshLightmap {
-            map: "room".into(),
-            path: "D:/nowhere/e3_signature_atlas.hdr".into(),
-            scale_offset: [0.5, 1.0, 0.0, 0.0],
-            intensity: 1.0,
+            layers: vec![crate::lightmap::LightmapLayer {
+                map: "room".into(),
+                path: "D:/nowhere/e3_signature_atlas.hdr".into(),
+                scale_offset: [0.5, 1.0, 0.0, 0.0],
+                intensity: 1.0,
+                weight: None,
+            }],
+            ambient: None,
         };
         let mut seen = vec![sig(None), sig(Some(&base))];
         let mut edits = vec![base.clone(), base.clone(), base.clone()];
-        edits[0].path = "D:/nowhere/e3_other_atlas.hdr".into();
-        edits[1].scale_offset[2] = 0.5;
-        edits[2].intensity = 0.0;
+        edits[0].layers[0].path = "D:/nowhere/e3_other_atlas.hdr".into();
+        edits[1].layers[0].scale_offset[2] = 0.5;
+        edits[2].layers[0].intensity = 0.0;
         for edit in &edits {
             seen.push(sig(Some(edit)));
         }
@@ -4189,7 +4213,7 @@ mod tests {
             ],
             world_rev: 1,
             declared_env_images: Default::default(),
-            lightmap_ptrs: Default::default(),
+            lightmaps: Default::default(),
             world_instance_id: 1,
             probe_bake_epoch: 0,
         };
@@ -4757,7 +4781,7 @@ mod tests {
             probes: probes.clone(),
             world_rev: 1,
             declared_env_images: Default::default(),
-            lightmap_ptrs: Default::default(),
+            lightmaps: Default::default(),
             world_instance_id: 1,
             probe_bake_epoch: 0,
         };
@@ -5248,7 +5272,7 @@ mod tests {
             }],
             world_rev: 1,
             declared_env_images: Default::default(),
-            lightmap_ptrs: Default::default(),
+            lightmaps: Default::default(),
             world_instance_id: 10,
             probe_bake_epoch: 0,
         };
@@ -5835,7 +5859,7 @@ mod tests {
                     probes: vec![],
                     world_rev: 1,
                     declared_env_images: Arc::new(declared_only),
-                    lightmap_ptrs: Default::default(),
+                    lightmaps: Default::default(),
                     world_instance_id: 20,
                     probe_bake_epoch: 0,
                 };
@@ -5883,7 +5907,7 @@ mod tests {
                         },
                     }],
                     declared_env_images: Arc::new(recov_declared),
-                    lightmap_ptrs: Default::default(),
+                    lightmaps: Default::default(),
                     ..disabled_frame
                 };
                 let sig = frame_world_signature(&recov_frame);
@@ -6070,7 +6094,7 @@ mod tests {
             }],
             world_rev: 1,
             declared_env_images: Arc::new(BTreeSet::new()),
-            lightmap_ptrs: Default::default(),
+            lightmaps: Default::default(),
             world_instance_id: 1,
             probe_bake_epoch: 0,
         };

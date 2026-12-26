@@ -76,8 +76,15 @@ pub(crate) fn look(frame: &crate::presentation::RenderFrame) -> u64 {
             .map(f32::to_bits)
             .hash(h);
         if let Some(lightmap) = &mesh.lightmap {
-            (&lightmap.path, lightmap.intensity.to_bits()).hash(h);
+            for layer in &lightmap.layers {
+                (&layer.path, layer.scale_offset.map(f32::to_bits)).hash(h);
+                (layer.intensity.to_bits(), layer.weight).hash(h);
+            }
+            lightmap.ambient.hash(h);
         }
+    }
+    for weight in frame.lightmaps.weights.iter() {
+        weight.value.to_bits().hash(h);
     }
     h.finish()
 }
