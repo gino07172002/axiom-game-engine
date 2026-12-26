@@ -36,7 +36,8 @@
 
 ## 預算與資源
 
-- `hdr.rs` 5 條 pipeline(prefilter、downsample、upsample、tone map、FXAA);`ssao.rs` 4 條 pipeline(raw、blur_h、apply_ldr、apply_hdr)。
+- `hdr.rs` 5 條 pipeline(prefilter、downsample、upsample、tone map、FXAA);`ssao.rs` 7 條 pipeline(raw、blur_h、apply_ldr、apply_hdr,以及小目標用的 blur_v、enlarge_ldr、enlarge_hdr)。
+- SSAO 的品質由玩家設定 `quality.ssao` 決定(作者用 `settings default` 給預設值):`high`(預設)每個像素都算、16 次取樣;`medium` 每 2×2 像素算一次、16 次取樣,模糊後依深度放大回原尺寸,兩張目標的記憶體剩四分之一;`low` 同 medium 但 8 次取樣;`off` 不算。
 - HDR 開啟時內建世界 pipeline 需要 `Rgba16Float` 版本:方塊 + 兩種天空 3 條、網格 4 + 描邊 1、VFX 6 條,共 14 條;自訂材質的程式以(HDR 與否, WGSL)為快取鍵,每個程式仍是 16 條,總數仍受 `shader_gpu` 的 512 條上限(LRU)限制。
 - **這些 pipeline 都在背景執行緒建立(`hdr_build.rs`),不在主執行緒**:設定第一次需要它們時開一個 job(`jobs::Job`:一次只有一個;每建好一組 pipeline 檢查取消;進度 done/total;30 秒 watchdog;關閉程式時限時 join)。各子功能(FXAA、HDR/bloom、SSAO)的就緒狀態各自獨立:已建好的功能會立即保持啟用,新開啟尚未建好的功能在背景編譯期間暫不啟用(例如開 SSAO 時不會讓已經啟用的 HDR/bloom/FXAA 回退)。建置中設定又改變 → 目前的 job 在下一組 pipeline 後停止(已建好的保留),再用最新的設定開下一個 job(只取最新,不排隊);把後處理關掉也會取消。單組 pipeline 失敗或逾時 → 保留其他已成功建好的 pipeline 並回報 `render_post.build.state = failed` 與 `error`、編輯器狀態列紅字,不重試直到需求改變。
 - 沒有改的部分:HDR 已經開著時新增或修改材質,啟用 revision 的流程本來就在主執行緒同步編譯材質 pipeline(為了在啟用前抓 WGSL / pipeline 錯誤),這時編的是 HDR 版本,成本與原本編 surface 版本相同。若有材質在 HDR 版本還沒建好時被用到,畫面暫時走沒有後處理的輸出,背景 job 補建。

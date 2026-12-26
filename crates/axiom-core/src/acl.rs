@@ -218,7 +218,8 @@ EDIT (any number, atomic):
   settings default KEY VALUE|none  author default of a player setting (game.settings): audio.master|music|sfx 0..1,
                                   mouse.sensitivity 0.1..5, mouse.invert_y, display.mode window|borderless|fullscreen,
                                   display.vsync, display.render_scale 0.5..1 (pixels of the world, not of the interface),
-                                  display.max_fps 0..360 (0 = no limit), quality.shadows low|medium|high, quality.fxaa (players change them with
+                                  display.max_fps 0..360 (0 = no limit), quality.shadows low|medium|high, quality.fxaa,
+                                  quality.ssao off|low|medium|high (players change them with
                                   the command {kind:setting,key,value}; kept in the player's settings file, observe settings)
   sky gradient|procedural|none    render.environment sky preset (+ ambient mode sky when no ambient);
                                   none removes the sky and a sky ambient (World ▸ Sky)

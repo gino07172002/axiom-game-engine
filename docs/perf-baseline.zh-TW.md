@@ -199,3 +199,25 @@ release,`scripts/perf-bench.ps1 -Packs content/street,content/axiom-town -Repeat
 | working set | 16.6 MiB | 19.3 MiB |
 
 真 GPU(release,`scripts/street-smoke-test.ps1`,smoke 模式 1/60 s 每幀):主執行緒 CPU 分項每幀 < 0.5 ms(simulate ≤ 0.08 ms),慢幀全部是 `render_present` 250–510 ms(本機 present 阻塞,見剩餘熱點 2);整個程序 working set 361–369 MiB。細節與截圖見 `docs/acceptance-street.zh-TW.md`。
+
+## 像素成本:由近到遠、跳過照不到的燈、SSAO 品質、解析度比例(2026-12-26)
+
+release(不開 LTO),同一個執行檔以環境變數切換,交錯執行,GeForce MX150、1805×950。場景是一個外部專案的校舍:1,161 個實體、81 盞燈、光照貼圖、HDR + bloom + FXAA + SSAO。指令是 `play --smoke-frames 60` 加 `AXIOM_GPU_TIMING=1`。
+
+量測時 GPU 一直過熱降頻(平均 212–914 MHz),而且 CPU 被別的程式佔滿,**絕對毫秒數不能用**。下表除以同一批幀裡工作量固定的其他段落,時脈的影響因此抵消。
+
+| 畫世界 ÷ 後處理(bloom + tone map + FXAA + SSAO) | 之前 | 只跳過燈 | 只排序 | 兩者 | 兩者省下 |
+|---|---|---|---|---|---|
+| 圖書室裡(3 次) | 9.6 | 6.7 | 5.6 | 3.8 | 61% |
+| 走廊(2 次) | 6.7 | | | 4.2 | 38% |
+| 操場看整棟(2 次) | 5.8 | | | 3.0 | 47% |
+
+圖書室的四張截圖逐像素相同;走廊差 29 個像素、操場差 726 個(共 171 萬),都在兩個面剛好同深度的接縫上。
+
+| 圖書室(3 次) | SSAO ÷(bloom + tone map + FXAA) | 與 high 的平均像素差 |
+|---|---|---|
+| `quality.ssao` high | 3.4 | |
+| medium | 1.3(省 62%) | 0.16 / 255 |
+| low | 0.84(省 75%) | 0.22 / 255 |
+
+`display.render_scale` 0.5:整幀 GPU 成本 ÷ 陰影段(不受比例影響)由 64 降到 20,剩約 30%。

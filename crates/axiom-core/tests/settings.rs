@@ -11,11 +11,13 @@ fn keys_have_types_and_ranges() {
     s.set("mouse.invert_y", &json!(true)).unwrap();
     s.set("display.mode", &json!("borderless")).unwrap();
     s.set("quality.shadows", &json!("high")).unwrap();
+    s.set("quality.ssao", &json!("medium")).unwrap();
     assert_eq!(s.master, 0.25);
     assert!(s.invert_y);
     assert_eq!(s.display, DisplayMode::Borderless);
     assert_eq!(s.shadows, ShadowQuality::High);
     assert_eq!(s.shadows.texels(), 4096);
+    assert_eq!((s.ssao.step(), s.ssao.samples()), (2, 16));
     assert_eq!(s.number("audio.master"), Some(0.25));
     for (key, value, needle) in [
         ("audio.master", json!(1.5), "0..1"),
@@ -29,6 +31,7 @@ fn keys_have_types_and_ranges() {
             json!("tiny"),
             "window, borderless, fullscreen",
         ),
+        ("quality.ssao", json!("best"), "off, low, medium, high"),
         ("nope", json!(1), "unknown setting"),
     ] {
         let e = s.clone().set(key, &value).expect_err(key);

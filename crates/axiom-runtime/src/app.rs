@@ -3185,6 +3185,7 @@ impl App {
                 renderer.set_vsync(settings.vsync);
                 renderer.set_shadow_texels(settings.shadows.texels());
                 renderer.player_fxaa = settings.fxaa;
+                renderer.set_ssao_quality(settings.ssao);
                 // The editor owns its window (View ▸ Fullscreen): the player's display mode and
                 // render scale apply to a played game only.
                 if self.editor.is_none() {

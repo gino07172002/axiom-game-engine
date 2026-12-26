@@ -34,6 +34,8 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - `render.mesh_library` 的上限從 128 個模型提高到 512 個。
 - **破壞性**(只影響自己組 IBL 的程式):移除 `ibl::with_lightmap_atlases`、`lightmap::atlas_signature`、`MeshRenderer::lightmap_signature`,改用 `IblPlan::build_with_atlases` 與 `MeshRenderer::lightmap_content`;`IblPlan` 多了欄位 `content`。
 - **新增**:玩家設定 `display.render_scale`(3D 畫面的解析度比例,0.5–1,介面維持視窗解析度)與 `display.max_fps`(每秒幀數上限)。**破壞性**(只影響用欄位建立 `PlayerSettings` 或 `match` 列舉 `gpu_timing::Section` 的程式):`PlayerSettings` 多了 `render_scale`、`max_fps`,`Section` 多了 `Upscale`。見 `docs/ui-styling.zh-TW.md`「玩家設定」。
+- **新增**:玩家設定 `quality.ssao`(off / low / medium / high,預設 high = 和以前一樣);medium 與 low 只算四分之一的像素。`PlayerSettings` 多了 `ssao`。見 `docs/post-processing.zh-TW.md`。
+- 效能:不透明的模型由近到遠畫,照不到的局部燈光先跳過。畫面不變;兩個面剛好同深度時,改由離鏡頭近的模型(以範圍框算)勝出,以前是世界裡排前面的。量測見 `docs/perf-baseline.zh-TW.md`。
 - 行為:系統的 HUD 畫不出來時(例如 GPU 不支援),宿主改畫通用的開始／暫停列,不再有 egui 版的 HUD。
 
 ## 未發行(引擎／玩法解耦 M6)

@@ -81,7 +81,7 @@
   - `audio.master`、`audio.music`、`audio.sfx`(0–1);
   - `mouse.sensitivity`(0.1–5)、`mouse.invert_y`(bool);
   - `display.mode`(window | borderless | fullscreen)、`display.vsync`(bool);
-  - `display.render_scale`(0.5–1)、`display.max_fps`(0–360,0 = 不限)(2026-12-26 加上);
+  - `display.render_scale`(0.5–1)、`display.max_fps`(0–360,0 = 不限)、`quality.ssao`(off | low | medium | high)(2026-12-26 加上);
   - `quality.shadows`(low | medium | high = 1024 / 2048 / 4096)、`quality.fxaa`(bool)。
 - 理由:設定會接到引擎的各個子系統,任意鍵無法接;固定鍵也讓 AI 代理能直接 `discover`。
 - 作者在 `game.settings` 資源寫預設值(ops + ACL `settings default KEY VALUE` + 編輯器命令 + parity)。

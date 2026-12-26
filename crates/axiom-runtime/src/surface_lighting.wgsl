@@ -60,6 +60,7 @@ fn axiom_local_lights_toon(p: vec3<f32>, n: vec3<f32>, view: vec3<f32>, toon: ve
     var out = AxiomToonLights();
     let count = axiom_light_count();
     for (var i = 0u; i < count; i += 1u) {
+        if !axiom_light_reaches(i, p) { continue; }
         let light = axiom_additional_light(i, p, n);
         if light.attenuation <= 0.0 { continue; }
         let radiance = light.color * (light.attenuation * light.shadow);

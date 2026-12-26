@@ -57,6 +57,47 @@ impl ShadowQuality {
     }
 }
 
+/// How the ambient occlusion a world asks for (`render.environment.post.ssao`) is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SsaoQuality {
+    Off,
+    /// A quarter of the pixels, half the samples.
+    Low,
+    /// A quarter of the pixels.
+    Medium,
+    #[default]
+    High,
+}
+impl SsaoQuality {
+    pub const ALL: [(&'static str, SsaoQuality); 4] = [
+        ("off", SsaoQuality::Off),
+        ("low", SsaoQuality::Low),
+        ("medium", SsaoQuality::Medium),
+        ("high", SsaoQuality::High),
+    ];
+    pub fn name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(_, q)| *q == self)
+            .map_or("high", |(n, _)| n)
+    }
+    /// Samples around a pixel.
+    pub fn samples(self) -> u32 {
+        match self {
+            SsaoQuality::Off => 0,
+            SsaoQuality::Low => 8,
+            SsaoQuality::Medium | SsaoQuality::High => 16,
+        }
+    }
+    /// Pixels of the frame per pixel of occlusion, in width and in height.
+    pub fn step(self) -> u32 {
+        match self {
+            SsaoQuality::Low | SsaoQuality::Medium => 2,
+            SsaoQuality::Off | SsaoQuality::High => 1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerSettings {
     pub master: f32,
@@ -72,6 +113,7 @@ pub struct PlayerSettings {
     pub max_fps: f32,
     pub shadows: ShadowQuality,
     pub fxaa: bool,
+    pub ssao: SsaoQuality,
 }
 impl Default for PlayerSettings {
     fn default() -> Self {
@@ -87,12 +129,13 @@ impl Default for PlayerSettings {
             max_fps: 0.0,
             shadows: ShadowQuality::Medium,
             fxaa: true,
+            ssao: SsaoQuality::High,
         }
     }
 }
 
 /// Every key, its kind and (for numbers) its range.
-pub const KEYS: [(&str, &str); 11] = [
+pub const KEYS: [(&str, &str); 12] = [
     ("audio.master", "number 0..1"),
     ("audio.music", "number 0..1"),
     ("audio.sfx", "number 0..1"),
@@ -104,6 +147,7 @@ pub const KEYS: [(&str, &str); 11] = [
     ("display.max_fps", "number 0..360 (0 = no limit)"),
     ("quality.shadows", "low|medium|high"),
     ("quality.fxaa", "bool"),
+    ("quality.ssao", "off|low|medium|high"),
 ];
 
 /// The range of a number key.
@@ -140,6 +184,7 @@ impl PlayerSettings {
             "display.max_fps" => n(self.max_fps),
             "quality.shadows" => json!(self.shadows.name()),
             "quality.fxaa" => json!(self.fxaa),
+            "quality.ssao" => json!(self.ssao.name()),
             _ => return Err(unknown(key)),
         })
     }
@@ -195,6 +240,7 @@ impl PlayerSettings {
             "display.max_fps" => self.max_fps = number(value)?,
             "quality.shadows" => self.shadows = pick(key, value, &ShadowQuality::ALL)?,
             "quality.fxaa" => self.fxaa = flag(value)?,
+            "quality.ssao" => self.ssao = pick(key, value, &SsaoQuality::ALL)?,
             _ => return Err(unknown(key)),
         }
         Ok(())

@@ -5,11 +5,16 @@
 //! - Pass 3 (`fs_blur_v_apply`): vertical 9-tap cross-bilateral depth-aware blur composited directly
 //!   onto `world_color` (both LDR surface format and `Rgba16Float` HDR) via hardware multiply blend.
 //!
+//! With player `quality.ssao` medium or low the targets have a quarter of the pixels: pass 3 blurs
+//! back into `ao_raw` (`fs_blur_v`), and pass 4 (`fs_enlarge_apply`) enlarges that by depth onto the
+//! world colour.
+//!
 //! Pipelines are compiled lazily on the `hdr_build` worker thread (never on the main thread);
 //! targets are allocated only while SSAO is active and freed immediately when disabled.
 use crate::gpu_timing::{GpuTimer, Section};
 use crate::hdr::HDR_FORMAT;
 use axiom_core::post::Ssao;
+use axiom_core::settings::SsaoQuality;
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 
@@ -23,6 +28,7 @@ pub(crate) struct SsaoUniform {
     viewport: [f32; 4],
     scissor: [f32; 4],
     params: [f32; 4],
+    grid: [f32; 4],
 }
 const _: () = assert!(std::mem::size_of::<SsaoUniform>() <= UNIFORM_STRIDE);
 
@@ -47,6 +53,9 @@ pub(crate) struct SsaoPipelines {
     blur_h: wgpu::RenderPipeline,
     apply_ldr: wgpu::RenderPipeline,
     apply_hdr: wgpu::RenderPipeline,
+    blur_v: wgpu::RenderPipeline,
+    enlarge_ldr: wgpu::RenderPipeline,
+    enlarge_hdr: wgpu::RenderPipeline,
 }
 
 impl SsaoInputs {
@@ -133,6 +142,24 @@ impl SsaoInputs {
                 HDR_FORMAT,
                 Some(multiply),
             ),
+            blur_v: make(
+                "ssao blur v",
+                "fs_blur_v",
+                wgpu::TextureFormat::R8Unorm,
+                None,
+            ),
+            enlarge_ldr: make(
+                "ssao enlarge ldr",
+                "fs_enlarge_apply",
+                self.format,
+                Some(multiply),
+            ),
+            enlarge_hdr: make(
+                "ssao enlarge hdr",
+                "fs_enlarge_apply",
+                HDR_FORMAT,
+                Some(multiply),
+            ),
         };
         if let Some(err) = scope.finish() {
             return Err(format!("SSAO pipeline build failed: {err}"));
@@ -144,13 +171,16 @@ impl SsaoInputs {
 struct SsaoTargets {
     width: u32,
     height: u32,
+    step: u32,
     depth_epoch: u64,
     _ao_raw: wgpu::Texture,
     ao_raw_view: wgpu::TextureView,
     _ao_temp: wgpu::Texture,
     ao_temp_view: wgpu::TextureView,
     bind_raw: wgpu::BindGroup,
+    /// Reads `ao_raw`.
     bind_blur_h: wgpu::BindGroup,
+    /// Reads `ao_temp`.
     bind_apply: wgpu::BindGroup,
     bytes: u64,
 }
@@ -164,6 +194,8 @@ pub struct SsaoGpu {
     pipelines: Option<SsaoPipelines>,
     targets: Option<SsaoTargets>,
     pub target_builds: u64,
+    /// Player `quality.ssao`; [`Self::prepare`] is not asked for a pass when it is off.
+    pub(crate) quality: SsaoQuality,
 }
 
 fn r8_target(device: &wgpu::Device, label: &str, width: u32, height: u32) -> wgpu::Texture {
@@ -239,6 +271,7 @@ impl SsaoGpu {
             pipelines: None,
             targets: None,
             target_builds: 0,
+            quality: SsaoQuality::High,
         }
     }
 
@@ -320,23 +353,24 @@ impl SsaoGpu {
             self.targets = None;
             return;
         }
-        if self
-            .targets
-            .as_ref()
-            .is_none_or(|t| (t.width, t.height, t.depth_epoch) != (width, height, depth_epoch))
-        {
+        let step = self.quality.step();
+        if self.targets.as_ref().is_none_or(|t| {
+            (t.width, t.height, t.step, t.depth_epoch) != (width, height, step, depth_epoch)
+        }) {
             self.targets = None;
-            let ao_raw = r8_target(device, "ssao raw", width, height);
+            let [ao_width, ao_height] = [width, height].map(|n| n.div_ceil(step));
+            let ao_raw = r8_target(device, "ssao raw", ao_width, ao_height);
             let ao_raw_view = ao_raw.create_view(&Default::default());
-            let ao_temp = r8_target(device, "ssao blur temp", width, height);
+            let ao_temp = r8_target(device, "ssao blur temp", ao_width, ao_height);
             let ao_temp_view = ao_temp.create_view(&Default::default());
             let bind_raw = self.bind(device, "ssao bind raw", depth, &self.dummy_ao);
             let bind_blur_h = self.bind(device, "ssao bind blur h", depth, &ao_raw_view);
             let bind_apply = self.bind(device, "ssao bind apply", depth, &ao_temp_view);
-            let bytes = 2 * u64::from(width) * u64::from(height);
+            let bytes = 2 * u64::from(ao_width) * u64::from(ao_height);
             self.targets = Some(SsaoTargets {
                 width,
                 height,
+                step,
                 depth_epoch,
                 _ao_raw: ao_raw,
                 ao_raw_view,
@@ -360,6 +394,7 @@ impl SsaoGpu {
                 viewport: v.viewport,
                 scissor: [sx as f32, sy as f32, max_x as f32, max_y as f32],
                 params: [cfg.radius, cfg.bias, cfg.intensity, cfg.power],
+                grid: [step as f32, self.quality.samples() as f32, 0.0, 0.0],
             };
             self.scratch
                 [i * UNIFORM_STRIDE..i * UNIFORM_STRIDE + std::mem::size_of::<SsaoUniform>()]
@@ -372,7 +407,8 @@ impl SsaoGpu {
     }
 
     /// Runs SSAO (raw -> horizontal bilateral blur -> vertical bilateral blur + multiply composite
-    /// onto `dest`) for camera view `index`. Returns draw calls recorded (`0` or `3`).
+    /// onto `dest`) for camera view `index`. Returns draw calls recorded (`0`, `3`, or `4` with
+    /// smaller targets).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_view(
         &self,
@@ -391,10 +427,20 @@ impl SsaoGpu {
         if sw == 0 || sh == 0 {
             return 0;
         }
-        let [vx, vy, vw, vh] = viewport;
+        // A triangle over the viewport and the pixels of it: of the frame, or of the ao targets.
+        let frame = (viewport, scissor);
+        let ao = if t.step == 1 {
+            frame
+        } else {
+            let (x, y) = (sx / t.step, sy / t.step);
+            let (right, bottom) = ((sx + sw).div_ceil(t.step), (sy + sh).div_ceil(t.step));
+            let size = [t.width, t.height].map(|n| n.div_ceil(t.step) as f32);
+            ([0.0, 0.0, size[0], size[1]], [x, y, right - x, bottom - y])
+        };
         let offset = [index * UNIFORM_STRIDE as u32];
         let mut run = |label: &str,
                        view: &wgpu::TextureView,
+                       ([vx, vy, vw, vh], [sx, sy, sw, sh]): ([f32; 4], [u32; 4]),
                        load: wgpu::LoadOp<wgpu::Color>,
                        pipeline: &wgpu::RenderPipeline,
                        bind: &wgpu::BindGroup| {
@@ -423,23 +469,29 @@ impl SsaoGpu {
         } else {
             wgpu::LoadOp::Load
         };
-        run("ssao raw", &t.ao_raw_view, load_ao, &p.raw, &t.bind_raw);
+        run("ssao raw", &t.ao_raw_view, ao, load_ao, &p.raw, &t.bind_raw);
         run(
             "ssao blur h",
             &t.ao_temp_view,
+            ao,
             load_ao,
             &p.blur_h,
             &t.bind_blur_h,
         );
-        run(
-            "ssao blur v apply",
-            dest,
-            wgpu::LoadOp::Load,
-            if hdr { &p.apply_hdr } else { &p.apply_ldr },
-            &t.bind_apply,
-        );
+        let load = wgpu::LoadOp::Load;
+        let draws = if t.step == 1 {
+            let apply = if hdr { &p.apply_hdr } else { &p.apply_ldr };
+            run("ssao blur v apply", dest, frame, load, apply, &t.bind_apply);
+            3
+        } else {
+            let blur = &p.blur_v;
+            run("ssao blur v", &t.ao_raw_view, ao, load, blur, &t.bind_apply);
+            let apply = if hdr { &p.enlarge_hdr } else { &p.enlarge_ldr };
+            run("ssao enlarge", dest, frame, load, apply, &t.bind_blur_h);
+            4
+        };
         timer.mark(encoder, Section::Ssao);
-        3
+        draws
     }
 }
 
@@ -460,6 +512,18 @@ mod tests {
 
     #[test]
     fn headless_gpu_ssao_darkens_corner_preserves_flat_and_sky_and_isolates_views() {
+        let mut rows = vec![];
+        for quality in [SsaoQuality::High, SsaoQuality::Medium, SsaoQuality::Low] {
+            darkens_corner_preserves_flat_and_sky_and_isolates_views(quality, &mut rows);
+        }
+    }
+
+    fn darkens_corner_preserves_flat_and_sky_and_isolates_views(
+        quality: SsaoQuality,
+        reference: &mut Vec<f32>,
+    ) {
+        println!("{quality:?}");
+        let whole = quality == SsaoQuality::High;
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
         else {
@@ -594,6 +658,8 @@ mod tests {
         });
 
         let mut ssao = SsaoGpu::new(&device, format);
+        ssao.quality = quality;
+        let ao_pixels = u64::from(w * h / (quality.step() * quality.step()));
         // Zero targets allocated before enabling SSAO.
         assert_eq!(ssao.target_bytes(), 0);
         let pipelines = ssao.inputs().build_pipelines(&device).unwrap();
@@ -673,7 +739,7 @@ mod tests {
             w,
             h,
         );
-        assert_eq!(ssao.target_bytes(), 2 * u64::from(w) * u64::from(h));
+        assert_eq!(ssao.target_bytes(), 2 * ao_pixels);
         {
             let mut enc = device.create_command_encoder(&Default::default());
             {
@@ -717,7 +783,7 @@ mod tests {
                 view_input.viewport,
                 view_input.scissor,
             );
-            assert_eq!(draws, 3);
+            assert_eq!(draws, if quality.step() == 1 { 3 } else { 4 });
             queue.submit(std::iter::once(enc.finish()));
         }
         let px = readback(&device, &queue, &color_tex);
@@ -740,9 +806,21 @@ mod tests {
             "open flat floor far from corner must not self-occlude, got {flat_floor_px}"
         );
         assert!(
-            corner_px + 20 < flat_floor_px,
+            corner_px + if whole { 20 } else { 10 } < flat_floor_px,
             "90-deg corner (y={crease_y}, px={corner_px}) must be significantly darker than open floor (px={flat_floor_px})"
         );
+
+        // Around the crease, smaller targets give what the whole ones do.
+        let rows: Vec<f32> = (crease_y - 12..crease_y + 12)
+            .map(|y| (20..108).map(|x| f32::from(at(x, y))).sum::<f32>() / 88.0)
+            .collect();
+        if whole {
+            *reference = rows;
+        } else {
+            for (row, (a, b)) in rows.iter().zip(reference.iter()).enumerate() {
+                assert!((a - b).abs() < 4.0, "{quality:?} row {row}: {a}, high {b}");
+            }
+        }
 
         // 2. True 2-camera split-screen with populated adjacent depth across the seam (`x = w/2`)
         // AND dynamic uniform offset `index = 1`:
@@ -1034,7 +1112,7 @@ mod tests {
             "fullscreen view 0 outside PiP inset must remain unoccluded, got {base_outside}"
         );
         assert!(
-            inset_corner + 15 < base_outside,
+            inset_corner + if whole { 15 } else { 8 } < base_outside,
             "PiP inset corner ({inset_corner}) must darken cleanly over base ({base_outside})"
         );
 
@@ -1469,7 +1547,7 @@ mod tests {
         hdr_buf.unmap();
         assert!((hdr_sky[0] - 2.0).abs() < 0.02 && (hdr_sky[3] - 0.75).abs() < 0.01);
         assert!(
-            hdr_corner[0] < 1.65 && hdr_corner[0] > 0.1,
+            hdr_corner[0] < if whole { 1.65 } else { 1.75 } && hdr_corner[0] > 0.1,
             "HDR corner radiance must darken linearly, got {:?}",
             hdr_corner
         );

@@ -1,5 +1,6 @@
 use crate::presentation::{RenderFrame, RenderView};
 use anyhow::{Context, Result};
+use axiom_core::settings::SsaoQuality;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::{path::Path, sync::Arc};
@@ -725,10 +726,15 @@ impl Renderer {
         crate::world_scale::world_size(window, self.world.scale())
     }
 
+    /// Player `quality.ssao`: how the ambient occlusion the world asks for is drawn, if at all.
+    pub fn set_ssao_quality(&mut self, quality: SsaoQuality) {
+        self.ssao.quality = quality;
+    }
+
     /// `observe` -> `metrics.quality`: the sun shadow map size, whether the player allows FXAA,
-    /// and the pixels of the world (`display.render_scale`).
+    /// how ambient occlusion is drawn and the pixels of the world (`display.render_scale`).
     pub fn quality_observation(&self) -> serde_json::Value {
-        serde_json::json!({"shadow_map":self.shadow_texels,"fxaa":self.player_fxaa,"world_size":self.world_size()})
+        serde_json::json!({"shadow_map":self.shadow_texels,"fxaa":self.player_fxaa,"ssao":self.ssao.quality.name(),"world_size":self.world_size()})
     }
 
     /// The present mode the surface is configured with, as `observe` reports it.
@@ -1049,6 +1055,9 @@ impl Renderer {
         // in one frame.
         let mut requested = crate::hdr::Settings::of(snapshot.environment.post.as_ref());
         requested.fxaa &= self.player_fxaa;
+        if self.ssao.quality == SsaoQuality::Off {
+            requested.ssao = None;
+        }
         let mut post = crate::hdr::Settings::default();
         let (mut started_build, mut installed_build) = (false, false);
         if !snapshot.draw_world {
@@ -1491,6 +1500,7 @@ impl Renderer {
             let size = [self.config.width, self.config.height];
             self.meshes
                 .cull(|| crate::probe_reach::MainPasses::of(snapshot, views, size, &lighting));
+            self.meshes.sort_near_first(views.iter().map(|v| v.eye));
             if strict {
                 if let Some((reason, entity, lightmap)) = self.meshes.lightmap_unready() {
                     let error = self

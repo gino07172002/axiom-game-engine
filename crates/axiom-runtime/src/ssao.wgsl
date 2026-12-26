@@ -5,6 +5,10 @@
 // Pass 2 (`fs_blur_h`):       ao_raw + depth_tex -> ao_temp (R8Unorm)
 // Pass 3 (`fs_blur_v_apply`): ao_temp + depth_tex -> world_color (multiply blend: dst.rgb *= ao)
 //
+// With `grid.x` = 2 (player `quality.ssao` medium, low) a texel of the ao targets stands for 2x2
+// pixels, by the first of them. Pass 3 then writes to ao_raw (`fs_blur_v`) and a fourth pass
+// (`fs_enlarge_apply`) enlarges that by depth onto the world colour.
+//
 // Every pass runs inside the camera view's viewport & scissor rectangle and clamps every
 // `textureLoad` to `[scissor.xy, scissor.zw]`, so split-screen views never bleed into neighbours.
 
@@ -17,6 +21,8 @@ struct SsaoUniform {
     scissor: vec4<f32>,
     // (radius_m, bias_m, intensity, power).
     params: vec4<f32>,
+    // (pixels of the frame per ao texel in each direction, samples, 0, 0).
+    grid: vec4<f32>,
 }
 
 @group(0) @binding(0) var depth_tex: texture_depth_2d;
@@ -28,18 +34,27 @@ struct SsaoUniform {
     return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
 }
 
-fn view_pos(px: vec2<i32>, z: f32) -> vec3<f32> {
-    let local = (vec2<f32>(px) + vec2<f32>(0.5) - u.viewport.xy) / max(u.viewport.zw, vec2<f32>(1.0));
-    let ndc = vec4<f32>(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0, z, 1.0);
-    let clip = u.inv_proj * ndc;
-    return clip.xyz / select(clip.w, 1.0, abs(clip.w) < 1e-6);
+// The projections of the engine are centred, so only these elements of the inverse are not 0.
+fn view_w(z: f32) -> f32 {
+    let w = u.inv_proj[2].w * z + u.inv_proj[3].w;
+    return select(w, 1.0, abs(w) < 1e-6);
 }
 
-fn linear_view_z(px: vec2<i32>, z: f32) -> f32 {
+fn view_pos(px: vec2<i32>, z: f32) -> vec3<f32> {
     let local = (vec2<f32>(px) + vec2<f32>(0.5) - u.viewport.xy) / max(u.viewport.zw, vec2<f32>(1.0));
-    let ndc = vec4<f32>(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0, z, 1.0);
-    let clip = u.inv_proj * ndc;
-    return clip.z / select(clip.w, 1.0, abs(clip.w) < 1e-6);
+    let across = vec2<f32>(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0);
+    let side = vec2<f32>(u.inv_proj[0].x, u.inv_proj[1].y) * across;
+    let w = view_w(z);
+    return vec3<f32>(side, u.inv_proj[2].z * z + u.inv_proj[3].z) / w;
+}
+
+fn linear_view_z(z: f32) -> f32 {
+    return (u.inv_proj[2].z * z + u.inv_proj[3].z) / view_w(z);
+}
+
+// The pixel of the frame that an ao texel stands for.
+fn frame_px(texel: vec2<i32>) -> vec2<i32> {
+    return clamp(texel * i32(u.grid.x), vec2<i32>(u.scissor.xy), vec2<i32>(u.scissor.zw));
 }
 
 // Minimum-depth-difference cross-neighbour normal reconstruction (eliminates silhouette halos).
@@ -100,7 +115,7 @@ fn ign(p: vec2<f32>) -> f32 {
 @fragment fn fs_ssao(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let i_min = vec2<i32>(u.scissor.xy);
     let i_max = vec2<i32>(u.scissor.zw);
-    let px = clamp(vec2<i32>(pos.xy), i_min, i_max);
+    let px = frame_px(vec2<i32>(pos.xy));
 
     let radius = u.params.x;
     let bias = u.params.y;
@@ -143,8 +158,9 @@ fn ign(p: vec2<f32>) -> f32 {
     let eff_bias = max(bias, depth_eps);
 
     var occ = 0.0;
-    for (var i = 0u; i < 16u; i = i + 1u) {
-        let frac = (f32(i) + 0.5) / 16.0;
+    let samples = u.grid.y;
+    for (var i = 0u; i < u32(samples); i = i + 1u) {
+        let frac = (f32(i) + 0.5) / samples;
         let theta = f32(i) * 2.39996323 + noise_angle;
         let sample_r = pow(frac, 0.75) * r_px;
         let offset = vec2<f32>(cos(theta), sin(theta)) * sample_r;
@@ -173,45 +189,53 @@ fn ign(p: vec2<f32>) -> f32 {
         }
     }
 
-    let occluded = clamp(occ * (2.8 * intensity / 16.0) * screen_fade, 0.0, 1.0);
+    let occluded = clamp(occ * (2.8 * intensity / samples) * screen_fade, 0.0, 1.0);
     let ao = clamp(pow(1.0 - occluded, power), 0.0, 1.0);
     return vec4<f32>(ao, ao, ao, 1.0);
 }
 
+// How far apart in depth two pixels of one surface may be.
+fn depth_sigma(center_z: f32) -> f32 {
+    let is_persp = abs(u.proj[2][3]) > 0.5;
+    return max(u.params.x * 0.2, select(0.005, abs(center_z) * 0.04 + 0.005, is_persp));
+}
+
 fn bilateral_blur(pos: vec4<f32>, step_dir: vec2<i32>) -> f32 {
-    let i_min = vec2<i32>(u.scissor.xy);
-    let i_max = vec2<i32>(u.scissor.zw);
+    let i_min = vec2<i32>(u.scissor.xy) / i32(u.grid.x);
+    let i_max = vec2<i32>(u.scissor.zw) / i32(u.grid.x);
     let px = clamp(vec2<i32>(pos.xy), i_min, i_max);
 
     let sky_z = 0.9999999;
-    let zc = textureLoad(depth_tex, px, 0);
+    let zc = textureLoad(depth_tex, frame_px(px), 0);
     if zc >= sky_z {
         return 1.0;
     }
-    let center_z = linear_view_z(px, zc);
-    let is_persp = abs(u.proj[2][3]) > 0.5;
-    let sigma = max(
-        u.params.x * 0.2,
-        select(0.005, abs(center_z) * 0.04 + 0.005, is_persp),
-    );
+    let center_z = linear_view_z(zc);
+    let sigma = depth_sigma(center_z);
     let inv_two_sigma2 = 0.5 / (sigma * sigma);
 
-    let weights = array<f32, 5>(0.227027, 0.194595, 0.121622, 0.054054, 0.016216);
+    // About as wide on the frame with either grid.
+    var weights = array<f32, 5>(0.227027, 0.194595, 0.121622, 0.054054, 0.016216);
+    var reach = 4;
+    if u.grid.x > 1.5 {
+        weights = array<f32, 5>(0.4, 0.24, 0.06, 0.0, 0.0);
+        reach = 2;
+    }
     var sum = textureLoad(ao_tex, px, 0).r * weights[0];
     var w_sum = weights[0];
 
-    for (var k = 1; k <= 4; k = k + 1) {
+    for (var k = 1; k <= reach; k = k + 1) {
         let spatial = weights[k];
         for (var sign = -1; sign <= 1; sign = sign + 2) {
             let s_px = px + step_dir * (k * sign);
             if s_px.x < i_min.x || s_px.x > i_max.x || s_px.y < i_min.y || s_px.y > i_max.y {
                 continue;
             }
-            let zs = textureLoad(depth_tex, s_px, 0);
+            let zs = textureLoad(depth_tex, frame_px(s_px), 0);
             if zs >= sky_z {
                 continue;
             }
-            let dz = linear_view_z(s_px, zs) - center_z;
+            let dz = linear_view_z(zs) - center_z;
             let w = spatial * exp(-dz * dz * inv_two_sigma2);
             sum += textureLoad(ao_tex, s_px, 0).r * w;
             w_sum += w;
@@ -222,6 +246,50 @@ fn bilateral_blur(pos: vec4<f32>, step_dir: vec2<i32>) -> f32 {
 
 @fragment fn fs_blur_h(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let ao = bilateral_blur(pos, vec2<i32>(1, 0));
+    return vec4<f32>(ao, ao, ao, 1.0);
+}
+
+@fragment fn fs_blur_v(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let ao = bilateral_blur(pos, vec2<i32>(0, 1));
+    return vec4<f32>(ao, ao, ao, 1.0);
+}
+
+// The ao of a pixel of the frame from the texels around it, by their distance and depth.
+@fragment fn fs_enlarge_apply(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = clamp(vec2<i32>(pos.xy), vec2<i32>(u.scissor.xy), vec2<i32>(u.scissor.zw));
+    let sky_z = 0.9999999;
+    let zc = textureLoad(depth_tex, px, 0);
+    if zc >= sky_z {
+        return vec4<f32>(1.0);
+    }
+    let center_z = linear_view_z(zc);
+    let sigma = depth_sigma(center_z);
+    let grid = i32(u.grid.x);
+    let first = px / grid;
+    let last = vec2<i32>(u.scissor.zw) / grid;
+    let part = vec2<f32>(px - first * grid) / u.grid.x;
+    var sum = 0.0;
+    var w_sum = 0.0;
+    for (var i = 0; i < 4; i = i + 1) {
+        let step_to = vec2<i32>(i & 1, i >> 1u);
+        let near = mix(vec2<f32>(1.0) - part, part, vec2<f32>(step_to));
+        let texel = first + step_to;
+        if near.x * near.y <= 0.0 || texel.x > last.x || texel.y > last.y {
+            continue;
+        }
+        let zs = textureLoad(depth_tex, frame_px(texel), 0);
+        if zs >= sky_z {
+            continue;
+        }
+        // Never 0: a pixel with no texel on its own surface takes what is nearest in depth.
+        let w = near.x * near.y / (0.05 + abs(linear_view_z(zs) - center_z) / sigma);
+        sum += textureLoad(ao_tex, texel, 0).r * w;
+        w_sum += w;
+    }
+    if w_sum <= 0.0 {
+        return vec4<f32>(1.0);
+    }
+    let ao = sum / w_sum;
     return vec4<f32>(ao, ao, ao, 1.0);
 }
 

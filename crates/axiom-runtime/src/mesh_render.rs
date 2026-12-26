@@ -213,6 +213,8 @@ struct Mesh {
     uploaded: Option<std::sync::Arc<Vec<axiom_animation::SkinnedVertex>>>,
     indices: wgpu::Buffer,
     materials: Vec<Material>,
+    /// The box around the uploaded vertices.
+    bounds: (glam::Vec3, glam::Vec3),
     /// The decal image bound into materials (rebuilt when the entity's decal changes).
     decal: Option<std::sync::Arc<crate::mesh_style::DecalImage>>,
 }
@@ -240,6 +242,9 @@ pub struct MeshRenderer {
     decal_sampler: wgpu::Sampler,
     meshes: BTreeMap<String, Mesh>,
     active: Vec<ActiveMesh>,
+    /// The distance and index of the meshes in view, nearest first: `shown` of them per camera.
+    near_first: Vec<(f32, u32)>,
+    shown: usize,
     /// `@group(2)` of the built-in lit, outline, wireframe and capture pipelines.
     lightmaps: LightmapAtlases,
 }
@@ -631,6 +636,8 @@ struct ActiveMesh {
     cast_shadow: bool,
     /// World model transform of this mesh (used to transform per-primitive centers for capture sort).
     model: glam::Mat4,
+    /// The box around its vertices in model space.
+    bounds: (glam::Vec3, glam::Vec3),
     /// The bound `render.lightmap` atlas (else the black default group).
     lightmap: Option<wgpu::BindGroup>,
     /// `MeshFrame::probe_bounds`, and by it: whether the cameras and the frame's shadow maps
@@ -649,6 +656,21 @@ impl ActiveMesh {
             index,
         )
     }
+}
+/// From `eye` to the world box around `bounds` in `model` space; 0 inside it.
+fn distance_squared(
+    eye: glam::Vec3,
+    model: &glam::Mat4,
+    (low, high): (glam::Vec3, glam::Vec3),
+) -> f32 {
+    let center = model.transform_point3((low + high) * 0.5);
+    let half = (high - low) * 0.5;
+    let half = model.x_axis.truncate().abs() * half.x
+        + model.y_axis.truncate().abs() * half.y
+        + model.z_axis.truncate().abs() * half.z;
+    ((eye - center).abs() - half)
+        .max(glam::Vec3::ZERO)
+        .length_squared()
 }
 impl MeshRenderer {
     pub fn layouts(&self) -> [&wgpu::BindGroupLayout; 2] {
@@ -921,6 +943,8 @@ impl MeshRenderer {
             decal_sampler,
             meshes: BTreeMap::new(),
             active: vec![],
+            near_first: vec![],
+            shown: 0,
             lightmaps,
         }
     }
@@ -1312,6 +1336,7 @@ impl MeshRenderer {
                     uploaded: None,
                     indices,
                     materials,
+                    bounds: Default::default(),
                     decal: image,
                 }
             });
@@ -1320,17 +1345,24 @@ impl MeshRenderer {
                 .as_ref()
                 .is_some_and(|last| std::sync::Arc::ptr_eq(last, &frame.vertices))
             {
+                let mut low = glam::Vec3::INFINITY;
+                let mut high = glam::Vec3::NEG_INFINITY;
                 let vertices = frame
                     .vertices
                     .iter()
-                    .map(|v| Vertex {
-                        position: v.position.to_array(),
-                        normal: v.normal.to_array(),
-                        uv: v.uv.to_array(),
-                        tangent: v.tangent,
-                        uv1: v.uv1.to_array(),
+                    .map(|v| {
+                        low = low.min(v.position);
+                        high = high.max(v.position);
+                        Vertex {
+                            position: v.position.to_array(),
+                            normal: v.normal.to_array(),
+                            uv: v.uv.to_array(),
+                            tangent: v.tangent,
+                            uv1: v.uv1.to_array(),
+                        }
                     })
                     .collect::<Vec<_>>();
+                mesh.bounds = (low, high);
                 queue.write_buffer(&mesh.vertices, 0, bytemuck::cast_slice(&vertices));
                 // Keep per-primitive bounding centers synced with live skinned poses so transparent
                 // capture sorting never lags behind the initial rest/first-frame upload.
@@ -1542,6 +1574,7 @@ impl MeshRenderer {
                 outline: frame.style.clone().filter(|_| outline),
                 cast_shadow: frame.cast_shadow,
                 model: frame.model,
+                bounds: mesh.bounds,
                 lightmap: lightmap_bind,
                 probe_bounds: frame.probe_bounds,
                 in_view: true,
@@ -1582,6 +1615,22 @@ impl MeshRenderer {
                 active.in_view = passes.show(bounds);
                 active.in_shadow_map = passes.shadow(bounds);
             }
+        }
+    }
+    /// Sorts the meshes for [`Self::draw`]: what is near hides what is behind it before that is
+    /// shaded. Of surfaces at exactly the same depth the one drawn first stays.
+    pub(crate) fn sort_near_first(&mut self, eyes: impl Iterator<Item = glam::Vec3>) {
+        self.near_first.clear();
+        self.shown = 0;
+        for eye in eyes {
+            let start = self.near_first.len();
+            for (active, i) in self.active.iter().zip(0..).filter(|(a, _)| a.in_view) {
+                self.near_first
+                    .push((distance_squared(eye, &active.model, active.bounds), i));
+            }
+            self.shown = self.near_first.len() - start;
+            self.near_first[start..]
+                .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         }
     }
     /// True if any active visible mesh primitive uses alpha blending (used by SSAO pass splitting
@@ -1632,7 +1681,15 @@ impl MeshRenderer {
             None
         };
         pass.set_bind_group(0, &self.camera, &[camera * crate::render::GLOBALS_STRIDE]);
-        for active in self.active.iter().filter(|a| a.in_view) {
+        // Blended meshes keep the order of the world.
+        let run = camera as usize * self.shown..(camera as usize + 1) * self.shown;
+        let sorted = self.near_first.get(run).filter(|_| !blend);
+        let in_view = self.active.iter().filter(|a| sorted.is_none() && a.in_view);
+        let near_first = sorted.unwrap_or_default().iter();
+        for active in near_first
+            .map(|(_, i)| &self.active[*i as usize])
+            .chain(in_view)
+        {
             let mesh = &self.meshes[&active.key];
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -2024,6 +2081,23 @@ mod tests {
 
     /// Unused-lightmap counts are per entity and reason, keep the first example of a
     /// `prepare` and reset (reusing the example buffer) on the next one.
+    #[test]
+    fn meshes_are_as_far_as_the_nearest_side_of_their_box() {
+        use glam::{Mat4, Quat, Vec3};
+        let bounds = (Vec3::new(-1.0, 0.0, -3.0), Vec3::new(1.0, 2.0, 3.0));
+        let at = |eye, model: Mat4| super::distance_squared(eye, &model, bounds);
+        let moved = Mat4::from_translation(Vec3::X * 10.0);
+        assert_eq!(at(Vec3::ZERO, moved), 81.0);
+        assert_eq!(at(Vec3::new(10.5, 1.0, 2.0), moved), 0.0, "inside");
+        // Turned by 90 degrees the long side is along x; twice as large it is 6 from the middle.
+        let turned = Mat4::from_scale_rotation_translation(
+            Vec3::splat(2.0),
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Vec3::X * 10.0,
+        );
+        assert!((at(Vec3::Y, turned) - 16.0).abs() < 1e-3);
+    }
+
     #[test]
     fn lightmap_stats_count_entities_per_reason() {
         let mut stats = LightmapStats::default();

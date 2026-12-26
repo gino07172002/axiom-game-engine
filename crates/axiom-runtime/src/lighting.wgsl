@@ -99,8 +99,16 @@ fn local_light_sample(light:LocalLight,p:vec3<f32>,n:vec3<f32>)->LocalLightSampl
  return LocalLightSample(d,falloff,ndl,cone);
 }
 fn axiom_light_count()->u32 {return min(u32(g.accent.w),32u);}
+// Whether light `i` can light the point: past its range the falloff is 0 anyway. An area light
+// counts from its nearest point, at most the sum of its half sizes away from the middle.
+fn axiom_light_reaches(i:u32,p:vec3<f32>)->bool {
+ let at=g.lights[i].position_range;let d=p-at.xyz;var reach=at.w;
+ if g.lights[i].direction_kind.w>1.5 {reach+=g.lights[i].params.z+g.lights[i].params.w;}
+ return dot(d,d)<reach*reach;
+}
 fn axiom_lighting(p:vec3<f32>,n:vec3<f32>)->vec3<f32> {
  var color=vec3<f32>(0.0);for(var i=0u;i<axiom_light_count();i=i+1u) {
+  if !axiom_light_reaches(i,p) {continue;}
   let light=g.lights[i];let sample=local_light_sample(light,p,n);
   var visible=1.0;
   if sample.falloff*sample.ndl*sample.cone>0.0 {visible=axiom_local_shadow(light,p,n);}
