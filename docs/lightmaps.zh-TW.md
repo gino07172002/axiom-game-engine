@@ -190,7 +190,7 @@
 
 ## 熱重載、存檔與打包
 
-- `play --watch` 或協定 `{"op":"reload_assets"}`:改過的圖集重新上傳(權重 0 而沒有載入的,等到打開時才讀新的檔案),`OnChange` 反射探針重烘;刪除或損毀的圖集退回環境光並回報 `failed`。開 `--watch` 時修好檔案會自動恢復;沒開時要再送一次 `reload_assets`。
+- `play --watch` 或協定 `{"op":"reload_assets"}`:改過的圖集重新上傳(權重 0 而沒有載入的,等到打開時才讀新的檔案),`OnChange` 反射探針重烘;刪除或損毀的圖集退回環境光並回報 `failed`。開 `--watch` 時修好檔案會自動恢復;監看以檔案大小和修改時間判斷圖集有沒有變(和模型檔相同),兩者都沒變的替換要自己送 `reload_assets`;沒開時要再送一次 `reload_assets`。
 - 圖集不進 revision;資料庫重開、`undo` 後照樣綁定。
 - `axiom --pack DIR package --out OUT` 會把宣告的圖集一起打包,但打包的是**套件裡的 `world.json`**,不是資料庫。用 ACL 做的場景要先 `axiom --db w.sqlite export DIR/world.json` 寫回套件;目前 `export` 會把圖集路徑寫成已驗證的絕對路徑,打包時被拒(`escapes package root`),要把 `render.lightmaps.maps.ID.path` 改回套件相對路徑(例 `lightmaps/room.hdr`)後再 `package`;`render.mesh_library.meshes.ID.path`(GLB)、天空 / 探針圖也一樣要改回相對路徑,否則打包可能成功但遊戲去作者電腦上的絕對路徑找檔案(E3 M4 實測;已列入 backlog)。
 

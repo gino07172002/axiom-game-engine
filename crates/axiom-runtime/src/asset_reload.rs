@@ -140,6 +140,8 @@ pub(crate) struct Reload {
     last_poll: Option<Instant>,
     /// The running `watch` file scan (off the main thread).
     scanning: Option<Job<Vec<Scanned>>>,
+    /// Kept between scans until a reload reads the files anew.
+    atlas_hashes: KnownHashes,
     /// Slowest `watch` poll on the main thread (milliseconds; the scan itself is not).
     watch_poll_ms: f64,
     /// Slowest `watch` scan on its worker (milliseconds).
@@ -298,6 +300,35 @@ type Stamp = Vec<(PathBuf, u64, Option<SystemTime>)>;
 /// One watched file, whether it is an `env:` image, and its stamp (or why it could not be read).
 type Scanned = (PathBuf, bool, Result<Stamp, String>);
 
+/// The hashes of files that are not read again while their size and time stay the same, as for
+/// models: the lightmaps, of which a world may have hundreds of megabytes. A scan fills it file by
+/// file, so that one that runs out of time leaves less for the next.
+#[derive(Clone, Default)]
+struct KnownHashes(std::sync::Arc<std::sync::Mutex<BTreeMap<PathBuf, KnownHash>>>);
+/// Size, modification time and hash.
+type KnownHash = (u64, SystemTime, u64);
+
+impl KnownHashes {
+    fn stamp(&self, path: &std::path::Path) -> Result<(u64, Option<SystemTime>), String> {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{e}"))?;
+        let mtime = meta.modified().ok();
+        let known = self.0.lock().ok().and_then(|all| all.get(path).copied());
+        if let Some((size, time, hash)) = known {
+            if size == meta.len() && Some(time) == mtime && meta.is_file() {
+                return Ok((hash, mtime));
+            }
+        }
+        let (hash, read_mtime) = env_file_stamp(path)?;
+        // One written just now may be written again within the resolution of its time.
+        let old = mtime.and_then(|t| t.elapsed().ok()) >= Some(Duration::from_secs(2));
+        if let (Ok(mut all), Some(time), true) = (self.0.lock(), mtime, old && read_mtime == mtime)
+        {
+            all.insert(path.to_path_buf(), (meta.len(), time, hash));
+        }
+        Ok((hash, read_mtime))
+    }
+}
+
 /// Bounded FNV-1a byte hash for a watched `.hdr`/`.png` environment image opened strictly through
 /// [`axiom_core::open_verified_env_file`] so watcher/reload reads enforce live root containment
 /// and symlink rejection while detecting same-size, same-mtime replacements.
@@ -332,14 +363,27 @@ fn env_file_hash(path: &std::path::Path) -> std::result::Result<u64, String> {
 /// What `watch` compares between polls, per model file: its own and its folder's files'
 /// sizes and times (and standalone single-file byte hash for watched environment `.hdr`/`.png`
 /// images so deleting or editing an unrelated sibling in the same folder never dirties them).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn scan(paths: Vec<PathBuf>, p: &crate::jobs::Progress) -> Vec<Scanned> {
     scan_with_env(paths, std::collections::BTreeSet::new(), p)
 }
 
+#[cfg(test)]
 fn scan_with_env(
     paths: Vec<PathBuf>,
     env_paths: std::collections::BTreeSet<PathBuf>,
+    p: &crate::jobs::Progress,
+) -> Vec<Scanned> {
+    scan_files(paths, env_paths, BTreeSet::new(), KnownHashes::default(), p)
+}
+
+/// `atlases`: those of `env_paths` that are lightmaps and nothing else, with what earlier scans
+/// know of them.
+fn scan_files(
+    paths: Vec<PathBuf>,
+    env_paths: BTreeSet<PathBuf>,
+    atlases: BTreeSet<PathBuf>,
+    known: KnownHashes,
     p: &crate::jobs::Progress,
 ) -> Vec<Scanned> {
     let folder = |path: &PathBuf| {
@@ -366,8 +410,13 @@ fn scan_with_env(
     paths
         .into_iter()
         .map(|path| {
+            if p.cancelled() {
+                return None;
+            }
             let is_env = env_paths.contains(&path);
-            let stamp = if is_env {
+            let stamp = if atlases.contains(&path) {
+                (known.stamp(&path)).map(|(hash, mtime)| vec![(path.clone(), hash, mtime)])
+            } else if is_env {
                 env_file_stamp(&path).map(|(hash, mtime)| vec![(path.clone(), hash, mtime)])
             } else {
                 (|| {
@@ -390,9 +439,10 @@ fn scan_with_env(
                     Ok(files)
                 })()
             };
-            (path, is_env, stamp)
+            Some((path, is_env, stamp))
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 /// Watchdog of one `watch` scan (at most 64 folders of at most 512 files each).
@@ -492,6 +542,7 @@ impl Reload {
         }
         let is_dormant = move |path: &std::path::Path| dormant.contains(&*path.to_string_lossy());
         let sizes = runtime.lightmaps.sizes.clone();
+        self.atlas_hashes = KnownHashes::default();
         let world = runtime.state.compiled.source.clone();
         let registry = runtime.registry_clone();
         // Entities keep their handles in the rebuilt runtime (its factories see the final ones).
@@ -871,8 +922,13 @@ impl Reload {
             .filter(|(id, _)| id.starts_with("env:"))
             .map(|(_, s)| s.path.clone())
             .collect();
+        let atlases = (env_paths.iter())
+            .filter(|path| runtime.lightmaps.only_atlas(&path.to_string_lossy()))
+            .cloned()
+            .collect();
+        let known = self.atlas_hashes.clone();
         if let Ok(job) = Job::spawn("asset_watch", "model files", SCAN_TIMEOUT, move |p| {
-            scan_with_env(paths, env_paths, p)
+            scan_files(paths, env_paths, atlases, known, p)
         }) {
             self.scanning = Some(job);
         }
@@ -1600,6 +1656,59 @@ mod tests {
         source.options.strict = true;
         assert_ne!(second, content_hash(&source).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Hundreds of megabytes of lightmaps are not read once per second.
+    #[test]
+    fn a_watch_scan_reads_a_lightmap_again_only_when_its_time_or_size_changes() {
+        let dir = std::env::temp_dir().join(format!("axiom_known_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let path = dir.join("lamp.hdr");
+        let hour = SystemTime::now() - Duration::from_secs(3600);
+        let write = |bytes: &[u8], time: SystemTime| {
+            std::fs::write(&path, bytes).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        write(b"one", hour);
+        axiom_core::record_verified_env_path(path.to_string_lossy().into_owned(), dir.clone());
+        let known = KnownHashes::default();
+        let hash = |atlas: bool| {
+            let paths = BTreeSet::from([path.clone()]);
+            let atlases = if atlas {
+                paths.clone()
+            } else {
+                BTreeSet::new()
+            };
+            let (all, known) = (vec![path.clone()], known.clone());
+            let mut job = Job::spawn("asset_watch", "known", SCAN_TIMEOUT, move |p| {
+                scan_files(all, paths, atlases, known, p)
+            })
+            .unwrap();
+            let done = job.poll_within(Duration::from_secs(30));
+            let Some(Outcome::Done { value, .. }) = done else {
+                panic!("the scan did not finish");
+            };
+            value[0].2.clone().map(|stamp| stamp[0].1)
+        };
+        let one = hash(true).unwrap();
+        write(b"two", hour);
+        assert_eq!(hash(true).unwrap(), one);
+        // A sky is read every time.
+        assert_ne!(hash(false).unwrap(), one);
+        write(b"two", hour + Duration::from_secs(5));
+        let two = hash(true).unwrap();
+        assert_ne!(two, one);
+        // One that was written just now is not relied on.
+        let now = SystemTime::now() + Duration::from_secs(60);
+        write(b"six", now);
+        assert_ne!(hash(true).unwrap(), two);
+        write(b"two", now);
+        assert_eq!(hash(true).unwrap(), two);
+        std::fs::remove_file(&path).unwrap();
+        assert!(hash(true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

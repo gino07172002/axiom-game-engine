@@ -172,6 +172,13 @@ struct Fade {
     steps: u32,
 }
 
+impl Fade {
+    /// Before it is over.
+    fn value(&self) -> f32 {
+        self.from + (self.to - self.from) * (self.step as f32 / self.steps as f32)
+    }
+}
+
 fn fixed_steps(seconds: f32) -> u32 {
     (seconds / crate::world::FIXED_DT).round() as u32
 }
@@ -285,6 +292,8 @@ impl Weights {
             sizes.extend(ptrs.keys().cloned());
             let keep = |name: &str| lightmaps.weights.get(name).is_some_and(|w| w.keep);
             kept.extend(uses.weighted(keep).into_iter().map(str::to_owned));
+        }
+        if !ptrs.is_empty() {
             let images = axiom_core::collect_world_env_paths_with_ptrs(&compiled.source);
             shared.extend((images.into_iter()).filter_map(|(ptr, path)| {
                 (!ptr.starts_with(&atlas_prefix()) && ptrs.contains_key(&path)).then_some(path)
@@ -444,8 +453,7 @@ impl Weights {
             let was = now.value > 0.0;
             fade.step += steps;
             if fade.step < fade.steps {
-                let share = fade.step as f32 / fade.steps as f32;
-                now.value = fade.from + (fade.to - fade.from) * share;
+                now.value = fade.value();
             } else {
                 now.value = fade.to;
                 now.settled = fade.to;
@@ -546,7 +554,8 @@ impl Weights {
             weight.clearing = saved.clearing && saved.fade.is_some();
             weight.fade = saved.fade;
             let now = &mut Arc::make_mut(&mut self.frame.weights)[i];
-            now.value = saved.value;
+            // What the next step shows is what the budget is checked with.
+            now.value = saved.fade.map_or(saved.value, |f| f.value());
             now.settled = saved.settled.unwrap_or(saved.value);
             // Not as the world started: a layer that still loads is not lit by the ambient light.
             now.changes = now.changes.wrapping_add(1);
