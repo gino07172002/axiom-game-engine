@@ -66,6 +66,10 @@ pub struct PlayerSettings {
     pub invert_y: bool,
     pub display: DisplayMode,
     pub vsync: bool,
+    /// Share of the window's width and height the world is drawn with; the interface keeps all.
+    pub render_scale: f32,
+    /// Frames per second at most; 0 is no limit ([`Self::frame_limit`]).
+    pub max_fps: f32,
     pub shadows: ShadowQuality,
     pub fxaa: bool,
 }
@@ -79,6 +83,8 @@ impl Default for PlayerSettings {
             invert_y: false,
             display: DisplayMode::Window,
             vsync: true,
+            render_scale: 1.0,
+            max_fps: 0.0,
             shadows: ShadowQuality::Medium,
             fxaa: true,
         }
@@ -86,7 +92,7 @@ impl Default for PlayerSettings {
 }
 
 /// Every key, its kind and (for numbers) its range.
-pub const KEYS: [(&str, &str); 9] = [
+pub const KEYS: [(&str, &str); 11] = [
     ("audio.master", "number 0..1"),
     ("audio.music", "number 0..1"),
     ("audio.sfx", "number 0..1"),
@@ -94,6 +100,8 @@ pub const KEYS: [(&str, &str); 9] = [
     ("mouse.invert_y", "bool"),
     ("display.mode", "window|borderless|fullscreen"),
     ("display.vsync", "bool"),
+    ("display.render_scale", "number 0.5..1"),
+    ("display.max_fps", "number 0..360 (0 = no limit)"),
     ("quality.shadows", "low|medium|high"),
     ("quality.fxaa", "bool"),
 ];
@@ -103,6 +111,8 @@ pub fn range(key: &str) -> Option<(f64, f64)> {
     match key {
         "audio.master" | "audio.music" | "audio.sfx" => Some((0.0, 1.0)),
         "mouse.sensitivity" => Some((0.1, 5.0)),
+        "display.render_scale" => Some((0.5, 1.0)),
+        "display.max_fps" => Some((0.0, 360.0)),
         _ => None,
     }
 }
@@ -126,10 +136,19 @@ impl PlayerSettings {
             "mouse.invert_y" => json!(self.invert_y),
             "display.mode" => json!(self.display.name()),
             "display.vsync" => json!(self.vsync),
+            "display.render_scale" => n(self.render_scale),
+            "display.max_fps" => n(self.max_fps),
             "quality.shadows" => json!(self.shadows.name()),
             "quality.fxaa" => json!(self.fxaa),
             _ => return Err(unknown(key)),
         })
+    }
+
+    /// The shortest time from one frame to the next that `display.max_fps` asks for. A limit under
+    /// 15 counts as 15: with less, the menu that raises it again can hardly be used.
+    pub fn frame_limit(&self) -> Option<std::time::Duration> {
+        (self.max_fps >= 1.0)
+            .then(|| std::time::Duration::from_secs_f32(1.0 / self.max_fps.max(15.0)))
     }
 
     /// A number key's value (sliders).
@@ -172,6 +191,8 @@ impl PlayerSettings {
             "mouse.invert_y" => self.invert_y = flag(value)?,
             "display.mode" => self.display = pick(key, value, &DisplayMode::ALL)?,
             "display.vsync" => self.vsync = flag(value)?,
+            "display.render_scale" => self.render_scale = number(value)?,
+            "display.max_fps" => self.max_fps = number(value)?,
             "quality.shadows" => self.shadows = pick(key, value, &ShadowQuality::ALL)?,
             "quality.fxaa" => self.fxaa = flag(value)?,
             _ => return Err(unknown(key)),

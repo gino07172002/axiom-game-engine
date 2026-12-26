@@ -41,7 +41,7 @@ struct Out { @builtin(position) clip:vec4<f32>, @location(0) normal:vec3<f32>, @
  if width<0.0 {
   let p11=max(length(vec3<f32>(g.view_proj[0].y,g.view_proj[1].y,g.view_proj[2].y)),1e-6);
   let w=(g.view_proj*vec4<f32>(p,1.0)).w;
-  width=-width*2.0*w/(max(g.sky_viewport.w,1.0)*p11);
+  width=-width*2.0*w/(max(axiom_window_pixels(g.sky_viewport.w),1.0)*p11);
  }
  return g.view_proj*vec4<f32>(p+n*width,1.0);
 }@fragment fn fs_outline()->@location(0) vec4<f32>{

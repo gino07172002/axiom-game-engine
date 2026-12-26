@@ -11,12 +11,14 @@ struct SunLight {direction_shadow:vec4<f32>,color:vec4<f32>,specular:vec4<f32>}
 // authors lighting (directional light or render.environment); fog = (rgb, k) with 1-exp(-d²k).
 // Sky (render.environment sky; lighting.rs SkyParams): sky_zenith.w = mode (0 none = legacy
 // screen gradient, 1 gradient, 2 procedural), sky_horizon.w = shape, sky_ground.w = scale,
-// sky_sun = (cos sun-disk half angle (> 1 = no disk), haze, 0, 0). Sun = suns[0].
+// sky_sun = (cos sun-disk half angle (> 1 = no disk), haze, r, 0). Sun = suns[0]. A framebuffer pixel
+// is 1 + r pixels of the window (display.render_scale): sizes authored in pixels go by the window.
 // sky_viewport = this view's viewport (x, y, width, height) in framebuffer pixels.
 // ambient_ground.w = 1 while the view renders into the HDR target (render.environment.post.hdr):
 // lit shaders then write linear radiance and the post pass tone maps (hdr.rs).
 struct Globals { view_proj: mat4x4<f32>, light_vp: mat4x4<f32>, eye_time: vec4<f32>, accent: vec4<f32>, lights:array<LocalLight,32>, view_params:vec4<f32>, suns:array<SunLight,4>, ambient_sky:vec4<f32>, ambient_equator:vec4<f32>, ambient_ground:vec4<f32>, fog:vec4<f32>, inv_view_proj: mat4x4<f32>, sky_zenith:vec4<f32>, sky_horizon:vec4<f32>, sky_ground:vec4<f32>, sky_sun:vec4<f32>, sky_viewport:vec4<f32> }
 @group(0) @binding(0) var<uniform> g: Globals;
+fn axiom_window_pixels(framebuffer:f32)->f32 {return framebuffer*(1.0+g.sky_sun.z);}
 
 // Sky radiance toward unit direction d (the formula of SkyParams::radiance); disk adds the sun.
 fn axiom_sky(d:vec3<f32>,disk:bool)->vec3<f32> {

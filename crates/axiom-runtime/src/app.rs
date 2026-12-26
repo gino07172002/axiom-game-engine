@@ -233,6 +233,8 @@ struct App {
     /// Settings change count last applied to the window and surface (plan S3); they may not
     /// exist yet when the audio volumes are applied.
     display_applied: u64,
+    /// When the next frame may start (`display.max_fps`).
+    frame_due: Instant,
     /// Window size before the player went fullscreen, restored when they return to a window.
     windowed_size: Option<winit::dpi::PhysicalSize<u32>>,
     /// File ▸ Exit requested from the editor.
@@ -1117,6 +1119,7 @@ impl App {
             settings_world: String::new(),
             settings_applied: u64::MAX,
             display_applied: u64::MAX,
+            frame_due: Instant::now(),
             windowed_size: None,
             settings_written: 0,
             game_ctx: None,
@@ -3182,9 +3185,10 @@ impl App {
                 renderer.set_vsync(settings.vsync);
                 renderer.set_shadow_texels(settings.shadows.texels());
                 renderer.player_fxaa = settings.fxaa;
-                // The editor owns its window (View ▸ Fullscreen); the player's display mode
-                // applies to a played game only.
+                // The editor owns its window (View ▸ Fullscreen): the player's display mode and
+                // render scale apply to a played game only.
                 if self.editor.is_none() {
+                    renderer.set_render_scale(settings.render_scale);
                     let want = fullscreen_for(window, settings.display);
                     match (window.fullscreen().is_some(), want.is_some()) {
                         (false, true) => self.windowed_size = Some(window.inner_size()),
@@ -5550,10 +5554,8 @@ impl ApplicationHandler for App {
             }
             return;
         }
+        // `about_to_wait` asks for the next frame, when it is due.
         if self.ui_host_pointer(&event) {
-            if let Some(window) = &self.window {
-                window.request_redraw();
-            }
             return;
         }
         // Enter on a focused button of a system's HUD is not also the host's (which resumes).
@@ -5777,9 +5779,36 @@ impl ApplicationHandler for App {
                 event_loop.exit();
             }
         } else if let Some(window) = &self.window {
+            // The editor draws as fast as the screen shows it: the limit is the player's.
+            let limit = match self.editor {
+                Some(_) => None,
+                None => self.runtime.player_settings().0.frame_limit(),
+            };
+            if let Some(limit) = limit {
+                let now = Instant::now();
+                let Some(next) = next_frame(self.frame_due, now, limit) else {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(self.frame_due));
+                    return;
+                };
+                self.frame_due = next;
+            }
+            event_loop.set_control_flow(ControlFlow::Poll);
             window.request_redraw();
         }
     }
+}
+
+/// When the frame after the one that starts now may start, or `None` when it is not `due` yet.
+/// A frame that is a little late does not delay the ones after it.
+fn next_frame(due: Instant, now: Instant, limit: std::time::Duration) -> Option<Instant> {
+    (now >= due).then(|| {
+        let next = due + limit;
+        if next > now {
+            next
+        } else {
+            now + limit
+        }
+    })
 }
 
 /// The winit fullscreen state for the player's `display.mode` (plan S3). Exclusive fullscreen
@@ -5817,6 +5846,25 @@ mod tests {
     use super::*;
     use axiom_core::Edit;
     use serde_json::{json, Value};
+
+    #[test]
+    fn frames_keep_the_distance_of_the_limit() {
+        let ms = std::time::Duration::from_millis;
+        let start = Instant::now();
+        let at = |n: u64| start + ms(n);
+        assert_eq!(next_frame(at(33), at(20), ms(33)), None, "not yet");
+        assert_eq!(next_frame(at(33), at(33), ms(33)), Some(at(66)));
+        assert_eq!(
+            next_frame(at(33), at(40), ms(33)),
+            Some(at(66)),
+            "a bit late"
+        );
+        assert_eq!(
+            next_frame(at(33), at(500), ms(33)),
+            Some(at(533)),
+            "no burst"
+        );
+    }
 
     #[test]
     fn camera_drag_and_wheel_yield_to_ui_and_focus_loss() {

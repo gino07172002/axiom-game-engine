@@ -78,7 +78,7 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) world: vec3<f3
 @fragment fn fs_sky(@builtin(position) p:vec4<f32>)->@location(0) vec4<f32> {
     if g.sky_zenith.w<0.5 {
         // Legacy background: a fixed screen-space gradient (pixels from the top).
-        let horizon=clamp(p.y/1000.0,0.0,1.0);
+        let horizon=clamp(axiom_window_pixels(p.y)/1000.0,0.0,1.0);
         return vec4<f32>(mix(vec3<f32>(0.018,0.032,0.055),vec3<f32>(0.12,0.18,0.21),horizon),1.0);
     }
     // Authored sky: the world direction through this pixel. NDC comes from the pixel and the

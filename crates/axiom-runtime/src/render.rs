@@ -79,6 +79,8 @@ pub struct Renderer {
     present_modes: Vec<wgpu::PresentMode>,
     /// Sun shadow map size (player `quality.shadows`, plan S4).
     shadow_texels: u32,
+    /// Player `display.render_scale`.
+    world: crate::world_scale::WorldScale,
     /// Player `quality.fxaa`: false turns off the FXAA the world asks for (it never adds it).
     pub player_fxaa: bool,
     pub egui: egui_wgpu::Renderer,
@@ -527,12 +529,14 @@ impl Renderer {
         let post =
             crate::postfx_gpu::PostGpu::new(&device, format, config.width, config.height, &depth);
         let finish = crate::hdr::Finish::new(&device, format);
+        let world = crate::world_scale::WorldScale::new(&device, format);
         let ssao = crate::ssao::SsaoGpu::new(&device, format);
         Ok(Self {
             surface,
             vfx,
             post,
             finish,
+            world,
             ssao,
             pipeline_layout,
             scene_shader: shader,
@@ -707,10 +711,24 @@ impl Renderer {
         );
     }
 
-    /// `observe` -> `metrics.quality`: the sun shadow map size and whether the player
-    /// allows FXAA.
+    /// Player `display.render_scale`: the world is drawn with this share of the window's width and
+    /// height (0.5 to 1) and enlarged; the interface keeps every pixel.
+    pub fn set_render_scale(&mut self, scale: f32) {
+        if self.world.set(scale) {
+            self.resize_world();
+        }
+    }
+
+    /// The pixels of the frame the world is drawn in.
+    fn world_size(&self) -> [u32; 2] {
+        let window = [self.config.width, self.config.height];
+        crate::world_scale::world_size(window, self.world.scale())
+    }
+
+    /// `observe` -> `metrics.quality`: the sun shadow map size, whether the player allows FXAA,
+    /// and the pixels of the world (`display.render_scale`).
     pub fn quality_observation(&self) -> serde_json::Value {
-        serde_json::json!({"shadow_map":self.shadow_texels,"fxaa":self.player_fxaa})
+        serde_json::json!({"shadow_map":self.shadow_texels,"fxaa":self.player_fxaa,"world_size":self.world_size()})
     }
 
     /// The present mode the surface is configured with, as `observe` reports it.
@@ -731,11 +749,17 @@ impl Renderer {
         self.config.width = size.width;
         self.config.height = size.height;
         self.surface.configure(&self.device, &self.config);
-        self.depth = depth_view(&self.device, size.width, size.height, "scene depth", true);
+        self.resize_world();
+    }
+
+    fn resize_world(&mut self) {
+        let [width, height] = self.world_size();
+        self.depth = depth_view(&self.device, width, height, "scene depth", true);
         self.depth_epoch = self.depth_epoch.wrapping_add(1);
         self.vfx.resize(&self.device, &self.uniform, &self.depth);
-        self.post
-            .resize(&self.device, size.width, size.height, &self.depth);
+        self.post.resize(&self.device, width, height, &self.depth);
+        let window = [self.config.width, self.config.height];
+        self.world.resize(&self.device, window);
     }
 
     /// What `requested` (and any active `source: scene` reflection probes) need that is not
@@ -1139,13 +1163,14 @@ impl Renderer {
             views.len() <= axiom_core::MAX_CAMERAS,
             "camera budget exceeded"
         );
+        let [world_width, world_height] = self.world_size();
         if !snapshot.postfx.is_empty() {
             self.post.prepare(
                 &self.queue,
                 &snapshot.postfx,
                 views,
-                self.config.width,
-                self.config.height,
+                world_width,
+                world_height,
                 snapshot.tick,
             );
         }
@@ -1167,8 +1192,8 @@ impl Renderer {
                 &self.queue,
                 finish_settings,
                 views.iter().map(|v| v.camera.viewport),
-                self.config.width,
-                self.config.height,
+                world_width,
+                world_height,
             );
         }
         let lighting = crate::lighting::pack_with_texels(snapshot, self.shadow_texels);
@@ -1184,9 +1209,11 @@ impl Renderer {
         let mut ssao_views = [crate::ssao::SsaoViewInput::default(); axiom_core::MAX_CAMERAS];
         let mut ssao_view_count = 0usize;
         for (i, v) in views.iter().enumerate() {
-            let (viewport, scissor) =
-                pixel_rect(v.camera.viewport, self.config.width, self.config.height);
-            let aspect = viewport[2] / viewport[3];
+            let (viewport, scissor) = pixel_rect(v.camera.viewport, world_width, world_height);
+            // That of the window, by which the pointer ray and the culling go: with a render scale
+            // the world has whole pixels of its own.
+            let (shown, _) = pixel_rect(v.camera.viewport, self.config.width, self.config.height);
+            let aspect = shown[2] / shown[3];
             let projection = match v.camera.projection {
                 axiom_core::Projection::Perspective { fov_degrees } => Mat4::perspective_rh(
                     fov_degrees.to_radians(),
@@ -1244,6 +1271,7 @@ impl Renderer {
                 sky,
                 sky_viewport: viewport,
             };
+            global.sky[3][2] = shown[3] / viewport[3] - 1.0;
             if self.unlit_view == Some(v.id.as_str()) {
                 unlit_globals(&mut global);
             } else if snapshot.debug_overlay.shading != crate::presentation::DebugShading::Lit {
@@ -1274,8 +1302,8 @@ impl Renderer {
                     &ssao_views[..ssao_view_count],
                     &self.depth,
                     self.depth_epoch,
-                    self.config.width,
-                    self.config.height,
+                    world_width,
+                    world_height,
                 );
             } else {
                 self.ssao.release_targets();
@@ -1873,8 +1901,10 @@ impl Renderer {
         }
         // HDR: every view draws into the float target and is tone mapped (into the postfx
         // scene colour when there are volumes). FXAA: the low dynamic range frame is drawn
-        // into its own target and filtered into the swapchain after the last view.
-        let ldr_out = self.finish.ldr_view().unwrap_or(&view);
+        // into its own target and filtered after the last view, into the swapchain or, with a
+        // render scale, into the image that is enlarged to it.
+        let world_out = self.world.view().unwrap_or(&view);
+        let ldr_out = self.finish.ldr_view().unwrap_or(world_out);
         let world_color = if let Some(hdr_view) = self.finish.hdr_view() {
             hdr_view
         } else if !snapshot.postfx.is_empty() {
@@ -1948,11 +1978,8 @@ impl Renderer {
             (false, false)
         };
         for (i, camera_view) in views.iter().enumerate() {
-            let ([x, y, w, h], [sx, sy, sw, sh]) = pixel_rect(
-                camera_view.camera.viewport,
-                self.config.width,
-                self.config.height,
-            );
+            let ([x, y, w, h], [sx, sy, sw, sh]) =
+                pixel_rect(camera_view.camera.viewport, world_width, world_height);
             let apply_ssao = ssao_runnable
                 && self.unlit_view != Some(camera_view.id.as_str())
                 && sw > 0
@@ -2270,8 +2297,8 @@ impl Renderer {
                     ldr_out,
                     i as u32,
                     camera_view.camera.viewport,
-                    self.config.width,
-                    self.config.height,
+                    world_width,
+                    world_height,
                 );
                 stats.add(1, 1);
                 self.timer
@@ -2279,7 +2306,11 @@ impl Renderer {
             }
         }
         if post.fxaa && !views.is_empty() {
-            let calls = self.finish.fxaa(&mut encoder, &mut self.timer, &view);
+            let calls = self.finish.fxaa(&mut encoder, &mut self.timer, world_out);
+            stats.add(calls, u64::from(calls));
+        }
+        if !views.is_empty() {
+            let calls = self.world.draw(&mut encoder, &mut self.timer, &view);
             stats.add(calls, u64::from(calls));
         }
         // No world pass wrote the frame: the first interface pass starts from a cleared one.

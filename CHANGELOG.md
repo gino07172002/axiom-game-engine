@@ -33,6 +33,7 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 行為:`shadow_follow_camera` 開啟時,`RuntimeSystem::extract` 看到的 `RenderFrame::shadow_center` 已經有值(以前是 `None`,全部系統跑完才算)。系統照樣可以直接指定別的中心;只在它是 `None` 時才指定的外掛要改成一律指定。
 - `render.mesh_library` 的上限從 128 個模型提高到 512 個。
 - **破壞性**(只影響自己組 IBL 的程式):移除 `ibl::with_lightmap_atlases`、`lightmap::atlas_signature`、`MeshRenderer::lightmap_signature`,改用 `IblPlan::build_with_atlases` 與 `MeshRenderer::lightmap_content`;`IblPlan` 多了欄位 `content`。
+- **新增**:玩家設定 `display.render_scale`(3D 畫面的解析度比例,0.5–1,介面維持視窗解析度)與 `display.max_fps`(每秒幀數上限)。**破壞性**(只影響用欄位建立 `PlayerSettings` 或 `match` 列舉 `gpu_timing::Section` 的程式):`PlayerSettings` 多了 `render_scale`、`max_fps`,`Section` 多了 `Upscale`。見 `docs/ui-styling.zh-TW.md`「玩家設定」。
 - 行為:系統的 HUD 畫不出來時(例如 GPU 不支援),宿主改畫通用的開始／暫停列,不再有 egui 版的 HUD。
 
 ## 未發行(引擎／玩法解耦 M6)

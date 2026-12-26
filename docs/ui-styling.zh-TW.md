@@ -121,7 +121,7 @@ ui fade {"variable":"screen_cover","color":[24,46,54,255],"ticks":90,"direction"
 
 ## 玩家設定(音量等)
 
-- 引擎定義固定的設定鍵:`audio.master`、`audio.music`、`audio.sfx`(0–1)、`mouse.sensitivity`(0.1–5)、`mouse.invert_y`、`display.mode`(window / borderless / fullscreen)、`display.vsync`、`quality.shadows`(low / medium / high)、`quality.fxaa`。
+- 引擎定義固定的設定鍵:`audio.master`、`audio.music`、`audio.sfx`(0–1)、`mouse.sensitivity`(0.1–5)、`mouse.invert_y`、`display.mode`(window / borderless / fullscreen)、`display.vsync`、`display.render_scale`(0.5–1)、`display.max_fps`(0–360,0 = 不限)、`quality.shadows`(low / medium / high)、`quality.fxaa`。
 - 作者用 `settings default KEY VALUE` 寫預設值(`game.settings` 資源)。
 - 玩家改設定用指令 `{"kind":"setting","key":…,"value":…}`:按鈕直接送,滑桿寫成 `"command":{"kind":"setting","key":"audio.master"}`(值由滑桿填入)。
 - 設定存在玩家自己的設定檔 `settings/<world id>.json`(資料庫旁;打包的遊戲在 `%APPDATA%\Axiom\<id>\settings\`),不進世界的修訂、也不進存檔;重開遊戲時讀回。設定檔壞掉時用預設值並回報。
@@ -135,6 +135,10 @@ ui fade {"variable":"screen_cover","color":[24,46,54,255],"ticks":90,"direction"
     - 關掉垂直同步時用 mailbox,不支援就用 immediate,都不支援時維持 FIFO。
     - `observe` 的 `metrics.display` 回報實際的模式、present mode 和視窗大小。
     - 編輯器裡不套用視窗模式,編輯器有自己的全螢幕切換。
+  - 效能:
+    - `display.render_scale` 是 3D 畫面佔視窗寬、高的比例(0.5 = 四分之一的像素),畫完再放大到整個視窗;HUD 與選單維持視窗的解析度,字不會變糊。`observe` 的 `metrics.quality.world_size` 是 3D 畫面實際的像素。
+    - `display.max_fps` 限制每秒幾幀,0 = 不限;小於 15 當成 15。等待下一幀時主執行緒休眠,GPU 與 CPU 都閒著。
+    - 兩個都只用在玩家的遊戲視窗。編輯器不套用;`--screenshot` 等無視窗的執行會套用比例,不限幀。
   - 畫質:`quality.shadows` 把太陽陰影貼圖設成 1024 / 2048 / 4096(預設 medium = 2048,和以前一樣)。
     - `quality.fxaa` 關掉時,即使世界的 `post antialiasing fxaa` 開著也不跑 FXAA。
     - 開著時照世界的設定,不會替沒開 FXAA 的世界加上。

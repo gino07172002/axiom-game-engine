@@ -23,11 +23,12 @@ pub enum Section {
     Bloom,
     Tonemap,
     Fxaa,
+    Upscale,
     GameUi,
     Ui,
 }
 
-pub const SECTIONS: usize = 12;
+pub const SECTIONS: usize = 13;
 
 impl Section {
     pub const ALL: [Section; SECTIONS] = [
@@ -41,6 +42,7 @@ impl Section {
         Section::Bloom,
         Section::Tonemap,
         Section::Fxaa,
+        Section::Upscale,
         Section::GameUi,
         Section::Ui,
     ];
@@ -57,6 +59,7 @@ impl Section {
             Section::Bloom => "bloom",
             Section::Tonemap => "tonemap",
             Section::Fxaa => "fxaa",
+            Section::Upscale => "upscale",
             Section::GameUi => "game_ui",
             Section::Ui => "ui",
         }
@@ -72,7 +75,7 @@ pub struct GpuFrame {
 
 /// Timestamps one frame may write: the start, VFX compute, sun and local shadows, up to seven
 /// per camera view (world opaque, SSAO, world transparent, VFX, bloom, tone map, post;
-/// `MAX_CAMERAS` = 8), FXAA and two interface passes is 63.
+/// `MAX_CAMERAS` = 8), FXAA, the upscale and two interface passes is 64.
 const QUERIES: u32 = 64;
 /// Frames in flight at most (readbacks usually complete 1–3 frames later).
 const SLOTS: usize = 4;
@@ -384,7 +387,7 @@ mod tests {
         assert!(frame(&[10], &sections, 1.0).is_none());
         assert_eq!(
             Section::ALL.map(|s| s as usize),
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            std::array::from_fn(|i| i),
             "ALL indexes GpuFrame::ms"
         );
     }

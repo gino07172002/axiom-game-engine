@@ -67,6 +67,7 @@ pub mod vfx;
 pub mod vfx_gpu;
 pub mod vram;
 pub mod world;
+mod world_scale;
 pub mod writer;
 pub use app::{run, run_lazy, RunMode, RunOptions};
 pub use editor::validate_thumbnails_gpu;

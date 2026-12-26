@@ -22,6 +22,8 @@ fn keys_have_types_and_ranges() {
         ("audio.master", json!("loud"), "number"),
         ("mouse.sensitivity", json!(0.0), "0.1..5"),
         ("mouse.invert_y", json!(1), "true or false"),
+        ("display.render_scale", json!(0.4), "0.5..1"),
+        ("display.max_fps", json!(-1), "0..360"),
         (
             "display.mode",
             json!("tiny"),
@@ -32,6 +34,14 @@ fn keys_have_types_and_ranges() {
         let e = s.clone().set(key, &value).expect_err(key);
         assert!(format!("{e:#}").contains(needle), "{key} {value}: {e:#}");
     }
+    s.set("display.render_scale", &json!(0.75)).unwrap();
+    let limit = |s: &mut PlayerSettings, fps: f64| {
+        s.set("display.max_fps", &json!(fps)).unwrap();
+        s.frame_limit().map(|t| t.as_millis())
+    };
+    assert_eq!(limit(&mut s, 0.0), None);
+    assert_eq!(limit(&mut s, 2.0), Some(66), "15 at least");
+    assert_eq!(limit(&mut s, 30.0), Some(33));
     // Every key round-trips through the file form.
     let back = PlayerSettings::merged(PlayerSettings::default(), &s.to_json());
     assert_eq!(back, (s, vec![]));
