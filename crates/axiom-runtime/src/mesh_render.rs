@@ -1,6 +1,6 @@
 //! Textured indexed triangles from immutable mesh snapshots; independent of animation/gameplay.
 use crate::blended::Surface;
-use crate::lightmap::{DrawLayers, LightmapLayer, LightmapWeight};
+use crate::lightmap::{DrawLayers, FrameLightmaps, LightmapLayer, LightmapWeight};
 use crate::mesh_textures::{upload, MeshTextures, Shared, Use};
 use crate::presentation::MeshFrame;
 use anyhow::{ensure, Result};
@@ -1217,7 +1217,7 @@ impl MeshRenderer {
             _ => (&self.pipelines, &self.outline_pipeline),
         }
     }
-    /// `weights`: those of `render.lightmaps`. `authored_lighting`: the world authors lighting, the
+    /// `lightmaps`: `RenderFrame::lightmaps`. `authored_lighting`: the world authors lighting, the
     /// only look that samples lightmaps.
     /// `frame_images`: atlas decodes this frame must use (a strict capture's revalidated
     /// images); `load_atlas` decodes an atlas that is not uploaded (`IblGpu::request_atlas`).
@@ -1227,11 +1227,12 @@ impl MeshRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frames: &[MeshFrame],
-        weights: &[LightmapWeight],
+        lightmaps: &FrameLightmaps,
         authored_lighting: bool,
         frame_images: &BTreeMap<String, Arc<crate::ibl::EquirectImage>>,
         load_atlas: &mut dyn FnMut(&str) -> crate::ibl::AtlasLoad,
     ) -> Result<()> {
+        let weights = lightmaps.weights.as_slice();
         let mut active = vec![];
         let mut keep = BTreeSet::new();
         let mut uniforms = vec![];
@@ -1264,6 +1265,16 @@ impl MeshRenderer {
                         atlas.wanted = epoch;
                     }
                 }
+            }
+            for path in lightmaps.kept.iter() {
+                if let Some(atlas) = self.lightmaps.atlases.get_mut(path) {
+                    atlas.wanted = epoch;
+                }
+            }
+            // Also while no mesh in view shows them.
+            for path in lightmaps.kept.iter() {
+                self.lightmaps
+                    .bind(device, queue, path, frame_images, load_atlas);
             }
         }
         for frame in frames {
@@ -2301,12 +2312,7 @@ mod tests {
         assert!(stats.unready().is_none());
     }
 
-    /// Nothing is released for an atlas that cannot fit; otherwise the oldest unbound go first.
-    #[test]
-    fn more_parts_than_the_buffer_holds_keep_the_geometry() {
-        let Some((device, queue)) = crate::mesh_textures::tests::device() else {
-            return;
-        };
+    fn renderer(device: &wgpu::Device, queue: &wgpu::Queue) -> MeshRenderer {
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: crate::render::GLOBALS_SIZE,
@@ -2327,9 +2333,9 @@ mod tests {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         };
-        let mut meshes = MeshRenderer::new(
-            &device,
-            &queue,
+        MeshRenderer::new(
+            device,
+            queue,
             wgpu::TextureFormat::Rgba8UnormSrgb,
             &globals,
             &device
@@ -2339,9 +2345,61 @@ mod tests {
                 compare: Some(wgpu::CompareFunction::LessEqual),
                 ..Default::default()
             }),
-            &crate::shadow_local::LocalShadowGpu::new(&device),
-            &crate::ibl::IblGpu::new(&device),
-        );
+            &crate::shadow_local::LocalShadowGpu::new(device),
+            &crate::ibl::IblGpu::new(device),
+        )
+    }
+
+    /// The atlas of a weight with `keep` stays however long no mesh in view shows it.
+    #[test]
+    fn a_kept_atlas_stays_out_of_view() {
+        let Some((device, queue)) = crate::mesh_textures::tests::device() else {
+            return;
+        };
+        let mut meshes = renderer(&device, &queue);
+        let lamp = "D:/nowhere/layers_kept.hdr".to_string();
+        let image = Arc::new(crate::ibl::EquirectImage {
+            width: 1,
+            height: 1,
+            rgba16f: vec![0; 4],
+            file_sig: 0,
+            bytes_hash: 1,
+        });
+        let mut lightmaps = FrameLightmaps {
+            kept: Arc::new([lamp].into()),
+            ..Default::default()
+        };
+        let mut loads = 0;
+        let mut prepare = |meshes: &mut MeshRenderer, lightmaps: &FrameLightmaps| {
+            let mut load = |_: &str| {
+                loads += 1;
+                crate::ibl::AtlasLoad::Ready(image.clone())
+            };
+            let images = BTreeMap::new();
+            meshes
+                .prepare(&device, &queue, &[], lightmaps, true, &images, &mut load)
+                .unwrap();
+            meshes.lightmaps.atlases.len()
+        };
+        for _ in 0..LIGHTMAP_GRACE + 10 {
+            assert_eq!(prepare(&mut meshes, &lightmaps), 1);
+        }
+        lightmaps.kept = Default::default();
+        for _ in 0..LIGHTMAP_GRACE {
+            prepare(&mut meshes, &lightmaps);
+        }
+        assert_eq!(prepare(&mut meshes, &lightmaps), 0);
+        // Other tests may clear the shared image cache, which asks for it again.
+        assert!((1..LIGHTMAP_GRACE).contains(&loads), "{loads}");
+    }
+
+    /// Nothing is released for an atlas that cannot fit; otherwise the oldest unbound go first.
+    #[test]
+    fn more_parts_than_the_buffer_holds_keep_the_geometry() {
+        let Some((device, queue)) = crate::mesh_textures::tests::device() else {
+            return;
+        };
+        let mut meshes = renderer(&device, &queue);
         let mut world = axiom_core::World::empty("many");
         world.capabilities.insert("render".into(), 1);
         world.systems.push("geometry.prepare".into());
@@ -2369,7 +2427,7 @@ mod tests {
                     &device,
                     &queue,
                     &frames,
-                    &[],
+                    &Default::default(),
                     true,
                     &BTreeMap::new(),
                     &mut no_atlas,

@@ -56,13 +56,13 @@
 - `{"clear": true}` 讓遊戲改過的權重回到 `render.lightmaps` 寫的值,可以和 `weights`、`duration` 一起用。
 - **時段**:日景與夜景各一張,權重一個往 1、一個往 0。白天只靠環境光、晚上才有燈光圖時,用 `ambient` 的權重把環境光淡出。
 - 同一張圖可以用不同 `scale_offset` 放好幾層的內容;不過圖是整張載入的,會各自開關的層分成不同的圖才省得到顯存。
-- **顯存**:權重 0 而且沒有 `keep` 的圖不載入;約 600 幀沒用到就釋放。第一次打開時圖在背景解碼,那一層會晚幾幀出現,其他層不受影響,暗房間也不會先閃一下環境光。開燈要立刻有反應就用 `keep`。
-- **預算**算的是同時需要的圖。動作要求的組合(淡化時含淡出中的)放不下時回 `lightmap_budget`,什麼都不改;先把別的關掉,再送一個動作。
-- 權重是模擬狀態:隨固定步前進、存進檢查點、重播結果相同;編輯內容熱重載後,遊戲改過的值保留。
+- **顯存**:權重 0 而且沒有 `keep` 的圖不載入;約 600 幀沒用到就釋放。第一次打開時圖在背景解碼,那一層會晚幾幀出現,其他層不受影響,暗房間也不會先閃一下環境光;`on_change` 探針可能因此多拍一次。開燈要立刻有反應就用 `keep`:這些圖不論物件在不在鏡頭內都留在顯存。
+- **預算**算的是同時需要的圖。動作要求的組合(淡化時含淡出中的)放不下時回 `lightmap_budget`,什麼都不改;先把別的關掉,再送一個動作。讀不到或單邊超過 2048 的圖不佔預算,也不會讓動作失敗:那一層不顯示,原因在 `unused`。
+- 權重是模擬狀態:隨固定步前進、存進檢查點、重播結果相同;編輯內容熱重載後,遊戲改過的值保留;如果和編輯後需要的圖加起來超出預算,全部權重改用編寫的值。
 - `on_change` 反射探針在淡化**結束後**重拍一次,不是每一幀。
 - 每個像素多一次取樣是一層的成本;權重 0 的層不取樣。
 
-外掛可以在 `extract` 直接改 `RenderFrame::lightmaps.weights`(依名稱排序)或 `MeshFrame::lightmap` 的 `layers`。
+外掛可以在 `extract` 直接改 `RenderFrame::lightmaps.weights`(依名稱排序)或 `MeshFrame::lightmap` 的 `layers`。畫面用權重的 `value`;要讓 `on_change` 探針跟著重拍,也要改 `settled`。
 
 ## 代理流程(已實測)
 
@@ -190,7 +190,7 @@
 
 ## 熱重載、存檔與打包
 
-- `play --watch` 或協定 `{"op":"reload_assets"}`:改過的圖集重新上傳,`OnChange` 反射探針重烘;刪除或損毀的圖集退回環境光並回報 `failed`。開 `--watch` 時修好檔案會自動恢復;沒開時要再送一次 `reload_assets`。
+- `play --watch` 或協定 `{"op":"reload_assets"}`:改過的圖集重新上傳(權重 0 而沒有載入的,等到打開時才讀新的檔案),`OnChange` 反射探針重烘;刪除或損毀的圖集退回環境光並回報 `failed`。開 `--watch` 時修好檔案會自動恢復;沒開時要再送一次 `reload_assets`。
 - 圖集不進 revision;資料庫重開、`undo` 後照樣綁定。
 - `axiom --pack DIR package --out OUT` 會把宣告的圖集一起打包,但打包的是**套件裡的 `world.json`**,不是資料庫。用 ACL 做的場景要先 `axiom --db w.sqlite export DIR/world.json` 寫回套件;目前 `export` 會把圖集路徑寫成已驗證的絕對路徑,打包時被拒(`escapes package root`),要把 `render.lightmaps.maps.ID.path` 改回套件相對路徑(例 `lightmaps/room.hdr`)後再 `package`;`render.mesh_library.meshes.ID.path`(GLB)、天空 / 探針圖也一樣要改回相對路徑,否則打包可能成功但遊戲去作者電腦上的絕對路徑找檔案(E3 M4 實測;已列入 backlog)。
 

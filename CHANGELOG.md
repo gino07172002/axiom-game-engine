@@ -52,7 +52,7 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 修正:父節點三軸縮放不同時,燈的 `SceneLight::right` 與 `direction` 維持直角。
 - 行為:系統的 HUD 畫不出來時(例如 GPU 不支援),宿主改畫通用的開始／暫停列,不再有 egui 版的 HUD。
 - **新增**:光照貼圖分層。`render.lightmap` 多了 `weight`、`layers`(再加 3 層)與 `ambient`,`render.lightmaps` 多了具名的 `weights`;動作 `render.lightmap_weights` 在執行中切換並淡入淡出(開關燈、日夜)。權重 0 的圖不佔顯存,預算只算同時需要的圖;最多 32 張圖(以前 8 張)。`observe` 多了 `lightmap_weights`,檢查點會存。沒有用到這些欄位的內容不變。見 `docs/lightmaps.zh-TW.md`。
-- **破壞性**(只影響在 `extract` 改光照貼圖或自己組渲染的程式):`MeshLightmap` 的 `map`、`path`、`scale_offset`、`intensity` 移到 `layers` 的每一層;`RenderFrame::lightmap_ptrs` 改成 `RenderFrame::lightmaps`;`MeshRenderer::prepare` 多了 `weights`。
+- **破壞性**(只影響在 `extract` 改光照貼圖或自己組渲染的程式):`MeshLightmap` 的 `map`、`path`、`scale_offset`、`intensity` 移到 `layers` 的每一層;`RenderFrame::lightmap_ptrs` 改成 `RenderFrame::lightmaps`;`MeshRenderer::prepare` 多了 `lightmaps`。
 
 ## 未發行(引擎／玩法解耦 M6)
 

@@ -1095,8 +1095,9 @@ impl Renderer {
             }
         }
         // Lightmap atlases are decoded by the same loader.
-        let has_lightmaps =
-            snapshot.draw_world && snapshot.meshes.iter().any(|m| m.lightmap.is_some());
+        let has_lightmaps = snapshot.draw_world
+            && (!snapshot.lightmaps.kept.is_empty()
+                || snapshot.meshes.iter().any(|m| m.lightmap.is_some()));
         if has_ibl_sources || has_lightmaps {
             self.ibl.poll_images(snapshot.probe_bake_epoch);
         }
@@ -1568,7 +1569,7 @@ impl Renderer {
                 &self.device,
                 &self.queue,
                 &snapshot.meshes,
-                &snapshot.lightmaps.weights,
+                &snapshot.lightmaps,
                 lighting.authored,
                 &strict_images.atlases,
                 &mut |path| ibl.request_atlas(path),

@@ -3,8 +3,8 @@
 //! the weights `render.lightmap_weights` fades.
 use anyhow::{ensure, Context, Result};
 use axiom_core::lightmap::{
-    validate_needed_together, validate_weight, AtlasUses, LightmapWeightsArgs, RenderLightmap,
-    RenderLightmaps, LIGHTMAP, LIGHTMAPS, MAX_LIGHTMAP_LAYERS, MAX_WEIGHT_SECONDS,
+    atlas_texels, validate_needed_together, validate_weight, AtlasUses, LightmapWeightsArgs,
+    RenderLightmap, RenderLightmaps, LIGHTMAP, LIGHTMAPS, MAX_LIGHTMAP_LAYERS, MAX_WEIGHT_SECONDS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -52,10 +52,13 @@ pub struct FrameLightmaps {
     /// Declared atlas path -> JSON pointer of its `path` field, so a strict headless capture
     /// names the map whose atlas failed.
     pub ptrs: Arc<BTreeMap<String, String>>,
-    /// By name order. A system may change them in `extract`.
+    /// By name order. A system may change them in `extract`: `value` is what shows, and reflection
+    /// probes are baked again when `settled` or `changes` differ.
     pub weights: Arc<Vec<LightmapWeight>>,
-    /// The declared atlases that only layers with a weight of 0 name.
+    /// The declared atlases that only layers with a weight of 0 name, and nothing but lightmaps.
     pub idle: Arc<BTreeSet<String>>,
+    /// The atlases of weights with `keep`: on the GPU whether a mesh in view shows them or not.
+    pub kept: Arc<BTreeSet<String>>,
 }
 
 const ALWAYS: LightmapWeight = LightmapWeight {
@@ -200,6 +203,11 @@ impl Weight {
 pub(crate) struct Weights {
     list: Vec<Weight>,
     uses: AtlasUses,
+    /// `atlas_texels` of the atlases, read once: switching a light must not wait for a disk.
+    /// Reloaded assets come with a world of their own.
+    texels: BTreeMap<String, u64>,
+    /// Atlases that are also a sky or the image of a probe.
+    shared: BTreeSet<String>,
     frame: FrameLightmaps,
 }
 
@@ -214,15 +222,32 @@ impl Weights {
             changes: 0,
             keep: w.keep,
         });
+        let uses = AtlasUses::new(
+            compiled.source.resources.get(LIGHTMAPS),
+            components.map(Cow::Borrowed),
+        );
+        let ptrs = atlas_pointers(compiled);
+        let (mut texels, mut shared) = (BTreeMap::new(), BTreeSet::new());
+        let mut kept = BTreeSet::new();
+        if !lightmaps.weights.is_empty() {
+            texels
+                .extend((ptrs.keys()).filter_map(|path| Some((path.clone(), atlas_texels(path)?))));
+            let keep = |name: &str| lightmaps.weights.get(name).is_some_and(|w| w.keep);
+            kept.extend(uses.weighted(keep).into_iter().map(str::to_owned));
+            let images = axiom_core::collect_world_env_paths_with_ptrs(&compiled.source);
+            shared.extend((images.into_iter()).filter_map(|(ptr, path)| {
+                (!ptr.starts_with(&atlas_prefix()) && ptrs.contains_key(&path)).then_some(path)
+            }));
+        }
         let mut weights = Self {
-            uses: AtlasUses::new(
-                compiled.source.resources.get(LIGHTMAPS),
-                components.map(Cow::Borrowed),
-            ),
+            uses,
+            texels,
+            shared,
             frame: FrameLightmaps {
-                ptrs: Arc::new(atlas_pointers(compiled)),
+                ptrs: Arc::new(ptrs),
                 weights: Arc::new(now.collect()),
                 idle: Default::default(),
+                kept: Arc::new(kept),
             },
             list: (lightmaps.weights.into_iter())
                 .map(|(name, w)| Weight {
@@ -266,12 +291,31 @@ impl Weights {
         let needed = self.needed(|i| self.frame.weights[i].value > 0.0);
         let idle = self.frame.ptrs.keys();
         let idle: BTreeSet<String> = idle
-            .filter(|path| !needed.contains(path.as_str()))
+            .filter(|path| !needed.contains(path.as_str()) && !self.shared.contains(*path))
             .cloned()
             .collect();
         if *self.frame.idle != idle {
             self.frame.idle = Arc::new(idle);
         }
+    }
+
+    /// The atlases needed now, and by the fades under way.
+    fn needed_now(&self) -> BTreeSet<&str> {
+        let now = &self.frame.weights;
+        self.needed(|i| now[i].value > 0.0 || self.list[i].target(&now[i]) > 0.0)
+    }
+
+    /// Whether `needed` fits on the GPU; no more than `before` always does.
+    fn validate_needed(&self, needed: &BTreeSet<&str>, before: &BTreeSet<&str>) -> Result<()> {
+        if needed.is_subset(before) {
+            return Ok(());
+        }
+        validate_needed_together(
+            needed
+                .iter()
+                .filter_map(|path| self.texels.get(*path))
+                .sum(),
+        )
     }
 
     /// `args` checked against this world without changing anything: the index and the new value
@@ -296,14 +340,11 @@ impl Weights {
             }
         }
         let now = &self.frame.weights;
-        let before = self.needed(|i| now[i].value > 0.0 || self.list[i].target(&now[i]) > 0.0);
         let after = self.needed(|i| match targets.iter().find(|(t, _)| *t == i) {
             Some((_, to)) => *to > 0.0 || (args.duration > 0.0 && now[i].value > 0.0),
             None => now[i].value > 0.0 || self.list[i].target(&now[i]) > 0.0,
         });
-        if !after.is_subset(&before) {
-            validate_needed_together(after.into_iter())?;
-        }
+        self.validate_needed(&after, &self.needed_now())?;
         Ok(targets)
     }
 
@@ -362,8 +403,24 @@ impl Weights {
         }
     }
 
-    /// What the game changed in `old`, the same world before an edit, stays.
+    /// What the game changed in `old`, the same world before an edit, stays, unless the atlases
+    /// this needs do not fit together with those the edit needs: then the authored weights show.
     pub(crate) fn carry(&mut self, old: &Self) {
+        let authored = self.frame.weights.clone();
+        self.take_changes(old);
+        let at_start = self.needed(|i| authored[i].value > 0.0);
+        if self.validate_needed(&self.needed_now(), &at_start).is_err() {
+            for (weight, now) in (self.list.iter_mut()).zip(Arc::make_mut(&mut self.frame.weights))
+            {
+                (weight.changed, weight.clearing, weight.fade) = (false, false, None);
+                (now.value, now.settled) = (weight.authored, weight.authored);
+                now.changes = now.changes.wrapping_add(1);
+            }
+        }
+        self.find_idle();
+    }
+
+    fn take_changes(&mut self, old: &Self) {
         let now = Arc::make_mut(&mut self.frame.weights);
         for (weight, now) in self.list.iter_mut().zip(now) {
             let Some(i) = old.index(&weight.name) else {
@@ -376,11 +433,17 @@ impl Weights {
             }
             (now.value, now.settled) = (was.value, was.settled);
             (weight.changed, weight.clearing, weight.fade) = (true, from.clearing, from.fade);
-            if let Some(fade) = weight.fade.as_mut().filter(|_| from.clearing) {
-                fade.to = weight.authored;
+            // On the way back to a value that is another one now: from here, in the time left.
+            let clearing = weight.fade.as_mut().filter(|_| from.clearing);
+            if let Some(fade) = clearing.filter(|f| f.to != weight.authored) {
+                *fade = Fade {
+                    from: was.value,
+                    to: weight.authored,
+                    elapsed: 0.0,
+                    duration: fade.duration - fade.elapsed,
+                };
             }
         }
-        self.find_idle();
     }
 
     pub(crate) fn save(&self) -> BTreeMap<String, SavedWeight> {
@@ -420,6 +483,8 @@ impl Weights {
             let now = &mut Arc::make_mut(&mut self.frame.weights)[i];
             now.value = saved.value;
             now.settled = saved.fade.map_or(saved.value, |f| f.from);
+            // Not as the world started: a layer that still loads is not lit by the ambient light.
+            now.changes = now.changes.wrapping_add(1);
         }
         self.find_idle();
         Ok(())
@@ -440,10 +505,14 @@ impl Weights {
     }
 }
 
+fn atlas_prefix() -> String {
+    format!("/resources/{LIGHTMAPS}/maps/")
+}
+
 /// Declared atlas path -> JSON pointer of its `render.lightmaps` map's `path` (one of them
 /// when maps share an atlas), from the authoring pointers of the world's environment images.
 pub fn atlas_pointers(compiled: &axiom_core::CompiledWorld) -> BTreeMap<String, String> {
-    let prefix = format!("/resources/{LIGHTMAPS}/maps/");
+    let prefix = atlas_prefix();
     axiom_core::collect_world_env_paths_with_ptrs(&compiled.source)
         .into_iter()
         .filter(|(ptr, _)| ptr.starts_with(&prefix))
@@ -717,6 +786,20 @@ mod tests {
         assert!(set(&mut runtime, json!({"weights": {"lamp": 1}})).is_err());
         steps(&mut runtime, 121);
         set(&mut runtime, json!({"weights": {"lamp": 1}})).unwrap();
+        // An edit that needs another atlas from the start: both do not fit, the edit counts.
+        let mut edited = runtime.state().compiled.source.clone();
+        let lightmaps = edited.resources.get_mut(LIGHTMAPS).unwrap();
+        lightmaps["weights"]["hall"]["value"] = json!(1);
+        runtime.reconcile(edited.clone(), 2).unwrap();
+        let values = ["hall", "lamp"].map(|name| weight(&runtime, name).value);
+        assert_eq!(values, [1.0, 0.0]);
+        // Without it what the game changed stays.
+        set(&mut runtime, json!({"weights": {"lamp": 1, "hall": 0}})).unwrap();
+        let lightmaps = edited.resources.get_mut(LIGHTMAPS).unwrap();
+        lightmaps["weights"]["day"]["value"] = json!(0.5);
+        runtime.reconcile(edited, 3).unwrap();
+        let values = ["day", "hall", "lamp"].map(|name| weight(&runtime, name).value);
+        assert_eq!(values, [0.5, 0.0, 1.0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -739,6 +822,8 @@ mod tests {
             assert_eq!(a.value.to_bits(), b.value.to_bits(), "{name}");
         }
         assert_eq!(idle(&runtime), idle(&loaded));
+        // The layer's atlas may still have to load: its absence is not the start of the world.
+        assert!(weight(&loaded, "day").changes > 0);
         let mut wrong = saved.clone();
         let weights = std::mem::take(&mut wrong.lightmap_weights);
         wrong
@@ -756,8 +841,35 @@ mod tests {
         assert_eq!(weight(&runtime, "day").value, 0.75);
         steps(&mut runtime, 61);
         assert_eq!(weight(&runtime, "lamp").value, 1.0);
-        set(&mut runtime, json!({"clear": true})).unwrap();
-        assert_eq!(weight(&runtime, "day").value, 0.1);
+        set(&mut runtime, json!({"clear": true, "duration": 1})).unwrap();
+        steps(&mut runtime, 60);
+        // An edit of the value it returns to: on from here, in the time that is left.
+        let half = weight(&runtime, "day").value;
+        let mut edited = runtime.state().compiled.source.clone();
+        edited.resources.get_mut(LIGHTMAPS).unwrap()["weights"]["day"]["value"] = json!(0.9);
+        runtime.reconcile(edited, 3).unwrap();
+        assert_eq!(weight(&runtime, "day").value, half);
+        steps(&mut runtime, 1);
+        assert!((weight(&runtime, "day").value - half).abs() < 0.02);
+        steps(&mut runtime, 61);
+        assert_eq!(weight(&runtime, "day").value, 0.9);
+    }
+
+    /// The atlases of weights with `keep`, and one that is an idle layer but also the sky.
+    #[test]
+    fn kept_and_shared_atlases() {
+        let runtime = run(lab());
+        let kept = runtime.render_frame().lightmaps.kept;
+        assert_eq!(
+            kept.iter().collect::<Vec<_>>(),
+            ["D:/nowhere/layers_hall.hdr"]
+        );
+        let mut world = lab();
+        world.resources.insert(
+            "render.environment".into(),
+            json!({"sky": {"mode": "equirectangular", "path": "D:/nowhere/layers_lamp.hdr"}}),
+        );
+        assert!(idle(&run(world)).is_empty());
     }
 
     /// The meshes of a frame decide too: a system may change the weights while extracting.

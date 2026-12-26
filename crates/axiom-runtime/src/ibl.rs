@@ -639,6 +639,16 @@ pub fn invalidate_cached_image(path: &Path) {
     }
 }
 
+fn log_publish(state: &mut ImageCacheState, path: &str) {
+    state.publish_seq = state.publish_seq.saturating_add(1);
+    if state.publish_log.len() >= 512 {
+        state.publish_log.pop_front();
+    }
+    state
+        .publish_log
+        .push_back((state.publish_seq, path.to_string()));
+}
+
 /// Publishes a decoded image for `path_str` ONLY if no global clear, explicit invalidation, newer
 /// failure (`fail_seq >= open_seq`), or newer publication (`pub_seq >= open_seq`) has occurred.
 #[allow(clippy::too_many_arguments)]
@@ -668,12 +678,7 @@ fn publish_decoded_image(
             );
             let entry = state.path_state.entry(path_str.to_string()).or_default();
             entry.latest_published_seq = open_seq;
-            state.publish_seq = state.publish_seq.saturating_add(1);
-            let pseq = state.publish_seq;
-            if state.publish_log.len() >= 512 {
-                state.publish_log.pop_front();
-            }
-            state.publish_log.push_back((pseq, path_str.to_string()));
+            log_publish(&mut state, path_str);
             prune_idle_path_state(&mut state, path_str);
             return true;
         }
@@ -723,6 +728,22 @@ pub fn mark_env_image_unavailable(path: &Path) {
         state.next_seq = state.next_seq.wrapping_add(1).max(1);
         let entry = state.path_state.entry(key).or_default();
         entry.latest_failed_seq = entry.latest_failed_seq.max(seq);
+    }
+}
+
+/// Records that the file at `path` holds other bytes than before without decoding them: drops the
+/// old decode, and whoever has an upload of it or a recorded failure loads it again when needed.
+pub(crate) fn mark_env_image_changed(path: &Path) {
+    let key = path.to_string_lossy().into_owned();
+    if let Ok(mut state) = IMAGE_CACHE.lock() {
+        state.map.remove(&key);
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1).max(1);
+        let entry = state.path_state.entry(key.clone()).or_default();
+        entry.inv_epoch = entry.inv_epoch.wrapping_add(1);
+        entry.latest_published_seq = entry.latest_published_seq.max(seq);
+        log_publish(&mut state, &key);
+        prune_idle_path_state(&mut state, &key);
     }
 }
 

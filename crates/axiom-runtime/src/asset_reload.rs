@@ -482,6 +482,10 @@ impl Reload {
         let sources = sources(runtime)?;
         anyhow::ensure!(!sources.is_empty(), "the world has no model assets");
         let started = Instant::now();
+        // Lightmaps nothing shows: there may be many, so they are not decoded before they are
+        // switched on.
+        let dormant = runtime.lightmaps.idle().clone();
+        let is_dormant = move |path: &std::path::Path| dormant.contains(&*path.to_string_lossy());
         let world = runtime.state.compiled.source.clone();
         let registry = runtime.registry_clone();
         // Entities keep their handles in the rebuilt runtime (its factories see the final ones).
@@ -540,7 +544,13 @@ impl Reload {
                 // batch cached temporary bytes C while disk was restored to accepted bytes A),
                 // EXCEPT when these exact bytes at this exact path already failed format decoding.
                 let cache_mismatch_env = id.starts_with("env:")
-                    && crate::ibl::try_cached_bytes_hash(&source.path) != Some(hash);
+                    && match crate::ibl::try_cached_bytes_hash(&source.path) {
+                        Some(cached) => cached != hash,
+                        None => {
+                            !is_dormant(&source.path)
+                                || crate::ibl::env_path_needs_recovery(&source.path)
+                        }
+                    };
                 let known_bad_decode =
                     id.starts_with("env:") && failed_env_hashes.get(&source.path) == Some(&hash);
                 if (baseline.get(id) != Some(&hash) || cache_mismatch_env) && !known_bad_decode {
@@ -557,6 +567,13 @@ impl Reload {
             for id in &files_changed {
                 if id.starts_with("env:") {
                     if let Some(src) = sources.get(id) {
+                        if is_dormant(&src.path) {
+                            crate::ibl::mark_env_image_changed(&src.path);
+                            if !first {
+                                env_changed.push(id.clone());
+                            }
+                            continue;
+                        }
                         let hash_pass_hash = hashes.get(id).copied();
                         let was_failed = failed_env_hashes.contains_key(&src.path)
                             || crate::ibl::env_path_needs_recovery(&src.path);
@@ -1124,6 +1141,63 @@ mod tests {
         }
         .compile()
         .unwrap()
+    }
+
+    /// A lightmap nothing shows is not decoded by a reload, but whoever holds an old upload of it
+    /// loads the new file.
+    #[test]
+    fn a_reload_does_not_decode_a_lightmap_at_zero() {
+        let dir = std::env::temp_dir().join(format!("axiom_dormant_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let path = dir.join("lamp.hdr");
+        let write = |last: &[u8]| {
+            let head = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n";
+            std::fs::write(&path, [head, last].concat()).unwrap();
+        };
+        write(b"\x80\x80\x80\x80");
+        let name = path.to_string_lossy().into_owned();
+        axiom_core::record_verified_env_path(name.clone(), dir.clone());
+        let mut world = axiom_core::World::empty("dormant");
+        for capability in ["core", "render"] {
+            world.capabilities.insert(capability.into(), 1);
+        }
+        let lightmaps = json!({
+            "maps": {"lamp": {"path": name}},
+            "weights": {"lamp": {"value": 0}}
+        });
+        world.resources.insert("render.lightmaps".into(), lightmaps);
+        let mut floor = axiom_core::Entity::new("floor");
+        for (component, value) in [
+            ("core.transform", json!({})),
+            ("render.geometry", json!({"shape": "plane"})),
+            ("render.lightmap", json!({"map": "lamp", "weight": "lamp"})),
+        ] {
+            floor.components.insert(component.into(), value);
+        }
+        world.entities.push(floor);
+        let runtime = WorldRuntime::new(world, 1, crate::installed_registry()).unwrap();
+        let mut reload = Reload::default();
+        // The first reload has nothing to compare with.
+        for (texel, adopt) in [(b"\x80\x80\x80\x80", false), (b"\x90\x80\x80\x80", true)] {
+            write(texel);
+            let token = crate::ibl::publish_token();
+            reload.start(&runtime, "command").unwrap();
+            let adopted = matches!(finish(&mut reload, &runtime), Decision::Adopt(_));
+            assert_eq!(adopted, adopt);
+            if adopted {
+                reload.adopted(Ok(()), 0.0);
+            }
+            assert!(crate::ibl::try_cached_file_sig(&path).is_none());
+            assert!(crate::ibl::published_since(&name, token));
+        }
+        // The same bytes again: nothing to do.
+        reload.start(&runtime, "command").unwrap();
+        assert!(matches!(
+            finish(&mut reload, &runtime),
+            Decision::Discard(None)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

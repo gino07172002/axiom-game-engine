@@ -524,6 +524,15 @@ impl AtlasUses {
         Self::new(world.resources.get(LIGHTMAPS), of_entities)
     }
 
+    /// The atlases that layers with a weight name for which `on` holds.
+    pub fn weighted(&self, on: impl Fn(&str) -> bool) -> BTreeSet<&str> {
+        self.0
+            .iter()
+            .filter(|(_, u)| u.weights.iter().any(|w| on(w)))
+            .map(|(path, _)| path.as_str())
+            .collect()
+    }
+
     /// The atlases to hold when `on` says which weights are not 0 (or keep theirs). One that
     /// nothing names counts: something may name it next.
     pub fn needed(&self, on: impl Fn(&str) -> bool) -> BTreeSet<&str> {
@@ -552,16 +561,16 @@ fn needed_at_start(world: &crate::World) -> BTreeSet<String> {
     uses.needed(on).into_iter().map(str::to_owned).collect()
 }
 
-/// Refuses atlases that do not fit on the GPU together. Reads their headers.
-pub fn validate_needed_together<'a>(paths: impl Iterator<Item = &'a str>) -> Result<()> {
-    let mut total = 0u128;
-    for path in paths {
-        // One that cannot be read takes no memory; the renderer reports it.
-        if let Ok((w, h)) = atlas_size(path) {
-            total += u128::from(w) * u128::from(h);
-        }
-    }
-    if total > u128::from(MAX_LIGHTMAP_TEXELS) {
+/// Texels of an atlas, read from its header; none for one that cannot be read or is too large:
+/// it takes no memory, and the renderer reports it.
+pub fn atlas_texels(path: &str) -> Option<u64> {
+    let (w, h) = atlas_size(path).ok()?;
+    (w <= MAX_LIGHTMAP_SIDE && h <= MAX_LIGHTMAP_SIDE).then(|| u64::from(w) * u64::from(h))
+}
+
+/// Refuses weights that need atlases with `total` texels at the same time.
+pub fn validate_needed_together(total: u64) -> Result<()> {
+    if total > MAX_LIGHTMAP_TEXELS {
         return Err(crate::Diagnostic::error(
             "lightmap_budget",
             "/command/args/weights",
