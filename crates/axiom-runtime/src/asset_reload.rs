@@ -1203,6 +1203,12 @@ mod tests {
             finish(&mut reload, &runtime),
             Decision::Discard(None)
         ));
+        // One that is gone takes nothing from the budget.
+        assert_eq!(axiom_core::lightmap::atlas_texels(&name), Some(1));
+        std::fs::remove_file(&path).unwrap();
+        reload.start(&runtime, "command").unwrap();
+        finish(&mut reload, &runtime);
+        assert_eq!(axiom_core::lightmap::atlas_texels(&name), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -3720,7 +3720,7 @@ impl WorldRuntime {
                 self.env_blend = None;
             }
         }
-        self.lightmaps.step(FIXED_DT);
+        self.lightmaps.step();
         self.facing.step(&self.state);
         if self.debug_overlay.camera_trail {
             let eye = if let Some(ov) = &self.camera_override {

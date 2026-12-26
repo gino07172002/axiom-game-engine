@@ -161,14 +161,18 @@ impl Atlases {
     }
 }
 
-/// A fade of one weight.
+/// A fade of one weight, in fixed steps: a command sent when it should be over finds it over.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Fade {
     from: f32,
     to: f32,
-    elapsed: f32,
-    duration: f32,
+    step: u32,
+    steps: u32,
+}
+
+fn fixed_steps(seconds: f32) -> u32 {
+    (seconds / crate::world::FIXED_DT).round() as u32
 }
 
 /// A weight the game has changed, as a checkpoint holds it.
@@ -343,7 +347,7 @@ impl Weights {
         }
         let now = &self.frame.weights;
         let after = self.needed(|i| match targets.iter().find(|(t, _)| *t == i) {
-            Some((_, to)) => *to > 0.0 || (args.duration > 0.0 && now[i].value > 0.0),
+            Some((_, to)) => *to > 0.0 || (fixed_steps(args.duration) > 0 && now[i].value > 0.0),
             None => now[i].value > 0.0 || self.list[i].target(&now[i]) > 0.0,
         });
         self.validate_needed(&after, &self.needed_now())?;
@@ -364,21 +368,22 @@ impl Weights {
             weight.fade = Some(Fade {
                 from,
                 to,
-                elapsed: 0.0,
-                duration: args.duration,
+                step: 0,
+                steps: fixed_steps(args.duration),
             });
         }
-        self.advance(0.0);
+        self.advance(0);
         Ok(())
     }
 
-    pub(crate) fn step(&mut self, dt: f32) {
+    /// One fixed step.
+    pub(crate) fn step(&mut self) {
         if self.list.iter().any(|w| w.fade.is_some()) {
-            self.advance(dt);
+            self.advance(1);
         }
     }
 
-    fn advance(&mut self, dt: f32) {
+    fn advance(&mut self, steps: u32) {
         let now = Arc::make_mut(&mut self.frame.weights);
         // Which atlases are idle only changes with a weight that leaves or reaches 0.
         let mut switched = false;
@@ -387,9 +392,10 @@ impl Weights {
                 continue;
             };
             let was = now.value > 0.0;
-            fade.elapsed += dt;
-            if fade.elapsed < fade.duration {
-                now.value = fade.from + (fade.to - fade.from) * (fade.elapsed / fade.duration);
+            fade.step += steps;
+            if fade.step < fade.steps {
+                let share = fade.step as f32 / fade.steps as f32;
+                now.value = fade.from + (fade.to - fade.from) * share;
             } else {
                 now.value = fade.to;
                 now.settled = fade.to;
@@ -446,8 +452,8 @@ impl Weights {
                 *fade = Fade {
                     from: was.value,
                     to: weight.authored,
-                    elapsed: 0.0,
-                    duration: fade.duration - fade.elapsed,
+                    step: 0,
+                    steps: fade.steps - fade.step,
                 };
             }
         }
@@ -481,9 +487,7 @@ impl Weights {
                 validate_weight(fade.from)?;
                 validate_weight(fade.to)?;
                 ensure!(
-                    fade.duration > 0.0
-                        && fade.duration <= MAX_WEIGHT_SECONDS
-                        && (0.0..fade.duration).contains(&fade.elapsed),
+                    fade.step < fade.steps && fade.steps <= fixed_steps(MAX_WEIGHT_SECONDS),
                     "checkpoint has an invalid fade of the lightmap weight {name}"
                 );
             }
@@ -700,7 +704,7 @@ mod tests {
         .unwrap();
         let back = weight(&runtime, "lamp");
         assert_eq!((back.value, back.settled), (half.value, 0.0));
-        steps(&mut runtime, 61);
+        steps(&mut runtime, 60);
         let off = weight(&runtime, "lamp");
         assert_eq!((off.value, off.settled, off.changes), (0.0, 0.0, 1));
         assert_eq!(idle(&runtime), ["D:/nowhere/layers_lamp.hdr"]);
@@ -814,7 +818,10 @@ mod tests {
         // A fade that is under way needs both as well.
         set(&mut runtime, json!({"weights": {"hall": 0}, "duration": 1})).unwrap();
         assert!(set(&mut runtime, json!({"weights": {"lamp": 1}})).is_err());
-        steps(&mut runtime, 121);
+        // Until the very step it is over.
+        steps(&mut runtime, 119);
+        assert!(set(&mut runtime, json!({"weights": {"lamp": 1}})).is_err());
+        steps(&mut runtime, 1);
         set(&mut runtime, json!({"weights": {"lamp": 1}})).unwrap();
         // An edit that needs another atlas from the start: both do not fit, the edit counts.
         let mut edited = runtime.state().compiled.source.clone();

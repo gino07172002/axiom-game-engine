@@ -678,6 +678,7 @@ fn publish_decoded_image(
             );
             let entry = state.path_state.entry(path_str.to_string()).or_default();
             entry.latest_published_seq = open_seq;
+            axiom_core::lightmap::record_atlas_size(path_str, img.width, img.height);
             log_publish(&mut state, path_str);
             prune_idle_path_state(&mut state, path_str);
             return true;
@@ -699,6 +700,7 @@ fn record_failed_load(path_str: &str, start_clear_epoch: u64, start_inv_epoch: u
         if state.clear_epoch == start_clear_epoch && ps.inv_epoch == start_inv_epoch {
             if fail_seq > ps.latest_published_seq {
                 state.map.remove(path_str);
+                axiom_core::lightmap::record_unreadable_atlas(path_str);
             }
             let entry = state.path_state.entry(path_str.to_string()).or_default();
             entry.latest_failed_seq = entry.latest_failed_seq.max(fail_seq);
@@ -724,6 +726,7 @@ pub fn mark_env_image_unavailable(path: &Path) {
     let key = path.to_string_lossy().into_owned();
     if let Ok(mut state) = IMAGE_CACHE.lock() {
         state.map.remove(&key);
+        axiom_core::lightmap::record_unreadable_atlas(&key);
         let seq = state.next_seq;
         state.next_seq = state.next_seq.wrapping_add(1).max(1);
         let entry = state.path_state.entry(key).or_default();
@@ -965,7 +968,6 @@ fn load_equirectangular_checked(path: &Path, verify_content: bool) -> Result<Arc
                 }));
             }
         };
-        axiom_core::lightmap::record_atlas_size(&path_str, width, height);
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         path_str.hash(&mut hasher);
         (bytes.len() as u64).hash(&mut hasher);

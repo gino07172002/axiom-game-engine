@@ -1565,7 +1565,8 @@ impl MeshRenderer {
                     && !m.range.is_empty()
                     && frame.material_for(i).is_none()
                     && lightmap_skip(pbr, style.toon[0]).is_none();
-                sampled |= samples;
+                // A group without any atlas is not one: all its layers are at 0.
+                sampled |= samples && lightmap_bind.as_ref() != Some(&self.lightmaps.none);
                 let layers = if samples { layers } else { DrawLayers::NONE };
                 let es = pbr.emissive_strength;
                 let uv4 = |u: &axiom_animation::UvTransform| {

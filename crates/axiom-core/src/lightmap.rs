@@ -583,6 +583,11 @@ pub fn record_atlas_size(path: &str, width: u32, height: u32) {
     record_texels(path, Some((width, height)));
 }
 
+/// The file at `path` cannot be read or decoded.
+pub fn record_unreadable_atlas(path: &str) {
+    record_texels(path, None);
+}
+
 fn record_texels(path: &str, size: Option<(u32, u32)>) -> Option<u64> {
     let texels = size
         .filter(|(w, h)| *w <= MAX_LIGHTMAP_SIDE && *h <= MAX_LIGHTMAP_SIDE)
