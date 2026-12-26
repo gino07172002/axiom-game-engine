@@ -3163,7 +3163,6 @@ impl WorldRuntime {
         let mut state = RuntimeState::new(compiled, registry.authoring.clone(), first_generation);
         state.contexts = crate::input::Contexts::new(world)?;
         state.revision = rev;
-        let replaces = replacing.is_some();
         let mut dormant_before = std::collections::BTreeSet::new();
         if let Some(previous) = replacing.filter(|r| r.world == state.compiled.source.id) {
             // Same world: the handles `transfer_state` carries over, set before the extension
@@ -3239,7 +3238,7 @@ impl WorldRuntime {
         let facing = crate::facing::Monitor::new(&state);
         let allowed_env_images =
             std::sync::Arc::new(crate::ibl::collect_world_env_images(&state.compiled));
-        let lightmaps = crate::lightmap::Weights::of(&state.compiled, replaces)?;
+        let lightmaps = crate::lightmap::Weights::of(&state.compiled)?;
         // Kick off non-blocking off-thread prewarming of any uncached IBL images so neither
         // interactive Play/Restart nor the render thread stalls on disk I/O. Not the lightmaps
         // nothing shows yet: a world may have many times the size of what it needs at once. Nor

@@ -572,7 +572,6 @@ impl Reload {
             for id in &files_changed {
                 if id.starts_with("env:") {
                     if let Some(src) = sources.get(id) {
-                        axiom_core::lightmap::refresh_atlas_texels(&src.path.to_string_lossy());
                         if is_dormant(&src.path) {
                             crate::ibl::mark_env_image_changed(&src.path);
                             if !first {
@@ -794,11 +793,8 @@ impl Reload {
                     // A deleted or no longer verifiable environment image stops being drawn
                     // from its old decode (renderers fall back and report the failure), also
                     // when a manual reload already recorded the failed stamp.
-                    if is_env {
-                        axiom_core::lightmap::record_unreadable_atlas(&path.to_string_lossy());
-                        if !crate::ibl::env_path_needs_recovery(&path) {
-                            crate::ibl::mark_env_image_unavailable(&path);
-                        }
+                    if is_env && !crate::ibl::env_path_needs_recovery(&path) {
+                        crate::ibl::mark_env_image_unavailable(&path);
                     }
                     self.failed_stamps.insert(path);
                     continue;
@@ -1206,12 +1202,6 @@ mod tests {
             finish(&mut reload, &runtime),
             Decision::Discard(None)
         ));
-        // One that is gone takes nothing from the budget.
-        assert_eq!(axiom_core::lightmap::atlas_texels(&name), Some(1));
-        std::fs::remove_file(&path).unwrap();
-        reload.start(&runtime, "command").unwrap();
-        finish(&mut reload, &runtime);
-        assert_eq!(axiom_core::lightmap::atlas_texels(&name), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

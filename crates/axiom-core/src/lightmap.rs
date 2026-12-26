@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
 
 pub const LIGHTMAPS: &str = "render.lightmaps";
 pub const LIGHTMAP: &str = "render.lightmap";
@@ -562,41 +561,11 @@ fn needed_at_start(world: &crate::World) -> BTreeSet<String> {
     uses.needed(on).into_iter().map(str::to_owned).collect()
 }
 
-/// What [`atlas_texels`] found, by path.
-static TEXELS: Mutex<BTreeMap<String, Option<u64>>> = Mutex::new(BTreeMap::new());
-
-/// Texels of an atlas by its header; none for one that has none or is too large: it takes no
-/// memory, and the renderer reports it. Read once, so that switching a light does not wait for a
-/// disk, and again ([`refresh_atlas_texels`]) only for a reload of the assets or a world that
-/// replaces the running one. Not by a commit or preview that is only checked, nor by decodes in
-/// the background: a replay would depend on when they finish.
+/// Texels of an atlas by its header, read from the file; none for one that has none or is too
+/// large: it takes no memory, and the renderer reports it.
 pub fn atlas_texels(path: &str) -> Option<u64> {
-    let known = TEXELS.lock().ok().and_then(|all| all.get(path).copied());
-    known.unwrap_or_else(|| refresh_atlas_texels(path))
-}
-
-/// [`atlas_texels`] of a file that may have changed.
-pub fn refresh_atlas_texels(path: &str) -> Option<u64> {
-    record_texels(path, atlas_size(path).ok())
-}
-
-/// A reload cannot read the file at `path`.
-pub fn record_unreadable_atlas(path: &str) {
-    record_texels(path, None);
-}
-
-fn record_texels(path: &str, size: Option<(u32, u32)>) -> Option<u64> {
-    let texels = size
-        .filter(|(w, h)| *w <= MAX_LIGHTMAP_SIDE && *h <= MAX_LIGHTMAP_SIDE)
-        .map(|(w, h)| u64::from(w) * u64::from(h));
-    if let Ok(mut all) = TEXELS.lock() {
-        // Files of worlds that were open before.
-        if all.len() >= 1024 && !all.contains_key(path) {
-            all.clear();
-        }
-        all.insert(path.to_owned(), texels);
-    }
-    texels
+    let (w, h) = atlas_size(path).ok()?;
+    (w <= MAX_LIGHTMAP_SIDE && h <= MAX_LIGHTMAP_SIDE).then_some(u64::from(w) * u64::from(h))
 }
 
 /// Refuses weights that need atlases with `total` texels at the same time.

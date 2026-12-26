@@ -724,7 +724,6 @@ pub fn mark_env_image_unavailable(path: &Path) {
     let key = path.to_string_lossy().into_owned();
     if let Ok(mut state) = IMAGE_CACHE.lock() {
         state.map.remove(&key);
-        axiom_core::lightmap::record_unreadable_atlas(&key);
         let seq = state.next_seq;
         state.next_seq = state.next_seq.wrapping_add(1).max(1);
         let entry = state.path_state.entry(key).or_default();
@@ -1305,7 +1304,8 @@ pub fn frame_world_signature(frame: &RenderFrame) -> FrameWorldSig {
 
 /// A mesh's `render.lightmap` placement and its weights as they were before a fade that is under
 /// way, so `OnChange` scene probes re-bake after lightmap edits and once after a fade. (Not the
-/// atlas decode: evicting it from the shared image cache must not re-bake while the renderer keeps sampling the uploaded atlas, whose content
+/// atlas decode: evicting it from the shared image cache must not re-bake while the renderer
+/// keeps sampling the uploaded atlas, whose content
 /// [`IblPlan::build_with_atlases`] folds in.)
 fn hash_mesh_lightmap(
     lightmap: Option<&crate::lightmap::MeshLightmap>,

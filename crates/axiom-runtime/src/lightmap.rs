@@ -3,9 +3,8 @@
 //! the weights `render.lightmap_weights` fades.
 use anyhow::{ensure, Context, Result};
 use axiom_core::lightmap::{
-    atlas_texels, refresh_atlas_texels, validate_needed_together, validate_weight, AtlasUses,
-    LightmapWeightsArgs, RenderLightmap, RenderLightmaps, LIGHTMAP, LIGHTMAPS, MAX_LIGHTMAP_LAYERS,
-    MAX_WEIGHT_SECONDS,
+    atlas_texels, validate_needed_together, validate_weight, AtlasUses, LightmapWeightsArgs,
+    RenderLightmap, RenderLightmaps, LIGHTMAP, LIGHTMAPS, MAX_LIGHTMAP_LAYERS, MAX_WEIGHT_SECONDS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -216,12 +215,15 @@ pub(crate) struct Weights {
     uses: Arc<AtlasUses>,
     /// Atlases that are also a sky or the image of a probe.
     shared: Arc<BTreeSet<String>>,
+    /// The texels of the atlases when this world was built, for those that have a size. Not read
+    /// again: switching a light does not wait for a disk, and a replay does not depend on when a
+    /// file changes.
+    texels: Arc<BTreeMap<String, u64>>,
     frame: FrameLightmaps,
 }
 
 impl Weights {
-    /// `replaces`: the world takes the place of a running one, whose files may have changed.
-    pub(crate) fn of(compiled: &axiom_core::CompiledWorld, replaces: bool) -> Result<Self> {
+    pub(crate) fn of(compiled: &axiom_core::CompiledWorld) -> Result<Self> {
         let lightmaps = authored(&compiled.source)?;
         let components = compiled.entities.iter();
         let components = components.filter_map(|e| e.components.get(LIGHTMAP));
@@ -237,15 +239,10 @@ impl Weights {
         );
         let ptrs = atlas_pointers(compiled);
         let (mut shared, mut kept) = (BTreeSet::new(), BTreeSet::new());
+        let mut texels = BTreeMap::new();
         if !lightmaps.weights.is_empty() {
-            // Later checks find the size of every atlas.
-            for path in ptrs.keys() {
-                if replaces {
-                    refresh_atlas_texels(path);
-                } else {
-                    atlas_texels(path);
-                }
-            }
+            let sizes = ptrs.keys();
+            texels.extend(sizes.filter_map(|path| Some((path.clone(), atlas_texels(path)?))));
             let keep = |name: &str| lightmaps.weights.get(name).is_some_and(|w| w.keep);
             kept.extend(uses.weighted(keep).into_iter().map(str::to_owned));
             let images = axiom_core::collect_world_env_paths_with_ptrs(&compiled.source);
@@ -256,6 +253,7 @@ impl Weights {
         let mut weights = Self {
             uses: Arc::new(uses),
             shared: Arc::new(shared),
+            texels: Arc::new(texels),
             frame: FrameLightmaps {
                 ptrs: Arc::new(ptrs),
                 weights: Arc::new(now.collect()),
@@ -332,7 +330,12 @@ impl Weights {
         if needed.is_subset(before) {
             return Ok(());
         }
-        validate_needed_together(needed.iter().filter_map(|path| atlas_texels(path)).sum())
+        validate_needed_together(
+            needed
+                .iter()
+                .filter_map(|path| self.texels.get(*path))
+                .sum(),
+        )
     }
 
     /// `args` checked against this world without changing anything: the index and the new value
@@ -801,7 +804,6 @@ mod tests {
             std::fs::write(&path, b).unwrap();
             let path = path.to_string_lossy().into_owned();
             axiom_core::record_verified_env_path(path.clone(), dir.clone());
-            axiom_core::lightmap::refresh_atlas_texels(&path);
             json!({ "path": path })
         };
         let png = |name| write(name, 2048);
@@ -847,11 +849,16 @@ mod tests {
         set(&mut runtime, json!({"weights": {"lamp": 1, "hall": 0}})).unwrap();
         let lightmaps = edited.resources.get_mut(LIGHTMAPS).unwrap();
         lightmaps["weights"]["day"]["value"] = json!(0.5);
-        runtime.reconcile(edited, 3).unwrap();
+        runtime.reconcile(edited.clone(), 3).unwrap();
         let values = ["day", "hall", "lamp"].map(|name| weight(&runtime, name).value);
         assert_eq!(values, [0.5, 0.0, 1.0]);
         // Saved while the atlas of the hall was small: when it has grown, the authored weights.
+        // The size of a file counts from the next build of the world.
         write("h.png", 1);
+        assert!(batch(&mut runtime, &[on("hall")]).is_err());
+        let lightmaps = edited.resources.get_mut(LIGHTMAPS).unwrap();
+        lightmaps["weights"]["day"]["value"] = json!(0.25);
+        runtime.reconcile(edited, 4).unwrap();
         batch(&mut runtime, &[on("hall")]).unwrap();
         let saved = runtime.checkpoint().unwrap();
         for (side, lamp) in [(1, 1.0), (2048, 0.0)] {
