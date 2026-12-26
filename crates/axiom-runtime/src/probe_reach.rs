@@ -32,8 +32,8 @@ pub(crate) type Bounds = (Vec3, Vec3);
 
 const EVERYWHERE: Bounds = (Vec3::NEG_INFINITY, Vec3::INFINITY);
 
-/// Content of a lightmap atlas, `(width, height, bytes hash)`, by path; `None` when the
-/// renderer has no such atlas uploaded.
+/// Content of a lightmap atlas, `(width, height, bytes hash)`, by path; zeros for one that cannot
+/// be shown, `None` when the renderer has not uploaded it yet.
 pub type AtlasContent<'a> = &'a dyn Fn(&str) -> Option<(u32, u32, u64)>;
 
 /// The volume around a scene probe whose content counts for its capture.

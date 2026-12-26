@@ -274,6 +274,8 @@ struct LightmapAtlases {
     black: wgpu::TextureView,
     none: wgpu::BindGroup,
     atlases: BTreeMap<String, LightmapAtlas>,
+    /// Those that could not be shown, with the epoch they were last asked for.
+    lost: BTreeMap<String, u64>,
     /// The atlases together on the meshes, by `LightmapAtlas::id` of each layer (0 = none), and
     /// the epoch they were last used in.
     groups: BTreeMap<AtlasIds, (wgpu::BindGroup, u64)>,
@@ -502,6 +504,7 @@ impl LightmapAtlases {
             black,
             none,
             atlases: BTreeMap::new(),
+            lost: BTreeMap::new(),
             groups: BTreeMap::new(),
             last_id: 0,
             epoch: 0,
@@ -581,6 +584,8 @@ impl LightmapAtlases {
         let epoch = self.epoch;
         self.atlases
             .retain(|_, a| epoch.wrapping_sub(a.used) < LIGHTMAP_GRACE);
+        self.lost
+            .retain(|_, last| epoch.wrapping_sub(*last) < LIGHTMAP_GRACE);
         // Atlases replaced by edits within the grace period: keep the most recently used.
         while self.atlases.len() > axiom_core::lightmap::MAX_LIGHTMAPS {
             let Some(oldest) = (self.atlases.iter())
@@ -600,12 +605,37 @@ impl LightmapAtlases {
                     .all(|id| *id == 0 || atlases.values().any(|a| a.id == *id))
         });
     }
+    /// What a probe sees of the atlas of `path`: none while it loads. One that cannot be shown
+    /// counts as something else, because the ambient light comes back for it.
+    fn content(&self, path: &str) -> Option<(u32, u32, u64)> {
+        let atlas = self.atlases.get(path).map(|atlas| atlas.source);
+        atlas.or_else(|| self.lost.contains_key(path).then_some((0, 0, 0)))
+    }
+    /// [`Self::upload`], and remembers whether it cannot be shown.
+    fn bind(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        path: &str,
+        frame_images: &BTreeMap<String, Arc<crate::ibl::EquirectImage>>,
+        load: &mut dyn FnMut(&str) -> crate::ibl::AtlasLoad,
+    ) -> AtlasBind {
+        let bound = self.upload(device, queue, path, frame_images, load);
+        if matches!(bound, AtlasBind::Bound(_) | AtlasBind::Pending) {
+            self.lost.remove(path);
+        } else if let Some(last) = self.lost.get_mut(path) {
+            *last = self.epoch;
+        } else {
+            self.lost.insert(path.to_owned(), self.epoch);
+        }
+        bound
+    }
     /// The atlas of `path`: uploads the decode when it differs from the uploaded one.
     /// `frame_images` (a strict capture's revalidated decodes) come first. Otherwise an atlas
     /// not uploaded yet is requested from `load`, and an uploaded one is only compared with the
     /// shared image cache (hot reload publishes there): an eviction keeps it without decoding
     /// again, a failed reload requests it, and a failed decode releases it.
-    fn bind(
+    fn upload(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1198,9 +1228,10 @@ impl MeshRenderer {
     pub(crate) fn lightmaps_pending(&self) -> bool {
         self.lightmaps.stats.unused[PENDING].0 > 0
     }
-    /// `(width, height, bytes hash)` of the uploaded atlas of `path`.
+    /// `(width, height, bytes hash)` of the uploaded atlas of `path`; zeros for one that cannot be
+    /// shown, none for one that is still loading.
     pub fn lightmap_content(&self, path: &str) -> Option<(u32, u32, u64)> {
-        self.lightmaps.atlases.get(path).map(|atlas| atlas.source)
+        self.lightmaps.content(path)
     }
     /// An entity of the last `prepare` whose atlas failed, was over budget or was still
     /// loading: `(reason, entity ID, layer)`.
@@ -2271,6 +2302,39 @@ mod tests {
         );
         assert_eq!(unused, UnusedLayers::default());
         assert_eq!(baked.map(|(_, draw)| draw.baked), Some(1.0));
+    }
+
+    /// The ambient light comes back for an atlas that fails, so a probe has to be baked again.
+    #[test]
+    fn an_atlas_that_fails_is_not_one_that_loads() {
+        use crate::ibl::AtlasLoad;
+        let Some((device, queue)) = crate::mesh_textures::tests::device() else {
+            return;
+        };
+        let mut atlases = LightmapAtlases::new(&device);
+        let path = "D:/nowhere/layers_lost.hdr";
+        let mut content = |load: fn() -> AtlasLoad| {
+            atlases.epoch += 1;
+            let mut load = |_: &str| load();
+            atlases.bind(&device, &queue, path, &BTreeMap::new(), &mut load);
+            atlases.prune();
+            atlases.content(path)
+        };
+        assert_eq!(content(|| AtlasLoad::Pending), None);
+        assert_eq!(content(|| AtlasLoad::Failed), Some((0, 0, 0)));
+        assert_eq!(content(|| AtlasLoad::Failed), Some((0, 0, 0)));
+        assert_eq!(content(|| AtlasLoad::Pending), None);
+        let image = || {
+            AtlasLoad::Ready(Arc::new(crate::ibl::EquirectImage {
+                width: 1,
+                height: 1,
+                rgba16f: vec![0; 4],
+                file_sig: 0,
+                bytes_hash: 5,
+            }))
+        };
+        content(|| AtlasLoad::Failed);
+        assert_eq!(content(image), Some((1, 1, 5)));
     }
 
     /// Unused-lightmap counts are per entity and reason, keep the first example of a

@@ -607,10 +607,14 @@ impl Reload {
                 let cache_mismatch_env = id.starts_with("env:")
                     && match crate::ibl::try_cached_bytes_hash(&source.path) {
                         Some(cached) => cached != hash,
-                        None => {
-                            !is_dormant(&source.path)
-                                || crate::ibl::env_path_needs_recovery(&source.path)
+                        None if is_dormant(&source.path)
+                            && !crate::ibl::env_path_needs_recovery(&source.path) =>
+                        {
+                            // An upload of it may be older than the last reload.
+                            crate::ibl::mark_env_image_changed(&source.path);
+                            false
                         }
+                        None => true,
                     };
                 let known_bad_decode =
                     id.starts_with("env:") && failed_env_hashes.get(&source.path) == Some(&hash);
@@ -1267,12 +1271,14 @@ mod tests {
             assert!(crate::ibl::try_cached_file_sig(&path).is_none());
             assert!(crate::ibl::published_since(&name, token));
         }
-        // The same bytes again: nothing to do.
+        // The same bytes again: nothing to do, but what uploads there are do not count.
+        let token = crate::ibl::publish_token();
         reload.start(&runtime, "command").unwrap();
         assert!(matches!(
             finish(&mut reload, &runtime),
             Decision::Discard(None)
         ));
+        assert!(crate::ibl::published_since(&name, token));
         // Another size: the world has to know, also from a first reload.
         write(&[0x80; 8]);
         let mut reload = Reload::default();
