@@ -269,6 +269,8 @@ pub struct RenderFrame {
     pub instances: Vec<Instance>,
     pub views: Vec<RenderView>,
     pub meshes: Vec<MeshFrame>,
+    /// `render.rooms`, by which the renderer leaves out meshes that have `pass_bounds`.
+    pub rooms: Option<std::sync::Arc<crate::rooms::Rooms>>,
     pub shaders: std::sync::Arc<crate::shader::Prepared>,
     pub cube_materials: Vec<(std::ops::Range<u32>, String)>,
     pub vfx: crate::vfx::Frame,
@@ -310,7 +312,7 @@ pub struct SceneProbe {
     pub position: Vec3,
 }
 /// One authored light in world space. `direction` is where it shines (entity -Z),
-/// `right` the entity +X axis (orients area rectangles).
+/// `right` the entity +X axis, at a right angle to it (orients area rectangles and clip boxes).
 #[derive(Clone, Debug)]
 pub struct SceneLight {
     pub id: String,
@@ -318,6 +320,16 @@ pub struct SceneLight {
     pub position: Vec3,
     pub direction: Vec3,
     pub right: Vec3,
+}
+/// The direction and the right of a light at `model`, at a right angle to each other also where a
+/// parent of uneven scale skews the axes.
+pub(crate) fn light_axes(model: &Mat4) -> (Vec3, Vec3) {
+    let direction = model.transform_vector3(-Vec3::Z).normalize_or(-Vec3::Y);
+    let right = model
+        .transform_vector3(Vec3::X)
+        .reject_from_normalized(direction);
+    let right = right.normalize_or(direction.any_orthonormal_vector());
+    (direction, right)
 }
 pub struct MeshFrame {
     pub id: String,
@@ -344,12 +356,11 @@ pub struct MeshFrame {
     pub static_geometry: bool,
     /// `render.lightmap` of the entity (static and procedural meshes only).
     pub lightmap: Option<std::sync::Arc<crate::lightmap::MeshLightmap>>,
-    /// World-space `(min, max)` of a mesh that is here for reflection probes only: the renderer
-    /// leaves it out of the camera and shadow passes these bounds do not touch. `None`: it is
-    /// drawn in all of them.
-    pub probe_bounds: Option<(Vec3, Vec3)>,
-    /// No camera sees it: it is here for its shadow or for a reflection probe.
-    pub unseen: bool,
+    /// World-space `(min, max)` of a mesh that some passes may not need: no camera saw it when it
+    /// was culled (it is here for its shadow or for a reflection probe), or there are `rooms`. The
+    /// renderer leaves it out of the camera and shadow passes that cannot show these bounds.
+    /// `None`: it is drawn in all of them.
+    pub pass_bounds: Option<(Vec3, Vec3)>,
 }
 
 impl MeshFrame {

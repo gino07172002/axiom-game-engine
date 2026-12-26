@@ -283,7 +283,7 @@ struct StaticEntry {
 
 pub struct StaticMeshSystem {
     entries: Vec<StaticEntry>,
-    rooms: Option<crate::rooms::Rooms>,
+    rooms: Option<Arc<crate::rooms::Rooms>>,
 }
 
 impl StaticMeshSystem {
@@ -403,47 +403,42 @@ impl RuntimeSystem for StaticMeshSystem {
             return;
         }
         let matrices = state.matrices();
-        let view_frustums: Vec<_> = frame
-            .views
-            .iter()
-            .map(|view| {
-                let rooms = self.rooms.as_ref();
-                let rooms = rooms.filter(|_| view.id != crate::world::CULLS_THROUGH_WALLS);
-                let seen = rooms.and_then(|r| Some((r, r.seen_by(view)?)));
-                (widest_frustum(view), seen)
-            })
-            .collect();
+        frame.rooms.clone_from(&self.rooms);
+        let view_frustums: Vec<[Vec4; 6]> = frame.views.iter().map(widest_frustum).collect();
         let sun_map = crate::lighting::sun_map_for_culling(frame);
         let casting = crate::probe_reach::Casting::of_meshes(frame);
         for entry in &self.entries {
             if !state.compiled.enabled[entry.slot] {
                 continue;
             }
+            let e = &state.compiled.entities[entry.slot];
             let model = matrices[entry.slot];
-            let mut probe_bounds = None;
-            let mut unseen = false;
+            let mut pass_bounds = None;
             if !view_frustums.is_empty() {
                 let (wmin, wmax) =
                     transform_aabb(model, entry.baked.local_min, entry.baked.local_max);
-                let in_view = view_frustums.iter().any(|(planes, seen)| {
-                    aabb_in_frustum(planes, wmin, wmax)
-                        && (seen.as_ref())
-                            .is_none_or(|(rooms, seen)| rooms.shows(seen, (wmin, wmax)))
-                });
-                unseen = !in_view;
+                let in_view = view_frustums
+                    .iter()
+                    .any(|planes| aabb_in_frustum(planes, wmin, wmax));
                 let in_shadow = entry.cast_shadow && casting.maps(sun_map, (wmin, wmax));
                 let in_probe = frame.probes.iter().any(|sp| {
                     crate::probe_reach::Reach::of(sp, frame.settings.shadow_extent)
                         .is_some_and(|reach| reach.needs((wmin, wmax), entry.cast_shadow, &casting))
                 });
-                if !in_view && !in_shadow {
-                    if !in_probe {
-                        continue;
-                    }
-                    probe_bounds = Some((wmin, wmax));
+                if !in_view && !in_shadow && !in_probe {
+                    continue;
+                }
+                // A hook that moves vertices or an outline draws beside the bounds.
+                let outlined = || {
+                    let mut parts = entry.style.iter().flat_map(|s| &s.primitives);
+                    parts.any(|p| p.outline != 0.0)
+                };
+                if !(in_view && self.rooms.is_none())
+                    && !((in_view || in_shadow) && (outlined() || frame.shaders.displaces(e)))
+                {
+                    pass_bounds = Some((wmin, wmax));
                 }
             }
-            let e = &state.compiled.entities[entry.slot];
             frame.meshes.push(MeshFrame {
                 id: e.id.clone(),
                 asset: entry.baked.asset.clone(),
@@ -458,8 +453,7 @@ impl RuntimeSystem for StaticMeshSystem {
                 cast_shadow: entry.cast_shadow,
                 static_geometry: true,
                 lightmap: entry.lightmap.clone(),
-                probe_bounds,
-                unseen,
+                pass_bounds,
             });
         }
     }
@@ -655,7 +649,7 @@ pub fn register(r: &mut RuntimeRegistry) {
                 lightmap: atlases.for_slot(state, slot)?,
             });
         }
-        let rooms = crate::rooms::Rooms::of(state)?;
+        let rooms = crate::rooms::Rooms::of(state)?.map(Arc::new);
         Ok(Box::new(StaticMeshSystem { entries, rooms }))
     });
 }
@@ -902,55 +896,95 @@ mod tests {
         };
         let runtime =
             |world: &World| WorldRuntime::new(world, 1, crate::installed_registry()).unwrap();
-        let list = |meshes: &[crate::presentation::MeshFrame]| -> Vec<(String, bool)> {
-            meshes.iter().map(|m| (m.id.clone(), m.unseen)).collect()
+        // Which meshes there are, and whether the renderer draws them in these views.
+        let drawn_in = |frame: &RenderFrame, views: &[RenderView]| -> Vec<(String, bool)> {
+            let lighting = crate::lighting::pack(frame);
+            let passes = crate::probe_reach::MainPasses::of(frame, views, [1280, 720], &lighting);
+            let drawn = frame.meshes.iter().map(|m| {
+                let drawn = m.pass_bounds.is_none_or(|b| passes.show(b));
+                (m.id.clone(), drawn)
+            });
+            drawn.collect()
         };
-        let all = |unseen: [bool; 3]| -> Vec<(String, bool)> {
+        let drawn = |frame: &RenderFrame| drawn_in(frame, &frame.views);
+        let all = |drawn: [bool; 3]| -> Vec<(String, bool)> {
             ["here", "there", "there_with_shadow"]
                 .iter()
-                .zip(unseen)
-                .map(|(id, unseen)| (id.to_string(), unseen))
+                .zip(drawn)
+                .map(|(id, drawn)| (id.to_string(), drawn))
                 .collect()
         };
-        assert_eq!(
-            list(&runtime(&world).render_frame().meshes),
-            all([false; 3])
-        );
-        // What is behind the camera is only there for its shadow, with or without rooms.
+        assert_eq!(drawn(&runtime(&world).render_frame()), all([true; 3]));
+        // What is behind the camera is there for its shadow.
         let mut behind = world.clone();
         for prop in &mut behind.entities[3..] {
             prop.components.get_mut("core.transform").unwrap()["position"][0] = json!(-3.0);
         }
+        let mut frame = runtime(&behind).render_frame();
         assert_eq!(
-            list(&runtime(&behind).render_frame().meshes),
-            [("here".into(), false), ("there_with_shadow".into(), true)]
+            drawn(&frame),
+            [("here".into(), true), ("there_with_shadow".into(), false)]
         );
+        // A system can still turn the camera.
+        frame.views[0].forward *= -1.0;
+        assert!(drawn(&frame)[1].1);
+        // Its outline can be in the picture although its bounds are not, or what its material
+        // moves.
+        let mut outlined = behind.clone();
+        outlined.entities[4]
+            .components
+            .insert("render.outline".into(), json!({"width": 0.02}));
+        assert!(drawn(&runtime(&outlined).render_frame())[1].1);
+        behind.resources.insert(
+            "render.shaders".into(),
+            json!({
+                "shaders": {"wind": {"wgsl": "fn surface(s: SurfaceInput) -> vec4<f32> { return s.base_color; }\nfn vertex_offset(p: vec3<f32>, n: vec3<f32>, uv: vec2<f32>, time: f32, params: vec4<f32>) -> vec3<f32> { return p + n; }"}},
+                "materials": {"cloth": {"shader": "wind"}, "wood": {"shader": "lit"}}
+            }),
+        );
+        behind.capabilities.insert("shader".into(), 1);
+        for (material, moved) in [("wood", false), ("cloth", true)] {
+            behind.entities[4]
+                .components
+                .insert("render.material".into(), json!({"id": material}));
+            let drawn = drawn(&runtime(&behind).render_frame());
+            assert_eq!(drawn[1].1, moved, "{material}");
+        }
 
         world
             .resources
             .insert("render.rooms".into(), rooms(json!([])));
         let shut = runtime(&world);
         let frame = shut.render_frame();
-        // The one with a shadow stays, for the shadow.
+        assert_eq!(drawn(&frame), all([true, false, false]));
+        assert_eq!(shut.every_mesh().len(), 3);
+        // Rooms do not hide what its material moves: it may reach into an opening.
+        let mut swaying = world.clone();
+        let shaders = behind.resources["render.shaders"].clone();
+        swaying.resources.insert("render.shaders".into(), shaders);
+        swaying.capabilities.insert("shader".into(), 1);
+        swaying.entities[3]
+            .components
+            .insert("render.material".into(), json!({"id": "cloth"}));
         assert_eq!(
-            list(&frame.meshes),
-            [("here".into(), false), ("there_with_shadow".into(), true)]
+            drawn(&runtime(&swaying).render_frame()),
+            all([true, true, false])
         );
-        assert_eq!(list(&shut.every_mesh()), all([false; 3]));
         // The Scene view of the editor looks through walls, another camera of the host does not.
         let mut other = frame.views[0].clone();
-        assert_eq!(shut.render_frame_seen_by(&[other.clone()]).meshes.len(), 2);
+        let hidden = all([true, false, false]);
+        assert_eq!(drawn_in(&frame, &[other.clone()]), hidden);
         other.id = crate::presentation::EDITOR_SCENE_VIEW.into();
-        let seen = shut.render_frame_seen_by(&[other]);
-        assert_eq!(list(&seen.meshes), all([false; 3]));
-        assert_eq!(seen.views.len(), 1);
+        assert_eq!(drawn_in(&frame, &[other]), all([true; 3]));
 
         let door = json!([{"rooms": ["a", "b"], "min": [9.9, 0.0, 3.0], "max": [10.1, 3.0, 7.0]}]);
         world.resources.insert("render.rooms".into(), rooms(door));
-        assert_eq!(
-            list(&runtime(&world).render_frame().meshes),
-            all([false; 3])
-        );
+        let mut frame = runtime(&world).render_frame();
+        assert_eq!(drawn(&frame), all([true; 3]));
+        // By the views it draws, not by those of the extraction.
+        let forward = frame.views[0].forward;
+        frame.views[0].forward = -forward;
+        assert_eq!(drawn(&frame), all([false; 3]));
     }
 
     #[test]

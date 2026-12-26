@@ -111,6 +111,13 @@ fn mesh_uv_slot(uv0:vec2<f32>,uv1:vec2<f32>,xform:vec4<f32>,rot:f32,bit:u32)->ve
  let c=cos(rot);let sn=sin(rot);
  return vec2<f32>(c*s.x-sn*s.y,sn*s.x+c*s.y)+xform.xy;
 }
+// The base color. What a cut-out (`mask`) covers is read from the full size: averaged, the wires of
+// a fence would fall below the threshold with distance.
+fn mesh_base(uv:vec2<f32>,mask:bool)->vec4<f32>{
+ var color=textureSample(base,base_sampler,uv);
+ if mask {color.a=textureSampleLevel(base,base_sampler,uv,0.0).a;}
+ return color*d.color;
+}
 // Tangent-space normal mapping (G-02).
 // Builds an orthonormal Gram-Schmidt TBN basis on the unflipped geometric normal `n_geom`
 // (matching `compute_tangents` in `gltf.rs`), then flips the final perturbed normal once for
@@ -188,17 +195,7 @@ fn pbr_ggx(n:vec3<f32>,v:vec3<f32>,l:vec3<f32>,f0:vec3<f32>,roughness:f32)->vec3
  let dp2=dpdy(v.world);
  let duv1=dpdx(uv_n);
  let duv2=dpdy(uv_n);
- var color=textureSample(base,base_sampler,uv_b)*d.color;
- // The smaller levels of a cut-out are more even, so less of it would pass the threshold: a fence
- // would thin out with distance.
- let texel=vec2<f32>(textureDimensions(base));let across=dpdx(uv_b)*texel;let down=dpdy(uv_b)*texel;
- if d.params.x>0.5 && d.params.x<1.5 {
-  let widest=sqrt(max(max(dot(across,across),dot(down,down)),1e-8));
-  let narrow=sqrt(max(min(dot(across,across),dot(down,down)),1e-8));
-  // As the sampler takes it with an anisotropy of 8.
-  let level=clamp(log2(max(narrow,widest*0.125)),0.0,f32(textureNumLevels(base))-1.0);
-  color.a*=1.0+level*0.25;
- }
+ var color=mesh_base(uv_b,d.params.x>0.5 && d.params.x<1.5);
  if d.params.x>0.5 && color.a<max(d.params.y,0.003){discard;}
  let n_geom=normalize(v.normal);
  var n=mesh_perturb_normal(n_geom,front,v.tangent,uv_n,dp1,dp2,duv1,duv2);

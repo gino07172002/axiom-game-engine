@@ -36,6 +36,8 @@ fn axiom_local_lights_banded(p: vec3<f32>, n: vec3<f32>, bands: f32, softness: f
     var color = vec3<f32>(0.0);
     let count = axiom_light_count();
     for (var i = 0u; i < count; i += 1u) {
+        // The first step of the ramp starts below 0.
+        if axiom_light_clipped(i, p) { continue; }
         let light = axiom_additional_light(i, p, n);
         // Band the whole received intensity, so the falloff edge becomes rings instead of a
         // smooth blob.

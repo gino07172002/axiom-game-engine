@@ -505,7 +505,7 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
     let view_frustums: Vec<[glam::Vec4; 6]> = frame
         .views
         .iter()
-        .map(|v| crate::static_mesh::frustum_planes(v, 3.6))
+        .map(crate::static_mesh::widest_frustum)
         .collect();
     let camera_anchors: Vec<(Vec3, Vec3)> = frame
         .views
@@ -885,6 +885,7 @@ pub(crate) mod tests {
             instances: vec![],
             views: vec![],
             meshes: vec![],
+            rooms: None,
             shaders: Default::default(),
             cube_materials: vec![],
             vfx: Default::default(),
@@ -1399,6 +1400,21 @@ pub(crate) mod tests {
         // The lamp reaches both; the room is only in one of them.
         assert_eq!(lit(Vec3::new(0.0, 1.5, 10.0), -Vec3::Z), 1);
         assert_eq!(lit(Vec3::new(0.0, 1.5, 10.0), Vec3::Z), 0);
+
+        // At the side of a view that is much wider than high.
+        let mut wide = axiom_core::Camera::perspective();
+        wide.viewport = [0.0, 0.0, 1.0, 0.25];
+        frame.views = vec![crate::presentation::RenderView {
+            id: "view".into(),
+            eye: Vec3::new(-40.0, 1.5, 10.0),
+            forward: -Vec3::Z,
+            up: Vec3::Y,
+            camera: wide,
+            instances: vec![],
+        }];
+        assert_eq!(pack(&frame).local_count, 1);
+        frame.views[0].camera.viewport[3] = 1.0;
+        assert_eq!(pack(&frame).local_count, 0);
     }
 
     /// The light of an area light starts at its corners, not at the middle of its sides.

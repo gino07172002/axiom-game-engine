@@ -244,8 +244,7 @@ impl RuntimeSystem for GeometrySystem {
                 }),
                 cast_shadow: true,
                 static_geometry: false,
-                probe_bounds: None,
-                unseen: false,
+                pass_bounds: None,
                 lightmap: lightmap.clone(),
             });
         }

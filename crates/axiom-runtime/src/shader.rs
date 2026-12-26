@@ -190,6 +190,8 @@ pub struct PreparedMaterial {
 pub struct Prepared {
     pub programs: BTreeMap<String, String>,
     pub materials: BTreeMap<String, PreparedMaterial>,
+    /// The materials that move vertices, so what they draw can be outside the bounds of the mesh.
+    pub displacing: std::collections::BTreeSet<String>,
 }
 
 fn builtins() -> BTreeMap<String, Program> {
@@ -459,6 +461,9 @@ impl Prepared {
                     .with_context(|| format!("{path}/textures/{slot}"))?;
                 textures[slot] = Some(decoded);
             }
+            if source.contains("vertex_offset") && has_vertex_hook(source) {
+                out.displacing.insert(id.clone());
+            }
             out.programs
                 .entry(material.shader.clone())
                 .or_insert_with(|| source.clone());
@@ -476,6 +481,17 @@ impl Prepared {
             );
         }
         Ok(out)
+    }
+    /// Whether a part of `entity` can be drawn outside the bounds of its mesh.
+    pub(crate) fn displaces(&self, entity: &axiom_core::CompiledEntity) -> bool {
+        let slots = entity.material_slots.as_ref();
+        !self.displacing.is_empty()
+            && (entity.material.iter().map(|m| &m.id))
+                .chain(slots.into_iter().flat_map(|s| {
+                    let ids = s.names.values().chain(s.indices.values());
+                    ids.flatten()
+                }))
+                .any(|id| self.displacing.contains(id))
     }
 }
 
@@ -1133,6 +1149,7 @@ fn clip_ok(p: vec3<f32>, n: vec3<f32>) -> bool {{
         let o = outside[k];
         if all(axiom_local_light(i, n) == vec3<f32>(0.0)) || axiom_additional_light(0u, i, n).attenuation == 0.0 {{ return false; }}
         if any(axiom_local_light(o, n) != vec3<f32>(0.0)) || axiom_additional_light(0u, o, n).attenuation != 0.0 {{ return false; }}
+        if any(axiom_local_lights_banded(o, n, 3.0, 0.1) != vec3<f32>(0.0)) {{ return false; }}
     }}
     return true;
 }}

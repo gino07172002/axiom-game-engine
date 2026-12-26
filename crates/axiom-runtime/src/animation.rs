@@ -1643,8 +1643,7 @@ impl RuntimeSystem for AnimationSystem {
                     }),
                     cast_shadow: true,
                     static_geometry: false,
-                    probe_bounds: None,
-                    unseen: false,
+                    pass_bounds: None,
                     lightmap: None,
                 });
             }

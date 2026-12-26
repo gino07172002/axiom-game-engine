@@ -137,7 +137,7 @@ ui fade {"variable":"screen_cover","color":[24,46,54,255],"ticks":90,"direction"
     - 編輯器裡不套用視窗模式,編輯器有自己的全螢幕切換。
   - 效能:
     - `display.render_scale` 是 3D 畫面佔視窗寬、高的比例(0.5 = 四分之一的像素),畫完再放大到整個視窗;HUD 與選單維持視窗的解析度,字不會變糊。`observe` 的 `metrics.quality.world_size` 是 3D 畫面實際的像素。
-    - `display.max_fps` 限制每秒幾幀,0 = 不限;小於 15 當成 15。等待下一幀時主執行緒休眠,GPU 與 CPU 都閒著。
+    - `display.max_fps` 限制每秒幾幀,0 = 不限;小於 15 當成 15。等待下一幀時主執行緒休眠,GPU 與 CPU 都閒著。輸入每幀讀一次,上限越低,按鍵時間越粗(15 幀約 67 ms):判定嚴格的節奏遊戲不要設低,手把極短的按鍵也可能漏掉。
     - 兩個都只用在玩家的遊戲視窗。編輯器不套用;`--screenshot` 等無視窗的執行會套用比例,不限幀。
   - 畫質:`quality.shadows` 把太陽陰影貼圖設成 1024 / 2048 / 4096(預設 medium = 2048,和以前一樣)。
     - `quality.fxaa` 關掉時,即使世界的 `post antialiasing fxaa` 開著也不跑 FXAA。

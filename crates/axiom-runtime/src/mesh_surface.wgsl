@@ -19,16 +19,20 @@ fn axiom_toon_style() -> AxiomToonStyle {
     let t_dir = select(vec3<f32>(1.0, 0.0, 0.0), normalize(t_raw), length(t_raw) > 1e-5);
     let light = g.suns[0].direction_shadow.xyz;
     axiom_shaded_normal = n;
-    let color = mesh_decal(textureSample(base, base_sampler, uv) * d.color, uv, v.world, n)
+    let inherit = material_surface.alpha.x < 0.0;
+    let mode = select(material_surface.alpha.x, d.params.x, inherit);
+    // A hook may cut out by any channel, so for that all of them are read from the full size.
+    let whole = textureSampleLevel(base, base_sampler, uv, 0.0) * d.color;
+    let base_color = select(mesh_base(uv, false), whole, mode == 1.0);
+    let color = mesh_decal(base_color, uv, v.world, n)
         * material_surface.tint;
     let result = surface(SurfaceInput(color, v.world, n, uv,
         normalize(g.eye_time.xyz - v.world), g.eye_time.w, max(dot(n, light), 0.0),
         mesh_shadow(v.world, n), material_surface.params, vec4<f32>(t_dir, v.tangent.w), v.uv1,
         material_surface.params1, material_surface.params2, material_surface.params3));
-    let inherit = material_surface.alpha.x < 0.0;
     return surface_alpha(
         result,
-        select(material_surface.alpha.x, d.params.x, inherit),
+        mode,
         select(material_surface.alpha.y, d.params.y, inherit),
         material_surface.alpha.z,
     );

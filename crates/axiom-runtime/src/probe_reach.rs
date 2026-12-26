@@ -166,7 +166,8 @@ impl Casting {
 
 /// What the passes of a frame that are not probe captures can show.
 pub(crate) struct MainPasses {
-    views: [Option<[Vec4; 6]>; axiom_core::MAX_CAMERAS],
+    views: Vec<([Vec4; 6], Option<crate::rooms::Seen>)>,
+    rooms: Option<Arc<crate::rooms::Rooms>>,
     /// The matrix of the sun shadow map, when meshes are in one.
     sun_map: Option<Mat4>,
     casting: Casting,
@@ -181,14 +182,15 @@ impl MainPasses {
         size: [u32; 2],
         lighting: &crate::lighting::PackedLighting,
     ) -> Self {
-        let mut planes = [None; axiom_core::MAX_CAMERAS];
-        for (out, view) in planes.iter_mut().zip(views) {
+        let views = views.iter().map(|view| {
             let (viewport, _) = crate::render::pixel_rect(view.camera.viewport, size[0], size[1]);
             let aspect = viewport[2] / viewport[3];
-            *out = Some(crate::static_mesh::frustum_planes(view, aspect));
-        }
+            let seen = frame.rooms.as_ref().and_then(|r| r.seen_by(view));
+            (crate::static_mesh::frustum_planes(view, aspect), seen)
+        });
         Self {
-            views: planes,
+            views: views.collect(),
+            rooms: frame.rooms.clone(),
             sun_map: (lighting.shadow && lighting.authored).then_some(lighting.light_vp),
             casting: Casting::with_plan(frame, &lighting.local_shadows),
         }
@@ -196,10 +198,11 @@ impl MainPasses {
 
     /// Whether a camera can see `item`.
     pub(crate) fn show(&self, item: Bounds) -> bool {
-        self.views
-            .iter()
-            .flatten()
-            .any(|planes| crate::static_mesh::aabb_in_frustum(planes, item.0, item.1))
+        self.views.iter().any(|(planes, seen)| {
+            crate::static_mesh::aabb_in_frustum(planes, item.0, item.1)
+                && (self.rooms.as_ref().zip(seen.as_ref()))
+                    .is_none_or(|(rooms, seen)| rooms.shows(seen, item))
+        })
     }
 
     /// Whether `item` can be in the shadow map of the sun or of a local light.
@@ -897,7 +900,13 @@ mod tests {
         let frame = rt.render_frame();
         let ids: Vec<&str> = frame.meshes.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["behind", "far_up_the_light"]);
-        assert!(frame.meshes.iter().all(|m| m.probe_bounds.is_none()));
+        // Out of the view, but in the shadow map as it is drawn.
+        let lighting = crate::lighting::pack(&frame);
+        let passes = MainPasses::of(&frame, &frame.views, [1280, 720], &lighting);
+        for mesh in &frame.meshes {
+            let bounds = mesh.pass_bounds.unwrap();
+            assert!(!passes.show(bounds) && passes.shadow(bounds), "{}", mesh.id);
+        }
     }
 
     /// The bug this module exists for: static meshes are culled by the camera, and the sun
@@ -986,10 +995,14 @@ mod tests {
             let lighting = crate::lighting::pack(&frame);
             let passes = MainPasses::of(&frame, &frame.views, [1280, 720], &lighting);
             for m in &frame.meshes {
-                if let Some(item) = m.probe_bounds {
-                    let drawn = passes.show(item) || passes.shadow(item);
-                    assert!(!drawn, "{} at step {step}", m.id);
-                    probe_only.insert(m.id.clone());
+                if let Some(item) = m.pass_bounds {
+                    assert!(!passes.show(item), "{} at step {step}", m.id);
+                    // The culling keeps a bit more than what is in the map as it is drawn.
+                    let map = crate::lighting::sun_map_for_culling(&frame);
+                    if !Casting::of_meshes(&frame).maps(map, item) {
+                        assert!(!passes.shadow(item), "{} at step {step}", m.id);
+                        probe_only.insert(m.id.clone());
+                    }
                 }
             }
             let ids: Vec<String> = frame.meshes.iter().map(|m| m.id.clone()).collect();
@@ -1039,8 +1052,7 @@ mod tests {
             cast_shadow: true,
             static_geometry: true,
             lightmap: None,
-            probe_bounds: None,
-            unseen: false,
+            pass_bounds: None,
         };
         // Freed buffers are allocated again at the same addresses.
         for i in 0..200 {

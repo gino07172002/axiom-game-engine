@@ -36,8 +36,9 @@ impl Settling {
         let same = self.look.replace(look) == Some(look) && !busy;
         self.same = if same { self.same + 1 } else { 0 };
     }
-    pub(crate) fn settled(&self) -> bool {
-        self.same >= SETTLED_FRAMES
+    /// Whether a frame that looks like this one, not drawn yet, goes on with that.
+    pub(crate) fn settled(&self, look: u64) -> bool {
+        self.same >= SETTLED_FRAMES && self.look == Some(look)
     }
 }
 
@@ -62,8 +63,18 @@ pub(crate) fn look(frame: &crate::presentation::RenderFrame) -> u64 {
     }
     frame.cube_materials.hash(h);
     frame.instances.len().hash(h);
+    for cube in &frame.instances {
+        (
+            cube.color.map(f32::to_bits),
+            cube.material.map(f32::to_bits),
+        )
+            .hash(h);
+    }
     for mesh in &frame.meshes {
         (&mesh.id, &mesh.material, mesh.hidden).hash(h);
+        crate::presentation::surface_params(mesh.surface)
+            .map(f32::to_bits)
+            .hash(h);
         if let Some(lightmap) = &mesh.lightmap {
             (&lightmap.path, lightmap.intensity.to_bits()).hash(h);
         }
@@ -295,14 +306,16 @@ mod tests {
         let mut settling = Settling::default();
         let mut after = |look, busy| {
             settling.drawn(look, busy);
-            settling.settled()
+            settling.settled(look)
         };
         // A light fades (1 to 3), then a probe is still to be baked, then nothing happens.
         for (look, busy) in [(1, false), (2, false), (3, false), (3, true)] {
             assert!(!after(look, busy));
         }
         assert_eq!([0; 4].map(|_| after(3, false)), [false, false, true, true]);
-        assert!(!after(4, false), "it changed again");
+        assert!(!settling.settled(4), "the next frame changes");
+        settling.drawn(4, false);
+        assert!(!settling.settled(4), "it changed again");
     }
 
     #[test]
@@ -321,6 +334,9 @@ mod tests {
         frame.instances[0].model[3][0] = 2.0;
         frame.tick += 1;
         assert_eq!(look(&frame), before);
+        frame.instances[0].color[0] = 0.5;
+        assert_ne!(look(&frame), before);
+        frame.instances[0].color[0] = 1.0;
         frame.environment.ambient = Some(axiom_core::Ambient::Sky { intensity: 0.5 });
         assert_ne!(look(&frame), before);
     }

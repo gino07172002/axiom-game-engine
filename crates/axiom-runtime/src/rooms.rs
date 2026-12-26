@@ -11,8 +11,11 @@ type Bounds = (Vec3, Vec3);
 const DOORSTEP: f32 = 0.3;
 /// A mesh this close to a room can be seen from it: its walls stand around the box.
 const WALL: f32 = 0.3;
+/// A mesh this close to a side of its room is part of it.
+const TOUCH: f32 = 0.02;
 
-pub(crate) struct Rooms {
+/// Asked by the renderer, with the views it draws: until then they can still change.
+pub struct Rooms {
     rooms: Vec<Bounds>,
     /// The spaces it joins (the outside is the one after the rooms) and its box.
     portals: Vec<([usize; 2], Bounds)>,
@@ -31,8 +34,18 @@ pub(crate) struct Seen {
 fn touch(a: Bounds, b: Bounds) -> bool {
     a.0.cmple(b.1).all() && b.0.cmple(a.1).all()
 }
-fn inside(inner: Bounds, outer: Bounds) -> bool {
-    outer.0.cmple(inner.0).all() && inner.1.cmple(outer.1).all()
+/// Whether a mesh is only to be seen from inside `room`: not when it reaches the sides or the
+/// ceiling, as its outer walls do, or lies in the floor. What stands on the floor is.
+fn indoors(mesh: Bounds, room: Bounds) -> bool {
+    let floor = if mesh.1.y < room.0.y + WALL {
+        TOUCH
+    } else {
+        0.0
+    };
+    (room.0 + Vec3::new(TOUCH, floor, TOUCH))
+        .cmple(mesh.0)
+        .all()
+        && mesh.1.cmple(room.1 - TOUCH).all()
 }
 fn overlap(a: Window, b: Window) -> Option<Window> {
     let w = [
@@ -81,6 +94,10 @@ impl Rooms {
 
     /// `None`: everything may be seen.
     pub(crate) fn seen_by(&self, view: &RenderView) -> Option<Seen> {
+        // The Scene view of the editor looks through walls.
+        if view.id == crate::presentation::EDITOR_SCENE_VIEW {
+            return None;
+        }
         let axiom_core::Projection::Perspective { fov_degrees } = view.camera.projection else {
             return None;
         };
@@ -188,12 +205,18 @@ impl Rooms {
 
     /// Whether a mesh with the world box `bounds` can be in the picture.
     pub(crate) fn shows(&self, seen: &Seen, bounds: Bounds) -> bool {
+        // A door stands in its opening, which can be deeper than the walls around a room.
+        let in_opening = |space: usize| {
+            (self.portals.iter())
+                .any(|(joins, portal)| joins.contains(&space) && touch(*portal, bounds))
+        };
         seen.spaces.iter().any(|(space, sides)| {
             let there = match self.rooms.get(*space) {
                 Some((low, high)) => touch((low - WALL, high + WALL), bounds),
-                None => !self.rooms.iter().any(|room| inside(bounds, *room)),
+                None => !self.rooms.iter().any(|room| indoors(bounds, *room)),
             };
-            there && crate::static_mesh::aabb_in_frustum(sides, bounds.0, bounds.1)
+            crate::static_mesh::aabb_in_frustum(sides, bounds.0, bounds.1)
+                && (there || in_opening(*space))
         })
     }
 }
@@ -323,6 +346,27 @@ mod tests {
     }
 
     #[test]
+    fn a_gate_in_the_middle_of_a_deep_doorway_is_seen_from_both_sides() {
+        let source: RenderRooms = serde_json::from_value(json!({
+            "rooms": {
+                "a": {"min": [0.0, 0.0, 0.0], "max": [4.0, 3.0, 4.0]},
+                "b": {"min": [5.0, 0.0, 0.0], "max": [9.0, 3.0, 4.0]},
+                "c": {"min": [0.0, 0.0, 5.0], "max": [4.0, 3.0, 9.0]}
+            },
+            "portals": [{"rooms": ["a", "b"], "min": [4.0, 0, 1.5], "max": [5.0, 2, 2.5]}]
+        }))
+        .unwrap();
+        let rooms = Rooms::new(&source);
+        let gate = (Vec3::new(4.45, 0.0, 1.5), Vec3::new(4.55, 2.0, 2.5));
+        let shows = |eye, at| rooms.shows(&rooms.seen_by(&view(eye, at)).unwrap(), gate);
+        let middle = [4.5, 1.0, 2.0];
+        assert!(shows([1.0, 1.5, 2.0], middle) && shows([8.0, 1.5, 2.0], middle));
+        // Not from a room without that opening, nor with the back to it.
+        assert!(!shows([2.0, 1.5, 7.0], middle));
+        assert!(!shows([1.0, 1.5, 2.0], [0.0, 1.5, 2.0]));
+    }
+
+    #[test]
     fn what_cannot_be_decided_is_drawn() {
         let mut flat = view([2.0, 1.5, 2.0], [0.0, 1.5, 2.0]);
         flat.camera.projection = axiom_core::Projection::Orthographic { height: 10.0 };
@@ -331,7 +375,14 @@ mod tests {
         let rooms = row();
         let outside = view([6.0, 1.5, -6.0], [6.0, 1.5, 0.0]);
         let seen = rooms.seen_by(&outside).unwrap();
-        let bounds = |z: f32| (Vec3::new(5.0, 0.0, z), Vec3::new(7.0, 3.0, 3.0));
+        let bounds = |z: f32| (Vec3::new(5.0, 0.0, z), Vec3::new(7.0, 2.5, 3.0));
         assert!(rooms.shows(&seen, bounds(-0.1)) && !rooms.shows(&seen, bounds(0.1)));
+        // So is a wall, ceiling or floor just inside the box of its room.
+        assert!(rooms.shows(&seen, bounds(0.0)));
+        let slab = |y: f32| (Vec3::new(5.0, y, 0.5), Vec3::new(7.0, y + 0.1, 3.5));
+        assert_eq!(
+            [0.0, 1.0, 2.9].map(|y| rooms.shows(&seen, slab(y))),
+            [true, false, true]
+        );
     }
 }

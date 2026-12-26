@@ -339,7 +339,7 @@ type CubeRun<'a> = (
 fn blended_cubes(
     runs: &[CubeRun<'_>],
     instances: &[Instance],
-    eye: Vec3,
+    from: crate::blended::Viewer,
     out: &mut Vec<(f32, Surface)>,
 ) {
     let bounds = (Vec3::splat(-0.5), Vec3::splat(0.5));
@@ -349,7 +349,7 @@ fn blended_cubes(
         }
         for instance in range.clone() {
             let model = Mat4::from_cols_array_2d(&instances[instance as usize].model);
-            let far = crate::blended::distance(eye, &model, bounds);
+            let far = crate::blended::distance(from, &model, bounds);
             out.push((far, Surface::Cube { run, instance }));
         }
     }
@@ -1885,8 +1885,12 @@ impl Renderer {
                         pass.draw(0..3, 0..1);
                     }
                     blended.clear();
-                    blended_cubes(cube_runs_ref, geometry_ref, probe_pos, blended);
-                    meshes_ref.blended_parts(shaders_ref, probe_pos, true, blended);
+                    let from = crate::blended::Viewer {
+                        eye: probe_pos,
+                        flat: None,
+                    };
+                    blended_cubes(cube_runs_ref, geometry_ref, from, blended);
+                    meshes_ref.blended_parts(shaders_ref, from, true, blended);
                     crate::blended::sort(blended);
                     for (_, surface) in blended.iter() {
                         match *surface {
@@ -2007,9 +2011,10 @@ impl Renderer {
                 && sh > 0;
             let late_sky = lighting.sky.mode != crate::lighting::SKY_NONE;
             blended.clear();
-            blended_cubes(&cube_runs, &geometry, camera_view.eye, &mut blended);
+            let from = crate::blended::Viewer::of(camera_view);
+            blended_cubes(&cube_runs, &geometry, from, &mut blended);
             self.meshes
-                .blended_parts(&self.shaders, camera_view.eye, false, &mut blended);
+                .blended_parts(&self.shaders, from, false, &mut blended);
             crate::blended::sort(&mut blended);
             if apply_ssao {
                 // Pass A: opaque world geometry + sky into color & depth.

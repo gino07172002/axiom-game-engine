@@ -201,10 +201,13 @@ struct App {
     ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
     keys: HashSet<KeyCode>,
+    /// Pressed since the last fixed step, still held or not: a tap between two frames counts.
+    tapped: HashSet<KeyCode>,
     /// Modifier keys as the system reports them: a key held while the window got the focus is
     /// in here and not in `keys`.
     modifiers: winit::keyboard::ModifiersState,
     mouse_down: bool,
+    mouse_tapped: bool,
     /// Mouse wheel notches over the game not yet stepped (+ = away from the user). Each fixed
     /// step consumes one as the pseudo key `WheelUp` / `WheelDown` (input.bindings axes).
     wheel: f32,
@@ -1067,8 +1070,10 @@ impl App {
             ctx,
             egui_state: None,
             keys: HashSet::new(),
+            tapped: HashSet::new(),
             modifiers: Default::default(),
             mouse_down: false,
+            mouse_tapped: false,
             pointer_px: None,
             ui_host: None,
             content_hud: None,
@@ -2690,8 +2695,7 @@ impl App {
         }
         self.game_input = on;
         if !on {
-            self.keys.clear();
-            self.mouse_down = false;
+            self.release_input();
             self.clear_camera_pointer();
         } else {
             // Typing in an editor field would otherwise keep receiving keys.
@@ -2784,8 +2788,7 @@ impl App {
             self.clear_camera_pointer();
             if self.play_in_tab() || self.runtime.pointer_drag() {
                 self.set_game_input(false);
-                self.keys.clear();
-                self.mouse_down = false;
+                self.release_input();
             }
         }
         self.capture();
@@ -2811,6 +2814,25 @@ impl App {
         })
     }
 
+    fn key(&mut self, key: KeyCode, down: bool) {
+        if !down {
+            self.keys.remove(&key);
+        } else if self.keys.insert(key) && self.takes_taps() {
+            self.tapped.insert(key);
+        }
+    }
+    /// Not while it is paused, nor in the Game tab: there the editor decides in its next pass
+    /// whether the game still has the input.
+    fn takes_taps(&self) -> bool {
+        self.ui.playing && !self.ui.console && !self.play_in_tab() && !self.runtime.ui_paused()
+    }
+    fn release_input(&mut self) {
+        self.keys.clear();
+        self.tapped.clear();
+        self.mouse_down = false;
+        self.mouse_tapped = false;
+    }
+
     /// Runs the fixed-step simulation for `real` seconds of wall time (scaled by the editor's
     /// Play time scale): whole `FIXED_DT` steps, at most 12 per frame at 1× (proportionally
     /// more when faster), the remainder carried to the next frame. Returns the steps run.
@@ -2821,19 +2843,31 @@ impl App {
             .filter(|e| e.previewing)
             .map_or(1.0, |e| e.play.time_scale);
         self.accumulator += real * scale;
-        let mut keys = self
-            .keys
-            .iter()
-            .map(|k| format!("{k:?}"))
-            .collect::<std::collections::BTreeSet<_>>();
-        if self.mouse_down {
-            keys.insert("MouseLeft".into());
-        }
+        let held = |app: &Self| {
+            let mut keys = app
+                .keys
+                .iter()
+                .chain(&app.tapped)
+                .map(|k| format!("{k:?}"))
+                .collect::<std::collections::BTreeSet<_>>();
+            if app.mouse_down || app.mouse_tapped {
+                keys.insert("MouseLeft".into());
+            }
+            keys
+        };
+        let mut keys = held(self);
         let pads = *self.gamepads.poll();
-        let input = ActionMap::from_input(&self.runtime.bindings, &keys, &pads);
+        let mut input = ActionMap::from_input(&self.runtime.bindings, &keys, &pads);
         let max = (12.0 * scale.max(1.0)).ceil() as u32;
         let mut steps = 0;
         while self.accumulator >= FIXED_DT && steps < max {
+            // What was only tapped is held for one step.
+            if steps == 1 && (self.mouse_tapped || !self.tapped.is_empty()) {
+                self.tapped.clear();
+                self.mouse_tapped = false;
+                keys = held(self);
+                input = ActionMap::from_input(&self.runtime.bindings, &keys, &pads);
+            }
             let notch = if self.wheel >= 1.0 {
                 Some("WheelUp")
             } else if self.wheel <= -1.0 {
@@ -2857,6 +2891,10 @@ impl App {
         }
         if steps == max {
             self.accumulator = 0.0;
+        }
+        if steps > 0 {
+            self.tapped.clear();
+            self.mouse_tapped = false;
         }
         steps
     }
@@ -3560,6 +3598,9 @@ impl App {
             && self.focused
             && !self.is_headless();
         let capture_starts = should && !self.captured && self.window.is_some();
+        if !should && self.captured && self.window.is_some() {
+            self.release_input();
+        }
         if let Some(window) = &self.window {
             if should != self.captured {
                 if should {
@@ -3568,8 +3609,6 @@ impl App {
                         .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
                 } else {
                     let _ = window.set_cursor_grab(CursorGrabMode::None);
-                    self.keys.clear();
-                    self.mouse_down = false;
                 }
                 window.set_cursor_visible(!should);
                 self.captured = should;
@@ -4437,8 +4476,7 @@ impl App {
         // Interface textures belong to the egui context that loaded them (the window's, or the
         // Game tab's own during Play in the tab).
         self.ui.textures.clear();
-        self.keys.clear();
-        self.mouse_down = false;
+        self.release_input();
         self.game_pointer = false;
         self.accumulator = 0.0;
         self.capture();
@@ -4699,6 +4737,8 @@ impl App {
             });
         } else {
             self.accumulator = 0.0;
+            self.tapped.clear();
+            self.mouse_tapped = false;
         }
         self.refresh_live_inspect();
         if let Some(editor) = &mut self.editor {
@@ -5132,14 +5172,27 @@ impl App {
         }
         self.frames += 1;
         let final_frame = self.options.smoke_frames.is_some_and(|n| self.frames >= n);
+        phases.mark("actions_history_audio");
+        let screen = self.screen();
+        let frame = if self.chrome() {
+            self.editor
+                .as_ref()
+                .unwrap()
+                .render_frame(&mut self.runtime, screen)
+        } else {
+            self.runtime.render_frame()
+        };
+        phases.mark("extract");
+        let look = matches!(script_wait, Some((crate::snapshot::Wait::Settled, _)))
+            .then(|| crate::snapshot::look(&frame));
         let mut script_capture: Option<(String, PathBuf, u32, Option<bool>)> = None;
-        if let (Some((wait, frames)), Some(run), Some(st)) = (
+        if let (Some((_, frames)), Some(run), Some(st)) = (
             script_wait,
             self.options.camera_script.as_ref(),
             self.script_state.as_mut(),
         ) {
             st.shot_frames += 1;
-            let settled = (wait == crate::snapshot::Wait::Settled).then(|| st.settling.settled());
+            let settled = look.map(|look| st.settling.settled(look));
             if st.shot_frames >= frames || settled == Some(true) {
                 if let Some(shot) = run.script.shots.get(st.shot_index) {
                     let out = run.shot_output_path(shot);
@@ -5159,17 +5212,6 @@ impl App {
             None
         }
         .map(std::path::Path::to_path_buf);
-        phases.mark("actions_history_audio");
-        let screen = self.screen();
-        let frame = if self.chrome() {
-            self.editor
-                .as_ref()
-                .unwrap()
-                .render_frame(&mut self.runtime, screen)
-        } else {
-            self.runtime.render_frame()
-        };
-        phases.mark("extract");
         let (game_ctx, mut game_output) = game_frame.unzip();
         if !self.play_in_tab() {
             // Play stopped during this frame: upload / free its textures, draw nothing.
@@ -5316,11 +5358,10 @@ impl App {
             self.frames -= 1;
             return Ok(());
         }
-        if let (Some((crate::snapshot::Wait::Settled, _)), Some(st), Some(renderer)) =
-            (script_wait, &mut self.script_state, &self.renderer)
+        if let (Some(look), Some(st), Some(renderer)) =
+            (look, &mut self.script_state, &self.renderer)
         {
-            st.settling
-                .drawn(crate::snapshot::look(&frame), renderer.settling());
+            st.settling.drawn(look, renderer.settling());
         }
         if let Some(host) = &mut self.ui_host {
             // The readout shows wall-clock time between presents, not the capped simulation
@@ -5680,11 +5721,7 @@ impl ApplicationHandler for App {
                         if !self.game_input || key == KeyCode::Escape {
                             return;
                         }
-                        if down {
-                            self.keys.insert(key);
-                        } else {
-                            self.keys.remove(&key);
-                        }
+                        self.key(key, down);
                         return;
                     }
                     if down && !event.repeat {
@@ -5739,10 +5776,9 @@ impl ApplicationHandler for App {
                             self.capture();
                         }
                     }
-                    if down {
-                        self.keys.insert(key);
-                    } else {
-                        self.keys.remove(&key);
+                    self.key(key, down);
+                    if hud_took {
+                        self.tapped.remove(&key);
                     }
                 }
             }
@@ -5770,6 +5806,7 @@ impl ApplicationHandler for App {
                     && ((self.captured && !self.play_in_tab()) || to_game)
                 {
                     self.mouse_down = true;
+                    self.mouse_tapped = self.takes_taps();
                 }
             }
             WindowEvent::RedrawRequested if !self.is_headless() => {
@@ -6401,6 +6438,63 @@ mod tests {
         app.prepare_content_hud(1280, 720, 1.0).unwrap();
         app.content_hud.as_mut().unwrap().mark_drawn();
         app
+    }
+
+    /// With few frames per second a key can go down and up between two of them.
+    #[test]
+    fn a_tap_between_two_frames_is_held_for_one_step() {
+        // Presses the key for some of 6 steps, in frames of 3 steps or of one.
+        let run = |tap: &dyn Fn(&mut App)| {
+            let mut app = play_app("fps");
+            tap(&mut app);
+            crate::scenario::state_hash(&app.runtime).unwrap()
+        };
+        let slow = 3.0 * FIXED_DT + 1e-4;
+        let tapped = run(&|app| {
+            app.key(KeyCode::KeyW, true);
+            app.key(KeyCode::KeyW, false);
+            assert_eq!(app.advance(slow), 3);
+            assert_eq!(app.advance(slow), 3);
+        });
+        let one_step = run(&|app| {
+            app.key(KeyCode::KeyW, true);
+            app.advance(FIXED_DT + 1e-5);
+            app.key(KeyCode::KeyW, false);
+            (0..5).for_each(|_| {
+                app.advance(FIXED_DT + 1e-5);
+            });
+        });
+        let nothing = run(&|app| {
+            app.advance(slow);
+            app.advance(slow);
+        });
+        assert_eq!(tapped, one_step);
+        assert_ne!(tapped, nothing);
+        // A frame too short for a step keeps it, a loss of the focus does not.
+        let kept = run(&|app| {
+            app.key(KeyCode::KeyW, true);
+            app.key(KeyCode::KeyW, false);
+            assert_eq!(app.advance(0.1 * FIXED_DT), 0);
+            app.advance(slow);
+            app.advance(slow);
+        });
+        assert_eq!(kept, tapped);
+        let lost = run(&|app| {
+            app.key(KeyCode::KeyW, true);
+            app.release_input();
+            app.advance(slow);
+            app.advance(slow);
+        });
+        assert_eq!(lost, nothing);
+        let paused = run(&|app| {
+            app.ui.playing = false;
+            app.key(KeyCode::KeyW, true);
+            app.key(KeyCode::KeyW, false);
+            app.ui.playing = true;
+            app.advance(slow);
+            app.advance(slow);
+        });
+        assert_eq!(paused, nothing);
     }
 
     /// Over the content HUD the wheel, the orbit button and the secondary button are not the

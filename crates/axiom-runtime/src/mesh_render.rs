@@ -654,11 +654,9 @@ struct ActiveMesh {
     bounds: (glam::Vec3, glam::Vec3),
     /// The bound `render.lightmap` atlas (else the black default group).
     lightmap: Option<wgpu::BindGroup>,
-    /// `MeshFrame::probe_bounds`, and by it: whether the cameras and the frame's shadow maps
+    /// `MeshFrame::pass_bounds`, and by it: whether the cameras and the frame's shadow maps
     /// need the mesh. Probe captures draw it anyway.
-    probe_bounds: Option<(glam::Vec3, glam::Vec3)>,
-    /// `MeshFrame::unseen`.
-    unseen: bool,
+    pass_bounds: Option<(glam::Vec3, glam::Vec3)>,
     in_view: bool,
     in_shadow_map: bool,
 }
@@ -1115,8 +1113,8 @@ impl MeshRenderer {
         let mut keep = BTreeSet::new();
         let mut uniforms = vec![];
         let mut draw_index = 0;
-        // The materials bind the buffer, so with a larger one the meshes are made again. The old
-        // ones keep their textures alive meanwhile.
+        // The materials bind the buffer, so with a larger one they are made again. The old ones
+        // keep their textures alive meanwhile; the geometry stays.
         let mut replaced = BTreeMap::new();
         let needed = shown_parts(frames);
         ensure!(
@@ -1167,19 +1165,9 @@ impl MeshRenderer {
                 // The entity's decal image changed (edit or file reload): rebind its materials.
                 self.meshes.remove(&key);
             }
+            let old = replaced.remove(&key);
             let mesh = self.meshes.entry(key.clone()).or_insert_with(|| {
                 let asset = &frame.asset;
-                let vertices = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("deformed vertices"),
-                    size: (frame.vertices.len() * std::mem::size_of::<Vertex>()) as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("mesh indices"),
-                    contents: bytemuck::cast_slice(&asset.indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                });
                 let mut textures = vec![];
                 let overlay = image.as_ref().map(|i| {
                     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -1189,7 +1177,8 @@ impl MeshRenderer {
                 let materials = asset
                     .materials
                     .iter()
-                    .map(|m| {
+                    .enumerate()
+                    .map(|(i, m)| {
                         let mut get = |index: Option<usize>, usage| {
                             let texture =
                                 shared.get(device, queue, asset.textures.get(index?)?, usage);
@@ -1274,10 +1263,32 @@ impl MeshRenderer {
                             double_sided: m.double_sided,
                             color: m.color,
                             pbr: m.pbr.clone(),
-                            bounds: part_bounds(asset, &frame.vertices, m.first_index..end),
+                            bounds: old.as_ref().map_or_else(
+                                || part_bounds(asset, &frame.vertices, m.first_index..end),
+                                |old| old.materials[i].bounds,
+                            ),
                         }
                     })
                     .collect();
+                if let Some(old) = old {
+                    return Mesh {
+                        materials,
+                        _textures: textures,
+                        decal: image,
+                        ..old
+                    };
+                }
+                let vertices = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("deformed vertices"),
+                    size: (frame.vertices.len() * std::mem::size_of::<Vertex>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("mesh indices"),
+                    contents: bytemuck::cast_slice(&asset.indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
                 Mesh {
                     vertices,
                     uploaded: None,
@@ -1509,9 +1520,8 @@ impl MeshRenderer {
                 model: frame.model,
                 bounds: mesh.bounds,
                 lightmap: lightmap_bind,
-                probe_bounds: frame.probe_bounds,
-                unseen: frame.unseen,
-                in_view: !frame.unseen,
+                pass_bounds: frame.pass_bounds,
+                in_view: true,
                 in_shadow_map: true,
             });
         }
@@ -1546,16 +1556,16 @@ impl MeshRenderer {
     pub(crate) fn texture_usage(&self) -> (usize, u64, u64) {
         self.textures.usage()
     }
-    /// Leaves the meshes that are there for probes out of the passes that cannot show them.
-    /// `passes` is only asked for when there are such meshes.
+    /// Leaves the meshes with `pass_bounds` out of the passes that cannot show them. `passes` is
+    /// only asked for when there are such meshes.
     pub(crate) fn cull(&mut self, passes: impl FnOnce() -> crate::probe_reach::MainPasses) {
-        if self.active.iter().all(|a| a.probe_bounds.is_none()) {
+        if self.active.iter().all(|a| a.pass_bounds.is_none()) {
             return;
         }
         let passes = passes();
         for active in &mut self.active {
-            if let Some(bounds) = active.probe_bounds {
-                active.in_view = !active.unseen && passes.show(bounds);
+            if let Some(bounds) = active.pass_bounds {
+                active.in_view = passes.show(bounds);
                 active.in_shadow_map = passes.shadow(bounds);
             }
         }
@@ -1767,7 +1777,7 @@ impl MeshRenderer {
     pub(crate) fn blended_parts(
         &self,
         shaders: &crate::shader_gpu::ShaderGpu,
-        eye: glam::Vec3,
+        from: crate::blended::Viewer,
         probe: bool,
         out: &mut Vec<(f32, Surface)>,
     ) {
@@ -1784,7 +1794,7 @@ impl MeshRenderer {
                     && !m.range.is_empty()
                     && !axiom_animation::part_set(&active.hidden, i)
                 {
-                    let far = crate::blended::distance(eye, &active.model, m.bounds);
+                    let far = crate::blended::distance(from, &active.model, m.bounds);
                     out.push((far, Surface::Part { mesh, part }));
                 }
             }
@@ -2069,6 +2079,95 @@ mod tests {
     }
 
     /// Nothing is released for an atlas that cannot fit; otherwise the oldest unbound go first.
+    #[test]
+    fn more_parts_than_the_buffer_holds_keep_the_geometry() {
+        let Some((device, queue)) = crate::mesh_textures::tests::device() else {
+            return;
+        };
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: crate::render::GLOBALS_SIZE,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let shadow = wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        };
+        let mut meshes = MeshRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &globals,
+            &device
+                .create_texture(&shadow)
+                .create_view(&Default::default()),
+            &device.create_sampler(&wgpu::SamplerDescriptor {
+                compare: Some(wgpu::CompareFunction::LessEqual),
+                ..Default::default()
+            }),
+            &crate::shadow_local::LocalShadowGpu::new(&device),
+            &crate::ibl::IblGpu::new(&device),
+        );
+        let mut world = axiom_core::World::empty("many");
+        world.capabilities.insert("render".into(), 1);
+        world.systems.push("geometry.prepare".into());
+        let mut ball = axiom_core::Entity::new("ball");
+        for (component, value) in [
+            ("core.transform", serde_json::json!({})),
+            ("render.geometry", serde_json::json!({"shape": "sphere"})),
+        ] {
+            ball.components.insert(component.into(), value);
+        }
+        world.entities.push(ball);
+        let runtime =
+            crate::world::WorldRuntime::new(&world, 1, crate::installed_registry()).unwrap();
+        let mut prepare = |count: usize| {
+            let frames: Vec<_> = (0..count)
+                .map(|_| {
+                    let mut frame = runtime.render_frame().meshes.remove(0);
+                    frame.static_geometry = true;
+                    frame
+                })
+                .collect();
+            let mut no_atlas = |_: &str| unreachable!("no lightmap");
+            meshes
+                .prepare(
+                    &device,
+                    &queue,
+                    &frames,
+                    true,
+                    &BTreeMap::new(),
+                    &mut no_atlas,
+                )
+                .unwrap();
+            let mesh = meshes.meshes.values().next().unwrap();
+            let geometry = (mesh.vertices.clone(), mesh.indices.clone(), mesh.bounds);
+            let bounds = mesh.materials[0].bounds;
+            (
+                geometry,
+                bounds,
+                mesh.uploaded.is_some(),
+                meshes.draws.size(),
+            )
+        };
+        let few = prepare(1);
+        let many = prepare(FIRST_DRAWS + 1);
+        assert_eq!(many.3, 2 * few.3);
+        assert_eq!((many.0, many.1, many.2), (few.0, few.1, true));
+        device.poll(wgpu::Maintain::Wait);
+    }
+
     #[test]
     fn lightmap_evictions_admit_only_what_fits() {
         const MI: u64 = 1024 * 1024;

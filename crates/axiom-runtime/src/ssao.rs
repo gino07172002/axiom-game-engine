@@ -1821,7 +1821,7 @@ mod tests {
                 programs.insert("live_mat".to_owned(), hook);
                 let book = std::sync::Arc::new(crate::shader::Prepared {
                     programs,
-                    materials: std::collections::BTreeMap::new(),
+                    ..Default::default()
                 });
                 if !barrier.wait() {
                     break;

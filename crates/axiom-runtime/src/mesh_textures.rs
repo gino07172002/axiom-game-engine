@@ -291,10 +291,10 @@ pub(crate) fn upload(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    pub(crate) fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
         pollster::block_on(adapter.request_device(&Default::default(), None)).ok()
@@ -385,6 +385,17 @@ mod tests {
         for texel in cutout.iter().chain(&last) {
             assert!(near(*texel, [40, 200, 40, 128]), "{texel:?}");
         }
+        // With an odd size a texel is made of parts of the ones around: the red in the middle of
+        // three, whose neighbours are invisible, stays red.
+        let (device, queue) = device().unwrap();
+        let mut textures = MeshTextures::new(&device, &queue);
+        let row = [[0, 255, 0, 0], [255, 0, 0, 255], [0, 255, 0, 0]].concat();
+        let format = Use::Cutout.format();
+        let (texture, _) = upload(&device, &queue, 3, 1, &row, format, 2);
+        textures.make_levels(&device, &texture, Use::Cutout);
+        textures.submit(&queue);
+        let red = level(&device, &queue, &texture, 1)[0];
+        assert!(red[0] > 250 && red[1] < 5 && red[3] > 0, "{red:?}");
         // Normals leaning 45 degrees left and right average to one straight up, of length 1.
         let [normal, _] = halves(Use::Normal, [38, 128, 218, 255], [218, 128, 218, 255]).unwrap();
         assert!(near(normal[0], [128, 128, 255, 255]), "{normal:?}");

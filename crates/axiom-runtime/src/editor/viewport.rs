@@ -1303,7 +1303,9 @@ fn draw_component_gizmos(
             } else {
                 GIZMO_LIGHT_OFF
             };
-            draw_light_gizmo(&mut pen, light, position, [x, y, z], color);
+            let (direction, right) = crate::presentation::light_axes(&matrices[i]);
+            let axes = [right, right.cross(direction), -direction];
+            draw_light_gizmo(&mut pen, light, position, axes, color);
         }
         if let Some(zone) = &e.trigger {
             let color = if selected == Some(i) {

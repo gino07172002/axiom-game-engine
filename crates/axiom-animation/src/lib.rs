@@ -338,8 +338,12 @@ impl Texture {
         // Compared outside the lock.
         let known = known.filter(|known| **known == rgba);
         let rgba = known.unwrap_or_else(|| {
-            let rgba = Arc::new(rgba);
             let mut all = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+            // Another thread may have loaded the same image meanwhile.
+            if let Some(known) = live(&all).filter(|known| **known == rgba) {
+                return known;
+            }
+            let rgba = Arc::new(rgba);
             let all = all.get_or_insert_default();
             all.retain(|_, pixels| pixels.strong_count() > 0);
             all.insert(key, Arc::downgrade(&rgba));

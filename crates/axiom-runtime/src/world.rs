@@ -1895,8 +1895,6 @@ enum Culling<'a> {
 }
 /// Id of the views that are only there while the systems cull.
 const ONLY_CULLS: &str = "engine.culling";
-/// `ONLY_CULLS` for the Scene view of the editor, which `render.rooms` hides nothing from.
-pub(crate) const CULLS_THROUGH_WALLS: &str = "engine.culling.through_walls";
 
 /// Engine-level free review/inspection camera override (`camera.override`, G-15).
 #[derive(Clone, Debug, PartialEq)]
@@ -4025,6 +4023,7 @@ impl WorldRuntime {
             instances: vec![],
             views: vec![],
             meshes: vec![],
+            rooms: None,
             shaders: self.shaders.clone(),
             cube_materials: vec![],
             vfx: Default::default(),
@@ -4079,6 +4078,7 @@ impl WorldRuntime {
             instances: vec![],
             views: vec![],
             meshes: vec![],
+            rooms: None,
             shaders: self.shaders.clone(),
             cube_materials: vec![],
             vfx: Default::default(),
@@ -4123,12 +4123,13 @@ impl WorldRuntime {
             }
             if let Some(light) = e.light.as_ref().filter(|l| l.enabled) {
                 let m = matrices[i];
+                let (direction, right) = crate::presentation::light_axes(&m);
                 frame.scene_lights.push(crate::presentation::SceneLight {
                     id: e.id.clone(),
                     light: light.clone(),
                     position: m.transform_point3(Vec3::ZERO),
-                    direction: m.transform_vector3(-Vec3::Z).normalize_or(-Vec3::Y),
-                    right: m.transform_vector3(Vec3::X).normalize_or(Vec3::X),
+                    direction,
+                    right,
                 });
             }
             if let Some(probe) = e.reflection_probe.as_ref().filter(|p| p.enabled) {
@@ -4265,11 +4266,7 @@ impl WorldRuntime {
             Culling::Views(others) => {
                 let others = others.iter().chain(&override_view);
                 frame.views.extend(others.map(|v| RenderView {
-                    id: if v.id == crate::presentation::EDITOR_SCENE_VIEW {
-                        CULLS_THROUGH_WALLS.into()
-                    } else {
-                        ONLY_CULLS.into()
-                    },
+                    id: ONLY_CULLS.into(),
                     ..v.clone()
                 }));
             }
@@ -4278,9 +4275,7 @@ impl WorldRuntime {
         for (_, s) in &self.systems {
             s.extract(&self.state, &mut frame);
         }
-        frame
-            .views
-            .retain(|v| v.id != ONLY_CULLS && v.id != CULLS_THROUGH_WALLS);
+        frame.views.retain(|v| v.id != ONLY_CULLS);
         frame.views.append(&mut unused);
         if let Some(contexts) = &self.state.contexts {
             frame.views.retain(|v| contexts.camera(&v.id));
@@ -4748,6 +4743,38 @@ mod generation_tests {
         running.reconcile(titled, 2).unwrap();
         assert_eq!(running.state.compiled.indices["box"], 0);
         running.assert_valid().unwrap();
+    }
+
+    #[test]
+    fn the_axes_of_a_light_are_square_under_a_parent_of_uneven_scale() {
+        let mut w = World::empty("skewed");
+        w.capabilities.insert("render".into(), 1);
+        let turn = glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_4).to_array();
+        let mut parent = Entity::new("parent");
+        parent.components.insert(
+            "core.transform".into(),
+            serde_json::json!({"scale": [2.0, 1.0, 1.0]}),
+        );
+        let mut lamp = Entity::new("lamp");
+        lamp.components.insert(
+            "core.transform".into(),
+            serde_json::json!({ "rotation": turn }),
+        );
+        lamp.components.insert(
+            "render.light".into(),
+            serde_json::json!({"kind": "point", "range": 5.0}),
+        );
+        w.entities = vec![parent, lamp];
+        w.relations.push(axiom_core::Relation {
+            source: "lamp".into(),
+            kind: "parent".into(),
+            target: "parent".into(),
+        });
+        let rt = WorldRuntime::new(&w, 1, crate::installed_registry()).unwrap();
+        let light = &rt.render_frame().scene_lights[0];
+        assert!(light.direction.z < 0.0 && light.direction.x.abs() > 0.8);
+        assert!(light.right.dot(light.direction).abs() < 1e-6);
+        assert!((light.right.length() - 1.0).abs() < 1e-6 && light.right.x > 0.0);
     }
 
     #[test]
