@@ -10,10 +10,9 @@ use crate::{bound_ui::PreparedImage, content_hud::Gpu, gameplay::Gameplay};
 use anyhow::{Context, Result};
 use axiom_core::ui_theme::{FrameCenter, UiFrame};
 use axiom_ui::{
-    wgpu, Color, ColorProfile, DisplayCmd, DisplayList, FontSystem, PaintFill, Rect,
-    ResourceHandle, Shape, StrokeStyle, TextAlign, TextMeasurer, UiViewport,
+    wgpu, Color, ColorProfile, DisplayCmd, DisplayList, FontSystem, NineSlice, NineSliceCenter,
+    PaintFill, Rect, ResourceHandle, Shape, StrokeStyle, TextAlign, TextMeasurer, UiViewport,
 };
-use axiom_ui_core::{NineSlice, NineSliceCenter};
 use std::sync::Arc;
 
 const DEFAULT_FONT: &str = "sans-serif";

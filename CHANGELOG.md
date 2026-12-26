@@ -17,6 +17,10 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - **新增**:`Hud::paint` 與模組 `axiom_runtime::marks`(`Painter`、`TextStyle`):系統每幀直接畫會移動的標記(名牌、血條、準星),畫在所有 HUD 文件之下,不接收輸入。只畫標記的 HUD 不用寫 `document` 與 `update`(都有預設)。範例:`crates/axiom-runtime/src/nameplate.rs`。
 - **新增**(`Hud`,都有預設):`menu`(HUD 自己負責開始、暫停、結束,宿主不畫開發列)、`areas`/`area`(指定的元件把滑鼠直接交給 HUD:拖曳、點擊、雙擊、滾輪)、`frame`(每幀一次的動作)。`HudView::console`;`HudValues::{slider, fresh, reveal}`;`Painter::pointer`。範例:`crates/plugins/showcase/src/hud.rs`、`crates/plugins/rts/src/hud.rs`。
 - **新增**:`axiom_runtime::ui::Action::Pause`。用 `match` 列舉 `Action` 而沒有 `_` 分支的外掛要補上。
+- 行為:編輯器的選單列與下拉選單可以用鍵盤操作(Tab 到選單列,方向鍵、Home、End 移動,Enter 執行,Esc 關閉);比視窗高的選單可以用滾輪捲動;停用的項目把滑鼠停在上面會說明原因。
+- 行為:編輯器面板的文字欄會顯示輸入法組字中的字,候選字視窗在游標旁。
+- `HudFrame::rect` 給的是元件現在在畫面上的位置(算進捲動)。
+- 修正:編輯器寫入得比預覽快時,剛存好的 Inspector 編輯不再顯示成未存的草稿。
 - 依賴:`axiom-runtime` 現在會編譯 Axiom UI(含 `cosmic-text`;`desktop` feature 關閉,不含 `rfd`、`arboard`)。
 - **破壞性**:移除 `RuntimeSystem::legacy_hud`、模組 `axiom_runtime::legacy_hud`(`LegacyHud`)與 `UiState::numeric_drafts`。遷移:把 egui 的 HUD 改寫成 `Hud`(固定的部分用 AUL 文件,跟著世界移動的部分用 `Hud::paint`),由 `RuntimeSystem::hud` 回傳,並刪掉對 `egui` 的依賴。官方外掛都已改寫,可當範例。
 - 行為:編輯器的 Game 分頁拿到鍵盤後,Tab 與 Enter 可以操作 HUD 的按鈕,與發行版玩家程式相同。

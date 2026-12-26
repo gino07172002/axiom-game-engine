@@ -904,6 +904,8 @@ impl Editor {
             }
             MORE_MENU => {
                 let busy = self.dirty();
+                let edit = "Apply or discard the edit in the Inspector first";
+                let why = if busy { edit } else { "" };
                 let scene = self.filtered_scene();
                 let of_scene = |what: &str| {
                     let label = match &scene {
@@ -914,12 +916,14 @@ impl Editor {
                     let pick = format!("{} {id}", what.to_lowercase());
                     PanelItem {
                         disabled: busy || scene.is_none(),
+                        why,
                         ..PanelItem::new(label, BarRun::Pick(MORE_MENU, pick))
                     }
                 };
                 let active = scene.as_ref().is_none_or(|(_, active)| *active);
                 let new = PanelItem {
                     disabled: busy,
+                    why,
                     ..PanelItem::new("New scene…", BarRun::Pick(MORE_MENU, "new".into()))
                 };
                 let mut items = vec![

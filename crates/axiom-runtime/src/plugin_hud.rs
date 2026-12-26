@@ -92,8 +92,8 @@ pub struct HudFrame<'a> {
 }
 
 impl HudFrame<'_> {
-    /// Where an element of the document is laid out, `[x, y, w, h]` in the window: in a scroll
-    /// view, its place before any scrolling.
+    /// Where an element of the document is, `[x, y, w, h]` in the window: in a scroll view, as far
+    /// as it is scrolled, also out of sight.
     pub fn rect(&self, id: &str) -> Option<[f32; 4]> {
         self.entry.rect(id)
     }
@@ -292,16 +292,16 @@ impl Entry {
     fn control_at(&self, x: f32, y: f32) -> Control {
         let hit = self.session.hit_test(1, x, y);
         let id = hit.map(|hit| hit.author_id).unwrap_or_default();
-        let on = match self.session.layout_rect(&id) {
+        let on = match self.session.screen_rect(&id) {
             Some(r) if r.w > 0.0 && r.h > 0.0 => [(x - r.x) / r.w, (y - r.y) / r.h],
             _ => [0.5; 2],
         };
         self.control(id, on)
     }
 
-    /// Where `id` is laid out (logical): a hidden widget has an empty rectangle, given as none.
+    /// Where `id` is (logical): a hidden widget has an empty rectangle, given as none.
     fn rect(&self, id: &str) -> Option<[f32; 4]> {
-        let r = self.session.layout_rect(id)?;
+        let r = self.session.screen_rect(id)?;
         (r.w > 0.0 && r.h > 0.0).then_some([r.x, r.y, r.w, r.h])
     }
 
@@ -318,9 +318,8 @@ impl Entry {
         if let Some((view, id)) = reveal {
             let rects = self.rect(&view).zip(self.rect(&id));
             if let Some(([_, top, _, height], [_, y, _, h])) = rects {
-                let (x, _) = self.session.scroll_offset(1, &view).unwrap_or_default();
-                // Laid out rectangles do not move with the scrolling.
-                let y = y - top - (height - h) * 0.5;
+                let (x, by) = self.session.scroll_offset(1, &view).unwrap_or_default();
+                let y = by + y - top - (height - h) * 0.5;
                 self.session.scroll_to(1, &view, x, y);
                 self.session
                     .resolve_display_list(self.size[0], self.size[1], 0.0)?;
@@ -331,7 +330,7 @@ impl Entry {
 
     /// The pointer at `on` (0..1) of `id` can use it.
     fn usable(&self, id: &str, on: [f32; 2]) -> bool {
-        let Some(r) = self.session.layout_rect(id) else {
+        let Some(r) = self.session.screen_rect(id) else {
             return false;
         };
         let hit = (self.session).hit_test(1, r.x + r.w * on[0], r.y + r.h * on[1]);
@@ -1860,7 +1859,6 @@ Window #root \"\":
         stage.show();
         let [_, top, _, height] = stage.huds.rect(TOUR, "stations").unwrap();
         let [_, y, _, h] = stage.huds.rect(TOUR, "station_35").unwrap();
-        let y = y - scrolled(&stage);
         assert!(
             y >= top && y + h <= top + height + 0.5,
             "{y} in {top}+{height}"

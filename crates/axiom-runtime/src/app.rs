@@ -1236,7 +1236,14 @@ impl App {
                 editor.queue_runs_of(runs, bars.gave_from_panel());
                 route
             }
-            WindowEvent::MouseWheel { .. } if bars.wheel(x, y) => Ok(Route::Take),
+            WindowEvent::MouseWheel { delta, .. } => {
+                use winit::event::MouseScrollDelta as Delta;
+                let points = match *delta {
+                    Delta::LineDelta(x, y) => [x, y].map(|v| v * crate::content_hud::WHEEL),
+                    Delta::PixelDelta(p) => [p.x, p.y].map(|v| v as f32 / bars.scale()),
+                };
+                bars.wheel(x, y, points)
+            }
             // Esc closes an open menu and does nothing else.
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed
@@ -1255,11 +1262,17 @@ impl App {
                     PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => "Enter",
                     PhysicalKey::Code(KeyCode::Space) => "Space",
                     PhysicalKey::Code(KeyCode::Escape) => "Escape",
+                    PhysicalKey::Code(KeyCode::ArrowUp) => "ArrowUp",
+                    PhysicalKey::Code(KeyCode::ArrowDown) => "ArrowDown",
+                    PhysicalKey::Code(KeyCode::ArrowLeft) => "ArrowLeft",
+                    PhysicalKey::Code(KeyCode::ArrowRight) => "ArrowRight",
+                    PhysicalKey::Code(KeyCode::Home) => "Home",
+                    PhysicalKey::Code(KeyCode::End) => "End",
                     _ => return Route::Pass,
                 };
                 let mut runs = std::mem::take(&mut editor.bar_runs);
                 let took = bars.key(key, self.modifiers.shift_key(), editor, &mut runs);
-                editor.queue_runs(runs);
+                editor.queue_runs_of(runs, bars.gave_from_panel());
                 took.map(|took| if took { Route::Take } else { Route::Pass })
             }
             _ => Ok(Route::Pass),

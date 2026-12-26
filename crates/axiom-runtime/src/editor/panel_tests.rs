@@ -205,8 +205,26 @@ fn typing_in_the_filter_filters_and_keeps_the_keyboard() {
         Event::Text("d".into()),
     ]);
     assert_eq!(h.text(), "message 3", "nothing while it is composed");
+    h.frame();
+    assert!(h.editor.panels.says("console", "message 3ㄉ"), "but seen");
     h.run(vec![Event::Ime(egui::ImeEvent::Commit("燈".into()))]);
     assert_eq!(h.text(), "燈");
+    // The input method's window is at the caret, not at the field.
+    let caret = |h: &mut Harness, key| {
+        h.key(key, Modifiers::NONE);
+        h.output(vec![]).1.platform_output.ime.unwrap()
+    };
+    let (end, home) = (caret(&mut h, Key::End), caret(&mut h, Key::Home));
+    assert!(end.rect.contains_rect(end.cursor_rect), "{end:?}");
+    assert!(home.cursor_rect.left() + 8.0 < end.cursor_rect.left());
+    assert!(end.cursor_rect.width() < 8.0);
+    // Composing ends with the keyboard: the next field does not show it.
+    h.run(vec![Event::Ime(egui::ImeEvent::Preedit("ㄉ".into()))]);
+    h.key(Key::Escape, Modifiers::NONE);
+    h.frame();
+    h.click(h.at("console:text"));
+    h.frame();
+    assert!(h.editor.panels.says("console", "燈"));
     // A filter set by a command shows in the field: what is typed next goes on from it.
     let set = |h: &mut Harness, arg| h.editor.run_command_with("console.filter", Some(arg));
     set(&mut h, "text=mess").unwrap();

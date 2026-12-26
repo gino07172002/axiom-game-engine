@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2026-12-26 — Claude (Opus 5.6) — Workarounds for Axiom UI gaps removed; a saved Inspector edit no longer stays a draft (branch `ui-workarounds`, pushed to `main`)
+
+**Done:** the workarounds of G-71, G-73, G-74, G-76 to G-78, G-81, G-85, G-86, G-88, G-91 to G-93 and G-100 are gone (GAPS.md has the state of each). New for the user of the editor: the menu row and the drop-downs work with the keyboard and scroll with the wheel, disabled entries say why, the text being composed by an input method is shown. New gap: G-134. Reviewed by myself (Codex has no quota left): the last rounds found two faults in the menu keys (a drop-down closed by the entry already in use kept the arrow keys; a closed menu was kept up to date), both fixed with tests.
+
+**CI of `38a9fa0` failed:** `inspector_draft_survives_a_refused_write_until_it_commits`. Not from the new pin: when a commit landed before its preview was ready, the Inspector kept the saved edit as an unsaved draft. Reproduced in a test that always failed before the fix (`Editor::settle_draft`).
+
+**Verification (debug):** full gate: 1716 passed / 1 failed / 9 ignored; the failure, `agent_timeout_is_a_failed_task_and_never_a_zero_token_success` (a 10 s limit, under load), passed when its suite ran alone (18 of 18). Doc tests, B1-B3, fixture exit 0. After that only the menu keys changed: `axiom-runtime` lib tests 782 passed / 0 failed / 8 ignored, fmt and clippy exit 0, `scripts/m1-smoke-test.ps1` (`artifacts/m1-20261226-094140-940`) and `scripts/editor-smoke-test.ps1` passed. Pictures of the editor and of the Effects Atlas looked at.
+
+**Not verified:** a live window (real mouse, keyboard, input method); performance of the new panels; the long smokes since `37f52c4`.
+
+**Next:** G-75 (slider), G-80 (`Image`), G-101 (splitter), G-102 (grid); then the panels that waited for them (PLAN: what is left). Next batch for Axiom UI: G-126 to G-130, G-132 to G-134.
+
 ## 2026-12-26 — Claude (Opus 5.6) — Axiom UI `e2b175e`: the first batch of gaps is in the engine (branch `ui-pin-m12`, pushed to `main`)
 
 **Done:** the pin of Axiom UI moved from `2fc6ae9` to `e2b175e` (also `fixtures/external-plugin/Cargo.lock`). The workaround of G-94 is gone: a panel with little room shows what fits and works. Two tests changed as foreseen, one new. New gaps: G-132, G-133. Reviewed by myself (Codex has no quota left).

@@ -25,9 +25,7 @@ egui_dock = "=0.16.0"
 # commit (a path dependency on a local checkout would build its uncommitted work, GAPS.md G-3).
 # Without `desktop`: its window, clipboard and file dialogs are not used here.
 axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", rev = "e2b175ead24840321d904d109789fcb0eb6c9a03", default-features = false }
-# Display list types axiom-ui does not re-export (GAPS G-71), and ui.document lowering for the
-# content HUD (plan M2); same pinned commit as axiom-ui.
-axiom-ui-core = { git = "https://github.com/gino07172002/Axiom_UI", rev = "e2b175ead24840321d904d109789fcb0eb6c9a03" }
+# Lowering of ui.document for the content HUD; the same commit as axiom-ui.
 axiom-ui-axiom-adapter = { git = "https://github.com/gino07172002/Axiom_UI", rev = "e2b175ead24840321d904d109789fcb0eb6c9a03" }
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }

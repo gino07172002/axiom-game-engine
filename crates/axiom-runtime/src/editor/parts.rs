@@ -54,7 +54,7 @@ impl Control {
         let (back, edge) = (hex(theme::CONTROL), hex(theme::BORDER));
         format!(
             "Button #{id} {text} {BUTTON} bg={back} border={edge} color=@{ink} icon_tint=@{ink} \
-             disabled=@{off} disabled_tooltip=@{why} {more} -> {id}\n"
+             right_icon_tint=@{ink} disabled=@{off} disabled_tooltip=@{why} {more} -> {id}\n"
         )
     }
 
@@ -98,7 +98,7 @@ impl Control {
 
 /// The properties of a button that opens a menu.
 pub(super) fn opens(scale: f32) -> String {
-    panel::icon(Icon::ChevronDown, 14.0, scale)
+    panel::right_icon(Icon::ChevronDown, 14.0, scale)
 }
 
 /// A text field without its `<->`.

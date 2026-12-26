@@ -25,18 +25,14 @@ const BAR: f32 = 12.0;
 const GRAPH_MS: f32 = 33.4;
 const BUDGET_MS: f32 = 16.7;
 const GRAPH: &str = "CPU ms per frame, last 240 frames (grey = swapchain wait; red line = 16.7 ms; bars over it are red)";
-// Tooltips are not wrapped (GAPS.md G-100): these bring their own lines.
 /// What the Profiler measures (its header's tooltip).
 const MEASURED: &str = "Main-thread wall time of each frame phase (Instant). Not GPU time.
-render_present = world + UI encoding, submit and present, including the swapchain wait
-shown separately as \"acquire wait\" (grey in the graph).
+render_present = world + UI encoding, submit and present, including the swapchain wait shown separately as \"acquire wait\" (grey in the graph).
 Systems = each runtime system's step(), summed over this frame's fixed steps (Play only).";
 const GPU_MEASURED: &str = "GPU time from timestamp queries the renderer writes between its pass groups (only while this tab is visible):
-vfx_compute, shadows (sun depth), world (each camera view), vfx_draw, post,
-game_ui (Game tab interface), ui (editor interface).
+vfx_compute, shadows (sun depth), world (each camera view), vfx_draw, post, game_ui (Game tab interface), ui (editor interface).
 Each value is the GPU time between the previous timestamp and the one after that group, summed per frame.
-Results are read back asynchronously a few frames late; a frame is not measured while every
-readback slot is still busy. Not CPU time.";
+Results are read back asynchronously a few frames late; a frame is not measured while every readback slot is still busy. Not CPU time.";
 const DEBUG_BUILD: &str = "Debug builds are several times slower; compare release numbers only";
 
 /// The body as it was last built: commands from its own top left corner.
@@ -433,7 +429,7 @@ fn spec(scale: f32, sheet: Arc<Mutex<Sheet>>) -> Spec {
     let document = format!(
         r#"use Studio
 
-Window #root "":
+Window #root "" tooltip_max_width=560:
   Column fill gap=6:
     WrapRow #bar gap=6 pad=4 align=center bg={card} radius=5:
       {pause}

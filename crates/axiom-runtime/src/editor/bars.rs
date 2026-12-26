@@ -130,6 +130,7 @@ impl Entries {
     fn panel_entry(&mut self, item: super::panel::PanelItem) -> TypedValue {
         let mut entry = self.entry("popup", &item.label, item.run);
         (entry.checked, entry.disabled) = (item.checked, item.disabled);
+        entry.why = item.why;
         entry.shortcut = item.shortcut;
         entry.value()
     }
@@ -142,9 +143,15 @@ struct Entry {
     shortcut: String,
     checked: bool,
     disabled: bool,
+    /// Why it is disabled.
+    why: &'static str,
 }
 
 impl Entry {
+    fn block(&mut self, reason: Option<&'static str>) {
+        self.disabled = reason.is_some();
+        self.why = reason.unwrap_or_default();
+    }
     fn value(self) -> TypedValue {
         let mut fields = vec![
             ("label", TypedValue::String(self.label)),
@@ -153,6 +160,9 @@ impl Entry {
         ];
         if self.checked {
             fields.push(("checked", TypedValue::Bool(true)));
+        }
+        if self.disabled && !self.why.is_empty() {
+            fields.push(("disabled_tooltip", TypedValue::String(self.why.into())));
         }
         if !self.shortcut.is_empty() {
             fields.push(("shortcut", TypedValue::String(self.shortcut)));
@@ -174,8 +184,8 @@ fn begins_group(id: &str) -> bool {
     )
 }
 
-/// The submenu a command is in, if not in its menu itself: a menu does not scroll (GAPS.md
-/// G-78), so each has to fit in a small window.
+/// The submenu a command is in, if not in its menu itself: a menu that fits in a small window
+/// is read without scrolling.
 fn submenu_of(id: &str) -> Option<&'static str> {
     let (family, name) = id.split_once('.').unwrap_or((id, ""));
     Some(match (family, name) {
@@ -245,6 +255,9 @@ fn document(scale: f32) -> String {
     };
     let (backdrop, header, control) = (hex(BACKDROP), hex(HEADER), hex(CONTROL));
     let (border, text, muted) = (hex(BORDER), hex(TEXT), hex(MUTED));
+    // Behind the text of a button that opens a menu.
+    let opens = icon(Icon::ChevronDown, 14.0).replace("icon_", "right_icon_")
+        + &format!(" right_icon_tint={muted}");
     let pill =
         format!("h=32 radius=8 weight=400 font=13.5 bg={control} border={border} color={text}");
     let tool = |id: &str, what: Icon, run: &str| {
@@ -265,8 +278,8 @@ Window #root "" pointer_events=none:
       Text "Editor" font=12 color={muted}
       MenuBar #menu menu_items=@menu h=24 fill bg={backdrop}
     Row #tools h=44 pad=6 gap=8 align=center bg={header} pointer_events=auto:
-      Button #world @world {pill} {folder} icon_tint={muted} tooltip=@world_tip -> open.world
-      Button #scene @scene {pill} {scene} icon_tint={muted} tooltip="Scene shown in the Hierarchy (view only; scenes are managed under its … menu)" -> open.scene
+      Button #world @world {pill} {folder} icon_tint={muted} {opens} tooltip=@world_tip -> open.world
+      Button #scene @scene {pill} {scene} icon_tint={muted} {opens} tooltip="Scene shown in the Hierarchy (view only; scenes are managed under its … menu)" -> open.scene
       Text #rev @rev hit font=13.5 color={text} tooltip=@rev_tip
 "##,
         folder = icon(Icon::Folder, 16.0),
@@ -290,7 +303,7 @@ Window #root "" pointer_events=none:
     out += &tool("record", Icon::Record, "play.record");
     let _ = write!(
         out,
-        r##"      Button #scale @scale h=28 radius=5 weight=400 visible=@previewing tooltip="Time scale: steps per real second (each step stays 1/120 s)" -> open.scale
+        r##"      Button #scale @scale h=28 radius=5 weight=400 {opens} visible=@previewing tooltip="Time scale: steps per real second (each step stays 1/120 s)" -> open.scale
       Text #recording @recording hit visible=@is_recording font=12 color={error} tooltip=@recording_tip
       Text #chip @chip hit visible=@has_chip font=12 color=@chip_ink tooltip=@chip_tip
       Box fill h=1
@@ -492,7 +505,7 @@ fn menu_entries(editor: &Editor, out: &mut Entries) {
             let mut entry = out.entry("menu", cmd.title, BarRun::Invoke(cmd.id));
             entry.shortcut = editor.shortcut_text(cmd.id);
             entry.checked = editor.command_checked(cmd.id) == Some(true);
-            entry.disabled = editor.command_blocked(cmd.id).is_some();
+            entry.block(editor.command_blocked(cmd.id));
             list.push(entry.value());
         }
         let pick = |id: &'static str, arg: &str| BarRun::Command(id, Some(arg.to_owned()));
@@ -552,7 +565,7 @@ fn popup_entries(editor: &Editor, name: &str, out: &mut Entries) {
             for id in ["window.world", "file.verify", "file.copy_context"] {
                 let title = command(id).map_or(id, |c| c.title);
                 let mut entry = out.entry("popup", title, BarRun::Command(id, None));
-                entry.disabled = editor.command_blocked(id).is_some();
+                entry.block(editor.command_blocked(id));
                 items.push(entry.value());
             }
         }
@@ -787,7 +800,12 @@ impl Bars {
         }
         let route = self.route(x, y);
         self.panel_closed = None;
-        self.leave_keys();
+        if self.open_menu().is_some() {
+            // Without the focus it would close before the press reaches its entry.
+            self.keys = false;
+        } else {
+            self.leave_keys();
+        }
         if route == Route::Pass {
             self.held[slot] = None;
             let panel = self.panel_menu.as_ref().map(|menu| menu.id);
@@ -829,9 +847,25 @@ impl Bars {
         }
     }
 
-    /// A key went down while nothing else wants the keyboard. Tab goes through the buttons of the
-    /// bars and then on to the panels; Enter and Space use the focused one. Menus have no keyboard
-    /// (GAPS.md G-88). `true`: nothing else may see the key.
+    /// The menu that is open, by its ID in the document.
+    fn open_menu(&self) -> Option<String> {
+        let engine = &self.session.engine;
+        let state = |id: &str| engine.instances.state(&engine.instance_id_by_author(id)?);
+        let is = |value: Option<&TypedValue>, on| value == Some(&TypedValue::Bool(on));
+        // An entry that does nothing closes a drop-down too, and gives nothing.
+        let popup = self.open.map(|name| format!("{name}_menu"));
+        if let Some(id) = popup.filter(|id| state(id).is_some_and(|s| is(s.get("open"), true))) {
+            return Some(id);
+        }
+        let row = state("menu")?;
+        let open = row.contains_key("open_menu") && !is(row.get("menu_open"), false);
+        open.then(|| "menu".to_owned())
+    }
+
+    /// A key went down while nothing else wants the keyboard. Tab goes through the menu row and the
+    /// buttons of the bars and then on to the panels; Enter and Space use the focused one. The
+    /// arrows, Home and End move in the menu row and in an open menu, whatever opened it. `true`:
+    /// nothing else may see the key.
     pub(crate) fn key(
         &mut self,
         key: &str,
@@ -839,7 +873,33 @@ impl Bars {
         editor: &Editor,
         runs: &mut Vec<BarRun>,
     ) -> Result<bool> {
-        if self.hidden || !self.drawn || !(key == "Tab" || self.keys) {
+        if self.hidden || !self.drawn {
+            return Ok(false);
+        }
+        let picks = matches!(key, "Enter" | "Space");
+        if let Some(menu) = self.open_menu() {
+            if key != "Tab" && key != "Escape" {
+                self.refresh_menus(editor);
+                // Its entries can be others than those that were seen.
+                if !(picks && self.undrawn) {
+                    if self.session.focused_id(1) != Some(menu.as_str()) {
+                        self.session.set_focus(1, Some(&menu), false);
+                    }
+                    self.press_key(key, false)?;
+                    self.run_given(editor, runs);
+                    if self.open_menu().is_none() {
+                        (self.open, self.live) = (None, false);
+                    }
+                }
+                return Ok(true);
+            }
+            self.live = true;
+            self.close();
+            if key == "Escape" {
+                return Ok(true);
+            }
+        }
+        if !(key == "Tab" || self.keys) {
             return Ok(false);
         }
         match key {
@@ -865,6 +925,14 @@ impl Bars {
                     self.leave_keys();
                 }
                 Ok(next.is_some())
+            }
+            "Enter" | "Space" | "ArrowDown" | "ArrowLeft" | "ArrowRight"
+                if self.session.focused_id(1) == Some("menu") =>
+            {
+                self.refresh_menus(editor);
+                self.press_key(key, false)?;
+                self.live = self.open_menu().is_some();
+                Ok(true)
             }
             "Enter" | "Space" => {
                 self.press_key(key, false)?;
@@ -898,9 +966,14 @@ impl Bars {
         Ok(())
     }
 
-    /// The wheel over the bars or a menu of theirs scrolls nothing under it.
-    pub(crate) fn wheel(&self, x: f32, y: f32) -> bool {
-        self.route(x, y) != Route::Pass
+    /// The wheel (logical pixels) over the bars or a menu of theirs scrolls nothing under it.
+    pub(crate) fn wheel(&mut self, x: f32, y: f32, [dx, dy]: [f32; 2]) -> Result<Route> {
+        if self.route(x, y) == Route::Pass {
+            return Ok(Route::Pass);
+        }
+        let (x, y) = (x / self.scale, y / self.scale);
+        self.session.wheel_event(1, x, y, dx, dy)?;
+        Ok(Route::Take)
     }
 
     /// Closes open menus. `true`: there was one.
@@ -1346,7 +1419,8 @@ mod tests {
             assert_eq!(d.click_at(&editor, file), (Route::Share, vec![]));
             assert!(opened(&d), "{way}: open");
             assert_eq!(d.bars.moved(inside[0], inside[1]).unwrap(), Route::Take);
-            assert!(d.bars.wheel(inside[0], inside[1]));
+            let route = d.bars.wheel(inside[0], inside[1], [0.0, -20.0]).unwrap();
+            assert_eq!(route, Route::Take);
             close(&mut d, &editor);
             d.frame(&editor);
             assert!(!opened(&d), "{way}: closed");
@@ -1421,6 +1495,111 @@ mod tests {
         assert!(d.bars.key("Tab", true, &bound, &mut vec![]).unwrap());
         d.bars.hide();
         assert!(!d.bars.key("Tab", false, &editor, &mut vec![]).unwrap());
+    }
+
+    #[test]
+    fn menus_can_be_used_with_the_keyboard() {
+        let editor = editor();
+        let mut d = Driver::new(&editor);
+        let key = |d: &mut Driver, key: &str| {
+            let mut runs = vec![];
+            let took = d.bars.key(key, false, &editor, &mut runs).unwrap();
+            d.frame(&editor);
+            (took, runs)
+        };
+        let reach = |d: &mut Driver, id: &str| {
+            while !d.bars.keys || d.bars.session.focused_id(1) != Some(id) {
+                assert!(key(d, "Tab").0, "{id}");
+            }
+        };
+        assert!(!key(&mut d, "ArrowDown").0, "nobody gave it the keyboard");
+        // From File to Edit, and up from its first entry to its last.
+        reach(&mut d, "menu");
+        assert_eq!(key(&mut d, "ArrowRight"), (true, vec![]));
+        assert!(!d.bars.live, "a closed menu is not kept up to date");
+        assert_eq!(key(&mut d, "Enter"), (true, vec![]));
+        assert_eq!(d.bars.open_menu().as_deref(), Some("menu"));
+        assert!(d.entry("Preferences…").is_some());
+        assert_eq!(key(&mut d, "End"), (true, vec![]));
+        let (took, runs) = key(&mut d, "Enter");
+        assert!(took && d.bars.open_menu().is_none() && !d.bars.live);
+        let of_edit = |id: &str| command(id).is_some_and(|c| c.menu == "Edit");
+        assert!(
+            matches!(runs[..], [BarRun::Invoke(id)] if of_edit(id)),
+            "{runs:?}"
+        );
+        // A drop-down of the toolbar: Escape closes it, and the button still has the keyboard.
+        reach(&mut d, "target");
+        assert_eq!(key(&mut d, "Space"), (true, vec![]));
+        assert_eq!(d.bars.open, Some("target"));
+        assert_eq!(key(&mut d, "Escape"), (true, vec![]));
+        assert!(d.bars.open_menu().is_none());
+        assert_eq!(key(&mut d, "Space"), (true, vec![]));
+        assert_eq!(key(&mut d, "End"), (true, vec![]));
+        let maximize = BarRun::Command("play.maximize", None);
+        assert_eq!(key(&mut d, "Enter"), (true, vec![maximize.clone()]));
+        // The one in use closes the menu, and then the arrows are the editor's again.
+        assert_eq!(key(&mut d, "Space"), (true, vec![]));
+        assert_eq!(key(&mut d, "Home"), (true, vec![]));
+        assert_eq!(key(&mut d, "Enter"), (true, vec![]));
+        assert!(d.bars.open.is_none() && !d.bars.live);
+        assert!(!key(&mut d, "ArrowDown").0);
+        d.click_at(&editor, d.place("target"));
+        let at = d.entry("Play in Game tab").unwrap();
+        assert_eq!(d.click_at(&editor, at).1, vec![]);
+        assert!(!key(&mut d, "ArrowDown").0);
+        reach(&mut d, "target");
+        // One opened with the keyboard can be picked from with the mouse, and the other way round.
+        assert_eq!(key(&mut d, "Space"), (true, vec![]));
+        let at = d.entry("Play Maximized (whole window)").unwrap();
+        assert_eq!(d.click_at(&editor, at).1, vec![maximize.clone()]);
+        assert!(!key(&mut d, "End").0);
+        d.click_at(&editor, d.place("target"));
+        assert_eq!(key(&mut d, "End"), (true, vec![]));
+        assert_eq!(key(&mut d, "Enter"), (true, vec![maximize]));
+        assert!(!key(&mut d, "End").0, "the keys are the editor's again");
+        let edit = d.text("Edit").unwrap();
+        d.click_at(&editor, edit);
+        assert_eq!(key(&mut d, "ArrowDown"), (true, vec![]));
+        // Tab closes a menu and goes on.
+        assert!(key(&mut d, "Tab").0);
+        assert!(d.bars.open_menu().is_none());
+    }
+
+    #[test]
+    fn a_menu_higher_than_the_window_scrolls() {
+        let editor = editor();
+        let mut d = Driver::sized(&editor, [1366, 260], 1.0);
+        let file = d.text("Edit").unwrap();
+        d.click_at(&editor, file);
+        let last = "Preferences…";
+        let before = d.entry(last).map(|at| at[1]);
+        let route = d.bars.wheel(file[0], 120.0, [0.0, -400.0]).unwrap();
+        assert_eq!(route, Route::Take);
+        d.frame(&editor);
+        let after = d.entry(last).unwrap()[1];
+        assert!(
+            after < 260.0 && before.is_none_or(|y| after < y),
+            "{before:?} {after}"
+        );
+    }
+
+    #[test]
+    fn a_menu_says_why_an_entry_cannot_be_used() {
+        let editor = editor();
+        let blocked = |c: &&super::super::commands::Command| {
+            c.menu == "Edit" && submenu_of(c.id).is_none() && editor.command_blocked(c.id).is_some()
+        };
+        let command = COMMANDS.iter().find(blocked).unwrap();
+        let mut d = Driver::new(&editor);
+        let menu = d.text("Edit").unwrap();
+        d.click_at(&editor, menu);
+        let [x, y] = d.entry(command.title).unwrap();
+        d.bars.session.tick_time(1, 1_000);
+        d.bars.moved(x, y).unwrap();
+        d.bars.session.tick_time(1, 3_000);
+        let says = d.bars.session.active_tooltip(1);
+        assert_eq!(says.as_deref(), editor.command_blocked(command.id));
     }
 
     #[test]

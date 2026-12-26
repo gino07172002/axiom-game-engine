@@ -15,8 +15,6 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const ROW: f32 = 22.0;
-/// Characters of a tooltip before its line is broken (GAPS.md G-100).
-const TIP_WIDTH: usize = 90;
 
 const APPROVE: Control = control!("approve");
 const REBASE: Control = control!("rebase");
@@ -87,7 +85,7 @@ impl Line {
         if !self.tip.is_empty() {
             self.tip.push('\n');
         }
-        fold(tip, &mut self.tip);
+        self.tip.push_str(tip);
         self
     }
 
@@ -108,31 +106,6 @@ impl Line {
         row.id(self.id).select(self.selected).tip(&self.tip);
         for cell in &self.cells {
             row.add(cell.clone());
-        }
-    }
-}
-
-/// Adds `text` to `out` with its long lines broken.
-fn fold(text: &str, out: &mut String) {
-    for (at, line) in text.lines().enumerate() {
-        if at > 0 {
-            out.push('\n');
-        }
-        let mut width = 0;
-        for word in line.split_inclusive(' ') {
-            let len = word.chars().count();
-            if width > 0 && width + len > TIP_WIDTH {
-                out.push('\n');
-                width = 0;
-            }
-            for c in word.chars() {
-                if width == TIP_WIDTH {
-                    out.push('\n');
-                    width = 0;
-                }
-                out.push(c);
-                width += 1;
-            }
         }
     }
 }
@@ -246,7 +219,7 @@ fn spec(scale: f32, head: &str, side: Option<(&str, Arc<Mutex<Rows>>)>) -> Spec 
         lines.lines().map(|line| format!("{by}{line}\n")).collect()
     };
     let main = format!("{head}{note}Rows #rows fill\n");
-    let mut document = "use Studio\n\nWindow #root \"\":\n".to_owned();
+    let mut document = "use Studio\n\nWindow #root \"\" tooltip_max_width=560:\n".to_owned();
     let Some((side, rows)) = side else {
         document += "  Column fill gap=6:\n";
         document += &column("    ", main);
@@ -485,7 +458,7 @@ impl Editor {
             ];
             let mut side = bar(" visible=@some", &buttons);
             side += &format!(
-                "Text #stale_text @stale_text visible=@stale hit truncate=true h=18 font=11 color={} tooltip=\"Rebase replays the same edits on the latest world;\\nMerge… lets you pick per field where both changed.\"\n",
+                "Text #stale_text @stale_text visible=@stale hit wrap=true font=11 color={} tooltip=\"Rebase replays the same edits on the latest world;\\nMerge… lets you pick per field where both changed.\"\n",
                 hex(WARNING)
             );
             spec(scale, "", Some((&side, rows)))

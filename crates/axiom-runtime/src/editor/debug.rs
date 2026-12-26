@@ -173,14 +173,14 @@ fn console_spec(scale: f32) -> Spec {
     }
     let control = hex(theme::CONTROL);
     document += &format!(
-        r#"      Button #source @source {button} bg={control} {chevron} icon_tint={muted} -> source
+        r#"      Button #source @source {button} bg={control} {chevron} right_icon_tint={muted} -> source
       Input #filter placeholder="Filter text / object" w=160 h=24 font=12.5 <-> filter
       Button #clear "" w=28 {button} bg={control} {delete} icon_tint={text} tooltip="Clear (console.clear)" -> clear
       Text #dropped @dropped visible=@has_dropped h=24 font=11 color={muted}
     Text #empty @empty visible=@is_empty wrap=true font=11 color={muted}
     Rows #rows fill
 "#,
-        chevron = panel::icon(Icon::ChevronDown, 14.0, scale),
+        chevron = panel::right_icon(Icon::ChevronDown, 14.0, scale),
         delete = panel::icon(Icon::Delete, 16.0, scale),
         muted = hex(MUTED),
         text = hex(TEXT),

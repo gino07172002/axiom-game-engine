@@ -185,7 +185,7 @@ Window #root "":
       Row gap=4 align=center:
         {tiles}
         {list}
-        Slider #size w=150 h=24 min={min} max={max} step=1 visible=@is_grid tooltip="Thumbnail size" <-> thumb
+        Slider #size w=150 h=24 min={min} max={max} step=1 show_value=false visible=@is_grid tooltip="Thumbnail size" <-> thumb
         Box w=1 h=18 bg={border}
         Input #search placeholder="Search assets…" w=160 h=24 font=12.5 <-> query
         {filter}

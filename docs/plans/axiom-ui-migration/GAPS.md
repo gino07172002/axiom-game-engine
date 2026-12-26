@@ -18,32 +18,15 @@
 | 優先 | 功能 | 完成條件 | 缺口 |
 |---|---|---|---|
 | F1 必要 | `Slider` 用過之後仍跟著綁定值走(宿主改值、撤銷、寫入失敗時滑塊要回到真正的值);拖曳中才用自己的草稿 | 拖一次滑桿後由宿主 `set_state` 同一路徑,滑塊畫在新值 | G-75 |
-| F2 必要 | `Button` 文字可以靠左(`text_align=left`) | 清單式按鈕(展場目錄、之後編輯器的清單)文字靠左對齊 | G-73 |
-| F3 必要 | 查詢元件在畫面上的矩形(含捲動與裁切),以及「捲到看得見」(`scroll_into_view(id)`) | `ScrollView` 捲動後,宿主拿到的矩形跟著動;不用自己算捲動量 | G-76 |
-| F4 必要 | 備援字型加入符號字型(`seguisym.ttf`) | `◀ ▶` 等幾何符號不再畫成方框 | G-72 |
 | D1 必要 | `Dock` 畫出並操作浮動視窗(`DockWorkspace::windows`):移動、縮放、把分頁拖出成視窗、拖回主區 | 讀入有浮動視窗的版面,視窗畫得出來、可拖動;拖一個分頁到空白處會變成視窗 | G-82 |
 | D2 必要 | `Dock` 的分頁可以有自己的標題與圖示(和 ID 分開)、個別設定能不能關閉;放不下的分頁從「…」選得到 | 15 個分頁的一組在 600 px 寬時,每個分頁都到得了 | G-83 |
-| I1 必要 | 內嵌的 `UiSession`(沒有 `desktop` 功能)也有 `ime_preedit(surface, text, cursor)` 與 `ime_cursor_area(surface)` | 引擎視窗裡打注音:組字中的字顯示在欄位內並有底線,候選字視窗在游標旁 | G-85 |
-| I2 必要 | 綁定的文字欄連續收到多個輸入事件時,以最新的值接著編輯,不必先排版 | 不呼叫 `resolve_*`,連送 `text_input("a")`、`text_input("b")`,綁定值是 `ab` | G-86 |
-| I3 必要 | `MenuBar` 與下拉選單可以用鍵盤操作:取得焦點、方向鍵移動、Enter 執行、Esc 關閉 | 不用滑鼠:Tab 到選單列,右鍵到 Edit,下鍵開啟並選到 Undo,Enter 執行 | G-88 |
-| F6 必要 | 選單(`MenuBar`、`ContextMenu`)高過視窗時可以捲動 | 40 個項目的選單在 600 px 高的視窗裡,每一項都點得到 | G-78 |
-| F7 必要 | 選單項目可以有 `tooltip`,停用的項目也顯示(`disabled_tooltip`) | 滑鼠停在停用的項目上,看得到為什麼停用 | G-77 |
-| F8 次要 | `icon_uv` 接受 0–1 的比例,或在文件寫明是貼圖像素 | 512 px 圖集裡的一格用一種寫明的單位就能畫對 | G-79 |
 | F9 次要 | 不能點的元件也能顯示宿主上傳的貼圖(`Image texture=@id`) | 選單列的標誌畫得出來,不必用按鈕 | G-80 |
-| F10 次要 | `Button` 右側可以再放一個圖示;量寬度時算進備援字型的字 | 下拉按鈕右邊有箭頭;文字含 `▾` 時不折行 | G-81 |
 | F11 次要 | 顯示清單部分改變時,沿用沒變的文字的整形結果(例如以「文字、字型、大小」快取) | 150 段文字整張下移 7 px,繪製端 CPU 時間明顯低於第一次畫 | G-87 |
-| F5 次要 | `Slider` 的讀數可以設小數位數或關掉 | 範圍 0.02–1 的滑桿顯示 `0.28`,或不顯示讀數 | G-74 |
-| A1 必要 | 提示框的文字自動折行(設最大寬度),並且畫得出 session 的範圍 | 停在有 300 字  的元件上,整段文字都看得到,不用自己斷行 | G-100、G-84 |
 | A2 必要 | `Splitter` 依自己容器的實際寬度換算,並且可以寫出像素位置(欄寬固定、另一欄填滿) | 三條分隔線各拖 60 px,各欄剛好變寬或變窄 60 px,視窗縮放時欄寬不變 | G-101 |
 | A3 次要 | 虛擬化的圖塊格:只排畫面上的項目,每格有貼圖與文字,能選取、按兩下、按右鍵、拖出面板 | 600 個項目捲動時只畫看得到的格子;把一格拖到面板外,宿主收得到 | G-102 |
-| A5 次要 | `Text wrap=true` 放在 `Row` 裡並排的 `Column fill` 時,高度要用該欄分到的寬度來算 | `Row fill` 內兩個 `Column fill`,右欄第一個元件是長到要折兩行的 `Text wrap=true`,下一個元件從第二行之後開始 | G-91 |
-| A6 次要 | 宿主可以讓文字欄從頭開始:換了編輯的對象時清掉它自己的復原紀錄與選取 | `Input` 打幾個字後,宿主呼叫這個接口並換掉綁定值,再按 Ctrl+Z,文字不變 | G-92 |
-| A7 次要 | `Overlay` 裡蓋在清單上的元件沒處理的滾輪,交給它下面的元件 | `Overlay` 內一個自訂的可捲動元件上放一個 `Input`,指標在 `Input` 上轉滾輪,清單會捲動 | G-93 |
 | A9 必要 | `Input` 可以用滑鼠拖曳選取文字(按住拖動時延伸選取範圍;`TextArea` 同,見 G-122) | 在 `hello world` 的 `w` 前按下、拖到字尾放開,再按 Ctrl+C,剪貼簿是 `world` | G-95 |
-| A4 次要 | 只有取得捕捉的那個按鍵放開時才解除捕捉 | 左鍵拖著滑桿,期間按放一次右鍵,繼續拖曳仍有反應 | G-89 |
 | B2 次要 | 按下後,指標在同一個元件上再移動就重新計時顯示 `tooltip`;元件可以說「提示的對象換了」 | 畫布上點一下空白處,再移到有問題的節點停住,看得到它的說明 | G-121 |
 | B3 必要 | `TextArea` 可以用滑鼠拖選文字;游標移出畫面時自動捲過去;捲軸可以拖動;滾輪停在內容的底端與右端 | 60 行的 WGSL:方向鍵往下走到底,游標一直看得到;拖選三行後按 Delete 會刪掉;拖捲軸到底看到最後一行 | G-122 |
-| H1 次要 | `axiom_ui` 再匯出 `DisplayCmd` 欄位用到的型別(`NineSlice`、`NineSliceCenter`、`GlyphItem`) | 引擎拿掉對 `axiom-ui-core` 的直接依賴仍可編譯 | G-71 |
 
 ### 上游已加、引擎還沒接上的
 
@@ -130,33 +113,33 @@ B 組(`encode_to_view`、`prepare`、`hit_test`、`release_gpu_resources`、共�
 | G-68 | AUL 的捲動元件太矮或太窄時 panic:`standard_widgets.rs` 的滑塊用 `.clamp(22.0, track_h)`(約 4011、4042 行)、`.clamp(24.0, h - 8.0)`(約 3045、6175 行)、`.clamp(24.0, track_w)`(約 3064 行),軌道比下限短時下限大於上限 | Codex 第 10 輪審查指出,讀碼確認(`dbfb6be`);沒有執行重現。panic 發生在排版中,宿主退回 egui 的機制接不到 | 做不到(遊戲當掉);目前沒有任何 HUD 使用捲動元件 | 依使用者規則記錄後跳過;在修好之前,外掛的 HUD 不用 `ScrollView`。建議下限改成 `(22.0).min(track)` | 已解決(`c2595a0`,2026-12-24 驗收:測試 `a_tiny_scroll_view_is_laid_out`,只試了 `ScrollView`;清單、表格讀碼與上游測試) |
 | G-69 | `UiSession::encode_to_view` 每次都向 `resolve_display_list` 取一份新的 `DisplayList`,畫面沒變也深層複製;沒有借用上一份的繪製 API | Codex 第 10 輪審查指出(讀碼);量測(release):action HUD 靜止時 `render` 每幀 65 次配置、12.8 KB、CPU 0.06–0.09 ms | 小 | 接受。建議 session 內部保留上一份清單,沒變就借用 | 已解決(`c2595a0`,2026-12-24 驗收:action HUD 靜止時每幀 46 次配置、10.0 KB(debug);之前 65–67 次是 release 量的,建置不同,不是同條件比較) |
 | G-70 | `UiSession`/`App` 沒有設定 `CommandPermissions` 的 API,預設清單是空的,所以 AUL 裡 `on press:` 之類的處理式寫 `emit 名稱` 一律失敗(`permission_denied`);只有 `-> 命令` 能送出 | Codex 第 13 輪審查指出,測試 `a_press_whose_handler_fails_is_still_the_huds` 確認(`dbfb6be`) | 小(目前沒有 HUD 使用) | 依使用者規則記錄後跳過;外掛的 HUD 用 `-> 命令`。建議 `App` 加上允許的命令清單,或把 `.command(..)` 登記過的名稱視為允許 | 已解決(`c2595a0`,2026-12-24 驗收:測試 `a_press_handler_emits_its_command_and_a_failing_one_keeps_the_press`) |
-| G-71 | `axiom_ui` 沒有再匯出 `NineSlice`、`NineSliceCenter`:它匯出的 `DisplayCmd::DrawImage` 有 `nine_slice: Option<NineSlice>` 欄位,只用 `axiom_ui` 的宿主寫不出這個值 | M3 第 2 片 `marks.rs` 畫名牌的主題外框 | 小(多一個依賴) | 引擎直接依賴同一個 commit 的 `axiom-ui-core`;建議 `axiom_ui` 一併匯出(`GlyphItem` 也沒匯出) | 已繞過 |
-| G-72 | 備援字型清單沒有符號字型:`◀`(U+25C0)、`▶`(U+25B6)畫成方框 | M3 第 5 片展場的上一站/下一站按鈕(`target/ui-m3/s5-st.png`);讀碼:`axiom-ui-render/src/text.rs` 的 `win_files` 有 `seguiemj.ttf`,沒有 `seguisym.ttf` | 小(外觀) | 改用 `←`、`→`;建議加入 `seguisym.ttf` | 已繞過 |
-| G-73 | `Button` 的文字一律置中,沒有對齊屬性 | 展場目錄:36 個展台名稱置中,egui 版靠左(`s5-st.png` 對 `s5-st-old.png`);讀碼:`standard_widgets.rs` 的 `ButtonWidget` 固定 `TextAlign::Center` | 小(外觀;清單較難掃讀) | 接受置中;建議支援 `text_align` | 未解決 |
-| G-74 | `Slider` 的讀數固定一位小數(整數附近顯示整數),不能調位數、不能關掉;也沒有標籤 | 展場滑桿:0.28 顯示成 `0.3`(讀碼:`SliderWidget::emit_display_cmds_ctx`);Assets 的縮圖大小滑桿(egui 版沒有讀數) | 小(外觀) | 旁邊另放一個 `Text` 顯示名稱與兩位小數,讀數變成兩個;建議加 `decimals` 與 `show_value` | 部分繞過 |
+| G-71 | `axiom_ui` 沒有再匯出 `NineSlice`、`NineSliceCenter`:它匯出的 `DisplayCmd::DrawImage` 有 `nine_slice: Option<NineSlice>` 欄位,只用 `axiom_ui` 的宿主寫不出這個值 | M3 第 2 片 `marks.rs` 畫名牌的主題外框 | 小(多一個依賴) | 引擎直接依賴同一個 commit 的 `axiom-ui-core`;建議 `axiom_ui` 一併匯出(`GlyphItem` 也沒匯出) | 已解決(`e2b175e`),引擎不再直接依賴 `axiom-ui-core` |
+| G-72 | 備援字型清單沒有符號字型:`◀`(U+25C0)、`▶`(U+25B6)畫成方框 | M3 第 5 片展場的上一站/下一站按鈕(`target/ui-m3/s5-st.png`);讀碼:`axiom-ui-render/src/text.rs` 的 `win_files` 有 `seguiemj.ttf`,沒有 `seguisym.ttf` | 小(外觀) | 改用 `←`、`→`;建議加入 `seguisym.ttf` | 上游已補;引擎仍用 `←`、`→`,不必改回 |
+| G-73 | `Button` 的文字一律置中,沒有對齊屬性 | 展場目錄:36 個展台名稱置中,egui 版靠左(`s5-st.png` 對 `s5-st-old.png`);讀碼:`standard_widgets.rs` 的 `ButtonWidget` 固定 `TextAlign::Center` | 小(外觀;清單較難掃讀) | 接受置中;建議支援 `text_align` | 已解決(`e2b175e`),展場目錄的展台名稱靠左 |
+| G-74 | `Slider` 的讀數固定一位小數(整數附近顯示整數),不能調位數、不能關掉;也沒有標籤 | 展場滑桿:0.28 顯示成 `0.3`(讀碼:`SliderWidget::emit_display_cmds_ctx`);Assets 的縮圖大小滑桿(egui 版沒有讀數) | 小(外觀) | 旁邊另放一個 `Text` 顯示名稱與兩位小數,讀數變成兩個;建議加 `decimals` 與 `show_value` | 已解決(`e2b175e`),展場與 Assets 的滑桿用 `show_value=false`,數值由旁邊的文字顯示 |
 | G-75 | `Slider` 用過一次後就不再跟著綁定值:`bounds_and_val` 先讀元件自己的 `value` 狀態,有值就不看綁定。之後宿主改值(撤銷、別人編輯、寫入失敗)滑塊停在舊位置 | 展場滑桿(讀碼:`standard_widgets.rs` 的 `bounds_and_val`、`set_from_x`;沒有另外做實機重現);M4b VFX 分頁的 R、G、B、A 滑桿、數字欄與選色仍是 egui | 會顯示錯誤的值;M4 之後的 Inspector 會大量用到 | 不繞過。旁邊的文字讀數是宿主寫的,一直正確;換展台會重建文件,滑塊也回到正確值。建議拖曳結束後清掉元件狀態,或只在拖曳中採用 | 未解決 |
-| G-76 | `layout_rect` 給的是捲動前的位置,沒有「元件現在畫在哪裡」的查詢,也沒有「捲到看得見」的 API | 展場目錄要捲到目前的展台:宿主自己用未捲動的矩形算捲動量(`plugin_hud.rs` 的 `Entry::lay_out`) | 小(要繞) | 宿主計算;鍵盤焦點移到捲動區外的按鈕時不會自動捲過去(未處理) | 部分繞過 |
-| G-77 | 選單項目沒有 `tooltip` / `disabled_tooltip` | 編輯器選單列:egui 版把滑鼠停在停用的命令上會顯示原因(讀碼:`MenuItemSpec` 沒有這個欄位);Assets 的 New… 選單(停用的項目看不到原因) | 卡(看得到命令停用,看不到為什麼) | 不繞過。工具列的按鈕有 `disabled_tooltip`;命令面板執行時仍會顯示原因 | 未解決 |
-| G-78 | 選單不能捲動:`clamp_menu_rect` 只把整塊往上移,高過視窗的部分點不到 | 編輯器的 Object 選單有 56 項,高 1,456 px(測試 `menus_show_and_run_the_registry` 發現;egui 版的同一個選單也很長) | 卡(點不到後面的命令) | 把長選單分成子選單(本來就該分組),每層不超過 600 px;視窗更矮時仍會點不到 | 已繞過 |
-| G-79 | `icon_uv` 的單位是貼圖像素,名稱與預設值 `0,0,1,1` 卻像比例;給比例時不報錯,圖示畫成空白 | 編輯器工具列的圖示第一次全部空白(`target/ui-m3/barsnew.png`);讀碼:`append_textured_quad_or_9slice_verts` 只對 `0,0,1,1` 特別處理 | 小(查明後可用) | 宿主換算成像素(`icons::texels`) | 已繞過 |
+| G-76 | `layout_rect` 給的是捲動前的位置,沒有「元件現在畫在哪裡」的查詢,也沒有「捲到看得見」的 API | 展場目錄要捲到目前的展台:宿主自己用未捲動的矩形算捲動量(`plugin_hud.rs` 的 `Entry::lay_out`) | 小(要繞) | 宿主計算;鍵盤焦點移到捲動區外的按鈕時不會自動捲過去(未處理) | 已解決(`e2b175e`),外掛 HUD 改用 `screen_rect`(點擊判斷、滑鼠區、`HudFrame::rect`) |
+| G-77 | 選單項目沒有 `tooltip` / `disabled_tooltip` | 編輯器選單列:egui 版把滑鼠停在停用的命令上會顯示原因(讀碼:`MenuItemSpec` 沒有這個欄位);Assets 的 New… 選單(停用的項目看不到原因) | 卡(看得到命令停用,看不到為什麼) | 不繞過。工具列的按鈕有 `disabled_tooltip`;命令面板執行時仍會顯示原因 | 已解決(`e2b175e`),選單列、工具列的下拉與面板的選單都說明項目為什麼停用 |
+| G-78 | 選單不能捲動:`clamp_menu_rect` 只把整塊往上移,高過視窗的部分點不到 | 編輯器的 Object 選單有 56 項,高 1,456 px(測試 `menus_show_and_run_the_registry` 發現;egui 版的同一個選單也很長) | 卡(點不到後面的命令) | 把長選單分成子選單(本來就該分組),每層不超過 600 px;視窗更矮時仍會點不到 | 已解決(`e2b175e`),滑鼠滾輪現在會交給選單;長選單仍分成子選單,比較好找 |
+| G-79 | `icon_uv` 的單位是貼圖像素,名稱與預設值 `0,0,1,1` 卻像比例;給比例時不報錯,圖示畫成空白 | 編輯器工具列的圖示第一次全部空白(`target/ui-m3/barsnew.png`);讀碼:`append_textured_quad_or_9slice_verts` 只對 `0,0,1,1` 特別處理 | 小(查明後可用) | 宿主換算成像素(`icons::texels`) | 不改:引擎照貼圖像素給值 |
 | G-80 | 沒有不可點的元件能顯示宿主上傳的貼圖:`icon_texture` 只有 `Button`、`Tabs`、表格與樹支援;目錄裡有 `Image`,但標準元件沒有註冊它的畫法 | 編輯器選單列與狀態列的標誌(讀碼);Assets 搜尋欄前的放大鏡;VFX 清單標題前的圖示 | 小(外觀) | 跳過:標誌不顯示,只有文字「Axiom Editor」 | 未解決 |
-| G-81 | `Button` 只有左側一個圖示。把 `▾` 寫進文字時,寬度算少了,`▾` 折到第二行、畫在按鈕下緣 | 編輯器工具列的世界、場景、時間倍率下拉按鈕(`target/ui-m3/menu.png` 的第一版;推測是備援字型的字寬沒算進去,沒有另外查證) | 小(看不出是下拉) | 跳過:不顯示箭頭 | 未解決 |
+| G-81 | `Button` 只有左側一個圖示。把 `▾` 寫進文字時,寬度算少了,`▾` 折到第二行、畫在按鈕下緣 | 編輯器工具列的世界、場景、時間倍率下拉按鈕(`target/ui-m3/menu.png` 的第一版;推測是備援字型的字寬沒算進去,沒有另外查證) | 小(看不出是下拉) | 跳過:不顯示箭頭 | 已解決(`e2b175e`),開選單的按鈕箭頭在右側 |
 | G-82 | `Dock` 元件只畫主區:`compute_layout_parts` 不含 `DockWorkspace::windows`,沒有浮動視窗的外框、移動與縮放,分頁也不能拖出成視窗(`DockController::float_pane` 有,元件沒有用) | M4 的 dock(讀碼:`standard_widgets.rs` 的 `DockWidget`、`dock.rs`)。編輯器的 World 分頁預設開成浮動視窗,使用者存的版面也可能有 | 做不到(換過去會少掉浮動視窗) | 跳過:dock 留在 `egui_dock`,等 Axiom UI 支援後再換。面板先各自改寫,畫在分頁的內容區 | 待 Axiom UI |
 | G-83 | `Dock` 分頁的文字就是 pane 的 ID,沒有另外的標題與圖示;`closable` 只能整個 dock 設定;放不下的分頁只畫一個不能點的「…」 | 同上(讀碼) | 卡(分頁多時到不了後面的) | 同 G-82 | 待 Axiom UI |
 | G-84 | 選單、下拉與提示框畫不出 session 自己的範圍。面板是一個和分頁一樣大的 session,分頁矮時下拉清單會被切掉 | M4b 的 Console 來源下拉(面板約 200 px 高,清單 5 項) | 中 | 引擎端處理:面板的選單交給蓋住整個視窗的選單列 session 開(`Bars::open_panel_menu`);提示框仍受面板範圍限制;因此 Scene 右下角的兩個小按鈕還是 egui(2026-12-25) | 部分解決 |
-| G-85 | 不啟用 `desktop` 功能時,`UiSession` 沒有輸入法的組字接口:`on_ime_preedit`、`on_ime_commit`、`ime_cursor_area` 都只在 `impl StandaloneUiApp for UiSession` 裡(`axiom-ui/src/lib.rs`,讀碼) | M4b:Console 篩選欄打中文 | 卡(看不到正在組的字;候選字視窗只能放在整個欄位下方,不在游標處) | 跳過:確認後的字照常輸入,組字過程不顯示 | 待 Axiom UI |
-| G-86 | 有雙向綁定的 `Input` 編輯的是上次排版時的文字:兩次排版之間來了兩個輸入事件,第二個會蓋掉第一個 | M4b:Console 篩選欄在同一幀收到 `AGE ` 和 `2`,只剩 `2`(測試實測) | 錯(幀率低或打字快時掉字) | 引擎端在同一幀的兩個編輯事件之間多排版一次(`Panel::input`) | 已繞過,待 Axiom UI |
+| G-85 | 不啟用 `desktop` 功能時,`UiSession` 沒有輸入法的組字接口:`on_ime_preedit`、`on_ime_commit`、`ime_cursor_area` 都只在 `impl StandaloneUiApp for UiSession` 裡(`axiom-ui/src/lib.rs`,讀碼) | M4b:Console 篩選欄打中文 | 卡(看不到正在組的字;候選字視窗只能放在整個欄位下方,不在游標處) | 跳過:確認後的字照常輸入,組字過程不顯示 | 已解決(`e2b175e`),面板的文字欄顯示組字中的字,候選字視窗在游標旁(測試;真的視窗還沒驗收) |
+| G-86 | 有雙向綁定的 `Input` 編輯的是上次排版時的文字:兩次排版之間來了兩個輸入事件,第二個會蓋掉第一個 | M4b:Console 篩選欄在同一幀收到 `AGE ` 和 `2`,只剩 `2`(測試實測) | 錯(幀率低或打字快時掉字) | 引擎端在同一幀的兩個編輯事件之間多排版一次(`Panel::input`) | 已解決(`e2b175e`),拿掉多排版一次的繞法 |
 | G-87 | 顯示清單只要有一處改變,繪製端就整張重建:每段文字重新整形、全部頂點重新上傳(`build_fast_batch`,讀碼) | M4b:1920×1080 的清單每幀捲動 7 px,約 50 列、150 段文字:引擎端排版 0.09 ms,加上繪製 2.4 ms(debug、依賴 opt-level 2,中位數,200 幀) | 小(只在內容改變的幀;不變時不重畫) | 不繞過 | 待 Axiom UI |
-| G-88 | `MenuBar`、`ContextMenu` 沒有鍵盤操作:`MenuBar` 不能取得焦點,`ContextMenu` 能取得焦點但沒有選中的項目(讀碼) | Codex 第 17 輪:編輯器的列無法用鍵盤到達 | 中(選單列與開啟後的下拉清單只能用滑鼠;每個命令仍可從命令面板執行) | 工具列按鈕由引擎端接上 Tab、Enter、Space(`Bars::key`);選單跳過 | 待 Axiom UI |
-| G-89 | 任何一個按鍵放開都會解除滑鼠捕捉(`pipeline.rs` 的 `pointerup` 結尾,`e67b0e9` 仍是如此),進行中的左鍵拖曳就斷了 | Codex 第 18 輪:Assets 的捲軸拖到一半按放右鍵(測試實測) | 小(少見;滑桿、分隔線、捲軸都受影響) | 引擎端的面板一次只接受一個按鍵的按壓(`Panel::event`) | 上游已補(`e2b175e`),引擎已升級;繞法待拿掉 |
+| G-88 | `MenuBar`、`ContextMenu` 沒有鍵盤操作:`MenuBar` 不能取得焦點,`ContextMenu` 能取得焦點但沒有選中的項目(讀碼) | Codex 第 17 輪:編輯器的列無法用鍵盤到達 | 中(選單列與開啟後的下拉清單只能用滑鼠;每個命令仍可從命令面板執行) | 工具列按鈕由引擎端接上 Tab、Enter、Space(`Bars::key`);選單跳過 | 已解決(`e2b175e`),Tab 到得了選單列;方向鍵、Home、End、Enter、Space、Esc 可以操作選單列與所有下拉選單 |
+| G-89 | 任何一個按鍵放開都會解除滑鼠捕捉(`pipeline.rs` 的 `pointerup` 結尾,`e67b0e9` 仍是如此),進行中的左鍵拖曳就斷了 | Codex 第 18 輪:Assets 的捲軸拖到一半按放右鍵(測試實測) | 小(少見;滑桿、分隔線、捲軸都受影響) | 引擎端的面板一次只接受一個按鍵的按壓(`Panel::event`) | 已解決(`e2b175e`);面板仍然一次只接受一個按鍵的按壓,因為編輯器自己的元件是照這個前提寫的 |
 | G-90 | m11 起的退步:`UiSession::set_state` 呼叫 `sync_bound_resolved_props`(`crates/axiom-ui-core/src/pipeline.rs`),把新值直接寫進 `resolved_props`;接著 `resolve` 拿它當「舊值」和新解析的比較(`layout_relevant_props_changed(&prev_resolved, &self.resolved_props)`),看不出差別,`dirty_layout` 維持 false,畫面用新值、版面用舊的 | 試升級 `4f198e6`:Assets 欄寬與圖塊大小、Build 進度與取消、Graphs 工具列、動畫分頁、內容 HUD(隱藏的 HUD 仍吃掉點擊)等 12 個測試失敗;在暫存複本拿掉寫入 `resolved_props` 的那段迴圈後,12 個都通過 | 做不到(不能升級) | 建議:同步時若改到的是影響版面的屬性(`LAYOUT_KEYS`),同時設 `dirty_layout = true`;或只同步 `EditBuffer`,不碰 `resolved_props`(G-86 只需要前者,引擎的連續輸入測試在拿掉後仍通過)。另外,這個函式每次 `set_state` 都走訪整棵樹,節點多、每幀改很多值時成本會放大(讀碼,未量測) | 上游已修(`2fc6ae9`):同步時留下舊值,排版時拿舊值比較。那 12 個測試通過。`set_state` 走訪整棵樹的成本量過(debug,新舊版交替各兩次、每種操作 800 幀):閒置、換選取、工具列每幀換一個數字,中位數都在雜訊內(約 0.8、2.0、2.2 ms) |
-| G-91 | `Row fill` 裡並排的 `Column fill` 中,`Text wrap=true` 畫成兩行,高度卻只有一行,第二行蓋到下一個元件。看起來高度是用整列(分欄之前)的寬度量的;原因待證實 | Proposals 分頁右欄的「base revision」警告,1280 px 寬(2026-12-24,`c2595a0`,見到畫面) | 小(改成一行短字) | 欄寬決定後再量折行文字的高度 | 上游已補(`e2b175e`),引擎已升級;繞法待拿掉 |
-| G-92 | `Input` 的復原紀錄存在元件狀態裡(`undo_stack`、`redo_stack`),宿主換掉綁定值時不會清;一個欄位輪流編輯不同的對象時,Ctrl+Z 會把前一個對象的文字放進現在這個。`UiSession` 沒有公開的接口可以清 | Codex 第 22 輪:Localization 的格子、Hierarchy 的改名(測試實測) | 錯(可能寫入別格的文字) | 引擎端在 `Panel::focus` 經由 `session.engine.instances` 直接移除這兩個狀態 | 上游已補(`e2b175e`),引擎已升級;繞法待拿掉 |
-| G-93 | 滾輪事件只往上傳給祖先:`Overlay` 裡蓋在清單上的 `Input` 不處理滾輪時,下面同層的清單也收不到 | Codex 第 22 輪:Localization 編輯中的格子(測試實測) | 小(清單在那一格上捲不動) | 引擎端看到指標在清單範圍內的文字欄上時,直接捲動清單(`Panel::event`) | 上游已補(`e2b175e`),引擎已升級;繞法待拿掉 |
+| G-91 | `Row fill` 裡並排的 `Column fill` 中,`Text wrap=true` 畫成兩行,高度卻只有一行,第二行蓋到下一個元件。看起來高度是用整列(分欄之前)的寬度量的;原因待證實 | Proposals 分頁右欄的「base revision」警告,1280 px 寬(2026-12-24,`c2595a0`,見到畫面) | 小(改成一行短字) | 欄寬決定後再量折行文字的高度 | 已解決(`e2b175e`),過期提案的說明放不下時折行 |
+| G-92 | `Input` 的復原紀錄存在元件狀態裡(`undo_stack`、`redo_stack`),宿主換掉綁定值時不會清;一個欄位輪流編輯不同的對象時,Ctrl+Z 會把前一個對象的文字放進現在這個。`UiSession` 沒有公開的接口可以清 | Codex 第 22 輪:Localization 的格子、Hierarchy 的改名(測試實測) | 錯(可能寫入別格的文字) | 引擎端在 `Panel::focus` 經由 `session.engine.instances` 直接移除這兩個狀態 | 已解決(`e2b175e`),改用 `reset_edit_state` |
+| G-93 | 滾輪事件只往上傳給祖先:`Overlay` 裡蓋在清單上的 `Input` 不處理滾輪時,下面同層的清單也收不到 | Codex 第 22 輪:Localization 編輯中的格子(測試實測) | 小(清單在那一格上捲不動) | 引擎端看到指標在清單範圍內的文字欄上時,直接捲動清單(`Panel::event`) | 已解決(`e2b175e`),拿掉直接捲動清單的繞法 |
 | G-94 | 裁切區或矩形的寬或高變成 0 時,`resolve_display_list` 整個失敗:`[invalid_clip] invalid rect shape (0,38,1260,0,r=0)`,內建元件的矩形則是 `[invalid_shape]` | Codex 第 23 輪:分頁縮到沒有空間給清單時(Localization、Assets;掃過 15 個分頁、50 到 260 px 的測試實測) | 錯(原本面板會停用到重新開啟編輯器) | 引擎端在這種大小時不畫這個面板,有空間就回來(`Panel::lay_out`);失敗時 `last_viewport` 沒有更新但版面已經換成失敗的那個大小,回到原本的大小不會重新排版、一直失敗(第 25 輪前自審的測試實測),所以失敗後要 `mark_dirty_layout`;放得下的部分也看不到 | 已解決(`e2b175e`),繞法已拿掉:面板只要有一點高度就畫出來、放得下的部分可以用(測試 `a_panel_with_room_for_its_toolbar_only_can_be_used`);完全沒有高度時才不畫、不收輸入 |
 | G-95 | `Input` 的滑鼠事件只處理按下:`pointerdown` 把 `caret` 和 `sel_anchor` 設在同一處,沒有處理按住移動,所以拖曳選不到文字(`standard_widgets.rs` 的 `on_pointer_event`,讀碼) | Codex 第 24 輪:命令面板的查詢與版面名稱;編輯器裡所有改用 `Input` 的欄位都一樣 | 中(egui 版可以拖曳選取) | 用鍵盤選取:Ctrl+A、Shift+方向鍵 | 上游已補(`e2b175e`),引擎已升級;待在真的視窗裡驗收 |
 | G-96 | `Input` 不會橫向捲動:文字比欄位寬時,游標走到欄位外就看不到 | 補 G-95 時發現(讀碼與測試) | 中(長路徑、長名稱) | 不繞過 | 上游已補(`e2b175e`),引擎已升級;待在真的視窗裡驗收 |
-| G-100 | 提示框不折行:寬度跟著最長的一行走,高度只算 `lines()`;長過 session 的部分被切掉 | M9 的 Profiler:說明量測範圍的提示有 300 到 600 字,egui 版會自動折行(讀碼:`pipeline.rs` 的提示框;實測:`target/panel-png/profiler.png` 的面板只有約 800×180) | 卡(要手動斷行;矮的分頁裡長提示仍會被切掉) | 這些說明在程式裡自己分行 | 部分繞過,待 Axiom UI |
+| G-100 | 提示框不折行:寬度跟著最長的一行走,高度只算 `lines()`;長過 session 的部分被切掉 | M9 的 Profiler:說明量測範圍的提示有 300 到 600 字,egui 版會自動折行(讀碼:`pipeline.rs` 的提示框;實測:`target/panel-png/profiler.png` 的面板只有約 800×180) | 卡(要手動斷行;矮的分頁裡長提示仍會被切掉) | 這些說明在程式裡自己分行 | 已解決(`e2b175e`),提示框自動折行(Profiler 與清單類分頁寬 560 px),程式裡不再自己斷行;矮的分頁仍受 G-84 限制 |
 | G-101 | `Splitter` 寫出的是 `(x / 1200).clamp(0.15, 0.85)`:分母固定 1200 px,不看容器多寬,也只有比例沒有像素 | M9 的 Assets:資料夾樹、使用處、詳細資料三條欄寬(讀碼:`standard_widgets.rs` 的 `SplitterWidget`) | 卡(內建的不能用) | 編輯器自己的元件 `Split`(`asset_browser/view.rs`)寫出指標的位置,欄寬由宿主算 | 已繞過,待 Axiom UI |
 | G-102 | 沒有虛擬化的圖塊格或帶貼圖的清單;拖放只在同一個 session 內,拖不到別的 session 或宿主的畫面 | M9 的 Assets:縮圖格,拖到 Scene 與 Inspector 的欄位(讀碼) | 中 | 編輯器自己的元件 `Grid`(`rows/grid.rs`)只排看得到的格子;拖出的東西交給 egui 的拖放,指標旁的名稱也由 egui 畫,等 Scene 與 Inspector 換過去再改 | 已繞過,待 Axiom UI |
 | G-120 | GPU 繪製端不理會 `DrawGeometry` 的 `antialias`,`DrawLine` 也一樣:三角形直接光柵化,沒有覆蓋率也沒有多重取樣(`tessellate.rs`、`wgpu_renderer.rs`,讀碼;圖上證實) | M4b Graphs 畫布的斜線、箭頭、節點的圓形連接埠(`target/pic/new/graph.png` 對照 egui 的 `target/pic/old/graph.png`);時間軸的關鍵影格、VFX 曲線也用到 | 小(外觀:斜線與圓邊緣有階梯) | 不繞過。水平線、垂直線、矩形不受影響 | 已解決(`e2b175e`):截圖比對,圓角邊框與細線邊緣有中間色 |
@@ -173,3 +156,4 @@ B 組(`encode_to_view`、`prepare`、`hit_test`、`release_gpu_resources`、共�
 | G-131 | 同一個程序裡有好幾個離螢幕 GPU 裝置同時讀回圖片時,偶爾拿到整張空白(NVIDIA、Vulkan;8 個執行緒約 150 張有 1 張) | Axiom UI 的繪圖測試;引擎在負載下偶發的「整個面板不見」可能是同一件事,還沒證實 | 小(只影響測試與截圖) | 測試單獨重跑 | 第一批已補(`render_offscreen_readback` 一次只做一個),待升級;引擎自己的讀回要另外檢查 |
 | G-132 | `Row`、`Column`、`Stack` 等一般容器寫 `border=#rrggbb` 什麼都不畫,也沒有警告:目錄把 `border` 登記成字串(`catalog.rs`),一般容器的畫法只接受顏色值(`pipeline.rs`,讀碼) | 用引擎做示範場景的 HUD(2026-12-26) | 小(看不出為什麼沒有邊框) | 改寫 `border_color=` 加 `stroke_width=` | 未解決,排進下一批 |
 | G-133 | 編輯器啟動後頭幾格,工具列上寬度跟著文字走的按鈕(世界、場景)太窄,名稱折成兩行;第 30 格起正常。原因(讀碼):圖示貼圖的編號在第一次排版之後才寫進 `@icons`,`Button` 的寬度要算進圖示,但 `icon_texture`、`icon`、`icon_size` 與右側圖示的同類屬性不在 `LAYOUT_KEYS`(`pipeline.rs`),改了不會重新排版 | 換版比對時看到(第 8 格的截圖,`2fc6ae9` 與 `e2b175e` 都一樣) | 小(一閃而過) | 不繞過 | 未解決,排進下一批 |
+| G-134 | 沒有公開的查詢可以知道選單列(`MenuBar`)現在有沒有打開選單,只能讀元件的內部狀態 | 選單的鍵盤操作(`editor/bars.rs` 的 `open_menu`) | 小(要讀內部狀態) | 讀 `open_menu`、`menu_open` 兩個狀態;建議 `UiSession::open_overlay(surface)` 回傳打開的元件 | 已繞過,排進下一批 |

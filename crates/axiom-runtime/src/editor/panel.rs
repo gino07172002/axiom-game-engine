@@ -60,6 +60,8 @@ pub(crate) struct PanelItem {
     pub label: String,
     pub checked: bool,
     pub disabled: bool,
+    /// Why, if there is more to say than the label does.
+    pub why: &'static str,
     pub run: BarRun,
     pub shortcut: String,
     /// The submenu it is in; one with the entries beside it of the same name.
@@ -74,6 +76,7 @@ impl PanelItem {
             label: label.into(),
             checked: false,
             disabled: false,
+            why: "",
             run,
             shortcut: String::new(),
             group: None,
@@ -83,8 +86,10 @@ impl PanelItem {
 
     /// The registry command `id` as it is now.
     pub(crate) fn command(editor: &Editor, id: &'static str, label: &str) -> Self {
+        let blocked = editor.command_blocked(id);
         Self {
-            disabled: editor.command_blocked(id).is_some(),
+            disabled: blocked.is_some(),
+            why: blocked.unwrap_or_default(),
             shortcut: editor.shortcut_text(id),
             ..Self::new(label, BarRun::Command(id, None))
         }
@@ -526,6 +531,11 @@ pub(super) fn icon(icon: Icon, size: f32, scale: f32) -> String {
     format!("icon_texture={ICONS} icon_uv=\"{x},{y},{w},{h}\" icon_size={size}")
 }
 
+/// A button's properties for `icon` behind its text.
+pub(super) fn right_icon(what: Icon, size: f32, scale: f32) -> String {
+    icon(what, size, scale).replace("icon_", "right_icon_")
+}
+
 impl Panel {
     fn new(fonts: Arc<FontSystem>, scale: f32, spec: Spec) -> Result<Self> {
         let given = Rc::new(RefCell::new(Vec::new()));
@@ -749,15 +759,9 @@ impl Panel {
     }
 
     /// The text field `id` is for another subject now: nothing typed for the one before can be
-    /// brought back in it. Its own list of undone texts outlives a new value (GAPS.md G-92).
+    /// brought back in it.
     pub(crate) fn start_anew(&mut self, id: &str) {
-        let engine = &mut self.session.engine;
-        let field = engine.instance_id_by_author(id);
-        if let Some(state) = field.and_then(|id| engine.instances.state_mut(&id)) {
-            for old in ["undo_stack", "redo_stack"] {
-                state.shift_remove(old);
-            }
-        }
+        self.session.reset_edit_state(1, id);
     }
 
     /// A key went down for the panel, also one typed before the field it is for was open.
@@ -779,9 +783,15 @@ impl Panel {
         self.rows().release();
     }
 
+    /// An input method shows `text`, not yet written, in the field; empty: it is done.
+    fn compose(&mut self, text: &str) {
+        self.composing = !text.is_empty();
+        self.session.ime_preedit(1, text, None);
+    }
+
     /// The keyboard is no longer the panel's.
     fn leave(&mut self) {
-        self.composing = false;
+        self.compose("");
         self.early.clear();
         if std::mem::take(&mut self.keys) {
             self.session.set_focus(1, None, false);
@@ -851,7 +861,6 @@ impl Panel {
             // On to its first control.
             self.key("Tab")?;
         }
-        let mut edited = false;
         for event in &events {
             let typed = matches!(
                 event,
@@ -867,14 +876,6 @@ impl Panel {
                 self.early.extend(opens.then(|| event.clone()));
                 continue;
             }
-            let edits = typed && !matches!(event, Event::Copy | Event::Key { pressed: false, .. });
-            if edits && edited {
-                // A field edits the text of the last layout (GAPS.md G-86): the second edit of a
-                // frame would undo the first.
-                self.stale |= self.session.needs_redraw();
-                self.lay_out()?;
-            }
-            edited |= edits;
             let before = self.given.borrow().len();
             let release = matches!(event, Event::PointerButton { pressed: false, .. });
             self.event(ctx, response, over, event)?;
@@ -897,15 +898,13 @@ impl Panel {
         if self.keys && self.session.is_text_input_focused(1) {
             let pass = ctx.cumulative_pass_nr();
             ctx.data_mut(|d| d.insert_temp(egui::Id::new(TYPING), pass));
-            // Lets the system's input method work, and puts its window at the field.
+            // Lets the system's input method work, and puts its window at the caret.
             let field = self.session.focused_id(1).map(str::to_owned);
-            if let Some(rect) = field.and_then(|id| self.rect(&id)) {
-                ctx.output_mut(|o| {
-                    o.ime = Some(egui::output::IMEOutput {
-                        rect,
-                        cursor_rect: rect,
-                    });
-                });
+            let caret = self.session.ime_cursor_area(1);
+            if let (Some(rect), Some(caret)) = (field.and_then(|id| self.rect(&id)), caret) {
+                let min = self.global([caret.x, caret.y]);
+                let cursor_rect = egui::Rect::from_min_size(min, egui::vec2(caret.w, caret.h));
+                ctx.output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect, cursor_rect }));
             }
         }
         Ok(())
@@ -942,8 +941,7 @@ impl Panel {
                         }
                         return Ok(());
                     }
-                    // One at a time: the release of any button ends the session's hold of the
-                    // pointer (GAPS.md G-89), and with it the drag of another.
+                    // One at a time: what the editor's own widgets do with a press goes by it.
                     if self.holds() {
                         return Ok(());
                     }
@@ -979,14 +977,7 @@ impl Panel {
                 };
                 if let Some(at) = ctx.input(|i| i.pointer.hover_pos()) {
                     let ([x, y], d) = (self.local(at), *delta * step);
-                    let over = |r: egui::Rect| r.contains(at);
-                    if self.field_at(at) && self.rect("rows").is_some_and(over) {
-                        // A field over a row: the list is beside it for the session, not under.
-                        let moved = self.rows().wheel(d.y);
-                        self.stale |= moved;
-                    } else {
-                        self.session.wheel_event(1, x, y, d.x, d.y)?;
-                    }
+                    self.session.wheel_event(1, x, y, d.x, d.y)?;
                 }
             }
             Event::Copy => self.copy(ctx, "c")?,
@@ -1011,12 +1002,11 @@ impl Panel {
                 self.session.key_event_on_surface(1, &event)?;
             }
             Event::Ime(ImeEvent::Commit(text)) => {
-                self.composing = false;
+                self.compose("");
                 self.session.text_input_on_surface(1, text)?;
             }
-            // The text being composed is not shown (GAPS.md G-85).
-            Event::Ime(ImeEvent::Preedit(text)) => self.composing = !text.is_empty(),
-            Event::Ime(ImeEvent::Disabled) => self.composing = false,
+            Event::Ime(ImeEvent::Preedit(text)) => self.compose(text),
+            Event::Ime(ImeEvent::Disabled) => self.compose(""),
             _ => {}
         }
         Ok(())

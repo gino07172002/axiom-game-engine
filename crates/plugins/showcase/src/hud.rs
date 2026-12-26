@@ -62,7 +62,7 @@ Window #root "" pointer_events=none:
             };
             let _ = writeln!(
                 out,
-                "            Button #station_{i} @title_{i} w=220 h=22 weight=400 bg={bg} \
+                "            Button #station_{i} @title_{i} w=220 h=22 weight=400 text_align=left bg={bg} \
                  border={bg} tooltip=@about_{i} -> station_{i}"
             );
         }
@@ -100,7 +100,7 @@ Window #root "" pointer_events=none:
             let (min, max) = (control.min, control.max);
             let _ = writeln!(
                 out,
-                "            Slider #control_{i} w=240 h=22 min={min} max={max} \
+                "            Slider #control_{i} w=240 h=22 min={min} max={max} show_value=false \
                  <-> control_{i} -> control_{i}\n            \
                  Text #label_{i} @label_{i} font=13 color=#d0d0d0"
             );
