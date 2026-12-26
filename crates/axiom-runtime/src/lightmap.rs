@@ -492,13 +492,21 @@ impl Weights {
     }
 
     fn take_changes(&mut self, old: &Self) {
+        let gone = |w: &Weight| w.fade.is_some() && self.index(&w.name).is_none();
+        let cut_short = old.list.iter().any(gone);
         let now = Arc::make_mut(&mut self.frame.weights);
+        if cut_short {
+            // A probe may show the middle of that fade: whatever took its place is new to it.
+            for now in now.iter_mut() {
+                now.changes = now.changes.wrapping_add(1);
+            }
+        }
         for (weight, now) in self.list.iter_mut().zip(now) {
             let Some(i) = old.index(&weight.name) else {
                 continue;
             };
             let (from, was) = (&old.list[i], &old.frame.weights[i]);
-            now.changes = was.changes;
+            now.changes = was.changes.wrapping_add(u32::from(cut_short));
             if !from.changed {
                 continue;
             }
@@ -913,6 +921,44 @@ mod tests {
             assert_eq!(values, [1.0, lamp]);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_renamed_weight_is_new_to_the_probes() {
+        let mut runtime = run(lab());
+        set(&mut runtime, json!({"weights": {"lamp": 1}, "duration": 1})).unwrap();
+        steps(&mut runtime, 30);
+        let mut renamed = lab();
+        for entity in &mut renamed.entities {
+            let lightmap = entity.components.get_mut(LIGHTMAP).unwrap();
+            let text = lightmap.to_string();
+            let text = text.replace(r#""weight":"lamp""#, r#""weight":"lamq""#);
+            *lightmap = serde_json::from_str(&text).unwrap();
+        }
+        let weights = &mut renamed.resources.get_mut(LIGHTMAPS).unwrap()["weights"];
+        weights.as_object_mut().unwrap().remove("lamp");
+        weights["lamq"] = json!({"value": 0});
+        runtime.reconcile(renamed, 2).unwrap();
+        let new = weight(&runtime, "lamq");
+        assert_eq!((new.value, new.settled), (0.0, 0.0));
+        assert!(new.changes > 0);
+        assert!(weight(&runtime, "day").changes > 0);
+    }
+
+    /// Its file may be another one now: an old upload does not count when it is switched on.
+    #[test]
+    fn a_new_world_does_not_rely_on_old_decodes_of_what_is_off() {
+        let maps = json!({
+            "sky": {"path": "D:/nowhere/marked_sky.hdr"},
+            "lamp": {"path": "D:/nowhere/marked_lamp.hdr"},
+            "hall": {"path": "D:/nowhere/marked_hall.hdr"},
+        });
+        let weights = json!({"day": {}, "lamp": {"value": 0}, "hall": {"value": 0}});
+        let before = crate::ibl::publish_token();
+        let _runtime = run(world(maps, weights));
+        for path in ["D:/nowhere/marked_lamp.hdr", "D:/nowhere/marked_hall.hdr"] {
+            assert!(crate::ibl::published_since(path, before), "{path}");
+        }
     }
 
     #[test]

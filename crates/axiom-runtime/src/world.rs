@@ -3243,12 +3243,15 @@ impl WorldRuntime {
         // interactive Play/Restart nor the render thread stalls on disk I/O. Not the lightmaps
         // nothing shows yet: a world may have many times the size of what it needs at once. Nor
         // those the game had switched off: the renderer asks for what it misses.
+        // Their files may have changed as well, so an old decode or upload does not count.
         let dormant = lightmaps.dormant();
-        let at_start = allowed_env_images
-            .iter()
-            .filter(|path| !(dormant_before.contains(*path) && lightmaps.only_atlas(path)))
-            .filter(|path| !dormant.contains(*path));
-        crate::ibl::prewarm_world_images_async(&at_start.cloned().collect());
+        let (later, at_start) = (allowed_env_images.iter().cloned()).partition(|path| {
+            dormant.contains(path) || (dormant_before.contains(path) && lightmaps.only_atlas(path))
+        });
+        crate::ibl::prewarm_world_images_async(&at_start);
+        for path in &later {
+            crate::ibl::mark_env_image_changed(std::path::Path::new(path));
+        }
         let build_timings = BuildTimings {
             compile_ms,
             shader_library_ms,

@@ -269,7 +269,7 @@ pub fn topic() -> Value {
         "observe": "metrics.lightmaps {atlases, texels, gpu_bytes, budget_texels, bound_entities, unused: {reason: {entities, example, map, error?}}}",
         "unused": {
             "pending": "atlas still decoding",
-            "failed": "atlas unreadable or corrupt (error has the decoder message); the entity falls back to ambient",
+            "failed": "atlas unreadable or corrupt (error has the decoder message); that layer is missing, and the entity falls back to ambient when none of its layers is there",
             "over_budget": "atlas replaced on disk beyond the budget",
             "custom_material": "render.material surface shaders do not sample lightmaps",
             "legacy_look": "the world does not author lighting",
