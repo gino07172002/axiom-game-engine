@@ -1,5 +1,23 @@
 # WORKLOG
 
+## 2026-12-27 — Claude (Opus 5.6) — Pixel cost, shared mesh textures, light clip boxes, rooms (branch `ui-gaps-2`, pushed to `main`)
+
+**Done:** Axiom UI pinned to `89a4aff`. Player settings `display.render_scale`, `display.max_fps`, `quality.ssao`; opaque meshes near first, lamps out of range skipped. Mesh textures with the same pixels are uploaded once, with mipmaps and anisotropy 8. Blended parts and cubes are drawn far to near in the main view too. `render.light.clip` (a lamp stays in its box) and `render.rooms` (what no opening leads to is not drawn). `snapshot` `wait: settled`, `observe` `ready` and `draw`, `play --no-fps`. Taps between two frames count. All in CHANGELOG; measurements in `docs/perf-baseline.zh-TW.md`.
+
+**Rooms do not help buildings with windows everywhere:** the measured library went from 874 to 835 objects at best. With doors only: 4580 to 458 draws. The target there (200 objects) needs occlusion culling.
+
+**Learned:** a view can still change after `render.static_mesh` was culled (mouse look between two steps, plugins that move views while extracting), so extraction only drops what the wide frustum cannot show; what is kept for shadows, or because the world has rooms, carries its bounds (`MeshFrame::pass_bounds`) and the renderer decides by the final views and rooms (`probe_reach::MainPasses`). Deciding rooms while extracting was wrong for one frame whenever the view turned. Do not reorder the extraction instead: plugins scheduled after a system rely on finding its output. Materials with `vertex_offset` draw outside the bounds of their mesh. The toon ramp gives half a step at intensity 0: skip a lamp, do not set its attenuation to 0.
+
+**Reviewed by Codex:** 13 rounds, P1s 9, 9, 6, 4, 2, 2, 1, 1, 1, 2, 3, 1, 0 (released), no P0. Declined as P2 (backlog): parts are sorted as a whole, so overlapping large panes can be in the wrong order (documented: split them); windows wider than 3.6:1 (older limit); `settled` does not wait for the light of particles (documented); gamepads are read once per frame, and a low `max_fps` makes input coarser (documented). Backlog also: `axiom_local_lights_banded` adds half a step for lamps out of their range (older).
+
+**Verification:** full gate on the final code (debug): 1743 passed / 0 failed / 9 ignored in 108 programs, doc tests, fmt, clippy, the external fixture and B1-B3 exit 0. `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261227-023020-279`). Release pictures of five views of a large school scene against the build from before the review: they differ only at the edges of leaves, which now keep their full shape; looked at. Every fix of the review has a test, and each of these was seen to fail with its fix taken out, except two of round 4 (a key the HUD took is not latched; the shader reads cut-outs from the full size), which only the review covers.
+
+**Not verified:** input in a live window (real mouse and keyboard); the effect of `--no-fps` in a live window; the long smokes since `37f52c4`.
+
+**Order of work from now on:** write the whole batch, clippy only, review until released, then one build with tests, red tests and mutants. The gate of this batch was started and thrown away about eight times because each review round changed the code.
+
+**Next:** lightmaps with several weighted states and a larger limit, a bake tool for them; occlusion culling; then the rest of the Axiom UI panels (PLAN: what is left).
+
 ## 2026-12-26 — Claude (Opus 5.6) — Workarounds for Axiom UI gaps removed; a saved Inspector edit no longer stays a draft (branch `ui-workarounds`, pushed to `main`)
 
 **Done:** the workarounds of G-71, G-73, G-74, G-76 to G-78, G-81, G-85, G-86, G-88, G-91 to G-93 and G-100 are gone (GAPS.md has the state of each). New for the user of the editor: the menu row and the drop-downs work with the keyboard and scroll with the wheel, disabled entries say why, the text being composed by an input method is shown. New gap: G-134. Reviewed by myself (Codex has no quota left): the last rounds found two faults in the menu keys (a drop-down closed by the entry already in use kept the arrow keys; a closed menu was kept up to date), both fixed with tests.
