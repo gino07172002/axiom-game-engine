@@ -15,7 +15,7 @@ use anyhow::Result;
 use axiom_animation::authoring::Source;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     time::{Duration, Instant, SystemTime},
 };
@@ -491,6 +491,7 @@ impl Reload {
             dormant.remove(&path);
         }
         let is_dormant = move |path: &std::path::Path| dormant.contains(&*path.to_string_lossy());
+        let sizes = runtime.lightmaps.sizes.clone();
         let world = runtime.state.compiled.source.clone();
         let registry = runtime.registry_clone();
         // Entities keep their handles in the rebuilt runtime (its factories see the final ones).
@@ -509,6 +510,9 @@ impl Reload {
             let mut hashes = BTreeMap::new();
             let mut env_hashes_by_path = BTreeMap::new();
             let mut files_changed = vec![];
+            // Atlases whose size the running world does not know: it is rebuilt, whatever the
+            // hashes say.
+            let mut resized = BTreeSet::new();
             let mut env_missing_errors: Vec<(PathBuf, String)> = Vec::new();
             for (i, (id, source)) in sources.iter().enumerate() {
                 anyhow::ensure!(!p.cancelled(), "asset reload cancelled");
@@ -558,7 +562,15 @@ impl Reload {
                     };
                 let known_bad_decode =
                     id.starts_with("env:") && failed_env_hashes.get(&source.path) == Some(&hash);
-                if (baseline.get(id) != Some(&hash) || cache_mismatch_env) && !known_bad_decode {
+                let size_changed = id.starts_with("env:")
+                    && !known_bad_decode
+                    && sizes.changed(&source.path.to_string_lossy());
+                if size_changed {
+                    resized.insert(id.clone());
+                }
+                if (baseline.get(id) != Some(&hash) || cache_mismatch_env || size_changed)
+                    && !known_bad_decode
+                {
                     files_changed.push(id.clone());
                 }
                 hashes.insert(id.clone(), hash);
@@ -574,7 +586,7 @@ impl Reload {
                     if let Some(src) = sources.get(id) {
                         if is_dormant(&src.path) {
                             crate::ibl::mark_env_image_changed(&src.path);
-                            if !first {
+                            if !first || resized.contains(id) {
                                 env_changed.push(id.clone());
                             }
                             continue;
@@ -609,6 +621,7 @@ impl Reload {
                                     env_raced_paths.push(src.path.clone());
                                 }
                                 if !first
+                                    || resized.contains(id)
                                     || was_failed
                                     || old_sig.is_some_and(|s| s != img.file_sig)
                                 {
@@ -1157,8 +1170,9 @@ mod tests {
         let dir = dir.canonicalize().unwrap();
         let path = dir.join("lamp.hdr");
         let write = |last: &[u8]| {
-            let head = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n";
-            std::fs::write(&path, [head, last].concat()).unwrap();
+            let width = last.len() / 4;
+            let head = format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X {width}\n");
+            std::fs::write(&path, [head.as_bytes(), last].concat()).unwrap();
         };
         write(b"\x80\x80\x80\x80");
         let name = path.to_string_lossy().into_owned();
@@ -1200,6 +1214,20 @@ mod tests {
         reload.start(&runtime, "command").unwrap();
         assert!(matches!(
             finish(&mut reload, &runtime),
+            Decision::Discard(None)
+        ));
+        // Another size: the world has to know, also from a first reload.
+        write(&[0x80; 8]);
+        let mut reload = Reload::default();
+        reload.start(&runtime, "command").unwrap();
+        let Decision::Adopt(next) = finish(&mut reload, &runtime) else {
+            panic!("the world with the new size was not adopted");
+        };
+        reload.adopted(Ok(()), 0.0);
+        assert!(crate::ibl::try_cached_file_sig(&path).is_none());
+        reload.start(&next, "command").unwrap();
+        assert!(matches!(
+            finish(&mut reload, &next),
             Decision::Discard(None)
         ));
         let _ = std::fs::remove_dir_all(&dir);

@@ -1266,16 +1266,16 @@ impl MeshRenderer {
                     }
                 }
             }
-            for path in lightmaps.kept.iter() {
-                if let Some(atlas) = self.lightmaps.atlases.get_mut(path) {
-                    atlas.wanted = epoch;
-                }
+        }
+        // Also while no mesh in view shows them, or no light is authored for the frame.
+        for path in lightmaps.kept.iter() {
+            if let Some(atlas) = self.lightmaps.atlases.get_mut(path) {
+                atlas.wanted = self.lightmaps.epoch;
             }
-            // Also while no mesh in view shows them.
-            for path in lightmaps.kept.iter() {
-                self.lightmaps
-                    .bind(device, queue, path, frame_images, load_atlas);
-            }
+        }
+        for path in lightmaps.kept.iter() {
+            self.lightmaps
+                .bind(device, queue, path, frame_images, load_atlas);
         }
         for frame in frames {
             if frame.vertices.is_empty() || frame.asset.indices.is_empty() {
@@ -2390,14 +2390,18 @@ mod tests {
             ..Default::default()
         };
         let mut loads = 0;
+        let mut frames = 0;
         let mut prepare = |meshes: &mut MeshRenderer, lightmaps: &FrameLightmaps| {
+            // Whether the frame has authored lights or not.
+            frames += 1;
+            let lit = frames < 10;
             let mut load = |_: &str| {
                 loads += 1;
                 crate::ibl::AtlasLoad::Ready(image.clone())
             };
             let images = BTreeMap::new();
             meshes
-                .prepare(&device, &queue, &[], lightmaps, true, &images, &mut load)
+                .prepare(&device, &queue, &[], lightmaps, lit, &images, &mut load)
                 .unwrap();
             meshes.lightmaps.atlases.len()
         };

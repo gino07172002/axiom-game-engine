@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// One mesh entity's lightmap: the atlases whose light is added up.
 #[derive(Clone, Debug, PartialEq)]
@@ -208,6 +208,50 @@ impl Weight {
     }
 }
 
+/// The texels of a world's atlases as its files were when it was built, for those that have a
+/// size. Not read again: switching a light does not wait for a disk, and a replay does not depend
+/// on when a file changes.
+#[derive(Default)]
+pub(crate) struct AtlasSizes {
+    paths: Vec<String>,
+    texels: OnceLock<BTreeMap<String, u64>>,
+}
+
+impl AtlasSizes {
+    /// Reads them on a thread of its own: a world is also built on the main thread.
+    fn read(paths: Vec<String>) -> Arc<Self> {
+        let sizes = Arc::new(Self {
+            paths,
+            texels: OnceLock::new(),
+        });
+        if !sizes.paths.is_empty() {
+            let reader = sizes.clone();
+            // Without a thread the first check reads them.
+            let _ = std::thread::Builder::new()
+                .name("axiom-atlas-sizes".into())
+                .spawn(move || {
+                    reader.texels();
+                });
+        }
+        sizes
+    }
+
+    /// Waits while they are being read.
+    fn texels(&self) -> &BTreeMap<String, u64> {
+        self.texels.get_or_init(|| {
+            let sizes = self.paths.iter();
+            let sizes = sizes.filter_map(|path| Some((path.clone(), atlas_texels(path)?)));
+            sizes.collect()
+        })
+    }
+
+    /// Whether the file at `path` is an atlas with another size now. Reads its header.
+    pub(crate) fn changed(&self, path: &str) -> bool {
+        self.paths.iter().any(|p| p == path)
+            && self.texels().get(path).copied() != atlas_texels(path)
+    }
+}
+
 /// The weights of the running world. Simulation state: they move with the fixed step.
 #[derive(Clone)]
 pub(crate) struct Weights {
@@ -215,10 +259,7 @@ pub(crate) struct Weights {
     uses: Arc<AtlasUses>,
     /// Atlases that are also a sky or the image of a probe.
     shared: Arc<BTreeSet<String>>,
-    /// The texels of the atlases when this world was built, for those that have a size. Not read
-    /// again: switching a light does not wait for a disk, and a replay does not depend on when a
-    /// file changes.
-    texels: Arc<BTreeMap<String, u64>>,
+    pub(crate) sizes: Arc<AtlasSizes>,
     frame: FrameLightmaps,
 }
 
@@ -239,10 +280,9 @@ impl Weights {
         );
         let ptrs = atlas_pointers(compiled);
         let (mut shared, mut kept) = (BTreeSet::new(), BTreeSet::new());
-        let mut texels = BTreeMap::new();
+        let mut sizes = vec![];
         if !lightmaps.weights.is_empty() {
-            let sizes = ptrs.keys();
-            texels.extend(sizes.filter_map(|path| Some((path.clone(), atlas_texels(path)?))));
+            sizes.extend(ptrs.keys().cloned());
             let keep = |name: &str| lightmaps.weights.get(name).is_some_and(|w| w.keep);
             kept.extend(uses.weighted(keep).into_iter().map(str::to_owned));
             let images = axiom_core::collect_world_env_paths_with_ptrs(&compiled.source);
@@ -253,7 +293,7 @@ impl Weights {
         let mut weights = Self {
             uses: Arc::new(uses),
             shared: Arc::new(shared),
-            texels: Arc::new(texels),
+            sizes: AtlasSizes::read(sizes),
             frame: FrameLightmaps {
                 ptrs: Arc::new(ptrs),
                 weights: Arc::new(now.collect()),
@@ -330,12 +370,8 @@ impl Weights {
         if needed.is_subset(before) {
             return Ok(());
         }
-        validate_needed_together(
-            needed
-                .iter()
-                .filter_map(|path| self.texels.get(*path))
-                .sum(),
-        )
+        let texels = self.sizes.texels();
+        validate_needed_together(needed.iter().filter_map(|path| texels.get(*path)).sum())
     }
 
     /// `args` checked against this world without changing anything: the index and the new value
