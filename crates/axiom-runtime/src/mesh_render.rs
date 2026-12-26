@@ -2159,6 +2159,7 @@ mod tests {
                     keep: bool| {
             atlases.epoch += 1;
             let weight = |value, keep| LightmapWeight {
+                name: 1,
                 value,
                 settled: value,
                 changes: 0,
@@ -2225,6 +2226,7 @@ mod tests {
         let switched_on = |settled, changes, load: fn() -> AtlasLoad| {
             let mut empty = LightmapAtlases::new(&device);
             let weights = [LightmapWeight {
+                name: 1,
                 value: 0.5,
                 settled,
                 changes,
@@ -2251,6 +2253,7 @@ mod tests {
         assert_eq!(switched_on(0.5, 1, || AtlasLoad::Failed), None);
         // One that is kept but cannot be read is not missed before it is switched on.
         let weights = [LightmapWeight {
+            name: 1,
             value: 0.0,
             settled: 0.0,
             changes: 0,

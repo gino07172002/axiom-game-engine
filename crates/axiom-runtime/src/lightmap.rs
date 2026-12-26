@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
 /// One mesh entity's lightmap: the atlases whose light is added up.
@@ -37,6 +38,8 @@ pub struct LightmapLayer {
 /// A weight in one frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightmapWeight {
+    /// A hash of its name: a probe tells one weight from another that took its place by it.
+    pub name: u64,
     pub value: f32,
     /// The value before the fade that is under way, else `value`, and how often it has changed:
     /// reflection probes are baked again once, when a fade is over.
@@ -63,6 +66,7 @@ pub struct FrameLightmaps {
 }
 
 const ALWAYS: LightmapWeight = LightmapWeight {
+    name: 0,
     value: 1.0,
     settled: 1.0,
     changes: 0,
@@ -275,7 +279,13 @@ impl Weights {
         let lightmaps = authored(&compiled.source)?;
         let components = compiled.entities.iter();
         let components = components.filter_map(|e| e.components.get(LIGHTMAP));
-        let now = lightmaps.weights.values().map(|w| LightmapWeight {
+        let name_hash = |name: &String| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            name.hash(&mut h);
+            h.finish()
+        };
+        let now = lightmaps.weights.iter().map(|(name, w)| LightmapWeight {
+            name: name_hash(name),
             value: w.value,
             settled: w.value,
             changes: 0,
@@ -492,21 +502,13 @@ impl Weights {
     }
 
     fn take_changes(&mut self, old: &Self) {
-        let gone = |w: &Weight| w.fade.is_some() && self.index(&w.name).is_none();
-        let cut_short = old.list.iter().any(gone);
         let now = Arc::make_mut(&mut self.frame.weights);
-        if cut_short {
-            // A probe may show the middle of that fade: whatever took its place is new to it.
-            for now in now.iter_mut() {
-                now.changes = now.changes.wrapping_add(1);
-            }
-        }
         for (weight, now) in self.list.iter_mut().zip(now) {
             let Some(i) = old.index(&weight.name) else {
                 continue;
             };
             let (from, was) = (&old.list[i], &old.frame.weights[i]);
-            now.changes = was.changes.wrapping_add(u32::from(cut_short));
+            now.changes = was.changes;
             if !from.changed {
                 continue;
             }
@@ -923,11 +925,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A probe that was baked in the middle of a fade does not hold for the weight that an edit
+    /// puts in its place, whatever its numbers are.
     #[test]
-    fn a_renamed_weight_is_new_to_the_probes() {
+    fn a_renamed_weight_is_another_one_to_the_probes() {
         let mut runtime = run(lab());
         set(&mut runtime, json!({"weights": {"lamp": 1}, "duration": 1})).unwrap();
-        steps(&mut runtime, 30);
+        steps(&mut runtime, 60);
+        let old = weight(&runtime, "lamp");
+        assert!(old.value > 0.4);
+        let signature = |runtime: &WorldRuntime| {
+            let frame = runtime.render_frame();
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for mesh in &frame.meshes {
+                crate::ibl::hash_mesh(mesh, &frame.lightmaps.weights, &mut h);
+            }
+            h.finish()
+        };
+        let before = signature(&runtime);
         let mut renamed = lab();
         for entity in &mut renamed.entities {
             let lightmap = entity.components.get_mut(LIGHTMAP).unwrap();
@@ -940,9 +955,11 @@ mod tests {
         weights["lamq"] = json!({"value": 0});
         runtime.reconcile(renamed, 2).unwrap();
         let new = weight(&runtime, "lamq");
-        assert_eq!((new.value, new.settled), (0.0, 0.0));
-        assert!(new.changes > 0);
-        assert!(weight(&runtime, "day").changes > 0);
+        assert_eq!(new.value, 0.0);
+        assert_eq!((new.settled, new.changes), (old.settled, old.changes));
+        assert_ne!(signature(&runtime), before);
+        // What was not renamed is as the world started it.
+        assert_eq!(weight(&runtime, "day").changes, 0);
     }
 
     /// Its file may be another one now: an old upload does not count when it is switched on.

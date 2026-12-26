@@ -1325,11 +1325,11 @@ fn hash_mesh_lightmap(
         layer.intensity.to_bits().hash(h);
         let amount = layer.amount(weights);
         // Which one, too: a capture made in the middle of its fade does not hold for another.
-        (layer.weight, amount.settled.to_bits(), amount.changes).hash(h);
+        (amount.name, amount.settled.to_bits(), amount.changes).hash(h);
     }
     let ambient = lm.ambient.and_then(|i| weights.get(i));
-    lm.ambient.hash(h);
-    ambient.map(|w| (w.settled.to_bits(), w.changes)).hash(h);
+    let ambient = ambient.map(|w| (w.name, w.settled.to_bits(), w.changes));
+    ambient.hash(h);
 }
 
 pub(crate) fn hash_scene_light(l: &crate::presentation::SceneLight, h: &mut impl Hasher) {
@@ -3915,7 +3915,8 @@ mod tests {
     #[test]
     fn scene_signature_covers_mesh_lightmaps() {
         // Two weights that look the same.
-        let off = crate::lightmap::LightmapWeight {
+        let off = |name| crate::lightmap::LightmapWeight {
+            name,
             value: 0.0,
             settled: 0.0,
             changes: 0,
@@ -3923,7 +3924,7 @@ mod tests {
         };
         let sig = |lm: Option<&crate::lightmap::MeshLightmap>| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            hash_mesh_lightmap(lm, &[off, off], &mut h);
+            hash_mesh_lightmap(lm, &[off(1), off(2)], &mut h);
             h.finish()
         };
         let base = crate::lightmap::MeshLightmap {
