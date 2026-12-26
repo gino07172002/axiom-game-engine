@@ -24,8 +24,8 @@ use std::{
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often `watch` stats the model files.
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
-/// Model files watched / hashed per reload.
-const MAX_FILES: usize = 128;
+/// Model and image files watched / hashed per reload.
+const MAX_FILES: usize = 128 + axiom_core::lightmap::MAX_LIGHTMAPS;
 
 /// What a finished job hands to the main thread.
 pub(crate) struct Built {
@@ -163,8 +163,8 @@ pub(crate) struct Reload {
     pub reloads: u64,
 }
 
-/// Model sources of the running world (asset ID -> source), covering both `animation.library`
-/// and `render.mesh_library`, at most [`MAX_FILES`].
+/// Sources of the running world (asset ID -> source): `animation.library`,
+/// `render.mesh_library` and the images of the environment and the lightmaps, at most [`MAX_FILES`].
 fn sources(runtime: &WorldRuntime) -> Result<BTreeMap<String, Source>> {
     let mut out = BTreeMap::new();
     if let Some(assets) = runtime
@@ -215,7 +215,7 @@ fn sources(runtime: &WorldRuntime) -> Result<BTreeMap<String, Source>> {
     }
     anyhow::ensure!(
         out.len() <= MAX_FILES,
-        "reload watches at most {MAX_FILES} model files"
+        "reload watches at most {MAX_FILES} model and image files"
     );
     Ok(out)
 }

@@ -263,7 +263,7 @@ pub fn topic() -> Value {
             "light that changes (lamps, time of day): bake every light group into its own atlas, declare weights, e.g. weights: {\"lamp\": {\"value\": 0, \"keep\": true}}, add the atlases as layers: render.lightmap/layers [{\"map\":\"room_lamp\",\"weight\":\"lamp\"}], and switch with the action render.lightmap_weights {\"weights\":{\"lamp\":1},\"duration\":0.5}. ambient: \"day\" keeps that share of the ambient light, to fade between unbaked and baked light",
             "add ENTITY render.lightmap (default: the alphabetically first map, scale_offset [1,1,0,0], intensity 1) on a render.static_mesh (glTF with TEXCOORD_1) or render.geometry (procedural, e.g. create empty id=X + add X render.geometry; UV1 = its surface unwrap). With no map declared, add reports no_default and naming one reports unknown_lightmap: declare it in the package first",
             "objects sharing one atlas: if their UV map 2 was already laid out in atlas space at bake time keep scale_offset [1,1,0,0]; if each object was baked 0..1 and composited into a rect afterwards, scale_offset = [scale_u, scale_v, offset_u, offset_v] of that rect, glTF UV (v down, origin top-left). From Unity lightmapScaleOffset (v up): keep scale and offset_u, offset_v = 1 - scale_v - unity_offset_v",
-            "verify: play --smoke-frames N --screenshot PNG prints the observation (lightmaps.bound_entities / unused); a live host (play --port P) answers --connect 127.0.0.1:P observe. The strict screenshot refuses the frame (render_lightmap_not_ready, no PNG) when a declared atlas is unreadable, or when an atlas an entity samples is over budget; entities that skip sampling (unused reasons, e.g. missing_uv1) still render with ambient"
+            "verify: play --smoke-frames N --screenshot PNG prints the observation (lightmaps.bound_entities / unused); a live host (play --port P) answers --connect 127.0.0.1:P observe. The strict screenshot refuses the frame (render_lightmap_not_ready, no PNG) when a declared atlas is unreadable (not one that only layers with a weight of 0 show), or when an atlas an entity samples is over budget; entities that skip sampling (unused reasons, e.g. missing_uv1) still render with ambient"
         ],
         "semantics": "the atlas replaces the ambient / IBL diffuse light of the built-in lit shader; direct, local, specular and emissive light stay dynamic; intensity 0 = no indirect light (remove the component to get the ambient back)",
         "observe": "metrics.lightmaps {atlases, texels, gpu_bytes, budget_texels, bound_entities, unused: {reason: {entities, example, map, error?}}}",
@@ -553,7 +553,7 @@ fn needed_at_start(world: &crate::World) -> BTreeSet<String> {
     let on = |name: &str| {
         let weight = weights.and_then(|w| w.get(name));
         weight.is_some_and(|w| {
-            w.get("value").and_then(Value::as_f64) != Some(0.0)
+            w.get("value").and_then(Value::as_f64).map(|v| v as f32) != Some(0.0)
                 || w.get("keep").and_then(Value::as_bool) == Some(true)
         })
     };
@@ -1198,6 +1198,9 @@ mod tests {
         let lamp = json!({"map": "a", "layers": [{"map": "c", "weight": "lamp"}]});
         let off = layered(json!({"value": 0}), std::slice::from_ref(&lamp));
         validate_written_budget(&off, None).unwrap();
+        // Nor one with a weight that is 0 for the runtime.
+        let tiny = layered(json!({"value": 1e-50}), std::slice::from_ref(&lamp));
+        validate_written_budget(&tiny, None).unwrap();
         for weight in [json!({}), json!({"value": 0, "keep": true})] {
             budget_error(&layered(weight, std::slice::from_ref(&lamp)));
         }
