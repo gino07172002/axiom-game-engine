@@ -3225,6 +3225,9 @@ impl App {
                 self.runtime.restore_player_settings(settings);
             }
             self.settings_written = self.runtime.player_settings().1;
+            // Its count may be the one that was applied last, of the world before.
+            self.settings_applied = u64::MAX;
+            self.display_applied = u64::MAX;
         }
         let (settings, rev) = self.runtime.player_settings();
         let settings = *settings;
@@ -3287,6 +3290,17 @@ impl App {
     /// The player's file comes before what commands and steps of a new world change.
     fn read_settings_of_a_new_world(&mut self) {
         if self.runtime.state.compiled.source.id != self.settings_world {
+            self.sync_player_settings();
+        }
+    }
+
+    /// The settings of the runtime that Play or Stop puts aside go to `next`; of another world,
+    /// what still waits goes to the file of that world.
+    fn hand_over_settings(&mut self, next: &mut WorldRuntime) {
+        if next.state.compiled.source.id == self.runtime.state.compiled.source.id {
+            self.runtime.carry_player_settings(next);
+        } else {
+            self.runtime.apply_queued_settings();
             self.sync_player_settings();
         }
     }
@@ -4457,8 +4471,7 @@ impl App {
                 "apply or reload the inspector draft before playing"
             );
             let mut preview = self.prepare_runtime(world, rev)?;
-            self.runtime.apply_queued_settings();
-            self.runtime.carry_player_settings(&mut preview);
+            self.hand_over_settings(&mut preview);
             self.edit_runtime = Some(std::mem::replace(&mut self.runtime, preview));
         } else {
             let mut edit = self
@@ -4478,9 +4491,10 @@ impl App {
                     }
                 }
             }
-            self.runtime.carry_player_settings(&mut edit);
+            self.hand_over_settings(&mut edit);
             self.runtime = edit;
         }
+        self.read_settings_of_a_new_world();
         self.set_game_input(false);
         // Until the next frame lays the HUDs out again, nothing is where it was.
         self.hud_place = None;
@@ -4756,6 +4770,8 @@ impl App {
             self.tapped.clear();
             self.mouse_tapped = false;
         }
+        // The picture of this frame has what its steps and commands asked for.
+        self.sync_player_settings();
         self.refresh_live_inspect();
         if let Some(editor) = &mut self.editor {
             // Background jobs deliver results here; never waited for on this thread.
@@ -5968,6 +5984,46 @@ mod tests {
         // What the editor's world asked for before Play is done, not still waiting.
         app.runtime.apply_queued_settings();
         assert_eq!(app.runtime.player_settings(), (&settings, 3));
+    }
+
+    /// Two worlds have the same count of changes and other settings.
+    #[test]
+    fn another_world_brings_its_own_settings() {
+        let world = |id: &str, music: f64| {
+            let mut world = World::empty(id);
+            let defaults = json!({"defaults":{"audio.music":music}});
+            world.resources.insert("game.settings".into(), defaults);
+            world
+        };
+        let mut app = editor_app_with(world("a", 0.3));
+        app.options.smoke_frames = Some(1);
+        app.sync_player_settings();
+        assert_eq!(app.audio.buses().0, 0.3);
+        app.runtime = app.prepare_runtime(world("b", 0.8), 2).unwrap();
+        app.read_settings_of_a_new_world();
+        assert_eq!(app.audio.buses(), (0.8, 1.0));
+        // What still waits belongs to the world that asked.
+        let state = &mut app.runtime.state;
+        state.queue_setting("audio.sfx", json!(0.5)).unwrap();
+        let mut next = app.prepare_runtime(world("c", 0.6), 3).unwrap();
+        app.hand_over_settings(&mut next);
+        assert_eq!(app.settings_written, 1);
+        assert_eq!(app.audio.buses(), (0.8, 0.5));
+        assert_eq!(next.player_settings().0.sfx, 1.0);
+    }
+
+    /// The preset that a plugin asks for at the start does not come back with a load or reload.
+    #[test]
+    fn a_rebuilt_world_does_not_ask_again() {
+        let mut app = editor_app_with(World::empty("settings"));
+        let mut next = app.prepare_runtime(World::empty("settings"), 2).unwrap();
+        for (runtime, music) in [(&mut app.runtime, 0.2), (&mut next, 0.7)] {
+            let state = &mut runtime.state;
+            state.queue_setting("audio.music", json!(music)).unwrap();
+        }
+        app.runtime.carry_player_settings(&mut next);
+        next.apply_queued_settings();
+        assert_eq!(next.player_settings().0.music, 0.2);
     }
 
     /// A game writes what changed to the player's file; a headless run only reads the file.

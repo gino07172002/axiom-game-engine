@@ -353,23 +353,22 @@ fn queue_setting_changes_the_players_settings_at_the_end_of_the_step() {
     assert_eq!(reply["settings"]["audio.music"], 0.5);
     assert_eq!(r.player_settings().0.sfx, 0.6);
     // One that waits outlives a reload and is no reason to refuse a save.
+    let mut world = World::empty("settings");
+    world.capabilities.insert("save".into(), 1);
+    let start = || WorldRuntime::new(world.clone(), 1, axiom_official::installed_registry());
+    let mut r = start().unwrap();
     set(&mut r, "audio.music", json!(0.2)).unwrap();
     let saved = r.checkpoint().unwrap();
-    r.reconcile(world(), 2).unwrap();
+    r.reconcile(world.clone(), 2).unwrap();
     assert_eq!(r.player_settings().0.music, 0.2);
     set(&mut r, "audio.music", json!(0.4)).unwrap();
-    let mut other = lab();
+    let mut other = start().unwrap();
     other.restore_checkpoint(&saved).unwrap();
     assert_eq!(other.player_settings().0.music, 1.0);
     r.restore_checkpoint(&saved).unwrap();
     assert_eq!(r.player_settings().0.music, 0.4);
-    // Another world has settings of its own; the host sees that they changed.
-    let changed = r.player_settings().1;
-    let mut elsewhere = world();
-    elsewhere.id = "elsewhere".into();
-    r.reconcile(elsewhere, 3).unwrap();
-    assert_eq!(r.player_settings().0.music, 1.0);
-    assert!(r.player_settings().1 > changed);
+    r.reconcile(World::empty("elsewhere"), 3).unwrap();
+    assert_eq!(r.player_settings().0.music, 1.0, "of another world");
 }
 
 #[test]

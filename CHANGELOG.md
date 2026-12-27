@@ -55,7 +55,7 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - **破壞性**(只影響在 `extract` 改光照貼圖或自己組渲染的程式):`MeshLightmap` 的 `map`、`path`、`scale_offset`、`intensity` 移到 `layers` 的每一層;`RenderFrame::lightmap_ptrs` 改成 `RenderFrame::lightmaps`;`MeshRenderer::prepare` 多了 `lightmaps`。
 - **新增**:`RuntimeState::queue_setting(key, value)`:外掛更改玩家設定(畫質預設、選項選單),鍵與範圍和 `setting` 指令相同,在步末或頂層指令結束時套用,遊戲視窗與編輯器會存檔。見 `docs/user-guide.zh-TW.md`。
 - 效能:像素只計算自己那一格空間的局部光,面光源只算正面(`docs/lighting.zh-TW.md` 的「燈光方格」)。畫面不變。
-- **破壞性**(只影響直接讀這兩項的 Rust 程式):`Gameplay::settings` 與 `Gameplay::slider_value` 不再公開;玩家設定因人而異,系統讀了會讓重播結果不同。
+- **破壞性**(只影響直接使用這三項的 Rust 程式):`Gameplay::settings`、`Gameplay::slider_value` 與 `content_hud::snapshot` 不再公開;玩家設定因人而異,系統讀了會讓重播結果不同。
 - 修正:編輯器開始試玩時會用預設值蓋掉玩家存好的設定。headless 執行(`--smoke-frames` 等)不再改寫玩家的設定檔。
 - 效能:影子圖裡,同一個模型、同一組材質與貼花的實體一次畫完,相鄰的部件也合併。`observe` 的 `draw.shadow_calls` 因此變少;`triangles` 不變。
 

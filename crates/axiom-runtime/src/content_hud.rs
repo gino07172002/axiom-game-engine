@@ -47,7 +47,7 @@ fn scalar(v: &axiom_core::gameplay::Scalar) -> adapter::Scalar {
 
 /// The gameplay state the document shows. Texts the engine resolves itself (speaker, line,
 /// choices, prompt) are given resolved, so they read exactly as the egui HUD shows them.
-pub fn snapshot(g: &Gameplay, doc: &adapter::UiDocument) -> adapter::UiRuntimeSnapshot {
+pub(crate) fn snapshot(g: &Gameplay, doc: &adapter::UiDocument) -> adapter::UiRuntimeSnapshot {
     let c = &g.compiled;
     let node = g.node.map(|n| &c.nodes[n]);
     adapter::UiRuntimeSnapshot {

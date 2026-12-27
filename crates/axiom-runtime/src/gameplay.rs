@@ -143,7 +143,7 @@ pub struct Gameplay {
     pub pages: Vec<String>,
     fade: Option<FadeProgress>,
     /// A copy of the player's settings (kept by `WorldRuntime`), for setting sliders. Systems
-    /// cannot read them: replays would differ from player to player.
+    /// must not depend on them: replays would differ from player to player.
     pub(crate) settings: axiom_core::settings::PlayerSettings,
 }
 struct Budget(usize);

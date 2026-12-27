@@ -517,8 +517,9 @@ impl RuntimeState {
     }
     /// Changes a setting of the player (`axiom_core::settings`) at the end of the step or top-level
     /// command, as the `setting` command does; of several values for one key the last counts.
-    /// Settings are not simulation state: they are not in checkpoints, and a system cannot read
-    /// them.
+    /// Settings are not simulation state: they are not in checkpoints, and no simulation may
+    /// depend on them. What a system asks for while its world is rebuilt (load, content reload,
+    /// editor Play) is dropped: the settings of the player are in effect already.
     pub fn queue_setting(&mut self, key: &str, value: Value) -> Result<()> {
         // Work queued on a poisoned state would never run.
         ensure!(
@@ -2639,13 +2640,10 @@ impl WorldRuntime {
     }
 
     /// Gives `next` (a rebuilt runtime: checkpoint load, content reload, editor Play) this
-    /// runtime's player settings, with those still queued here. Another world keeps its own.
+    /// runtime's player settings, with those still queued here, in place of what `next` asked
+    /// for while it started. Both are of the same world.
     pub(crate) fn carry_player_settings(&self, next: &mut WorldRuntime) {
-        if next.state.compiled.source.id != self.state.compiled.source.id {
-            // The host compares the count to see a change.
-            next.player_rev = self.player_rev + 1;
-            return;
-        }
+        next.state.queued_settings.clear();
         next.player = self.player;
         next.player_rev = self.player_rev;
         if let Some(g) = &mut next.state.gameplay {
@@ -3488,9 +3486,10 @@ impl WorldRuntime {
             if next.state.scene_active_override.is_some() {
                 next.state.sync_scenes();
             }
-            self.carry_player_settings(next);
+            // The player's settings stay across content reloads of the same world.
             if next.state.compiled.source.id == self.state.compiled.source.id {
                 next.world_instance_id = self.world_instance_id;
+                self.carry_player_settings(next);
                 // Plays queued but not applied yet survive the edit while their player and
                 // clip do; a play the new runtime queued while starting is newer and wins.
                 // Systems that drop their own cues on a reload remove them in `transfer`.
