@@ -6024,12 +6024,6 @@ mod tests {
         };
         for (i, sp) in frame.probes.iter_mut().enumerate() {
             sp.probe.priority = i32::from(i % 40 == 3);
-            if i % 7 < 3 {
-                sp.probe.source = ReflectionProbeSource::Equirectangular {
-                    path: format!("missing{i}.hdr"),
-                    rotation_degrees: 0.0,
-                };
-            }
         }
         let failed: BTreeMap<String, String> = (0..120)
             .map(|i| (format!("missing{i}.hdr"), String::new()))
@@ -6038,7 +6032,16 @@ mod tests {
         let none = BTreeMap::new();
         // Two cameras go from end to end towards each other. The renderer sees each a little
         // before or behind where the extraction saw it, and holds on to what it used.
+        // At last many probes are pictures that cannot be read.
         for (moved, missing) in [(0.0, false), (3.9, false), (-3.9, false), (-3.9, true)] {
+            for (i, sp) in frame.probes.iter_mut().enumerate() {
+                if missing && i % 7 < 3 {
+                    sp.probe.source = ReflectionProbeSource::Equirectangular {
+                        path: format!("missing{i}.hdr"),
+                        rotation_degrees: 0.0,
+                    };
+                }
+            }
             let failed = if missing { &failed } else { &none };
             let mut owners = LayerOwners::default();
             for step in 0..600 {

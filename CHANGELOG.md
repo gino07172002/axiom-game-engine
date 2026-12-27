@@ -78,6 +78,12 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 行為:光照貼圖在 GPU 上改用 RGB9E5,記憶體減半;同時需要的圖上限從 8M 提高到 16M 像素(`MAX_LIGHTMAP_TEXELS`),仍是 64 MiB。見 `docs/lightmaps.zh-TW.md`。
 - **新增**:玩家設定 `quality.compress_textures`(預設 true)。**破壞性**(只影響用欄位建立 `PlayerSettings` 的程式):多了 `compress_textures`。
 - **新增**:crate `axiom-texture`(BC7 / BC5 編碼器,沒有依賴)。直接讀 `mesh.wgsl` 的 `normal_map` 的著色器要自己處理藍色為 0 的壓縮法線。
+- **新增**:`interact.target` 的 `aim`:目標要在互動者的畫面正中央,而且中間沒有東西擋住,才能互動。每個世界的互動目標上限從 256 個提高到 1,024 個。**破壞性**(只影響用欄位建立 `InteractTarget` 的程式):多了 `aim`。見 `docs/interaction.zh-TW.md`「準心」。
+- **新增**:`render.static_mesh` 的 `cast_shadow` 可以寫 `"only"`:只投影、自己不出現在畫面。**破壞性**(只影響用欄位建立的程式):`StaticMesh::cast_shadow` 從 `bool` 改成 `CastShadow`,`MeshFrame` 多了 `shown`,填 `true` 就是原本的行為。
+- **新增**:`snapshot` 與 `play` 的 `--no-chrome`(`RunOptions::hide_chrome`、`UiState::no_chrome`):不畫開發工具列與暫停提示。
+- 修正:`snapshot --width --height` 在系統縮放大於 100% 時可能拍出別的大小。現在就是指定的大小,系統給不了時會失敗並說明。
+- **新增**:`gpu_timing` 的 `clock`:量測期間 GPU 的時脈範圍、降頻原因,以及是否穩定(NVIDIA)。
+- 修正:型別化 schema 把某些巢狀欄位(例如 `camera.follow` 的 `collision`)寫成字串或整數,現在是物件。
 
 ## 未發行(引擎／玩法解耦 M6)
 

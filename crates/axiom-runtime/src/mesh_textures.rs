@@ -649,9 +649,10 @@ pub(crate) mod tests {
         let mut modes = std::collections::BTreeSet::new();
         for (usage, format, step) in [
             (Use::Linear, axiom_texture::Format::Bc7, 0.5 / 255.0),
-            // Rounded to 8 bits here, and GPUs weigh the ends of BC5 with few bits. A wrong step
-            // would be off by a seventh of the block's range.
-            (Use::Normal, axiom_texture::Format::Bc5, 1.5 / 255.0),
+            // Rounded to 8 bits here, and GPUs weigh the ends of BC5 with few bits: a GeForce
+            // MX150 is off by up to 0.6 % of the block's range. A wrong step would be off by a
+            // seventh of it.
+            (Use::Normal, axiom_texture::Format::Bc5, 2.5 / 255.0),
         ] {
             let mut blocks = vec![];
             // Some of these are refused as pictures; the blocks are fine.
