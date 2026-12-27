@@ -855,8 +855,8 @@ mod tests {
             json!({ "path": path })
         };
         let png = |name| write(name, 2048);
-        // Two of the three fit.
-        let maps = json!({"sky": png("s.png"), "lamp": png("l.png"), "hall": png("h.png")});
+        // The sky and one of the other two fit, with a little room to spare.
+        let maps = json!({"sky": write("s.png", 1024), "lamp": png("l.png"), "hall": png("h.png")});
         let weights = json!({"day": {}, "lamp": {"value": 0}, "hall": {"value": 0}});
         let mut runtime = run(world(maps, weights));
         set(&mut runtime, json!({"weights": {"lamp": 1}})).unwrap();
