@@ -1785,8 +1785,8 @@ impl RuntimeRegistry {
             "render.bake_probes",
             "render",
             serde_json::json!({
-                "probe": "optional ID of an entity with render.reflection_probe: only this one is captured again (from the picture in memory if its source is a picture)",
-                "effect": "without probe: every reflection probe and the picture sky are captured again on the next rendered frame, and their pictures are read again"
+                "probe": "optional ID of an entity with render.reflection_probe: only this one is captured again (a picture is not checked for changes on disk)",
+                "effect": "without probe: every reflection probe and the picture sky are captured again, two in a frame while the game runs, and their pictures are read again; one that is not in use when it comes into use"
             }),
             |v| named_probe(v).map(drop),
         );

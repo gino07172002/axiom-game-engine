@@ -8,10 +8,10 @@ fn axiom_scene_behind(uv: vec2<f32>) -> AxiomBehind {
     let at = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
     let size = vec2<f32>(textureDimensions(axiom_behind_color));
     if size.x * size.y < 1.5 { return axiom_nothing_behind(at); }
-    // Not the pixels of another camera beside this one.
+    // Not the pixels of another camera beside this one: those whose centre is in its viewport.
     let from = g.sky_viewport.xy;
-    let low = floor(from) + 0.5;
-    let high = max(from + g.sky_viewport.zw - 0.5, low);
+    let low = ceil(from - 0.5) + 0.5;
+    let high = max(ceil(from + g.sky_viewport.zw - 0.5) - 0.5, low);
     let pixel = clamp(from + at * g.sky_viewport.zw, low, high);
     let depth = textureLoad(axiom_behind_depth, vec2<i32>(pixel), 0);
     let place = axiom_place_on_screen(at, depth);

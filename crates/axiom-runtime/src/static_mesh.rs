@@ -407,6 +407,10 @@ impl RuntimeSystem for StaticMeshSystem {
         let view_frustums: Vec<[Vec4; 6]> = frame.views.iter().map(widest_frustum).collect();
         let sun_map = crate::lighting::sun_map_for_culling(frame);
         let casting = crate::probe_reach::Casting::of_meshes(frame);
+        let extent = frame.settings.shadow_extent;
+        let reaches: Vec<_> = (frame.probes.iter())
+            .filter_map(|sp| crate::probe_reach::Reach::of(sp, extent))
+            .collect();
         for entry in &self.entries {
             if !state.compiled.enabled[entry.slot] {
                 continue;
@@ -421,10 +425,8 @@ impl RuntimeSystem for StaticMeshSystem {
                     .iter()
                     .any(|planes| aabb_in_frustum(planes, wmin, wmax));
                 let in_shadow = entry.cast_shadow && casting.maps(sun_map, (wmin, wmax));
-                let in_probe = frame.probes.iter().any(|sp| {
-                    crate::probe_reach::Reach::of(sp, frame.settings.shadow_extent)
-                        .is_some_and(|reach| reach.needs((wmin, wmax), entry.cast_shadow, &casting))
-                });
+                let in_probe = (reaches.iter())
+                    .any(|reach| reach.needs((wmin, wmax), entry.cast_shadow, &casting));
                 if !in_view && !in_shadow && !in_probe {
                     continue;
                 }

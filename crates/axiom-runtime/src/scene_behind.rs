@@ -200,7 +200,7 @@ mod tests {
 
     /// Draws a pane of glass at z = -2 over a picture that is red on the left and blue on the
     /// right, whose depth is that of z = -10. `rect`: the viewport. The pixels, linear.
-    fn draw(hook: &str, rect: [u32; 4], copied: bool) -> Option<Vec<[f32; 4]>> {
+    fn draw(hook: &str, rect: [f32; 4], copied: bool) -> Option<Vec<[f32; 4]>> {
         let (device, queue) = device()?;
         let target = |usage| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -244,8 +244,10 @@ mod tests {
         );
         let depth = crate::render::depth_view(&device, SIDE, SIDE, "test depth", true);
 
+        // As the renderer does: whole pixels from the one the viewport starts in.
         let [x, y, w, h] = rect;
-        let globals = globals(rect.map(|v| v as f32));
+        let scissor = [x, y, x + w - x.floor(), y + h - y.floor()].map(|v| v.floor() as u32);
+        let globals = globals(rect);
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::bytes_of(&globals),
@@ -309,7 +311,7 @@ mod tests {
             occlusion_query_set: None,
         });
         if copied {
-            behind.copy(&mut encoder, &picture, rect);
+            behind.copy(&mut encoder, &picture, scissor);
         }
         {
             let view = picture.create_view(&Default::default());
@@ -331,8 +333,9 @@ mod tests {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
-            pass.set_scissor_rect(x, y, w, h);
+            pass.set_viewport(x, y, w, h, 0.0, 1.0);
+            let [sx, sy, sw, sh] = scissor;
+            pass.set_scissor_rect(sx, sy, sw, sh);
             pass.set_bind_group(0, &bind, &[0]);
             pass.set_vertex_buffer(0, vertices.slice(..));
             pass.set_vertex_buffer(1, instances.slice(..));
@@ -387,7 +390,7 @@ mod tests {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.02)
     }
 
-    const WHOLE: [u32; 4] = [0, 0, SIDE, SIDE];
+    const WHOLE: [f32; 4] = [0.0, 0.0, SIDE as f32, SIDE as f32];
 
     #[test]
     fn a_pane_shows_the_picture_behind_it_where_it_asks() {
@@ -434,13 +437,18 @@ mod tests {
     #[test]
     fn it_ends_at_the_viewport() {
         let hook = "fn surface(s: SurfaceInput) -> vec4<f32> { let b = axiom_scene_behind(axiom_screen_uv(s.world_position) - vec2<f32>(0.6, 0.0)); return vec4<f32>(b.color, 1.0); }";
-        let Some(pixels) = draw(hook, [SIDE / 2, 0, SIDE / 2, SIDE], true) else {
-            return;
-        };
-        for x in [32, 40, 50, 63] {
-            assert!(near(at(&pixels, x, 30), [0.0, 0.0, 1.0]), "{x}");
+        let side = SIDE as f32;
+        // The second one starts inside a pixel that the camera on the left draws.
+        for from in [32.0, 31.75] {
+            let Some(pixels) = draw(hook, [from, 0.0, side - from, side], true) else {
+                return;
+            };
+            for x in [32, 40, 50, 63] {
+                let seen = at(&pixels, x, 30);
+                assert!(near(seen, [0.0, 0.0, 1.0]), "{from} {x}: {seen:?}");
+            }
+            assert!(near(at(&pixels, 31, 30), [1.0, 0.0, 0.0]));
         }
-        assert!(near(at(&pixels, 31, 30), [1.0, 0.0, 0.0]));
     }
 
     #[test]

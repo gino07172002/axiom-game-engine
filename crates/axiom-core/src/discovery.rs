@@ -157,7 +157,7 @@ pub fn unity_mapping() -> Value {
             {
                 "unity": "Reflection Probe / HDRI Skybox / Image-Based Lighting (IBL)",
                 "axiom": "render.reflection_probe component + Sky::Equirectangular (render.environment.sky mode: 'equirectangular') + render.bake_probes action",
-                "notes": "Up to 256 probes per world, the 8 nearest to the cameras in use at once (box-projected parallax correction, smooth blend_distance falloff, priority sorting, split-sum GGX specular prefilter + diffuse irradiance) sourced from live 6-face HDR scene capture ('scene'), '.hdr'/'.png' equirectangular maps ('equirectangular'), or analytic trilight ('gradient'). Equirectangular HDRI skies also provide automatic global IBL."
+                "notes": "Up to 256 probes per world, 8 in use at once: by priority, then the nearest to the cameras (box-projected parallax correction, smooth blend_distance falloff, priority sorting, split-sum GGX specular prefilter + diffuse irradiance) sourced from live 6-face HDR scene capture ('scene'), '.hdr'/'.png' equirectangular maps ('equirectangular'), or analytic trilight ('gradient'). Equirectangular HDRI skies also provide automatic global IBL."
             },
             {
                 "unity": "Screen Space Ambient Occlusion (URP SSAO Renderer Feature)",

@@ -1116,20 +1116,19 @@ impl Renderer {
         if has_ibl_sources || has_lightmaps {
             self.ibl.poll_images(snapshot.probe_bake_epoch);
         }
-        let eyes: Vec<Vec3> = if has_ibl_sources {
-            snapshot.views.iter().map(|v| v.eye).collect()
-        } else {
-            vec![]
-        };
         let ibl_plan = if has_ibl_sources {
-            Some(crate::ibl::IblPlan::build_with_atlases(
+            let mut eyes: Vec<Vec3> = snapshot.views.iter().map(|v| v.eye).collect();
+            if eyes.is_empty() {
+                eyes.push(PREVIEW_EYE);
+            }
+            Some(crate::ibl::IblPlan::choose(
                 snapshot,
                 crate::ibl::frame_world_signature_with_shadow(snapshot, self.shadow_texels),
                 self.ibl.failed_paths(),
                 crate::ibl::ProbeChoice {
                     eyes: &eyes,
                     owners: Some(self.ibl.layer_owners()),
-                    sticky: !strict,
+                    strict,
                 },
                 // The atlases of the previous `prepare`: a probe captured while an atlas
                 // was loading re-bakes on the next frame. A strict capture uses the atlases it
@@ -1258,7 +1257,7 @@ impl Renderer {
         }
         let fallback = vec![RenderView {
             id: "engine.preview".into(),
-            eye: Vec3::new(0.0, 3.0, 8.0),
+            eye: PREVIEW_EYE,
             forward: Vec3::new(0.0, -0.15, -1.0).normalize(),
             up: Vec3::Y,
             camera: axiom_core::Camera::perspective(),
@@ -1486,7 +1485,6 @@ impl Renderer {
                         plan,
                         &prepared,
                         scene_capture_ready,
-                        &eyes,
                         Some(&strict_images),
                     ) {
                         return Err(axiom_core::Diagnostic::error(
@@ -2770,6 +2768,9 @@ impl Renderer {
         self.local_lights
     }
 }
+
+/// Where `engine.preview` is, the camera of a world without one.
+const PREVIEW_EYE: Vec3 = Vec3::new(0.0, 3.0, 8.0);
 
 /// The defaults, and room for custom surfaces that read lightmaps and the picture behind them
 /// where the GPU has it.

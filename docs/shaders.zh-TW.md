@@ -100,7 +100,7 @@ fn surface(s: SurfaceInput) -> vec4<f32> {
 
 | `AxiomBehind` 欄位 | WGSL 型別 | 單位與範圍 |
 |---|---|---|
-| `color` | `vec3<f32>` | 已經完成的顏色：霧與色調曲線都算過了，不要再經過 `axiom_finish`。 |
+| `color` | `vec3<f32>` | 已經算好光與霧的顏色，不要再經過 `axiom_finish`。有 HDR 後製時色調曲線最後才套用，所以值可以大於 1。 |
 | `position` | `vec3<f32>` | 那個像素上不透明表面的世界位置（公尺）；天空在攝影機的 `far`。 |
 | `distance` | `f32` | 從攝影機到 `position` 的距離（公尺）。 |
 
@@ -162,9 +162,9 @@ fn surface(s: SurfaceInput) -> vec4<f32> {
 ```
 
 - 看得到的是所有不透明的東西與天空（含 SSAO）。半透明的表面彼此看不到，粒子、除錯線與後製也不在裡面。
-- 畫面每台攝影機每幀複製一次，而且只在鏡頭裡有這種表面時才複製；世界裡沒有這種材質時不佔記憶體。`observe` 的 `shader_gpu.scene_behind_bytes` 是它佔的位元組數。
+- 畫面每台攝影機每幀複製一次，而且只在有這種表面要畫時才複製（方塊組成的不看是否在鏡頭裡，一律算要畫）；世界裡沒有這種材質時不佔記憶體。`observe` 的 `shader_gpu.scene_behind_bytes` 是它佔的位元組數。
 - 反射探針拍攝時沒有背後的畫面，讀到的是那個方向的 `axiom_environment`，`position` 在 `far`。
-- 這兩個函式要多用綁定組與貼圖槽。顯示卡放不下時 `shader_gpu.last.scene_inputs` 是 `false`：材質照樣能用，光照貼圖當作沒有，背後的畫面用周圍的光代替。視窗不能讀回時，沒有 HDR、FXAA 或縮放的畫面也一樣用周圍的光。
+- 這兩個函式要多用綁定組與貼圖槽。顯示卡放不下時 `shader_gpu.last.scene_inputs` 是 `false`：材質照樣能用，光照貼圖當作沒有，背後的畫面用周圍的光代替。視窗不能讀回、又沒有 HDR、FXAA、`render.postfx` 或縮放時，也一樣用周圍的光。
 
 ### 材質參數
 
@@ -212,8 +212,8 @@ $request | ConvertTo-Json -Depth 12 -Compress | & $axiom @connection rpc
 
 - 沒寫到的參數保持目前的值；`null` 回到編寫的值；`"clear": true` 讓沒列出的材質全部回到編寫的值。
 - 值要在宣告的範圍內；材質或參數不存在時整筆拒絕，什麼都不改。`alpha`、貼圖與 shader 本身不能這樣改。
-- 存進 checkpoint，熱更新後仍保留（被刪掉的材質或參數除外）。`observe` 的 `material_values` 列出目前改了什麼。
-- 看得到這個材質的 `on_change` 反射探針會重拍，所以不要每幀改探針附近的材質。
+- 存進 checkpoint，熱更新後仍保留（材質或參數被刪掉，或值不在新的範圍內時，回到編寫的值）。`observe` 的 `material_values` 列出目前改了什麼。
+- 看得到這個材質的 `on_change` 反射探針會重拍，所以不要每幀改探針附近的材質；shader 有 `vertex_offset` 的，每個 `on_change` 探針都會重拍。`on_load` 的探針只拍一次，當時看到什麼就是什麼（包括外掛只改那一幀的值）；之後要更新用 `render.bake_probes`。
 - 外掛要逐幀改（閃爍、呼吸燈）時，在 `RuntimeSystem::extract` 呼叫 `frame.set_material_parameter("screen", "power", &[v])` 或 `frame.set_material_tint(...)`：只影響那一幀，不是模擬狀態。
 - 每幀只上傳和上一幀不同的材質（每個 112 位元組）；`shader_gpu.last.value_uploads` 是累計次數。
 
