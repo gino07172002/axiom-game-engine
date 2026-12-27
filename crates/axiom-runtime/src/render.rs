@@ -138,6 +138,11 @@ pub struct Renderer {
     /// Local lights of the last world frame: `(packed, dropped)` (authored lights first,
     /// then VFX lights, `lighting::GPU_LOCAL_LIGHTS` slots).
     local_lights: (usize, usize),
+    /// The local lights of the last frame and their cells, which stay while the lights do.
+    light_cells: (
+        Vec<crate::lighting::GpuLocalLight>,
+        crate::lighting::LightCells,
+    ),
     /// The adapter offers `TIMESTAMP_QUERY`.
     pub timestamp_query_supported: bool,
     /// Pass-group GPU times (editor Profiler); writes timestamps only while enabled.
@@ -577,6 +582,7 @@ impl Renderer {
             wait_post_build: false,
             blended: vec![],
             local_lights: (0, 0),
+            light_cells: (vec![], crate::lighting::LightCells::of(&[])),
             device,
             queue,
             config,
@@ -1288,7 +1294,13 @@ impl Renderer {
         }
         let light_vp = lighting.light_vp;
         let sky = lighting.sky_uniform();
-        let cells = crate::lighting::LightCells::of(&lighting.locals[..lighting.local_count]);
+        let locals = &lighting.locals[..lighting.local_count];
+        if self.light_cells.0 != locals {
+            self.light_cells.1 = crate::lighting::LightCells::of(locals);
+            self.light_cells.0.clear();
+            self.light_cells.0.extend_from_slice(locals);
+        }
+        let cells = self.light_cells.1;
         let mut uniforms = vec![0_u8; views.len() * GLOBALS_STRIDE as usize];
         let mut geometry = snapshot.instances.clone();
         let shared = geometry.len() as u32;

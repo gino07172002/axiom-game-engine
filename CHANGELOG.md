@@ -53,6 +53,9 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 行為:系統的 HUD 畫不出來時(例如 GPU 不支援),宿主改畫通用的開始／暫停列,不再有 egui 版的 HUD。
 - **新增**:光照貼圖分層。`render.lightmap` 多了 `weight`、`layers`(再加 3 層)與 `ambient`,`render.lightmaps` 多了具名的 `weights`;動作 `render.lightmap_weights` 在執行中切換並淡入淡出(開關燈、日夜)。權重 0 的圖不佔顯存,預算只算同時需要的圖;最多 32 張圖(以前 8 張)。`observe` 多了 `lightmap_weights`,檢查點會存。沒有用到這些欄位的內容不變。見 `docs/lightmaps.zh-TW.md`。
 - **破壞性**(只影響在 `extract` 改光照貼圖或自己組渲染的程式):`MeshLightmap` 的 `map`、`path`、`scale_offset`、`intensity` 移到 `layers` 的每一層;`RenderFrame::lightmap_ptrs` 改成 `RenderFrame::lightmaps`;`MeshRenderer::prepare` 多了 `lightmaps`。
+- **新增**:`RuntimeState::queue_setting(key, value)`:外掛更改玩家設定(畫質預設、選項選單),鍵與範圍和 `setting` 指令相同,步末套用並由主程式存檔。見 `docs/user-guide.zh-TW.md`。
+- 效能:像素只計算自己那一格空間的局部光,面光源只算正面(`docs/lighting.zh-TW.md` 的「燈光方格」)。畫面不變。
+- 效能:影子圖裡,同一個模型的所有實體一次畫完,相鄰的部件也合併。`observe` 的 `draw.shadow_calls` 因此變少;`triangles` 不變。
 
 ## 未發行(引擎／玩法解耦 M6)
 

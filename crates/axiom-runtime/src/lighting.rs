@@ -463,7 +463,7 @@ impl LightCells {
         if !(low.is_finite() && size.element_product().is_finite()) {
             // One cell for every point.
             cells.count = [1.0; 4];
-            cells.lights[0][0] = !0;
+            cells.lights[0][0] = u32::MAX >> (GPU_LOCAL_LIGHTS - lights.len());
             return cells;
         }
         let mut side = (size.element_product() / LIGHT_CELLS as f32).cbrt();
@@ -1805,8 +1805,8 @@ struct Point { p: vec4<f32>, n: vec4<f32> }
         assert_eq!(LightCells::of(&[]), LightCells::zeroed());
         let mut light = GpuLocalLight::zeroed();
         light.position_range = [0.0, 0.0, 0.0, f32::INFINITY];
-        let cells = LightCells::of(&[light]);
-        assert_eq!((cells.from, cells.lights[0][0]), ([0.0; 4], !0));
+        let cells = LightCells::of(&[light; 3]);
+        assert_eq!((cells.from, cells.lights[0][0]), ([0.0; 4], 0b111));
         // One without any size, and one far away from it.
         light.position_range = [5.0, 5.0, 5.0, 0.0];
         LightCells::of(&[light]);

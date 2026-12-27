@@ -2593,13 +2593,8 @@ mod tests {
         assert!((1..LIGHTMAP_GRACE).contains(&loads), "{loads}");
     }
 
-    /// Nothing is released for an atlas that cannot fit; otherwise the oldest unbound go first.
-    #[test]
-    fn more_parts_than_the_buffer_holds_keep_the_geometry() {
-        let Some((device, queue)) = crate::mesh_textures::tests::device() else {
-            return;
-        };
-        let mut meshes = renderer(&device, &queue);
+    /// A sphere of one part.
+    fn ball() -> crate::world::WorldRuntime {
         let mut world = axiom_core::World::empty("many");
         world.capabilities.insert("render".into(), 1);
         world.systems.push("geometry.prepare".into());
@@ -2611,12 +2606,20 @@ mod tests {
             ball.components.insert(component.into(), value);
         }
         world.entities.push(ball);
-        let runtime =
-            crate::world::WorldRuntime::new(&world, 1, crate::installed_registry()).unwrap();
+        crate::world::WorldRuntime::new(&world, 1, crate::installed_registry()).unwrap()
+    }
+
+    #[test]
+    fn more_parts_than_the_buffer_holds_keep_the_geometry() {
+        let Some((device, queue)) = crate::mesh_textures::tests::device() else {
+            return;
+        };
+        let mut meshes = renderer(&device, &queue);
+        let ball = ball();
         let mut prepare = |count: usize| {
             let frames: Vec<_> = (0..count)
                 .map(|_| {
-                    let mut frame = runtime.render_frame().meshes.remove(0);
+                    let mut frame = ball.render_frame().meshes.remove(0);
                     frame.static_geometry = true;
                     frame
                 })
@@ -2650,6 +2653,7 @@ mod tests {
         device.poll(wgpu::Maintain::Wait);
     }
 
+    /// Nothing is released for an atlas that cannot fit; otherwise the oldest unbound go first.
     #[test]
     fn lightmap_evictions_admit_only_what_fits() {
         const MI: u64 = 1024 * 1024;
@@ -2767,6 +2771,97 @@ mod tests {
             AlphaMode::Opaque,
             false
         ));
+    }
+
+    /// Meshes with the same geometry and the same casting parts are one draw of the shadow pass;
+    /// those that the frame's maps do not need are only in a probe's.
+    #[test]
+    fn meshes_that_cast_alike_are_one_shadow_draw() {
+        let Some((device, queue)) = crate::mesh_textures::tests::device() else {
+            return;
+        };
+        let mut meshes = renderer(&device, &queue);
+        let shaders = crate::shader_gpu::ShaderGpu::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &meshes.camera_layout,
+            meshes.layouts(),
+        );
+        let ball = ball();
+        let mut frames = vec![];
+        for x in 0..5 {
+            let mut frame = ball.render_frame().meshes.remove(0);
+            frame.static_geometry = true;
+            frame.model = glam::Mat4::from_translation(glam::Vec3::X * x as f32);
+            frame.cast_shadow = x != 1;
+            frames.push(frame);
+        }
+        let mut no_atlas = |_: &str| unreachable!("no lightmap");
+        let none = BTreeMap::new();
+        meshes
+            .prepare(
+                &device,
+                &queue,
+                &frames,
+                &Default::default(),
+                true,
+                &none,
+                &mut no_atlas,
+            )
+            .unwrap();
+        meshes.active[2].in_shadow_map = false;
+        let depth = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let draw = |meshes: &mut MeshRenderer, probe: bool| {
+            meshes.sort_casters(&device, &queue);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            let drawn = meshes.draw_shadow(&mut pass, &shaders, 0, probe);
+            drop(pass);
+            queue.submit([encoder.finish()]);
+            drawn
+        };
+        let ball = frames[0].asset.indices.len() as u64 / 3;
+        assert_eq!(draw(&mut meshes, false), (1, 3 * ball));
+        assert_eq!(draw(&mut meshes, true), (1, 4 * ball));
+        let order: Vec<_> = meshes.casters.iter().map(|c| c.active).collect();
+        assert_eq!((order, meshes.casting), (vec![0, 3, 4, 2], 3));
+        // Another material may cast where this one does not.
+        meshes.active[3].material = Some("other".into());
+        assert_eq!(draw(&mut meshes, false), (3, 3 * ball));
+        // Nor is a mesh drawn whose only part is hidden.
+        meshes.active[3].material = None;
+        meshes.active[4].hidden = [1, 0, 0, 0];
+        assert_eq!(draw(&mut meshes, false), (1, 2 * ball));
+        device.poll(wgpu::Maintain::Wait);
     }
 
     #[test]
