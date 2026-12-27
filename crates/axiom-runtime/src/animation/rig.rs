@@ -2,10 +2,10 @@
 //! target resolution, checkpoints, hot-reload carry-over, metrics and debug draw.
 //!
 //! Ordering: at the start of each `animation.evaluate` step every target (look-at entity /
-//! bone / camera, IK socket) is resolved for all players before any player advances, from
-//! this step's transforms and the poses at the end of the previous step. A bone target
-//! therefore lags exactly one fixed step (1/120 s) and the result does not depend on the
-//! order players are evaluated in.
+//! bone / camera, IK socket, spring collider of another entity) is resolved for all players
+//! before any player advances, from this step's transforms and the poses at the end of the
+//! previous step. A bone target therefore lags exactly one fixed step (1/120 s) and the result
+//! does not depend on the order players are evaluated in.
 use super::{AnimationSystem, Controller};
 use crate::{
     presentation::Instance,

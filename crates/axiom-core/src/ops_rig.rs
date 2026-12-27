@@ -72,9 +72,9 @@ fn invalid(path: impl Into<String>, message: impl Into<String>) -> anyhow::Error
 }
 
 /// Applies `edit` to every entity in `ids` (each needs an `animation.player`, except those to
-/// attach). Items are
-/// created on first use (the spring / look-at component too); an unchanged result writes
-/// nothing. The result is checked with the registered validator before it is returned.
+/// attach). Items are created on first use (the spring / look-at component too); an unchanged
+/// result writes nothing. The result is checked with the registered validator before it is
+/// returned.
 pub fn rig_edit(
     world: &World,
     registry: &Registry,
