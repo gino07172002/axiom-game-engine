@@ -1,5 +1,19 @@
 # WORKLOG
 
+## 2026-12-27 — Claude (Opus 5.6) — Lightmap layers with named weights (E-12, M1; branch `lightmap-layers`, pushed to `main`)
+
+**Done:** a mesh adds up to four lightmaps, each with a named weight (`render.lightmaps.weights`); `ambient` names the weight of the ambient light that stays. The action `render.lightmap_weights` changes them while the game runs, at once or as a fade in fixed steps; kept in checkpoints and over hot reload. The budget of 8M texels counts only the atlases needed at the same time; 32 maps. Atlases behind 0 are not loaded and leave the GPU after a while (`keep` holds them). `docs/lightmaps.zh-TW.md`, plan `docs/plan-lightmap-layers.zh-TW.md`.
+
+**Reviewed by Codex:** 16 rounds, released with three P2s. Most P1s of the later rounds came from my own fixes; each time the cure was a simpler rule, not another special case: the sizes of the atlases are read while the world is built and never by a thread beside it; every fade needs both ends; a settled snapshot is not taken while any weight fades. Backlog P2: bind groups of shadow-only meshes count as used; `--watch` misses an atlas replaced with the same size and time; a fade cancelled before its first step still counts as one; names of weights inside authored calls are checked only when they run; the race before the first watch scan; a checkpoint load decodes a lamp that is off; diagnostics in a batch point at the single command; a strict capture holds more decodes than it needs; the age of GPU resources only advances while the 3D view is drawn; the Inspector cannot add the first layer.
+
+**Verification (debug):** full gate on `ed58476`: 1760 passed / 1 failed / 9 ignored in 108 programs, doc tests, fmt, clippy, the external fixture and B1-B3 exit 0. The failure was a wrong expectation in a new test (it edited a weight the game had changed); after that only this test changed, and the lightmap tests passed (22 and 6). 37 mutants, one for each rule, were all caught by a test; the programs without a mutant passed. Release: the lab as drawn by `32c3319` and by this version is the same file, byte for byte, with the old and the new pack; twelve pictures of the states, a fade of a second and a settled shot (64 frames) looked at. `scripts/m1-smoke-test.ps1 -SkipM0` passed (`artifacts/m1-20261227-114446-274`).
+
+**Not verified:** frame time of two to four layers; a live window; the long smokes since `37f52c4`.
+
+**Learned:** a snapshot without `--start` does not advance the world, so a fade stands still. The first run of tests after a review of sixteen rounds had one failure in 1761, so writing everything first and building once works.
+
+**Next:** measurements of the large school scene (GeForce MX150) say the GPU waits on shading, not on draw calls: 58-69 ms a frame in the corridor, 23 ms at half resolution, 1.5 ms of CPU per 1000 draws. So: cost per pixel first (sun shadow taps where the sun does not shine, reflection sampling; measure each with `AXIOM_GPU_TIMING=1`), then merging draws (E-06: neighbouring opaque parts in the shadow pass, then instances) and settings from plugins (E-47). After that BC6H lightmaps (M2) and the bake tool (M3).
+
 ## 2026-12-27 — Claude (Opus 5.6) — Pixel cost, shared mesh textures, light clip boxes, rooms (branch `ui-gaps-2`, pushed to `main`)
 
 **Done:** Axiom UI pinned to `89a4aff`. Player settings `display.render_scale`, `display.max_fps`, `quality.ssao`; opaque meshes near first, lamps out of range skipped. Mesh textures with the same pixels are uploaded once, with mipmaps and anisotropy 8. Blended parts and cubes are drawn far to near in the main view too. `render.light.clip` (a lamp stays in its box) and `render.rooms` (what no opening leads to is not drawn). `snapshot` `wait: settled`, `observe` `ready` and `draw`, `play --no-fps`. Taps between two frames count. All in CHANGELOG; measurements in `docs/perf-baseline.zh-TW.md`.
