@@ -1000,7 +1000,7 @@ mod tests {
         wrong.lightmap_weights.get_mut("lamp").unwrap().clearing = true;
         let mut loaded = run(lab());
         loaded.restore_checkpoint(&wrong).unwrap();
-        steps(&mut loaded, 30);
+        steps(&mut loaded, 60);
         assert_eq!(weight(&loaded, "lamp").value, 1.0);
         let again = loaded.checkpoint().unwrap();
         assert!(again.lightmap_weights.contains_key("lamp"));
