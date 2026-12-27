@@ -554,14 +554,16 @@ impl Weights {
         Ok(())
     }
 
-    /// `metrics.lightmap_weights`: the value of each weight, with `to` while it fades. None in a
-    /// world without weights.
+    /// `metrics.lightmap_weights`: the value of each weight; while it fades with where `to` and in
+    /// how many fixed `steps` (a replay hashes it). None in a world without weights.
     pub(crate) fn observation(&self) -> Option<Value> {
         let all = self.list.iter().zip(self.frame.weights.iter());
         let all = all.map(|(w, now)| {
             let value = match w.fade {
                 None => json!(now.value),
-                Some(fade) => json!({"value": now.value, "to": fade.to}),
+                Some(fade) => {
+                    json!({"value": now.value, "to": fade.to, "steps": fade.steps - fade.step})
+                }
             };
             (w.name.clone(), value)
         });
@@ -745,6 +747,7 @@ mod tests {
         assert_eq!(idle(&runtime), [hall]);
         let observed = runtime.observation().metrics["lightmap_weights"].clone();
         assert_eq!(observed["lamp"]["to"], 2.0);
+        assert!(observed["lamp"]["steps"].as_u64().unwrap() > 0);
         assert_eq!(observed["day"], 0.25);
         // Turned back half way: it starts from what is shown.
         set(
@@ -1062,15 +1065,12 @@ mod tests {
         assert_eq!(unwanted(&frame), [hall]);
     }
 
-    /// A settled snapshot waits for a weight that still fades, also behind an intensity of 0: the
-    /// frame needs its atlas until it is off.
+    /// A settled snapshot waits for a weight that still fades, also when no mesh in the frame uses
+    /// it: a strict capture needs its atlas until it is off.
     #[test]
     fn the_look_of_a_frame_follows_every_weight() {
         let mut frame = run(lab()).render_frame();
-        for mesh in &mut frame.meshes {
-            let lightmap = Arc::make_mut(mesh.lightmap.as_mut().unwrap());
-            lightmap.layers.iter_mut().for_each(|l| l.intensity = 0.0);
-        }
+        frame.meshes.clear();
         let before = crate::snapshot::look(&frame);
         Arc::make_mut(&mut frame.lightmaps.weights)[2].value = 0.5;
         assert_ne!(crate::snapshot::look(&frame), before);

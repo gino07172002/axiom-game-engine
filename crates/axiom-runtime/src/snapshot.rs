@@ -61,6 +61,10 @@ pub(crate) fn look(frame: &crate::presentation::RenderFrame) -> u64 {
             v.to_bits().hash(h);
         }
     }
+    // Also those that no mesh in the frame uses: a strict capture needs their atlases until 0.
+    for weight in frame.lightmaps.weights.iter() {
+        weight.value.to_bits().hash(h);
+    }
     frame.cube_materials.hash(h);
     frame.instances.len().hash(h);
     for cube in &frame.instances {
@@ -78,12 +82,9 @@ pub(crate) fn look(frame: &crate::presentation::RenderFrame) -> u64 {
         if let Some(lightmap) = &mesh.lightmap {
             for layer in &lightmap.layers {
                 (&layer.path, layer.scale_offset.map(f32::to_bits)).hash(h);
-                // Apart: a weight that fades with an intensity of 0 still asks for its atlas.
-                let weight = layer.amount(&frame.lightmaps.weights).value;
-                (layer.intensity.to_bits(), weight.to_bits()).hash(h);
+                (layer.intensity.to_bits(), layer.weight).hash(h);
             }
-            let ambient = lightmap.ambient(&frame.lightmaps.weights);
-            ambient.to_bits().hash(h);
+            lightmap.ambient.hash(h);
         }
     }
     h.finish()

@@ -159,7 +159,7 @@
               "bound_entities":4,"unused":{}}
 ```
 
-`metrics.lightmap_weights` 列出每個權重目前的值,淡化中的是 `{value, to}`:`{"day": 1, "lamp": {"value": 0.4, "to": 1}}`。
+`metrics.lightmap_weights` 列出每個權重目前的值,淡化中的是 `{value, to, steps}`(`steps` 是還剩幾個固定步):`{"day": 1, "lamp": {"value": 0.4, "to": 1, "steps": 18}}`。
 
 `unused` 以原因分組:`{entities, example, map, error?}`。
 
