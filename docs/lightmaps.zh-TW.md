@@ -143,7 +143,7 @@
 - A/B 套件(`D:\ref\lightmap_ab\dorm_f4`,repo 外,因為幾何來自遊戲素材):`make_pack.js` 產生套件與烘焙設定;`ab.sh screens|perf|pairs` 每次用全新的隔離資料庫重做截圖或量測(相機 `-11.9,6.0,6.7`、rotation `[0,0.7071068,0,0.7071068]`;A = 同一世界移除 `render.lightmap`),原始截圖、差圖與量測 JSON 都在 `results/`。同遊戲的 `render.environment` 與 20 盞 HQ 燈,房間為一個 `render.static_mesh`。B 有 `render.lightmap`:`bound_entities 1`、`unused {}`。
 - 畫面(截圖目視 + 放大 8 倍的亮度差圖):天花板變亮(遊戲環境光對朝下的面用較暗的 ground 色,烘焙看到地板與牆反彈上來的光);牆腳、床與書桌底下、下半部護牆板變暗(接觸遮蔽,平均環境光做不到)。截圖 1920×1080(debug,切口法線修正後的重烘),整體平均差 5.88/255(修正前那次重做的統計數字相同;非 0 texel 539,181 → 539,198,圖集確有變動,但沒保留舊圖,所以沒驗證畫面逐像素相同——反彈光也可能讓鏡頭內的 texel 改變),放大 8 倍後較亮約 153 萬像素、較暗約 21 萬像素;差異小,因為直接光主導:20 盞燈只有太陽與大廳吊燈投影,其他局部燈會穿牆照亮。部分 UV 島邊緣有細線(取樣到島外 texel);放大差圖仍看得到少量烘焙雜訊。
 - 量測(**release**,MX150 / Vulkan,1920×1080 視窗,`AXIOM_GPU_TIMING=1`,同一台機器上有其他程序;用的是修正太陽方向前的圖集,取樣成本與圖集內容無關;原始資料在 `results/perf_r1`):5 回合交錯(每回合 300 幀)與 10 組相鄰配對(每組 150 幀)。配對差的中位數:world pass −0.36 ms、總 GPU −0.61 ms,B 較慢只有 4/10 組;同一設定在序列中從 15 ms 漂到 43 ms;配對差 9 組在 ±3.6 ms 內,第 10 組是 −13.3 ms(world)/ −16.7 ms(總);5 回合交錯的配對差範圍 −11.3..+15.6 ms(world)。第二次 `ab.sh pairs`(修正太陽方向後、修正切口法線前的圖集,`results/pairs`):同一場景 world 從 13 ms 到 176 ms,配對差中位數 +4.0 ms(world)/ +5.0 ms(總),B 較慢 8/10,範圍 −6.5..+94 ms——兩次的正負號相反。`ab.sh` 只檢查最後一幀的綁定(圖集是非同步載入,前幾幀可能還是環境光退回),所以這些也不是穩定狀態的比較。**量不出差異**:不能宣稱有成本或有節省,也沒有分離出取樣成本或漂移原因。CPU 端沒有單獨量。
-- 記憶體:1024² 圖集在 GPU 上 8 MiB(`metrics.lightmaps.gpu_bytes`);解碼後的像素(`Rgba16Float`,同樣 8 MiB)也留在共用影像快取裡,直到快取清空(16 項)或失效,所以 CPU 端也常駐約 8 MiB。行程峰值工作集(`process_memory`)在 `results/perf_r1/pairs` 是 B 與 A 中位數差 +0.08 MB(+79,872 bytes);重做的截圖各跑一次,差 +1.3 MB(前一次 +1.7 MB)。這種行程層級的量測無法證明 CPU 像素已釋放,也分不出圖集的成本。
+- 記憶體:1024² 圖集在 GPU 上 4 MiB(`metrics.lightmaps.gpu_bytes`);解碼後的像素(`Rgba16Float`,8 MiB)也留在共用影像快取裡,直到快取清空(16 項)或失效,所以 CPU 端也常駐約 8 MiB。行程峰值工作集(`process_memory`)在 `results/perf_r1/pairs` 是 B 與 A 中位數差 +0.08 MB(+79,872 bytes);重做的截圖各跑一次,差 +1.3 MB(前一次 +1.7 MB)。這種行程層級的量測無法證明 CPU 像素已釋放,也分不出圖集的成本。
 - 遊戲本身目前不會用到:總部建築是 `animation.player` 資產,不是 `render.static_mesh`。
 
 ## 共用圖集與 `scale_offset`
@@ -155,7 +155,7 @@
 `observe`(以及 `play --smoke-frames` 的輸出)有:
 
 ```json
-"lightmaps": {"atlases":1,"texels":65536,"gpu_bytes":524288,"budget_texels":8388608,
+"lightmaps": {"atlases":1,"texels":65536,"gpu_bytes":262144,"budget_texels":16777216,
               "bound_entities":4,"unused":{}}
 ```
 
@@ -176,8 +176,8 @@
 
 ## 預算與錯誤
 
-- 最多 32 張圖;每邊 ≤ 2048;同時需要的不同圖集合計 ≤ 8M texels(同一個檔案只算一次;只被權重 0 且沒有 `keep` 的層用到的不算,沒有任何物件用到的照算);每個檔案 ≤ 32 MiB(套件解析時檢查,和天空圖相同)。在改到 `render.lightmaps` 或需要更多圖的寫入時讀檔頭檢查(`lightmap_budget`;檔頭讀不出尺寸也是這個錯誤碼);`render.lightmap_weights` 需要更多圖時用世界建立時記下的大小檢查(讀不出尺寸的不佔預算)。不在每幀檢查。
-- GPU 端每張圖以 `Rgba16Float` 上傳(`gpu_bytes` = texels × 8)。
+- 最多 32 張圖;每邊 ≤ 2048;同時需要的不同圖集合計 ≤ 16M texels(四張 2048²,64 MiB)(同一個檔案只算一次;只被權重 0 且沒有 `keep` 的層用到的不算,沒有任何物件用到的照算);每個檔案 ≤ 32 MiB(套件解析時檢查,和天空圖相同)。在改到 `render.lightmaps` 或需要更多圖的寫入時讀檔頭檢查(`lightmap_budget`;檔頭讀不出尺寸也是這個錯誤碼);`render.lightmap_weights` 需要更多圖時用世界建立時記下的大小檢查(讀不出尺寸的不佔預算)。不在每幀檢查。
+- GPU 端每張圖以 `Rgb9e5Ufloat` 上傳(`gpu_bytes` = texels × 4):三個顏色各 9 位元、共用一個指數;`.hdr` 本身只有 8 位元,所以看不出差別。
 
 | 錯誤碼 | 何時 |
 |---|---|

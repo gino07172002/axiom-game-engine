@@ -146,7 +146,10 @@ fn mesh_perturb_normal(
 )->vec3<f32>{
  let n_out=select(-n_geom,n_geom,front);
  if d.pbr_flags.y<0.5 {return n_out;}
- let map=textureSample(normal_map,base_sampler,uv).xyz*2.0-vec3<f32>(1.0);
+ let texel=textureSample(normal_map,base_sampler,uv).xyz;
+ var map=texel*2.0-vec3<f32>(1.0);
+ // A compressed normal map has no blue: what is left of a length of 1.
+ if texel.z==0.0 {map.z=sqrt(max(1.0-dot(map.xy,map.xy),0.0));}
  let ts=vec3<f32>(map.xy*d.pbr.z,max(map.z,0.001));
  let mask=u32(d.uv_rot1.y+0.5);
  let need_cot=((mask&2u)!=0u)

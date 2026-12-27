@@ -3258,6 +3258,7 @@ impl App {
                 renderer.set_shadow_texels(settings.shadows.texels());
                 renderer.player_fxaa = settings.fxaa;
                 renderer.set_ssao_quality(settings.ssao);
+                renderer.set_compress_textures(settings.compress_textures);
                 // The editor owns its window (View ▸ Fullscreen): the player's display mode and
                 // render scale apply to a played game only.
                 if self.editor.is_none() {
@@ -5602,6 +5603,7 @@ impl ApplicationHandler for App {
             );
             let mut renderer = pollster::block_on(Renderer::new(window.clone()))?;
             renderer.wait_post_build = headless;
+            renderer.set_texture_cache(self.options.db.with_extension("textures"));
             renderer.prepare_shaders(self.runtime.shaders())?;
             if let Some(editor) = &mut self.editor {
                 // Asset thumbnails render off-screen on this device (from their worker).

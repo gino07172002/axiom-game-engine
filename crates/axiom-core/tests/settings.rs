@@ -12,8 +12,9 @@ fn keys_have_types_and_ranges() {
     s.set("display.mode", &json!("borderless")).unwrap();
     s.set("quality.shadows", &json!("high")).unwrap();
     s.set("quality.ssao", &json!("medium")).unwrap();
+    s.set("quality.compress_textures", &json!(false)).unwrap();
     assert_eq!(s.master, 0.25);
-    assert!(s.invert_y);
+    assert!(s.invert_y && !s.compress_textures);
     assert_eq!(s.display, DisplayMode::Borderless);
     assert_eq!(s.shadows, ShadowQuality::High);
     assert_eq!(s.shadows.texels(), 4096);
@@ -24,6 +25,7 @@ fn keys_have_types_and_ranges() {
         ("audio.master", json!("loud"), "number"),
         ("mouse.sensitivity", json!(0.0), "0.1..5"),
         ("mouse.invert_y", json!(1), "true or false"),
+        ("quality.compress_textures", json!("yes"), "true or false"),
         ("display.render_scale", json!(0.4), "0.5..1"),
         ("display.max_fps", json!(-1), "0..360"),
         (

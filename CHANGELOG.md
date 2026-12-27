@@ -74,6 +74,10 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 行為:被系統移動的實體(門、推車)帶 `camera.blocker` 時會擋跟隨相機,用它當下的位置;只有 `physics.collider`、沒有 mesh 的門也可以標。沒有標記的照舊不擋。
 - 行為:被 tween 移動的階層裡可以有 `physics.collider` 與 `camera.blocker`(以前是 `tween_conflict`);`nav.blocker` 仍然不行。`navigation::moved_by_system` 對 tween 的 transform 軌也回傳 true。
 - **破壞性**(只影響直接呼叫或用欄位建立的程式):移除 `axiom_core::camera::mesh_blocks`;`FollowCollision` 多了 `ignore`、`ignore_tags`,`CameraFollow` 多了 `near_fade`,`RenderFrame` 多了 `near_fades`(填 `vec![]` 就是原本的行為),`AnimationCues` 多了 `held`。
+- 行為:模型貼圖在背景壓縮成四分之一的記憶體(BC7,法線 BC5),結果存在 `<資料庫檔名>.textures/`;壓好之前先用原圖。顯示卡沒有這些格式時不變。`observe` 的 `mesh_textures` 多了 `compressed`、`waiting` 等欄位,`snapshot` 的 `wait: "settled"` 會等它。見 `docs/materials.zh-TW.md`。
+- 行為:光照貼圖在 GPU 上改用 RGB9E5,記憶體減半;同時需要的圖上限從 8M 提高到 16M 像素(`MAX_LIGHTMAP_TEXELS`),仍是 64 MiB。見 `docs/lightmaps.zh-TW.md`。
+- **新增**:玩家設定 `quality.compress_textures`(預設 true)。**破壞性**(只影響用欄位建立 `PlayerSettings` 的程式):多了 `compress_textures`。
+- **新增**:crate `axiom-texture`(BC7 / BC5 編碼器,沒有依賴)。直接讀 `mesh.wgsl` 的 `normal_map` 的著色器要自己處理藍色為 0 的壓縮法線。
 
 ## 未發行(引擎／玩法解耦 M6)
 

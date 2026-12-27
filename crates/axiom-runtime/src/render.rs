@@ -389,11 +389,9 @@ impl Renderer {
         let polygon_mode_line = adapter
             .features()
             .contains(wgpu::Features::POLYGON_MODE_LINE);
-        let optional_features = if polygon_mode_line {
-            wgpu::Features::POLYGON_MODE_LINE
-        } else {
-            wgpu::Features::empty()
-        };
+        // Compressed textures of meshes (`mesh_textures`), where the GPU has them.
+        let optional_features = adapter.features()
+            & (wgpu::Features::POLYGON_MODE_LINE | wgpu::Features::TEXTURE_COMPRESSION_BC);
         let gpu = format!("{} / {:?}", info.name, info.backend);
         let (device, queue) = adapter
             .request_device(
@@ -910,7 +908,10 @@ impl Renderer {
     }
     /// Whether the picture still changes by itself: pipelines, images or probes are not ready.
     pub(crate) fn settling(&self) -> bool {
-        self.post_build.running() || self.ibl.busy() || self.meshes.lightmaps_pending()
+        self.post_build.running()
+            || self.ibl.busy()
+            || self.meshes.lightmaps_pending()
+            || self.meshes.textures_pending()
     }
     fn record_post_build_frame(
         &mut self,
@@ -1015,14 +1016,29 @@ impl Renderer {
         }
     }
 
-    /// Status-bar text of background pipeline builds (`post` or `IBL`, `(text, is_error)`).
+    /// Status-bar text of background work: pipeline builds (`post` or `IBL`), compressed textures;
+    /// `(text, is_error)`.
     pub fn post_status(&self) -> Option<(String, bool)> {
         match (self.post_build.status(), self.ibl.build_status()) {
             (Some(p @ (_, true)), _) => Some(p),
             (_, Some(i @ (_, true))) => Some(i),
             (Some(p), _) => Some(p),
-            (None, i) => i,
+            (None, Some(i)) => Some(i),
+            (None, None) => {
+                let waiting = self.meshes.textures().jobs.waiting();
+                (waiting > 0).then(|| (format!("Compressing textures ({waiting} left)"), false))
+            }
         }
+    }
+
+    /// Where compressed textures are kept.
+    pub fn set_texture_cache(&mut self, dir: std::path::PathBuf) {
+        self.meshes.texture_jobs().cache = Some(dir);
+    }
+
+    /// Player `quality.compress_textures`, for the textures of meshes loaded from now on.
+    pub fn set_compress_textures(&mut self, enabled: bool) {
+        self.meshes.texture_jobs().enabled = enabled;
     }
 
     pub fn prepare_shaders(&mut self, book: &Arc<crate::shader::Prepared>) -> Result<()> {
@@ -2762,10 +2778,31 @@ impl Renderer {
         lighting_metrics(self.local_lights)
     }
     /// `observe` -> `metrics.mesh_textures`: the textures of mesh materials on the GPU, their
-    /// bytes, and those they would have if every mesh had its own.
+    /// bytes, and those they would have if every mesh had its own; how many are compressed, and
+    /// what the background work for that has done since the start.
     pub fn mesh_texture_observation(&self) -> Option<serde_json::Value> {
-        let (textures, bytes, separate_bytes) = self.meshes.texture_usage();
-        (textures > 0).then(|| serde_json::json!({"textures":textures,"bytes":bytes,"separate_bytes":separate_bytes}))
+        let textures = self.meshes.textures();
+        let (usage, jobs) = (textures.usage(), &textures.jobs);
+        if usage.textures == 0 {
+            return None;
+        }
+        let stats = jobs.stats;
+        let mut out = serde_json::json!({
+            "textures": usage.textures,
+            "bytes": usage.bytes,
+            "separate_bytes": usage.separate_bytes,
+            "compressed": usage.compressed,
+            "waiting": jobs.waiting(),
+            "encoded": stats.encoded,
+            "from_cache": stats.from_cache,
+            "kept": stats.kept,
+            "failed": stats.failed,
+            "worker_ms": stats.worker_ms,
+        });
+        if let Some(problem) = &jobs.problem {
+            out["cache_problem"] = serde_json::json!(problem);
+        }
+        Some(out)
     }
 
     /// `observe` -> `metrics.lightmaps` (see `MeshRenderer::lightmap_observation`).

@@ -25,9 +25,9 @@ pub const MAX_LIGHTMAP_WEIGHTS: usize = 256;
 pub const MAX_LIGHTMAP_WEIGHT: f32 = 16.0;
 /// Longest side of one atlas.
 pub const MAX_LIGHTMAP_SIDE: u32 = 2048;
-/// Texels of all distinct atlas images a world needs at the same time (64 MiB as `Rgba16Float`):
+/// Texels of all distinct atlas images a world needs at the same time (64 MiB on the GPU):
 /// those of a weight at 0 do not count ([`AtlasUses`]).
-pub const MAX_LIGHTMAP_TEXELS: u64 = 8 * 1024 * 1024;
+pub const MAX_LIGHTMAP_TEXELS: u64 = 16 * 1024 * 1024;
 /// Components whose meshes sample a baked atlas; skinned and cube meshes do not.
 pub const LIGHTMAP_MESHES: [&str; 2] = ["render.static_mesh", "render.geometry"];
 
@@ -247,7 +247,7 @@ pub fn lightmaps_schema() -> Value {
     json!({
         "maps": "id -> {path: package-relative .hdr (linear, preferred) or .png (sRGB) baked indirect-diffuse atlas}; up to 32 maps",
         "weights": "name -> {value: 0..16 (default 1), keep: bool (default false: the atlases of its layers leave the GPU while it is 0)}; up to 256; faded by the action render.lightmap_weights",
-        "budget": "32 maps; each image <= 2048x2048 and <= 32 MiB; distinct images needed at the same time <= 8388608 texels (8M, 64 MiB as Rgba16Float), not counting those only layers with a weight of 0 use; checked from the image headers when render.lightmaps or what needs them changes",
+        "budget": "32 maps; each image <= 2048x2048 and <= 32 MiB; distinct images needed at the same time <= 16777216 texels (16M, 64 MiB), not counting those only layers with a weight of 0 use; checked from the image headers when render.lightmaps or what needs them changes",
         "requires": "the world's content package declares the files (same provenance as render.environment sky images)"
     })
 }
@@ -277,7 +277,7 @@ pub fn topic() -> Value {
             "toon": "render.toon primitive",
             "missing_uv1": "glTF primitive without TEXCOORD_1"
         },
-        "budget": "32 maps; each side <= 2048; distinct atlases needed at the same time <= 8M texels (layers with a weight of 0 and without keep need none); checked at commit and by render.lightmap_weights (lightmap_budget)",
+        "budget": "32 maps; each side <= 2048; distinct atlases needed at the same time <= 16M texels (layers with a weight of 0 and without keep need none); checked at commit and by render.lightmap_weights (lightmap_budget)",
         "errors": {
             "unknown_lightmap": "render.lightmap/map or layers/N/map names no map",
             "unknown_lightmap_weight": "a weight or ambient names no weight of render.lightmaps",
@@ -575,7 +575,7 @@ pub fn validate_needed_together(total: u64) -> Result<()> {
             "lightmap_budget",
             "/command/args/weights",
             format!(
-                "these weights need {total} texels of lightmaps at the same time; at most {MAX_LIGHTMAP_TEXELS} (8M) fit (bring others to 0 first)"
+                "these weights need {total} texels of lightmaps at the same time; at most {MAX_LIGHTMAP_TEXELS} (16M) fit (bring others to 0 first)"
             ),
         ));
     }
@@ -649,7 +649,7 @@ fn atlas_budget<'a>(world: &'a crate::World, needed: &BTreeSet<String>) -> Atlas
                 }
                 if budget.over.is_none() && budget.excess() > 0 {
                     budget.over = Some(error(format!(
-                        "lightmaps reach {} texels at '{id}'; the distinct atlases needed at the same time must stay within {MAX_LIGHTMAP_TEXELS} (8M)",
+                        "lightmaps reach {} texels at '{id}'; the distinct atlases needed at the same time must stay within {MAX_LIGHTMAP_TEXELS} (16M)",
                         budget.total
                     )));
                 }
@@ -1154,13 +1154,17 @@ mod tests {
             crate::record_verified_env_path(p.clone(), root.clone());
             p
         };
+        // Half of the budget goes to these two.
+        let base = [png("0.png", 2048, 2048), png("1.png", 2048, 2048)];
         let (a, b, small, wide) = (
             png("a.png", 2048, 2048),
             png("b.png", 2048, 2048),
             png("small.png", 1, 1),
             png("wide.png", 4096, 16),
         );
-        let world = |maps: Value| {
+        let world = |mut maps: Value| {
+            maps["0"] = json!({"path": base[0]});
+            maps["1"] = json!({"path": base[1]});
             let mut w = crate::World::empty("lm");
             w.resources
                 .insert(LIGHTMAPS.into(), json!({ "maps": maps }));
@@ -1177,7 +1181,7 @@ mod tests {
         let over = world(json!({"a": {"path": a}, "b": {"path": b}, "c": {"path": small}}));
         let diag = budget_error(&over);
         assert_eq!(diag.path, "/resources/render.lightmaps/maps/c/path");
-        assert!(diag.message.contains("8388609"), "{}", diag.message);
+        assert!(diag.message.contains("16777217"), "{}", diag.message);
         let diag = budget_error(&world(json!({"w/1": {"path": wide}})));
         assert_eq!(diag.path, "/resources/render.lightmaps/maps/w~11/path");
         assert!(diag.message.contains("4096x16"), "{}", diag.message);

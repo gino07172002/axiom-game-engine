@@ -114,6 +114,8 @@ pub struct PlayerSettings {
     pub shadows: ShadowQuality,
     pub fxaa: bool,
     pub ssao: SsaoQuality,
+    /// Whether textures of meshes are compressed on the GPU: a quarter of the memory.
+    pub compress_textures: bool,
 }
 impl Default for PlayerSettings {
     fn default() -> Self {
@@ -130,12 +132,13 @@ impl Default for PlayerSettings {
             shadows: ShadowQuality::Medium,
             fxaa: true,
             ssao: SsaoQuality::High,
+            compress_textures: true,
         }
     }
 }
 
 /// Every key, its kind and (for numbers) its range.
-pub const KEYS: [(&str, &str); 12] = [
+pub const KEYS: [(&str, &str); 13] = [
     ("audio.master", "number 0..1"),
     ("audio.music", "number 0..1"),
     ("audio.sfx", "number 0..1"),
@@ -148,6 +151,7 @@ pub const KEYS: [(&str, &str); 12] = [
     ("quality.shadows", "low|medium|high"),
     ("quality.fxaa", "bool"),
     ("quality.ssao", "off|low|medium|high"),
+    ("quality.compress_textures", "bool"),
 ];
 
 /// The range of a number key.
@@ -185,6 +189,7 @@ impl PlayerSettings {
             "quality.shadows" => json!(self.shadows.name()),
             "quality.fxaa" => json!(self.fxaa),
             "quality.ssao" => json!(self.ssao.name()),
+            "quality.compress_textures" => json!(self.compress_textures),
             _ => return Err(unknown(key)),
         })
     }
@@ -241,6 +246,7 @@ impl PlayerSettings {
             "quality.shadows" => self.shadows = pick(key, value, &ShadowQuality::ALL)?,
             "quality.fxaa" => self.fxaa = flag(value)?,
             "quality.ssao" => self.ssao = pick(key, value, &SsaoQuality::ALL)?,
+            "quality.compress_textures" => self.compress_textures = flag(value)?,
             _ => return Err(unknown(key)),
         }
         Ok(())

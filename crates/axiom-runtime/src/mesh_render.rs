@@ -240,6 +240,9 @@ struct Material {
     /// The box around its vertices in model space.
     bounds: (glam::Vec3, glam::Vec3),
 }
+/// Materials per frame that are made again because a texture of theirs was compressed.
+const MATERIAL_CHANGES: usize = 256;
+
 struct Mesh {
     vertices: wgpu::Buffer,
     /// Vertex data last written to `vertices`; an identical shared buffer is not re-uploaded.
@@ -247,7 +250,7 @@ struct Mesh {
     indices: wgpu::Buffer,
     materials: Vec<Material>,
     /// What the bind groups of the materials read, held for the other meshes to share.
-    _textures: Vec<std::sync::Arc<Shared>>,
+    textures: Vec<std::sync::Arc<Shared>>,
     /// The box around the uploaded vertices.
     bounds: (glam::Vec3, glam::Vec3),
     /// The decal image bound into materials (rebuilt when the entity's decal changes).
@@ -780,6 +783,19 @@ fn upload_lightmap(
     height: u32,
     rgba16f: &[u16],
 ) -> wgpu::TextureView {
+    let mut texels = vec![0; rgba16f.len() / 4];
+    // 4M texels on one thread would hold up the frame.
+    let share = (width as usize * 128).max(texels.len() / 4 + 1);
+    std::thread::scope(|scope| {
+        let mut parts = rgba16f.chunks(share * 4).zip(texels.chunks_mut(share));
+        let first = parts.next();
+        for (from, to) in parts {
+            scope.spawn(move || axiom_texture::pack_light(from, to));
+        }
+        if let Some((from, to)) = first {
+            axiom_texture::pack_light(from, to);
+        }
+    });
     let descriptor = lightmap_texture(width, height);
     let texture = device.create_texture(&descriptor);
     queue.write_texture(
@@ -789,16 +805,18 @@ fn upload_lightmap(
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        bytemuck::cast_slice(rgba16f),
+        bytemuck::cast_slice(&texels),
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(width * 8),
+            bytes_per_row: Some(width * LIGHTMAP_TEXEL_BYTES),
             rows_per_image: Some(height),
         },
         descriptor.size,
     );
     texture.create_view(&Default::default())
 }
+/// Of `Rgb9e5Ufloat`.
+const LIGHTMAP_TEXEL_BYTES: u32 = 4;
 fn lightmap_texture(width: u32, height: u32) -> wgpu::TextureDescriptor<'static> {
     wgpu::TextureDescriptor {
         label: Some("lightmap atlas"),
@@ -810,7 +828,7 @@ fn lightmap_texture(width: u32, height: u32) -> wgpu::TextureDescriptor<'static>
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
+        format: wgpu::TextureFormat::Rgb9e5Ufloat,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     }
@@ -1312,7 +1330,7 @@ impl MeshRenderer {
         Some(serde_json::json!({
             "atlases": lm.atlases.len(),
             "texels": texels,
-            "gpu_bytes": texels * 8,
+            "gpu_bytes": texels * u64::from(LIGHTMAP_TEXEL_BYTES),
             "budget_texels": axiom_core::lightmap::MAX_LIGHTMAP_TEXELS,
             "bound_entities": lm.stats.bound,
             "unused": unused,
@@ -1374,6 +1392,9 @@ impl MeshRenderer {
             self.draws = draw_buffer(device, needed.next_power_of_two());
             replaced = std::mem::take(&mut self.meshes);
         }
+        self.textures.poll(device, queue);
+        // Materials that change over to compressed textures in this frame.
+        let mut changes = MATERIAL_CHANGES;
         self.lightmaps.epoch = self.lightmaps.epoch.wrapping_add(1);
         self.lightmaps.stats.reset();
         if authored_lighting {
@@ -1427,7 +1448,15 @@ impl MeshRenderer {
                 // The entity's decal image changed (edit or file reload): rebind its materials.
                 self.meshes.remove(&key);
             }
-            let old = replaced.remove(&key);
+            let mut old = replaced.remove(&key);
+            if old.is_none() && self.textures.replacing() && changes > 0 {
+                let outdated = |m: &Mesh| m.textures.iter().any(|t| t.outdated());
+                if self.meshes.get(&key).is_some_and(outdated) {
+                    // As with a larger buffer: other bindings, the same geometry.
+                    old = self.meshes.remove(&key);
+                    changes = changes.saturating_sub(frame.asset.materials.len());
+                }
+            }
             let mesh = self.meshes.entry(key.clone()).or_insert_with(|| {
                 let asset = &frame.asset;
                 let mut textures = vec![];
@@ -1535,7 +1564,7 @@ impl MeshRenderer {
                 if let Some(old) = old {
                     return Mesh {
                         materials,
-                        _textures: textures,
+                        textures,
                         decal: image,
                         ..old
                     };
@@ -1556,7 +1585,7 @@ impl MeshRenderer {
                     uploaded: None,
                     indices,
                     materials,
-                    _textures: textures,
+                    textures,
                     bounds: Default::default(),
                     decal: image,
                 }
@@ -1797,8 +1826,15 @@ impl MeshRenderer {
         self.active = active;
         Ok(())
     }
-    pub(crate) fn texture_usage(&self) -> (usize, u64, u64) {
-        self.textures.usage()
+    pub(crate) fn textures(&self) -> &MeshTextures {
+        &self.textures
+    }
+    pub(crate) fn texture_jobs(&mut self) -> &mut crate::texture_jobs::TextureJobs {
+        &mut self.textures.jobs
+    }
+    /// Textures that will still change over to compressed ones.
+    pub(crate) fn textures_pending(&self) -> bool {
+        self.textures.jobs.waiting() > 0 || self.textures.replacing()
     }
     /// Leaves the meshes with `pass_bounds` out of the passes that cannot show them. `passes` is
     /// only asked for when there are such meshes.
@@ -2738,18 +2774,88 @@ pub(crate) mod tests {
         device.poll(wgpu::Maintain::Wait);
     }
 
+    /// Meshes change over to a compressed texture some at a time, and keep their geometry.
+    #[test]
+    fn meshes_change_over_to_a_compressed_texture() {
+        use crate::mesh_textures::tests::{compressing_device, waves};
+        let Some((device, queue)) = compressing_device() else {
+            return;
+        };
+        let mut meshes = renderer(&device, &queue);
+        let ball = ball();
+        let image = waves(64);
+        let count = MATERIAL_CHANGES + 10;
+        let frames: Vec<_> = (0..count)
+            .map(|i| {
+                let mut frame = ball.render_frame().meshes.remove(0);
+                let mut asset = (*frame.asset).clone();
+                asset.key = format!("ball{i}");
+                asset.textures = vec![image.clone()];
+                assert_eq!(asset.materials.len(), 1);
+                asset.materials[0].texture = Some(0);
+                frame.asset = Arc::new(asset);
+                frame.static_geometry = true;
+                frame
+            })
+            .collect();
+        let prepare = |meshes: &mut MeshRenderer| {
+            let mut no_atlas = |_: &str| unreachable!("no lightmap");
+            meshes
+                .prepare(
+                    &device,
+                    &queue,
+                    &frames,
+                    &Default::default(),
+                    true,
+                    &BTreeMap::new(),
+                    &mut no_atlas,
+                    &|_| false,
+                )
+                .unwrap();
+        };
+        prepare(&mut meshes);
+        let geometry = |meshes: &MeshRenderer| -> Vec<_> {
+            let of = |m: &Mesh| (m.vertices.clone(), m.indices.clone(), m.bounds);
+            meshes.meshes.values().map(of).collect()
+        };
+        let before = geometry(&meshes);
+        let old = |meshes: &MeshRenderer| {
+            let old = |m: &&Mesh| m.textures.iter().any(|t| t.outdated());
+            meshes.meshes.values().filter(old).count()
+        };
+        let started = std::time::Instant::now();
+        while meshes.textures.jobs.waiting() > 0 {
+            assert!(started.elapsed().as_secs() < 60);
+            assert!(meshes.textures_pending());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            prepare(&mut meshes);
+        }
+        // The frame that took the texture over changed as many as one may.
+        assert_eq!(old(&meshes), 10);
+        assert!(meshes.textures_pending());
+        prepare(&mut meshes);
+        assert_eq!(old(&meshes), 0);
+        prepare(&mut meshes);
+        assert!(!meshes.textures_pending());
+        assert_eq!(geometry(&meshes), before);
+        let usage = meshes.textures.usage();
+        assert_eq!((usage.textures, usage.compressed), (1, 1));
+        device.poll(wgpu::Maintain::Wait);
+    }
+
     /// Nothing is released for an atlas that cannot fit; otherwise the oldest unbound go first.
     #[test]
     fn lightmap_evictions_admit_only_what_fits() {
         const MI: u64 = 1024 * 1024;
-        // Prepare order a, b, c, d: a and b are bound this prepare (epoch 10) when c is replaced.
+        // Prepare order base, a, b, c, d: base, a and b are bound this prepare (epoch 10) when c is replaced.
         let resident = [
+            ("base", 8 * MI, 10),
             ("a", 4 * MI, 10),
             ("b", MI / 2, 10),
             ("c", MI / 2, 9),
             ("d", 3 * MI, 9),
         ];
-        // 4 Mi beside a and b (4.5) cannot fit: d must not be released for nothing.
+        // 4 Mi beside base, a and b (12.5) cannot fit: d must not be released for nothing.
         assert_eq!(
             lightmap_evictions(resident.into_iter(), "c", 4 * MI, 10),
             None
@@ -2762,7 +2868,7 @@ pub(crate) mod tests {
             lightmap_evictions(resident.into_iter(), "c", MI / 2, 10),
             Some(vec![])
         );
-        let older = [("x", 4 * MI, 2), ("y", 4 * MI, 5)];
+        let older = [("base", 8 * MI, 10), ("x", 4 * MI, 2), ("y", 4 * MI, 5)];
         assert_eq!(
             lightmap_evictions(older.into_iter(), "z", MI, 10),
             Some(vec!["x"])

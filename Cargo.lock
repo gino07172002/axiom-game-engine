@@ -465,6 +465,7 @@ dependencies = [
  "axiom-plugin-rts",
  "axiom-plugin-stats",
  "axiom-rts",
+ "axiom-texture",
  "axiom-ui",
  "axiom-ui-axiom-adapter",
  "bytemuck",
@@ -488,6 +489,10 @@ dependencies = [
  "windows",
  "winit",
 ]
+
+[[package]]
+name = "axiom-texture"
+version = "0.4.0"
 
 [[package]]
 name = "axiom-ui"

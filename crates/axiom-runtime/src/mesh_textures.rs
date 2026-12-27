@@ -1,26 +1,28 @@
 //! The textures of the mesh materials: one on the GPU per image content and use, however many
 //! assets hold the image, each with all its mip levels.
+//!
+//! A new texture is shown as it is. Meanwhile it is compressed ([`crate::texture_jobs`]), and
+//! then the meshes that show it change over to the compressed one, some in every frame.
+use crate::texture_jobs::{Ready, TextureJobs};
 use axiom_animation::Texture;
+/// What a material reads from an image.
+pub(crate) use axiom_texture::Kind as Use;
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
+use wgpu::util::DeviceExt;
 
-/// What a material reads from an image, which decides how its smaller levels are made.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Use {
-    Color,
-    /// Colour of a masked or blended material: what is transparent does not tint its neighbours.
-    Cutout,
-    Linear,
-    /// Tangent-space normals, of length 1 in every level.
-    Normal,
+fn plain_format(usage: Use) -> wgpu::TextureFormat {
+    match usage {
+        Use::Color | Use::Cutout => wgpu::TextureFormat::Rgba8UnormSrgb,
+        Use::Linear | Use::Normal => wgpu::TextureFormat::Rgba8Unorm,
+    }
 }
-
-impl Use {
-    fn format(self) -> wgpu::TextureFormat {
-        match self {
-            Use::Color | Use::Cutout => wgpu::TextureFormat::Rgba8UnormSrgb,
-            Use::Linear | Use::Normal => wgpu::TextureFormat::Rgba8Unorm,
-        }
+fn compressed_format(usage: Use) -> wgpu::TextureFormat {
+    match usage {
+        Use::Color | Use::Cutout => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
+        Use::Linear => wgpu::TextureFormat::Bc7RgbaUnorm,
+        // Without blue: `mesh.wgsl` works it out.
+        Use::Normal => wgpu::TextureFormat::Bc5RgUnorm,
     }
 }
 
@@ -28,8 +30,17 @@ impl Use {
 pub(crate) struct Shared {
     pub(crate) view: wgpu::TextureView,
     bytes: u64,
+    compressed: bool,
+    /// The compressed one that takes its place.
+    next: OnceLock<Arc<Shared>>,
     /// Keeps the address of the pixels, which is the key, from being used again.
     _pixels: Weak<Vec<u8>>,
+}
+
+impl Shared {
+    pub(crate) fn outdated(&self) -> bool {
+        self.next.get().is_some()
+    }
 }
 
 pub(crate) struct MeshTextures {
@@ -47,6 +58,19 @@ pub(crate) struct MeshTextures {
     halve_normal: wgpu::RenderPipeline,
     /// The levels of the textures made since the last [`Self::submit`].
     encoder: Option<wgpu::CommandEncoder>,
+    pub(crate) jobs: TextureJobs,
+    /// Those with a compressed one in their place that some mesh still shows.
+    outdated: Vec<Weak<Shared>>,
+}
+
+/// `observe` -> `metrics.mesh_textures`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Usage {
+    pub(crate) textures: usize,
+    pub(crate) bytes: u64,
+    /// If every mesh had its own.
+    pub(crate) separate_bytes: u64,
+    pub(crate) compressed: usize,
 }
 
 impl MeshTextures {
@@ -107,9 +131,9 @@ impl MeshTextures {
         };
         Self {
             shared: HashMap::new(),
-            white: pixel([255; 4], Use::Color.format()),
-            white_linear: pixel([255; 4], Use::Linear.format()),
-            flat_normal: pixel([128, 128, 255, 255], Use::Normal.format()),
+            white: pixel([255; 4], plain_format(Use::Color)),
+            white_linear: pixel([255; 4], plain_format(Use::Linear)),
+            flat_normal: pixel([128, 128, 255, 255], plain_format(Use::Normal)),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("material sampler"),
                 address_mode_u: wgpu::AddressMode::Repeat,
@@ -126,12 +150,16 @@ impl MeshTextures {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
-            halve_color: halve("average", Use::Color.format()),
-            halve_cutout: halve("average_opaque", Use::Cutout.format()),
-            halve_linear: halve("average", Use::Linear.format()),
-            halve_normal: halve("average_normal", Use::Normal.format()),
+            halve_color: halve("average", plain_format(Use::Color)),
+            halve_cutout: halve("average_opaque", plain_format(Use::Cutout)),
+            halve_linear: halve("average", plain_format(Use::Linear)),
+            halve_normal: halve("average_normal", plain_format(Use::Normal)),
             halve_layout,
             encoder: None,
+            jobs: TextureJobs::new(
+                (device.features()).contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+            ),
+            outdated: vec![],
         }
     }
 
@@ -149,7 +177,7 @@ impl MeshTextures {
         }
         let (width, height) = (image.width, image.height);
         let levels = width.max(height).max(1).ilog2() + 1;
-        let format = usage.format();
+        let format = plain_format(usage);
         let (texture, view) = upload(device, queue, width, height, &image.rgba, format, levels);
         self.make_levels(device, &texture, usage);
         let bytes = (0..levels)
@@ -158,10 +186,68 @@ impl MeshTextures {
         let texture = Arc::new(Shared {
             view,
             bytes,
+            compressed: false,
+            next: OnceLock::new(),
             _pixels: Arc::downgrade(&image.rgba),
         });
         self.shared.insert(key, Arc::downgrade(&texture));
+        self.jobs.request(key, &image.rgba, (width, height));
         texture
+    }
+
+    /// Takes over the textures that were compressed meanwhile.
+    pub(crate) fn poll(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        for ready in self.jobs.poll() {
+            self.replace(device, queue, ready);
+        }
+        self.outdated.retain(|t| t.strong_count() > 0);
+    }
+
+    /// Whether some mesh still shows a texture that has a compressed one in its place.
+    pub(crate) fn replacing(&self) -> bool {
+        !self.outdated.is_empty()
+    }
+
+    fn replace(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ready: Ready) {
+        let Some(old) = self.shared.get(&ready.key).and_then(Weak::upgrade) else {
+            // No mesh shows it any more.
+            return;
+        };
+        let (width, height) = ready.size;
+        let mut usage = wgpu::TextureUsages::TEXTURE_BINDING;
+        if cfg!(test) {
+            usage |= wgpu::TextureUsages::COPY_SRC;
+        }
+        let texture = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("compressed mesh texture"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: axiom_texture::levels(width, height),
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: compressed_format(ready.key.1),
+                usage,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::MipMajor,
+            &ready.bytes,
+        );
+        let new = Arc::new(Shared {
+            view: texture.create_view(&Default::default()),
+            bytes: ready.bytes.len() as u64,
+            compressed: true,
+            next: OnceLock::new(),
+            _pixels: old._pixels.clone(),
+        });
+        self.shared.insert(ready.key, Arc::downgrade(&new));
+        if old.next.set(new).is_ok() {
+            self.outdated.push(Arc::downgrade(&old));
+        }
     }
 
     fn make_levels(&mut self, device: &wgpu::Device, texture: &wgpu::Texture, usage: Use) {
@@ -228,14 +314,20 @@ impl MeshTextures {
         self.shared.retain(|_, t| t.strong_count() > 0);
     }
 
-    /// `(textures, bytes, bytes if every mesh had its own)`.
-    pub(crate) fn usage(&self) -> (usize, u64, u64) {
-        let live = self.shared.values().filter_map(Weak::upgrade);
-        live.fold((0, 0, 0), |(n, bytes, separate), t| {
+    pub(crate) fn usage(&self) -> Usage {
+        let mut usage = Usage::default();
+        for t in self.shared.values().chain(&self.outdated) {
+            let Some(t) = t.upgrade() else {
+                continue;
+            };
             // One of the strong references is the one just made.
             let holders = Arc::strong_count(&t) as u64 - 1;
-            (n + 1, bytes + t.bytes, separate + t.bytes * holders)
-        })
+            usage.textures += usize::from(!t.outdated());
+            usage.bytes += t.bytes;
+            usage.separate_bytes += t.bytes * holders;
+            usage.compressed += usize::from(t.compressed);
+        }
+        usage
     }
 }
 
@@ -300,6 +392,17 @@ pub(crate) mod tests {
         pollster::block_on(adapter.request_device(&Default::default(), None)).ok()
     }
 
+    /// One that has compressed textures.
+    pub(crate) fn compressing_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let descriptor = wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::TEXTURE_COMPRESSION_BC,
+            ..Default::default()
+        };
+        pollster::block_on(adapter.request_device(&descriptor, None)).ok()
+    }
+
     /// The pixels of a small level, read back.
     fn level(
         device: &wgpu::Device,
@@ -354,7 +457,7 @@ pub(crate) mod tests {
         let mut textures = MeshTextures::new(&device, &queue);
         let pixels = (0..16).flat_map(|i| if (i + i / 4) % 2 == 0 { a } else { b });
         let pixels: Vec<u8> = pixels.collect();
-        let (texture, _) = upload(&device, &queue, 4, 4, &pixels, usage.format(), 3);
+        let (texture, _) = upload(&device, &queue, 4, 4, &pixels, plain_format(usage), 3);
         textures.make_levels(&device, &texture, usage);
         textures.submit(&queue);
         Some([1, 2].map(|l| level(&device, &queue, &texture, l)))
@@ -390,7 +493,7 @@ pub(crate) mod tests {
         let (device, queue) = device().unwrap();
         let mut textures = MeshTextures::new(&device, &queue);
         let row = [[0, 255, 0, 0], [255, 0, 0, 255], [0, 255, 0, 0]].concat();
-        let format = Use::Cutout.format();
+        let format = plain_format(Use::Cutout);
         let (texture, _) = upload(&device, &queue, 3, 1, &row, format, 2);
         textures.make_levels(&device, &texture, Use::Cutout);
         textures.submit(&queue);
@@ -418,12 +521,251 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&first, &same) && !Arc::ptr_eq(&first, &normal));
         // 8x2, 4x1, 2x1, 1x1.
         let bytes = (16 + 4 + 2 + 1) * 4;
-        assert_eq!(textures.usage(), (3, 3 * bytes, 4 * bytes));
+        let usage = |textures, bytes, separate_bytes| Usage {
+            textures,
+            bytes,
+            separate_bytes,
+            compressed: 0,
+        };
+        assert_eq!(textures.usage(), usage(3, 3 * bytes, 4 * bytes));
         drop((first, same, third));
         textures.submit(&queue);
         textures.prune();
-        assert_eq!(textures.usage(), (1, bytes, bytes));
+        assert_eq!(textures.usage(), usage(1, bytes, bytes));
         assert_eq!(textures.shared.len(), 1);
+        device.poll(wgpu::Maintain::Wait);
+    }
+
+    /// Four numbers from 0 to 1 per texel of a level, as a shader reads them.
+    fn seen(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        level: u32,
+    ) -> Vec<[f32; 4]> {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(
+                "@group(0) @binding(0) var image: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<vec4<f32>>;
+@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) at: vec3<u32>) {
+ out[at.y * textureDimensions(image).x + at.x] = textureLoad(image, at.xy, 0);
+}"
+                .into(),
+            ),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: None,
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let (width, height) = (
+            (texture.width() >> level).max(1),
+            (texture.height() >> level).max(1),
+        );
+        let buffer = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(width * height) * 16,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let out = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let back = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level: level,
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: out.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(width, height, 1);
+        drop(pass);
+        encoder.copy_buffer_to_buffer(&out, 0, &back, 0, back.size());
+        queue.submit([encoder.finish()]);
+        back.slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::Maintain::Wait);
+        let bytes = back.slice(..).get_mapped_range();
+        bytemuck::cast_slice::<u8, [f32; 4]>(&bytes).to_vec()
+    }
+
+    fn noise(seed: &mut u32) -> u8 {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*seed >> 24) as u8
+    }
+
+    /// Blocks of all sorts: what the GPU makes of them is what the encoder meant.
+    #[test]
+    fn the_gpu_reads_a_block_as_it_was_meant() {
+        let Some((device, queue)) = compressing_device() else {
+            return;
+        };
+        let mut seed = 5;
+        // Two colours apart, some of it see-through: every mode has a turn.
+        let rgba: Vec<u8> = (0..64 * 64)
+            .flat_map(|i: u32| {
+                let (x, y) = (i % 64, i / 64);
+                let second = (x * 3 + y) / 7 % 2 == 0;
+                let mut texel = if second {
+                    [200, 40, 90, 255]
+                } else {
+                    [30, 90, 160, 255]
+                };
+                for c in &mut texel[..3] {
+                    *c += noise(&mut seed) % 40;
+                }
+                if y >= 32 && x % 5 == 0 {
+                    texel[3] = noise(&mut seed);
+                }
+                texel
+            })
+            .collect();
+        let mut modes = std::collections::BTreeSet::new();
+        for (usage, format, step) in [
+            (Use::Linear, axiom_texture::Format::Bc7, 0.5 / 255.0),
+            (Use::Normal, axiom_texture::Format::Bc5, 1.01 / 255.0),
+        ] {
+            let mut blocks = vec![];
+            // Some of these are refused as pictures; the blocks are fine.
+            for y in (0..64).step_by(4) {
+                for x in (0..64).step_by(4) {
+                    let texels = std::array::from_fn(|i| {
+                        let at = ((y + i / 4) * 64 + x + i % 4) * 4;
+                        rgba[at..at + 4].try_into().unwrap()
+                    });
+                    blocks.push(axiom_texture::encode(&texels, usage));
+                }
+            }
+            if format == axiom_texture::Format::Bc7 {
+                modes.extend(blocks.iter().map(|b| b[0].trailing_zeros()));
+                blocks.extend(axiom_texture::every_division());
+            }
+            let height = blocks.len() as u32 / 16 * 4;
+            let texture = device.create_texture_with_data(
+                &queue,
+                &wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: 64,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: compressed_format(usage),
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                Default::default(),
+                blocks.as_flattened(),
+            );
+            let shown = seen(&device, &queue, &texture, 0);
+            for (i, block) in blocks.iter().enumerate() {
+                for (k, meant) in axiom_texture::decode(*block, format).iter().enumerate() {
+                    let at = (i / 16 * 4 + k / 4) * 64 + i % 16 * 4 + k % 4;
+                    for c in 0..4 {
+                        let off = shown[at][c] - f32::from(meant[c]) / 255.0;
+                        assert!(off.abs() < step, "{usage:?} {i} {k} {c}: {off}");
+                    }
+                }
+            }
+        }
+        assert_eq!(modes.into_iter().collect::<Vec<_>>(), [1, 5, 6]);
+    }
+
+    /// The compressor makes the levels itself; they are those of the GPU.
+    #[test]
+    fn both_ways_to_make_a_level_agree() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut seed = 9;
+        for (width, height) in [(16, 16), (12, 7), (5, 1), (1, 3)] {
+            let rgba: Vec<u8> = (0..width * height * 4).map(|_| noise(&mut seed)).collect();
+            for usage in [Use::Color, Use::Cutout, Use::Linear, Use::Normal] {
+                let mut textures = MeshTextures::new(&device, &queue);
+                let format = plain_format(usage);
+                let (texture, _) = upload(&device, &queue, width, height, &rgba, format, 2);
+                textures.make_levels(&device, &texture, usage);
+                textures.submit(&queue);
+                let gpu = level(&device, &queue, &texture, 1);
+                let cpu = axiom_texture::halve(width, height, &rgba, usage, &|| false).unwrap();
+                for (i, (a, b)) in gpu.iter().zip(cpu.chunks(4)).enumerate() {
+                    assert!(
+                        near(*a, b.try_into().unwrap()),
+                        "{usage:?} {width}x{height} {i}: {a:?} {b:?}"
+                    );
+                }
+                assert_eq!(gpu.len() * 4, cpu.len());
+            }
+        }
+    }
+
+    pub(crate) fn waves(side: u32) -> Texture {
+        let texel = |i: u32| [(i % side * 2) as u8, (i / side * 2) as u8, 90, 255];
+        Texture::new(side, side, (0..side * side).flat_map(texel).collect())
+    }
+
+    #[test]
+    fn a_compressed_texture_takes_the_place_of_the_plain_one() {
+        let Some((device, queue)) = compressing_device() else {
+            return;
+        };
+        let image = waves(64);
+        let mut textures = MeshTextures::new(&device, &queue);
+        let plain = textures.get(&device, &queue, &image, Use::Color);
+        let (small, large) = (
+            axiom_texture::compressed_bytes(64, 64),
+            (0..7).map(|l| 4 * (64u64 >> l).pow(2)).sum::<u64>(),
+        );
+        assert!(!textures.replacing() && textures.jobs.waiting() == 1);
+        assert_eq!(textures.usage().bytes, large);
+        let started = std::time::Instant::now();
+        while textures.jobs.waiting() > 0 {
+            textures.poll(&device, &queue);
+            assert!(started.elapsed().as_secs() < 60);
+        }
+        // Until the mesh takes the new one both are there.
+        assert!(plain.outdated() && textures.replacing());
+        let usage = textures.usage();
+        assert_eq!((usage.textures, usage.compressed), (1, 1));
+        assert_eq!(usage.bytes, small + large);
+        let new = textures.get(&device, &queue, &image, Use::Color);
+        assert!(new.compressed && !new.outdated() && !Arc::ptr_eq(&new, &plain));
+        assert_eq!(textures.jobs.waiting(), 0);
+        drop(plain);
+        textures.poll(&device, &queue);
+        assert!(!textures.replacing());
+        let only = Usage {
+            textures: 1,
+            bytes: small,
+            separate_bytes: small,
+            compressed: 1,
+        };
+        assert_eq!(textures.usage(), only);
+        textures.submit(&queue);
         device.poll(wgpu::Maintain::Wait);
     }
 }

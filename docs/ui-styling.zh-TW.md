@@ -121,7 +121,7 @@ ui fade {"variable":"screen_cover","color":[24,46,54,255],"ticks":90,"direction"
 
 ## 玩家設定(音量等)
 
-- 引擎定義固定的設定鍵:`audio.master`、`audio.music`、`audio.sfx`(0–1)、`mouse.sensitivity`(0.1–5)、`mouse.invert_y`、`display.mode`(window / borderless / fullscreen)、`display.vsync`、`display.render_scale`(0.5–1)、`display.max_fps`(0–360,0 = 不限)、`quality.shadows`(low / medium / high)、`quality.fxaa`、`quality.ssao`(off / low / medium / high)。
+- 引擎定義固定的設定鍵:`audio.master`、`audio.music`、`audio.sfx`(0–1)、`mouse.sensitivity`(0.1–5)、`mouse.invert_y`、`display.mode`(window / borderless / fullscreen)、`display.vsync`、`display.render_scale`(0.5–1)、`display.max_fps`(0–360,0 = 不限)、`quality.shadows`(low / medium / high)、`quality.fxaa`、`quality.ssao`(off / low / medium / high)、`quality.compress_textures`。
 - 作者用 `settings default KEY VALUE` 寫預設值(`game.settings` 資源)。
 - 玩家改設定用指令 `{"kind":"setting","key":…,"value":…}`:按鈕直接送,滑桿寫成 `"command":{"kind":"setting","key":"audio.master"}`(值由滑桿填入)。
 - 設定存在玩家自己的設定檔 `settings/<world id>.json`(資料庫旁;打包的遊戲在 `%APPDATA%\Axiom\<id>\settings\`),不進世界的修訂、也不進存檔;重開遊戲時讀回。設定檔壞掉時用預設值並回報。
@@ -143,6 +143,7 @@ ui fade {"variable":"screen_cover","color":[24,46,54,255],"ticks":90,"direction"
     - `quality.fxaa` 關掉時,即使世界的 `post antialiasing fxaa` 開著也不跑 FXAA。
     - 開著時照世界的設定,不會替沒開 FXAA 的世界加上。
     - `quality.ssao` 決定世界開的 SSAO 怎麼算:`high`(預設,和以前一樣)、`medium`(四分之一的像素)、`low`(再把取樣減半)、`off`。
+    - `quality.compress_textures`(預設 true)把模型的貼圖壓成四分之一的記憶體;改變後,之後載入的模型才會照新的設定(見 `docs/materials.zh-TW.md`)。
     - `observe` 的 `metrics.quality` 回報 `shadow_map`、`fxaa` 和 `ssao`。
 
 ## 在編輯器裡
