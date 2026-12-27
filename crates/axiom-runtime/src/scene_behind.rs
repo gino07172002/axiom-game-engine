@@ -17,13 +17,7 @@ pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         label: Some("scene behind"),
         entries: &[
             texture(0, wgpu::TextureSampleType::Float { filterable: true }),
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            texture(2, wgpu::TextureSampleType::Depth),
+            texture(1, wgpu::TextureSampleType::Depth),
         ],
     })
 }
@@ -34,12 +28,6 @@ fn bind(
     color: &wgpu::Texture,
     depth: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("scene behind"),
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        ..Default::default()
-    });
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("scene behind"),
         layout,
@@ -52,10 +40,6 @@ fn bind(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::Sampler(&sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
                 resource: wgpu::BindingResource::TextureView(depth),
             },
         ],
@@ -431,6 +415,16 @@ mod tests {
         assert!(near(seen, [0.5, 0.01, 0.4]), "{seen:?}");
         let seen = at(&pixels, 0, 32);
         assert!(near(seen, [0.5, 0.49, 0.56]), "{seen:?}");
+        // At the upper edge 10 m up.
+        let seen = at(&pixels, 32, 0);
+        assert!(near(seen, [0.5, 0.01, 0.56]), "{seen:?}");
+        // Between two pixels it is one of them, not a mixture: red only on the left.
+        let hook = "fn surface(s: SurfaceInput) -> vec4<f32> { let b = axiom_scene_behind(axiom_screen_uv(s.world_position) + vec2<f32>(0.4 / 64.0, 0.0)); return vec4<f32>(b.color.r, step(0.0, b.position.x), 0.0, 1.0); }";
+        let pixels = draw(hook, WHOLE, true).unwrap();
+        for (x, seen) in [(31, [1.0, 0.0, 0.0]), (32, [0.0, 1.0, 0.0])] {
+            let pixel = at(&pixels, x, 20);
+            assert!(near(pixel, seen), "{x}: {pixel:?}");
+        }
     }
 
     /// A camera beside another one sees its own part only.

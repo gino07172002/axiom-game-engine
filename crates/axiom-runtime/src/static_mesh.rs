@@ -928,6 +928,25 @@ mod tests {
             drawn(&frame),
             [("here".into(), true), ("there_with_shadow".into(), false)]
         );
+        // A camera of another input context looks that way: nobody sees through it.
+        let mut routed = behind.clone();
+        let mut watching = routed.entities[0].clone();
+        watching.id = "watching".into();
+        watching.components.get_mut("core.transform").unwrap()["rotation"] =
+            json!(glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2).to_array());
+        routed.entities.push(watching);
+        routed.capabilities.insert("input".into(), 1);
+        let context = |camera| json!({"label": camera, "systems": [SYSTEM], "cameras": [camera], "capture_pointer": false});
+        let mut contexts =
+            json!({"initial": "a", "contexts": {"a": context("cam"), "b": context("watching")}});
+        let mut seen = |initial| {
+            contexts["initial"] = json!(initial);
+            let resources = &mut routed.resources;
+            resources.insert("input.contexts".into(), contexts.clone());
+            drawn(&runtime(&routed).render_frame())
+        };
+        assert_eq!(seen("a"), drawn(&frame));
+        assert_eq!(seen("b").len(), 3);
         // A system can still turn the camera.
         frame.views[0].forward *= -1.0;
         assert!(drawn(&frame)[1].1);

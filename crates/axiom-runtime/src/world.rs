@@ -1152,6 +1152,9 @@ pub trait RuntimeSystem: Any + Send {
     ) -> Result<()> {
         Ok(())
     }
+    /// Adds what this system draws. A camera belongs where the step put it: static meshes were
+    /// left out by where the cameras were before any system extracted, for the picture and for
+    /// the reflection probes near it, so a cut made here shows places with holes.
     fn extract(&self, _state: &RuntimeState, _frame: &mut RenderFrame) {}
     /// The system's HUD: what it shows, for the host to draw. The simulation trait names no UI
     /// backend.
@@ -1941,7 +1944,7 @@ enum Culling<'a> {
     Nothing,
 }
 /// Id of the views that are only there while the systems cull.
-const ONLY_CULLS: &str = "engine.culling";
+pub(crate) const ONLY_CULLS: &str = "engine.culling";
 
 /// Engine-level free review/inspection camera override (`camera.override`, G-15).
 #[derive(Clone, Debug, PartialEq)]
@@ -4208,9 +4211,7 @@ impl WorldRuntime {
         if !frame.settings.shadow_follow_camera {
             return None;
         }
-        let contexts = self.state.contexts.as_ref();
-        let drawn = |v: &&RenderView| contexts.is_none_or(|c| c.camera(&v.id));
-        let v = frame.views.iter().find(drawn)?;
+        let v = frame.views.first()?;
         let look_dist = (frame.settings.shadow_extent * 0.4).min(12.0);
         Some(v.eye + v.forward * look_dist)
     }
@@ -4417,6 +4418,12 @@ impl WorldRuntime {
                 }
             }
         }
+        let shown = |v: &RenderView| {
+            let contexts = self.state.contexts.as_ref();
+            contexts.is_none_or(|c| c.camera(&v.id))
+        };
+        // Nothing is kept or left out for a camera that is not shown.
+        frame.views.retain(shown);
         // Systems cull by the shadow centre; the views can still change until they are done.
         let shadow_center = self.shadow_center(&frame);
         frame.shadow_center = shadow_center;
@@ -4437,9 +4444,7 @@ impl WorldRuntime {
         }
         frame.views.retain(|v| v.id != ONLY_CULLS);
         frame.views.append(&mut unused);
-        if let Some(contexts) = &self.state.contexts {
-            frame.views.retain(|v| contexts.camera(&v.id));
-        }
+        frame.views.retain(shown);
         if let Some(view) = override_view {
             frame.views = vec![view];
             frame.shadow_center = shadow_center;

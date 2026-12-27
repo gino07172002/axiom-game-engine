@@ -1186,7 +1186,8 @@ impl Default for ReflectionProbeSource {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbeRefresh {
-    /// Bake once when loaded (or when `render.bake_probes` is called).
+    /// Bake each time the probe comes into use: once when loaded, and again whenever it was left
+    /// out for nearer ones. Also when `render.bake_probes` is called or its `source` changes.
     OnLoad,
     /// Bake again when something the capture can show changes: an object, light or shadow within
     /// its reach (`far` along each axis), the sky, or the probe itself. The camera does not count.
@@ -1307,7 +1308,7 @@ pub fn reflection_probe_schema() -> Value {
         "diffuse_intensity": "optional 0..2 (default 0.5): blends prefiltered diffuse irradiance over global ambient inside the probe volume",
         "priority": "optional integer -100..100 (default 0): higher priority wins where volumes overlap (tie-broken by smaller volume), and is used first when there are more probes than fit",
         "source": "{mode: scene, near? 0.1, far? 120, capture_sky? true, background_color? [0,0,0]} | {mode: equirectangular, path: '.hdr/.png', rotation_degrees? 0} | {mode: gradient, sky, equator, ground: rgb}",
-        "refresh": "optional on_load | on_change (default on_change) for scene probes; on_change captures again whenever something within far of the probe (along each axis) changes, so keep far small or use on_load near things that always move",
+        "refresh": "optional on_load | on_change (default on_change) for scene probes; on_load captures each time the probe comes into use (once, when no more than fit are enabled); on_change captures again whenever something within far of the probe (along each axis) changes, so keep far small or use on_load near things that always move",
         "enabled": "optional bool (default true)",
         "budget": format!("up to {MAX_AUTHORED_REFLECTION_PROBES} authored probes per world; {MAX_REFLECTION_PROBES} at a time on the GPU, by priority, then those whose box the camera is in, then the nearest boxes ({IBL_CUBEMAP_RES}x{IBL_CUBEMAP_RES} Rgba16Float, {IBL_PREFILTER_MIPS} GGX mips + {IBL_IRRADIANCE_RES}x{IBL_IRRADIANCE_RES} irradiance)")
     })

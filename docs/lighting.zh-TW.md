@@ -171,7 +171,7 @@
 
 ### 反射探針(`render.reflection_probe`)什麼時候重拍
 
-`render.bake_probes {}` 重拍全部,並重新讀圖檔;`render.bake_probes {"probe": "ID"}` 只重拍那一個(圖檔不重新檢查有沒有改過;還在記憶體裡就用那一份)。執行中一幀最多拍 2 個,所以重拍全部要好幾幀;不在用的等到用到時才拍。
+`render.bake_probes {}` 重拍全部,並重新讀圖檔;`render.bake_probes {"probe": "ID"}` 只重拍那一個(圖檔不重新檢查有沒有改過;還在記憶體裡就用那一份。讀不到的圖修好後,要用 `{}` 重拍全部)。執行中一幀最多拍 2 個,所以重拍全部要好幾幀;不在用的等到用到時才拍。
 
 `source: {mode: "scene"}` 的探針有兩種 `refresh`:
 

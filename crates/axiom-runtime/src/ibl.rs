@@ -1225,7 +1225,11 @@ pub(crate) fn within_choice(frame: &RenderFrame) -> Vec<&SceneProbe> {
     }
     let mut near = vec![false; probes.len()];
     let mut ranked = Vec::with_capacity(probes.len());
-    for eye in eyes_of(frame) {
+    let mut eyes = eyes_of(frame);
+    if frame.views.iter().all(|v| v.id == crate::world::ONLY_CULLS) {
+        eyes.push(crate::render::PREVIEW_EYE);
+    }
+    for eye in eyes {
         ranked.clear();
         for sp in probes {
             // A picture that cannot be read leaves its place to the next probe.
@@ -5911,6 +5915,10 @@ mod tests {
             assert!(ids(&plan).contains(&room), "room {room}: {:?}", ids(&plan));
             assert_eq!(plan.layers, [0, 1, 2, 3, 4, 5, 6, 7]);
         }
+        // A world without a camera is shown from the middle.
+        assert!(frame.views.is_empty());
+        let plan = IblPlan::build(&frame, FrameWorldSig::default());
+        assert_eq!(ids(&plan), [0, 1, 2, 3, 4, 5, 6, 7]);
         // Two cameras: each has the probe of its room.
         let two = choose(&frame, &[eye(0.0)[0], eye(490.0)[0]], None, true);
         assert!(ids(&two).contains(&0) && ids(&two).contains(&49));
@@ -5932,8 +5940,9 @@ mod tests {
         let frame = row_of_rooms(50).render_frame();
         let owners_of = |plan: &IblPlan| -> LayerOwners {
             let mut owners = LayerOwners::default();
-            for (sp, layer) in plan.probes.iter().zip(&plan.layers) {
+            for (i, (sp, layer)) in plan.probes.iter().zip(&plan.layers).enumerate() {
                 assert!(owners[*layer].is_none(), "layer {layer} given twice");
+                assert_eq!(plan.uniform.probes[i].params[2], *layer as f32);
                 owners[*layer] = Some((plan.world_instance_id, sp.id.clone()));
             }
             owners
@@ -6027,6 +6036,18 @@ mod tests {
                     owners[*layer] = Some((plan.world_instance_id, sp.id.clone()));
                 }
             }
+        }
+        // A game without a camera is shown from the middle, also beside the Scene view of an
+        // editor, which is gone when the probes are chosen.
+        frame.views = vec![camera(1000.0)];
+        frame.views[0].id = crate::world::ONLY_CULLS.into();
+        let kept: Vec<String> = within_choice(&frame)
+            .iter()
+            .map(|sp| sp.id.clone())
+            .collect();
+        frame.views.clear();
+        for sp in &IblPlan::build(&frame, sig).probes {
+            assert!(kept.contains(&sp.id), "{}", sp.id);
         }
     }
 
