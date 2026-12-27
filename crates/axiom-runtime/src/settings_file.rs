@@ -71,6 +71,9 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Another program may hold the file for a moment.
+const TRIES: usize = 5;
+
 fn write_all((state, done): &(Mutex<State>, Condvar), write: Write) {
     loop {
         let mut now = lock(state);
@@ -80,8 +83,12 @@ fn write_all((state, done): &(Mutex<State>, Condvar), write: Write) {
             return;
         };
         drop(now);
-        if let Err(e) = write(&path, &settings) {
-            eprintln!("settings: could not write {}: {e}", path.display());
+        for left in (0..TRIES).rev() {
+            match write(&path, &settings) {
+                Ok(()) => break,
+                Err(_) if left > 0 => std::thread::sleep(Duration::from_millis(200)),
+                Err(e) => eprintln!("settings: could not write {}: {e}", path.display()),
+            }
         }
         let mut now = lock(state);
         if now.unsaved.get(&path) == Some(&settings) {
@@ -107,8 +114,12 @@ mod tests {
     fn slowly(path: &Path, settings: &PlayerSettings) -> std::io::Result<()> {
         std::thread::sleep(Duration::from_millis(50));
         let mut written = WRITTEN.lock().unwrap();
+        // The first time the file is held by another program.
         written.push((path.to_owned(), settings.music));
-        Ok(())
+        match written.len() {
+            1 => Err(std::io::ErrorKind::PermissionDenied.into()),
+            _ => Ok(()),
+        }
     }
 
     #[test]
@@ -131,5 +142,6 @@ mod tests {
         let last = |path: &PathBuf| written.iter().rfind(|w| w.0 == *path).unwrap().1;
         assert_eq!((last(&a), last(&b)), (1.0, 0.5));
         assert!(written.len() < 50, "{written:?}");
+        assert_eq!(written[0], written[1], "tried again");
     }
 }

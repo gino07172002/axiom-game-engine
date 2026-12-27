@@ -3217,15 +3217,18 @@ impl App {
                 self.runtime.drop_queued_settings();
                 self.runtime.restore_player_settings(settings);
                 self.settings_written = self.runtime.player_settings().1;
-            } else if let Ok(raw) =
-                axiom_core::read_bounded_string(&path, 65_536, "player settings")
-            {
+            } else if path.exists() {
+                let raw = axiom_core::read_bounded_string(&path, 65_536, "player settings");
                 let source = &self.runtime.state.compiled.source;
                 let base = axiom_core::settings::defaults(source.resources.get("game.settings"))
                     .unwrap_or_default();
-                let (settings, problems) = match serde_json::from_str::<serde_json::Value>(&raw) {
+                let value = raw.map_err(|e| format!("{e:#}")).and_then(|raw| {
+                    serde_json::from_str::<serde_json::Value>(&raw)
+                        .map_err(|e| format!("not JSON: {e}"))
+                });
+                let (settings, problems) = match value {
                     Ok(v) => axiom_core::settings::PlayerSettings::merged(base, &v),
-                    Err(e) => (base, vec![format!("not JSON: {e}")]),
+                    Err(e) => (base, vec![e]),
                 };
                 for p in problems {
                     // A damaged file never stops the game: the default is kept.
