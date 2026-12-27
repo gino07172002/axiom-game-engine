@@ -2641,7 +2641,7 @@ impl WorldRuntime {
 
     /// Gives `next` (a rebuilt runtime: checkpoint load, content reload, editor Play) this
     /// runtime's player settings, with those still queued here, in place of what `next` asked
-    /// for while it started. Both are of the same world.
+    /// for while it was built. Both are of the same world.
     pub(crate) fn carry_player_settings(&self, next: &mut WorldRuntime) {
         next.state.queued_settings.clear();
         next.player = self.player;
@@ -3423,6 +3423,9 @@ impl WorldRuntime {
                 &mut next.systems,
             );
             extensions_ready(&next.registry.extensions, &mut next.state)?;
+            if same_world {
+                self.carry_player_settings(&mut next);
+            }
             next.state.validate()?;
             let transfer_ms = ms(transfer);
             let phase = std::time::Instant::now();
@@ -3486,10 +3489,8 @@ impl WorldRuntime {
             if next.state.scene_active_override.is_some() {
                 next.state.sync_scenes();
             }
-            // The player's settings stay across content reloads of the same world.
             if next.state.compiled.source.id == self.state.compiled.source.id {
                 next.world_instance_id = self.world_instance_id;
-                self.carry_player_settings(next);
                 // Plays queued but not applied yet survive the edit while their player and
                 // clip do; a play the new runtime queued while starting is newer and wins.
                 // Systems that drop their own cues on a reload remove them in `transfer`.

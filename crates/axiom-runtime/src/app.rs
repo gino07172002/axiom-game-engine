@@ -3201,11 +3201,9 @@ impl App {
             .join(format!("{id}.json"))
     }
 
-    /// Player settings (plan S1), once per frame and only on change: loads the file when the
-    /// world changes, applies changed settings to the host (master volume), and writes them
-    /// back (atomically, on a short-lived thread: never file I/O on the frame).
-    /// A headless run reads the file and leaves it as it is.
-    fn sync_player_settings(&mut self) {
+    /// Player settings (plan S1), only on change: loads the file when the world changes and
+    /// applies changed settings to the host (volumes, display).
+    fn apply_player_settings(&mut self) {
         if self.runtime.state.compiled.source.id != self.settings_world {
             self.settings_world = self.runtime.state.compiled.source.id.clone();
             let path = self.settings_file(&self.settings_world);
@@ -3262,6 +3260,15 @@ impl App {
                 self.display_applied = rev;
             }
         }
+    }
+
+    /// Applies the settings and writes changed ones back, once at the end of a frame
+    /// (atomically, on a short-lived thread: never file I/O on the frame). A headless run
+    /// reads the file and leaves it as it is.
+    fn sync_player_settings(&mut self) {
+        self.apply_player_settings();
+        let (settings, rev) = self.runtime.player_settings();
+        let settings = *settings;
         if rev != self.settings_written {
             self.settings_written = rev;
             if self.is_headless() {
@@ -3287,22 +3294,25 @@ impl App {
         }
     }
 
-    /// The player's file comes before what commands and steps of a new world change.
-    fn read_settings_of_a_new_world(&mut self) {
-        if self.runtime.state.compiled.source.id != self.settings_world {
+    /// Before the runtime of world `id` takes the place of this one: what still waits in this
+    /// one goes to the file of its own world. Afterwards `apply_player_settings` reads the file
+    /// of the new one, before its commands and steps change something.
+    fn leave_world(&mut self, id: &str) {
+        if id != self.runtime.state.compiled.source.id {
+            self.runtime.apply_queued_settings();
             self.sync_player_settings();
         }
     }
 
-    /// The settings of the runtime that Play or Stop puts aside go to `next`; of another world,
-    /// what still waits goes to the file of that world.
-    fn hand_over_settings(&mut self, next: &mut WorldRuntime) {
+    /// Puts `next` in the place of the runtime (Play, Stop, Restart) with the player's settings.
+    fn change_runtime(&mut self, mut next: WorldRuntime) -> WorldRuntime {
+        self.leave_world(&next.state.compiled.source.id);
         if next.state.compiled.source.id == self.runtime.state.compiled.source.id {
-            self.runtime.carry_player_settings(next);
-        } else {
-            self.runtime.apply_queued_settings();
-            self.sync_player_settings();
+            self.runtime.carry_player_settings(&mut next);
         }
+        let old = std::mem::replace(&mut self.runtime, next);
+        self.apply_player_settings();
+        old
     }
 
     /// Esc / gamepad Start (plan M6): opens or closes the document's escape page. False when
@@ -3858,10 +3868,14 @@ impl App {
             return Ok(());
         }
         let started = Instant::now();
+        if let Ok(next) = &built {
+            self.leave_world(&next.state.compiled.source.id);
+        }
         let renderer = &mut self.renderer;
         let adopted = self
             .runtime
             .adopt(built, |next| prepare_gpu(renderer, next), started);
+        self.apply_player_settings();
         timings.adopt_ms = ms(started);
         timings.total_ms = timings.request_ms + timings.adopt_ms;
         match adopted {
@@ -4470,9 +4484,8 @@ impl App {
                 !self.editor.as_ref().unwrap().dirty(),
                 "apply or reload the inspector draft before playing"
             );
-            let mut preview = self.prepare_runtime(world, rev)?;
-            self.hand_over_settings(&mut preview);
-            self.edit_runtime = Some(std::mem::replace(&mut self.runtime, preview));
+            let preview = self.prepare_runtime(world, rev)?;
+            self.edit_runtime = Some(self.change_runtime(preview));
         } else {
             let mut edit = self
                 .edit_runtime
@@ -4491,10 +4504,8 @@ impl App {
                     }
                 }
             }
-            self.hand_over_settings(&mut edit);
-            self.runtime = edit;
+            self.change_runtime(edit);
         }
-        self.read_settings_of_a_new_world();
         self.set_game_input(false);
         // Until the next frame lays the HUDs out again, nothing is where it was.
         self.hud_place = None;
@@ -4661,7 +4672,8 @@ impl App {
     fn frame(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         // The frame profile includes write results and bridge requests handled here.
         let mut phases = FramePhases::start(Instant::now());
-        self.read_settings_of_a_new_world();
+        // The player's file comes before the commands and steps of the first world.
+        self.apply_player_settings();
         self.poll_writes(std::time::Duration::ZERO)?;
         self.handle_commands();
         let now = Instant::now();
@@ -4757,7 +4769,6 @@ impl App {
         self.runtime.set_system_profiling(profiling);
         self.poll_world_watch(elapsed);
         let script_wait = self.prepare_current_shot()?;
-        self.read_settings_of_a_new_world();
         let mut steps = 0;
         if self.ui.playing && !self.ui.console && (self.focused || self.is_headless()) {
             steps = self.advance(if self.is_headless() {
@@ -4770,8 +4781,6 @@ impl App {
             self.tapped.clear();
             self.mouse_tapped = false;
         }
-        // The picture of this frame has what its steps and commands asked for.
-        self.sync_player_settings();
         self.refresh_live_inspect();
         if let Some(editor) = &mut self.editor {
             // Background jobs deliver results here; never waited for on this thread.
@@ -5044,7 +5053,7 @@ impl App {
                     let replacement = self.prepare_runtime(world, rev);
                     match replacement {
                         Ok(next) => {
-                            self.runtime = next;
+                            self.change_runtime(next);
                             self.ui.playing = true;
                             self.ui.console = false;
                         }
@@ -5306,6 +5315,8 @@ impl App {
         }
         self.renderer.as_mut().unwrap().unlit_view =
             self.editor.as_ref().and_then(|e| e.unlit_view());
+        // The picture of this frame has what its steps and commands asked for.
+        self.apply_player_settings();
         // egui's pass of this frame left the HUD out, so when the HUD turns out not to draw, the
         // captures wait for the next frame. This one is still rendered: egui's texture updates
         // are in it.
@@ -5999,17 +6010,18 @@ mod tests {
         app.options.smoke_frames = Some(1);
         app.sync_player_settings();
         assert_eq!(app.audio.buses().0, 0.3);
-        app.runtime = app.prepare_runtime(world("b", 0.8), 2).unwrap();
-        app.read_settings_of_a_new_world();
+        let next = app.prepare_runtime(world("b", 0.8), 2).unwrap();
+        app.change_runtime(next);
         assert_eq!(app.audio.buses(), (0.8, 1.0));
         // What still waits belongs to the world that asked.
         let state = &mut app.runtime.state;
         state.queue_setting("audio.sfx", json!(0.5)).unwrap();
-        let mut next = app.prepare_runtime(world("c", 0.6), 3).unwrap();
-        app.hand_over_settings(&mut next);
+        app.leave_world("c");
         assert_eq!(app.settings_written, 1);
         assert_eq!(app.audio.buses(), (0.8, 0.5));
-        assert_eq!(next.player_settings().0.sfx, 1.0);
+        let next = app.prepare_runtime(world("c", 0.6), 3).unwrap();
+        app.change_runtime(next);
+        assert_eq!(app.audio.buses(), (0.6, 1.0));
     }
 
     /// The preset that a plugin asks for at the start does not come back with a load or reload.

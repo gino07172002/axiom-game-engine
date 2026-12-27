@@ -325,8 +325,6 @@ impl WorldRuntime {
         next.state.ids = self.state.ids[..authored].to_vec();
         next.runtime_session = self.runtime_session.clone();
         next.runtime_epoch = self.runtime_epoch + 1;
-        // The player's settings are not part of a save: loading keeps the current ones.
-        self.carry_player_settings(&mut next);
         next.state.next_generation = next.state.next_generation.max(self.state.next_generation);
         if let Some(flags) = &c.scene_active_override {
             ensure!(
@@ -375,6 +373,8 @@ impl WorldRuntime {
         // A diagnostic, not saved: a new window starting at the restored transforms.
         next.facing = crate::facing::Monitor::new(&next.state);
         next.restored();
+        // The player's settings are not part of a save: loading keeps the current ones.
+        self.carry_player_settings(&mut next);
         next.assert_valid()?;
         *self = next;
         Ok(())

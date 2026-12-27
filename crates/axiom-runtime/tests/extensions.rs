@@ -406,3 +406,82 @@ fn handles_kept_by_extension_constructors_resolve_after_reload_and_restore() {
         "after reload and restore"
     );
 }
+
+/// A plugin that asks for its options whenever something of it starts.
+struct Options;
+fn ask(state: &mut RuntimeState) -> Result<()> {
+    state.queue_setting("audio.music", json!(0.8))
+}
+impl RuntimeSystem for Options {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn checkpoint_supported(&self) -> bool {
+        true
+    }
+    fn world_ready(&mut self, state: &mut RuntimeState) -> Result<()> {
+        ask(state)
+    }
+    fn step(&mut self, _state: &mut RuntimeState, _input: &ActionMap) {}
+    fn save_state(&self, _state: &RuntimeState) -> Option<Result<Value>> {
+        Some(Ok(json!({})))
+    }
+    fn load_state(&mut self, state: &mut RuntimeState, _saved: &Value) -> Result<()> {
+        ask(state)
+    }
+}
+struct OptionsPlugin;
+impl Plugin for OptionsPlugin {
+    fn id(&self) -> &str {
+        "test.options"
+    }
+    fn register(&self, r: &mut RuntimeRegistry) {
+        r.authoring.capabilities.insert("options".into(), 1);
+        r.authoring.systems.insert(
+            "options".into(),
+            SystemDescriptor {
+                id: "options".into(),
+                capability: "options".into(),
+                phase: 10,
+                reads: vec![],
+                writes: vec![],
+                after: vec![],
+            },
+        );
+        r.factories
+            .insert("options".into(), |_| Ok(Box::new(Options)));
+        r.extension(
+            "test.options",
+            ExtensionSpec::new(
+                |_| Ok(Some(Box::new(0u8) as Box<dyn ExtensionState>)),
+                ExtensionCheckpoint::Transient,
+            )
+            .ready(ask),
+        );
+    }
+}
+
+#[test]
+fn a_load_or_reload_keeps_the_settings_that_the_player_chose() {
+    let mut registry = axiom_runtime::standard_registry();
+    registry.try_add(OptionsPlugin).unwrap();
+    let mut w = World::empty("options");
+    w.capabilities.insert("options".into(), 1);
+    w.capabilities.insert("save".into(), 1);
+    w.systems.push("options".into());
+    let mut r = WorldRuntime::new(w.clone(), 1, registry).unwrap();
+    let music = |r: &mut WorldRuntime| {
+        r.step(&ActionMap::default());
+        r.player_settings().0.music
+    };
+    assert_eq!(music(&mut r), 0.8, "a new world applies the preset");
+    let mut chosen = *r.player_settings().0;
+    chosen.music = 0.2;
+    r.restore_player_settings(chosen);
+    let saved = r.checkpoint().unwrap();
+    r.restore_checkpoint(&saved).unwrap();
+    assert_eq!(music(&mut r), 0.2, "after a load");
+    w.title = "edited".into();
+    r.reconcile(w, 2).unwrap();
+    assert_eq!(music(&mut r), 0.2, "after a reload");
+}
