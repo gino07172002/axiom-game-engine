@@ -78,8 +78,9 @@ pub(crate) fn look(frame: &crate::presentation::RenderFrame) -> u64 {
         if let Some(lightmap) = &mesh.lightmap {
             for layer in &lightmap.layers {
                 (&layer.path, layer.scale_offset.map(f32::to_bits)).hash(h);
-                let weight = layer.amount(&frame.lightmaps.weights);
-                (layer.intensity * weight.value).to_bits().hash(h);
+                // Apart: a weight that fades with an intensity of 0 still asks for its atlas.
+                let weight = layer.amount(&frame.lightmaps.weights).value;
+                (layer.intensity.to_bits(), weight.to_bits()).hash(h);
             }
             let ambient = lightmap.ambient(&frame.lightmaps.weights);
             ambient.to_bits().hash(h);

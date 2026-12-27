@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// One mesh entity's lightmap: the atlases whose light is added up.
 #[derive(Clone, Debug, PartialEq)]
@@ -220,46 +220,25 @@ impl Weight {
 }
 
 /// The texels of a world's atlases as its files were when it was built, for those that have a
-/// size. Not read again: switching a light does not wait for a disk, and a replay does not depend
-/// on when a file changes.
+/// size. Read before the world runs (at most `MAX_LIGHTMAPS` headers) and not again: switching a
+/// light does not wait for a disk, and what fits does not depend on when a file changes.
 #[derive(Default)]
-pub(crate) struct AtlasSizes {
-    paths: Vec<String>,
-    texels: OnceLock<BTreeMap<String, u64>>,
-}
+pub(crate) struct AtlasSizes(BTreeMap<String, Option<u64>>);
 
 impl AtlasSizes {
-    /// Reads them on a thread of its own: a world is also built on the main thread.
-    fn read(paths: Vec<String>) -> Arc<Self> {
-        let sizes = Arc::new(Self {
-            paths,
-            texels: OnceLock::new(),
-        });
-        if !sizes.paths.is_empty() {
-            let reader = sizes.clone();
-            // Without a thread the first check reads them.
-            let _ = std::thread::Builder::new()
-                .name("axiom-atlas-sizes".into())
-                .spawn(move || {
-                    reader.texels();
-                });
-        }
-        sizes
+    fn read<'a>(paths: impl Iterator<Item = &'a String>) -> Self {
+        Self(paths.map(|p| (p.clone(), atlas_texels(p))).collect())
     }
 
-    /// Waits while they are being read.
-    fn texels(&self) -> &BTreeMap<String, u64> {
-        self.texels.get_or_init(|| {
-            let sizes = self.paths.iter();
-            let sizes = sizes.filter_map(|path| Some((path.clone(), atlas_texels(path)?)));
-            sizes.collect()
-        })
+    fn total(&self, paths: &BTreeSet<&str>) -> u64 {
+        let sizes = paths.iter().filter_map(|path| self.0.get(*path));
+        sizes.flatten().sum()
     }
 
     /// Whether the file at `path` is an atlas with another size now. Reads its header.
     pub(crate) fn changed(&self, path: &str) -> bool {
-        self.paths.iter().any(|p| p == path)
-            && self.texels().get(path).copied() != atlas_texels(path)
+        let built = self.0.get(path);
+        built.is_some_and(|texels| *texels != atlas_texels(path))
     }
 }
 
@@ -297,9 +276,9 @@ impl Weights {
         );
         let ptrs = atlas_pointers(compiled);
         let (mut shared, mut kept) = (BTreeSet::new(), BTreeSet::new());
-        let mut sizes = vec![];
+        let mut sizes = AtlasSizes::default();
         if !lightmaps.weights.is_empty() {
-            sizes.extend(ptrs.keys().cloned());
+            sizes = AtlasSizes::read(ptrs.keys());
             let keep = |name: &str| lightmaps.weights.get(name).is_some_and(|w| w.keep);
             kept.extend(uses.weighted(keep).into_iter().map(str::to_owned));
         }
@@ -312,7 +291,7 @@ impl Weights {
         let mut weights = Self {
             uses: Arc::new(uses),
             shared: Arc::new(shared),
-            sizes: AtlasSizes::read(sizes),
+            sizes: Arc::new(sizes),
             frame: FrameLightmaps {
                 ptrs: Arc::new(ptrs),
                 weights: Arc::new(now.collect()),
@@ -389,8 +368,7 @@ impl Weights {
         if needed.is_subset(before) {
             return Ok(());
         }
-        let texels = self.sizes.texels();
-        validate_needed_together(needed.iter().filter_map(|path| texels.get(*path)).sum())
+        validate_needed_together(self.sizes.total(needed))
     }
 
     /// `args` checked against this world without changing anything: the index and the new value
@@ -561,7 +539,9 @@ impl Weights {
             }
             let weight = &mut self.list[i];
             weight.changed = true;
-            weight.clearing = saved.clearing && saved.fade.is_some();
+            // Anywhere but at the authored value it ends as a change of the game.
+            let back = |f: Fade| f.to == weight.authored;
+            weight.clearing = saved.clearing && saved.fade.is_some_and(back);
             weight.fade = saved.fade;
             let now = &mut Arc::make_mut(&mut self.frame.weights)[i];
             // What the next step shows is what the budget is checked with.
@@ -1012,6 +992,15 @@ mod tests {
             .lightmap_weights
             .insert("gone".into(), weights["lamp"].clone());
         assert!(run(lab()).restore_checkpoint(&wrong).is_err());
+        // "On its way back" to what is not the authored value: a change of the game, and kept.
+        let mut wrong = saved.clone();
+        wrong.lightmap_weights.get_mut("lamp").unwrap().clearing = true;
+        let mut loaded = run(lab());
+        loaded.restore_checkpoint(&wrong).unwrap();
+        steps(&mut loaded, 30);
+        assert_eq!(weight(&loaded, "lamp").value, 1.0);
+        let again = loaded.checkpoint().unwrap();
+        assert!(again.lightmap_weights.contains_key("lamp"));
 
         // An edit of another weight, and of one the game has changed.
         let mut edited = lab();
@@ -1071,6 +1060,20 @@ mod tests {
         assert_eq!(unwanted(&frame), [hall, lamp]);
         Arc::make_mut(&mut frame.lightmaps.weights)[2].value = 1.0;
         assert_eq!(unwanted(&frame), [hall]);
+    }
+
+    /// A settled snapshot waits for a weight that still fades, also behind an intensity of 0: the
+    /// frame needs its atlas until it is off.
+    #[test]
+    fn the_look_of_a_frame_follows_every_weight() {
+        let mut frame = run(lab()).render_frame();
+        for mesh in &mut frame.meshes {
+            let lightmap = Arc::make_mut(mesh.lightmap.as_mut().unwrap());
+            lightmap.layers.iter_mut().for_each(|l| l.intensity = 0.0);
+        }
+        let before = crate::snapshot::look(&frame);
+        Arc::make_mut(&mut frame.lightmaps.weights)[2].value = 0.5;
+        assert_ne!(crate::snapshot::look(&frame), before);
     }
 
     /// A probe is baked again once for a lamp that fades in, when it is all there: not for every
