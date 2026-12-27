@@ -447,6 +447,8 @@ enum AtlasBind {
 /// `prepare` calls an unused atlas stays uploaded (about 10 s at 60 fps), so meshes culled
 /// for a moment do not re-upload it.
 const LIGHTMAP_GRACE: u64 = 600;
+/// Bind groups of combinations of atlases that stay without being used; past it only the used.
+const SPARE_LIGHTMAP_GROUPS: usize = 64;
 struct LightmapAtlas {
     /// Width, height and content hash of the uploaded decode (the pixels are not retained).
     source: (u32, u32, u64),
@@ -598,8 +600,13 @@ impl LightmapAtlases {
             self.atlases.remove(&oldest);
         }
         let atlases = &self.atlases;
+        let grace = if self.groups.len() > SPARE_LIGHTMAP_GROUPS {
+            1
+        } else {
+            LIGHTMAP_GRACE
+        };
         self.groups.retain(|ids, (_, used)| {
-            epoch.wrapping_sub(*used) < LIGHTMAP_GRACE
+            epoch.wrapping_sub(*used) < grace
                 && ids
                     .iter()
                     .all(|id| *id == 0 || atlases.values().any(|a| a.id == *id))
@@ -2231,6 +2238,18 @@ mod tests {
         images.insert(path(0), image(3));
         bind(&mut atlases, &images, 0.5, false);
         assert_eq!((atlases.atlases.len(), atlases.groups.len()), (2, 1));
+
+        // More combinations than are worth keeping: only those of the last frame stay.
+        let ids: Vec<u64> = (atlases.atlases.values().map(|a| a.id)).collect();
+        let ids = [0, ids[0], ids[1]];
+        for i in 1..81 {
+            let combination = [i / 27, i / 9 % 3, i / 3 % 3, i % 3].map(|n| ids[n]);
+            atlases.group(&device, combination);
+        }
+        atlases.prune();
+        assert_eq!(atlases.groups.len(), 80);
+        bind(&mut atlases, &images, 0.5, false);
+        assert_eq!(atlases.groups.len(), 1);
 
         // Off for as long as unused atlases stay, then the lamp is released, unless it is kept.
         atlases.epoch += LIGHTMAP_GRACE;

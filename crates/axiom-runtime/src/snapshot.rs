@@ -36,9 +36,10 @@ impl Settling {
         let same = self.look.replace(look) == Some(look) && !busy;
         self.same = if same { self.same + 1 } else { 0 };
     }
-    /// Whether a frame that looks like this one, not drawn yet, goes on with that.
-    pub(crate) fn settled(&self, look: u64) -> bool {
-        self.same >= SETTLED_FRAMES && self.look == Some(look)
+    /// Whether a frame that looks like this one, not drawn yet, goes on with that. `busy`: it
+    /// is on its way to another look.
+    pub(crate) fn settled(&self, look: u64, busy: bool) -> bool {
+        self.same >= SETTLED_FRAMES && self.look == Some(look) && !busy
     }
 }
 
@@ -61,7 +62,7 @@ pub(crate) fn look(frame: &crate::presentation::RenderFrame) -> u64 {
             v.to_bits().hash(h);
         }
     }
-    // Also those that no mesh in the frame uses: a strict capture needs their atlases until 0.
+    // Also those that no mesh in the frame uses: a strict capture needs their atlases.
     for weight in frame.lightmaps.weights.iter() {
         weight.value.to_bits().hash(h);
     }
@@ -314,16 +315,17 @@ mod tests {
         let mut settling = Settling::default();
         let mut after = |look, busy| {
             settling.drawn(look, busy);
-            settling.settled(look)
+            settling.settled(look, false)
         };
         // A light fades (1 to 3), then a probe is still to be baked, then nothing happens.
         for (look, busy) in [(1, false), (2, false), (3, false), (3, true)] {
             assert!(!after(look, busy));
         }
         assert_eq!([0; 4].map(|_| after(3, false)), [false, false, true, true]);
-        assert!(!settling.settled(4), "the next frame changes");
+        assert!(!settling.settled(3, true), "a fade begins");
+        assert!(!settling.settled(4, false), "the next frame changes");
         settling.drawn(4, false);
-        assert!(!settling.settled(4), "it changed again");
+        assert!(!settling.settled(4, false), "it changed again");
     }
 
     #[test]

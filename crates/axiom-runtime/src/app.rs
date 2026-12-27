@@ -5185,6 +5185,8 @@ impl App {
         phases.mark("extract");
         let look = matches!(script_wait, Some((crate::snapshot::Wait::Settled, _)))
             .then(|| crate::snapshot::look(&frame));
+        // Of the world itself: a system may hide in the frame that a weight still fades.
+        let fading = self.runtime.lightmaps.fading();
         let mut script_capture: Option<(String, PathBuf, u32, Option<bool>)> = None;
         if let (Some((_, frames)), Some(run), Some(st)) = (
             script_wait,
@@ -5192,7 +5194,7 @@ impl App {
             self.script_state.as_mut(),
         ) {
             st.shot_frames += 1;
-            let settled = look.map(|look| st.settling.settled(look));
+            let settled = look.map(|look| st.settling.settled(look, fading));
             if st.shot_frames >= frames || settled == Some(true) {
                 if let Some(shot) = run.script.shots.get(st.shot_index) {
                     let out = run.shot_output_path(shot);
@@ -5361,7 +5363,7 @@ impl App {
         if let (Some(look), Some(st), Some(renderer)) =
             (look, &mut self.script_state, &self.renderer)
         {
-            st.settling.drawn(look, renderer.settling());
+            st.settling.drawn(look, renderer.settling() || fading);
         }
         if let Some(host) = &mut self.ui_host {
             // The readout shows wall-clock time between presents, not the capped simulation

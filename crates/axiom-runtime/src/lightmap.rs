@@ -423,9 +423,13 @@ impl Weights {
         Ok(())
     }
 
+    pub(crate) fn fading(&self) -> bool {
+        self.list.iter().any(|w| w.fade.is_some())
+    }
+
     /// One fixed step.
     pub(crate) fn step(&mut self) {
-        if self.list.iter().any(|w| w.fade.is_some()) {
+        if self.fading() {
             self.advance(1);
         }
     }
@@ -554,15 +558,20 @@ impl Weights {
         Ok(())
     }
 
-    /// `metrics.lightmap_weights`: the value of each weight; while it fades with where `to` and in
-    /// how many fixed `steps` (a replay hashes it). None in a world without weights.
+    /// `metrics.lightmap_weights`: the value of each weight, with the whole fade while there is
+    /// one (a replay hashes it). None in a world without weights.
     pub(crate) fn observation(&self) -> Option<Value> {
         let all = self.list.iter().zip(self.frame.weights.iter());
         let all = all.map(|(w, now)| {
             let value = match w.fade {
                 None => json!(now.value),
-                Some(fade) => {
-                    json!({"value": now.value, "to": fade.to, "steps": fade.steps - fade.step})
+                Some(Fade {
+                    from,
+                    to,
+                    step,
+                    steps,
+                }) => {
+                    json!({"value": now.value, "from": from, "to": to, "step": step, "steps": steps})
                 }
             };
             (w.name.clone(), value)
@@ -746,8 +755,9 @@ mod tests {
         assert_eq!((half.settled, half.changes), (0.0, 0));
         assert_eq!(idle(&runtime), [hall]);
         let observed = runtime.observation().metrics["lightmap_weights"].clone();
-        assert_eq!(observed["lamp"]["to"], 2.0);
-        assert!(observed["lamp"]["steps"].as_u64().unwrap() > 0);
+        let fade = json!({"value": half.value, "from": 0.0, "to": 2.0, "step": 60, "steps": 120});
+        assert_eq!(observed["lamp"], fade);
+        assert!(runtime.lightmaps.fading());
         assert_eq!(observed["day"], 0.25);
         // Turned back half way: it starts from what is shown.
         set(
