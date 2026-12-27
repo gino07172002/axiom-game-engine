@@ -54,6 +54,7 @@ pub mod render;
 mod rooms;
 pub mod scenario;
 mod screenshot;
+mod settings_file;
 pub mod shader;
 mod shader_gpu;
 pub mod shadow_local;
