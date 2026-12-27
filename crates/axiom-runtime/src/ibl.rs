@@ -4945,6 +4945,7 @@ mod tests {
                 inv_view_proj: inv_vp.to_cols_array_2d(),
                 sky: [[0.0; 4]; 4],
                 sky_viewport: [0.0, 0.0, IBL_CUBEMAP_RES as f32, IBL_CUBEMAP_RES as f32],
+                cells: bytemuck::Zeroable::zeroed(),
             };
             let slot_idx = (CAPTURE_SLOT_BASE + face) as u64;
             queue.write_buffer(

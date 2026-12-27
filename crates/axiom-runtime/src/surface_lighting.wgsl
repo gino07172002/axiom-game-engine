@@ -61,8 +61,10 @@ fn axiom_finish(lit: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
 fn axiom_local_lights_toon(p: vec3<f32>, n: vec3<f32>, view: vec3<f32>, toon: vec4<f32>,
     specular: vec4<f32>) -> AxiomToonLights {
     var out = AxiomToonLights();
-    let count = axiom_light_count();
-    for (var i = 0u; i < count; i += 1u) {
+    var left = axiom_lights_at(p);
+    while left != 0u {
+        let i = firstTrailingBit(left);
+        left &= left - 1u;
         if !axiom_light_reaches(i, p) { continue; }
         let light = axiom_additional_light(i, p, n);
         if light.attenuation <= 0.0 { continue; }

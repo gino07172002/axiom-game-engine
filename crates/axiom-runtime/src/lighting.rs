@@ -439,6 +439,117 @@ pub(crate) fn light_reach(light: &crate::presentation::SceneLight) -> f32 {
     light.light.range.unwrap_or(1.0) + emitter
 }
 
+/// The space around some local lights in cells, each with the lights that may reach a point of it
+/// (bit i: light i): what `axiom_lights_at` in lighting.wgsl reads.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub(crate) struct LightCells {
+    /// The low corner of the first cell, and cells per metre.
+    from: [f32; 4],
+    /// Cells along x, y and z.
+    count: [f32; 4],
+    lights: [[u32; 4]; LIGHT_CELLS / 4],
+}
+const LIGHT_CELLS: usize = 1024;
+
+impl LightCells {
+    pub(crate) fn of(lights: &[GpuLocalLight]) -> Self {
+        let mut cells = Self::zeroed();
+        let boxes = || lights.iter().map(LightReach::of).map(|r| (r.low, r.high));
+        let Some((low, high)) = boxes().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) else {
+            return cells;
+        };
+        let size = (high - low).max(Vec3::splat(0.01));
+        if !(low.is_finite() && size.element_product().is_finite()) {
+            // One cell for every point.
+            cells.count = [1.0; 4];
+            cells.lights[0][0] = !0;
+            return cells;
+        }
+        let mut side = (size.element_product() / LIGHT_CELLS as f32).cbrt();
+        let mut count = (size / side).ceil();
+        while count.element_product() > LIGHT_CELLS as f32 {
+            side *= 1.05;
+            count = (size / side).ceil();
+        }
+        cells.from = low.extend(1.0 / side).to_array();
+        cells.count = count.extend(0.0).to_array();
+        let half = Vec3::splat(side * 0.5);
+        let [nx, ny, nz] = count.to_array().map(|n| n as usize);
+        for (bit, light) in lights.iter().map(LightReach::of).enumerate() {
+            let first = ((light.low - low) / side - 0.01).floor().max(Vec3::ZERO);
+            let last = ((light.high - low) / side + 0.01).floor();
+            let [x, y, z] = [0, 1, 2].map(|i| first[i] as usize..=last[i] as usize);
+            for z in z.take_while(|z| *z < nz) {
+                for y in y.clone().take_while(|y| *y < ny) {
+                    for x in x.clone().take_while(|x| *x < nx) {
+                        let cell = Vec3::new(x as f32, y as f32, z as f32);
+                        if light.enters(low + (cell + 0.5) * side, half) {
+                            let i = x + nx * (y + ny * z);
+                            cells.lights[i / 4][i % 4] |= 1 << bit;
+                        }
+                    }
+                }
+            }
+        }
+        cells
+    }
+}
+
+/// Where a local light may shine, as `axiom_light_reaches` in lighting.wgsl has it, with some
+/// room for rounding.
+struct LightReach {
+    at: Vec3,
+    reach: f32,
+    /// `render.light.clip`: the middle, and the axes with half the size along each.
+    clip: Option<(Vec3, [(Vec3, f32); 3])>,
+    low: Vec3,
+    high: Vec3,
+}
+
+impl LightReach {
+    fn of(light: &GpuLocalLight) -> Self {
+        let xyz = |v: [f32; 4]| Vec3::new(v[0], v[1], v[2]);
+        let at = xyz(light.position_range);
+        let mut reach = light.position_range[3];
+        if light.direction_kind[3] > KIND_SPOT + 0.5 {
+            reach += light.params[2] + light.params[3];
+        }
+        let slack = 1e-3 + 1e-5 * (at.abs().max_element() + reach);
+        reach += slack;
+        let (mut low, mut high) = (at - reach, at + reach);
+        let clip = (light.clip_half[3] > 0.5).then(|| {
+            let (x, z) = (xyz(light.axis), xyz(light.direction_kind));
+            let half = xyz(light.clip_half) + slack;
+            let axes = [(x, half.x), (x.cross(z), half.y), (z, half.z)];
+            (xyz(light.clip_middle), axes)
+        });
+        if let Some((middle, axes)) = clip {
+            let around: Vec3 = axes.iter().map(|(axis, half)| axis.abs() * *half).sum();
+            low = low.max(middle - around);
+            high = high.min(middle + around);
+        }
+        Self {
+            at,
+            reach,
+            clip,
+            low,
+            high: high.max(low),
+        }
+    }
+
+    /// Into the box around `middle`, `half` to each side: rather once too often than missed.
+    fn enters(&self, middle: Vec3, half: Vec3) -> bool {
+        let gap = ((self.at - middle).abs() - half).max(Vec3::ZERO);
+        gap.length_squared() <= self.reach * self.reach
+            && self.clip.is_none_or(|(clip, axes)| {
+                axes.iter().all(|(axis, size)| {
+                    (middle - clip).dot(*axis).abs() <= size + half.dot(axis.abs())
+                })
+            })
+    }
+}
+
 /// The middle of the box a light stays in, and the box around it in the world.
 fn clip_box(light: &crate::presentation::SceneLight) -> Option<(Vec3, [Vec3; 2])> {
     let clip = light.light.clip?;
@@ -1581,5 +1692,89 @@ struct Point { p: vec4<f32>, n: vec4<f32> }
         assert_eq!(shade(600.0, true)[4], 0.0);
         // The look of worlds without authored lighting stays.
         assert_eq!(shade(13.0, false), [1.0, 1.0, 1.0, 1.0, 0.0]);
+    }
+
+    /// At any point the cell has at least the lights that `axiom_light_reaches` finds there, and
+    /// not simply all.
+    #[test]
+    fn a_cell_has_the_lights_that_reach_its_points() {
+        let mut seed = 7u32;
+        let mut random = |low: f32, high: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            low + (high - low) * (seed >> 8) as f32 / (1 << 24) as f32
+        };
+        let xyz = |v: [f32; 4]| Vec3::new(v[0], v[1], v[2]);
+        let (mut listed, mut reaching, mut all) = (0, 0, 0);
+        for round in 0..200 {
+            let spread = [3.0, 12.0, 60.0][round % 3];
+            let mut vec = |r: f32| Vec3::new(random(-r, r), random(-r, r), random(-r, r));
+            let far = vec(300.0);
+            let lights: Vec<GpuLocalLight> = (0..1 + round % GPU_LOCAL_LIGHTS)
+                .map(|i| {
+                    let turn = glam::Quat::from_scaled_axis(vec(3.0));
+                    let at = far + vec(spread) * Vec3::new(1.0, 0.2, 1.0);
+                    let (size, clip) = (vec(3.0).abs(), vec(3.0).abs());
+                    GpuLocalLight {
+                        position_range: at.extend(0.2 + size.z).to_array(),
+                        color_intensity: [1.0; 4],
+                        direction_kind: (turn * Vec3::NEG_Z).extend((i % 4) as f32).to_array(),
+                        params: [0.0, 0.0, size.x, size.y],
+                        axis: (turn * Vec3::X).extend(0.0).to_array(),
+                        clip_middle: (at + vec(1.0)).extend(1.0).to_array(),
+                        clip_half: clip.extend(f32::from(u8::from(i % 8 > 3))).to_array(),
+                    }
+                })
+                .collect();
+            let cells = LightCells::of(&lights);
+            assert!(xyz(cells.count).element_product() <= LIGHT_CELLS as f32);
+            for k in 0..400 {
+                let near = &lights[k % lights.len()];
+                let p = xyz(near.position_range) + vec(near.position_range[3] * 1.2);
+                let mut reached = 0u32;
+                for (i, light) in lights.iter().enumerate() {
+                    let mut reach = light.position_range[3];
+                    if light.direction_kind[3] > 1.5 {
+                        reach += light.params[2] + light.params[3];
+                    }
+                    let d = p - xyz(light.clip_middle);
+                    let (x, z) = (xyz(light.axis), xyz(light.direction_kind));
+                    let across = Vec3::new(d.dot(x), d.dot(x.cross(z)), d.dot(z)).abs();
+                    let clipped =
+                        light.clip_half[3] > 0.5 && across.cmpgt(xyz(light.clip_half)).any();
+                    if p.distance_squared(xyz(light.position_range)) < reach * reach && !clipped {
+                        reached |= 1 << i;
+                    }
+                }
+                // As the shader does.
+                let (from, count) = (xyz(cells.from), xyz(cells.count));
+                let cell = ((p - from) * cells.from[3]).floor();
+                let mut bits = 0;
+                if cell.cmpge(Vec3::ZERO).all() && cell.cmplt(count).all() {
+                    let i = (cell.x + count.x * (cell.y + count.y * cell.z)) as usize;
+                    bits = cells.lights[i / 4][i % 4];
+                }
+                assert_eq!(reached & !bits, 0, "{reached:b} {bits:b} at {p}");
+                listed += bits.count_ones();
+                reaching += reached.count_ones();
+                all += lights.len() as u32;
+            }
+        }
+        assert!(reaching > 20_000, "{reaching}");
+        assert!(listed < all / 2, "{listed} of {all}, {reaching} reach");
+    }
+
+    #[test]
+    fn cells_of_no_light_and_of_lights_without_bounds() {
+        assert_eq!(LightCells::of(&[]), LightCells::zeroed());
+        let mut light = GpuLocalLight::zeroed();
+        light.position_range = [0.0, 0.0, 0.0, f32::INFINITY];
+        let cells = LightCells::of(&[light]);
+        assert_eq!((cells.from, cells.lights[0][0]), ([0.0; 4], !0));
+        // One without any size, and one far away from it.
+        light.position_range = [5.0, 5.0, 5.0, 0.0];
+        LightCells::of(&[light]);
+        let mut far = light;
+        far.position_range = [90_000.0, 5.0, 5.0, 1.0];
+        LightCells::of(&[light, far]);
     }
 }

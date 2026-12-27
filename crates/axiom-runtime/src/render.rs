@@ -31,7 +31,7 @@ pub(crate) fn cube_vertex_layouts() -> [wgpu::VertexBufferLayout<'static>; 2] {
     ]
 }
 /// Per-view uniform slot (dynamic offset); a multiple of the 256-byte offset alignment.
-pub(crate) const GLOBALS_STRIDE: u32 = 4352;
+pub(crate) const GLOBALS_STRIDE: u32 = 8448;
 /// Bytes of `Globals` (the WGSL struct in lighting.wgsl must match).
 pub(crate) const GLOBALS_SIZE: u64 = std::mem::size_of::<Globals>() as u64;
 const _: () = assert!(GLOBALS_SIZE <= GLOBALS_STRIDE as u64);
@@ -52,6 +52,7 @@ pub(crate) struct Globals {
     pub(crate) inv_view_proj: [[f32; 4]; 4],
     pub(crate) sky: [[f32; 4]; 4],
     pub(crate) sky_viewport: [f32; 4],
+    pub(crate) cells: crate::lighting::LightCells,
 }
 
 /// Draw commands the last `Renderer::render` recorded, counted on the CPU while recording (no
@@ -1287,6 +1288,7 @@ impl Renderer {
         }
         let light_vp = lighting.light_vp;
         let sky = lighting.sky_uniform();
+        let cells = crate::lighting::LightCells::of(&lighting.locals[..lighting.local_count]);
         let mut uniforms = vec![0_u8; views.len() * GLOBALS_STRIDE as usize];
         let mut geometry = snapshot.instances.clone();
         let shared = geometry.len() as u32;
@@ -1355,6 +1357,7 @@ impl Renderer {
                 inv_view_proj: view_proj.inverse().to_cols_array_2d(),
                 sky,
                 sky_viewport: viewport,
+                cells,
             };
             global.sky[3][2] = shown[3] / viewport[3] - 1.0;
             if self.unlit_view == Some(v.id.as_str()) {
@@ -1519,6 +1522,8 @@ impl Renderer {
                                 sp.position,
                                 far,
                             );
+                        let probe_cells =
+                            crate::lighting::LightCells::of(&probe_locals[..probe_local_count]);
                         let faces = crate::ibl::capture_face_cameras(sp.position, near, far);
                         for (face, (vp, inv_vp, _, _)) in faces.into_iter().enumerate() {
                             let global = Globals {
@@ -1544,6 +1549,7 @@ impl Renderer {
                                 inv_view_proj: inv_vp.to_cols_array_2d(),
                                 sky: cap_sky,
                                 sky_viewport: [0.0, 0.0, res, res],
+                                cells: probe_cells,
                             };
                             let slot_idx = (crate::ibl::CAPTURE_SLOT_BASE + slot * 6 + face) as u64;
                             self.queue.write_buffer(

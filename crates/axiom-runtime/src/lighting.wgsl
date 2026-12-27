@@ -13,10 +13,12 @@ struct SunLight {direction_shadow:vec4<f32>,color:vec4<f32>,specular:vec4<f32>}
 // screen gradient, 1 gradient, 2 procedural), sky_horizon.w = shape, sky_ground.w = scale,
 // sky_sun = (cos sun-disk half angle (> 1 = no disk), haze, r, 0). Sun = suns[0]. A framebuffer pixel
 // is 1 + r pixels of the window (display.render_scale): sizes authored in pixels go by the window.
+// cells: which lights may reach the points of a cell, a bit each (lighting.rs, LightCells);
+// cells_from = (corner of cell 0, cells per metre).
 // sky_viewport = this view's viewport (x, y, width, height) in framebuffer pixels.
 // ambient_ground.w = 1 while the view renders into the HDR target (render.environment.post.hdr):
 // lit shaders then write linear radiance and the post pass tone maps (hdr.rs).
-struct Globals { view_proj: mat4x4<f32>, light_vp: mat4x4<f32>, eye_time: vec4<f32>, accent: vec4<f32>, lights:array<LocalLight,32>, view_params:vec4<f32>, suns:array<SunLight,4>, ambient_sky:vec4<f32>, ambient_equator:vec4<f32>, ambient_ground:vec4<f32>, fog:vec4<f32>, inv_view_proj: mat4x4<f32>, sky_zenith:vec4<f32>, sky_horizon:vec4<f32>, sky_ground:vec4<f32>, sky_sun:vec4<f32>, sky_viewport:vec4<f32> }
+struct Globals { view_proj: mat4x4<f32>, light_vp: mat4x4<f32>, eye_time: vec4<f32>, accent: vec4<f32>, lights:array<LocalLight,32>, view_params:vec4<f32>, suns:array<SunLight,4>, ambient_sky:vec4<f32>, ambient_equator:vec4<f32>, ambient_ground:vec4<f32>, fog:vec4<f32>, inv_view_proj: mat4x4<f32>, sky_zenith:vec4<f32>, sky_horizon:vec4<f32>, sky_ground:vec4<f32>, sky_sun:vec4<f32>, sky_viewport:vec4<f32>, cells_from:vec4<f32>, cells_count:vec4<f32>, cells:array<vec4<u32>,256> }
 @group(0) @binding(0) var<uniform> g: Globals;
 fn axiom_window_pixels(framebuffer:f32)->f32 {return framebuffer*(1.0+g.sky_sun.z);}
 
@@ -112,8 +114,17 @@ fn axiom_light_reaches(i:u32,p:vec3<f32>)->bool {
  if g.lights[i].direction_kind.w>1.5 {reach+=g.lights[i].params.z+g.lights[i].params.w;}
  return dot(d,d)<reach*reach && !axiom_light_clipped(i,p);
 }
+// The lights that may reach the point, a bit each. To ask every light instead costs more than all
+// else of a pixel when there are many.
+fn axiom_lights_at(p:vec3<f32>)->u32 {
+ let cell=floor((p-g.cells_from.xyz)*g.cells_from.w);let count=g.cells_count.xyz;
+ if any(cell<vec3<f32>(0.0))||any(cell>=count) {return 0u;}
+ let i=u32(cell.x+count.x*(cell.y+count.y*cell.z));
+ return g.cells[i>>2u][i&3u];
+}
 fn axiom_lighting(p:vec3<f32>,n:vec3<f32>)->vec3<f32> {
- var color=vec3<f32>(0.0);for(var i=0u;i<axiom_light_count();i=i+1u) {
+ var color=vec3<f32>(0.0);var left=axiom_lights_at(p);while left!=0u {
+  let i=firstTrailingBit(left);left&=left-1u;
   if !axiom_light_reaches(i,p) {continue;}
   let light=g.lights[i];let sample=local_light_sample(light,p,n);
   var visible=1.0;

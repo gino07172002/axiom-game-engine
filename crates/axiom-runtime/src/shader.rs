@@ -1224,6 +1224,7 @@ fn clip_ok(p: vec3<f32>, n: vec3<f32>) -> bool {{
         globals.lights[0].axis = [1.0, 0.0, 0.0, 0.0];
         globals.lights[0].clip_middle = [0.0, 0.75, 0.0, 1.0];
         globals.lights[0].clip_half = [0.5, 0.75, 1.25, 1.0];
+        globals.cells = crate::lighting::LightCells::of(&globals.lights[..1]);
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::bytes_of(&globals),

@@ -858,6 +858,19 @@ fn part_bounds(
         .reduce(|(low, high), (p, _)| (low.min(p), high.max(p)))
         .unwrap_or_default()
 }
+/// The index ranges of `parts` with those that follow each other as one, under the first of them.
+fn joined(
+    parts: impl Iterator<Item = (usize, std::ops::Range<u32>)>,
+) -> impl Iterator<Item = (usize, std::ops::Range<u32>)> {
+    let mut parts = parts.filter(|(_, range)| !range.is_empty()).peekable();
+    std::iter::from_fn(move || {
+        let (first, mut range) = parts.next()?;
+        while let Some((_, next)) = parts.next_if(|(_, next)| next.start == range.end) {
+            range.end = next.end;
+        }
+        Some((first, range))
+    })
+}
 /// From `eye` to the world box around `bounds` in `model` space; 0 inside it.
 pub(crate) fn distance_squared(
     eye: glam::Vec3,
@@ -1908,21 +1921,19 @@ impl MeshRenderer {
             let mesh = &self.meshes[&active.key];
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-            for (i, m) in mesh.materials.iter().enumerate() {
+            let casts = mesh.materials.iter().enumerate().filter(|(i, m)| {
                 let surface = active
-                    .material_for(m, i)
+                    .material_for(m, *i)
                     .and_then(|id| shaders.materials.get(id))
                     .map(|s| s.alpha);
-                if !casts_shadow(surface, m.alpha)
-                    || m.range.is_empty()
-                    || axiom_animation::part_set(&active.hidden, i)
-                {
-                    continue;
-                }
-                pass.set_bind_group(1, &m.bind, &[active.slot(i)]);
-                pass.draw_indexed(m.range.clone(), 0, 0..1);
+                casts_shadow(surface, m.alpha) && !axiom_animation::part_set(&active.hidden, *i)
+            });
+            // The pass reads nothing of a part but the transform, which all of them share.
+            for (i, range) in joined(casts.map(|(i, m)| (i, m.range.clone()))) {
+                pass.set_bind_group(1, &mesh.materials[i].bind, &[active.slot(i)]);
+                triangles += range.len() as u64 / 3;
+                pass.draw_indexed(range, 0, 0..1);
                 calls += 1;
-                triangles += m.range.len() as u64 / 3;
             }
         }
         (calls, triangles)
@@ -2677,6 +2688,24 @@ mod tests {
             AlphaMode::Opaque,
             false
         ));
+    }
+
+    #[test]
+    fn parts_that_follow_each_other_are_one_draw() {
+        let join = |parts: &[(usize, std::ops::Range<u32>)]| -> Vec<_> {
+            joined(parts.iter().cloned()).collect()
+        };
+        assert_eq!(
+            join(&[(0, 0..6), (1, 6..9), (2, 9..9), (3, 9..12)]),
+            [(0, 0..12)]
+        );
+        // Part 1 casts none: a gap.
+        assert_eq!(
+            join(&[(0, 0..6), (2, 9..12), (3, 12..15)]),
+            [(0, 0..6), (2, 9..15)]
+        );
+        assert_eq!(join(&[(1, 6..9), (0, 0..6)]), [(1, 6..9), (0, 0..6)]);
+        assert_eq!(join(&[(0, 0..0)]), []);
     }
 
     #[test]
