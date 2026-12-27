@@ -12,6 +12,10 @@
 //! four-neighbour mode (the original RTS order, kept bit for bit) and `u32::MAX - g` in the
 //! eight-neighbour mode, which prefers the deeper of equal-f nodes and expands far fewer
 //! nodes across open ground.
+//!
+//! A grid may have several layers (the storeys of a building): cells of one layer follow those of
+//! the layer before, neighbours are of the same layer, and `run_linked` takes the ways between
+//! layers from its caller. With one layer and no links nothing differs.
 use std::{cmp::Reverse, collections::BinaryHeap};
 
 /// Which neighbours a cell has and what a step costs.
@@ -49,6 +53,7 @@ struct Visit {
 pub struct GridSearch {
     width: u32,
     height: u32,
+    layers: u32,
     /// Per cell, in one array so a visit touches one cache line.
     cells: Vec<Visit>,
     generation: u32,
@@ -65,10 +70,16 @@ pub struct GridSearch {
 impl GridSearch {
     /// Buffers for a `width` x `height` grid (12 bytes per cell, allocated once).
     pub fn new(width: u32, height: u32) -> Self {
-        let cells = width as usize * height as usize;
+        Self::layered(width, height, 1)
+    }
+
+    /// Buffers for `layers` grids above each other.
+    pub fn layered(width: u32, height: u32, layers: u32) -> Self {
+        let cells = width as usize * height as usize * layers as usize;
         Self {
             width,
             height,
+            layers,
             cells: vec![Visit::default(); cells],
             generation: 0,
             open: BinaryHeap::new(),
@@ -94,11 +105,22 @@ impl GridSearch {
             .then(|| c[1] as usize * self.width as usize + c[0] as usize)
     }
 
+    /// Where a cell is within its layer.
     pub fn cell(&self, index: usize) -> [i32; 2] {
+        let index = index % self.plane();
         [
             (index % self.width as usize) as i32,
             (index / self.width as usize) as i32,
         ]
+    }
+
+    /// Cells per layer.
+    fn plane(&self) -> usize {
+        (self.width as usize * self.height as usize).max(1)
+    }
+
+    pub fn layers(&self) -> u32 {
+        self.layers
     }
 
     fn heuristic(&self, c: [i32; 2]) -> u32 {
@@ -130,13 +152,21 @@ impl GridSearch {
     /// Starts a new search from `start` to `goal`. The caller checks that both cells are
     /// inside the grid and walkable; out-of-range cells make the search unreachable.
     pub fn begin(&mut self, start: [i32; 2], goal: [i32; 2], neighbourhood: Neighbourhood) {
+        // An index past the end is out of range below.
+        let index = |c| self.index(c).unwrap_or(usize::MAX);
+        self.begin_at(index(start), index(goal), neighbourhood);
+    }
+
+    /// `begin` with the indices of cells of any layer.
+    pub fn begin_at(&mut self, from: usize, to: usize, neighbourhood: Neighbourhood) {
         self.open.clear();
         self.expanded = 0;
         self.neighbourhood = neighbourhood;
-        let (Some(from), Some(to)) = (self.index(start), self.index(goal)) else {
+        if from >= self.cells.len() || to >= self.cells.len() {
             self.done = Some(Progress::Unreachable);
             return;
-        };
+        }
+        let start = self.cell(from);
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             // Stamps wrapped: forget every stale entry once every 2^32 searches.
@@ -145,7 +175,7 @@ impl GridSearch {
         }
         self.start = from as u32;
         self.goal = to as u32;
-        self.goal_cell = goal;
+        self.goal_cell = self.cell(to);
         self.done = None;
         self.cells[from] = Visit {
             stamp: self.generation,
@@ -169,6 +199,19 @@ impl GridSearch {
     /// Expands at most `budget` more nodes. `walkable(index)` decides which cells may be
     /// entered; it must not change while a search is in progress.
     pub fn run(&mut self, budget: usize, walkable: impl Fn(usize) -> bool) -> Progress {
+        self.run_linked(budget, walkable, |_, _| {})
+    }
+
+    /// `run` with more ways than those between neighbours: `links(index, go)` calls
+    /// `go(to, cost)` for each that starts at the cell. A way must cost at least what the
+    /// heuristic gives for the distance between its ends in the plane, else the result may not
+    /// be the shortest.
+    pub fn run_linked(
+        &mut self,
+        budget: usize,
+        walkable: impl Fn(usize) -> bool,
+        links: impl Fn(usize, &mut dyn FnMut(usize, u32)),
+    ) -> Progress {
         if let Some(done) = self.done {
             return done;
         }
@@ -191,6 +234,7 @@ impl GridSearch {
             used += 1;
             self.expanded += 1;
             let c = self.cell(index);
+            let layer = index - index % self.plane();
             let (side, corner) = match self.neighbourhood {
                 Neighbourhood::Four => (1, 0),
                 Neighbourhood::Eight => (10, 14),
@@ -198,7 +242,8 @@ impl GridSearch {
             let mut open_side = [false; 4];
             for (k, d) in SIDES.iter().enumerate() {
                 let n = [c[0] + d[0], c[1] + d[1]];
-                let Some(ni) = self.index(n).filter(|&ni| walkable(ni)) else {
+                let near = self.index(n).map(|i| layer + i);
+                let Some(ni) = near.filter(|&ni| walkable(ni)) else {
                     continue;
                 };
                 open_side[k] = true;
@@ -211,12 +256,18 @@ impl GridSearch {
                         continue;
                     }
                     let n = [c[0] + d[0], c[1] + d[1]];
-                    let Some(ni) = self.index(n).filter(|&ni| walkable(ni)) else {
+                    let near = self.index(n).map(|i| layer + i);
+                    let Some(ni) = near.filter(|&ni| walkable(ni)) else {
                         continue;
                     };
                     self.relax(index, ni, n, cost + corner);
                 }
             }
+            links(index, &mut |to, more| {
+                if to < self.cells.len() && walkable(to) {
+                    self.relax(index, to, self.cell(to), cost.saturating_add(more));
+                }
+            });
         }
         self.done = Some(Progress::Unreachable);
         Progress::Unreachable
@@ -238,13 +289,22 @@ impl GridSearch {
     /// After `Found`: the cells from the start (excluded) to the goal (included), appended to
     /// `out` (cleared first). Empty when start == goal.
     pub fn path(&self, out: &mut Vec<[i32; 2]>) {
+        self.trace(out, |i| self.cell(i));
+    }
+
+    /// `path` as indices, which also tell the layers.
+    pub fn path_indices(&self, out: &mut Vec<u32>) {
+        self.trace(out, |i| i as u32);
+    }
+
+    fn trace<T>(&self, out: &mut Vec<T>, of: impl Fn(usize) -> T) {
         out.clear();
         if self.done != Some(Progress::Found) {
             return;
         }
         let mut current = self.goal as usize;
         while current != self.start as usize {
-            out.push(self.cell(current));
+            out.push(of(current));
             current = self.cells[current].parent as usize;
         }
         out.reverse();
@@ -291,6 +351,39 @@ mod tests {
                 prev = *c;
             }
         }
+    }
+
+    #[test]
+    fn layers_are_joined_by_links_only() {
+        // Two floors of 8 x 8; stairs from (6, 6) below to (1, 6) above, one way down at (0, 0).
+        let at = |layer: usize, x: usize, z: usize| layer * 64 + z * 8 + x;
+        let links = |i: usize, go: &mut dyn FnMut(usize, u32)| {
+            if i == at(0, 6, 6) {
+                go(at(1, 1, 6), 60);
+            }
+            if i == at(1, 0, 0) {
+                go(at(0, 0, 0), 5);
+            }
+        };
+        let mut s = GridSearch::layered(8, 8, 2);
+        let mut out = vec![];
+        s.begin_at(at(0, 0, 0), at(1, 7, 0), Neighbourhood::Eight);
+        assert_eq!(s.run(usize::MAX, |_| true), Progress::Unreachable);
+        s.begin_at(at(0, 0, 0), at(1, 7, 0), Neighbourhood::Eight);
+        assert_eq!(s.run_linked(usize::MAX, |_| true, links), Progress::Found);
+        s.path_indices(&mut out);
+        let up = out.iter().position(|&i| i == at(1, 1, 6) as u32).unwrap();
+        assert_eq!(out[up - 1], at(0, 6, 6) as u32);
+        assert_eq!(out.len(), 6 + 1 + 6);
+        // Down again there is only the other one.
+        s.begin_at(at(1, 7, 0), at(0, 6, 6), Neighbourhood::Eight);
+        assert_eq!(s.run_linked(usize::MAX, |_| true, links), Progress::Found);
+        s.path_indices(&mut out);
+        assert!(out.contains(&(at(1, 0, 0) as u32)) && out.contains(&(at(0, 0, 0) as u32)));
+        // Closed: nobody may enter the upper end.
+        let shut = |i: usize| i != at(1, 1, 6);
+        s.begin_at(at(0, 0, 0), at(1, 7, 0), Neighbourhood::Eight);
+        assert_eq!(s.run_linked(usize::MAX, shut, links), Progress::Unreachable);
     }
 
     #[test]

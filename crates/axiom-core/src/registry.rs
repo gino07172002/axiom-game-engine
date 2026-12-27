@@ -265,6 +265,12 @@ impl Registry {
             "core",
             json!({"half":"[hx,hz] meters 0.01..500","offset":"optional [ox,oz] from the entity position"}), crate::blocker::NavBlocker));
         typed!(r.component(
+            crate::nav_floors::LINK,
+            "nav",
+            crate::nav_floors::link_schema(),
+            crate::nav_floors::NavLink
+        ));
+        typed!(r.component(
             "core.motion",
             "motion",
             json!({"velocity":"vec3","angular_velocity":"radians/second vec3"}),
@@ -614,6 +620,7 @@ impl Registry {
                 phase: 13,
                 reads: vec![
                     "nav.agent".into(),
+                    "nav.link".into(),
                     "nav.blocker".into(),
                     "core.transform".into(),
                 ],

@@ -42,12 +42,18 @@ impl NavBlocker {
 
 /// All blocker rectangles in a compiled world (authored positions).
 pub fn blockers(entities: &[CompiledEntity]) -> Result<Vec<Rect2>> {
+    let all = blockers_at(entities)?;
+    Ok(all.into_iter().map(|(rect, _)| rect).collect())
+}
+
+/// `blockers`, each with the height of its entity (they have none of their own).
+pub fn blockers_at(entities: &[CompiledEntity]) -> Result<Vec<(Rect2, f32)>> {
     let mut out = vec![];
     for e in entities {
         if let Some(v) = e.components.get("nav.blocker") {
             let b: NavBlocker = serde_json::from_value(v.clone())?;
             let p = e.transform.as_ref().map_or([0.0; 3], |t| t.position);
-            out.push(b.rect(p));
+            out.push((b.rect(p), p[1]));
         }
     }
     ensure!(out.len() <= 512, "nav.blocker budget is 512");

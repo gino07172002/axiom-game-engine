@@ -1504,6 +1504,20 @@ fn add_component_brings_its_capability_and_systems_like_acl() {
     let made = headless(&start, "add gate character.controller");
     assert_eq!(made.capabilities.get("character"), Some(&1));
     assert!(made.systems.iter().any(|s| s == "character.move"));
+    // A way for agents, with the system that uses it.
+    assert_parity(
+        start.clone(),
+        |e| {
+            e.select(Some("gate".into()));
+            vec![e
+                .run_command_with("object.add_component", Some("nav.link"))
+                .unwrap()]
+        },
+        "add gate nav.link",
+    );
+    let made = headless(&start, "add gate nav.link");
+    assert_eq!(made.capabilities.get("nav"), Some(&1));
+    assert!(made.systems.iter().any(|s| s == "nav.steer"));
     // physics.collider: capability only; the component then opens in the Inspector form.
     assert_parity(
         start.clone(),

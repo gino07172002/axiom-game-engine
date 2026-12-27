@@ -191,8 +191,8 @@ pub fn unity_mapping() -> Value {
             },
             {
                 "unity": "NavMesh / NavMeshObstacle / OffMeshLink / Area Volumes",
-                "axiom": "nav.grid + nav.agent + nav.blocker + nav.walkable_surfaces + nav.zones + nav.waypoints + nav.areas",
-                "notes": "Declare stairs/ramps/elevated floors in nav.walkable_surfaces, named 3D room volumes in nav.zones, multi-floor waypoint graphs in nav.waypoints, and per-area bounds/3D obstacles in nav.areas."
+                "axiom": "nav.grid + nav.agent + nav.blocker + nav.link + nav.walkable_surfaces + nav.zones + nav.waypoints + nav.areas",
+                "notes": "Declare every floor (the ground too) and the stairs/ramps between them in nav.walkable_surfaces: nav.agent walks up and down them. nav.link adds doors, ladders and planks; nav.open {id, open} closes and opens links and ramps. See docs/navigation.zh-TW.md. For game code: named 3D room volumes in nav.zones, multi-floor waypoint graphs in nav.waypoints, and per-area bounds/3D obstacles in nav.areas."
             },
             {
                 "unity": "Box/Sphere/Capsule Collider & Trigger vs MeshCollider",

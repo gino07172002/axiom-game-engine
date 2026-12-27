@@ -1186,12 +1186,13 @@ fn draw_nav_grid(
         shapes: 0,
     };
     let half = spec.cell * 0.45;
+    let layer = system.layer_at(focus) as usize * spec.plane();
     let y = focus.y + 0.02;
     for dz in -NAV_OVERLAY_RADIUS..=NAV_OVERLAY_RADIUS {
         for dx in -NAV_OVERLAY_RADIUS..=NAV_OVERLAY_RADIUS {
             let c = [center[0] + dx, center[1] + dz];
             let Some(index) = spec.index(c) else { continue };
-            if grid.walkable(index, threshold) {
+            if grid.walkable(layer + index, threshold) {
                 continue;
             }
             if pen.shapes >= NAV_OVERLAY_SHAPES {
@@ -1375,6 +1376,19 @@ fn draw_component_gizmos(
                 GIZMO_BLOCKER,
             );
         }
+        if let Some(link) = e
+            .components
+            .get(axiom_core::nav_floors::LINK)
+            .and_then(|v| axiom_core::nav_floors::NavLink::deserialize(v).ok())
+        {
+            let mut from = matrices[i].transform_point3(Vec3::from_array(link.from));
+            for p in link.via.iter().chain([&link.to]) {
+                let to = matrices[i].transform_point3(Vec3::from_array(*p));
+                pen.line(from, to, GIZMO_NAV);
+                from = to;
+            }
+            pen.label(position, "LINK", GIZMO_NAV);
+        }
         if let Some(collider) = &e.collider {
             // The simulated shape: scale applied like physics.step (box extents per axis,
             // capsule / sphere radius by the largest scale). Colors: static green, dynamic
@@ -1515,7 +1529,7 @@ fn draw_component_gizmos(
             if let Some(route) = route {
                 let mut from = ground;
                 for w in route {
-                    let to = Vec3::new(w.x, ground.y, w.y);
+                    let to = w + (ground - position);
                     pen.line(from, to, GIZMO_NAV_ROUTE);
                     from = to;
                 }
@@ -3963,7 +3977,7 @@ mod tests {
         // The preview goes round the obstacle (more than the direct line) and is cached.
         let route = system.preview_path(&runtime.state, slot).unwrap();
         assert!(route.len() >= 2, "{route:?}");
-        assert!(route.iter().any(|w| w.y.abs() > 1.0), "{route:?}");
+        assert!(route.iter().any(|w| w.z.abs() > 1.0), "{route:?}");
         assert_eq!(system.preview_path(&runtime.state, slot).unwrap(), route);
         let mut editor = Editor::new(world, 1, Some("bob".into()));
         let ctx = egui::Context::default();

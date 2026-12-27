@@ -3,6 +3,9 @@
 //! entity around static obstacles. (RTS units keep their own grid in `axiom_rts::nav`; both
 //! run on the shared A* engine in `crate::grid_search`.)
 //!
+//! Storeys above each other and the ways between them are in `crate::nav_floors`; without
+//! `nav.walkable_surfaces` there is one ground at `floor_y`.
+//!
 //! The grid is planar (XZ) and built from static obstacles when the runtime is built, never per
 //! step: `nav.blocker` rectangles (authored positions, as for FSM agents and the action
 //! controller) and, optionally, `physics.collider` shapes of entities that no system moves.
@@ -12,6 +15,7 @@
 //! This module is pure: types, validation, the grid plan (extent and obstacle list, used by
 //! `World::compile` for budget errors and by the runtime), the clearance raster and the
 //! line-of-sight walk used to straighten paths.
+use crate::nav_floors::{Storeys, Walker, Waypoint, NONE};
 use crate::{blocker::Rect2, CompiledEntity};
 use anyhow::{ensure, Context, Result};
 use glam::{Mat4, Vec2, Vec3};
@@ -309,11 +313,37 @@ pub struct GridSpec {
     pub cell: f32,
     pub width: u32,
     pub height: u32,
+    /// Storeys above each other (`crate::nav_floors`), 1 without floors.
+    pub layers: u32,
 }
 
 impl GridSpec {
+    /// Of all layers.
     pub fn cells(&self) -> usize {
+        self.plane() * self.layers as usize
+    }
+    /// Cells per layer.
+    pub fn plane(&self) -> usize {
         self.width as usize * self.height as usize
+    }
+    /// Where the cell `index` of any layer is in the plane.
+    pub fn cell_at(&self, index: usize) -> [i32; 2] {
+        let index = (index % self.plane()) as i32;
+        [index % self.width as i32, index / self.width as i32]
+    }
+    /// Calls `visit` with the cells that `rect` touches and their indices in one layer.
+    pub fn each_cell(&self, (min, max): Rect2, mut visit: impl FnMut([i32; 2], usize)) {
+        let origin = Vec2::from(self.origin);
+        let c0 = ((Vec2::from(min) - origin) / self.cell).floor();
+        let c1 = ((Vec2::from(max) - origin) / self.cell).floor();
+        let (x0, z0) = (c0.x.max(0.0) as i32, c0.y.max(0.0) as i32);
+        let x1 = c1.x.min(self.width as f32 - 1.0) as i32;
+        let z1 = c1.y.min(self.height as f32 - 1.0) as i32;
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                visit([x, z], z as usize * self.width as usize + x as usize);
+            }
+        }
     }
     pub fn cell_of(&self, p: Vec2) -> Option<[i32; 2]> {
         if !p.is_finite() {
@@ -345,6 +375,9 @@ pub struct NavPlan {
     /// Obstacle rectangles (world XZ min/max), blockers first.
     pub rects: Vec<Rect2>,
     pub blockers: usize,
+    /// With floors, `rects` has the obstacles of one after those of the other, and what stands
+    /// on several is there several times.
+    pub storeys: Storeys,
 }
 
 impl NavPlan {
@@ -357,9 +390,13 @@ impl NavPlan {
             s.cell.to_bits(),
             s.width,
             s.height,
+            s.layers,
         ];
         for (min, max) in &self.rects {
             key.extend([min[0], min[1], max[0], max[1]].map(f32::to_bits));
+        }
+        if !self.storeys.floors.is_empty() || !self.storeys.links.is_empty() {
+            key.extend(format!("{:?}", self.storeys).bytes().map(u32::from));
         }
         key
     }
@@ -419,8 +456,8 @@ pub fn moved_by_system(
     moved
 }
 
-/// World XZ footprint of a static collider when it overlaps the obstacle band.
-fn collider_rect(collider: &crate::Collider, m: Mat4, floor_y: f32) -> Option<Rect2> {
+/// World XZ footprint of a static collider, and from where to where it is high.
+fn collider_rect(collider: &crate::Collider, m: Mat4) -> Option<(Rect2, [f32; 2])> {
     let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
     let mut add = |p: Vec3, r: f32| {
         lo = lo.min(p - Vec3::splat(r));
@@ -451,9 +488,12 @@ fn collider_rect(collider: &crate::Collider, m: Mat4, floor_y: f32) -> Option<Re
             );
         }
     }
-    let band = (floor_y + OBSTACLE_BAND.0, floor_y + OBSTACLE_BAND.1);
-    (lo.is_finite() && hi.is_finite() && hi.y > band.0 && lo.y < band.1)
-        .then_some(([lo.x, lo.z], [hi.x, hi.z]))
+    (lo.is_finite() && hi.is_finite()).then_some((([lo.x, lo.z], [hi.x, hi.z]), [lo.y, hi.y]))
+}
+
+/// Whether something from `lo` to `hi` is in the way of people on a floor at `y`.
+fn in_band([lo, hi]: [f32; 2], y: f32) -> bool {
+    hi > y + OBSTACLE_BAND.0 && lo < y + OBSTACLE_BAND.1
 }
 
 fn budget(message: String) -> anyhow::Error {
@@ -483,8 +523,23 @@ pub fn plan(
     settings.validate().map_err(|e| {
         crate::Diagnostic::error("invalid_nav", "/resources/nav.grid", format!("{e:#}"))
     })?;
-    let mut rects = crate::blocker::blockers(entities).map_err(|e| budget(format!("{e:#}")))?;
-    let blockers = rects.len();
+    let surfaces = world.resources.get(crate::spatial::WALKABLE_SURFACES);
+    let surfaces: Option<crate::spatial::WalkableSurfaces> = surfaces
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?;
+    let mut storeys = Storeys::plan(
+        surfaces.as_ref(),
+        settings.cell_size,
+        entities,
+        |i| authored_matrix(entities, parents, i),
+        |i| moved_by_system(entities, parents, movers, i),
+    )?;
+    let all = crate::blocker::blockers_at(entities).map_err(|e| budget(format!("{e:#}")))?;
+    let blockers = all.len();
+    // A nav.blocker has no height: it is in the way on the floor its entity stands on, and
+    // without floors always.
+    let mut solids: Vec<(Rect2, Option<[f32; 2]>, f32)> =
+        all.into_iter().map(|(rect, y)| (rect, None, y)).collect();
     if settings.colliders {
         for (i, e) in entities.iter().enumerate() {
             let Some(collider) = e.collider.as_ref().filter(|c| !c.sensor) else {
@@ -493,25 +548,47 @@ pub fn plan(
             if moved_by_system(entities, parents, movers, i) {
                 continue;
             }
-            if let Some(r) = collider_rect(
-                collider,
-                authored_matrix(entities, parents, i),
-                settings.floor_y,
-            ) {
-                rects.push(r);
+            if let Some((r, high)) = collider_rect(collider, authored_matrix(entities, parents, i))
+            {
+                let floors = storeys.floors.iter().map(|f| f.y);
+                let flat = storeys.floors.is_empty().then_some(settings.floor_y);
+                if floors.chain(flat).any(|y| in_band(high, y)) {
+                    solids.push((r, Some(high), 0.0));
+                }
             }
         }
     }
-    if rects.len() > MAX_NAV_OBSTACLES {
+    if solids.len() > MAX_NAV_OBSTACLES {
         return Err(budget(format!(
             "navigation obstacle budget exceeded ({} > {MAX_NAV_OBSTACLES} nav.blocker + static colliders)",
-            rects.len()
+            solids.len()
         )));
     }
+    let mut rects: Vec<Rect2> = vec![];
+    for f in &mut storeys.floors {
+        let from = rects.len();
+        // Walls of the other rooms on this level are not repeated for each of them.
+        let reach = MAX_AGENT_RADIUS + settings.cell_size;
+        let here = solids.iter().filter(|((min, max), high, at)| {
+            let near =
+                (0..2).all(|i| min[i] <= f.rect.1[i] + reach && max[i] >= f.rect.0[i] - reach);
+            near && match high {
+                Some(high) => in_band(*high, f.y),
+                None => (f.y - 0.5..f.y + OBSTACLE_BAND.1).contains(at),
+            }
+        });
+        rects.extend(here.map(|(rect, ..)| *rect));
+        f.obstacles = from..rects.len();
+    }
+    if storeys.floors.is_empty() {
+        rects.extend(solids.iter().map(|(rect, ..)| *rect));
+    }
     let cell = settings.cell_size;
-    let (min, max) = match settings.bounds {
-        Some(b) => (Vec2::from(b.min), Vec2::from(b.max)),
-        None => {
+    let (min, max) = match (settings.bounds, storeys.bounds()) {
+        (Some(b), _) => (Vec2::from(b.min), Vec2::from(b.max)),
+        // Stairs may begin a little beside their floor.
+        (None, Some((min, max))) => (min - SNAP_DISTANCE, max + SNAP_DISTANCE),
+        (None, None) => {
             let mut lo = Vec2::splat(f32::INFINITY);
             let mut hi = Vec2::splat(f32::NEG_INFINITY);
             for (a, b) in &rects {
@@ -533,6 +610,10 @@ pub fn plan(
                     hi = hi.max(Vec2::new(t[0], t[2]));
                 }
             }
+            for p in storeys.links.iter().flat_map(|l| &l.points) {
+                lo = lo.min(Vec2::new(p.x, p.z));
+                hi = hi.max(Vec2::new(p.x, p.z));
+            }
             (lo - AUTO_MARGIN, hi + AUTO_MARGIN)
         }
     };
@@ -541,11 +622,12 @@ pub fn plan(
     // The max edge belongs to the grid too (a target exactly on it is inside).
     let size = ((max - origin) / cell).floor() + 1.0;
     let (width, height) = (size.x.max(1.0), size.y.max(1.0));
-    let cells = width as f64 * height as f64;
+    let layers = storeys.layers;
+    let cells = width as f64 * height as f64 * f64::from(layers);
     if width > MAX_GRID_SIDE as f32 || height > MAX_GRID_SIDE as f32 || cells > MAX_NAV_CELLS as f64
     {
         return Err(budget(format!(
-            "navigation grid {width}x{height} at {cell} m exceeds {MAX_NAV_CELLS} cells (sides <= {MAX_GRID_SIDE}); set nav.grid bounds to the walkable area or a larger cell_size"
+            "navigation grid {width}x{height}x{layers} at {cell} m exceeds {MAX_NAV_CELLS} cells (sides <= {MAX_GRID_SIDE}); set nav.grid bounds to the walkable area or a larger cell_size"
         )));
     }
     Ok(Some(NavPlan {
@@ -554,10 +636,12 @@ pub fn plan(
             cell,
             width: width as u32,
             height: height as u32,
+            layers,
         },
         settings,
         rects,
         blockers,
+        storeys,
     }))
 }
 
@@ -708,45 +792,107 @@ pub fn validate_world(
 pub struct NavGrid {
     pub spec: GridSpec,
     clearance: Vec<u16>,
-    /// Cells whose center lies inside an obstacle.
+    /// Cells whose center lies inside an obstacle (of those that have a floor).
     pub blocked: usize,
+    /// The floor of every cell; empty without floors.
+    floors: Vec<u16>,
+    pub storeys: Storeys,
+}
+
+/// Lowers the clearance of the cells around `rect` for which `counts` holds.
+fn stamp(
+    clearance: &mut [u16],
+    spec: &GridSpec,
+    rect: &Rect2,
+    offset: usize,
+    counts: impl Fn(usize) -> bool,
+) {
+    let cap_m = MAX_AGENT_RADIUS + spec.cell;
+    let (min, max) = (Vec2::from(rect.0), Vec2::from(rect.1));
+    let around = ((min - cap_m).to_array(), (max + cap_m).to_array());
+    spec.each_cell(around, |c, index| {
+        let i = offset + index;
+        if !counts(i) {
+            return;
+        }
+        let p = spec.center(c);
+        let q = p.clamp(min, max);
+        let mm = if p == q {
+            0
+        } else {
+            ((p - q).length() * 1000.0).min(cap_m * 1000.0) as u16
+        };
+        clearance[i] = clearance[i].min(mm);
+    });
 }
 
 impl NavGrid {
     pub fn build(plan: &NavPlan) -> Self {
         let spec = plan.spec;
-        let cap_m = MAX_AGENT_RADIUS + spec.cell;
-        let cap = (cap_m * 1000.0) as u16;
+        let cap = ((MAX_AGENT_RADIUS + spec.cell) * 1000.0) as u16;
         let mut clearance = vec![cap; spec.cells()];
-        for (min, max) in &plan.rects {
-            let lo = Vec2::from(*min) - cap_m;
-            let hi = Vec2::from(*max) + cap_m;
-            let c0 = ((lo - Vec2::from(spec.origin)) / spec.cell).floor();
-            let c1 = ((hi - Vec2::from(spec.origin)) / spec.cell).floor();
-            let x0 = c0.x.max(0.0) as i32;
-            let z0 = c0.y.max(0.0) as i32;
-            let x1 = c1.x.min(spec.width as f32 - 1.0) as i32;
-            let z1 = c1.y.min(spec.height as f32 - 1.0) as i32;
-            for z in z0..=z1 {
-                for x in x0..=x1 {
-                    let p = spec.center([x, z]);
-                    let q = p.clamp(Vec2::from(*min), Vec2::from(*max));
-                    let d = (p - q).length();
-                    let mm = if p == q {
-                        0
-                    } else {
-                        (d * 1000.0).min(cap as f32) as u16
-                    };
-                    let i = z as usize * spec.width as usize + x as usize;
-                    clearance[i] = clearance[i].min(mm);
-                }
+        let floors = plan.storeys.raster(&spec);
+        for (k, f) in plan.storeys.floors.iter().enumerate() {
+            let offset = f.layer as usize * spec.plane();
+            for rect in &plan.rects[f.obstacles.clone()] {
+                stamp(&mut clearance, &spec, rect, offset, |i| {
+                    floors[i] == k as u16
+                });
             }
         }
-        let blocked = clearance.iter().filter(|&&c| c == 0).count();
+        if floors.is_empty() {
+            for rect in &plan.rects {
+                stamp(&mut clearance, &spec, rect, 0, |_| true);
+            }
+        }
+        let mut stairs = vec![];
+        (plan.storeys).ramp_cells(&spec, &floors, |i| stairs.push(i));
+        stairs.sort_unstable();
+        stairs.dedup();
+        // One rectangle per run of cells in a row.
+        let row = |i: usize| i / spec.width as usize;
+        for run in stairs.chunk_by(|a, b| a + 1 == *b && row(*a) == row(*b)) {
+            let (first, last) = (run[0], run[run.len() - 1]);
+            let half = Vec2::splat(spec.cell * 0.5);
+            let min = spec.center(spec.cell_at(first)) - half;
+            let max = spec.center(spec.cell_at(last)) + half;
+            let layer = first - first % spec.plane();
+            let rect = (min.to_array(), max.to_array());
+            stamp(&mut clearance, &spec, &rect, layer, |i| floors[i] != NONE);
+        }
+        for (c, _) in (clearance.iter_mut().zip(&floors)).filter(|(_, f)| **f == NONE) {
+            *c = 0;
+        }
+        let has_floor = |i: usize| floors.get(i).is_none_or(|f| *f != NONE);
+        let blocked = (0..clearance.len()).filter(|&i| clearance[i] == 0 && has_floor(i));
+        let blocked = blocked.count();
         Self {
             spec,
             clearance,
             blocked,
+            floors,
+            storeys: plan.storeys.clone(),
+        }
+    }
+
+    /// The floor of a cell (`storeys.floors`).
+    pub fn floor_of(&self, index: usize) -> Option<usize> {
+        let f = *self.floors.get(index)?;
+        (f != NONE).then_some(f as usize)
+    }
+
+    /// How high people stand on a cell; 0 without floors.
+    pub fn height(&self, index: usize) -> f32 {
+        self.floor_of(index)
+            .map_or(0.0, |f| self.storeys.floors[f].y)
+    }
+
+    /// The grid for somebody who needs the clearance `threshold`, with everything open.
+    pub fn walker(&self, threshold: u16) -> Walker<'_> {
+        Walker {
+            grid: self,
+            threshold,
+            closed: &[],
         }
     }
 
@@ -764,28 +910,28 @@ impl NavGrid {
     pub fn walkable(&self, index: usize, threshold: u16) -> bool {
         self.clearance[index] >= threshold
     }
+}
 
-    pub fn walkable_cell(&self, c: [i32; 2], threshold: u16) -> bool {
-        self.spec
-            .index(c)
-            .is_some_and(|i| self.clearance[i] >= threshold)
+impl Walker<'_> {
+    /// Nearest walkable cell of `layer` to `p` within `SNAP_DISTANCE` (rings around its cell),
+    /// and the cells it examined (work units for the step budget).
+    pub fn nearest(&self, layer: u32, p: Vec2) -> (Option<usize>, usize) {
+        let (cell, work) = self.nearest_cell(layer, p);
+        let spec = &self.grid.spec;
+        let index = cell.and_then(|c| spec.index(c));
+        (index.map(|i| layer as usize * spec.plane() + i), work)
     }
 
-    /// Nearest walkable cell to `p` within `SNAP_DISTANCE` (rings around its cell).
-    pub fn nearest_walkable(&self, p: Vec2, threshold: u16) -> Option<[i32; 2]> {
-        self.nearest_walkable_counted(p, threshold).0
-    }
-
-    /// `nearest_walkable` and the cells it examined (work units for the step budget).
-    pub fn nearest_walkable_counted(&self, p: Vec2, threshold: u16) -> (Option<[i32; 2]>, usize) {
-        let Some(c) = self.spec.cell_of(p) else {
+    fn nearest_cell(&self, layer: u32, p: Vec2) -> (Option<[i32; 2]>, usize) {
+        let spec = &self.grid.spec;
+        let Some(c) = spec.cell_of(p) else {
             return (None, 1);
         };
-        if self.walkable_cell(c, threshold) {
+        if self.walkable_cell(layer, c) {
             return (Some(c), 1);
         }
         let examined = |r: i32| ((2 * r + 1) * (2 * r + 1)) as usize;
-        let rings = (SNAP_DISTANCE / self.spec.cell).ceil() as i32;
+        let rings = (SNAP_DISTANCE / spec.cell).ceil() as i32;
         let mut best: Option<([i32; 2], f32)> = None;
         for r in 1..=rings {
             for dz in -r..=r {
@@ -794,8 +940,8 @@ impl NavGrid {
                         continue;
                     }
                     let n = [c[0] + dx, c[1] + dz];
-                    if self.walkable_cell(n, threshold) {
-                        let d = self.spec.center(n).distance_squared(p);
+                    if self.walkable_cell(layer, n) {
+                        let d = spec.center(n).distance_squared(p);
                         if best.is_none_or(|(_, b)| d < b) {
                             best = Some((n, d));
                         }
@@ -804,13 +950,13 @@ impl NavGrid {
             }
             if let Some((n, d)) = best {
                 // A farther ring can still hold a closer center than a corner of this one.
-                if d.sqrt() <= r as f32 * self.spec.cell {
+                if d.sqrt() <= r as f32 * spec.cell {
                     return (Some(n), examined(r));
                 }
             }
         }
         (
-            best.filter(|(_, d)| d.sqrt() <= SNAP_DISTANCE + self.spec.cell)
+            best.filter(|(_, d)| d.sqrt() <= SNAP_DISTANCE + spec.cell)
                 .map(|(n, _)| n),
             examined(rings),
         )
@@ -818,8 +964,8 @@ impl NavGrid {
 
     /// Whether the segment `a`-`b` crosses only walkable cells (every cell it touches, including
     /// corner-touching pairs). Returns the verdict and the cells visited (work units).
-    pub fn line_of_sight(&self, a: Vec2, b: Vec2, threshold: u16) -> (bool, usize) {
-        let spec = &self.spec;
+    pub fn sees(&self, layer: u32, a: Vec2, b: Vec2) -> (bool, usize) {
+        let spec = &self.grid.spec;
         let (Some(mut c), Some(end)) = (spec.cell_of(a), spec.cell_of(b)) else {
             return (false, 1);
         };
@@ -856,7 +1002,7 @@ impl NavGrid {
         let mut visited = 0;
         loop {
             visited += 1;
-            if !self.walkable_cell(c, threshold) {
+            if !self.walkable_cell(layer, c) {
                 return (false, visited);
             }
             if c == end || visited > limit {
@@ -865,8 +1011,8 @@ impl NavGrid {
             if (t_max.x - t_max.y).abs() < 1e-6 {
                 // Through a cell corner: both side cells must be walkable too.
                 visited += 2;
-                if !self.walkable_cell([c[0] + step[0], c[1]], threshold)
-                    || !self.walkable_cell([c[0], c[1] + step[1]], threshold)
+                if !self.walkable_cell(layer, [c[0] + step[0], c[1]])
+                    || !self.walkable_cell(layer, [c[0], c[1] + step[1]])
                 {
                     return (false, visited);
                 }
@@ -883,38 +1029,29 @@ impl NavGrid {
     }
 }
 
-/// A found cell path: from `start` through `cells` (the cell after the start's cell .. the
-/// goal's cell) to `goal`.
-#[derive(Clone, Copy)]
-pub struct Leg<'a> {
-    pub start: Vec2,
-    pub cells: &'a [[i32; 2]],
-    pub goal: Vec2,
-}
-
-/// Straightens a cell path into waypoints; the last waypoint is the goal itself. Corners of
-/// the cell path are kept unless the previous waypoint sees past them. At most `max_work` line-of-sight cells are walked;
-/// past that the remaining corners are kept as they are (still a valid path). Returns the
-/// work spent: `Ok`, or `Err` when more than `MAX_WAYPOINTS` waypoints remain (the work
-/// was spent either way and belongs in the caller's budget).
+/// Straightens a cell path `(start, cells, goal)` on one layer into waypoints, appended to `out`;
+/// `cells` are those after the start's, up to the goal's. The last waypoint is the goal itself.
+/// Corners of the cell path are kept unless the previous waypoint sees past them. At most
+/// `max_work` line-of-sight cells are walked; past that the remaining corners are kept as they
+/// are (still a valid path). Returns the work spent: `Ok`, or `Err` when `out` would have more
+/// than `MAX_WAYPOINTS` (the work was spent either way and belongs in the caller's budget).
 pub fn straighten(
-    grid: &NavGrid,
-    leg: Leg,
-    threshold: u16,
+    walker: &Walker,
+    layer: u32,
+    (start, cells, goal): (Vec2, &[[i32; 2]], Vec2),
     max_work: usize,
     corners: &mut Vec<Vec2>,
-    out: &mut Vec<Vec2>,
+    out: &mut Vec<Waypoint>,
 ) -> Result<usize, usize> {
-    let Leg { start, cells, goal } = leg;
+    let spec = &walker.grid.spec;
     corners.clear();
-    out.clear();
     // Cell path corners: where the step direction changes, then the goal.
     for k in 0..cells.len().saturating_sub(1) {
         let prev = if k == 0 { None } else { Some(cells[k - 1]) };
         let d1 = prev.map(|p| [cells[k][0] - p[0], cells[k][1] - p[1]]);
         let d2 = [cells[k + 1][0] - cells[k][0], cells[k + 1][1] - cells[k][1]];
         if d1 != Some(d2) {
-            corners.push(grid.spec.center(cells[k]));
+            corners.push(spec.center(cells[k]));
         }
     }
     corners.push(goal);
@@ -926,7 +1063,7 @@ pub fn straighten(
         if work < max_work {
             let mut k = i + 1;
             while k < corners.len() && work < max_work {
-                let (ok, w) = grid.line_of_sight(anchor, corners[k], threshold);
+                let (ok, w) = walker.sees(layer, anchor, corners[k]);
                 work += w;
                 if !ok {
                     break;
@@ -935,10 +1072,17 @@ pub fn straighten(
                 k += 1;
             }
         }
-        if out.len() == MAX_WAYPOINTS {
+        if out.len() >= MAX_WAYPOINTS {
             return Err(work);
         }
-        out.push(corners[last]);
+        let p = corners[last];
+        let index = spec.cell_of(p).and_then(|c| spec.index(c));
+        let index = index.map(|i| layer as usize * spec.plane() + i);
+        let y = index.map_or(0.0, |i| walker.grid.height(i));
+        out.push(Waypoint {
+            at: Vec3::new(p.x, y, p.y),
+            link: None,
+        });
         anchor = corners[last];
         i = last + 1;
     }
@@ -966,9 +1110,11 @@ mod tests {
                 cell,
                 width: w,
                 height: h,
+                layers: 1,
             },
             blockers: rects.len(),
             rects,
+            storeys: Storeys::default(),
         })
     }
 
@@ -1030,12 +1176,15 @@ mod tests {
         let small = g.threshold(0.3);
         let big = g.threshold(0.5);
         let doorway: Vec<[i32; 2]> = (0..20).map(|x| [x, 8]).collect();
-        assert!(doorway.iter().any(|c| g.walkable_cell(*c, small)));
-        assert!(!doorway.iter().any(|c| g.walkable_cell(*c, big)));
-        let (ok, work) = g.line_of_sight(Vec2::new(2.35, 1.0), Vec2::new(2.35, 3.5), small);
+        assert!(doorway.iter().any(|c| g.walker(small).walkable_cell(0, *c)));
+        assert!(!doorway.iter().any(|c| g.walker(big).walkable_cell(0, *c)));
+        let (ok, work) = g
+            .walker(small)
+            .sees(0, Vec2::new(2.35, 1.0), Vec2::new(2.35, 3.5));
         assert!(ok && work >= 10);
         assert!(
-            !g.line_of_sight(Vec2::new(1.0, 1.0), Vec2::new(1.0, 3.5), small)
+            !g.walker(small)
+                .sees(0, Vec2::new(1.0, 1.0), Vec2::new(1.0, 3.5))
                 .0
         );
         // A diagonal that only touches a blocked corner is refused.
@@ -1043,23 +1192,30 @@ mod tests {
         let t = corner.threshold(0.05);
         assert!(
             !corner
-                .line_of_sight(Vec2::new(0.5, 1.5), Vec2::new(1.5, 2.5), t)
+                .walker(t)
+                .sees(0, Vec2::new(0.5, 1.5), Vec2::new(1.5, 2.5))
                 .0
         );
         assert!(
             corner
-                .line_of_sight(Vec2::new(0.5, 2.5), Vec2::new(1.5, 3.5), t)
+                .walker(t)
+                .sees(0, Vec2::new(0.5, 2.5), Vec2::new(1.5, 3.5))
                 .0
         );
         assert!(
             corner
-                .line_of_sight(Vec2::new(0.5, 0.5), Vec2::new(0.5, 6.5), t)
+                .walker(t)
+                .sees(0, Vec2::new(0.5, 0.5), Vec2::new(0.5, 6.5))
                 .0
         );
         // Snapping a blocked goal to the nearest walkable cell.
-        let snapped = corner.nearest_walkable(Vec2::new(1.4, 1.5), t).unwrap();
-        assert_eq!(snapped, [0, 1]);
-        assert!(corner.nearest_walkable(Vec2::new(-5.0, 0.0), t).is_none());
+        let snapped = corner.walker(t).nearest(0, Vec2::new(1.4, 1.5)).0.unwrap();
+        assert_eq!(corner.spec.cell_at(snapped), [0, 1]);
+        assert!(corner
+            .walker(t)
+            .nearest(0, Vec2::new(-5.0, 0.0))
+            .0
+            .is_none());
     }
 
     #[test]
@@ -1078,23 +1234,22 @@ mod tests {
             cells.push([7, z]);
         }
         let (mut corners, mut out) = (vec![], vec![]);
-        let leg = Leg {
-            start: Vec2::new(2.5, 0.5),
-            cells: &cells,
-            goal: Vec2::new(7.5, 1.5),
-        };
-        let work = straighten(&g, leg, t, usize::MAX, &mut corners, &mut out).unwrap();
+        let leg = (Vec2::new(2.5, 0.5), &cells[..], Vec2::new(7.5, 1.5));
+        let walker = g.walker(t);
+        let work = straighten(&walker, 0, leg, usize::MAX, &mut corners, &mut out).unwrap();
         assert!(work > 0);
-        assert_eq!(*out.last().unwrap(), Vec2::new(7.5, 1.5));
+        assert_eq!(out.last().unwrap().at, Vec3::new(7.5, 0.0, 1.5));
         assert!(out.len() <= 3, "{out:?}");
         // Each leg is clear.
         let mut from = Vec2::new(2.5, 0.5);
         for p in &out {
-            assert!(g.line_of_sight(from, *p, t).0, "{from} -> {p}");
-            from = *p;
+            let p = Vec2::new(p.at.x, p.at.z);
+            assert!(walker.sees(0, from, p).0, "{from} -> {p}");
+            from = p;
         }
         // With no work allowed the corners stay as they are.
-        straighten(&g, leg, t, 0, &mut corners, &mut out).unwrap();
+        out.clear();
+        straighten(&walker, 0, leg, 0, &mut corners, &mut out).unwrap();
         assert_eq!(out.len(), corners.len());
     }
 }

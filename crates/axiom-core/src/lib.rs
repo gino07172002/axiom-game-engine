@@ -15,6 +15,7 @@ pub mod ir;
 pub mod light;
 pub mod lightmap;
 pub mod local;
+pub mod nav_floors;
 pub mod navigation;
 pub mod observe;
 pub mod ops;
