@@ -2564,6 +2564,9 @@ impl WorldRuntime {
     /// The player's settings with those that wait in the queue.
     fn asked_settings(&self) -> axiom_core::settings::PlayerSettings {
         let mut settings = self.player;
+        if self.state.poisoned {
+            return settings;
+        }
         for (key, value) in &self.state.queued_settings {
             settings.set(key, value).expect("checked when queued");
         }

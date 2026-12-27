@@ -238,6 +238,8 @@ struct App {
     settings_written: u64,
     /// Writes the settings file; a later one waits for it.
     settings_writer: Option<std::thread::JoinHandle<()>>,
+    /// What it and those before it write, by world.
+    settings_saving: std::collections::BTreeMap<String, axiom_core::settings::PlayerSettings>,
     /// Settings change count last applied to the window and surface (plan S3); they may not
     /// exist yet when the audio volumes are applied.
     display_applied: u64,
@@ -755,6 +757,7 @@ fn run_with_store(options: RunOptions, registry: RuntimeRegistry, store: Store) 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let ran = event_loop.run_app(&mut app);
+    app.close_settings(std::time::Duration::from_secs(2));
     // A scenario still being recorded, or one Stop handed to its writer job, is written now.
     app.close_recording(std::time::Duration::from_secs(10));
     // Edits submitted before the window closed are committed (or reported) before exit.
@@ -1135,6 +1138,7 @@ impl App {
             windowed_size: None,
             settings_written: 0,
             settings_writer: None,
+            settings_saving: Default::default(),
             game_ctx: None,
             game_input: false,
             game_pointer: false,
@@ -3211,11 +3215,19 @@ impl App {
         if self.runtime.state.compiled.source.id != self.settings_world {
             self.settings_world = self.runtime.state.compiled.source.id.clone();
             let path = self.settings_file(&self.settings_world);
-            if let Some(writer) = self.settings_writer.take() {
-                let _ = writer.join();
+            if (self.settings_writer.as_ref()).is_none_or(|writer| writer.is_finished()) {
+                self.settings_saving.clear();
             }
-            if let Ok(raw) = axiom_core::read_bounded_string(&path, 65_536, "player settings") {
-                let base = *self.runtime.player_settings().0;
+            if let Some(settings) = self.settings_saving.get(&self.settings_world) {
+                // Not in the file yet.
+                self.runtime.drop_queued_settings();
+                self.runtime.restore_player_settings(*settings);
+            } else if let Ok(raw) =
+                axiom_core::read_bounded_string(&path, 65_536, "player settings")
+            {
+                let source = &self.runtime.state.compiled.source;
+                let base = axiom_core::settings::defaults(source.resources.get("game.settings"))
+                    .unwrap_or_default();
                 let (settings, problems) = match serde_json::from_str::<serde_json::Value>(&raw) {
                     Ok(v) => axiom_core::settings::PlayerSettings::merged(base, &v),
                     Err(e) => (base, vec![format!("not JSON: {e}")]),
@@ -3275,6 +3287,30 @@ impl App {
     /// reads the file and leaves it as it is.
     fn sync_player_settings(&mut self) {
         self.apply_player_settings();
+        self.write_player_settings();
+    }
+
+    /// Before the program ends: the last change is applied and in the file.
+    fn close_settings(&mut self, limit: std::time::Duration) {
+        if self.editor.as_ref().is_none_or(|e| e.previewing) {
+            self.runtime.apply_queued_settings();
+        }
+        self.write_player_settings();
+        let end = Instant::now() + limit;
+        while let Some(writer) = self.settings_writer.as_ref().filter(|w| !w.is_finished()) {
+            if Instant::now() >= end {
+                eprintln!("settings: the file is still being written ({writer:?})");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn write_player_settings(&mut self) {
+        // Of a world whose file was not read yet nothing can be written.
+        if self.runtime.state.compiled.source.id != self.settings_world {
+            return;
+        }
         let (settings, rev) = self.runtime.player_settings();
         let settings = *settings;
         if rev != self.settings_written {
@@ -3284,6 +3320,8 @@ impl App {
             }
             let path = self.settings_file(&self.settings_world);
             let text = serde_json::to_string_pretty(&settings.to_json()).unwrap_or_default();
+            let world = self.settings_world.clone();
+            self.settings_saving.insert(world, settings);
             let earlier = self.settings_writer.take();
             self.settings_writer = std::thread::Builder::new()
                 .name("axiom-settings-write".into())
@@ -6072,17 +6110,23 @@ mod tests {
         for music in [0.7, 0.6, 0.5, 0.4] {
             change(&mut app, false, music);
         }
-        // Coming back to the world: its file is complete, and comes before what a plugin asks
-        // for while the world is built.
+        // Coming back to the world: its last settings, written or not, come before what a plugin
+        // asks for while the world is built.
         let next = app.prepare_runtime(World::empty("other"), 2).unwrap();
         app.change_runtime(next);
-        assert!(file.exists());
         assert_eq!(app.runtime.player_settings().0.music, 1.0);
         let mut next = app.prepare_runtime(World::empty("settings"), 3).unwrap();
         next.state.queue_setting("audio.music", json!(0.8)).unwrap();
         app.change_runtime(next);
         app.runtime.apply_queued_settings();
         assert_eq!(app.runtime.player_settings().0.music, 0.4);
+        // The window closes before the next step.
+        app.editor = None;
+        let state = &mut app.runtime.state;
+        state.queue_setting("audio.music", json!(0.3)).unwrap();
+        app.close_settings(std::time::Duration::from_secs(20));
+        let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved["audio.music"], 0.3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
