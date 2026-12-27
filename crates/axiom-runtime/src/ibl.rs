@@ -6030,10 +6030,16 @@ mod tests {
             .collect();
         let sig = FrameWorldSig::default();
         let none = BTreeMap::new();
-        // Two cameras go from end to end towards each other. The renderer sees each a little
-        // before or behind where the extraction saw it, and holds on to what it used.
+        // One camera goes from end to end, or two towards each other. The renderer sees each a
+        // little before or behind where the extraction saw it, and holds on to what it used: one
+        // alone, seen behind, holds on to the farthest.
         // At last many probes are pictures that cannot be read.
-        for (moved, missing) in [(0.0, false), (3.9, false), (-3.9, false), (-3.9, true)] {
+        for (cameras, moved, missing) in [
+            (1, -3.9, false),
+            (1, 3.9, false),
+            (2, 0.0, false),
+            (2, -3.9, true),
+        ] {
             for (i, sp) in frame.probes.iter_mut().enumerate() {
                 if missing && i % 7 < 3 {
                     sp.probe.source = ReflectionProbeSource::Equirectangular {
@@ -6046,13 +6052,14 @@ mod tests {
             let mut owners = LayerOwners::default();
             for step in 0..600 {
                 let x = step as f32 * 1.9;
-                frame.views = vec![camera(x), camera(1190.0 - x)];
+                let both = |by: f32| [camera(x + by), camera(1190.0 - x - by)];
+                frame.views = both(0.0)[..cameras].to_vec();
                 let kept: Vec<String> = within_choice(&frame)
                     .iter()
                     .map(|sp| sp.id.clone())
                     .collect();
                 assert!(kept.len() < 60, "at {x}: {}", kept.len());
-                frame.views = vec![camera(x + moved), camera(1190.0 - x - moved)];
+                frame.views = both(moved)[..cameras].to_vec();
                 let choice = ProbeChoice {
                     owners: Some(&owners),
                     ..Default::default()
