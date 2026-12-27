@@ -281,9 +281,14 @@ fn without_chrome_nothing_of_the_tools_is_drawn() {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
                 ..Default::default()
             };
-            let output = ctx.run(raw, |ctx| {
-                let _ = r.draw_ui(ctx, &mut ui);
-            });
+            // egui measures an area in its first frame and shows it in the next.
+            let mut frame = || {
+                ctx.run(raw.clone(), |ctx| {
+                    let _ = r.draw_ui(ctx, &mut ui);
+                })
+            };
+            frame();
+            let output = frame();
             let shapes = output.shapes.iter();
             let shapes = shapes.filter(|s| !matches!(s.shape, egui::Shape::Noop));
             (shapes.count(), ui.hud_top)

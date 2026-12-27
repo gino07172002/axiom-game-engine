@@ -1107,6 +1107,8 @@ fn the_game_hands_things_over_and_lets_go() {
     r.reconcile(other, 2).unwrap();
     run(&mut r, 5);
     assert!(apart(&mut r, &w, "puppet/b", Vec3::ZERO).0 < 1e-4);
+    let metrics = r.observation().metrics["animation"]["attached"].clone();
+    assert_eq!(metrics["cup"]["entity"], "puppet/b");
     r.reconcile(held(), 3).unwrap();
     assert!(apart(&mut r, &w, "puppet/a", Vec3::new(0.0, 0.1, 0.02)).0 < 1e-4);
     call(&mut r, "attach", json!({"entity": "cup", "to": null})).unwrap();
@@ -1351,16 +1353,19 @@ fn hair_lands_on_other_characters_and_on_the_floor() {
         json!([0, -1, 0]);
     component(&mut w, "stage/floor", "core.transform")["position"][1] = json!(free.y + 1.0);
     assert!(tip(w.clone()).0.distance(free) < 1e-3);
-    // One that is not there does not push.
-    let mut w = world(ball);
-    w.scenes = serde_json::from_value(json!([
-        {"id": "off", "active": false, "entities": ["puppet/a"]}
-    ]))
-    .unwrap();
-    let mut r = runtime(w);
-    run(&mut r, 240);
-    let alone = vec3(&rig(&r, "puppet/b")["spring"]["ponytail"]);
-    assert!(alone.distance(free) < 0.01, "{alone} {free}");
+    // One that is not there does not push (nor does B look at it, which moves the hair too).
+    let alone = |collider: Value| {
+        let mut w = world(collider);
+        w.scenes = serde_json::from_value(json!([
+            {"id": "off", "active": false, "entities": ["puppet/a"]}
+        ]))
+        .unwrap();
+        let mut r = runtime(w);
+        run(&mut r, 240);
+        vec3(&rig(&r, "puppet/b")["spring"]["ponytail"])
+    };
+    let (without, with) = (alone(Value::Null), alone(ball));
+    assert!(with.distance(without) < 1e-4, "{with} {without}");
     let refused = |collider: Value| match WorldRuntime::new(
         world(collider),
         1,

@@ -247,13 +247,18 @@ fn generated_interact(targets: usize, players: usize, aim: bool) -> Result<World
             "core.motion":{"velocity":[0.6,0,0.3],"angular_velocity":[0,0.8,0]}}}));
     }
     if aim {
-        entities.push(json!({"id":"eye","parent":"player/0","components":{"core.transform":{},
+        entities.push(json!({"id":"eye","components":{"core.transform":{},
             "render.camera":{"projection":{"kind":"perspective","fov_degrees":60},"near":0.05,"far":200,"viewport":[0,0,1,1],"active":true}}}));
     }
+    let relations = match aim {
+        true => json!([{"kind":"parent","source":"eye","target":"player/0"}]),
+        false => json!([]),
+    };
     Ok(serde_json::from_value(json!({
         "schema_version":2,"id":format!("interact-{targets}x{players}"),"title":"Interaction bench",
         "capabilities":{"core":1,"motion":1,"interact":1,"render":1,"physics":1},"systems":["motion.integrate","interact.focus"],
         "entities":entities,
+        "relations":relations,
         "resources":{"input.bindings":{"buttons":{"interact":"KeyE"}}}
     }))?)
 }

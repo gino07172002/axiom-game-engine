@@ -5590,13 +5590,20 @@ mod tests {
             );
         }
 
-        // Under all probes and the sky, then under neither.
+        // Under all probes and the sky; with probes that stay in other layers and a turned sky
+        // that is not the same everywhere (the room of the first probe); under neither.
         let globals = CAPTURE_SLOT_BASE as u32 * crate::render::GLOBALS_STRIDE;
-        for bare in [false, true] {
-            if bare {
-                let none = IblUniform::default();
-                queue.write_buffer(&ibl.uniform, 0, bytemuck::bytes_of(&none));
-            }
+        let mut elsewhere = plan.uniform;
+        elsewhere.probes[0].params[2] = 1.0;
+        elsewhere.probes[1].params[2] = 0.0;
+        elsewhere.sky_info[2] = 0.0;
+        elsewhere.sky_info[3] = 1.0;
+        for (bare, uniform) in [
+            (false, plan.uniform),
+            (false, elsewhere),
+            (true, IblUniform::default()),
+        ] {
+            queue.write_buffer(&ibl.uniform, 0, bytemuck::bytes_of(&uniform));
             let (difference, brightest) =
                 environment_against_mirror(&device, &queue, &scene_layout, &scene_bind, globals);
             assert!(
@@ -6017,7 +6024,7 @@ mod tests {
         };
         for (i, sp) in frame.probes.iter_mut().enumerate() {
             sp.probe.priority = i32::from(i % 40 == 3);
-            if i % 7 == 0 {
+            if i % 7 < 3 {
                 sp.probe.source = ReflectionProbeSource::Equirectangular {
                     path: format!("missing{i}.hdr"),
                     rotation_degrees: 0.0,
@@ -6028,19 +6035,21 @@ mod tests {
             .map(|i| (format!("missing{i}.hdr"), String::new()))
             .collect();
         let sig = FrameWorldSig::default();
-        let mut owners = LayerOwners::default();
-        for step in 0..230 {
-            let x = step as f32 * 5.0;
-            frame.views = vec![camera(x), camera(1190.0 - x)];
-            let kept: Vec<String> = within_choice(&frame)
-                .iter()
-                .map(|sp| sp.id.clone())
-                .collect();
-            assert!(kept.len() < 60, "at {x}: {}", kept.len());
-            for (moved, missing) in [(0.0, false), (3.9, false), (-3.9, true)] {
-                frame.views = vec![camera(x + moved), camera(1190.0 - x + moved)];
-                let none = BTreeMap::new();
-                let failed = if missing { &failed } else { &none };
+        let none = BTreeMap::new();
+        // Two cameras go from end to end towards each other. The renderer sees each a little
+        // before or behind where the extraction saw it, and holds on to what it used.
+        for (moved, missing) in [(0.0, false), (3.9, false), (-3.9, false), (-3.9, true)] {
+            let failed = if missing { &failed } else { &none };
+            let mut owners = LayerOwners::default();
+            for step in 0..600 {
+                let x = step as f32 * 1.9;
+                frame.views = vec![camera(x), camera(1190.0 - x)];
+                let kept: Vec<String> = within_choice(&frame)
+                    .iter()
+                    .map(|sp| sp.id.clone())
+                    .collect();
+                assert!(kept.len() < 60, "at {x}: {}", kept.len());
+                frame.views = vec![camera(x + moved), camera(1190.0 - x - moved)];
                 let choice = ProbeChoice {
                     owners: Some(&owners),
                     ..Default::default()

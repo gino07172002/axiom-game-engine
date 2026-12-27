@@ -273,6 +273,32 @@ fn who_is_on_the_stairs_walks_to_their_end() {
 }
 
 #[test]
+fn nobody_walks_through_the_stairs_or_over_their_opening() {
+    // Straight ahead both would cross the stairs in the east, at half their height.
+    let mut r = runtime(building_with(json!([
+        agent("low", [8.0, 0.0, -3.0], json!({"target":{"point":[8,0,3]}})),
+        agent(
+            "high",
+            [8.0, UP, -3.0],
+            json!({"target":{"point":[8,UP,3]}})
+        ),
+    ])));
+    for _ in 0..1500 {
+        step(&mut r);
+        let (low, high) = (at(&r, "low"), at(&r, "high"));
+        // Lower than 2 m they are from x = 7.3 on.
+        assert!(low.z.abs() > 0.9 || !(7.5..9.5).contains(&low.x), "{low}");
+        assert!(
+            high.z.abs() > 0.9 || !(6.2..9.8).contains(&high.x),
+            "{high}"
+        );
+    }
+    for id in ["low", "high"] {
+        assert_eq!(inspect(&mut r, id)["state"], "arrived");
+    }
+}
+
+#[test]
 fn agents_put_somewhere_else_go_on_from_there() {
     let mut r = runtime(building_with(json!([agent(
         "bob",
@@ -557,6 +583,8 @@ fn hot_reload_keeps_the_way_and_closed_links() {
     let links = r.observation().metrics["nav"]["grid"]["links"].clone();
     assert_eq!(links["west"], "closed");
     step(&mut r);
+    let links = r.observation().metrics["nav"]["grid"]["links"].clone();
+    assert_eq!(links["west"], "closed", "nor does it open in the next step");
     assert!(at(&r, "bob").distance(before) < 0.05);
     // Another grid: it plans again from the stairs it stands on.
     let mut edited = w;

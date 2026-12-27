@@ -419,9 +419,10 @@ mod tests {
         let seen = at(&pixels, 32, 0);
         assert!(near(seen, [0.5, 0.01, 0.56]), "{seen:?}");
         // Between two pixels it is one of them, not a mixture: red only on the left.
-        let hook = "fn surface(s: SurfaceInput) -> vec4<f32> { let b = axiom_scene_behind(axiom_screen_uv(s.world_position) + vec2<f32>(0.4 / 64.0, 0.0)); return vec4<f32>(b.color.r, step(0.0, b.position.x), 0.0, 1.0); }";
+        let hook = "fn surface(s: SurfaceInput) -> vec4<f32> { let b = axiom_scene_behind(axiom_screen_uv(s.world_position) + vec2<f32>(0.4 / 64.0, 0.0)); return vec4<f32>(b.color.r, step(0.0, b.position.x), fract(b.position.x * 3.2), 1.0); }";
         let pixels = draw(hook, WHOLE, true).unwrap();
-        for (x, seen) in [(31, [1.0, 0.0, 0.0]), (32, [0.0, 1.0, 0.0])] {
+        // The place is that of its middle: 64 of them are 20 m there.
+        for (x, seen) in [(31, [1.0, 0.0, 0.5]), (32, [0.0, 1.0, 0.5])] {
             let pixel = at(&pixels, x, 20);
             assert!(near(pixel, seen), "{x}: {pixel:?}");
         }

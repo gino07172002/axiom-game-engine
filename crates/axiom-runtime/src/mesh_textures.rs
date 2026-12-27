@@ -622,10 +622,15 @@ pub(crate) mod tests {
             return;
         };
         let mut seed = 5;
-        // Two colours apart, some of it see-through: every mode has a turn.
+        // Two colours apart, some of it see-through, then one line through all four channels:
+        // every mode has a turn.
         let rgba: Vec<u8> = (0..64 * 64)
             .flat_map(|i: u32| {
                 let (x, y) = (i % 64, i / 64);
+                if y >= 48 {
+                    let v = ((x % 4 * 4 + y % 4) * 16) as u8;
+                    return [v, v, v / 2, 255 - v / 2];
+                }
                 let second = (x * 3 + y) / 7 % 2 == 0;
                 let mut texel = if second {
                     [200, 40, 90, 255]

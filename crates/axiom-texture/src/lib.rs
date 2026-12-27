@@ -282,6 +282,16 @@ mod tests {
         for (a, b) in texels.iter().zip(rgba.chunks(4)).filter(|(_, b)| b[3] > 0) {
             assert!((0..4).all(|c| a[c].abs_diff(b[c]) <= 2), "{a:?} {b:?}");
         }
+        // Nor at a soft edge, which goes from all to nothing within a block.
+        let soft = picture(4, 4, |x, y| match (y * 4 + x) as u8 {
+            0 => [255, 255, 255, 0],
+            i => [40, 140, 20, i * 17],
+        });
+        let bytes = compressed(4, 4, &soft, Kind::Cutout);
+        let texels = largest(4, 4, &bytes, Kind::Cutout);
+        for (a, b) in texels.iter().zip(soft.chunks(4)).skip(1) {
+            assert!((0..4).all(|c| a[c].abs_diff(b[c]) <= 3), "{a:?} {b:?}");
+        }
         // As plain colour the white takes one end of every line.
         let plain = compress(16, 16, &rgba, Kind::Color, &go);
         assert!(matches!(plain, Outcome::TooDifferent(_)), "{plain:?}");

@@ -172,6 +172,23 @@ fn nobody_drifts_on_a_large_floor_or_along_a_long_wall() {
     assert!((p.x - (0.5 - 0.265)).abs() < 5e-3, "{p}");
     let speed = 2.3 / 1.04_f32.sqrt();
     assert!((p.z + 20.0 - 10.0 * speed).abs() < 0.05, "{p}");
+    // Into walls that stand askew: only the part of the way that goes into them is lost.
+    for degrees in [17.0_f32, 33.0, 52.0, 71.0] {
+        let turned = Quat::from_rotation_y(degrees.to_radians());
+        let mut wall = solid("wall", (turned * Vec3::X * 0.6).into(), [0.1, 1.0, 50.0]);
+        wall["components"]["core.transform"]["rotation"] = json!(turned.to_array());
+        let mut r = runtime(world(vec![floor(), wall, walker([0.0; 3], json!({}))]));
+        go(&mut r, 1.0, &[("side", -1.0)]);
+        let from = at(&r, "me");
+        go(&mut r, 4.0, &[("side", -1.0)]);
+        let way = at(&r, "me") - from;
+        let along = turned * Vec3::Z;
+        let speed = 2.3 * along.dot(Vec3::X);
+        assert!(
+            (way.dot(along) - 4.0 * speed).abs() < 0.05,
+            "{degrees}: {way} at {speed}"
+        );
+    }
 }
 
 fn stairs(rise: f32) -> Vec<Value> {
@@ -305,6 +322,22 @@ fn a_gap_is_stepped_over_an_edge_is_fallen_from() {
     go(&mut r, 1.5, AHEAD);
     let p = at(&r, "me");
     assert!(p.y.abs() < 1e-3 && me(&mut r)["grounded"] == true, "{p}");
+}
+
+#[test]
+fn the_edge_itself_is_as_level_as_the_top() {
+    let box_ = solid("a", [0.0, 0.5, 0.0], [1.0, 0.5, 1.0]);
+    let mut r = runtime(world(vec![
+        box_,
+        floor(),
+        walker([1.0, 1.0, 0.0], json!({})),
+    ]));
+    for _ in 0..60 {
+        go(&mut r, FIXED_DT, &[]);
+        let p = at(&r, "me");
+        assert!(p.distance(Vec3::new(1.0, 1.0, 0.0)) < 1e-3, "{p}");
+        assert_eq!(me(&mut r)["grounded"], true);
+    }
 }
 
 #[test]

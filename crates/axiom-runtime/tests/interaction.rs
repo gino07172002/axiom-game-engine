@@ -676,8 +676,16 @@ fn seeing(id: &str, at: [f32; 3]) -> [Value; 2] {
     [mover(id, at, &["player"]), eye]
 }
 
-fn sights(entities: Vec<Value>) -> World {
+/// A world with views; `parent` of an entity becomes its relation.
+fn sights(mut entities: Vec<Value>) -> World {
+    let mut relations = vec![];
+    for e in &mut entities {
+        if let Some(parent) = e.as_object_mut().unwrap().remove("parent") {
+            relations.push(json!({"kind":"parent","source":e["id"],"target":parent}));
+        }
+    }
     let mut w = world(Value::Array(entities));
+    w.relations = serde_json::from_value(Value::Array(relations)).unwrap();
     for capability in ["render", "physics", "camera", "motion"] {
         w.capabilities.insert(capability.into(), 1);
     }
