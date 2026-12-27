@@ -1,5 +1,21 @@
 # WORKLOG
 
+## 2026-12-27 — Claude (Opus 5.6) — Light cells, shadow casters drawn together, player settings from plugins (E-03, E-06 shadow half, E-47; branch `pixel-cost`, pushed to `main`)
+
+**Done:** a pixel asks only the local lights of its cell of space (`LightCells` in `lighting.rs`; area lights only in front of them). Shadow passes join neighbouring parts and draw equal casters as instances. `RuntimeState::queue_setting` lets a plugin change the player's settings (applied at the end of the step, saved by the host). Fixed on the way: Play in the editor and a restart of the game lost the player's saved settings; headless runs wrote the player's file. `Gameplay::settings`, `Gameplay::slider_value` and `content_hud::snapshot` are private now. All in CHANGELOG.
+
+**Measured** (release without LTO, GeForce MX150, 1805x950, world pass as a multiple of bloom + tone map + FXAA, noise about 10 %): corridor with 32 area lights 22.4 to 16.3; 8 lights and no lights within the noise. Shadow draws 2,943 to 112, all draws 4,158 to 1,327. **The target of 9 for 32 lights is not reached**: a pixel there is really lit by 4 to 16 of them. The CPU time saved was not measured. `docs/perf-baseline.zh-TW.md`.
+
+**Reviewed by Codex:** renderer released after 3 rounds, settings after 10. P2s left: skewed lamps in clip bounds; decals and material IDs split shadow batches that would look alike; colour-only fades rebuild the cells (0.08 ms); a settings file that cannot be read is only reported in `ui.output`; held files are retried one by one at exit.
+
+**Verification (debug):** full gate on `d3c6160`: 1773 passed / 0 failed / 9 ignored in 108 programs, doc tests, fmt, clippy, the external fixture and B1-B3 exit 0. After that only tests in `lighting.rs` changed (18 passed there, clippy exit 0). 26 mutants: the first run left 2 alive (cells at the corner of a light's box; the room for rounding at the corners of wide grids), each got a test, then all 26 were caught. `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261227-162656-198`). Release pictures of seven views of a large school scene against `4db183c`: at most 2/255 apart, same triangles.
+
+**Not verified:** a live window (real mouse, keyboard); the long smokes since `37f52c4`.
+
+**Learned:** two scripts of mine reported wrongly: the mutant script stopped at an anchor that had become ambiguous and the chain still ended with 0, and `grep` found nothing in a UTF-16 log. Look at the list of mutants, not at the exit code.
+
+**Next:** E-11 (up to 256 reflection probes, the nearest 8 in use) and E-48 (custom surfaces read the environment, lightmaps and the picture behind them; materials change at run time) are written on `probes-shaders`, not compiled yet. Then the character batch, camera and character controller, navigation over several floors.
+
 ## 2026-12-27 — Claude (Opus 5.6) — Lightmap layers with named weights (E-12, M1; branch `lightmap-layers`, pushed to `main`)
 
 **Done:** a mesh adds up to four lightmaps, each with a named weight (`render.lightmaps.weights`); `ambient` names the weight of the ambient light that stays. The action `render.lightmap_weights` changes them while the game runs, at once or as a fade in fixed steps; kept in checkpoints and over hot reload. The budget of 8M texels counts only the atlases needed at the same time; 32 maps. Atlases behind 0 are not loaded and leave the GPU after a while (`keep` holds them). `docs/lightmaps.zh-TW.md`, plan `docs/plan-lightmap-layers.zh-TW.md`.
