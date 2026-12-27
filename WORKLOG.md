@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2026-12-27 — Claude (Opus 5.6) — Written, not run yet: probes and shaders, character batch, camera + controller, several floors (branches stacked, nothing pushed)
+
+**State:** four batches on top of each other, each clean under clippy and reviewed by me; **no test of any of them has run**. The order agreed on is review first, then one build for tests, red tests and mutants.
+- `probes-shaders` (`53f2599`): E-11, E-48. Codex rounds 1 to 4 answered, round 5 waits for the quota.
+- `character-batch` (`8530ec9`): G-UI-01, G-ANIM-01/03/04, E-36, E-51. Not reviewed by Codex.
+- `camera-character` (`02a38ce`): `character.controller`, camera blockers that move, near fade. Not reviewed by Codex.
+- `multi-floor` (`c0d67c2`): `nav.agent` on the floors and ramps of `nav.walkable_surfaces`, `nav.link`, `nav.open`. Not reviewed by Codex.
+
+**To do at the build:** lamps in release (`perf_bench --generated-lamps 128/256/512`; lower the limit if `light_pack` is above 0.5 ms at 512); the GPU test that compares `GLOBALS_SIZE` with WGSL; the near fade as a picture; `perf_bench --generated-nav` before and after, because the search now has layers and links in its inner loop.
+
+**Learned:** I overwrote an existing test file (`tests/character.rs`) with a new one of the same name and saw it only in the diff statistics: check that a "new" file is new. The first plan for several floors missed `nav.walkable_surfaces`, which was already there: search `discovery.rs` before inventing a resource.
+
 ## 2026-12-27 — Claude (Opus 5.6) — Light cells, shadow casters drawn together, player settings from plugins (E-03, E-06 shadow half, E-47; branch `pixel-cost`, pushed to `main`)
 
 **Done:** a pixel asks only the local lights of its cell of space (`LightCells` in `lighting.rs`; area lights only in front of them). Shadow passes join neighbouring parts and draw equal casters as instances. `RuntimeState::queue_setting` lets a plugin change the player's settings (applied at the end of the step, saved by the host). Fixed on the way: Play in the editor and a restart of the game lost the player's saved settings; headless runs wrote the player's file. `Gameplay::settings`, `Gameplay::slider_value` and `content_hud::snapshot` are private now. All in CHANGELOG.
