@@ -1817,6 +1817,20 @@ pub struct PreparedIblFrame {
 }
 
 impl PreparedIblFrame {
+    /// A lightmap in the picture still loads: what an `on_load` probe captured now would stay
+    /// without it.
+    pub(crate) fn wait_for_lightmaps(&mut self, plan: &IblPlan) {
+        let now = |slot: &usize| {
+            let probe = &plan.probes[*slot].probe;
+            let scene = matches!(probe.source, ReflectionProbeSource::Scene { .. });
+            !(scene && probe.refresh == ProbeRefresh::OnLoad)
+        };
+        let selected = self.selected_slots.len();
+        self.selected_slots.retain(now);
+        self.scene_slots.retain(now);
+        self.pending_bakes += selected - self.selected_slots.len();
+    }
+
     pub fn scene_slots(&self) -> &[usize] {
         &self.scene_slots
     }
@@ -6087,6 +6101,36 @@ mod tests {
         show(&mut ibl, 0.0);
         assert_eq!(ibl.layer_owners[layer].as_ref().unwrap().1, "room0");
         assert_eq!(ibl.slot_state[layer], None);
+    }
+
+    #[test]
+    fn a_probe_that_keeps_its_picture_waits_for_the_lightmaps_in_it() {
+        let frame = row_of_rooms(4).render_frame();
+        let mut plan = IblPlan::build(&frame, FrameWorldSig::default());
+        for (i, sp) in plan.probes.iter_mut().enumerate() {
+            // Two captures, one of which follows the scene, and two that show no scene.
+            if i < 2 {
+                sp.probe.source =
+                    serde_json::from_value(serde_json::json!({"mode": "scene"})).unwrap();
+            }
+            sp.probe.refresh = [ProbeRefresh::OnLoad, ProbeRefresh::OnChange][i % 2];
+        }
+        let mut prepared = PreparedIblFrame {
+            sky_image: None,
+            sky_ready: false,
+            sky_pending: false,
+            sky_target_sig: None,
+            probe_images: Vec::new(),
+            probe_sigs: Vec::new(),
+            selected_slots: vec![0, 1, 2, 3],
+            scene_slots: vec![0, 1],
+            pending_bakes: 1,
+            next_refresh_cursor: 0,
+        };
+        prepared.wait_for_lightmaps(&plan);
+        assert_eq!(prepared.selected_slots(), [1, 2, 3]);
+        assert_eq!(prepared.scene_slots(), [1]);
+        assert_eq!(prepared.pending_bakes(), 2);
     }
 
     #[test]

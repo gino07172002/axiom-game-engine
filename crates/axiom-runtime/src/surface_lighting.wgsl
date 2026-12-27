@@ -102,7 +102,8 @@ fn axiom_screen_uv(p: vec3<f32>) -> vec2<f32> {
 
 fn axiom_place_on_screen(uv: vec2<f32>, depth: f32) -> vec3<f32> {
     let at = g.inv_view_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    return at.xyz / at.w;
+    // 0 at a far plane that is very far away.
+    return at.xyz / max(at.w, 1e-6);
 }
 
 // The light of the surroundings where there is no picture of them.

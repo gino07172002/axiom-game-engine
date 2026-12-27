@@ -129,6 +129,8 @@ fn surface(s: SurfaceInput) -> vec4<f32> {
 | `axiom_scene_behind(uv: vec2<f32>) -> AxiomBehind` | 這台攝影機在 `uv`（同上，超出 0–1 會夾住）看到的背後畫面。只能用在 `alpha` 是 `blend`、`additive` 或 `multiply` 的材質，否則寫入時被拒絕（`scene_behind_needs_blending`）。見下面「背後的畫面」。 |
 | `axiom_sample_tex0`、`axiom_sample_tex1`、`axiom_sample_tex2`、`axiom_sample_tex3(uv: vec2<f32>) -> vec4<f32>` | 取樣對應的材質貼圖，使用正規化 UV，回傳線性 RGBA。未綁貼圖的槽使用白色。 |
 
+`axiom_environment`、`axiom_lightmap_light` 與 `axiom_scene_behind` 只能在 `surface` 裡用，不能在 `vertex_offset` 裡用。
+
 ### 光照貼圖
 
 ```wgsl
@@ -163,7 +165,7 @@ fn surface(s: SurfaceInput) -> vec4<f32> {
 
 - `color` 和 `position` 是同一個像素的，不和旁邊的混合；要模糊（毛玻璃）就取幾個位置自己平均。
 - 看得到的是所有不透明的東西與天空（含 SSAO）。半透明的表面彼此看不到，粒子、除錯線與後製也不在裡面。
-- 畫面每台攝影機每幀複製一次，而且只在有這種表面要畫時才複製（方塊、`render.geometry` 與會動的模型不看是否在鏡頭裡，一律算要畫）；世界裡沒有這種材質時不佔記憶體。`observe` 的 `shader_gpu.scene_behind_bytes` 是它佔的位元組數。
+- 畫面每台攝影機每幀複製一次，而且只在有這種表面要畫時才複製（方塊、`render.geometry` 與會動的模型不看是否在鏡頭裡，一律算要畫；沒有 `render.rooms` 時，剛好在畫面左右邊緣外的也算）；世界裡沒有這種材質時不佔記憶體。`observe` 的 `shader_gpu.scene_behind_bytes` 是它佔的位元組數。
 - 反射探針拍攝時沒有背後的畫面，讀到的是那個方向的 `axiom_environment`，`position` 在 `far`。
 - 這兩個函式要多用綁定組與貼圖槽。顯示卡放不下時 `shader_gpu.last.scene_inputs` 是 `false`：材質照樣能用，光照貼圖當作沒有，背後的畫面用周圍的光代替。視窗不能讀回、又沒有 HDR、FXAA、`render.postfx` 或縮放時，也一樣用周圍的光。
 
@@ -213,7 +215,7 @@ $request | ConvertTo-Json -Depth 12 -Compress | & $axiom @connection rpc
 
 - 沒寫到的參數保持目前的值；`null` 回到編寫的值；`"clear": true` 讓沒列出的材質全部回到編寫的值。
 - 值要在宣告的範圍內；材質或參數不存在時整筆拒絕，什麼都不改。`alpha`、貼圖與 shader 本身不能這樣改。
-- 存進 checkpoint，熱更新後仍保留（材質或參數被刪掉，或值不在新的範圍內時，回到編寫的值）。`observe` 的 `material_values` 列出目前改了什麼。
+- 寫了值就一直用那個值，和編寫的值剛好相同也一樣，要跟回編寫的值就用 `null`。存進 checkpoint，熱更新後仍保留（材質或參數被刪掉，或值不在新的範圍內時，回到編寫的值）。`observe` 的 `material_values` 列出目前改了什麼。
 - 看得到這個材質的 `on_change` 反射探針會重拍，所以不要每幀改探針附近的材質（範圍怎麼算、`vertex_offset` 的限制見 `docs/lighting.zh-TW.md`）。`on_load` 的探針拍到什麼就是什麼（包括外掛只改那一幀的值），下次換進來、`render.bake_probes` 或探針的 `source` 改變時才更新。
 - 外掛要逐幀改（閃爍、呼吸燈）時，在 `RuntimeSystem::extract` 呼叫 `frame.set_material_parameter("screen", "power", &[v])` 或 `frame.set_material_tint(...)`：只影響那一幀，不是模擬狀態。
 - 每幀只上傳和上一幀不同的材質（每個 112 位元組）；`shader_gpu.last.value_uploads` 是累計次數。

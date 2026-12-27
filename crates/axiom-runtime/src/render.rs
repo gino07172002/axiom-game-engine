@@ -1608,6 +1608,11 @@ impl Renderer {
                 &mut |path| ibl.request_atlas(path),
                 &|id| (self.shaders.materials.get(id)).is_some_and(|m| m.reads_lightmap()),
             )?;
+            if self.meshes.lightmaps_pending() {
+                if let Some((prepared, plan)) = prepared_ibl.as_mut().zip(ibl_plan.as_ref()) {
+                    prepared.wait_for_lightmaps(plan);
+                }
+            }
             let size = [self.config.width, self.config.height];
             self.meshes
                 .cull(|| crate::probe_reach::MainPasses::of(snapshot, views, size, &lighting));
