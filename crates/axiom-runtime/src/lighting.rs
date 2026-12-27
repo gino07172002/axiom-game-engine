@@ -466,12 +466,13 @@ impl LightCells {
             cells.lights[0][0] = u32::MAX >> (GPU_LOCAL_LIGHTS - lights.len());
             return cells;
         }
+        // A little more than needed: the shader may round a point at the high end up.
+        let cover = |side: f32| (size / side * 1.0001 + 0.01).ceil();
         let mut side = (size.element_product() / LIGHT_CELLS as f32).cbrt();
-        let mut count = (size / side).ceil();
-        while count.element_product() > LIGHT_CELLS as f32 {
+        while cover(side).element_product() > LIGHT_CELLS as f32 {
             side *= 1.05;
-            count = (size / side).ceil();
         }
+        let count = cover(side);
         cells.from = low.extend(1.0 / side).to_array();
         cells.count = count.extend(0.0).to_array();
         let half = Vec3::splat(side * 0.5);
@@ -1813,5 +1814,12 @@ struct Point { p: vec4<f32>, n: vec4<f32> }
         let mut far = light;
         far.position_range = [90_000.0, 5.0, 5.0, 1.0];
         LightCells::of(&[light, far]);
+        // A small one at the high end of a wide grid.
+        light.position_range = [100.0, 0.0, 0.0, 0.01];
+        far.position_range = [-267_690.0, 0.0, 0.0, 0.01];
+        let cells = LightCells::of(&[light, far]);
+        let x = ((100.003 - cells.from[0]) * cells.from[3]).floor();
+        assert!(x < cells.count[0], "{x} of {}", cells.count[0]);
+        assert_eq!(cells.lights[x as usize / 4][x as usize % 4], 1);
     }
 }

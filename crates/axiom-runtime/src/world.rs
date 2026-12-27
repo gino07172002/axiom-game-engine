@@ -204,6 +204,8 @@ pub struct RuntimeState {
     pub(crate) animation_cues: crate::animation::AnimationCues,
     pub(crate) audio: crate::audio::Events,
     queued_calls: VecDeque<RuntimeCommand>,
+    /// Checked values of player settings that wait for the next scheduling point.
+    queued_settings: BTreeMap<String, Value>,
     /// Accepted calls since the last scheduling point, including earlier rounds.
     pub(crate) queued_call_count: usize,
     pub(crate) queued_call_stats: QueuedCallStats,
@@ -304,6 +306,7 @@ impl RuntimeState {
             animation_cues: self.animation_cues.clone(),
             audio: self.audio.clone(),
             queued_calls: self.queued_calls.clone(),
+            queued_settings: self.queued_settings.clone(),
             queued_call_count: self.queued_call_count,
             queued_call_stats: self.queued_call_stats.clone(),
             events: self.events.clone(),
@@ -503,15 +506,19 @@ impl RuntimeState {
                 .is_some_and(|descriptor| descriptor.capability == capability),
             Diagnostic::error("unknown_action", "/command/action", &id)
         );
-        self.queue(RuntimeCommand::Call {
+        ensure!(self.queued_call_count < MAX_PLUGIN_CALLS, "call queue full");
+        self.queued_calls.push_back(RuntimeCommand::Call {
             capability: capability.to_owned(),
             action: action.to_owned(),
             args,
-        })
+        });
+        self.queued_call_count += 1;
+        Ok(())
     }
     /// Changes a setting of the player (`axiom_core::settings`) at the end of the step or top-level
-    /// command, as the `setting` command does: the host applies and saves it. Settings are not
-    /// simulation state: they are not in checkpoints, and a system cannot read them.
+    /// command, as the `setting` command does; of several values for one key the last counts.
+    /// Settings are not simulation state: they are not in checkpoints, and a system cannot read
+    /// them.
     pub fn queue_setting(&mut self, key: &str, value: Value) -> Result<()> {
         // Work queued on a poisoned state would never run.
         ensure!(
@@ -519,15 +526,7 @@ impl RuntimeState {
             "a structural batch unwound part way (restore a checkpoint or switch content)"
         );
         axiom_core::settings::PlayerSettings::default().set(key, &value)?;
-        self.queue(RuntimeCommand::Setting {
-            key: key.to_owned(),
-            value,
-        })
-    }
-    fn queue(&mut self, command: RuntimeCommand) -> Result<()> {
-        ensure!(self.queued_call_count < MAX_PLUGIN_CALLS, "call queue full");
-        self.queued_calls.push_back(command);
-        self.queued_call_count += 1;
+        self.queued_settings.insert(key.to_owned(), value);
         Ok(())
     }
     /// Deterministic per-world random stream. Systems must draw only inside fixed steps.
@@ -881,6 +880,7 @@ impl RuntimeState {
             animation_cues: Default::default(),
             audio: Default::default(),
             queued_calls: VecDeque::new(),
+            queued_settings: BTreeMap::new(),
             queued_call_count: 0,
             queued_call_stats: QueuedCallStats::default(),
             events,
@@ -2547,6 +2547,19 @@ impl WorldRuntime {
         }
         self.dispatch_call_rounds(true);
         self.state.queued_call_count = 0;
+        if !self.state.queued_settings.is_empty() {
+            let settings = self.asked_settings();
+            self.state.queued_settings.clear();
+            self.restore_player_settings(settings);
+        }
+    }
+    /// The player's settings with those that wait in the queue.
+    fn asked_settings(&self) -> axiom_core::settings::PlayerSettings {
+        let mut settings = self.player;
+        for (key, value) in &self.state.queued_settings {
+            settings.set(key, value).expect("checked when queued");
+        }
+        settings
     }
     fn dispatch_call_rounds(&mut self, include_plugin_calls: bool) {
         for _ in 0..CALL_ROUNDS {
@@ -2622,13 +2635,15 @@ impl WorldRuntime {
         (&self.player, self.player_rev)
     }
 
-    /// Gives `next` (a rebuilt runtime: checkpoint load) this runtime's player settings.
+    /// Gives `next` (a rebuilt runtime: checkpoint load, content reload, editor Play) this
+    /// runtime's player settings, with those still queued here.
     pub(crate) fn carry_player_settings(&self, next: &mut WorldRuntime) {
         next.player = self.player;
         next.player_rev = self.player_rev;
         if let Some(g) = &mut next.state.gameplay {
             g.settings = self.player;
         }
+        next.restore_player_settings(self.asked_settings());
     }
 
     /// Replaces the player's settings (the host's settings file at start).
@@ -3466,11 +3481,7 @@ impl WorldRuntime {
             // The player's settings stay across content reloads of the same world.
             if next.state.compiled.source.id == self.state.compiled.source.id {
                 next.world_instance_id = self.world_instance_id;
-                next.player = self.player;
-                next.player_rev = self.player_rev;
-                if let Some(g) = &mut next.state.gameplay {
-                    g.settings = self.player;
-                }
+                self.carry_player_settings(next);
                 // Plays queued but not applied yet survive the edit while their player and
                 // clip do; a play the new runtime queued while starting is newer and wins.
                 // Systems that drop their own cues on a reload remove them in `transfer`.

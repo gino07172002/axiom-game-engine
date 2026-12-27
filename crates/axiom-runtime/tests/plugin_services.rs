@@ -330,20 +330,29 @@ fn queue_setting_changes_the_players_settings_at_the_end_of_the_step() {
         assert!(set(&mut r, key, value).is_err(), "{key}");
     }
     let (before, rev) = (*r.player_settings().0, r.player_settings().1);
+    set(&mut r, "quality.ssao", json!("medium")).unwrap();
     set(&mut r, "quality.ssao", json!("low")).unwrap();
     set(&mut r, "display.render_scale", json!(0.75)).unwrap();
     assert_eq!(*r.player_settings().0, before);
-    set(&mut other, "quality.ssao", json!("off")).unwrap();
-    set(&mut other, "display.render_scale", json!(0.5)).unwrap();
     r.step(&ActionMap::default());
     other.step(&ActionMap::default());
     let (settings, changed) = r.player_settings();
     assert_eq!(settings.get("quality.ssao").unwrap(), "low");
     assert_eq!(settings.render_scale, 0.75);
-    assert_eq!(changed, rev + 2);
-    assert_eq!(r.observation().metrics["queued_calls"]["run"], 2);
+    assert_eq!(changed, rev + 1);
     let hash = axiom_runtime::scenario::state_hash;
     assert_eq!(hash(&r).unwrap(), hash(&other).unwrap());
+    // One that waits outlives a reload and is no reason to refuse a save.
+    set(&mut r, "audio.music", json!(0.2)).unwrap();
+    let saved = r.checkpoint().unwrap();
+    r.reconcile(world(), 2).unwrap();
+    assert_eq!(r.player_settings().0.music, 0.2);
+    set(&mut r, "audio.music", json!(0.4)).unwrap();
+    let mut other = lab();
+    other.restore_checkpoint(&saved).unwrap();
+    assert_eq!(other.player_settings().0.music, 1.0);
+    r.restore_checkpoint(&saved).unwrap();
+    assert_eq!(r.player_settings().0.music, 0.4);
 }
 
 #[test]

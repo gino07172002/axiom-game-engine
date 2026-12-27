@@ -4445,7 +4445,8 @@ impl App {
                 !self.editor.as_ref().unwrap().dirty(),
                 "apply or reload the inspector draft before playing"
             );
-            let preview = self.prepare_runtime(world, rev)?;
+            let mut preview = self.prepare_runtime(world, rev)?;
+            self.runtime.carry_player_settings(&mut preview);
             self.edit_runtime = Some(std::mem::replace(&mut self.runtime, preview));
         } else {
             let mut edit = self
@@ -4465,6 +4466,7 @@ impl App {
                     }
                 }
             }
+            self.runtime.carry_player_settings(&mut edit);
             self.runtime = edit;
         }
         self.set_game_input(false);
@@ -4728,6 +4730,10 @@ impl App {
         self.runtime.set_system_profiling(profiling);
         self.poll_world_watch(elapsed);
         let script_wait = self.prepare_current_shot()?;
+        // The player's file comes before what the first step changes.
+        if self.runtime.state.compiled.source.id != self.settings_world {
+            self.sync_player_settings();
+        }
         let mut steps = 0;
         if self.ui.playing && !self.ui.console && (self.focused || self.is_headless()) {
             steps = self.advance(if self.is_headless() {
@@ -5928,6 +5934,24 @@ mod tests {
             Some(at(533)),
             "no burst"
         );
+    }
+
+    /// Editor Play starts with the player's settings, and what the game changes stays after Stop.
+    #[test]
+    fn play_and_stop_keep_the_players_settings() {
+        let mut app = editor_app_with(World::empty("settings"));
+        let mut settings = *app.runtime.player_settings().0;
+        settings.master = 0.3;
+        app.runtime.restore_player_settings(settings);
+        app.editor_play(true).unwrap();
+        assert_eq!(app.runtime.player_settings(), (&settings, 1));
+        app.runtime
+            .state
+            .queue_setting("audio.music", json!(0.2))
+            .unwrap();
+        app.editor_play(false).unwrap();
+        settings.music = 0.2;
+        assert_eq!(app.runtime.player_settings(), (&settings, 2));
     }
 
     #[test]

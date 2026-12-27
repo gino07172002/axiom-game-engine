@@ -2870,6 +2870,7 @@ pub(crate) fn cube_vertices() -> Vec<Vertex> {
 fn unlit_globals(global: &mut Globals) {
     const FLAT: f32 = 1.5;
     global.accent[3] = 0.0;
+    global.cells = crate::lighting::LightCells::of(&[]);
     global.ambient = [
         [FLAT, FLAT, FLAT, 0.0],
         // w = 1: the authored-lighting path (meshes otherwise use the legacy key light).
@@ -2897,7 +2898,13 @@ mod unlit_tests {
             [0.0, 0.0, 0.0, 0.0],
         ];
         g.fog = [0.5, 0.5, 0.5, 0.01];
+        let mut lamp = <crate::lighting::GpuLocalLight as bytemuck::Zeroable>::zeroed();
+        lamp.position_range[3] = 2.0;
+        let none = g.cells;
+        g.cells = crate::lighting::LightCells::of(&[lamp]);
+        assert_ne!(g.cells, none);
         super::unlit_globals(&mut g);
+        assert_eq!(g.cells, none);
         // accent.w = local light count, ambient_sky.w = sun count, ambient_equator.w = authored.
         assert_eq!(g.accent, [1.0, 0.5, 0.5, 0.0]);
         assert_eq!(g.ambient[0][3], 0.0);
