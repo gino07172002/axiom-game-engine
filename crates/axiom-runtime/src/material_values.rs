@@ -48,13 +48,20 @@ impl FrameMaterials {
         (self.0.iter()).find_map(|(i, values)| (*i == index).then_some(values))
     }
 
-    fn of(&mut self, index: usize, material: &PreparedMaterial) -> &mut MaterialValues {
+    /// Changes what the material at `index` shows. The authored values are not kept.
+    fn change(
+        &mut self,
+        index: usize,
+        material: &PreparedMaterial,
+        change: impl FnOnce(&mut MaterialValues),
+    ) {
+        let authored = MaterialValues::authored(material);
         let at = self.0.iter().position(|(i, _)| *i == index);
-        let at = at.unwrap_or_else(|| {
-            self.0.push((index, MaterialValues::authored(material)));
-            self.0.len() - 1
-        });
-        &mut self.0[at].1
+        let mut values = at.map_or(authored, |at| self.0.swap_remove(at).1);
+        change(&mut values);
+        if values != authored {
+            self.0.push((index, values));
+        }
     }
 }
 
@@ -101,7 +108,8 @@ impl RenderFrame {
             .map_or(prepared.values, |values| values.parameters);
         write(&self.shaders, prepared, name, value, &mut slots)
             .map_err(|problem| anyhow::anyhow!("material {material}: {problem}"))?;
-        self.materials.of(index, prepared).parameters = slots;
+        self.materials
+            .change(index, prepared, |values| values.parameters = slots);
         Ok(())
     }
 
@@ -110,7 +118,8 @@ impl RenderFrame {
         ensure!(valid_tint(tint), "material {material}: tint must be 0..1");
         let (index, prepared) = find(&self.shaders, material)
             .ok_or_else(|| anyhow::anyhow!("unknown material '{material}'"))?;
-        self.materials.of(index, prepared).tint = tint;
+        self.materials
+            .change(index, prepared, |values| values.tint = tint);
         Ok(())
     }
 }
@@ -525,6 +534,9 @@ mod tests {
         let lamp = frame.materials.get(0).unwrap();
         assert_eq!(lamp.parameters[..7], [2.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0]);
         assert_eq!(frame.materials.get(1).unwrap().tint, [0.5; 4]);
+        // The authored tint is no change.
+        frame.set_material_tint("sign", [1.0; 4]).unwrap();
+        assert!(frame.materials.get(1).is_none());
         // The next frame is as the action left it.
         assert_eq!(shown(&runtime, "lamp").1[4], 0.0);
         assert_eq!(shown(&runtime, "lamp").1[0], 2.0);

@@ -14,7 +14,7 @@ fn axiom_scene_behind(uv: vec2<f32>) -> AxiomBehind {
     let high = max(ceil(from + g.sky_viewport.zw - 0.5) - 0.5, low);
     let pixel = clamp(from + at * g.sky_viewport.zw, low, high);
     let depth = textureLoad(axiom_behind_depth, vec2<i32>(pixel), 0);
-    let place = axiom_place_on_screen(at, depth);
+    let place = axiom_place_on_screen((pixel - from) / g.sky_viewport.zw, depth);
     let color = textureSampleLevel(axiom_behind_color, axiom_behind_sampler, pixel / size, 0.0).rgb;
     return AxiomBehind(color, place, distance(place, g.eye_time.xyz));
 }

@@ -408,7 +408,8 @@ impl RuntimeSystem for StaticMeshSystem {
         let sun_map = crate::lighting::sun_map_for_culling(frame);
         let casting = crate::probe_reach::Casting::of_meshes(frame);
         let extent = frame.settings.shadow_extent;
-        let reaches: Vec<_> = (frame.probes.iter())
+        let reaches: Vec<_> = crate::ibl::within_choice(frame)
+            .into_iter()
             .filter_map(|sp| crate::probe_reach::Reach::of(sp, extent))
             .collect();
         for entry in &self.entries {

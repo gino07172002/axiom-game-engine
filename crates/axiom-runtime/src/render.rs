@@ -1117,16 +1117,12 @@ impl Renderer {
             self.ibl.poll_images(snapshot.probe_bake_epoch);
         }
         let ibl_plan = if has_ibl_sources {
-            let mut eyes: Vec<Vec3> = snapshot.views.iter().map(|v| v.eye).collect();
-            if eyes.is_empty() {
-                eyes.push(PREVIEW_EYE);
-            }
             Some(crate::ibl::IblPlan::choose(
                 snapshot,
                 crate::ibl::frame_world_signature_with_shadow(snapshot, self.shadow_texels),
                 self.ibl.failed_paths(),
                 crate::ibl::ProbeChoice {
-                    eyes: &eyes,
+                    eyes: None,
                     owners: Some(self.ibl.layer_owners()),
                     strict,
                 },
@@ -2770,7 +2766,7 @@ impl Renderer {
 }
 
 /// Where `engine.preview` is, the camera of a world without one.
-const PREVIEW_EYE: Vec3 = Vec3::new(0.0, 3.0, 8.0);
+pub(crate) const PREVIEW_EYE: Vec3 = Vec3::new(0.0, 3.0, 8.0);
 
 /// The defaults, and room for custom surfaces that read lightmaps and the picture behind them
 /// where the GPU has it.

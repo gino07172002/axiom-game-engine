@@ -1164,15 +1164,13 @@ pub(crate) type LayerOwners = [Option<(u64, String)>; MAX_PROBES];
 /// What decides which probes a frame uses, besides the probes themselves.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ProbeChoice<'a> {
-    /// The cameras; without any, distance does not count.
-    pub eyes: &'a [Vec3],
+    /// The cameras; None: those of the frame.
+    pub eyes: Option<&'a [Vec3]>,
     /// The probes of the last frame ([`IblGpu::layer_owners`]): they keep their layers.
     pub owners: Option<&'a LayerOwners>,
-    /// For a strict capture, whose picture must not depend on the way the camera came: the
-    /// probes in use do not win against one that is only a little nearer (otherwise they do, so
-    /// a camera that walks to and fro does not have two probes captured in turn), and with more
-    /// probes than fit an `on_load` one shows the scene as it is, not as it was when the probe
-    /// came into use.
+    /// For a strict capture, which uses the same probes whatever way the camera came: those in
+    /// use do not win against one that is only a little nearer. Otherwise they do, so a camera
+    /// that walks to and fro does not have two probes captured in turn.
     pub strict: bool,
 }
 
@@ -1186,19 +1184,9 @@ impl ProbeChoice<'_> {
     }
 
     /// Meters from the nearest camera to the box of `sp`; less than any distance inside it.
-    fn distance(&self, sp: &SceneProbe, world: u64) -> f32 {
-        let extents = Vec3::from_array(sp.probe.box_extents);
-        let distance = self
-            .eyes
-            .iter()
-            .map(|eye| {
-                ((*eye - sp.position).abs() - extents)
-                    .max(Vec3::ZERO)
-                    .length()
-            })
-            .min_by(f32::total_cmp)
-            .filter(|d| *d > 0.0);
-        match distance {
+    fn distance(&self, sp: &SceneProbe, eyes: &[Vec3], world: u64) -> f32 {
+        let nearest = eyes.iter().map(|eye| box_distance(sp, *eye));
+        match nearest.min_by(f32::total_cmp).filter(|d| *d > 0.0) {
             None => f32::NEG_INFINITY,
             Some(d) if !self.strict && self.owner_layer(world, &sp.id).is_some() => {
                 d * KEPT_PROBE_DISTANCE - KEPT_PROBE_METERS
@@ -1211,6 +1199,59 @@ impl ProbeChoice<'_> {
 /// A probe in use counts as this much nearer than it is (not if [`ProbeChoice::strict`]).
 const KEPT_PROBE_DISTANCE: f32 = 0.8;
 const KEPT_PROBE_METERS: f32 = 1.0;
+/// How far a camera may go between the extraction of a frame and its rendering.
+const CAMERA_MOVES: f32 = 4.0;
+
+/// Meters from `eye` to the box of `sp`; 0 inside.
+fn box_distance(sp: &SceneProbe, eye: Vec3) -> f32 {
+    let beside = (eye - sp.position).abs() - Vec3::from_array(sp.probe.box_extents);
+    beside.max(Vec3::ZERO).length()
+}
+
+/// The cameras of `frame`: that of the preview if it has none.
+fn eyes_of(frame: &RenderFrame) -> Vec<Vec3> {
+    if frame.views.is_empty() {
+        return vec![crate::render::PREVIEW_EYE];
+    }
+    frame.views.iter().map(|v| v.eye).collect()
+}
+
+/// The probes [`IblPlan::choose`] may use for `frame`, whichever are in use now and whichever
+/// pictures cannot be read: the others need nothing from the scene.
+pub(crate) fn within_choice(frame: &RenderFrame) -> Vec<&SceneProbe> {
+    let probes = &frame.probes;
+    if probes.len() <= MAX_PROBES {
+        return probes.iter().collect();
+    }
+    let mut near = vec![false; probes.len()];
+    let mut ranked = Vec::with_capacity(probes.len());
+    for eye in eyes_of(frame) {
+        ranked.clear();
+        for sp in probes {
+            // A picture that cannot be read leaves its place to the next probe.
+            if !matches!(
+                sp.probe.source,
+                ReflectionProbeSource::Equirectangular { .. }
+            ) {
+                ranked.push((sp.probe.priority, box_distance(sp, eye)));
+            }
+        }
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)));
+        // The last one that fits. One in use is taken for a nearer one.
+        let (priority, distance) = match ranked.get(MAX_PROBES - 1) {
+            Some(last) => *last,
+            None => (i32::MIN, f32::INFINITY),
+        };
+        let reach =
+            (distance + CAMERA_MOVES + KEPT_PROBE_METERS) / KEPT_PROBE_DISTANCE + CAMERA_MOVES;
+        for (near, sp) in near.iter_mut().zip(probes) {
+            *near |= sp.probe.priority > priority
+                || (sp.probe.priority == priority && box_distance(sp, eye) <= reach);
+        }
+    }
+    let kept = probes.iter().zip(near);
+    kept.filter_map(|(sp, near)| near.then_some(sp)).collect()
+}
 
 /// The probes one rendered frame uses, in the order they cover each other.
 #[derive(Clone, Debug)]
@@ -1222,7 +1263,7 @@ pub struct IblPlan {
     bakes: Vec<u64>,
     /// Enabled probes of the frame, those left out included.
     declared: usize,
-    /// [`ProbeChoice::eyes`].
+    /// The cameras it was made for.
     eyes: Vec<Vec3>,
     pub uniform: IblUniform,
     pub equirect_sky: Option<(String, f32, f32, f32)>,
@@ -1263,7 +1304,7 @@ impl IblPlan {
         Self::choose(frame, world_sig, failed_paths, choice, atlas)
     }
 
-    /// [`Self::build_with_atlases`] with the cameras and the probes in use.
+    /// [`Self::build_with_atlases`] with the probes in use.
     ///
     /// Of more probes than fit, those of the highest priority are used, then those whose box a
     /// camera is in, then the nearest boxes, the smaller ones and the first IDs. In use they
@@ -1293,10 +1334,10 @@ impl IblPlan {
                 .total_cmp(&volume(b))
                 .then_with(|| a.id.cmp(&b.id))
         };
-        let too_many = usable.len() > MAX_PROBES;
-        if too_many {
+        let eyes = choice.eyes.map_or_else(|| eyes_of(frame), <[Vec3]>::to_vec);
+        if usable.len() > MAX_PROBES {
             for (distance, sp) in &mut usable {
-                *distance = choice.distance(sp, world);
+                *distance = choice.distance(sp, &eyes, world);
             }
             usable.sort_unstable_by(|(near_a, a), (near_b, b)| {
                 (b.probe.priority.cmp(&a.probe.priority))
@@ -1308,12 +1349,7 @@ impl IblPlan {
         usable.sort_unstable_by(|(_, a), (_, b)| {
             (b.probe.priority.cmp(&a.probe.priority)).then_with(|| covers(a, b))
         });
-        let mut active: Vec<SceneProbe> = usable.into_iter().map(|(_, sp)| sp.clone()).collect();
-        if too_many && choice.strict {
-            for sp in &mut active {
-                sp.probe.refresh = ProbeRefresh::OnChange;
-            }
-        }
+        let active: Vec<SceneProbe> = usable.into_iter().map(|(_, sp)| sp.clone()).collect();
         // A probe that was in use stays in its layer; the others take the free ones.
         let kept: Vec<Option<usize>> = active
             .iter()
@@ -1382,7 +1418,7 @@ impl IblPlan {
             layers,
             bakes,
             declared: frame.probes.len(),
-            eyes: choice.eyes.to_vec(),
+            eyes,
             uniform,
             equirect_sky,
             world_sig,
@@ -3405,7 +3441,7 @@ impl IblGpu {
         // Verify ZERO enabled top-8 probes were excluded from `plan.probes` (e.g. a previously
         // failed probe that recovered on disk AFTER `build_filtered` ran).
         let choice = ProbeChoice {
-            eyes: &plan.eyes,
+            eyes: Some(&plan.eyes),
             ..Default::default()
         };
         let expected_top =
@@ -5848,7 +5884,7 @@ mod tests {
         strict: bool,
     ) -> IblPlan {
         let choice = ProbeChoice {
-            eyes,
+            eyes: Some(eyes),
             owners,
             strict,
         };
@@ -5940,28 +5976,58 @@ mod tests {
         assert_eq!(plan.layers, [0, 1, 2, 3, 4, 5, 6, 7]);
     }
 
-    /// With more probes than fit, `on_load` would show the scene of the moment the camera came.
+    /// The scene is extracted before the probes are chosen, by cameras that still move a little.
     #[test]
-    fn a_strict_capture_shows_the_scene_as_it_is_in_many_rooms() {
-        let content = |rooms: usize, strict: bool| {
-            let mut frame = row_of_rooms(rooms).render_frame();
-            for sp in &mut frame.probes {
-                sp.probe.refresh = ProbeRefresh::OnLoad;
-                sp.probe.source = ReflectionProbeSource::Scene {
-                    near: 0.1,
-                    far: 6.0,
-                    capture_sky: false,
-                    background_color: [0.0; 3],
+    fn what_the_extraction_keeps_holds_every_choice() {
+        let mut frame = row_of_rooms(120).render_frame();
+        let camera = |x: f32| crate::presentation::RenderView {
+            id: "eye".into(),
+            eye: Vec3::new(x, 1.6, 0.0),
+            forward: Vec3::NEG_Z,
+            up: Vec3::Y,
+            camera: axiom_core::Camera::perspective(),
+            instances: vec![],
+        };
+        for (i, sp) in frame.probes.iter_mut().enumerate() {
+            sp.probe.priority = i32::from(i % 40 == 3);
+            if i % 7 == 0 {
+                sp.probe.source = ReflectionProbeSource::Equirectangular {
+                    path: format!("missing{i}.hdr"),
+                    rotation_degrees: 0.0,
                 };
             }
-            let eyes = [Vec3::new(0.0, 1.6, 0.0)];
-            let plan = choose(&frame, &eyes, None, strict);
-            assert_eq!(plan.probes.len(), rooms.min(MAX_PROBES));
-            plan.content
-        };
-        assert!(content(9, true).iter().all(|c| *c != 0));
-        assert!(content(9, false).iter().all(|c| *c == 0));
-        assert!(content(8, true).iter().all(|c| *c == 0));
+        }
+        let failed: BTreeMap<String, String> = (0..120)
+            .map(|i| (format!("missing{i}.hdr"), String::new()))
+            .collect();
+        let sig = FrameWorldSig::default();
+        let mut owners = LayerOwners::default();
+        for step in 0..230 {
+            let x = step as f32 * 5.0;
+            frame.views = vec![camera(x), camera(1190.0 - x)];
+            let kept: Vec<String> = within_choice(&frame)
+                .iter()
+                .map(|sp| sp.id.clone())
+                .collect();
+            assert!(kept.len() < 60, "at {x}: {}", kept.len());
+            for (moved, missing) in [(0.0, false), (3.9, false), (-3.9, true)] {
+                frame.views = vec![camera(x + moved), camera(1190.0 - x + moved)];
+                let none = BTreeMap::new();
+                let failed = if missing { &failed } else { &none };
+                let choice = ProbeChoice {
+                    owners: Some(&owners),
+                    ..Default::default()
+                };
+                let plan = IblPlan::choose(&frame, sig, failed, choice, &|_| None);
+                for sp in &plan.probes {
+                    assert!(kept.contains(&sp.id), "at {x} {moved}: {}", sp.id);
+                }
+                owners = LayerOwners::default();
+                for (sp, layer) in plan.probes.iter().zip(&plan.layers) {
+                    owners[*layer] = Some((plan.world_instance_id, sp.id.clone()));
+                }
+            }
+        }
     }
 
     /// A probe whose layer was given away is captured again when it comes back, also when the

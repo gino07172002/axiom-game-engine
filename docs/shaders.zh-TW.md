@@ -213,7 +213,7 @@ $request | ConvertTo-Json -Depth 12 -Compress | & $axiom @connection rpc
 - 沒寫到的參數保持目前的值；`null` 回到編寫的值；`"clear": true` 讓沒列出的材質全部回到編寫的值。
 - 值要在宣告的範圍內；材質或參數不存在時整筆拒絕，什麼都不改。`alpha`、貼圖與 shader 本身不能這樣改。
 - 存進 checkpoint，熱更新後仍保留（材質或參數被刪掉，或值不在新的範圍內時，回到編寫的值）。`observe` 的 `material_values` 列出目前改了什麼。
-- 看得到這個材質的 `on_change` 反射探針會重拍，所以不要每幀改探針附近的材質；shader 有 `vertex_offset` 的，每個 `on_change` 探針都會重拍。`on_load` 的探針只拍一次，當時看到什麼就是什麼（包括外掛只改那一幀的值）；之後要更新用 `render.bake_probes`。
+- 看得到這個材質的 `on_change` 反射探針會重拍，所以不要每幀改探針附近的材質（範圍怎麼算、`vertex_offset` 的限制見 `docs/lighting.zh-TW.md`）。`on_load` 的探針拍到什麼就是什麼（包括外掛只改那一幀的值），下次換進來或 `render.bake_probes` 時才更新。
 - 外掛要逐幀改（閃爍、呼吸燈）時，在 `RuntimeSystem::extract` 呼叫 `frame.set_material_parameter("screen", "power", &[v])` 或 `frame.set_material_tint(...)`：只影響那一幀，不是模擬狀態。
 - 每幀只上傳和上一幀不同的材質（每個 112 位元組）；`shader_gpu.last.value_uploads` 是累計次數。
 

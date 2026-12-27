@@ -440,18 +440,6 @@ pub(crate) fn signatures(
             values.hash(h);
         }
     };
-    // A hook can move vertices by them, from anywhere into the reach of a probe.
-    for (id, values) in &changed {
-        if frame.shaders.displacing.contains(*id) {
-            let value = hash_of(|h| {
-                id.hash(h);
-                values.hash(h);
-            });
-            for probe in signed.iter_mut().flatten() {
-                probe.add(value);
-            }
-        }
-    }
     let local_shadows = crate::shadow_local::plan(&frame.scene_lights);
     let casting = Casting::with_plan(frame, &local_shadows);
     let casting_meshes = casting.for_meshes(frame);
@@ -637,26 +625,20 @@ mod tests {
     #[test]
     fn changed_values_of_a_material_count_where_it_is_seen() {
         let mut a = frame([6.0, 0.9, 0.0]);
-        let book = |displacing: &[&str]| {
-            let mut book = crate::shader::Prepared {
-                displacing: displacing.iter().map(|id| id.to_string()).collect(),
-                ..Default::default()
+        let mut book = crate::shader::Prepared::default();
+        for id in ["other", "stone"] {
+            let material = crate::shader::PreparedMaterial {
+                shader: "lit".into(),
+                values: [0.0; crate::shader::PARAMETER_SLOTS],
+                tint: [1.0; 4],
+                alpha: Default::default(),
+                cutoff: 0.5,
+                double_sided: None,
+                textures: Default::default(),
             };
-            for id in ["other", "stone"] {
-                let material = crate::shader::PreparedMaterial {
-                    shader: "lit".into(),
-                    values: [0.0; crate::shader::PARAMETER_SLOTS],
-                    tint: [1.0; 4],
-                    alpha: Default::default(),
-                    cutoff: 0.5,
-                    double_sided: None,
-                    textures: Default::default(),
-                };
-                book.materials.insert(id.into(), material);
-            }
-            std::sync::Arc::new(book)
-        };
-        a.shaders = book(&[]);
+            book.materials.insert(id.into(), material);
+        }
+        a.shaders = book.into();
         a.cube_materials = vec![(0..1, "stone".into())];
         let base = signature(&a);
         a.set_material_tint("other", [0.5; 4]).unwrap();
@@ -674,11 +656,6 @@ mod tests {
         let base = signature(&far);
         far.set_material_tint("stone", [0.5; 4]).unwrap();
         assert_eq!(signature(&far), base);
-        // Unless its shader moves vertices: they may come into view.
-        far.shaders = book(&["stone"]);
-        let base = signature(&far);
-        far.set_material_tint("stone", [0.4; 4]).unwrap();
-        assert_ne!(signature(&far), base);
     }
 
     #[test]
