@@ -136,8 +136,8 @@ pub fn unity_mapping() -> Value {
             },
             {
                 "unity": "ShaderGraph / Custom HLSL Shader",
-                "axiom": "render.shaders resource + render.material component",
-                "notes": "Provide fn surface(s: SurfaceInput) -> vec4<f32> and optional fn vertex_offset(p, n, uv, time, params) -> vec3<f32>. Supports 4 float params, up to 4 custom texture slots via axiom_sample_tex0..3(uv), s.tangent, and s.uv1."
+                "axiom": "render.shaders resource + render.material component; render.material_values changes tint and parameters while the game runs (Material.SetFloat / SetColor on the shared material)",
+                "notes": "Provide fn surface(s: SurfaceInput) -> vec4<f32> and optional fn vertex_offset(p, n, uv, time, params) -> vec3<f32>. Supports 4 float params, up to 4 custom texture slots via axiom_sample_tex0..3(uv), s.tangent, and s.uv1. axiom_environment(direction, roughness, position) is the light of the reflection probes and sky, axiom_lightmap_light(s) the baked lightmap, axiom_scene_behind(axiom_screen_uv(position)) the opaque picture and depth behind a blended surface (water, glass)."
             },
             {
                 "unity": "Toon / Anime Cel Shader + Inverted-Hull Outline + Decal Projector",
@@ -157,7 +157,7 @@ pub fn unity_mapping() -> Value {
             {
                 "unity": "Reflection Probe / HDRI Skybox / Image-Based Lighting (IBL)",
                 "axiom": "render.reflection_probe component + Sky::Equirectangular (render.environment.sky mode: 'equirectangular') + render.bake_probes action",
-                "notes": "Supports up to 8 active GPU reflection probes (box-projected parallax correction, smooth blend_distance falloff, priority sorting, split-sum GGX specular prefilter + diffuse irradiance) sourced from live 6-face HDR scene capture ('scene'), '.hdr'/'.png' equirectangular maps ('equirectangular'), or analytic trilight ('gradient'). Equirectangular HDRI skies also provide automatic global IBL."
+                "notes": "Up to 256 probes per world, the 8 nearest to the cameras in use at once (box-projected parallax correction, smooth blend_distance falloff, priority sorting, split-sum GGX specular prefilter + diffuse irradiance) sourced from live 6-face HDR scene capture ('scene'), '.hdr'/'.png' equirectangular maps ('equirectangular'), or analytic trilight ('gradient'). Equirectangular HDRI skies also provide automatic global IBL."
             },
             {
                 "unity": "Screen Space Ambient Occlusion (URP SSAO Renderer Feature)",

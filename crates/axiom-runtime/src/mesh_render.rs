@@ -286,7 +286,8 @@ pub struct MeshRenderer {
     /// The distance and index of the meshes in view, nearest first: `shown` of them per camera.
     near_first: Vec<(f32, u32)>,
     shown: usize,
-    /// `@group(2)` of the built-in lit, outline, wireframe and capture pipelines.
+    /// `@group(2)` of the built-in lit, outline, wireframe and capture pipelines, `@group(3)` of
+    /// custom surfaces that read it.
     lightmaps: LightmapAtlases,
 }
 type AtlasIds = [u64; MAX_LIGHTMAP_LAYERS];
@@ -447,14 +448,27 @@ fn toon_bands(frame: &MeshFrame, i: usize) -> f32 {
         .and_then(|s| s.primitives.get(i))
         .map_or(0.0, |p| p.toon[0])
 }
+/// Why primitive `i` of `frame` does not sample the atlases of its entity. `reads`: whether a
+/// custom material does.
+fn skips_lightmap(
+    frame: &MeshFrame,
+    i: usize,
+    pbr: &axiom_animation::PbrMaterial,
+    reads: &dyn Fn(&str) -> bool,
+) -> Option<usize> {
+    match frame.material_for(i) {
+        Some(id) if !reads(id) => Some(CUSTOM_MATERIAL),
+        Some(_) => (!pbr.has_uv1).then_some(MISSING_UV1),
+        None => lightmap_skip(pbr, toon_bands(frame, i)),
+    }
+}
 /// Some drawn primitive of `frame` samples a bound atlas (asset materials map one-to-one to
 /// the uploaded primitives).
-fn samples_lightmap(frame: &MeshFrame) -> bool {
+fn samples_lightmap(frame: &MeshFrame, reads: &dyn Fn(&str) -> bool) -> bool {
     frame.asset.materials.iter().enumerate().any(|(i, m)| {
         m.index_count > 0
             && !axiom_animation::part_set(&frame.hidden, i)
-            && frame.material_for(i).is_none()
-            && lightmap_skip(&m.pbr, toon_bands(frame, i)).is_none()
+            && skips_lightmap(frame, i, &m.pbr, reads).is_none()
     })
 }
 /// Result of binding an atlas for this `prepare`.
@@ -929,8 +943,12 @@ pub(crate) fn distance_squared(
         .length_squared()
 }
 impl MeshRenderer {
-    pub fn layouts(&self) -> [&wgpu::BindGroupLayout; 2] {
-        [&self.camera_layout, &self.material_layout]
+    pub fn layouts(&self) -> [&wgpu::BindGroupLayout; 3] {
+        [
+            &self.camera_layout,
+            &self.material_layout,
+            &self.lightmaps.layout,
+        ]
     }
     /// Rebuilds the camera group after the local shadow maps or IBL cubemaps were allocated.
     pub(crate) fn rebind_camera(
@@ -1328,6 +1346,7 @@ impl MeshRenderer {
         authored_lighting: bool,
         frame_images: &BTreeMap<String, Arc<crate::ibl::EquirectImage>>,
         load_atlas: &mut dyn FnMut(&str) -> crate::ibl::AtlasLoad,
+        reads_lightmap: &dyn Fn(&str) -> bool,
     ) -> Result<()> {
         let weights = lightmaps.weights.as_slice();
         let mut active = vec![];
@@ -1354,7 +1373,7 @@ impl MeshRenderer {
                 let Some(lm) = frame.lightmap.as_deref() else {
                     continue;
                 };
-                if !samples_lightmap(frame) {
+                if !samples_lightmap(frame, reads_lightmap) {
                     continue;
                 }
                 for layer in lm.layers.iter().filter(|l| l.wanted(weights)) {
@@ -1566,11 +1585,14 @@ impl MeshRenderer {
                 mesh.uploaded = Some(frame.vertices.clone());
             }
             let mut unused: UnusedLayers = Default::default();
-            // Custom surface materials and the legacy look never sample the atlas group; an
+            // The legacy look and most custom surface materials do not sample the atlas group; an
             // atlas is bound only for a drawn primitive that samples it.
             let baked = match frame.lightmap.as_deref() {
                 None => None,
-                Some(_) if frame.material.is_some() && frame.material_slots.is_none() => {
+                Some(_)
+                    if frame.material_slots.is_none()
+                        && (frame.material.as_deref()).is_some_and(|id| !reads_lightmap(id)) =>
+                {
                     unused[CUSTOM_MATERIAL] = Some(0);
                     None
                 }
@@ -1584,11 +1606,7 @@ impl MeshRenderer {
                         if m.range.is_empty() || axiom_animation::part_set(&frame.hidden, i) {
                             continue;
                         }
-                        if frame.material_for(i).is_some() {
-                            unused[CUSTOM_MATERIAL] = Some(0);
-                            continue;
-                        }
-                        match lightmap_skip(&m.pbr, toon_bands(frame, i)) {
+                        match skips_lightmap(frame, i, &m.pbr, reads_lightmap) {
                             Some(reason) => unused[reason] = Some(0),
                             None => eligible = true,
                         }
@@ -1660,8 +1678,7 @@ impl MeshRenderer {
                 let pbr = &m.pbr;
                 let samples = lightmap_bind.is_some()
                     && !m.range.is_empty()
-                    && frame.material_for(i).is_none()
-                    && lightmap_skip(pbr, style.toon[0]).is_none();
+                    && skips_lightmap(frame, i, pbr, reads_lightmap).is_none();
                 // A group without any atlas is not one: all its layers are at 0.
                 sampled |= samples && lightmap_bind.as_ref() != Some(&self.lightmaps.none);
                 let layers = if samples { layers } else { DrawLayers::NONE };
@@ -1856,7 +1873,7 @@ impl MeshRenderer {
                 {
                     continue;
                 }
-                self.draw_part(pass, active, (i, m), shaders, false, wireframe);
+                self.draw_part(pass, active, (i, m), shaders, None, wireframe);
                 calls += 1;
                 triangles += m.range.len() as u64 / 3;
             }
@@ -1876,16 +1893,18 @@ impl MeshRenderer {
         };
         pipeline.as_ref().filter(|_| on)
     }
-    /// One part of a mesh whose buffers and camera are set.
+    /// One part of a mesh whose buffers and camera are set. `blended`: it is blended, over
+    /// the picture of [`crate::scene_behind`] if there is one.
     fn draw_part(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         active: &ActiveMesh,
         (i, m): (usize, &Material),
         shaders: &crate::shader_gpu::ShaderGpu,
-        blend: bool,
+        blended: Option<Option<&wgpu::BindGroup>>,
         wireframe: bool,
     ) {
+        let blend = blended.is_some();
         let surface = active
             .material_for(m, i)
             .and_then(|id| shaders.materials.get(id));
@@ -1898,7 +1917,8 @@ impl MeshRenderer {
                 blend,
                 surface.double_sided.unwrap_or(m.double_sided),
             ));
-            pass.set_bind_group(2, shaders.bind_for(surface), &[surface.offset]);
+            let lightmaps = Some(self.lightmap_group(active));
+            shaders.bind_material(pass, surface, lightmaps, blended.flatten());
         } else {
             let pipeline = usize::from(blend) * 2 + usize::from(m.double_sided);
             pass.set_pipeline(&self.color().0[pipeline]);
@@ -1914,6 +1934,7 @@ impl MeshRenderer {
         camera: u32,
         shaders: &crate::shader_gpu::ShaderGpu,
         (mesh, part): (u32, u32),
+        behind: Option<&wgpu::BindGroup>,
         wireframe: bool,
     ) -> (u32, u64) {
         let active = &self.active[mesh as usize];
@@ -1922,8 +1943,28 @@ impl MeshRenderer {
         pass.set_bind_group(0, &self.camera, &[camera * crate::render::GLOBALS_STRIDE]);
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-        self.draw_part(pass, active, (part as usize, m), shaders, true, wireframe);
+        let blended = Some(behind);
+        self.draw_part(
+            pass,
+            active,
+            (part as usize, m),
+            shaders,
+            blended,
+            wireframe,
+        );
         (1, m.range.len() as u64 / 3)
+    }
+    /// Whether the `part` of `mesh` ([`Surface::Part`]) sees the picture behind it.
+    pub(crate) fn sees_behind(
+        &self,
+        shaders: &crate::shader_gpu::ShaderGpu,
+        (mesh, part): (u32, u32),
+    ) -> bool {
+        let active = &self.active[mesh as usize];
+        let m = &self.meshes[&active.key].materials[part as usize];
+        let id = active.material_for(m, part as usize);
+        id.and_then(|id| shaders.materials.get(id))
+            .is_some_and(|m| m.sees_behind())
     }
     /// `render.outline` hulls of the opaque primitives (after any surface material's alpha,
     /// the rule of [casts_shadow]), after the opaque meshes so they fill only around them.
@@ -2085,7 +2126,7 @@ impl MeshRenderer {
             mat_id.and_then(|id| shaders.hdr_pipeline(id, true, blend, double_sided))
         {
             pass.set_pipeline(pipe);
-            pass.set_bind_group(2, shaders.bind_for(mat), &[mat.offset]);
+            shaders.bind_material(pass, mat, Some(self.lightmap_group(active)), None);
         } else {
             let pipeline = usize::from(blend) * 2 + usize::from(double_sided);
             pass.set_pipeline(&hdr_pipes[pipeline]);
@@ -2135,7 +2176,7 @@ impl MeshRenderer {
                     mat_id.and_then(|id| shaders.hdr_pipeline(id, true, false, double_sided))
                 {
                     pass.set_pipeline(pipe);
-                    pass.set_bind_group(2, shaders.bind_for(mat), &[mat.offset]);
+                    shaders.bind_material(pass, mat, Some(self.lightmap_group(active)), None);
                 } else {
                     pass.set_pipeline(&hdr_pipes[usize::from(double_sided)]);
                     pass.set_bind_group(2, self.lightmap_group(active), &[]);
@@ -2222,7 +2263,7 @@ pub(crate) fn casts_shadow(surface: Option<crate::shader::Alpha>, primitive: Alp
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::shader::Alpha;
 
@@ -2508,7 +2549,7 @@ mod tests {
         assert!(stats.unready().is_none());
     }
 
-    fn renderer(device: &wgpu::Device, queue: &wgpu::Queue) -> MeshRenderer {
+    pub(crate) fn renderer(device: &wgpu::Device, queue: &wgpu::Queue) -> MeshRenderer {
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: crate::render::GLOBALS_SIZE,
@@ -2577,7 +2618,16 @@ mod tests {
             };
             let images = BTreeMap::new();
             meshes
-                .prepare(&device, &queue, &[], lightmaps, lit, &images, &mut load)
+                .prepare(
+                    &device,
+                    &queue,
+                    &[],
+                    lightmaps,
+                    lit,
+                    &images,
+                    &mut load,
+                    &|_| false,
+                )
                 .unwrap();
             meshes.lightmaps.atlases.len()
         };
@@ -2609,6 +2659,28 @@ mod tests {
         crate::world::WorldRuntime::new(&world, 1, crate::installed_registry()).unwrap()
     }
 
+    /// A part with a custom material samples the lightmap when its shader asks for it.
+    #[test]
+    fn a_custom_material_skips_the_lightmap_unless_it_reads_it() {
+        let mut frame = ball().render_frame().meshes.remove(0);
+        let mut pbr = axiom_animation::PbrMaterial {
+            has_uv1: true,
+            ..Default::default()
+        };
+        let reads = |id: &str| id == "baked";
+        let skips = |frame: &MeshFrame, pbr: &_| skips_lightmap(frame, 0, pbr, &reads);
+        assert_eq!(skips(&frame, &pbr), None);
+        frame.material = Some("plain".into());
+        assert_eq!(skips(&frame, &pbr), Some(CUSTOM_MATERIAL));
+        frame.material = Some("baked".into());
+        assert_eq!(skips(&frame, &pbr), None);
+        // The look of the built-in shader does not matter to it, the second UV does.
+        pbr.unlit = true;
+        assert_eq!(skips(&frame, &pbr), None);
+        pbr.has_uv1 = false;
+        assert_eq!(skips(&frame, &pbr), Some(MISSING_UV1));
+    }
+
     #[test]
     fn more_parts_than_the_buffer_holds_keep_the_geometry() {
         let Some((device, queue)) = crate::mesh_textures::tests::device() else {
@@ -2634,6 +2706,7 @@ mod tests {
                     true,
                     &BTreeMap::new(),
                     &mut no_atlas,
+                    &|_| false,
                 )
                 .unwrap();
             let mesh = meshes.meshes.values().next().unwrap();
@@ -2808,6 +2881,7 @@ mod tests {
                 true,
                 &none,
                 &mut no_atlas,
+                &|_| false,
             )
             .unwrap();
         meshes.active[2].in_shadow_map = false;

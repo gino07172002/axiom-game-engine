@@ -3085,7 +3085,7 @@ impl App {
             if stats.active_programs > 0 {
                 observation.metrics.insert(
                     "shader_gpu".into(),
-                    serde_json::json!({"last":stats,"budget_pipelines":crate::shader_gpu::MAX_PIPELINE_VARIANTS}),
+                    serde_json::json!({"last":stats,"budget_pipelines":crate::shader_gpu::MAX_PIPELINE_VARIANTS,"scene_behind_bytes":renderer.scene_behind_bytes()}),
                 );
             }
             if let Some(shadows) = renderer.local_shadows_observation() {

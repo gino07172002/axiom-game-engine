@@ -13,7 +13,7 @@ pub(crate) const PARAMETER_SLOTS: usize = 16;
 const MAX_SHADER_TEXTURE_BYTES: usize = 4 * 1024 * 1024;
 const ABI: &str = include_str!("surface.wgsl");
 const LIGHT_STUB_MARKER: &str = "// Validation-only lighting and toon stubs.";
-const NEW_LIBRARY_FUNCTIONS: [&str; 14] = [
+const NEW_LIBRARY_FUNCTIONS: [&str; 18] = [
     "axiom_main_light",
     "axiom_sun_count",
     "axiom_sun",
@@ -26,6 +26,10 @@ const NEW_LIBRARY_FUNCTIONS: [&str; 14] = [
     "axiom_face_normal",
     "axiom_ambient_light",
     "axiom_finish",
+    "axiom_environment",
+    "axiom_lightmap_light",
+    "axiom_screen_uv",
+    "axiom_scene_behind",
     "axiom_toon_style",
     "axiom_local_lights_toon",
 ];
@@ -51,7 +55,7 @@ impl Alpha {
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
-enum Parameter {
+pub(crate) enum Parameter {
     Float {
         slot: usize,
         default: f32,
@@ -68,7 +72,7 @@ enum Parameter {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum ColorKind {
+pub(crate) enum ColorKind {
     Color,
 }
 
@@ -89,6 +93,30 @@ impl Parameter {
             Self::Float { default, .. } => slots[0] = *default,
             Self::Color { default, .. } => slots.copy_from_slice(&default.map(|x| x as f32)),
         }
+    }
+
+    /// `value` into its slots of a material, unless it is outside the range.
+    pub(crate) fn write(
+        &self,
+        value: &[f32],
+        slots: &mut [f32; PARAMETER_SLOTS],
+    ) -> Result<(), String> {
+        let (slot, width) = self.slots();
+        match self {
+            Self::Float { min, max, .. } => {
+                if !matches!(value, [x] if (*min..=*max).contains(x)) {
+                    return Err(format!("expected a finite number in {min}..={max}"));
+                }
+            }
+            Self::Color { .. } => {
+                let rgba: Result<[f32; 4], _> = value.try_into();
+                if !rgba.is_ok_and(|c| hdr_color(c.map(f64::from))) {
+                    return Err("expected four finite RGBA numbers in 0..=16".into());
+                }
+            }
+        }
+        slots[slot..slot + width].copy_from_slice(value);
+        Ok(())
     }
 
     fn write_override(&self, value: Value, slots: &mut [f32], path: &str) -> Result<()> {
@@ -190,6 +218,8 @@ pub struct PreparedMaterial {
 pub struct Prepared {
     pub programs: BTreeMap<String, String>,
     pub materials: BTreeMap<String, PreparedMaterial>,
+    /// The parameters of each shader that `materials` use.
+    pub(crate) parameters: BTreeMap<String, std::sync::Arc<BTreeMap<String, Parameter>>>,
     /// The materials that move vertices, so what they draw can be outside the bounds of the mesh.
     pub displacing: std::collections::BTreeSet<String>,
 }
@@ -403,7 +433,7 @@ impl Prepared {
             if !axiom_core::assets::BUILTIN_SHADERS.contains(&id.as_str()) {
                 validate_hook(&id, &source)?;
             }
-            programs.insert(id, (source, parameters));
+            programs.insert(id, (source, std::sync::Arc::new(parameters)));
         }
         let mut out = Self::default();
         for (id, material) in library.materials {
@@ -461,12 +491,22 @@ impl Prepared {
                     .with_context(|| format!("{path}/textures/{slot}"))?;
                 textures[slot] = Some(decoded);
             }
+            if SceneInputs::of(source).behind && !material.alpha.blended() {
+                return Err(Diagnostic::error(
+                    "scene_behind_needs_blending",
+                    format!("{path}/alpha"),
+                    "axiom_scene_behind sees what is drawn before the blended surfaces: alpha must be blend, additive or multiply",
+                ));
+            }
             if source.contains("vertex_offset") && has_vertex_hook(source) {
                 out.displacing.insert(id.clone());
             }
             out.programs
                 .entry(material.shader.clone())
                 .or_insert_with(|| source.clone());
+            out.parameters
+                .entry(material.shader.clone())
+                .or_insert_with(|| parameters.clone());
             out.materials.insert(
                 id,
                 PreparedMaterial {
@@ -845,6 +885,46 @@ fn validate_material_slots(world: &World, previous: Option<&World>) -> Result<()
     Ok(())
 }
 
+/// What a hook reads besides its own material. Each needs bind groups that the other shaders do
+/// without.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SceneInputs {
+    /// `axiom_lightmap_light`.
+    pub lightmap: bool,
+    /// `axiom_scene_behind`.
+    pub behind: bool,
+}
+
+impl SceneInputs {
+    pub(crate) fn of(hook: &str) -> Self {
+        let [lightmap, behind] = ["axiom_lightmap_light", "axiom_scene_behind"];
+        if !hook.contains(lightmap) && !hook.contains(behind) {
+            return Self::default();
+        }
+        let Ok(module) = naga::front::wgsl::parse_str(&format!("{ABI}\n{hook}")) else {
+            return Self::default();
+        };
+        let calls = |name: &str| {
+            let mut all = module
+                .functions
+                .iter()
+                .flat_map(|(_, f)| f.expressions.iter());
+            all.any(|(_, e)| {
+                matches!(e, naga::Expression::CallResult(f)
+                    if module.functions[*f].name.as_deref() == Some(name))
+            })
+        };
+        Self {
+            lightmap: calls(lightmap),
+            behind: calls(behind),
+        }
+    }
+
+    pub(crate) fn any(self) -> bool {
+        self.lightmap || self.behind
+    }
+}
+
 fn has_vertex_hook(hook: &str) -> bool {
     naga::front::wgsl::parse_str(&format!("{ABI}\n{hook}")).is_ok_and(|m| {
         m.functions
@@ -892,7 +972,7 @@ fn inject_once(text: &str, from: &str, to: &str) -> String {
 }
 
 /// The material module source and the 1-based line where `hook` starts in it.
-fn assemble(template: &str, hook: &str, wrapper: &str) -> (String, u32) {
+fn assemble(template: &str, behind: &str, hook: &str, wrapper: &str) -> (String, u32) {
     let vertex = if has_vertex_hook(hook) {
         ""
     } else {
@@ -911,19 +991,21 @@ fn assemble(template: &str, hook: &str, wrapper: &str) -> (String, u32) {
         abi = inject_once(&abi, from, to);
     }
     let lighting = include_str!("surface_lighting.wgsl");
-    let prefix = format!("{template}\n{abi}\n{lighting}\n");
+    let prefix = format!("{template}\n{abi}\n{lighting}\n{behind}\n");
     let first = prefix.matches('\n').count() as u32 + 1;
     (format!("{prefix}{hook}\n{vertex}\n{wrapper}"), first)
 }
 
 #[cfg(test)]
 pub(crate) fn fragment(template: &str, hook: &str, wrapper: &str) -> String {
-    assemble(template, hook, wrapper).0
+    let behind = include_str!("scene_behind_none.wgsl");
+    assemble(template, behind, hook, wrapper).0
 }
 
 /// The exact WGSL the GPU compiles for `hook` on cubes (`mesh = false`) or meshes, and the
-/// line where the hook starts (CPU validation and `shader_gpu` share it).
-fn material_module(mesh: bool, hook: &str) -> (String, u32) {
+/// line where the hook starts (CPU validation and `shader_gpu` share it). `inputs`: what it gets
+/// besides its material; the functions for the others see nothing.
+pub(crate) fn material_module(mesh: bool, hook: &str, inputs: SceneInputs) -> (String, u32) {
     let (base, wrapper) = if mesh {
         (
             crate::lighting::MESH_SURFACE_WGSL,
@@ -935,11 +1017,24 @@ fn material_module(mesh: bool, hook: &str) -> (String, u32) {
             include_str!("cube_surface.wgsl"),
         )
     };
-    assemble(base, hook, &format!("{MATERIAL_WGSL}\n{wrapper}"))
+    let wrapper = format!("{MATERIAL_WGSL}\n{wrapper}");
+    if !inputs.any() {
+        return assemble(base, include_str!("scene_behind_none.wgsl"), hook, &wrapper);
+    }
+    // The groups of `shader_gpu::ShaderGpu::bind_material`.
+    let group = if mesh { "@group(4)" } else { "@group(2)" };
+    let behind = include_str!("scene_behind.wgsl").replace("@group(BEHIND)", group);
+    if !mesh {
+        return assemble(base, &behind, hook, &wrapper);
+    }
+    let lightmap = include_str!("lightmap.wgsl").replace("@group(2) ", "@group(3) ");
+    let base = inject_once(base, include_str!("lightmap_none.wgsl"), &lightmap);
+    assemble(&base, &behind, hook, &wrapper)
 }
 
+#[cfg(test)]
 pub(crate) fn material_source(mesh: bool, hook: &str) -> String {
-    material_module(mesh, hook).0
+    material_module(mesh, hook, SceneInputs::of(hook)).0
 }
 
 /// Parses and validates both GPU material modules of `hook`: the probe in `validate_hook`
@@ -949,8 +1044,9 @@ pub(crate) fn material_source(mesh: bool, hook: &str) -> String {
 fn validate_modules(path: &str, hook: &str) -> Result<()> {
     let error = |message: String| Diagnostic::error("invalid_shader", path, message);
     let lines = hook.lines().count().max(1) as u32;
+    let inputs = SceneInputs::of(hook);
     for mesh in [false, true] {
-        let (source, first) = material_module(mesh, hook);
+        let (source, first) = material_module(mesh, hook, inputs);
         let kind = if mesh { "mesh" } else { "cube" };
         let located = |location: Option<naga::SourceLocation>| match location {
             Some(p) if (first..first + lines).contains(&p.line_number) => {
@@ -1054,6 +1150,72 @@ mod tests {
         let error = error.downcast_ref::<Diagnostic>().unwrap().message.clone();
         assert!(error.contains("axiom_fog"), "{error}");
         assert_eq!(error_location(&error).map(|l| l.0), Some(3), "{error}");
+    }
+
+    const SEES: &str = "fn surface(s: SurfaceInput) -> vec4<f32> { let b = axiom_scene_behind(axiom_screen_uv(s.world_position) + s.normal.xz * 0.02); return vec4<f32>(b.color * b.distance + b.position, 1.0); }";
+    const BAKED: &str = "fn light(s: SurfaceInput) -> vec3<f32> { let l = axiom_lightmap_light(s); return l.rgb + axiom_ambient_light(s.normal) * l.a; }\nfn surface(s: SurfaceInput) -> vec4<f32> { return vec4<f32>(s.base_color.rgb * light(s), 1.0); }";
+
+    /// Only a hook that calls one of the two functions gets the bind groups, and both modules
+    /// hold with and without them.
+    #[test]
+    fn hooks_say_which_inputs_they_need() {
+        let mentioned = "// not axiom_scene_behind(uv) here\nfn surface(s: SurfaceInput) -> vec4<f32> { return s.base_color; }";
+        let inputs = |lightmap: bool, behind: bool| SceneInputs { lightmap, behind };
+        assert_eq!(SceneInputs::of(SEES), inputs(false, true));
+        assert_eq!(SceneInputs::of(BAKED), inputs(true, false));
+        assert_eq!(SceneInputs::of(mentioned), SceneInputs::default());
+        for hook in [SEES, BAKED, mentioned] {
+            validate_hook("inputs", hook).unwrap();
+            for mesh in [false, true] {
+                for with in [SceneInputs::of(hook), SceneInputs::default()] {
+                    let (source, _) = material_module(mesh, hook, with);
+                    let module = naga::front::wgsl::parse_str(&source).unwrap();
+                    let bound = module
+                        .global_variables
+                        .iter()
+                        .filter_map(|(_, v)| v.binding.as_ref());
+                    let groups = bound.map(|b| b.group).max().unwrap() + 1;
+                    let expected = match (mesh, with.any()) {
+                        (false, false) => 2,
+                        (false, true) | (true, false) => 3,
+                        (true, true) => crate::shader_gpu::MAX_BIND_GROUPS,
+                    };
+                    assert_eq!(groups, expected, "mesh {mesh}, {with:?}");
+                    let textures = (module.global_variables.iter())
+                        .filter(|(_, v)| {
+                            matches!(module.types[v.ty].inner, naga::TypeInner::Image { .. })
+                        })
+                        .count();
+                    assert!(textures as u32 <= crate::shader_gpu::MAX_SAMPLED_TEXTURES);
+                }
+            }
+        }
+    }
+
+    /// What is behind an opaque surface is not drawn yet when the picture is copied.
+    #[test]
+    fn a_material_that_sees_behind_must_be_blended() {
+        let world = |alpha: Option<&str>| {
+            let mut world = World::empty("behind");
+            let mut water = json!({"shader": "water"});
+            if let Some(alpha) = alpha {
+                water["alpha"] = json!(alpha);
+            }
+            world.resources.insert(
+                "render.shaders".into(),
+                json!({"shaders": {"water": {"wgsl": SEES}}, "materials": {"pool": water}}),
+            );
+            world
+        };
+        for alpha in ["blend", "additive", "multiply"] {
+            Prepared::from_world(&world(Some(alpha))).unwrap();
+        }
+        for alpha in [None, Some("inherit"), Some("opaque"), Some("mask")] {
+            let error = Prepared::from_world(&world(alpha)).err().unwrap();
+            let error = error.downcast_ref::<Diagnostic>().unwrap();
+            assert_eq!(error.code, "scene_behind_needs_blending");
+            assert_eq!(error.path, "/resources/render.shaders/materials/pool/alpha");
+        }
     }
 
     #[test]

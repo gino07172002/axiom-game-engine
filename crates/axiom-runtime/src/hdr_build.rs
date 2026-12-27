@@ -1161,6 +1161,7 @@ mod tests {
             format,
             cube: empty_layout.clone(),
             mesh: empty_layout.clone(),
+            with_inputs: None,
         };
         let empty_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("empty test bgl"),

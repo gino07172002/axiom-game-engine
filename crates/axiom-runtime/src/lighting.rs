@@ -1029,6 +1029,7 @@ pub(crate) mod tests {
             views: vec![],
             meshes: vec![],
             rooms: None,
+            materials: Default::default(),
             shaders: Default::default(),
             cube_materials: vec![],
             vfx: Default::default(),

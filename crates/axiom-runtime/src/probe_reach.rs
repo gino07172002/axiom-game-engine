@@ -422,10 +422,22 @@ pub(crate) fn signatures(
         })
         .map(|(id, _)| id.as_str())
         .collect();
+    // Values that the game changed. The authored ones count for every probe.
+    let changed: Vec<(&str, &crate::material_values::MaterialValues)> = frame
+        .materials
+        .iter()
+        .filter_map(|(index, values)| {
+            let (id, _) = frame.shaders.materials.iter().nth(*index)?;
+            Some((id.as_str(), values))
+        })
+        .collect();
     let material = |id: Option<&str>, h: &mut DefaultHasher| {
         id.hash(h);
         if id.is_some_and(|id| timed.contains(&id)) {
             frame.tick.hash(h);
+        }
+        if let Some((_, values)) = changed.iter().find(|(c, _)| Some(*c) == id) {
+            values.hash(h);
         }
     };
     let local_shadows = crate::shadow_local::plan(&frame.scene_lights);
@@ -464,6 +476,12 @@ pub(crate) fn signatures(
                 let weights = &frame.lightmaps.weights;
                 crate::ibl::hash_mesh(mesh, weights, h);
                 material(mesh.material.as_deref(), h);
+                for id in mesh.material_slots.iter().flat_map(|s| {
+                    let ids = s.names.values().chain(s.indices.values());
+                    ids.flatten()
+                }) {
+                    material(Some(id), h);
+                }
                 for layer in mesh.lightmap.iter().flat_map(|l| &l.layers) {
                     // One that fades in comes with its weight, not when it is uploaded.
                     if layer.amount(weights).settled > 0.0 {
@@ -602,6 +620,43 @@ mod tests {
         a.cube_materials = vec![(0..1, "stone".into())];
         a.instances.push(a.instances[0]);
         assert_ne!(signature(&a), base);
+    }
+
+    /// The values that the game gave a material count for the probes that see it.
+    #[test]
+    fn changed_values_of_a_material_count_where_it_is_seen() {
+        let mut a = frame([6.0, 0.9, 0.0]);
+        let mut book = crate::shader::Prepared::default();
+        for id in ["other", "stone"] {
+            let material = crate::shader::PreparedMaterial {
+                shader: "lit".into(),
+                values: [0.0; crate::shader::PARAMETER_SLOTS],
+                tint: [1.0; 4],
+                alpha: Default::default(),
+                cutoff: 0.5,
+                double_sided: None,
+                textures: Default::default(),
+            };
+            book.materials.insert(id.into(), material);
+        }
+        a.shaders = book.into();
+        a.cube_materials = vec![(0..1, "stone".into())];
+        let base = signature(&a);
+        a.set_material_tint("other", [0.5; 4]).unwrap();
+        assert_eq!(signature(&a), base);
+        a.set_material_tint("stone", [0.5; 4]).unwrap();
+        let grey = signature(&a);
+        assert_ne!(grey, base);
+        a.set_material_tint("stone", [0.6; 4]).unwrap();
+        assert_ne!(signature(&a), grey);
+        // Far away it is not seen.
+        let mut far = frame([6.0, 0.9, 0.0]);
+        far.shaders = a.shaders.clone();
+        far.instances.insert(0, block([500.0, 0.0, 0.0], [1.0; 3]));
+        far.cube_materials = vec![(0..1, "stone".into())];
+        let base = signature(&far);
+        far.set_material_tint("stone", [0.5; 4]).unwrap();
+        assert_eq!(signature(&far), base);
     }
 
     #[test]

@@ -111,6 +111,8 @@ pub struct Renderer {
     depth_epoch: u64,
     shadow: wgpu::TextureView,
     can_capture: bool,
+    /// While a blended surface sees the picture behind it.
+    behind: Option<crate::scene_behind::SceneBehind>,
     vfx: crate::vfx_gpu::VfxGpu,
     post: crate::postfx_gpu::PostGpu,
     /// `render.environment.post`: HDR target, bloom, tone map and FXAA passes.
@@ -397,7 +399,7 @@ impl Renderer {
                 &wgpu::DeviceDescriptor {
                     label: Some("axiom device"),
                     required_features: timing_features | optional_features,
-                    required_limits: wgpu::Limits::default(),
+                    required_limits: surface_limits(&adapter.limits()),
                     memory_hints: wgpu::MemoryHints::Performance,
                 },
                 None,
@@ -609,6 +611,7 @@ impl Renderer {
             depth_epoch: 1,
             shadow,
             can_capture,
+            behind: None,
             meshes,
             shaders,
             last_acquire: std::time::Duration::ZERO,
@@ -800,6 +803,7 @@ impl Renderer {
         let [width, height] = self.world_size();
         self.depth = depth_view(&self.device, width, height, "scene depth", true);
         self.depth_epoch = self.depth_epoch.wrapping_add(1);
+        self.behind = None;
         self.vfx.resize(&self.device, &self.uniform, &self.depth);
         self.post.resize(&self.device, width, height, &self.depth);
         let window = [self.config.width, self.config.height];
@@ -868,7 +872,7 @@ impl Renderer {
     fn draw_blended(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        view: u32,
+        (view, behind): (u32, Option<&wgpu::BindGroup>),
         surfaces: &[(f32, Surface)],
         runs: &[CubeRun<'_>],
         wireframe: bool,
@@ -887,8 +891,7 @@ impl Renderer {
                         pass.set_vertex_buffer(1, self.instances.slice(..));
                         let double_sided = material.double_sided.unwrap_or(false);
                         pass.set_pipeline(material.pipeline(false, true, double_sided));
-                        let group = self.shaders.bind_for(material);
-                        pass.set_bind_group(1, group, &[material.offset]);
+                        self.shaders.bind_material(pass, material, None, behind);
                         bound = Some(run);
                     }
                     pass.draw(0..36, instance..instance + 1);
@@ -898,7 +901,7 @@ impl Renderer {
                     bound = None;
                     let part = (mesh, part);
                     self.meshes
-                        .draw_blended(pass, view, &self.shaders, part, wireframe)
+                        .draw_blended(pass, view, &self.shaders, part, behind, wireframe)
                 }
             };
             stats.add(calls, triangles);
@@ -1023,6 +1026,11 @@ impl Renderer {
 
     pub fn prepare_shaders(&mut self, book: &Arc<crate::shader::Prepared>) -> Result<()> {
         self.shaders.prepare(&self.device, &self.queue, book)
+    }
+
+    /// The memory of the picture that blended surfaces see behind them.
+    pub fn scene_behind_bytes(&self) -> u64 {
+        self.behind.as_ref().map_or(0, |b| b.bytes())
     }
 
     /// Pipeline cache counters of the last material preparation.
@@ -1243,6 +1251,8 @@ impl Renderer {
         }
         let hdr = post.hdr.is_some();
         self.prepare_shaders(&snapshot.shaders)?;
+        self.shaders
+            .show(&self.queue, &snapshot.shaders, &snapshot.materials);
         if snapshot.draw_world {
             self.vfx.prepare(&self.queue, &snapshot.vfx)?;
         }
@@ -1602,6 +1612,7 @@ impl Renderer {
                 lighting.authored,
                 &strict_images.atlases,
                 &mut |path| ibl.request_atlas(path),
+                &|id| (self.shaders.materials.get(id)).is_some_and(|m| m.reads_lightmap()),
             )?;
             let size = [self.config.width, self.config.height];
             self.meshes
@@ -1896,11 +1907,7 @@ impl Renderer {
                                 mat.double_sided.unwrap_or(false),
                             ) {
                                 pass.set_pipeline(pipe);
-                                pass.set_bind_group(
-                                    1,
-                                    shaders_ref.bind_for(gpu_mat),
-                                    &[gpu_mat.offset],
-                                );
+                                shaders_ref.bind_material(&mut pass, gpu_mat, None, None);
                             } else {
                                 pass.set_pipeline(hdr_cube);
                             }
@@ -1938,11 +1945,7 @@ impl Renderer {
                                         pass.set_vertex_buffer(0, verts_ref.slice(..));
                                         pass.set_vertex_buffer(1, insts_ref.slice(..));
                                         pass.set_pipeline(pipe);
-                                        pass.set_bind_group(
-                                            1,
-                                            shaders_ref.bind_for(gpu_mat),
-                                            &[gpu_mat.offset],
-                                        );
+                                        shaders_ref.bind_material(&mut pass, gpu_mat, None, None);
                                         pass.draw(0..36, instance..instance + 1);
                                     }
                                 }
@@ -1982,6 +1985,19 @@ impl Renderer {
         let wireframe = snapshot.draw_world
             && snapshot.debug_overlay.shading == crate::presentation::DebugShading::Wireframe
             && self.polygon_mode_line;
+        // The texture of `world_color`, for the surfaces that see the picture behind them.
+        let seen_through = if wireframe || !self.shaders.sees_behind() {
+            self.behind = None;
+            None
+        } else if let [Some(hdr), _] = self.finish.textures() {
+            Some(hdr)
+        } else if !snapshot.postfx.is_empty() {
+            Some(&self.post.texture)
+        } else {
+            let window = self.can_capture.then_some(&frame.texture);
+            let [_, ldr] = self.finish.textures();
+            ldr.or(self.world.texture()).or(window)
+        };
         if wireframe && !hdr {
             self.meshes.ensure_wireframe_ldr(&self.device);
             if self.wireframe_cube.is_none() {
@@ -2048,7 +2064,18 @@ impl Renderer {
             self.meshes
                 .blended_parts(&self.shaders, from, false, &mut blended);
             crate::blended::sort(&mut blended);
-            if apply_ssao {
+            let seen_through = seen_through.filter(|_| {
+                let sees = |surface: &Surface| match *surface {
+                    Surface::Cube { run, .. } => {
+                        (cube_runs[run as usize].1).is_some_and(|(_, m)| m.sees_behind())
+                    }
+                    Surface::Part { mesh, part } => {
+                        self.meshes.sees_behind(&self.shaders, (mesh, part))
+                    }
+                };
+                sw > 0 && sh > 0 && blended.iter().any(|(_, surface)| sees(surface))
+            });
+            if apply_ssao || seen_through.is_some() {
                 // Pass A: opaque world geometry + sky into color & depth.
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2097,11 +2124,7 @@ impl Renderer {
                                 false,
                                 material.double_sided.unwrap_or(false),
                             ));
-                            pass.set_bind_group(
-                                1,
-                                self.shaders.bind_for(material),
-                                &[material.offset],
-                            );
+                            self.shaders.bind_material(&mut pass, material, None, None);
                         } else {
                             pass.set_pipeline(cube_pipeline);
                         }
@@ -2127,16 +2150,32 @@ impl Renderer {
                 self.timer
                     .mark(&mut encoder, crate::gpu_timing::Section::World);
                 // SSAO runs over opaque depth before transparents, VFX, bloom & tone mapping.
-                let ssao_calls = self.ssao.apply_view(
-                    &mut encoder,
-                    &mut self.timer,
-                    world_color,
-                    hdr,
-                    i as u32,
-                    [x, y, w, h],
-                    [sx, sy, sw, sh],
-                );
-                stats.add(ssao_calls, u64::from(ssao_calls));
+                if apply_ssao {
+                    let ssao_calls = self.ssao.apply_view(
+                        &mut encoder,
+                        &mut self.timer,
+                        world_color,
+                        hdr,
+                        i as u32,
+                        [x, y, w, h],
+                        [sx, sy, sw, sh],
+                    );
+                    stats.add(ssao_calls, u64::from(ssao_calls));
+                }
+                if let Some(from) = seen_through {
+                    if !self.behind.as_ref().is_some_and(|b| b.fits(from)) {
+                        self.behind = Some(crate::scene_behind::SceneBehind::new(
+                            &self.device,
+                            &self.shaders.behind_layout,
+                            from,
+                            &self.depth,
+                        ));
+                    }
+                    if let Some(behind) = &self.behind {
+                        behind.copy(&mut encoder, from, [sx, sy, sw, sh]);
+                    }
+                }
+                let behind = seen_through.and(self.behind.as_ref()).map(|b| &b.group);
                 // Pass B: blended transparent geometry + debug lines (only when present).
                 if !blended.is_empty() || debug_vert_count > 0 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2151,7 +2190,8 @@ impl Renderer {
                         })],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                             view: &self.depth,
-                            depth_ops: Some(wgpu::Operations {
+                            // Read-only while a shader reads it. Nothing here writes it.
+                            depth_ops: behind.is_none().then_some(wgpu::Operations {
                                 load: wgpu::LoadOp::Load,
                                 store: wgpu::StoreOp::Store,
                             }),
@@ -2163,9 +2203,8 @@ impl Renderer {
                     pass.set_viewport(x, y, w, h, 0.0, 1.0);
                     pass.set_scissor_rect(sx, sy, sw, sh);
                     pass.set_bind_group(0, &self.bind, &[i as u32 * GLOBALS_STRIDE]);
-                    self.draw_blended(
-                        &mut pass, i as u32, &blended, &cube_runs, wireframe, &mut stats,
-                    );
+                    let from = (i as u32, behind);
+                    self.draw_blended(&mut pass, from, &blended, &cube_runs, wireframe, &mut stats);
                     if debug_vert_count > 0 {
                         if let Some(gpu) = &self.debug_lines_gpu {
                             let pipe = if hdr {
@@ -2233,7 +2272,7 @@ impl Renderer {
                             false,
                             material.double_sided.unwrap_or(false),
                         ));
-                        pass.set_bind_group(1, self.shaders.bind_for(material), &[material.offset]);
+                        self.shaders.bind_material(&mut pass, material, None, None);
                     } else {
                         pass.set_pipeline(cube_pipeline);
                     }
@@ -2256,9 +2295,8 @@ impl Renderer {
                     pass.draw(0..3, 0..1);
                     stats.add(1, 1);
                 }
-                self.draw_blended(
-                    &mut pass, i as u32, &blended, &cube_runs, wireframe, &mut stats,
-                );
+                let from = (i as u32, None);
+                self.draw_blended(&mut pass, from, &blended, &cube_runs, wireframe, &mut stats);
                 if debug_vert_count > 0 {
                     if let Some(gpu) = &self.debug_lines_gpu {
                         let pipe = if hdr {
@@ -2731,6 +2769,20 @@ impl Renderer {
     pub fn local_light_counts(&self) -> (usize, usize) {
         self.local_lights
     }
+}
+
+/// The defaults, and room for custom surfaces that read lightmaps and the picture behind them
+/// where the GPU has it.
+pub(crate) fn surface_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
+    use crate::shader_gpu::{MAX_BIND_GROUPS, MAX_SAMPLED_TEXTURES};
+    let mut limits = wgpu::Limits::default();
+    let groups = adapter.max_bind_groups.min(MAX_BIND_GROUPS);
+    limits.max_bind_groups = limits.max_bind_groups.max(groups);
+    let textures = adapter.max_sampled_textures_per_shader_stage;
+    let textures = textures.min(MAX_SAMPLED_TEXTURES);
+    limits.max_sampled_textures_per_shader_stage =
+        (limits.max_sampled_textures_per_shader_stage).max(textures);
+    limits
 }
 
 pub(crate) fn depth_view(

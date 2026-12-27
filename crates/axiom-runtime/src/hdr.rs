@@ -176,7 +176,9 @@ fn target(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
 }
@@ -585,6 +587,14 @@ impl Finish {
     /// The low dynamic range frame FXAA reads (the world draws here without HDR and postfx).
     pub fn ldr_view(&self) -> Option<&wgpu::TextureView> {
         self.targets.as_ref()?.ldr.as_ref().map(|(_, v, _)| v)
+    }
+
+    /// The textures of [`Self::hdr_view`] and [`Self::ldr_view`].
+    pub fn textures(&self) -> [Option<&wgpu::Texture>; 2] {
+        let Some(targets) = &self.targets else {
+            return [None, None];
+        };
+        [&targets.hdr, &targets.ldr].map(|t| t.as_ref().map(|(texture, ..)| texture))
     }
 
     /// Bloom and tone map of view `index` (normalized `rect`) from the HDR target into `dest`

@@ -22,7 +22,7 @@ cargo build --workspace
 - 值為材質 ID 時使用該材質;`null` 強制使用內建渲染(可遮蔽 `render.material` 或 prefab 繼承的槽)。沒有條目的 primitive 沿用物件的 `render.material`,沒有時使用內建渲染。
 - 每個元件最多 64 個條目。材質 ID 必須存在於 `render.shaders`;寫入時若模型檔可讀,指定材質的名稱或索引必須存在於模型(`unknown_material_slot`)。已存的舊 revision 不因此無法開啟,只有改動到該元件或模型路徑時才檢查。
 - 方塊 `render.mesh` 不使用材質槽。
-- 指定自訂材質的 primitive 不取樣烘焙光照貼圖,與整個物件使用 `render.material` 時相同。
+- 指定自訂材質的 primitive 只有在 shader 呼叫 `axiom_lightmap_light` 時才取樣烘焙光照貼圖,與整個物件使用 `render.material` 時相同。
 
 `shader-lab` 的 `slots` 物件把 `hair` 設為橘色掃描線 `slot-scan`、`white` 設為紫色分段光照 `slot-toon`,其餘 primitive 保留內建渲染。
 
@@ -98,6 +98,12 @@ fn surface(s: SurfaceInput) -> vec4<f32> {
 | `terminator` | `vec3<f32>` | `axiom_toon_terminator(N·L, toon.z, toon.w)` |
 | `specular` | `vec3<f32>` | `smoothstep(specular.y, specular.z, pow(max(N·H, 0), specular.x))`；`specular.x ≤ 0` 時為 0 |
 
+| `AxiomBehind` 欄位 | WGSL 型別 | 單位與範圍 |
+|---|---|---|
+| `color` | `vec3<f32>` | 已經完成的顏色：霧與色調曲線都算過了，不要再經過 `axiom_finish`。 |
+| `position` | `vec3<f32>` | 那個像素上不透明表面的世界位置（公尺）；天空在攝影機的 `far`。 |
+| `distance` | `f32` | 從攝影機到 `position` 的距離（公尺）。 |
+
 | WGSL 函式 | 輸入與輸出 |
 |---|---|
 | `surface(s: SurfaceInput) -> vec4<f32>` | 內容提供的片段 hook，回傳線性 RGBA。材質的 alpha 模式決定遮罩、混合或不透明輸出。 |
@@ -117,7 +123,48 @@ fn surface(s: SurfaceInput) -> vec4<f32> {
 | `axiom_local_lights_toon(p: vec3<f32>, n: vec3<f32>, view: vec3<f32>, toon: vec4<f32>, specular: vec4<f32>) -> AxiomToonLights` | 對所有局部光做 toon 加總（見上表）。`toon` 的格式同 `AxiomToonStyle.toon`，`specular` 為（指數、smoothstep 下緣、上緣、未用）。自訂程式不可寫迴圈，逐盞光源的組合要由這類引擎函式提供。 |
 | `axiom_ambient_light(n: vec3<f32>) -> vec3<f32>` | 編寫了光照的世界回傳半球環境光（赤道、天空、地面三色依 `n.y` 混合）；沒有編寫光照時回傳內建 toon 使用的 0.67 灰。 |
 | `axiom_finish(lit: vec3<f32>, p: vec3<f32>) -> vec3<f32>` | 與內建光照路徑相同的結尾：編寫了光照的世界依世界位置 `p` 套用距離霧與色調曲線，否則原樣回傳。自訂材質的輸出不會自動經過這一步。 |
+| `axiom_environment(direction: vec3<f32>, roughness: f32, p: vec3<f32>) -> vec3<f32>` | 從 `direction`（不必是單位向量）射到世界位置 `p` 的環境光，線性 RGB。和內建材質的鏡面反射同一個來源：附近的反射探針（含混合與 `box_projection`），不足的部分用天空。`roughness` 0–1，越大越模糊。只是光，還沒乘上反射率。 |
+| `axiom_lightmap_light(s: SurfaceInput) -> vec4<f32>` | RGB 是這一點的烘焙光照貼圖（各層乘上權重後的總和），A 是還要保留多少環境光：沒有光照貼圖時是 (0, 0, 0, 1)。方塊沒有光照貼圖。見下面「光照貼圖」。 |
+| `axiom_screen_uv(p: vec3<f32>) -> vec2<f32>` | 世界位置 `p` 在這台攝影機畫面上的位置，0–1，左上角是 (0, 0)。 |
+| `axiom_scene_behind(uv: vec2<f32>) -> AxiomBehind` | 這台攝影機在 `uv`（同上，超出 0–1 會夾住）看到的背後畫面。只能用在 `alpha` 是 `blend`、`additive` 或 `multiply` 的材質，否則寫入時被拒絕（`scene_behind_needs_blending`）。見下面「背後的畫面」。 |
 | `axiom_sample_tex0`、`axiom_sample_tex1`、`axiom_sample_tex2`、`axiom_sample_tex3(uv: vec2<f32>) -> vec4<f32>` | 取樣對應的材質貼圖，使用正規化 UV，回傳線性 RGBA。未綁貼圖的槽使用白色。 |
+
+### 光照貼圖
+
+```wgsl
+fn surface(s: SurfaceInput) -> vec4<f32> {
+    let baked = axiom_lightmap_light(s);
+    let light = baked.rgb + axiom_ambient_light(s.normal) * baked.a + axiom_local_light(s.world_position, s.normal);
+    return vec4<f32>(axiom_finish(s.base_color.rgb * light, s.world_position), s.base_color.a);
+}
+```
+
+模型要有第二組 UV，世界要有編寫的燈光或環境，和內建材質相同。沒有呼叫這個函式的 shader 照舊不取樣，`observe` 的 `lightmaps.unused` 會列為 `custom_material`。
+
+### 背後的畫面
+
+水、玻璃、熱浪這類表面可以讀到自己背後的畫面與深度。下面是一片會折射、越深越混濁、會反射周圍的水：
+
+```wgsl
+fn surface(s: SurfaceInput) -> vec4<f32> {
+    let wave = vec2<f32>(sin(s.world_position.x * 3.0 + s.time), sin(s.world_position.z * 4.0 - s.time)) * 0.04;
+    let n = normalize(s.normal + vec3<f32>(wave.x, 0.0, wave.y));
+    let uv = axiom_screen_uv(s.world_position);
+    var behind = axiom_scene_behind(uv + wave * 0.5);
+    // 偏移後看到的東西若在水面前方，就改看正後方。
+    if dot(behind.position - s.world_position, s.view_direction) > 0.0 { behind = axiom_scene_behind(uv); }
+    let depth = distance(behind.position, s.world_position);
+    let water = mix(behind.color, s.base_color.rgb, 1.0 - exp(-depth * 0.8));
+    let mirror = axiom_environment(reflect(-s.view_direction, n), 0.05, s.world_position);
+    let fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(n, s.view_direction), 0.0), 5.0);
+    return vec4<f32>(mix(water, axiom_finish(mirror, s.world_position), fresnel), 1.0);
+}
+```
+
+- 看得到的是所有不透明的東西與天空（含 SSAO）。半透明的表面彼此看不到，粒子、除錯線與後製也不在裡面。
+- 畫面每台攝影機每幀複製一次，而且只在鏡頭裡有這種表面時才複製；世界裡沒有這種材質時不佔記憶體。`observe` 的 `shader_gpu.scene_behind_bytes` 是它佔的位元組數。
+- 反射探針拍攝時沒有背後的畫面，讀到的是那個方向的 `axiom_environment`，`position` 在 `far`。
+- 這兩個函式要多用綁定組與貼圖槽。顯示卡放不下時 `shader_gpu.last.scene_inputs` 是 `false`：材質照樣能用，光照貼圖當作沒有，背後的畫面用周圍的光代替。視窗不能讀回時，沒有 HDR、FXAA 或縮放的畫面也一樣用周圍的光。
 
 ### 材質參數
 
@@ -151,6 +198,24 @@ $request | ConvertTo-Json -Depth 12 -Compress | & $axiom @connection rpc
 ```
 
 局部調參可以把 `field` 改成 `/materials/scanner/parameters/frequency`，將 `value` 設成數值。顏色範例使用 `/materials/library-toon/parameters/lit_color` 與四分量陣列。`preview` 檢查 WGSL、引用及參數範圍，錯誤回覆包含穩定路徑和可取得的行列。`apply` 成功後，原生視窗會準備 GPU pipeline 再啟用新 revision。相同 WGSL 的材質變更重用 pipeline。管線建立失敗時，`observe` 的 `requested_rev` 顯示新提交，`rev` 仍指向上一版可用狀態，並回報 `activation_failed`。可用 `undo` 追加修復 revision。
+
+### 執行中改參數
+
+動作 `render.material_values` 在遊戲執行中改材質的 `tint` 與 `parameters`，不產生 revision、不重編 pipeline，下一幀就套用在所有使用該材質的東西上。事件綁定、scenario、UI 按鈕與遠端指令都能呼叫：
+
+```json
+{"capability": "render", "action": "material_values", "args": {"materials": {
+  "screen": {"parameters": {"power": 2.5}, "tint": [1, 0.8, 0.6, 1]},
+  "sign": null
+}}}
+```
+
+- 沒寫到的參數保持目前的值；`null` 回到編寫的值；`"clear": true` 讓沒列出的材質全部回到編寫的值。
+- 值要在宣告的範圍內；材質或參數不存在時整筆拒絕，什麼都不改。`alpha`、貼圖與 shader 本身不能這樣改。
+- 存進 checkpoint，熱更新後仍保留（被刪掉的材質或參數除外）。`observe` 的 `material_values` 列出目前改了什麼。
+- 看得到這個材質的 `on_change` 反射探針會重拍，所以不要每幀改探針附近的材質。
+- 外掛要逐幀改（閃爍、呼吸燈）時，在 `RuntimeSystem::extract` 呼叫 `frame.set_material_parameter("screen", "power", &[v])` 或 `frame.set_material_tint(...)`：只影響那一幀，不是模擬狀態。
+- 每幀只上傳和上一幀不同的材質（每個 112 位元組）；`shader_gpu.last.value_uploads` 是累計次數。
 
 ## 驗證與範圍
 

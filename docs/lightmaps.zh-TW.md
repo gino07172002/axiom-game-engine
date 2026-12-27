@@ -198,4 +198,4 @@
 
 - **Light Probes**(給動態物件的烘焙 SH):沒有。替代:`render.reflection_probe` 的 `diffuse_intensity` 反彈、場景層級的 `render.environment` ambient、SSAO、局部點光 / 聚光。
 - Shadowmask / Subtractive 模式、方向性光照貼圖(directional lightmaps)、引擎內烘焙。
-- 自訂材質、toon、unlit、方塊網格、骨架網格不取樣光照貼圖。
+- toon、unlit、方塊網格、骨架網格不取樣光照貼圖;自訂材質只有在 shader 呼叫 `axiom_lightmap_light` 時才取樣(`docs/shaders.zh-TW.md`「光照貼圖」)。

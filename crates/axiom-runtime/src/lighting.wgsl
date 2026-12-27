@@ -47,7 +47,7 @@ fn axiom_sky(d:vec3<f32>,disk:bool)->vec3<f32> {
 }
 // Environment seen along reflection r: the authored sky blurred toward the ambient trilight
 // as smoothness drops (no sky authored: the trilight). Not a probe: other objects never show.
-fn axiom_environment(r:vec3<f32>,smoothness:f32)->vec3<f32> {
+fn axiom_sky_environment(r:vec3<f32>,smoothness:f32)->vec3<f32> {
  let blur=axiom_ambient(r);
  if g.sky_zenith.w<0.5 {return blur;}
  return mix(blur,axiom_sky(r,smoothness>0.95),smoothness*smoothness);
@@ -58,7 +58,7 @@ fn axiom_reflection(base:vec3<f32>,n:vec3<f32>,view:vec3<f32>,metallic:f32,smoot
  let nv=clamp(dot(n,view),0.0,1.0);
  let f0=mix(vec3<f32>(0.04),base,metallic);
  let fresnel=f0+(max(vec3<f32>(smoothness),f0)-f0)*pow(1.0-nv,5.0);
- return axiom_environment(reflect(-view,n),smoothness)*fresnel;
+ return axiom_sky_environment(reflect(-view,n),smoothness)*fresnel;
 }
 
 // Hemisphere ("trilight") ambient: equator at the horizon, sky up, ground down.

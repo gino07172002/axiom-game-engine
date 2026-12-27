@@ -19,7 +19,7 @@ struct Uniform {
 }
 pub struct PostGpu {
     pub scene: wgpu::TextureView,
-    texture: wgpu::Texture,
+    pub texture: wgpu::Texture,
     layout: wgpu::BindGroupLayout,
     bind: wgpu::BindGroup,
     uniform: wgpu::Buffer,
@@ -45,7 +45,9 @@ impl PostGpu {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         })
     }

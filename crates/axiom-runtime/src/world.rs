@@ -1796,6 +1796,12 @@ impl RuntimeRegistry {
             axiom_core::lightmap::weights_action_schema(),
             |v| axiom_core::lightmap::LightmapWeightsArgs::parse(v).map(drop),
         );
+        authoring.action(
+            "render.material_values",
+            "render",
+            crate::material_values::action_schema(),
+            |v| crate::material_values::MaterialValuesArgs::parse(v).map(drop),
+        );
         authoring
             .topics
             .insert(PLUGINS_TOPIC.into(), plugins_topic());
@@ -2246,7 +2252,9 @@ pub struct WorldRuntime {
     player_rev: u64,
     settings: RenderSettings,
     environment: axiom_core::RenderEnvironment,
-    shaders: std::sync::Arc<crate::shader::Prepared>,
+    pub(crate) shaders: std::sync::Arc<crate::shader::Prepared>,
+    /// What `render.material_values` changed of them.
+    pub(crate) materials: crate::material_values::Materials,
     event_bindings: EventBindings,
     /// Last gameplay trace sequence already scanned for bindings.
     pub(crate) bound_seq: u64,
@@ -2390,7 +2398,7 @@ impl WorldRuntime {
                 | ("debug", "overlay")
                 | ("render", "set_environment")
                 | ("render", "bake_probes")
-                | ("render", "lightmap_weights")
+                | ("render", "lightmap_weights" | "material_values")
         );
         ensure!(
             descriptor.capability == capability
@@ -2443,6 +2451,10 @@ impl WorldRuntime {
             return lightmaps
                 .get_or_insert_with(|| self.lightmaps.clone())
                 .set(&args);
+        }
+        if capability == "render" && action == "material_values" {
+            let args = crate::material_values::MaterialValuesArgs::parse(args)?;
+            return crate::material_values::Materials::check(&self.shaders, &args);
         }
         if matches!(
             (capability, action),
@@ -2926,6 +2938,13 @@ impl WorldRuntime {
                     serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"result":self.lightmaps.observation()}),
                 );
             }
+            if capability == "render" && action == "material_values" {
+                let args = crate::material_values::MaterialValuesArgs::parse(args)?;
+                self.materials.set(&self.shaders, args)?;
+                return Ok(
+                    serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"result":self.materials.observation()}),
+                );
+            }
             if capability == "render" && action == "set_environment" {
                 let duration = args
                     .get("duration")
@@ -3385,6 +3404,7 @@ impl WorldRuntime {
             settings,
             environment,
             shaders,
+            materials: Default::default(),
             event_bindings,
             binding_fault: None,
             binding_calls: 0,
@@ -3529,6 +3549,7 @@ impl WorldRuntime {
             next.probe_bake_epoch = self.probe_bake_epoch;
             next.probe_bakes = self.probe_bakes.clone();
             next.lightmaps.carry(&self.lightmaps);
+            next.materials.carry(&self.materials, &next.shaders);
             next.state.scene_active_override =
                 self.state.scene_active_override.as_ref().and_then(|flags| {
                     remap_scene_flags(
@@ -4159,6 +4180,7 @@ impl WorldRuntime {
             views: vec![],
             meshes: vec![],
             rooms: None,
+            materials: self.materials.frame(),
             shaders: self.shaders.clone(),
             cube_materials: vec![],
             vfx: Default::default(),
@@ -4215,6 +4237,7 @@ impl WorldRuntime {
             views: vec![],
             meshes: vec![],
             rooms: None,
+            materials: self.materials.frame(),
             shaders: self.shaders.clone(),
             cube_materials: vec![],
             vfx: Default::default(),
@@ -4586,6 +4609,9 @@ impl WorldRuntime {
         }
         if let Some(weights) = self.lightmaps.observation() {
             metrics.insert("lightmap_weights".into(), weights);
+        }
+        if let Some(values) = self.materials.observation() {
+            metrics.insert("material_values".into(), values);
         }
         if !self.shaders.materials.is_empty() {
             metrics.insert("shader".into(), serde_json::json!({"programs": self.shaders.programs.len(), "materials": self.shaders.materials.len()}));

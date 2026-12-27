@@ -37,3 +37,9 @@ fn axiom_toon_style() -> AxiomToonStyle {
         material_surface.alpha.z,
     );
 }
+
+// The light of the `render.lightmap` layers here, and the share of the ambient light that stays.
+fn axiom_lightmap_light(s: SurfaceInput) -> vec4<f32> {
+    if d.uv_rot1.w < 0.5 { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    return vec4<f32>(axiom_lightmap(s.uv1, d.lightmap, d.lightmap_amount), d.uv_rot1.w - 1.0);
+}

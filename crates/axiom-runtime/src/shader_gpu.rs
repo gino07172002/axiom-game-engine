@@ -1,10 +1,14 @@
 //! GPU material cache. Replacement pipelines and uniforms are staged as one revision.
-use crate::shader::{self, Alpha, Prepared};
+use crate::material_values::{FrameMaterials, MaterialValues};
+use crate::shader::{self, Alpha, Prepared, PreparedMaterial, SceneInputs};
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use std::{collections::BTreeMap, sync::Arc};
 
 const STRIDE: u32 = 256;
+/// What a mesh with [`SceneInputs`] needs of a device.
+pub(crate) const MAX_BIND_GROUPS: u32 = 5;
+pub(crate) const MAX_SAMPLED_TEXTURES: u32 = 22;
 /// Each program is built for cube and mesh layouts x 4 blend modes x 2 cull modes.
 pub const PIPELINES_PER_PROGRAM: usize = 16;
 /// Distinct hooks one book can hold: `shader::MAX_PROGRAMS` custom + the built-ins.
@@ -27,6 +31,11 @@ pub struct PrepareStats {
     pub total_compiled: u64,
     /// Custom material textures uploaded by the last `prepare` (0 when only the format changed).
     pub uploaded_textures: usize,
+    /// Materials written since the start because a frame showed other values of them.
+    pub value_uploads: u64,
+    /// Whether this GPU has room for `axiom_lightmap_light` and `axiom_scene_behind`. Without,
+    /// they see no lightmap and the light of the surroundings.
+    pub scene_inputs: bool,
 }
 
 fn upload_shader_tex(
@@ -80,6 +89,27 @@ struct Uniform {
     alpha: [f32; 4],
 }
 
+impl Uniform {
+    fn of(m: &PreparedMaterial, values: &MaterialValues) -> Self {
+        let mode = match m.alpha {
+            Alpha::Inherit => -1.0,
+            Alpha::Opaque => 0.0,
+            Alpha::Mask => 1.0,
+            Alpha::Blend | Alpha::Additive | Alpha::Multiply => 2.0,
+        };
+        let blend = match m.alpha {
+            Alpha::Additive => 1.0,
+            Alpha::Multiply => 2.0,
+            _ => 0.0,
+        };
+        Self {
+            tint: values.tint,
+            params: values.parameters,
+            alpha: [mode, m.cutoff, blend, 0.0],
+        }
+    }
+}
+
 pub struct GpuMaterial {
     shader: Arc<Program>,
     pub alpha: Alpha,
@@ -89,6 +119,14 @@ pub struct GpuMaterial {
     pub bind: Option<wgpu::BindGroup>,
 }
 impl GpuMaterial {
+    /// Whether a mesh that has it samples its lightmap.
+    pub(crate) fn reads_lightmap(&self) -> bool {
+        self.shader.inputs.lightmap
+    }
+    /// Whether it reads the picture behind it.
+    pub(crate) fn sees_behind(&self) -> bool {
+        self.shader.inputs.behind
+    }
     pub fn pipeline(&self, mesh: bool, blend: bool, double_sided: bool) -> &wgpu::RenderPipeline {
         let variants = if mesh {
             &self.shader.mesh
@@ -111,6 +149,8 @@ impl GpuMaterial {
 pub(crate) struct Program {
     cube: Vec<wgpu::RenderPipeline>,
     mesh: Vec<wgpu::RenderPipeline>,
+    /// What it was compiled with.
+    inputs: SceneInputs,
     #[cfg(test)]
     _drop_hook: Option<crate::jobs::DropHook>,
 }
@@ -122,7 +162,11 @@ pub struct ShaderGpu {
     default_tex: wgpu::TextureView,
     sampler: wgpu::Sampler,
     pub bind: wgpu::BindGroup,
+    pub(crate) behind_layout: wgpu::BindGroupLayout,
+    nothing_behind: wgpu::BindGroup,
     active: Option<Arc<Prepared>>,
+    /// The materials whose uniforms hold other values than those of `active`.
+    shown: FrameMaterials,
     programs: BTreeMap<String, Arc<Program>>,
     /// Compiled programs keyed by (HDR colour target, WGSL hook text), shared by ids with the
     /// same source and retained across revisions; value is (program, last use clock).
@@ -136,15 +180,45 @@ pub struct ShaderGpu {
     prepared_hdr: bool,
 }
 impl ShaderGpu {
-    pub fn bind_for<'a>(&'a self, m: &'a GpuMaterial) -> &'a wgpu::BindGroup {
-        m.bind.as_ref().unwrap_or(&self.bind)
+    /// Binds all that the pipelines of `m` read after the groups of the geometry. `lightmaps`:
+    /// the atlases of a mesh; None for cubes. `behind`: `SceneBehind::group`, for a blended
+    /// surface of a camera.
+    pub(crate) fn bind_material(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        m: &GpuMaterial,
+        lightmaps: Option<&wgpu::BindGroup>,
+        behind: Option<&wgpu::BindGroup>,
+    ) {
+        let own = m.bind.as_ref().unwrap_or(&self.bind);
+        let behind = behind.unwrap_or(&self.nothing_behind);
+        let inputs = m.shader.inputs.any();
+        match lightmaps {
+            Some(lightmaps) => {
+                pass.set_bind_group(2, own, &[m.offset]);
+                if inputs {
+                    pass.set_bind_group(3, lightmaps, &[]);
+                    pass.set_bind_group(4, behind, &[]);
+                }
+            }
+            None => {
+                pass.set_bind_group(1, own, &[m.offset]);
+                if inputs {
+                    pass.set_bind_group(2, behind, &[]);
+                }
+            }
+        }
+    }
+    /// Whether a material sees the picture behind it.
+    pub(crate) fn sees_behind(&self) -> bool {
+        self.materials.values().any(GpuMaterial::sees_behind)
     }
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
         scene: &wgpu::BindGroupLayout,
-        mesh_layouts: [&wgpu::BindGroupLayout; 2],
+        mesh_layouts: [&wgpu::BindGroupLayout; 3],
     ) -> Self {
         crate::hdr_build::install_error_handler(device);
         let size = std::num::NonZeroU64::new(std::mem::size_of::<Uniform>() as u64);
@@ -239,22 +313,39 @@ impl ShaderGpu {
                 push_constant_ranges: &[],
             })
         };
+        let [camera, mesh, lightmaps] = mesh_layouts;
+        let behind = crate::scene_behind::layout(device);
+        let limits = device.limits();
+        let room = limits.max_bind_groups >= MAX_BIND_GROUPS
+            && limits.max_sampled_textures_per_shader_stage >= MAX_SAMPLED_TEXTURES;
         Self {
             compiler: Compiler {
                 format,
                 cube: pipeline_layout(&[scene, &layout]),
-                mesh: pipeline_layout(&[mesh_layouts[0], mesh_layouts[1], &layout]),
+                mesh: pipeline_layout(&[camera, mesh, &layout]),
+                with_inputs: room.then(|| {
+                    [
+                        pipeline_layout(&[scene, &layout, &behind]),
+                        pipeline_layout(&[camera, mesh, &layout, lightmaps, &behind]),
+                    ]
+                }),
             },
+            nothing_behind: crate::scene_behind::none(device, &behind),
+            behind_layout: behind,
             layout,
             uniforms,
             default_tex,
             sampler,
             bind,
             active: None,
+            shown: FrameMaterials::default(),
             programs: BTreeMap::new(),
             cache: BTreeMap::new(),
             clock: 0,
-            stats: PrepareStats::default(),
+            stats: PrepareStats {
+                scene_inputs: room,
+                ..Default::default()
+            },
             materials: BTreeMap::new(),
             hdr: false,
             prepared_hdr: false,
@@ -381,26 +472,7 @@ impl ShaderGpu {
         };
         for (i, (id, m)) in book.materials.iter().enumerate() {
             let offset = i as u32 * STRIDE;
-            let mode = match m.alpha {
-                Alpha::Inherit => -1.0,
-                Alpha::Opaque => 0.0,
-                Alpha::Mask => 1.0,
-                Alpha::Blend | Alpha::Additive | Alpha::Multiply => 2.0,
-            };
-            let uniform = Uniform {
-                tint: m.tint,
-                params: m.values,
-                alpha: [
-                    mode,
-                    m.cutoff,
-                    match m.alpha {
-                        Alpha::Additive => 1.0,
-                        Alpha::Multiply => 2.0,
-                        _ => 0.0,
-                    },
-                    0.0,
-                ],
-            };
+            let uniform = Uniform::of(m, &MaterialValues::authored(m));
             let bytes = bytemuck::bytes_of(&uniform);
             upload[offset as usize..offset as usize + bytes.len()].copy_from_slice(bytes);
             let reused_bind = reuse.get_mut(id).and_then(|old| old.bind.take());
@@ -473,6 +545,7 @@ impl ShaderGpu {
         if !upload.is_empty() {
             queue.write_buffer(&self.uniforms, 0, &upload);
         }
+        self.shown = FrameMaterials::default();
         let old_programs = std::mem::replace(&mut self.programs, programs);
         let mut old_materials = std::mem::replace(&mut self.materials, materials);
         // Shells of reused materials still hold the previous format's programs.
@@ -493,15 +566,48 @@ impl ShaderGpu {
             pipelines: self.cache.len() * PIPELINES_PER_PROGRAM,
             prepare_ms: started.elapsed().as_secs_f64() * 1000.0,
             total_compiled: self.stats.total_compiled + compiled as u64,
+            value_uploads: self.stats.value_uploads,
+            scene_inputs: self.stats.scene_inputs,
         };
         Ok(())
+    }
+
+    /// Makes the materials of `book` show what `frame` has of them, and the others their
+    /// authored values; only those that differ from the last frame are written.
+    pub(crate) fn show(
+        &mut self,
+        queue: &wgpu::Queue,
+        book: &Arc<Prepared>,
+        frame: &FrameMaterials,
+    ) {
+        let active = self.active.as_ref();
+        if self.shown == *frame || !active.is_some_and(|active| Arc::ptr_eq(active, book)) {
+            return;
+        }
+        for (index, material) in book.materials.values().enumerate() {
+            let values = frame.get(index);
+            if values == self.shown.get(index) {
+                continue;
+            }
+            let authored = MaterialValues::authored(material);
+            let uniform = Uniform::of(material, values.unwrap_or(&authored));
+            let offset = index as u64 * u64::from(STRIDE);
+            queue.write_buffer(&self.uniforms, offset, bytemuck::bytes_of(&uniform));
+            self.stats.value_uploads += 1;
+        }
+        self.shown.clone_from(frame);
     }
 
     fn compile(&self, device: &wgpu::Device, id: &str, hook: &str) -> Result<Program> {
         let scope =
             crate::hdr_build::ThreadErrorScope::begin(crate::hdr_build::scope_mask::VALIDATION);
-        let cube = self.compiler.variants(device, id, hook, false, false);
-        let mesh = self.compiler.variants(device, id, hook, true, false);
+        let inputs = self.compiler.inputs(hook);
+        let cube = self
+            .compiler
+            .variants(device, id, hook, (false, inputs), false);
+        let mesh = self
+            .compiler
+            .variants(device, id, hook, (true, inputs), false);
         if let Some(err) = scope.finish() {
             crate::jobs::drop_off_thread((cube, mesh));
             let message = err.to_string();
@@ -522,6 +628,7 @@ impl ShaderGpu {
         Ok(Program {
             cube,
             mesh,
+            inputs,
             #[cfg(test)]
             _drop_hook: None,
         })
@@ -535,16 +642,27 @@ pub(crate) struct Compiler {
     pub(crate) format: wgpu::TextureFormat,
     pub(crate) cube: wgpu::PipelineLayout,
     pub(crate) mesh: wgpu::PipelineLayout,
+    /// The two for a hook with [`SceneInputs`]. None: the GPU has no room for them.
+    pub(crate) with_inputs: Option<[wgpu::PipelineLayout; 2]>,
 }
 
 impl Compiler {
+    fn inputs(&self, hook: &str) -> SceneInputs {
+        match self.with_inputs {
+            Some(_) => SceneInputs::of(hook),
+            None => SceneInputs::default(),
+        }
+    }
+
     /// The HDR program of `hook`, without an error scope (worker thread: scopes are per
     /// device in wgpu 24). The hook already compiled for the surface format, and only the
     /// colour format differs.
     pub(crate) fn hdr_program(&self, device: &wgpu::Device, id: &str, hook: &str) -> Program {
+        let inputs = self.inputs(hook);
         Program {
-            cube: self.variants(device, id, hook, false, true),
-            mesh: self.variants(device, id, hook, true, true),
+            cube: self.variants(device, id, hook, (false, inputs), true),
+            mesh: self.variants(device, id, hook, (true, inputs), true),
+            inputs,
             #[cfg(test)]
             _drop_hook: None,
         }
@@ -555,16 +673,17 @@ impl Compiler {
         device: &wgpu::Device,
         id: &str,
         hook: &str,
-        mesh: bool,
+        (mesh, inputs): (bool, SceneInputs),
         hdr: bool,
     ) -> Vec<wgpu::RenderPipeline> {
-        let (vertex, layout) = if mesh {
-            ("vertex_main", &self.mesh)
-        } else {
-            ("vs_main", &self.cube)
+        let vertex = if mesh { "vertex_main" } else { "vs_main" };
+        let layout = match &self.with_inputs {
+            Some(layouts) if inputs.any() => &layouts[usize::from(mesh)],
+            _ if mesh => &self.mesh,
+            _ => &self.cube,
         };
         // The same assembly CPU validation checks (`shader::validate_hook`).
-        let source = shader::material_source(mesh, hook);
+        let (source, _) = shader::material_module(mesh, hook, inputs);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(id),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -805,8 +924,56 @@ impl ShaderGpu {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Materials whose uniforms can be read back.
+    pub(crate) struct Bank<'a> {
+        device: &'a wgpu::Device,
+        queue: &'a wgpu::Queue,
+        pub shaders: ShaderGpu,
+    }
+
+    impl<'a> Bank<'a> {
+        pub fn new(device: &'a wgpu::Device, queue: &'a wgpu::Queue, book: &Arc<Prepared>) -> Self {
+            let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+            let meshes = crate::mesh_render::tests::renderer(device, queue);
+            let scene = crate::render::scene_bind_layout(device);
+            let mut shaders = ShaderGpu::new(device, queue, format, &scene, meshes.layouts());
+            shaders.uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readable material bank"),
+                size: shaders.uniforms.size(),
+                usage: shaders.uniforms.usage() | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            shaders.prepare(device, queue, book).unwrap();
+            Self {
+                device,
+                queue,
+                shaders,
+            }
+        }
+
+        /// The uniform of the material at `index`.
+        pub fn read(&self, index: u64) -> Vec<f32> {
+            let size = std::mem::size_of::<Uniform>() as u64;
+            let copy = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            let from = index * u64::from(STRIDE);
+            encoder.copy_buffer_to_buffer(&self.shaders.uniforms, from, &copy, 0, size);
+            self.queue.submit(Some(encoder.finish()));
+            copy.slice(..)
+                .map_async(wgpu::MapMode::Read, |mapped| mapped.unwrap());
+            self.device.poll(wgpu::Maintain::Wait);
+            let bytes = copy.slice(..).get_mapped_range();
+            bytemuck::cast_slice(&bytes).to_vec()
+        }
+    }
 
     #[test]
     fn hdr_exclusion_deduplicates_and_install_hdr_preserves_existing_entry() {
@@ -862,14 +1029,8 @@ mod tests {
             &local,
             &ibl,
         );
-        let [camera_layout, material_layout] = mesh.layouts();
-        let mut shaders = ShaderGpu::new(
-            &device,
-            &queue,
-            format,
-            camera_layout,
-            [camera_layout, material_layout],
-        );
+        let camera_layout = mesh.layouts()[0];
+        let mut shaders = ShaderGpu::new(&device, &queue, format, camera_layout, mesh.layouts());
 
         let hook_a =
             "fn surface(s: SurfaceInput) -> vec4<f32> { return vec4<f32>(1.0, 0.2, 0.1, 1.0); }"
@@ -911,6 +1072,7 @@ mod tests {
             let prog = Program {
                 cube: vec![],
                 mesh: vec![],
+                inputs: SceneInputs::default(),
                 _drop_hook: Some(crate::jobs::DropHook::new(move || {
                     let _ = tx.send((
                         std::thread::current().id(),
@@ -965,6 +1127,7 @@ mod tests {
                     Arc::new(Program {
                         cube: vec![],
                         mesh: vec![],
+                        inputs: SceneInputs::default(),
                         _drop_hook: None,
                     }),
                     5,
@@ -979,6 +1142,7 @@ mod tests {
                 Program {
                     cube: vec![],
                     mesh: vec![],
+                    inputs: SceneInputs::default(),
                     _drop_hook: None,
                 },
             )],
@@ -1102,6 +1266,7 @@ mod tests {
                     Arc::new(Program {
                         cube: vec![],
                         mesh: vec![],
+                        inputs: SceneInputs::default(),
                         _drop_hook: None,
                     }),
                     10,
@@ -1115,6 +1280,7 @@ mod tests {
                 Program {
                     cube: vec![],
                     mesh: vec![],
+                    inputs: SceneInputs::default(),
                     _drop_hook: None,
                 },
             )],
@@ -1146,6 +1312,7 @@ mod tests {
                 Arc::new(Program {
                     cube: vec![],
                     mesh: vec![],
+                    inputs: SceneInputs::default(),
                     _drop_hook: None,
                 }),
                 7,
@@ -1158,6 +1325,7 @@ mod tests {
                     Arc::new(Program {
                         cube: vec![],
                         mesh: vec![],
+                        inputs: SceneInputs::default(),
                         _drop_hook: None,
                     }),
                     20,
@@ -1219,6 +1387,7 @@ mod tests {
                 Arc::new(Program {
                     cube: vec![],
                     mesh: vec![],
+                    inputs: SceneInputs::default(),
                     _drop_hook: None,
                 }),
                 1,
@@ -1231,6 +1400,7 @@ mod tests {
                     Arc::new(Program {
                         cube: vec![],
                         mesh: vec![],
+                        inputs: SceneInputs::default(),
                         _drop_hook: None,
                     }),
                     2 + i as u64,
@@ -1270,6 +1440,7 @@ mod tests {
             Arc::new(Program {
                 cube: vec![],
                 mesh: vec![],
+                inputs: SceneInputs::default(),
                 _drop_hook: None,
             })
         };
@@ -1299,6 +1470,7 @@ mod tests {
                     Program {
                         cube: vec![],
                         mesh: vec![],
+                        inputs: SceneInputs::default(),
                         _drop_hook: None,
                     },
                 )
@@ -1359,6 +1531,7 @@ mod tests {
                     Program {
                         cube: vec![],
                         mesh: vec![],
+                        inputs: SceneInputs::default(),
                         _drop_hook: None,
                     },
                 )

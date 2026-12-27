@@ -1841,7 +1841,7 @@ pub struct IblGpu {
     /// The probe each cube layer is given to, baked or not.
     layer_owners: LayerOwners,
     /// What each cube layer (and the sky's) shows: `(world_instance_id, owner_id, signature)`, so
-    /// neither a probe that takes another probe's layer nor a freshly switched/restarted world with the same probe ID can
+    /// neither a probe that takes another one's layer nor a new world with the same probe ID can
     /// EVER sample a stale cubemap while waiting to bake.
     slot_state: [Option<(u64, String, u64)>; MAX_PROBES + 1],
     /// Round-robin cursor preventing high-priority moving `OnChange` probes from starving others.
@@ -3383,13 +3383,8 @@ impl IblGpu {
             eyes,
             ..Default::default()
         };
-        let expected_top = IblPlan::build_with_atlases(
-            frame,
-            plan.world_sig,
-            &BTreeMap::new(),
-            choice,
-            &|_| None,
-        );
+        let expected_top =
+            IblPlan::build_with_atlases(frame, plan.world_sig, &BTreeMap::new(), choice, &|_| None);
         if plan.probes.len() != expected_top.probes.len()
             || plan
                 .probes
@@ -4322,6 +4317,7 @@ mod tests {
             views: vec![],
             meshes: vec![],
             rooms: None,
+            materials: Default::default(),
             shaders: Default::default(),
             cube_materials: vec![],
             vfx: Default::default(),
@@ -4850,6 +4846,140 @@ mod tests {
         let _ = std::fs::remove_file(&canon);
     }
 
+    /// `axiom_environment` of a custom surface times the reflectance of a mirror, against what
+    /// `axiom_ibl` gives the built-in mirror, at many places, directions and roughnesses: the
+    /// largest difference as a share of the mirror, and the brightest mirror.
+    fn environment_against_mirror(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene_layout: &wgpu::BindGroupLayout,
+        scene: &wgpu::BindGroup,
+        globals: u32,
+    ) -> (f32, f32) {
+        const SIDE: u32 = 64;
+        let hook = "fn surface(s: SurfaceInput) -> vec4<f32> { return s.base_color; }";
+        let source = crate::shader::material_source(false, hook)
+            + r#"
+@vertex fn vs_compare(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs_compare(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    let i = floor(at.y) * 64.0 + floor(at.x);
+    let rnd = fract(vec4<f32>(0.5698, 0.7549, 0.8192, 0.6711) * (i + 1.0));
+    let p = vec3<f32>(rnd.x * 44.0 - 8.0, rnd.y * 12.0 - 4.0, fract(i * 0.4503) * 12.0 - 6.0);
+    let n = normalize(vec3<f32>(rnd.zw, fract(i * 0.3819)) - 0.5 + vec3<f32>(1e-3));
+    let side = normalize(cross(n, vec3<f32>(0.3, 0.8, 0.52)));
+    let view = normalize(n + side * fract(i * 0.2763) * 3.0);
+    let roughness = fract(i * 0.6180);
+    let mirror = axiom_ibl(p, n, view, vec3<f32>(1.0), 1.0, 1.0 - roughness, 1.0, true).specular;
+    var share = 1.0;
+    if ibl.header.x > 0.5 || ibl.header.y > 0.5 {
+        let at = vec2<f32>(clamp(dot(n, view), 0.001, 1.0), clamp(roughness, 0.04, 1.0));
+        let brdf = textureSampleLevel(ibl_brdf, ibl_sampler, at, 0.0).rg;
+        share = brdf.x + brdf.y;
+    }
+    let ours = axiom_environment(reflect(-view, n) * 3.0, roughness, p) * share;
+    let off = abs(ours - mirror) / max(mirror, vec3<f32>(1e-3));
+    return vec4<f32>(max(off.x, max(off.y, off.z)), max(mirror.x, max(mirror.y, mirror.z)), 0.0, 1.0);
+}
+"#;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("environment against mirror"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[scene_layout],
+            push_constant_ranges: &[],
+        });
+        let format = wgpu::TextureFormat::Rgba32Float;
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("environment against mirror"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_compare"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_compare"),
+                compilation_options: Default::default(),
+                targets: &[Some(format.into())],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let size = wgpu::Extent3d {
+            width: SIDE,
+            height: SIDE,
+            depth_or_array_layers: 1,
+        };
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let bytes = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(SIDE * SIDE * 16),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let view = target.create_view(&Default::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations::default(),
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, scene, &[globals]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &bytes,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(SIDE * 16),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+        queue.submit(Some(encoder.finish()));
+        bytes
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |mapped| mapped.unwrap());
+        device.poll(wgpu::Maintain::Wait);
+        let mapped = bytes.slice(..).get_mapped_range();
+        let pixels: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+        let largest = |channel: usize| {
+            let all = pixels.iter().map(|p| p[channel]);
+            all.inspect(|v| assert!(v.is_finite(), "{v}"))
+                .fold(0.0, f32::max)
+        };
+        (largest(0), largest(1))
+    }
+
     #[test]
     fn headless_gpu_bakes_nine_slot_worst_case_and_reads_back_finite_texels() {
         // Real headless wgpu verification of BRDF LUT + 8 probes + equirectangular sky (9 slots).
@@ -4933,6 +5063,7 @@ mod tests {
             views: vec![],
             meshes: vec![],
             rooms: None,
+            materials: Default::default(),
             shaders: Default::default(),
             cube_materials: vec![],
             vfx: Default::default(),
@@ -5377,6 +5508,22 @@ mod tests {
             );
         }
 
+        // Under all probes and the sky, then under neither.
+        let globals = CAPTURE_SLOT_BASE as u32 * crate::render::GLOBALS_STRIDE;
+        for bare in [false, true] {
+            if bare {
+                let none = IblUniform::default();
+                queue.write_buffer(&ibl.uniform, 0, bytemuck::bytes_of(&none));
+            }
+            let (difference, brightest) =
+                environment_against_mirror(&device, &queue, &scene_layout, &scene_bind, globals);
+            assert!(
+                brightest > 0.05,
+                "bare {bare}: the mirror shows {brightest}"
+            );
+            assert!(difference < 0.002, "bare {bare}: {difference}");
+        }
+
         // Verify zero-cost HDRI sky rotation WITH freshly recomputed `frame_world_signature`:
         // changing rotation_degrees & intensity updates runtime uniform with ZERO GPU re-bakes
         // (slot 8 rotates in shader AND slot 0 has `capture_sky: false`!).
@@ -5416,6 +5563,7 @@ mod tests {
             views: vec![],
             meshes: vec![],
             rooms: None,
+            materials: Default::default(),
             shaders: Default::default(),
             cube_materials: vec![],
             vfx: Default::default(),
@@ -5752,7 +5900,11 @@ mod tests {
         }
         let left = holds(&owners, "room16");
         owners = owners_of(&choose(&frame, &at(209.0), Some(&owners), true));
-        assert_eq!(holds(&owners, "room24"), left, "it takes the layer left free");
+        assert_eq!(
+            holds(&owners, "room24"),
+            left,
+            "it takes the layer left free"
+        );
         for (layer, owner) in owners.iter().enumerate() {
             assert!(Some(layer) == left || *owner == started[layer]);
         }
@@ -5813,7 +5965,11 @@ mod tests {
             let in_use = seen.unwrap()["in_use"].to_string();
             assert!(active >= 7 && in_use.contains(&room), "at {x}: {in_use}");
         }
-        assert_eq!(show(&rt, 490.0).0, 50, "each probe is baked once on the way");
+        assert_eq!(
+            show(&rt, 490.0).0,
+            50,
+            "each probe is baked once on the way"
+        );
 
         // One of them alone again; one that is not in use only when it comes into use.
         let bake = |rt: &mut crate::world::WorldRuntime, args| {
@@ -6230,6 +6386,7 @@ mod tests {
                     views: vec![],
                     meshes: vec![],
                     rooms: None,
+                    materials: Default::default(),
                     shaders: Default::default(),
                     cube_materials: vec![],
                     vfx: Default::default(),
@@ -6447,6 +6604,7 @@ mod tests {
             views: vec![],
             meshes: vec![],
             rooms: None,
+            materials: Default::default(),
             shaders: Default::default(),
             cube_materials: vec![],
             vfx: Default::default(),

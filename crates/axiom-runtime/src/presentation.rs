@@ -272,6 +272,9 @@ pub struct RenderFrame {
     /// `render.rooms`, by which the renderer leaves out meshes that have `pass_bounds`.
     pub rooms: Option<std::sync::Arc<crate::rooms::Rooms>>,
     pub shaders: std::sync::Arc<crate::shader::Prepared>,
+    /// The materials that do not show their authored values: `render.material_values`, and
+    /// [`RenderFrame::set_material_parameter`] in `extract`.
+    pub materials: crate::material_values::FrameMaterials,
     pub cube_materials: Vec<(std::ops::Range<u32>, String)>,
     pub vfx: crate::vfx::Frame,
     /// VFX particle lights (point lights, fixed radius); packed after `scene_lights`.

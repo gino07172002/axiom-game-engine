@@ -30,3 +30,8 @@ fn axiom_toon_style() -> AxiomToonStyle {
         material_surface.alpha.z,
     );
 }
+
+// Cubes have no lightmap.
+fn axiom_lightmap_light(s: SurfaceInput) -> vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}

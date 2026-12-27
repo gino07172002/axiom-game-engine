@@ -66,6 +66,10 @@ pub(crate) fn look(frame: &crate::presentation::RenderFrame) -> u64 {
     for weight in frame.lightmaps.weights.iter() {
         weight.value.to_bits().hash(h);
     }
+    for (index, values) in frame.materials.iter() {
+        index.hash(h);
+        values.hash(h);
+    }
     frame.cube_materials.hash(h);
     frame.instances.len().hash(h);
     for cube in &frame.instances {

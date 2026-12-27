@@ -10,7 +10,7 @@ pub(crate) struct WorldScale {
     pipeline: wgpu::RenderPipeline,
     scale: f32,
     /// The finished world, in the format of the window.
-    target: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    target: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 /// The pixels of the world on a window of `window` pixels.
@@ -115,7 +115,9 @@ impl WorldScale {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: self.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
@@ -133,12 +135,17 @@ impl WorldScale {
                 },
             ],
         });
-        self.target = Some((view, bind));
+        self.target = Some((texture, view, bind));
     }
 
     /// Where the finished world goes instead of the window.
     pub(crate) fn view(&self) -> Option<&wgpu::TextureView> {
-        self.target.as_ref().map(|(view, _)| view)
+        self.target.as_ref().map(|(_, view, _)| view)
+    }
+
+    /// The texture of [`Self::view`].
+    pub(crate) fn texture(&self) -> Option<&wgpu::Texture> {
+        self.target.as_ref().map(|(texture, ..)| texture)
     }
 
     /// Draws the world over the whole of `window`. Returns the draw count.
@@ -148,7 +155,7 @@ impl WorldScale {
         timer: &mut GpuTimer,
         window: &wgpu::TextureView,
     ) -> u32 {
-        let Some((_, bind)) = &self.target else {
+        let Some((.., bind)) = &self.target else {
             return 0;
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

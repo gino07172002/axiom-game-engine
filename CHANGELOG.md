@@ -58,6 +58,10 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - **破壞性**(只影響直接使用這三項的 Rust 程式):`Gameplay::settings`、`Gameplay::slider_value` 與 `content_hud::snapshot` 不再公開;玩家設定因人而異,系統讀了會讓重播結果不同。
 - 修正:編輯器開始試玩、遊戲重新開始時,會用預設值蓋掉玩家存好的設定。headless 執行(`--smoke-frames` 等)不再改寫玩家的設定檔。
 - 效能:影子圖裡,同一個模型、同一組材質與貼花的實體一次畫完,相鄰的部件也合併。`observe` 的 `draw.shadow_calls` 因此變少;`triangles` 不變。
+- **新增**:世界裡最多 256 個反射探針(以前 32 個),同時用離攝影機最近的 8 個,走動時自動換。`observe` 的 `ibl` 多了 `probes` 與 `in_use`(超過 8 個時)。動作 `render.bake_probes` 多了選填的 `probe`,只重拍一個。見 `docs/lighting.zh-TW.md`。
+- **新增**:動作 `render.material_values`:執行中改 `render.shaders` 材質的 `tint` 與參數,存進 checkpoint;外掛可在 `extract` 用 `RenderFrame::set_material_parameter`、`set_material_tint` 改單一幀。見 `docs/shaders.zh-TW.md`。
+- **新增**:自訂材質的 WGSL 函式 `axiom_environment`(探針與天空的反射)、`axiom_lightmap_light`(烘焙光照貼圖)、`axiom_screen_uv` 與 `axiom_scene_behind`(水與玻璃背後的畫面與深度)。這幾個名稱與 `axiom_sky_environment` 不能再當內容自己的函式名。
+- **破壞性**(只影響自己組渲染的程式):`RenderFrame` 多了 `materials`(填 `Default::default()`)與 `probe_bakes`;`MeshRenderer::prepare` 多了 `reads_lightmap`(填 `&|_| false`),`MeshRenderer::layouts` 多回傳一個 layout,移除 `ShaderGpu::bind_for`。
 
 ## 未發行(引擎／玩法解耦 M6)
 
