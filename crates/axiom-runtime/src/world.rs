@@ -503,12 +503,30 @@ impl RuntimeState {
                 .is_some_and(|descriptor| descriptor.capability == capability),
             Diagnostic::error("unknown_action", "/command/action", &id)
         );
-        ensure!(self.queued_call_count < MAX_PLUGIN_CALLS, "call queue full");
-        self.queued_calls.push_back(RuntimeCommand::Call {
+        self.queue(RuntimeCommand::Call {
             capability: capability.to_owned(),
             action: action.to_owned(),
             args,
-        });
+        })
+    }
+    /// Changes a setting of the player (`axiom_core::settings`) at the end of the step or top-level
+    /// command, as the `setting` command does: the host applies and saves it. Settings are not
+    /// simulation state: they are not in checkpoints, and a system cannot read them.
+    pub fn queue_setting(&mut self, key: &str, value: Value) -> Result<()> {
+        // Work queued on a poisoned state would never run.
+        ensure!(
+            !self.poisoned,
+            "a structural batch unwound part way (restore a checkpoint or switch content)"
+        );
+        axiom_core::settings::PlayerSettings::default().set(key, &value)?;
+        self.queue(RuntimeCommand::Setting {
+            key: key.to_owned(),
+            value,
+        })
+    }
+    fn queue(&mut self, command: RuntimeCommand) -> Result<()> {
+        ensure!(self.queued_call_count < MAX_PLUGIN_CALLS, "call queue full");
+        self.queued_calls.push_back(command);
         self.queued_call_count += 1;
         Ok(())
     }
@@ -1595,6 +1613,7 @@ impl RuntimeRegistry {
                     "emit_audio_at": "Emit a cue stamped with a producer event tick at or before the current tick.",
                     "audio_cues": "Iterate the prepared audio cue IDs.",
                     "queue_call": "Queue an enabled capability action for the end of the step or top-level command.",
+                    "queue_setting": "Change a player setting (quality, display, sound) at the end of the step or top-level command.",
                     "set_active_scenes": "Set or clear the explicit scene list; unknown scene IDs return an error.",
                     "set_entity_enabled": "Disable an entity or clear its disable override by ID.",
                     "set_control_suppressed": "Set or clear MOVE (1), TARGETABLE (2), LOOK_AT (4), or GROUND_IK (8) for an entity ID.",

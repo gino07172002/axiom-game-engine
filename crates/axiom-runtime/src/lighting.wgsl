@@ -114,8 +114,8 @@ fn axiom_light_reaches(i:u32,p:vec3<f32>)->bool {
  if g.lights[i].direction_kind.w>1.5 {reach+=g.lights[i].params.z+g.lights[i].params.w;}
  return dot(d,d)<reach*reach && !axiom_light_clipped(i,p);
 }
-// The lights that may reach the point, a bit each. To ask every light instead costs more than all
-// else of a pixel when there are many.
+// The lights that may reach the point, a bit each: to ask each light costs more than all else of a
+// pixel when there are many.
 fn axiom_lights_at(p:vec3<f32>)->u32 {
  let cell=floor((p-g.cells_from.xyz)*g.cells_from.w);let count=g.cells_count.xyz;
  if any(cell<vec3<f32>(0.0))||any(cell>=count) {return 0u;}
@@ -125,10 +125,10 @@ fn axiom_lights_at(p:vec3<f32>)->u32 {
 fn axiom_lighting(p:vec3<f32>,n:vec3<f32>)->vec3<f32> {
  var color=vec3<f32>(0.0);var left=axiom_lights_at(p);while left!=0u {
   let i=firstTrailingBit(left);left&=left-1u;
-  if !axiom_light_reaches(i,p) {continue;}
+  if axiom_light_clipped(i,p) {continue;}
   let light=g.lights[i];let sample=local_light_sample(light,p,n);
-  var visible=1.0;
-  if sample.falloff*sample.ndl*sample.cone>0.0 {visible=axiom_local_shadow(light,p,n);}
+  if sample.falloff*sample.ndl*sample.cone<=0.0 {continue;}
+  let visible=axiom_local_shadow(light,p,n);
   color+=light.color_intensity.rgb*light.color_intensity.w*sample.falloff*sample.ndl*sample.cone*visible;
  }return color;
 }

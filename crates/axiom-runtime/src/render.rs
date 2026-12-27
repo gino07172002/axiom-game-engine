@@ -1583,6 +1583,7 @@ impl Renderer {
             let size = [self.config.width, self.config.height];
             self.meshes
                 .cull(|| crate::probe_reach::MainPasses::of(snapshot, views, size, &lighting));
+            self.meshes.sort_casters(&self.device, &self.queue);
             self.meshes.sort_near_first(views.iter().map(|v| v.eye));
             if strict {
                 if let Some((reason, entity, layer)) = self.meshes.lightmap_unready() {

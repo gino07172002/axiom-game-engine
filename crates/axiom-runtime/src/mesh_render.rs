@@ -29,6 +29,17 @@ pub(crate) fn mesh_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
+/// The transform of each instance in the shadow pass (`vs_mesh_shadow`).
+fn transform_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 4] =
+        wgpu::vertex_attr_array![5=>Float32x4,6=>Float32x4,7=>Float32x4,8=>Float32x4];
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<glam::Mat4>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &ATTRIBUTES,
+    }
+}
+
 /// The lit triangle pipelines (blend x double-sided) and the outline hull for colour `format`
 /// (the surface format, or `hdr::HDR_FORMAT` while HDR is on).
 pub(crate) fn color_pipelines(
@@ -209,6 +220,15 @@ fn draw_buffer(device: &wgpu::Device, draws: usize) -> wgpu::Buffer {
         mapped_at_creation: false,
     })
 }
+const FIRST_TRANSFORMS: usize = 1024;
+fn transform_buffer(device: &wgpu::Device, count: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("shadow caster transforms"),
+        size: (count * std::mem::size_of::<glam::Mat4>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
 struct Material {
     name: Option<String>,
     bind: wgpu::BindGroup,
@@ -258,6 +278,11 @@ pub struct MeshRenderer {
     meshes: BTreeMap<String, Mesh>,
     textures: MeshTextures,
     active: Vec<ActiveMesh>,
+    /// The meshes that cast shadows, those with one geometry together: first the `casting` that
+    /// the shadow maps of the frame need. `transforms`: of each, by instance.
+    casters: Vec<Caster>,
+    casting: usize,
+    transforms: wgpu::Buffer,
     /// The distance and index of the meshes in view, nearest first: `shown` of them per camera.
     near_first: Vec<(f32, u32)>,
     shown: usize,
@@ -794,8 +819,17 @@ fn lightmap_bind(
         ],
     })
 }
+/// Sorts by what draws together ([`MeshRenderer::sort_casters`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Caster {
+    only_probes: bool,
+    geometry: usize,
+    active: u32,
+}
 struct ActiveMesh {
     key: String,
+    /// The address of its vertices: meshes that share them have the same.
+    geometry: usize,
     first: usize,
     material: Option<String>,
     material_slots: Option<std::sync::Arc<axiom_core::MaterialSlots>>,
@@ -819,6 +853,14 @@ struct ActiveMesh {
 }
 
 impl ActiveMesh {
+    /// The same parts of the same buffers cast a shadow.
+    fn casts_like(&self, other: &Self) -> bool {
+        self.geometry == other.geometry
+            && self.key == other.key
+            && self.hidden == other.hidden
+            && self.material == other.material
+            && self.material_slots == other.material_slots
+    }
     /// Where the uniforms of the shown part `i` are.
     fn slot(&self, i: usize) -> u32 {
         let hidden = axiom_animation::parts_set_before(&self.hidden, i);
@@ -858,17 +900,17 @@ fn part_bounds(
         .reduce(|(low, high), (p, _)| (low.min(p), high.max(p)))
         .unwrap_or_default()
 }
-/// The index ranges of `parts` with those that follow each other as one, under the first of them.
+/// The index ranges of `parts` with those that follow each other as one.
 fn joined(
-    parts: impl Iterator<Item = (usize, std::ops::Range<u32>)>,
-) -> impl Iterator<Item = (usize, std::ops::Range<u32>)> {
-    let mut parts = parts.filter(|(_, range)| !range.is_empty()).peekable();
+    parts: impl Iterator<Item = std::ops::Range<u32>>,
+) -> impl Iterator<Item = std::ops::Range<u32>> {
+    let mut parts = parts.filter(|range| !range.is_empty()).peekable();
     std::iter::from_fn(move || {
-        let (first, mut range) = parts.next()?;
-        while let Some((_, next)) = parts.next_if(|(_, next)| next.start == range.end) {
+        let mut range = parts.next()?;
+        while let Some(next) = parts.next_if(|next| next.start == range.end) {
             range.end = next.end;
         }
-        Some((first, range))
+        Some(range)
     })
 }
 /// From `eye` to the world box around `bounds` in `model` space; 0 inside it.
@@ -1095,7 +1137,7 @@ impl MeshRenderer {
         let (pipelines, outline_pipeline) = color_pipelines(device, &layout, &shader, format);
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("triangle shadow"),
-            bind_group_layouts: &[&shadow_camera_layout, &material_layout],
+            bind_group_layouts: &[&shadow_camera_layout],
             push_constant_ranges: &[],
         });
         // Same depth bias as the cube shadow pipeline; no culling so open / double-sided
@@ -1107,7 +1149,7 @@ impl MeshRenderer {
                 module: &shader,
                 entry_point: Some("vs_mesh_shadow"),
                 compilation_options: Default::default(),
-                buffers: &[mesh_vertex_layout()],
+                buffers: &[mesh_vertex_layout(), transform_layout()],
             },
             fragment: None,
             primitive: Default::default(),
@@ -1135,6 +1177,7 @@ impl MeshRenderer {
             ..Default::default()
         });
         let draws = draw_buffer(device, FIRST_DRAWS);
+        let transforms = transform_buffer(device, FIRST_TRANSFORMS);
         Self {
             camera,
             camera_layout,
@@ -1155,6 +1198,9 @@ impl MeshRenderer {
             meshes: BTreeMap::new(),
             textures: MeshTextures::new(device, queue),
             active: vec![],
+            casters: vec![],
+            casting: 0,
+            transforms,
             near_first: vec![],
             shown: 0,
             lightmaps,
@@ -1693,6 +1739,7 @@ impl MeshRenderer {
                 .count(unused, &frame.id, frame.lightmap.as_ref());
             active.push(ActiveMesh {
                 key,
+                geometry: Arc::as_ptr(&frame.vertices) as usize,
                 first,
                 material: frame.material.clone(),
                 material_slots: frame.material_slots.clone(),
@@ -1735,6 +1782,32 @@ impl MeshRenderer {
             if let Some(bounds) = active.pass_bounds {
                 active.in_view = passes.show(bounds);
                 active.in_shadow_map = passes.shadow(bounds);
+            }
+        }
+    }
+    /// Sorts the meshes for [`Self::draw_shadow`], after [`Self::cull`]: those that share their
+    /// geometry follow each other.
+    pub(crate) fn sort_casters(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.casters.clear();
+        let casters = self.active.iter().zip(0..).filter(|(a, _)| a.cast_shadow);
+        self.casters.extend(casters.map(|(a, active)| Caster {
+            only_probes: !a.in_shadow_map,
+            geometry: a.geometry,
+            active,
+        }));
+        self.casters.sort_unstable();
+        self.casting = self.casters.partition_point(|c| !c.only_probes);
+        let needed = self.casters.len() * std::mem::size_of::<glam::Mat4>();
+        let Some(size) = std::num::NonZeroU64::new(needed as u64) else {
+            return;
+        };
+        if size.get() > self.transforms.size() {
+            self.transforms = transform_buffer(device, self.casters.len().next_power_of_two());
+        }
+        if let Some(mut to) = queue.write_buffer_with(&self.transforms, 0, size) {
+            for (to, caster) in to.as_chunks_mut::<64>().0.iter_mut().zip(&self.casters) {
+                let model = self.active[caster.active as usize].model.to_cols_array();
+                to.copy_from_slice(bytemuck::bytes_of(&model));
             }
         }
     }
@@ -1909,15 +1982,22 @@ impl MeshRenderer {
         probe: bool,
     ) -> (u32, u64) {
         let (mut calls, mut triangles) = (0, 0);
-        if self.active.is_empty() {
+        let shown = if probe {
+            self.casters.len()
+        } else {
+            self.casting
+        };
+        if shown == 0 {
             return (calls, triangles);
         }
         pass.set_pipeline(&self.shadow_pipeline);
         pass.set_bind_group(0, &self.shadow_camera, &[camera_offset]);
-        for active in &self.active {
-            if !active.cast_shadow || !(probe || active.in_shadow_map) {
-                continue;
-            }
+        pass.set_vertex_buffer(1, self.transforms.slice(..));
+        let active = |c: &Caster| &self.active[c.active as usize];
+        let mut instances = 0..0;
+        for alike in self.casters[..shown].chunk_by(|a, b| active(a).casts_like(active(b))) {
+            instances = instances.end..instances.end + alike.len() as u32;
+            let active = active(&alike[0]);
             let mesh = &self.meshes[&active.key];
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -1928,11 +2008,10 @@ impl MeshRenderer {
                     .map(|s| s.alpha);
                 casts_shadow(surface, m.alpha) && !axiom_animation::part_set(&active.hidden, *i)
             });
-            // The pass reads nothing of a part but the transform, which all of them share.
-            for (i, range) in joined(casts.map(|(i, m)| (i, m.range.clone()))) {
-                pass.set_bind_group(1, &mesh.materials[i].bind, &[active.slot(i)]);
-                triangles += range.len() as u64 / 3;
-                pass.draw_indexed(range, 0, 0..1);
+            // The pass reads nothing of the materials.
+            for range in joined(casts.map(|(_, m)| m.range.clone())) {
+                triangles += range.len() as u64 / 3 * alike.len() as u64;
+                pass.draw_indexed(range, 0, instances.clone());
                 calls += 1;
             }
         }
@@ -2692,20 +2771,12 @@ mod tests {
 
     #[test]
     fn parts_that_follow_each_other_are_one_draw() {
-        let join = |parts: &[(usize, std::ops::Range<u32>)]| -> Vec<_> {
-            joined(parts.iter().cloned()).collect()
-        };
-        assert_eq!(
-            join(&[(0, 0..6), (1, 6..9), (2, 9..9), (3, 9..12)]),
-            [(0, 0..12)]
-        );
-        // Part 1 casts none: a gap.
-        assert_eq!(
-            join(&[(0, 0..6), (2, 9..12), (3, 12..15)]),
-            [(0, 0..6), (2, 9..15)]
-        );
-        assert_eq!(join(&[(1, 6..9), (0, 0..6)]), [(1, 6..9), (0, 0..6)]);
-        assert_eq!(join(&[(0, 0..0)]), []);
+        let join =
+            |parts: &[std::ops::Range<u32>]| -> Vec<_> { joined(parts.iter().cloned()).collect() };
+        assert_eq!(join(&[0..6, 6..9, 9..9, 9..12, 20..26]), [0..12, 20..26]);
+        assert_eq!(join(&[0..6, 9..12, 12..15]), [0..6, 9..15]);
+        assert_eq!(join(&[6..9, 0..6]), [6..9, 0..6]);
+        assert_eq!(join(&[0..0, 3..3]), []);
     }
 
     #[test]

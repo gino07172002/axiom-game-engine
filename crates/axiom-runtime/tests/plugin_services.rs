@@ -313,6 +313,39 @@ fn queue_call_rejects_unknown_or_disabled_capabilities_and_unknown_actions() {
     assert_eq!(r.observation().metrics["queued_calls"]["run"], 0);
 }
 
+/// A plugin changes the player's settings, checked as the `setting` command does, and nothing of
+/// the simulation.
+#[test]
+fn queue_setting_changes_the_players_settings_at_the_end_of_the_step() {
+    let set = |r: &mut WorldRuntime, key: &'static str, value: Value| {
+        r.edit_state((key, value), |s, (key, value)| s.queue_setting(key, value))
+    };
+    let (mut r, mut other) = (lab(), lab());
+    for (key, value) in [
+        ("quality.missing", json!(1)),
+        ("quality.ssao", json!("ultra")),
+        ("display.render_scale", json!(0.1)),
+        ("display.vsync", Value::Null),
+    ] {
+        assert!(set(&mut r, key, value).is_err(), "{key}");
+    }
+    let (before, rev) = (*r.player_settings().0, r.player_settings().1);
+    set(&mut r, "quality.ssao", json!("low")).unwrap();
+    set(&mut r, "display.render_scale", json!(0.75)).unwrap();
+    assert_eq!(*r.player_settings().0, before);
+    set(&mut other, "quality.ssao", json!("off")).unwrap();
+    set(&mut other, "display.render_scale", json!(0.5)).unwrap();
+    r.step(&ActionMap::default());
+    other.step(&ActionMap::default());
+    let (settings, changed) = r.player_settings();
+    assert_eq!(settings.get("quality.ssao").unwrap(), "low");
+    assert_eq!(settings.render_scale, 0.75);
+    assert_eq!(changed, rev + 2);
+    assert_eq!(r.observation().metrics["queued_calls"]["run"], 2);
+    let hash = axiom_runtime::scenario::state_hash;
+    assert_eq!(hash(&r).unwrap(), hash(&other).unwrap());
+}
+
 #[test]
 fn queue_call_rejects_the_sixty_fifth_request_and_recovers_after_the_step() {
     let mut r = lab();
@@ -681,6 +714,7 @@ fn discover_lists_the_plugin_services() {
         "emit_audio_at",
         "audio_cues",
         "queue_call",
+        "queue_setting",
         "set_active_scenes",
         "set_entity_enabled",
         "set_control_suppressed",

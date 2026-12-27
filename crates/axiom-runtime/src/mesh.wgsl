@@ -24,8 +24,9 @@ struct Out { @builtin(position) clip:vec4<f32>, @location(0) normal:vec3<f32>, @
  o.tangent=vec4<f32>((d.model*vec4<f32>(tangent.xyz,0.)).xyz,tangent.w);o.uv1=uv1;return o;
 }
 // Sun depth pass (authored lighting only): meshes cast into the same map as cubes.
-@vertex fn vs_mesh_shadow(@location(0) position:vec3<f32>)->@builtin(position) vec4<f32>{
- return g.light_vp*d.model*vec4<f32>(position,1.0);
+// The transform is of the instance: all entities with one mesh are one draw.
+@vertex fn vs_mesh_shadow(@location(0) position:vec3<f32>,@location(5) x:vec4<f32>,@location(6) y:vec4<f32>,@location(7) z:vec4<f32>,@location(8) w:vec4<f32>)->@builtin(position) vec4<f32>{
+ return g.light_vp*mat4x4<f32>(x,y,z,w)*vec4<f32>(position,1.0);
 }
 // render.outline inverted hull: front faces culled, pushed out along the world normal. Pixel
 // widths become meters at the vertex's depth (a pixel spans 2*w/(height*P11) world units; P11 is

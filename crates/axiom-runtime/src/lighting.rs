@@ -496,11 +496,15 @@ impl LightCells {
     }
 }
 
-/// Where a local light may shine, as `axiom_light_reaches` in lighting.wgsl has it, with some
-/// room for rounding.
+/// Where a local light may shine, with some room for rounding: what `local_light_sample` in
+/// lighting.wgsl is not 0 for, inside `render.light.clip`.
 struct LightReach {
     at: Vec3,
-    reach: f32,
+    range: f32,
+    slack: f32,
+    /// An area light shines from its rectangle (the axes across, with half the size along each)
+    /// to the side of the last axis.
+    area: Option<([(Vec3, f32); 2], Vec3)>,
     /// `render.light.clip`: the middle, and the axes with half the size along each.
     clip: Option<(Vec3, [(Vec3, f32); 3])>,
     low: Vec3,
@@ -511,15 +515,25 @@ impl LightReach {
     fn of(light: &GpuLocalLight) -> Self {
         let xyz = |v: [f32; 4]| Vec3::new(v[0], v[1], v[2]);
         let at = xyz(light.position_range);
-        let mut reach = light.position_range[3];
-        if light.direction_kind[3] > KIND_SPOT + 0.5 {
-            reach += light.params[2] + light.params[3];
-        }
-        let slack = 1e-3 + 1e-5 * (at.abs().max_element() + reach);
-        reach += slack;
-        let (mut low, mut high) = (at - reach, at + reach);
+        let range = light.position_range[3];
+        let slack = 1e-3 + 1e-5 * (at.abs().max_element() + range);
+        let range = range + slack;
+        let (x, z) = (xyz(light.axis), xyz(light.direction_kind));
+        let (mut low, mut high) = (at - range, at + range);
+        let area = (light.direction_kind[3] > KIND_SPOT + 0.5).then(|| {
+            let [_, _, half, mut up] = light.params;
+            if light.direction_kind[3] > KIND_RECT + 0.5 {
+                up = half;
+            }
+            let across = [(x, half + slack), (x.cross(z), up + slack)];
+            let size: Vec3 = across.iter().map(|(axis, half)| axis.abs() * *half).sum();
+            // Of a half sphere: how far it goes along an axis of the world that it turns from.
+            let edge = (Vec3::ONE - z * z).max(Vec3::ZERO).map(f32::sqrt) * range + slack;
+            low = at - size - Vec3::select(z.cmple(Vec3::ZERO), Vec3::splat(range), edge);
+            high = at + size + Vec3::select(z.cmpge(Vec3::ZERO), Vec3::splat(range), edge);
+            (across, z)
+        });
         let clip = (light.clip_half[3] > 0.5).then(|| {
-            let (x, z) = (xyz(light.axis), xyz(light.direction_kind));
             let half = xyz(light.clip_half) + slack;
             let axes = [(x, half.x), (x.cross(z), half.y), (z, half.z)];
             (xyz(light.clip_middle), axes)
@@ -531,7 +545,9 @@ impl LightReach {
         }
         Self {
             at,
-            reach,
+            range,
+            slack,
+            area,
             clip,
             low,
             high: high.max(low),
@@ -540,8 +556,21 @@ impl LightReach {
 
     /// Into the box around `middle`, `half` to each side: rather once too often than missed.
     fn enters(&self, middle: Vec3, half: Vec3) -> bool {
-        let gap = ((self.at - middle).abs() - half).max(Vec3::ZERO);
-        gap.length_squared() <= self.reach * self.reach
+        let from = middle - self.at;
+        let gap = match self.area {
+            None => (from.abs() - half).max(Vec3::ZERO),
+            Some(([x, y], z)) => {
+                let across = |(axis, size): (Vec3, f32)| {
+                    (from.dot(axis).abs() - size - half.dot(axis.abs())).max(0.0)
+                };
+                let (ahead, deep) = (from.dot(z), half.dot(z.abs()));
+                if ahead + deep < -self.slack {
+                    return false;
+                }
+                Vec3::new(across(x), across(y), (ahead - deep).max(0.0))
+            }
+        };
+        gap.length_squared() <= self.range * self.range
             && self.clip.is_none_or(|(clip, axes)| {
                 axes.iter().all(|(axis, size)| {
                     (middle - clip).dot(*axis).abs() <= size + half.dot(axis.abs())
@@ -1694,7 +1723,7 @@ struct Point { p: vec4<f32>, n: vec4<f32> }
         assert_eq!(shade(13.0, false), [1.0, 1.0, 1.0, 1.0, 0.0]);
     }
 
-    /// At any point the cell has at least the lights that `axiom_light_reaches` finds there, and
+    /// At any point the cell has at least the lights that `local_light_sample` is not 0 for, and
     /// not simply all.
     #[test]
     fn a_cell_has_the_lights_that_reach_its_points() {
@@ -1732,16 +1761,24 @@ struct Point { p: vec4<f32>, n: vec4<f32> }
                 let p = xyz(near.position_range) + vec(near.position_range[3] * 1.2);
                 let mut reached = 0u32;
                 for (i, light) in lights.iter().enumerate() {
-                    let mut reach = light.position_range[3];
-                    if light.direction_kind[3] > 1.5 {
-                        reach += light.params[2] + light.params[3];
-                    }
-                    let d = p - xyz(light.clip_middle);
                     let (x, z) = (xyz(light.axis), xyz(light.direction_kind));
-                    let across = Vec3::new(d.dot(x), d.dot(x.cross(z)), d.dot(z)).abs();
-                    let clipped =
-                        light.clip_half[3] > 0.5 && across.cmpgt(xyz(light.clip_half)).any();
-                    if p.distance_squared(xyz(light.position_range)) < reach * reach && !clipped {
+                    let within = |d: Vec3| Vec3::new(d.dot(x), d.dot(x.cross(z)), d.dot(z));
+                    let clipped = light.clip_half[3] > 0.5
+                        && within(p - xyz(light.clip_middle))
+                            .abs()
+                            .cmpgt(xyz(light.clip_half))
+                            .any();
+                    let mut from = within(p - xyz(light.position_range));
+                    let [_, _, a, b] = light.params;
+                    let kind = light.direction_kind[3];
+                    if kind == KIND_RECT {
+                        from -= from.clamp(Vec3::new(-a, -b, 0.0), Vec3::new(a, b, 0.0));
+                    } else if kind == KIND_DISK {
+                        let planar = from.with_z(0.0);
+                        from -= planar * (a / planar.length().max(1e-5)).min(1.0);
+                    }
+                    let behind = kind > 1.5 && from.z <= 0.0;
+                    if from.length() < light.position_range[3] && !behind && !clipped {
                         reached |= 1 << i;
                     }
                 }
