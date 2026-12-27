@@ -13,10 +13,10 @@ use serde_json::{json, Value};
 pub const MAX_DIRECTIONAL_LIGHTS: usize = 4;
 pub const MAX_LOCAL_LIGHTS: usize = 32;
 /// Authored local lights allowed per active scene (+ unscoped lights); runtime frustum-culls
-/// and priority-sorts into the GPU slots and surfaces `lights.dropped`.
-pub const MAX_AUTHORED_LOCAL_LIGHTS: usize = 128;
+/// and priority-sorts into the GPU slots and surfaces `lights.dropped`. Lamps that are off count.
+pub const MAX_AUTHORED_LOCAL_LIGHTS: usize = 512;
 /// Total authored local lights allowed across all scenes (active + inactive) in a world.
-pub const MAX_WORLD_LOCAL_LIGHTS: usize = 256;
+pub const MAX_WORLD_LOCAL_LIGHTS: usize = 1024;
 /// Spot / point lights with `shadows: true` per world (each spot = one depth pass, each point
 /// = six cube-face passes).
 pub const MAX_SPOT_SHADOWS: usize = 2;
@@ -241,7 +241,7 @@ pub fn light_schema() -> Value {
         "clip": "optional, point/spot/area only: {half: [x,y,z], offset?: [x,y,z]} meters along the entity's local axes, a box outside of which the light has no effect, so that it does not shine through the walls of its room. Let it reach a few cm into the walls",
         "shadows": format!("bool, default false. Directional: the first enabled directional light casts the shadow map, others are unshadowed. Spot: one {SPOT_SHADOW_RESOLUTION}^2 perspective map (outer_degrees <= {MAX_SHADOW_SPOT_DEGREES}). Point: cube map, six {POINT_SHADOW_RESOLUTION}^2 faces. Area shadows are not supported (rejected)"),
         "enabled": "bool, default true",
-        "budget": format!("per world: {MAX_DIRECTIONAL_LIGHTS} directional, {MAX_LOCAL_LIGHTS} point/spot/area; GPU array 32 local lights shared with VFX lights (authored first, then VFX in emitter order); shadows: true on at most {MAX_SPOT_SHADOWS} spot and {MAX_POINT_SHADOWS} point lights")
+        "budget": format!("{MAX_DIRECTIONAL_LIGHTS} directional and {MAX_AUTHORED_LOCAL_LIGHTS} point/spot/area in the active scenes, also those that are off; {MAX_WORLD_LOCAL_LIGHTS} point/spot/area in all scenes. Each frame draws up to {MAX_LOCAL_LIGHTS} of those in view, VFX lights included: shadow casters first, then the strongest at the camera; shadows: true on at most {MAX_SPOT_SHADOWS} spot and {MAX_POINT_SHADOWS} point lights")
     })
 }
 
@@ -1495,8 +1495,8 @@ pub fn validate_budget(lights: impl Iterator<Item = (LightKind, bool)>) -> Resul
 /// - Lights not belonging to any scene ("unscoped") are always active.
 /// - Directional lights (<= 4) and shadow casters (<= 2 spot, <= 1 point) are checked against
 ///   (unscoped + initially active scenes) AND (unscoped + each individual scene).
-/// - Authored local lights are bounded to `MAX_AUTHORED_LOCAL_LIGHTS` (128) per active set and
-///   `MAX_WORLD_LOCAL_LIGHTS` (256) total across all scenes, while runtime frustum-culls and
+/// - Authored local lights are bounded to `MAX_AUTHORED_LOCAL_LIGHTS` (512) per active set and
+///   `MAX_WORLD_LOCAL_LIGHTS` (1024) total across all scenes, while runtime frustum-culls and
 ///   distance-sorts into the 32 GPU slots and surfaces `lights.dropped`.
 pub fn validate_scene_budgets(
     lights: &[(usize, LightKind, bool)],
@@ -1846,6 +1846,22 @@ mod tests {
                 serde_json::from_value(bad.clone()).map_err(Into::into);
             assert!(parsed.and_then(|s| s.validate()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_building_full_of_lamps_that_are_off_loads() {
+        use std::collections::BTreeSet;
+        let lamps = |n: usize| -> Vec<_> { (0..n).map(|i| (i, LightKind::Point, false)).collect() };
+        validate_scene_budgets(&lamps(300), &[]).unwrap();
+        validate_scene_budgets(&lamps(512), &[]).unwrap();
+        let e = validate_scene_budgets(&lamps(513), &[]).unwrap_err();
+        assert!(e.to_string().contains("513 > 512"), "{e}");
+        // Two floors, one at a time.
+        let floor = |from: usize, to: usize| (from..to).collect::<BTreeSet<_>>();
+        let floors = |n: usize| [("a", true, floor(0, 512)), ("b", false, floor(512, n))];
+        validate_scene_budgets(&lamps(1024), &floors(1024)).unwrap();
+        let e = validate_scene_budgets(&lamps(1025), &floors(1025)).unwrap_err();
+        assert!(e.to_string().contains("1025 > 1024"), "{e}");
     }
 
     #[test]

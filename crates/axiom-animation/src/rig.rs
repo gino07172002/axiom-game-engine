@@ -55,22 +55,31 @@ impl Default for SpringChain {
     }
 }
 
-/// A sphere (no `tail`) or capsule (`offset`..`tail`) in the bone's local space.
+/// A sphere (no `tail`), a capsule (`offset`..`tail`) or everything behind a plane (`normal`,
+/// through `offset`), in the space of a bone. Of another entity when `entity` names one: its
+/// bone, or without `bone` the entity itself, where it was at the end of the previous step.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct SpringCollider {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
     pub bone: String,
     pub offset: Vec3,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tail: Option<Vec3>,
+    /// A plane that faces this way. It has no radius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normal: Option<Vec3>,
     pub radius: f32,
 }
 impl Default for SpringCollider {
     fn default() -> Self {
         Self {
+            entity: None,
             bone: String::new(),
             offset: Vec3::ZERO,
             tail: None,
+            normal: None,
             radius: 0.05,
         }
     }
@@ -215,7 +224,18 @@ impl SpringSet {
         }
         for (id, c) in &self.colliders {
             axiom_core::valid_id(id)?;
-            ensure!(!c.bone.is_empty(), "spring collider {id}: bone required");
+            ensure!(
+                !c.bone.is_empty() || c.entity.is_some(),
+                "spring collider {id}: bone required"
+            );
+            if let Some(entity) = &c.entity {
+                axiom_core::valid_id(entity)?;
+            }
+            ensure!(
+                c.normal
+                    .is_none_or(|n| n.is_finite() && n.length() > 1e-3 && c.tail.is_none()),
+                "spring collider {id}: a plane needs a normal other than zero and has no tail"
+            );
             ensure!(
                 c.offset.is_finite()
                     && c.tail.is_none_or(|t| t.is_finite())
@@ -226,18 +246,38 @@ impl SpringSet {
         Ok(())
     }
 
+    /// The colliders of other entities, in the order [`CompiledSpring::apply_with_claims`]
+    /// takes their places in.
+    pub fn others(&self) -> impl Iterator<Item = (&str, ik::Socket)> {
+        self.colliders.iter().filter_map(|(id, c)| {
+            let socket = ik::Socket {
+                entity: c.entity.clone()?,
+                bone: (!c.bone.is_empty()).then(|| c.bone.clone()),
+                offset: Vec3::ZERO,
+            };
+            Some((id.as_str(), socket))
+        })
+    }
+
     pub fn compile(&self, s: &CompiledSkeleton) -> Result<CompiledSpring> {
         self.validate()?;
         let mut colliders = vec![];
         let mut collider_index = BTreeMap::new();
+        let mut others = 0;
         for (id, c) in &self.colliders {
             collider_index.insert(id.as_str(), colliders.len());
+            let frame = if c.entity.is_some() {
+                others += 1;
+                Frame::Other(others - 1)
+            } else {
+                let bone = s.bone(&c.bone);
+                Frame::Bone(bone.with_context(|| format!("spring collider {id}"))?)
+            };
             colliders.push(CCollider {
-                bone: s
-                    .bone(&c.bone)
-                    .with_context(|| format!("spring collider {id}"))?,
+                frame,
                 offset: c.offset,
                 tail: c.tail,
+                normal: c.normal,
                 radius: c.radius,
             });
         }
@@ -361,11 +401,75 @@ struct CChain {
     radius: f32,
     colliders: Vec<usize>,
 }
+/// The space a collider is in.
+enum Frame {
+    Bone(usize),
+    /// The n-th collider of another entity.
+    Other(usize),
+}
 struct CCollider {
-    bone: usize,
+    frame: Frame,
     offset: Vec3,
     tail: Option<Vec3>,
+    normal: Option<Vec3>,
     radius: f32,
+}
+
+/// A collider in the world.
+#[derive(Clone, Copy, Debug)]
+pub enum Shape {
+    Capsule(Vec3, Vec3, f32),
+    /// A point on it and the way it faces.
+    Plane(Vec3, Vec3),
+    /// Its entity is not there.
+    None,
+}
+
+impl CCollider {
+    /// `others`: the world matrices of the colliders of other entities, in their order.
+    fn shape(&self, model: Mat4, globals: &[Mat4], others: &[Option<Mat4>]) -> Shape {
+        let g = match self.frame {
+            Frame::Bone(bone) => model * globals[bone],
+            Frame::Other(i) => match others.get(i).copied().flatten() {
+                Some(g) => g,
+                None => return Shape::None,
+            },
+        };
+        let a = g.transform_point3(self.offset);
+        if let Some(normal) = self.normal {
+            // Stays square to the surface under an uneven scale.
+            let facing = g.inverse().transpose().transform_vector3(normal);
+            return match facing.try_normalize() {
+                Some(facing) if a.is_finite() => Shape::Plane(a, facing),
+                _ => Shape::None,
+            };
+        }
+        let b = self.tail.map_or(a, |t| g.transform_point3(t));
+        // World radius follows the bone's largest scale axis.
+        let scale = g.to_scale_rotation_translation().0.abs().max_element();
+        Shape::Capsule(a, b, self.radius * scale)
+    }
+}
+
+impl Shape {
+    /// Where a ball of `radius` at `p` has to go to be outside; `aside` when that has no
+    /// direction. `None`: it is outside.
+    fn push(self, p: Vec3, radius: f32, aside: Vec3) -> Option<Vec3> {
+        match self {
+            Shape::Capsule(a, b, r) => {
+                let c = closest(a, b, p);
+                let d = p - c;
+                let min = r + radius;
+                let dist = d.length();
+                (dist < min).then(|| c + if dist > 1e-6 { d / dist } else { aside } * min)
+            }
+            Shape::Plane(at, facing) => {
+                let above = (p - at).dot(facing);
+                (above < radius).then(|| p + facing * (radius - above))
+            }
+            Shape::None => None,
+        }
+    }
 }
 
 pub struct CompiledSpring {
@@ -389,7 +493,7 @@ pub struct SpringState {
 #[derive(Clone, Debug, Default)]
 pub struct RigScratch {
     globals: Vec<Mat4>,
-    shapes: Vec<(Vec3, Vec3, f32)>,
+    shapes: Vec<Shape>,
 }
 
 /// Closest point to `p` on segment `a`..`b`.
@@ -424,9 +528,10 @@ impl CompiledSpring {
         out: &mut SpringState,
         scratch: &mut RigScratch,
     ) -> Result<()> {
-        self.apply_with_claims(s, pose, model, dt, input, out, scratch, |_| false)
+        self.apply_with_claims(s, pose, model, &[], dt, input, out, scratch, |_| false)
     }
 
+    /// `others` places the colliders of other entities ([`SpringSet::others`]).
     /// A chain intersecting a claimed bone yields for this evaluation. Its state
     /// follows the input pose so that it can resume without a stale spring impulse.
     #[allow(clippy::too_many_arguments)]
@@ -435,6 +540,7 @@ impl CompiledSpring {
         s: &CompiledSkeleton,
         pose: &mut Pose,
         model: Mat4,
+        others: &[Option<Mat4>],
         dt: f32,
         input: &SpringState,
         out: &mut SpringState,
@@ -446,12 +552,7 @@ impl CompiledSpring {
         let globals = &mut scratch.globals;
         scratch.shapes.clear();
         for c in &self.colliders {
-            let g = model * globals[c.bone];
-            let a = g.transform_point3(c.offset);
-            let b = c.tail.map_or(a, |t| g.transform_point3(t));
-            // World radius follows the bone's largest scale axis.
-            let scale = g.to_scale_rotation_translation().0.abs().max_element();
-            scratch.shapes.push((a, b, c.radius * scale));
+            scratch.shapes.push(c.shape(model, globals, others));
         }
         let fresh = !input.ready || input.current.len() != self.segments;
         out.current.clone_from(&input.current);
@@ -494,13 +595,8 @@ impl CompiledSpring {
                         current + velocity + rest * (chain.stiffness * dt) + chain.gravity * dt;
                     next = head + (next - head).try_normalize().unwrap_or(rest) * len;
                     for &i in &chain.colliders {
-                        let (a, b, r) = scratch.shapes[i];
-                        let p = closest(a, b, next);
-                        let d = next - p;
-                        let min = r + chain.radius;
-                        let dist = d.length();
-                        if dist < min {
-                            next = p + if dist > 1e-6 { d / dist } else { rest } * min;
+                        if let Some(out) = scratch.shapes[i].push(next, chain.radius, rest) {
+                            next = out;
                             next = head + (next - head).try_normalize().unwrap_or(rest) * len;
                         }
                     }
@@ -525,14 +621,15 @@ impl CompiledSpring {
     }
 
     /// World-space joints (head of every chain bone) and collider shapes of the last
-    /// application, for debug drawing: `joint(position)`, `collider(a, b, radius)`.
+    /// application, for debug drawing.
     pub fn debug_shapes(
         &self,
         s: &CompiledSkeleton,
         pose: &Pose,
         model: Mat4,
+        others: &[Option<Mat4>],
         mut joint: impl FnMut(Vec3),
-        mut collider: impl FnMut(Vec3, Vec3, f32),
+        mut collider: impl FnMut(Shape),
     ) {
         let Ok(globals) = s.globals(pose) else {
             return;
@@ -543,9 +640,7 @@ impl CompiledSpring {
             }
         }
         for c in &self.colliders {
-            let g = model * globals[c.bone];
-            let a = g.transform_point3(c.offset);
-            collider(a, c.tail.map_or(a, |t| g.transform_point3(t)), c.radius);
+            collider(c.shape(model, &globals, others));
         }
     }
 }
@@ -806,7 +901,7 @@ pub fn register(r: &mut axiom_core::Registry) {
         "animation",
         serde_json::json!({
             "chains": format!("stable ID -> {{root:bone, tip?:bone (default: follow the only child), stiffness:0..64 /s (1), drag:0..1 (0.4), gravity:[x,y,z] world m/s per step (VRM-style, [0,-0.5,0]), radius:m (0.02), colliders?:[collider ID] (default all), enabled}}; at most {MAX_SPRING_CHAINS} chains, {MAX_SPRING_JOINTS} bones per chain, {MAX_SPRING_SEGMENTS} segments per entity"),
-            "colliders": format!("stable ID -> {{bone, offset:[x,y,z] bone-local m, tail?:[x,y,z] (capsule end), radius:m}}; at most {MAX_SPRING_COLLIDERS}"),
+            "colliders": format!("stable ID -> {{bone, offset:[x,y,z] bone-local m, tail?:[x,y,z] (capsule end), normal?:[x,y,z] (a plane through offset that faces this way instead; no radius), radius:m, entity?: the bone is of this other entity, or without bone the entity itself (one fixed step lag)}}; at most {MAX_SPRING_COLLIDERS}"),
             "reset_distance": "meters 0.05..100, default 1: a point farther than this from its animated place snaps back (teleports)",
             "debug": "bool: draw joints and colliders in the scene view",
             "order": "after IK, grounding and look-at; chains that would move a planted endpoint yield, as do chains sharing a bone claimed by IK on a grounded rig or by aim-only IK",
@@ -847,6 +942,22 @@ pub fn register(r: &mut axiom_core::Registry) {
                     ensure!(
                         components.contains_key("animation.player"),
                         "{id} on {} requires an animation.player",
+                        e.id
+                    );
+                }
+            }
+            if let Some(spring) = components.get(SPRING) {
+                let spring: SpringSet = serde_json::from_value(spring.clone())?;
+                for (id, c) in &spring.colliders {
+                    let Some(entity) = &c.entity else { continue };
+                    ensure!(
+                        entity != &e.id,
+                        "{SPRING} collider {id} on {}: leave entity out for a bone of its own",
+                        e.id
+                    );
+                    ensure!(
+                        w.entities.iter().any(|x| &x.id == entity),
+                        "{SPRING} collider {id} on {}: entity {entity} does not exist",
                         e.id
                     );
                 }

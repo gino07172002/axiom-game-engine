@@ -56,6 +56,7 @@ pub struct IkResult {
     pub residual: f32,
     pub applied_weight: f32,
 }
+#[derive(Clone)]
 pub struct CompiledIk {
     pub source: TwoBoneIk,
     root: usize,

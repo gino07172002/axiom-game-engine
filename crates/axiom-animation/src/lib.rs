@@ -1,4 +1,5 @@
 //! Bounded skeletal assets, poses and constraints. No renderer, window or genre dependencies.
+pub mod attach;
 pub mod authoring;
 pub mod choreography;
 pub mod clip;

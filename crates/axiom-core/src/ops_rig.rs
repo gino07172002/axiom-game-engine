@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 
 pub const SPRING_COMPONENT: &str = "animation.spring";
 pub const LOOK_AT_COMPONENT: &str = "animation.look_at";
+pub const ATTACH_COMPONENT: &str = "animation.attachment";
 
 /// Which part of the rig an edit changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,13 +60,19 @@ pub enum RigEdit {
     },
     /// `debug` on the entity's spring and look-at components.
     Debug(bool),
+    /// Hangs the entity itself (any with a transform) on `{entity, bone?, position?,
+    /// rotation?}`; without a holder it waits for the `animation.attach` action.
+    Attach(Option<Value>),
+    /// Takes `animation.attachment` off again.
+    Unattach,
 }
 
 fn invalid(path: impl Into<String>, message: impl Into<String>) -> anyhow::Error {
     Diagnostic::error("invalid_value", path, message)
 }
 
-/// Applies `edit` to every entity in `ids` (each needs an `animation.player`). Items are
+/// Applies `edit` to every entity in `ids` (each needs an `animation.player`, except those to
+/// attach). Items are
 /// created on first use (the spring / look-at component too); an unchanged result writes
 /// nothing. The result is checked with the registered validator before it is returned.
 pub fn rig_edit(
@@ -82,6 +89,9 @@ pub fn rig_edit(
         ));
     }
     let mut edits = vec![];
+    if matches!(edit, RigEdit::Attach(_)) {
+        edits = crate::ops::component_requirement_edits(world, registry, ATTACH_COMPONENT);
+    }
     let mut seen = std::collections::BTreeSet::new();
     for id in ids {
         if !seen.insert(id) {
@@ -92,6 +102,24 @@ pub fn rig_edit(
             Diagnostic::error("not_found", &path, format!("entity '{id}' not found"))
         })?;
         let components = world.resolved_components(entity);
+        if let RigEdit::Attach(to) = edit {
+            edits.extend(attach_edit(world, registry, id, &components, to.as_ref())?);
+            continue;
+        }
+        if *edit == RigEdit::Unattach {
+            if !entity.components.contains_key(ATTACH_COMPONENT) {
+                return Err(Diagnostic::error(
+                    "not_found",
+                    format!("{path}/components/{ATTACH_COMPONENT}"),
+                    format!("{id} has no {ATTACH_COMPONENT} of its own"),
+                ));
+            }
+            edits.push(Edit::Core(CoreEdit::RemoveComponent {
+                entity: id.clone(),
+                component: ATTACH_COMPONENT.into(),
+            }));
+            continue;
+        }
         let Some(player) = components.get("animation.player") else {
             return Err(Diagnostic::error(
                 "missing_component",
@@ -139,7 +167,9 @@ pub fn rig_edit(
                         entry.insert(k.clone(), v.clone());
                     }
                 }
-                if fresh && !entry.contains_key(part.required()) {
+                let there = |field: &str| entry.contains_key(field);
+                let elsewhere = *part == RigPart::Collider && there("entity");
+                if fresh && !there(part.required()) && !elsewhere {
                     return Err(invalid(
                         at,
                         format!("a new item needs {}=..", part.required()),
@@ -225,6 +255,7 @@ pub fn rig_edit(
                 }
                 changed.push(("animation.player", value));
             }
+            RigEdit::Attach(_) | RigEdit::Unattach => unreachable!("written above"),
             RigEdit::Debug(on) => {
                 for component in [SPRING_COMPONENT, LOOK_AT_COMPONENT] {
                     if let Some(mut value) = components.get(component).cloned() {
@@ -261,10 +292,51 @@ pub fn rig_edit(
     Ok(edits)
 }
 
+/// `animation.attachment` of one entity, or nothing when it is so already.
+fn attach_edit(
+    world: &World,
+    registry: &Registry,
+    id: &str,
+    components: &std::collections::BTreeMap<String, Value>,
+    to: Option<&Value>,
+) -> Result<Option<Edit>> {
+    let at = format!("/entities/@{}/components/{ATTACH_COMPONENT}", escape(id));
+    if !components.contains_key("core.transform") {
+        return Err(Diagnostic::error(
+            "missing_component",
+            format!("/entities/@{}/components/core.transform", escape(id)),
+            format!("{id} has no core.transform to attach"),
+        ));
+    }
+    let mut value = json!({});
+    if let Some(to) = to {
+        let holder = to["entity"].as_str().unwrap_or("");
+        if world.entity(holder).is_none() {
+            return Err(Diagnostic::error(
+                "not_found",
+                format!("{at}/to"),
+                format!("entity '{holder}' not found"),
+            ));
+        }
+        value["to"] = to.clone();
+    }
+    if components.get(ATTACH_COMPONENT) == Some(&value) {
+        return Ok(None);
+    }
+    if let Some(d) = registry.components.get(ATTACH_COMPONENT) {
+        (d.validate)(&value).map_err(|e| invalid(&at, format!("{e:#}")))?;
+    }
+    Ok(Some(Edit::Core(CoreEdit::SetComponent {
+        entity: id.into(),
+        component: ATTACH_COMPONENT.into(),
+        value,
+    })))
+}
+
 /// Parses `key=value` rig options into JSON fields (shared by ACL `rig` and the editor's
 /// `rig.edit`): numbers, `x,y,z` vectors, `on|off`, bone lists `B[:W],..`, look targets
-/// `camera | point:x,y,z | ENTITY[:BONE]`; `tip=none`, `tail=none` and `colliders=all` remove
-/// those fields.
+/// `camera | point:x,y,z | ENTITY[:BONE]`; `tip=none`, `tail=none`, `normal=none`, `bone=none`,
+/// `entity=none` and `colliders=all` remove those fields.
 pub fn rig_fields(part: RigPart, options: &[&str]) -> Result<Vec<(String, Value)>> {
     let mut out = vec![];
     for t in options {
@@ -294,14 +366,18 @@ pub fn rig_fields(part: RigPart, options: &[&str]) -> Result<Vec<(String, Value)
             }
         };
         let value = match (part, k) {
-            (RigPart::Spring, "tip") | (RigPart::Collider, "tail") if v == "none" => Value::Null,
+            (RigPart::Spring, "tip") | (RigPart::Collider, "tail" | "normal" | "bone" | "entity")
+                if v == "none" =>
+            {
+                Value::Null
+            }
             (RigPart::Spring, "colliders") if v == "all" => Value::Null,
-            (RigPart::Spring, "root" | "tip") | (RigPart::Collider, "bone") => json!(v),
+            (RigPart::Spring, "root" | "tip") | (RigPart::Collider, "bone" | "entity") => json!(v),
             (RigPart::Spring, "stiffness" | "drag" | "radius")
             | (RigPart::Collider, "radius")
             | (RigPart::Look, "max_yaw" | "max_pitch" | "weight" | "smoothing") => number()?,
             (RigPart::Spring, "gravity")
-            | (RigPart::Collider, "offset" | "tail")
+            | (RigPart::Collider, "offset" | "tail" | "normal")
             | (RigPart::Look, "forward" | "up") => vector()?,
             (RigPart::Spring | RigPart::Look, "enabled") => flag()?,
             (RigPart::Spring, "colliders") => {
@@ -335,7 +411,7 @@ pub fn rig_fields(part: RigPart, options: &[&str]) -> Result<Vec<(String, Value)
             }
             (RigPart::Look, "target") => look_target(v)?,
             _ => anyhow::bail!(
-                "unknown option '{k}' (spring: root tip stiffness drag gravity radius colliders enabled; collider: bone offset tail radius; look: bones target forward up max_yaw max_pitch weight smoothing enabled)"
+                "unknown option '{k}' (spring: root tip stiffness drag gravity radius colliders enabled; collider: entity bone offset tail normal radius; look: bones target forward up max_yaw max_pitch weight smoothing enabled)"
             ),
         };
         out.push((k.to_owned(), value));
@@ -393,7 +469,8 @@ pub fn socket_value(v: &str, offset: Option<&str>) -> Result<Value> {
 /// Parses the arguments after `rig SEL` (the editor's `rig.edit` argument):
 /// `spring CHAIN [k=v..] | spring CHAIN remove | collider ID [k=v..] | collider ID remove |
 /// look CHAIN [k=v..] | look CHAIN remove | ik ID socket=ENTITY[:BONE] [offset=x,y,z] |
-/// ik ID socket=none | debug on|off`.
+/// ik ID socket=none | debug on|off | attach ENTITY[:BONE] [position=x,y,z] [rotation=x,y,z] |
+/// attach none | attach remove`.
 pub fn parse_rig_edit(tokens: &[&str]) -> Result<RigEdit> {
     let part = |k: &str| match k {
         "spring" => Some(RigPart::Spring),
@@ -407,6 +484,32 @@ pub fn parse_rig_edit(tokens: &[&str]) -> Result<RigEdit> {
             "off" => false,
             _ => anyhow::bail!("use: debug on|off"),
         }),
+        ["attach", "remove"] => RigEdit::Unattach,
+        ["attach", "none"] => RigEdit::Attach(None),
+        ["attach", holder, options @ ..] => {
+            let mut to = socket_value(holder, None)?;
+            for option in options {
+                let (key, xyz) = match option.split_once('=') {
+                    Some((k @ ("position" | "rotation"), v)) => (k, v),
+                    _ => anyhow::bail!(
+                        "use: attach ENTITY[:BONE] [position=x,y,z] [rotation=x,y,z degrees] | attach none|remove"
+                    ),
+                };
+                let xyz: Vec<f32> = xyz
+                    .split(',')
+                    .map(|x| x.trim().parse::<f32>())
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(|_| anyhow::anyhow!("{key} must be x,y,z"))?;
+                let xyz: [f32; 3] = xyz
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("{key} must be x,y,z"))?;
+                to[key] = match key {
+                    "rotation" => json!(crate::ops::rotation_from_degrees(xyz)),
+                    _ => json!(xyz),
+                };
+            }
+            RigEdit::Attach(Some(to))
+        }
         [kind, id, "remove"] if part(kind).is_some() => RigEdit::Remove {
             part: part(kind).expect("checked"),
             id: (*id).into(),
@@ -444,7 +547,7 @@ pub fn parse_rig_edit(tokens: &[&str]) -> Result<RigEdit> {
             }
         }
         _ => anyhow::bail!(
-            "use: rig SEL spring|collider|look ID key=value.. | spring|collider|look ID remove | ik ID socket=ENTITY[:BONE]|none [offset=x,y,z] | debug on|off"
+            "use: rig SEL spring|collider|look ID key=value.. | spring|collider|look ID remove | ik ID socket=ENTITY[:BONE]|none [offset=x,y,z] | debug on|off | attach ENTITY[:BONE]|none|remove [position=x,y,z] [rotation=x,y,z]"
         ),
     })
 }
@@ -580,6 +683,48 @@ mod tests {
             w.entity("a").unwrap().components[LOOK_AT_COMPONENT]["debug"],
             true
         );
+    }
+
+    #[test]
+    fn anything_with_a_transform_can_hang_on_a_bone() {
+        let mut w = world();
+        let e = format!("{:#}", run(&w, &["prop"], "attach a").err().unwrap());
+        assert!(e.contains("no core.transform"), "{e}");
+        let prop = w.entities.iter_mut().find(|e| e.id == "prop").unwrap();
+        prop.components.insert("core.transform".into(), json!({}));
+        let held = |w: &World| {
+            w.entity("prop")
+                .unwrap()
+                .components
+                .get(ATTACH_COMPONENT)
+                .cloned()
+        };
+        let on = run(&w, &["prop"], "attach a:mixamorig:Hand position=0,0.5,0").unwrap();
+        let to = json!({"entity":"a","bone":"mixamorig:Hand","position":[0.0,0.5,0.0]});
+        assert_eq!(held(&on), Some(json!({ "to": to })));
+        let turned = run(&w, &["prop"], "attach a rotation=0,180,0").unwrap();
+        let y = held(&turned).unwrap()["to"]["rotation"][1]
+            .as_f64()
+            .unwrap();
+        assert!((y - 1.0).abs() < 1e-6, "{y}");
+        let waits = run(&on, &["prop"], "attach none").unwrap();
+        assert_eq!(held(&waits), Some(json!({})));
+        assert_eq!(
+            held(&run(&waits, &["prop"], "attach remove").unwrap()),
+            None
+        );
+        let edit = parse_rig_edit(&["attach", "none"]).unwrap();
+        let again = rig_edit(&waits, &Registry::core(), &["prop".into()], &edit).unwrap();
+        assert!(again.is_empty(), "nothing to change");
+        let bad = [
+            "attach ghost:hand",
+            "attach a offset=0,0,0",
+            "attach a position=1,2",
+            "attach remove",
+        ];
+        for text in bad {
+            assert!(run(&w, &["prop"], text).is_err(), "{text}");
+        }
     }
 
     #[test]

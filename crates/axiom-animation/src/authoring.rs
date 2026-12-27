@@ -174,6 +174,49 @@ pub struct IkArgs {
     pub pole: Option<Vec3>,
     #[serde(default)]
     pub weight: Option<f32>,
+    /// The weight gets there in this time instead of at once.
+    #[serde(default)]
+    pub ramp_seconds: f32,
+}
+impl IkArgs {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.target.is_none() || self.socket.is_none(),
+            "give either target or socket"
+        );
+        ensure!(
+            self.target.is_some()
+                || self.socket.is_some()
+                || self.pole.is_some()
+                || self.weight.is_some(),
+            "nothing to change: give target, socket, pole or weight"
+        );
+        if let Some(s) = &self.socket {
+            s.validate()?;
+        }
+        ensure!(
+            self.target.is_none_or(|t| t.is_finite())
+                && self.pole.is_none_or(|p| p.is_finite())
+                && (self.weight).is_none_or(|w| w.is_finite() && (0.0..=1.).contains(&w)),
+            "invalid IK target"
+        );
+        ensure!(
+            self.ramp_seconds.is_finite() && (0.0..=60.).contains(&self.ramp_seconds),
+            "ramp_seconds must be 0..60"
+        );
+        ensure!(
+            self.ramp_seconds == 0. || self.weight.is_some(),
+            "ramp_seconds needs the weight to go to"
+        );
+        Ok(())
+    }
+}
+/// `animation.grounding`: the feet stay on the ground, or no longer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroundArgs {
+    pub entity: String,
+    pub enabled: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -280,6 +323,7 @@ pub fn register(r: &mut Registry) {
         });
     r.capabilities.insert("animation".into(), 1);
     rig::register(r);
+    attach::register(r);
     r.resource("animation.library","animation",json!({"assets":"stable ID -> {path, external:false, options:{coordinates?, strict:false}}","clips":"stable ID -> {id,duration,tracks}","profiles":"stable ID -> {mapping:HumanBodyBones->bone ID,reference:bone ID->local TRS}","markers":"clip ID -> [{at:seconds, event?:behavior.program event, cue?:audio cue}] (fired once per loop iteration)"}),|v|{let lib:Library=serde_json::from_value(v.clone())?;ensure!(lib.assets.len()<=32&&lib.clips.len()<=128&&lib.profiles.len()<=64,"animation library budget exceeded");lib.validate_markers()?;for id in lib.assets.keys().chain(lib.clips.keys()).chain(lib.profiles.keys()){axiom_core::valid_id(id)?;}for source in lib.assets.values(){ensure!(!source.path.as_os_str().is_empty(),"asset path missing");if let Some(c)=source.options.coordinates{c.matrix()?;}}Ok(())});
     r.component("animation.player","animation",json!({"asset":"library asset ID","clip":"optional clip ID","retarget":"optional {source_asset,source_profile,target_profile,root_motion,require_complete}","speed":"-8..8","looping":"bool","playing":"bool","skinning":"auto|linear|dual_quaternion","twists":"stable constraint ID -> {enabled,driver,axis,bones:[{bone,fraction}],driver_fraction,min_angle,max_angle,preserve}","ik":"stable constraint ID -> {root,middle,end,target,pole,weight,aim_only? (straighten toward target),end_rotation?,socket?:{entity,bone?,offset?} (target follows that bone, one fixed step lag)}","debug_skeleton":"bool","on_end":"optional behavior.program event emitted when the clip completes (each loop)","hidden":"optional primitives hidden at start: material IDs or glTF mesh / material / node names"}),|v|serde_json::from_value::<Player>(v.clone())?.validate());
     r.resource_mergers
@@ -359,9 +403,10 @@ pub fn register(r: &mut Registry) {
                 "animation.controller".into(),
                 rig::SPRING.into(),
                 rig::LOOK_AT.into(),
+                attach::ATTACH.into(),
                 "core.transform".into(),
             ],
-            writes: vec!["animation.pose".into()],
+            writes: vec!["animation.pose".into(), "core.transform".into()],
         },
     );
     r.world_validators.push(|w| {
@@ -483,7 +528,16 @@ pub fn register(r: &mut Registry) {
             Ok(())
         },
     );
-    r.action("animation.ik","animation",json!({"entity":"stable ID","id":"constraint ID","target":"[x,y,z] model meters (a fixed target; unbinds a socket)","socket":"{entity, bone?, offset?}: follow another entity's bone (one fixed step lag)","pole":"optional [x,y,z]","weight":"optional 0..1"}),|v|{let a:IkArgs=serde_json::from_value(v.clone())?;ensure!(a.target.is_some()!=a.socket.is_some(),"give either target or socket");if let Some(s)=&a.socket{s.validate()?;}ensure!(a.target.is_none_or(|t|t.is_finite())&&a.pole.is_none_or(|p|p.is_finite())&&a.weight.is_none_or(|w|w.is_finite()&&(0.0..=1.).contains(&w)),"invalid IK target");Ok(())});
+    r.action("animation.ik","animation",json!({"entity":"stable ID","id":"constraint ID","target":"optional [x,y,z] model meters (a fixed target; unbinds a socket)","socket":"optional {entity, bone?, offset?} instead of target: follow another entity's bone (one fixed step lag)","pole":"optional [x,y,z]","weight":"optional 0..1","ramp_seconds":"0..60, default 0: the weight goes there in this time"}),|v|serde_json::from_value::<IkArgs>(v.clone())?.validate());
+    r.action(
+        "animation.grounding",
+        "animation",
+        json!({"entity":"stable ID with animation.ground_ik","enabled":"bool: overrides the enabled of the component until the game ends or the component is edited"}),
+        |v| {
+            let _: GroundArgs = serde_json::from_value(v.clone())?;
+            Ok(())
+        },
+    );
     r.action(
         "animation.twist",
         "animation",

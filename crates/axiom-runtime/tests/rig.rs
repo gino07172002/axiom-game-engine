@@ -961,3 +961,429 @@ fn ground_ik_validates_budgets_and_reports_skeleton_faults() {
         r.assert_valid().unwrap();
     }
 }
+
+// ---- animation.attachment ----
+
+/// The lab with a cup (its own scale) that waits, and a straw that hangs on the cup. The straw
+/// comes first, so that the order of the entities is not the order of placing them.
+fn table() -> World {
+    let mut w = savable();
+    for (id, scale, attach) in [
+        (
+            "a-straw",
+            1.0,
+            json!({"to": {"entity": "cup", "position": [0, 1, 0]}}),
+        ),
+        ("cup", 0.1, json!({})),
+    ] {
+        let mut e = axiom_core::Entity::new(id);
+        let place = json!({"position": [2, 0, 1], "scale": [scale, scale, scale]});
+        e.components.insert("core.transform".into(), place);
+        e.components.insert("animation.attachment".into(), attach);
+        w.entities.insert(0, e);
+    }
+    w.entities.sort_by_key(|e| e.id != "a-straw");
+    w
+}
+
+/// Holds the cup in A's left hand from the start.
+fn held() -> World {
+    let mut w = table();
+    *component(&mut w, "cup", "animation.attachment") = json!({"to": {
+        "entity": "puppet/a", "bone": "hand.L", "position": [0, 0.1, 0.02], "rotation": [0, 1, 0, 0],
+    }});
+    w
+}
+
+fn placed(r: &WorldRuntime, id: &str) -> axiom_core::Transform {
+    let slot = r.state().compiled.indices[id];
+    r.state().transforms[slot].clone().unwrap()
+}
+
+/// How far the cup is from where `on` puts it, and the straw from the top of the cup.
+fn apart(r: &mut WorldRuntime, w: &World, on: &str, offset: Vec3) -> (f32, f32) {
+    let (at, turn) = bone(r, on, "hand.L");
+    let hand = model(w, on) * Mat4::from_rotation_translation(turn, at);
+    let cup = placed(r, "cup");
+    let straw = placed(r, "a-straw");
+    let top = cup.matrix().transform_point3(Vec3::Y);
+    (
+        hand.transform_point3(offset).distance(cup.position.into()),
+        top.distance(straw.position.into()),
+    )
+}
+
+#[test]
+fn what_hangs_on_a_bone_is_there_in_the_same_step() {
+    let w = held();
+    let mut r = runtime(w.clone());
+    let offset = Vec3::new(0.0, 0.1, 0.02);
+    let start = placed(&r, "cup").position;
+    let mut path = 0.0f32;
+    for _ in 0..40 {
+        // From the very first picture on, and while the body sways.
+        let (cup, straw) = apart(&mut r, &w, "puppet/a", offset);
+        assert!(cup < 1e-4 && straw < 1e-4, "{cup} m, {straw} m apart");
+        run(&mut r, 3);
+        path = path.max(Vec3::from(placed(&r, "cup").position).distance(start.into()));
+    }
+    assert!(path > 0.01, "the hand moved only {path} m");
+    let (_, hand) = bone(&mut r, "puppet/a", "hand.L");
+    let turn = hand * Quat::from_rotation_y(std::f32::consts::PI);
+    let cup = placed(&r, "cup");
+    let off = turn.angle_between(Quat::from_array(cup.rotation));
+    assert!(off < 1e-3, "{off} rad off");
+    assert_eq!(cup.scale, [0.1; 3], "it keeps its own size");
+    // Nothing to follow: it stays where it is.
+    r.edit_state((), |s, ()| {
+        let slot = s.compiled.indices["puppet/a"];
+        s.compiled.enabled[slot] = false;
+    });
+    run(&mut r, 30);
+    assert_eq!(placed(&r, "cup").position, cup.position);
+}
+
+#[test]
+fn the_game_hands_things_over_and_lets_go() {
+    let w = table();
+    let mut r = runtime(w.clone());
+    run(&mut r, 20);
+    assert_eq!(placed(&r, "cup").position, [2.0, 0.0, 1.0], "it waits");
+    let take = |by: &str| json!({"entity": "cup", "to": {"entity": by, "bone": "hand.L"}});
+    // At once, not after the next step.
+    call(&mut r, "attach", take("puppet/a")).unwrap();
+    assert!(apart(&mut r, &w, "puppet/a", Vec3::ZERO).0 < 1e-4);
+    run(&mut r, 20);
+    call(&mut r, "attach", take("puppet/b")).unwrap();
+    run(&mut r, 20);
+    assert!(apart(&mut r, &w, "puppet/b", Vec3::ZERO).0 < 1e-4);
+    let metrics = r.observation().metrics["animation"]["attached"].clone();
+    assert_eq!(
+        metrics["cup"],
+        json!({"entity": "puppet/b", "bone": "hand.L"})
+    );
+    // What cannot be changes nothing.
+    let before = hash(&r);
+    for (args, why) in [
+        (json!({"entity": "cup"}), "to is required"),
+        (json!({"entity": "stage/floor", "to": null}), "no component"),
+        (
+            json!({"entity": "cup", "to": {"entity": "ghost"}}),
+            "not in the content",
+        ),
+        (
+            json!({"entity": "cup", "to": {"entity": "cup"}}),
+            "each other",
+        ),
+        (
+            json!({"entity": "cup", "to": {"entity": "a-straw"}}),
+            "each other",
+        ),
+        (
+            json!({"entity": "cup", "to": {"entity": "stage/floor", "bone": "x"}}),
+            "no animation.player",
+        ),
+        (
+            json!({"entity": "cup", "to": {"entity": "puppet/a", "bone": "x"}}),
+            "bone not found",
+        ),
+    ] {
+        let e = call(&mut r, "attach", args).unwrap_err();
+        assert!(e.contains(why), "{why}: {e}");
+    }
+    assert_eq!(hash(&r), before);
+    // A checkpoint knows who holds it, not only where it was.
+    let saved = r.checkpoint().unwrap();
+    let mut again = runtime(w.clone());
+    again.restore_checkpoint(&saved).unwrap();
+    assert_eq!(hash(&again), hash(&r));
+    run(&mut again, 25);
+    run(&mut r, 25);
+    assert_eq!(hash(&again), hash(&r));
+    assert!(apart(&mut again, &w, "puppet/b", Vec3::ZERO).0 < 1e-4);
+    // An edit elsewhere keeps it in the hand; an edit of the component decides anew.
+    let mut other = w.clone();
+    component(&mut other, "stage/floor", "render.mesh")["parts"][0]["color"] = json!([1, 0, 0]);
+    r.reconcile(other, 2).unwrap();
+    run(&mut r, 5);
+    assert!(apart(&mut r, &w, "puppet/b", Vec3::ZERO).0 < 1e-4);
+    r.reconcile(held(), 3).unwrap();
+    assert!(apart(&mut r, &w, "puppet/a", Vec3::new(0.0, 0.1, 0.02)).0 < 1e-4);
+    call(&mut r, "attach", json!({"entity": "cup", "to": null})).unwrap();
+    let at = placed(&r, "cup");
+    run(&mut r, 30);
+    assert_eq!(placed(&r, "cup"), at, "let go, it stays");
+}
+
+#[test]
+fn an_attachment_that_cannot_work_is_refused() {
+    let build = |edit: &dyn Fn(&mut World)| {
+        let mut w = held();
+        edit(&mut w);
+        match WorldRuntime::new(w, 1, axiom_official::installed_registry()) {
+            Ok(_) => String::new(),
+            Err(e) => format!("{e:#}"),
+        }
+    };
+    assert_eq!(build(&|_| {}), "");
+    let to = |w: &mut World, id: &str, to: Value| {
+        *component(w, id, "animation.attachment") = json!({ "to": to });
+    };
+    let child_of_the_cup = |w: &mut World| {
+        w.relations.push(axiom_core::Relation {
+            kind: "parent".into(),
+            source: "stage/backdrop".into(),
+            target: "cup".into(),
+        });
+    };
+    assert_eq!(build(&child_of_the_cup), "", "things can hang below it");
+    for (why, e) in [
+        (
+            "does not exist",
+            build(&|w| to(w, "cup", json!({"entity": "ghost"}))),
+        ),
+        (
+            "bone not found",
+            build(&|w| to(w, "cup", json!({"entity": "puppet/a", "bone": "x"}))),
+        ),
+        (
+            "no animation.player",
+            build(&|w| to(w, "cup", json!({"entity": "camera/main", "bone": "x"}))),
+        ),
+        (
+            "each other",
+            build(&|w| to(w, "cup", json!({"entity": "a-straw"}))),
+        ),
+        (
+            "each other",
+            build(&|w| {
+                child_of_the_cup(w);
+                to(w, "cup", json!({"entity": "stage/backdrop"}));
+            }),
+        ),
+        (
+            "already follows",
+            build(&|w| {
+                w.relations.push(axiom_core::Relation {
+                    kind: "parent".into(),
+                    source: "cup".into(),
+                    target: "stage/floor".into(),
+                });
+            }),
+        ),
+        (
+            "requires core.transform",
+            build(&|w| {
+                w_entity(w, "cup").components.remove("core.transform");
+            }),
+        ),
+        (
+            "animation.attachment",
+            build(&|w| {
+                w.capabilities.insert("camera".into(), 1);
+                w.systems.push("camera.rig".into());
+                let follow = json!({"target": "puppet/a"});
+                w_entity(w, "camera/main")
+                    .components
+                    .insert("camera.follow".into(), follow);
+                let attach = json!({"to": {"entity": "puppet/a"}});
+                w_entity(w, "camera/main")
+                    .components
+                    .insert("animation.attachment".into(), attach);
+            }),
+        ),
+    ] {
+        assert!(e.contains(why), "{why}: {e}");
+    }
+}
+
+// ---- animation.ik weight ramps ----
+
+fn hand_weight(r: &WorldRuntime) -> f64 {
+    let players = &r.observation().metrics["animation"]["players"];
+    players["puppet/b"]["ik"]["hand"]["applied_weight"]
+        .as_f64()
+        .unwrap()
+}
+
+#[test]
+fn the_hand_lets_go_and_takes_hold_over_a_time() {
+    let mut r = runtime(savable());
+    run(&mut r, 10);
+    let ik = |v: Value| {
+        let mut args = json!({"entity": "puppet/b", "id": "hand"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(v.as_object().unwrap().clone());
+        args
+    };
+    call(&mut r, "ik", ik(json!({"weight": 0, "ramp_seconds": 0.5}))).unwrap();
+    assert_eq!(hand_weight(&r), 1.0, "nothing jumps");
+    run(&mut r, 30);
+    assert!((hand_weight(&r) - 0.5).abs() < 1e-3, "{}", hand_weight(&r));
+    // Half way, over a checkpoint.
+    let saved = r.checkpoint().unwrap();
+    let mut again = runtime(savable());
+    again.restore_checkpoint(&saved).unwrap();
+    for r in [&mut r, &mut again] {
+        run(r, 15);
+        assert!((hand_weight(r) - 0.25).abs() < 1e-3, "{}", hand_weight(r));
+    }
+    assert_eq!(hash(&again), hash(&r));
+    run(&mut r, 15);
+    assert_eq!(hand_weight(&r), 0.0);
+    // A new weight takes over from where the old one had got to.
+    call(&mut r, "ik", ik(json!({"weight": 1, "ramp_seconds": 1}))).unwrap();
+    run(&mut r, 60);
+    call(&mut r, "ik", ik(json!({"weight": 0.2}))).unwrap();
+    run(&mut r, 90);
+    assert!((hand_weight(&r) - 0.2).abs() < 1e-6, "{}", hand_weight(&r));
+    // Only the weight changed: the hand still follows the other one's.
+    let socket = &rig(&r, "puppet/b")["sockets"]["hand"];
+    assert!(socket.is_array(), "{socket}");
+    for (args, why) in [
+        (json!({}), "nothing to change"),
+        (json!({"ramp_seconds": 1}), "nothing to change"),
+        (
+            json!({"pole": [0, 1, 0], "ramp_seconds": 1}),
+            "needs the weight",
+        ),
+        (json!({"weight": 1, "ramp_seconds": 61}), "0..60"),
+        (
+            json!({"target": [0, 0, 0], "socket": {"entity": "puppet/a"}}),
+            "either",
+        ),
+    ] {
+        let e = call(&mut r, "ik", ik(args)).unwrap_err();
+        assert!(e.contains(why), "{why}: {e}");
+    }
+}
+
+// ---- animation.grounding ----
+
+#[test]
+fn the_game_switches_grounding() {
+    let world = || {
+        let mut w = ground_lab();
+        w.capabilities.insert("save".into(), 1);
+        w
+    };
+    let mut r = runtime(world());
+    run(&mut r, 120);
+    let planted = ground_metrics(&r);
+    assert!(
+        planted["pelvis_shift"].as_f64().unwrap().abs() > 1e-3,
+        "{planted}"
+    );
+    let set = |on: bool| json!({"entity": "puppet", "enabled": on});
+    call(&mut r, "grounding", set(false)).unwrap();
+    run(&mut r, 10);
+    let off = ground_metrics(&r);
+    assert_eq!(
+        (&off["pelvis_shift"], &off["enabled"]),
+        (&json!(0.0), &json!(false))
+    );
+    let saved = r.checkpoint().unwrap();
+    let mut again = runtime(world());
+    again.restore_checkpoint(&saved).unwrap();
+    run(&mut again, 10);
+    assert_eq!(ground_metrics(&again)["enabled"], json!(false));
+    r.reconcile(world(), 2).unwrap();
+    run(&mut r, 10);
+    assert_eq!(ground_metrics(&r)["enabled"], json!(false), "over a reload");
+    call(&mut r, "grounding", set(true)).unwrap();
+    run(&mut r, 240);
+    let on = ground_metrics(&r);
+    assert!(on.get("enabled").is_none(), "as the content says: {on}");
+    assert!(on["pelvis_shift"].as_f64().unwrap().abs() > 1e-3, "{on}");
+    let mut lab = runtime(lab());
+    let e = call(
+        &mut lab,
+        "grounding",
+        json!({"entity": "puppet/a", "enabled": true}),
+    );
+    assert!(e.unwrap_err().contains("no working animation.ground_ik"));
+}
+
+// ---- spring colliders of other entities ----
+
+#[test]
+fn hair_lands_on_other_characters_and_on_the_floor() {
+    // B's ponytail hangs freely; then something of another entity stands where it hangs.
+    let world = |collider: Value| {
+        let mut w = lab();
+        for id in ["puppet/a", "puppet/b"] {
+            component(&mut w, id, "animation.player")["clip"] = Value::Null;
+        }
+        let spring = component(&mut w, "puppet/b", "animation.spring");
+        spring["colliders"] = json!({});
+        if !collider.is_null() {
+            spring["colliders"]["other"] = collider;
+        }
+        w
+    };
+    let tip = |w: World| {
+        let mut r = runtime(w.clone());
+        run(&mut r, 240);
+        let tip = vec3(&rig(&r, "puppet/b")["spring"]["ponytail"]);
+        let (head, _) = bone(&mut r, "puppet/a", "head");
+        (tip, model(&w, "puppet/a").transform_point3(head))
+    };
+    let (free, head) = tip(world(Value::Null));
+    // A big ball around the other one's head reaches the hair.
+    let radius = free.distance(head) + 0.05;
+    let ball = json!({"entity": "puppet/a", "bone": "head", "radius": radius});
+    let (pushed, _) = tip(world(ball.clone()));
+    assert!(
+        pushed.distance(head) > radius - 0.01,
+        "{} < {radius}",
+        pushed.distance(head)
+    );
+    // A plane a little above where the tip hangs, on an entity without bones.
+    let mut w = world(json!({"entity": "stage/floor", "offset": [0, 0, 0], "normal": [0, 1, 0]}));
+    let height = free.y + 0.04;
+    *component(&mut w, "stage/floor", "core.transform") =
+        json!({"position": [0, height, 0], "scale": [6, 0.1, 5]});
+    let (lifted, _) = tip(w.clone());
+    assert!(lifted.y > height, "{} is below {height}", lifted.y);
+    // Facing down it is on the other side of the hair and lets it be.
+    component(&mut w, "puppet/b", "animation.spring")["colliders"]["other"]["normal"] =
+        json!([0, -1, 0]);
+    component(&mut w, "stage/floor", "core.transform")["position"][1] = json!(free.y + 1.0);
+    assert!(tip(w.clone()).0.distance(free) < 1e-3);
+    // One that is not there does not push.
+    let mut r = runtime(world(ball));
+    r.edit_state((), |s, ()| {
+        let slot = s.compiled.indices["puppet/a"];
+        s.compiled.enabled[slot] = false;
+    });
+    run(&mut r, 240);
+    let alone = vec3(&rig(&r, "puppet/b")["spring"]["ponytail"]);
+    assert!(alone.distance(free) < 0.01, "{alone} {free}");
+    let refused = |collider: Value| match WorldRuntime::new(
+        world(collider),
+        1,
+        axiom_official::installed_registry(),
+    ) {
+        Ok(_) => String::new(),
+        Err(e) => format!("{e:#}"),
+    };
+    for (collider, why) in [
+        (json!({"entity": "ghost"}), "does not exist"),
+        (json!({"entity": "puppet/b", "bone": "head"}), "of its own"),
+        (json!({"entity": "puppet/a", "bone": "x"}), "bone not found"),
+        (
+            json!({"entity": "stage/floor", "bone": "x"}),
+            "no animation.player",
+        ),
+        (json!({"bone": "head", "normal": [0, 0, 0]}), "normal"),
+        (
+            json!({"bone": "head", "normal": [0, 1, 0], "tail": [0, 1, 0]}),
+            "no tail",
+        ),
+        (json!({"radius": 1}), "bone required"),
+    ] {
+        let e = refused(collider);
+        assert!(e.contains(why), "{why}: {e}");
+    }
+}

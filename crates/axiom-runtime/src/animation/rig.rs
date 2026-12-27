@@ -17,7 +17,8 @@ use axiom_animation::{
     ik::{CompiledIk, Socket},
     rig::{
         CompiledGroundIk, CompiledLook, CompiledSpring, GroundIkSet, GroundIkState, LookAtSet,
-        LookState, LookTarget, RigScratch, SpringSet, SpringState, GROUND_IK, LOOK_AT, SPRING,
+        LookState, LookTarget, RigScratch, Shape, SpringSet, SpringState, GROUND_IK, LOOK_AT,
+        SPRING,
     },
     CompiledSkeleton, Pose, MAX_BONES,
 };
@@ -38,12 +39,17 @@ enum Source {
 #[derive(Clone)]
 pub(super) struct Rig {
     ground: Option<(Arc<CompiledGroundIk>, GroundIkSet)>,
+    /// Its `enabled`, which the action `animation.grounding` changes.
+    ground_on: bool,
     ground_fault: Option<String>,
     ground_state: GroundIkState,
     ground_next: GroundIkState,
     spring: Option<(Arc<CompiledSpring>, SpringSet)>,
     spring_state: SpringState,
     spring_next: SpringState,
+    /// The colliders of other entities (their ID) and where they are this step.
+    others: Vec<(String, Socket)>,
+    other_frames: Vec<Option<Mat4>>,
     look: Option<(Arc<CompiledLook>, LookAtSet)>,
     look_state: LookState,
     look_next: LookState,
@@ -63,12 +69,15 @@ impl Rig {
     fn empty() -> Self {
         Self {
             ground: None,
+            ground_on: false,
             ground_fault: None,
             ground_state: GroundIkState::default(),
             ground_next: GroundIkState::default(),
             spring: None,
             spring_state: SpringState::default(),
             spring_next: SpringState::default(),
+            others: vec![],
+            other_frames: vec![],
             look: None,
             look_state: LookState::default(),
             look_next: LookState::default(),
@@ -89,8 +98,17 @@ impl Rig {
     }
 
     pub(super) fn grounding_enabled(&self, suppressed: ControlFlags) -> bool {
-        !suppressed.contains(ControlFlags::GROUND_IK)
-            && self.ground.as_ref().is_some_and(|(_, set)| set.enabled)
+        !suppressed.contains(ControlFlags::GROUND_IK) && self.ground.is_some() && self.ground_on
+    }
+    /// `animation.grounding`. False without a component that works.
+    pub(super) fn set_grounding(&mut self, on: bool) -> bool {
+        self.ground_on = on && self.ground.is_some();
+        self.ground.is_some()
+    }
+    /// What the game set, where it is not what the content says.
+    fn grounding_changed(&self) -> Option<bool> {
+        let (_, set) = self.ground.as_ref()?;
+        (set.enabled != self.ground_on).then_some(self.ground_on)
     }
 
     pub(super) fn set_model(&mut self, model: Mat4) -> bool {
@@ -122,6 +140,7 @@ impl Rig {
             spring,
             spring_state,
             spring_next,
+            other_frames,
             look,
             look_state,
             look_next,
@@ -174,6 +193,7 @@ impl Rig {
                     s,
                     pose,
                     *model,
+                    other_frames,
                     *dt,
                     spring_state,
                     spring_next,
@@ -367,7 +387,10 @@ impl Controller {
             let p = format!("{path}/components/{GROUND_IK}");
             let set: GroundIkSet = at(&p, serde_json::from_value(v.clone()).map_err(Into::into))?;
             match at(&p, set.compile(skeleton)) {
-                Ok(compiled) => rig.ground = Some((Arc::new(compiled), set)),
+                Ok(compiled) => {
+                    rig.ground_on = set.enabled;
+                    rig.ground = Some((Arc::new(compiled), set));
+                }
                 // Stored content can predate the write rule or its model can change on disk.
                 // Leave the player and its other rig features active.
                 Err(error) => rig.ground_fault = Some(format!("{error:#}")),
@@ -377,6 +400,9 @@ impl Controller {
             let p = format!("{path}/components/{SPRING}");
             let set: SpringSet = at(&p, serde_json::from_value(v.clone()).map_err(Into::into))?;
             let compiled = at(&p, set.compile(skeleton))?;
+            let others = set.others();
+            rig.others = others.map(|(id, socket)| (id.to_owned(), socket)).collect();
+            rig.other_frames = vec![None; rig.others.len()];
             rig.spring = Some((Arc::new(compiled), set));
         }
         if let Some(v) = components.get(LOOK_AT) {
@@ -412,13 +438,13 @@ impl Controller {
     }
 }
 
-/// A socket as a world point: the entity's origin or bone (posed at the end of the previous
-/// step) plus the local offset. `None` while that entity is disabled or not posed.
-fn socket_point(
+/// The world matrix of a socket's entity or bone (posed at the end of the previous step).
+/// `None` while that entity is disabled or not posed.
+fn socket_frame(
     players: &BTreeMap<String, Controller>,
     state: &RuntimeState,
     socket: &Socket,
-) -> Option<Vec3> {
+) -> Option<Mat4> {
     let slot = *state.compiled.indices.get(&socket.entity)?;
     if !state.compiled.enabled[slot] {
         return None;
@@ -429,7 +455,16 @@ fn socket_point(
         let i = *p.asset.skeleton.indices.get(bone)?;
         m *= *p.globals.get(i)?;
     }
-    Some(m.transform_point3(socket.offset))
+    Some(m)
+}
+
+/// A socket as a world point: [`socket_frame`] plus the local offset.
+fn socket_point(
+    players: &BTreeMap<String, Controller>,
+    state: &RuntimeState,
+    socket: &Socket,
+) -> Option<Vec3> {
+    socket_frame(players, state, socket).map(|m| m.transform_point3(socket.offset))
 }
 
 /// Position of the first enabled active camera (the one the game draws first).
@@ -484,6 +519,14 @@ impl AnimationSystem {
                 );
                 at(&path, check_socket(&self.players, state, socket))?;
             }
+            for (k, socket) in &rig.others {
+                let path = format!(
+                    "/entities/@{}/components/{SPRING}/colliders/{}",
+                    axiom_core::local::escape(id),
+                    axiom_core::local::escape(k)
+                );
+                at(&path, check_socket(&self.players, state, socket))?;
+            }
             if let Some((_, set)) = &rig.look {
                 for ((chain, _), (source, _)) in set.chains.iter().zip(&rig.look_targets) {
                     if let Source::Socket(socket) = source {
@@ -524,7 +567,9 @@ impl AnimationSystem {
     /// sets each rig's world matrix. Allocation-free once the scratch list is sized.
     pub(super) fn resolve_rig_targets(&mut self, state: &RuntimeState) {
         let mut points = std::mem::take(&mut self.rig_points);
+        let mut frames = std::mem::take(&mut self.rig_frames);
         points.clear();
+        frames.clear();
         let camera = camera_point(state);
         for (id, p) in &self.players {
             let Some(rig) = &p.rig else { continue };
@@ -549,8 +594,13 @@ impl AnimationSystem {
             for (_, socket, _) in &rig.ik_sockets {
                 points.push(local(socket_point(&self.players, state, socket)));
             }
+            for (_, socket) in &rig.others {
+                let frame = socket_frame(&self.players, state, socket);
+                frames.push(frame.filter(|m| m.is_finite()));
+            }
         }
         let mut next = points.iter();
+        let mut next_frame = frames.iter();
         for (id, p) in &mut self.players {
             let Some(rig) = &mut p.rig else { continue };
             let slot = state.compiled.indices[id];
@@ -562,6 +612,9 @@ impl AnimationSystem {
                 // An unresolved look-at target returns to the animated pose (smoothly).
                 *t = next.next().copied().flatten();
             }
+            for frame in &mut rig.other_frames {
+                *frame = next_frame.next().copied().flatten();
+            }
             for (_, _, t) in &mut rig.ik_sockets {
                 // An unresolved socket keeps the last point (the hand stays where it was).
                 if let Some(point) = next.next().copied().flatten() {
@@ -570,6 +623,7 @@ impl AnimationSystem {
             }
         }
         self.rig_points = points;
+        self.rig_frames = frames;
     }
 }
 
@@ -591,6 +645,9 @@ pub(super) struct SavedRig {
     /// Smoothed vertical offset in world meters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ground_shift: Option<f32>,
+    /// `enabled` of the grounding while the game has changed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ground_on: Option<bool>,
     model: Mat4,
 }
 
@@ -632,6 +689,7 @@ impl Rig {
                 .map(|(id, _, t)| (id.clone(), *t))
                 .collect(),
             ground_shift: self.ground.as_ref().map(|_| self.ground_state.pelvis_shift),
+            ground_on: self.grounding_changed(),
             model: self.model,
         }
     }
@@ -641,15 +699,17 @@ impl Rig {
         ensure!(saved.model.is_finite(), "invalid checkpoint rig transform");
         match (&self.ground, saved.ground_shift) {
             (Some((_, set)), Some(shift)) => {
+                let on = saved.ground_on.unwrap_or(set.enabled);
                 ensure!(
                     shift.is_finite()
                         && shift.abs() <= set.max_pelvis_shift
-                        && (set.enabled || shift == 0.0),
+                        && (on || shift == 0.0),
                     "invalid checkpoint ground_ik pelvis shift"
                 );
                 self.ground_state.pelvis_shift = shift;
+                self.ground_on = on;
             }
-            (None, None) => {}
+            (None, None) if saved.ground_on.is_none() => {}
             _ => bail!("checkpoint ground_ik state does not match the content"),
         }
         match &self.spring {
@@ -736,6 +796,7 @@ impl Rig {
         if let (Some((_, new)), Some((_, previous))) = (&self.ground, &old.ground) {
             if new == previous {
                 self.ground_state = old.ground_state;
+                self.ground_on = old.ground_on;
             }
         }
         // Toggling the debug draw is not a change of the simulation.
@@ -819,12 +880,16 @@ impl Rig {
                 "active_chains": state.active_chains(),
                 "min_clearance": state.min_clearance,
             });
+            if let Some(on) = self.grounding_changed() {
+                out["ground_ik"]["enabled"] = json!(on);
+            }
         }
         out
     }
 
     /// Scene-view debug draw (`debug: true` on the component): spring joints (cyan) and
-    /// colliders (magenta: center and the six axis extremes of each end sphere), look-at facing
+    /// colliders (magenta: center and the six axis extremes of each end sphere; a plane shows its
+    /// point and the way it faces), look-at facing
     /// rays (yellow).
     pub(super) fn debug_draw(
         &self,
@@ -848,11 +913,22 @@ impl Rig {
                     s,
                     pose,
                     model,
+                    &self.other_frames,
                     |p| shapes.borrow_mut().push(cube(p, 0.025, [0.1, 0.9, 1.0])),
-                    |a, b, r| {
+                    |shape| {
                         // Center plus the six axis extremes of each end sphere: shows the
                         // extent without hiding the character.
                         let mut out = shapes.borrow_mut();
+                        let (a, b, r) = match shape {
+                            Shape::Capsule(a, b, r) => (a, b, r),
+                            Shape::Plane(at, facing) => {
+                                for up in [0.0, 0.05, 0.1] {
+                                    out.push(cube(at + facing * up, 0.02, [1.0, 0.2, 0.9]));
+                                }
+                                return;
+                            }
+                            Shape::None => return,
+                        };
                         for c in [a, b] {
                             out.push(cube(c, 0.02, [1.0, 0.2, 0.9]));
                             for d in [Vec3::X, Vec3::Y, Vec3::Z] {

@@ -133,15 +133,15 @@ ACL:`animctl C create|remove`、`animctl C state add|remove|rename|set ..`、`an
 
 這些約束在 `animation.evaluate` 的 120 Hz 固定步內求值。片段／控制器 → retarget → 淡入 → 骨骼覆寫 → twist → 雙骨 IK → **接地** → **look-at** → **彈簧骨** → 接地改變姿勢時再解一次 **aim-only IK** → 蒙皮。接地鏈按 ID 排序。肢體著地後，端點的祖先骨骼會受保護，包括肢體根骨以上的骨骼。會轉動受保護骨骼的後續接地鏈、look-at、彈簧鏈和 aim-only 再求解會讓出控制。讓出的彈簧鏈會依當步姿勢重置模擬點，look-at 角度歸零。未受限制的 aim-only 再求解沿用原本的混合起點，部分權重只套用一次。啟用接地時，有效的雙骨 IK 也會保護其驅動骨骼免受彈簧影響。有效的 aim-only IK 在未啟用接地時也享有相同優先權。
 
-- **彈簧骨 `animation.spring`**(元件,需同一實體有 `animation.player`):`chains:{ID:{root, tip?, stiffness, drag, gravity, radius, colliders?, enabled}}`、`colliders:{ID:{bone, offset, tail?, radius}}`(沒有 `tail` = 球,有 = 膠囊,都在骨骼局部座標)、`reset_distance`、`debug`。鏈從 `root` 沿唯一子骨往下(遇到葉骨或分岔停止),或到 `tip`;每根骨(除了尾端)被轉向,讓它的子骨跟著一個模擬點。模擬點在世界座標(實體移動、轉身會甩動),每步:慣性 `(現在 − 上一步) × (1 − drag)`、往動畫方向拉回 `stiffness × dt`、`gravity × dt`(VRM 式單位:每秒位移,不是加速度),再約束回骨長並推出碰撞體(半徑 = 碰撞體 + 鏈的 `radius`)。碰撞體讀「彈簧之前」的姿勢。上限:每實體 8 條鏈、每鏈 32 根骨、合計 64 段、16 個碰撞體;鏈不能共用或巢狀(一條鏈的骨是另一條鏈 root 的祖先)— 建置時明確錯誤並指出 `/entities/@ID/components/animation.spring`。
+- **彈簧骨 `animation.spring`**(元件,需同一實體有 `animation.player`):`chains:{ID:{root, tip?, stiffness, drag, gravity, radius, colliders?, enabled}}`、`colliders:{ID:{bone, offset, tail?, radius, normal?, entity?}}`(沒有 `tail` = 球,有 = 膠囊,都在骨骼局部座標;有 `normal` = 通過 `offset`、朝那個方向的平面,沒有半徑;有 `entity` = 別的實體的骨骼,不寫 `bone` 就是那個實體本身)、`reset_distance`、`debug`。鏈從 `root` 沿唯一子骨往下(遇到葉骨或分岔停止),或到 `tip`;每根骨(除了尾端)被轉向,讓它的子骨跟著一個模擬點。模擬點在世界座標(實體移動、轉身會甩動),每步:慣性 `(現在 − 上一步) × (1 − drag)`、往動畫方向拉回 `stiffness × dt`、`gravity × dt`(VRM 式單位:每秒位移,不是加速度),再約束回骨長並推出碰撞體(半徑 = 碰撞體 + 鏈的 `radius`)。自己的碰撞體讀「彈簧之前」的姿勢;別的實體的讀它上一步結束時的姿勢(落後 1/120 秒),它停用時不碰撞。兩個角色的頭髮要互相碰到,就各自列出對方的骨骼;地板用一個平面:`{entity:"floor", offset:[0,0.05,0], normal:[0,1,0]}`。上限:每實體 8 條鏈、每鏈 32 根骨、合計 64 段、16 個碰撞體;鏈不能共用或巢狀(一條鏈的骨是另一條鏈 root 的祖先)— 建置時明確錯誤並指出 `/entities/@ID/components/animation.spring`。
 - **重置規則**:第一次求值從實體目前位置的動畫姿勢開始(世界座標,沒有速度);模擬點離動畫位置超過 `reset_distance`(預設 1 m,傳送 / 場景切換)時,該點回到動畫位置、速度歸零;熱重載(編輯中修改世界)時 `animation.spring` / `animation.look_at` 內容沒變(只切換 `debug` 也算沒變)就延續模擬,改了就從動畫姿勢重新開始;只有旋轉、移動距離小於 `reset_distance` 的瞬間轉身不會重置(會甩動);暫停播放(`playing:false`)時彈簧照常模擬。
-- **IK socket**:`animation.player.ik.ID.socket = {entity, bone?, offset?}`,目標改成那個實體的骨骼(沒寫 `bone` = 實體原點)加上骨骼局部 `offset`;`target` 只是第一次解析前的備用值。`animation.ik` 命令可給 `target`(固定目標,同時解除 socket)或 `socket`(綁定;實體或骨骼不存在時拒絕)。目標實體停用時手停在上一次的位置。
+- **IK socket**:`animation.player.ik.ID.socket = {entity, bone?, offset?}`,目標改成那個實體的骨骼(沒寫 `bone` = 實體原點)加上骨骼局部 `offset`;`target` 只是第一次解析前的備用值。`animation.ik` 命令可給 `target`(固定目標,同時解除 socket)或 `socket`(綁定;實體或骨骼不存在時拒絕),也可以只改 `pole` 或 `weight`。`weight` 加上 `ramp_seconds`(0..60)會在這段時間內平滑過去:伸手去拿、放手。途中再給新的 `weight` 就從當下的值接著走;檢查點會存。目標實體停用時手停在上一次的位置。
 - **look-at `animation.look_at`**:`chains:{ID:{bones:[{bone, weight}], target, forward, up, max_yaw, max_pitch, weight, smoothing, enabled}}`。`bones` 由父到子(例如 neck 0.35、head 0.65,權重合計 ≤ 1,每根必須是前一根的子孫);以最後一根的 `forward`(靜止姿勢的模型座標,預設 +Z)量 yaw(繞它的 up)與 pitch(繞它的 right),相對動畫姿勢的朝向夾住在 `max_yaw` / `max_pitch`(度)內,乘上 `weight`,再以 `smoothing` 秒的指數平滑逼近;整個轉動(先繞 right 抬頭、再繞 up 轉頭,不產生 roll)依累積權重以 slerp 分給每根骨,權重合計 1 時整條鏈的總轉動精確等於目標。ACL `bones=neck:0.4,head:0.6`;全部不寫權重 = 平均分配;只有 `:` 後面是數字才算權重(`mixamorig:Head` 是骨名)。`target`:`{kind:camera}`(第一個啟用的 active 相機)、`{kind:entity, entity, bone?, offset?}`、`{kind:point, position}`(世界座標)。目標消失(實體停用)時平滑回到動畫姿勢。眼睛這種兄弟骨請各自做一條鏈(每實體最多 4 條、每條 4 根骨)。yaw / pitch 從最後一根骨量一次再分給各骨,脖子轉動造成的頭部位移不另外修正(近似);目標跨過正後方時 yaw 會從 +max_yaw 跳到 −max_yaw(平滑後頭會繞遠路轉回)。實體縮放為 0 等退化 transform 時目標視為不存在。
 - **跨實體順序(確定性)**:每個固定步開始時,先對**所有**播放器解析目標(IK socket、look-at 的實體 / 骨骼 / 相機),再依序推進。目標實體的 transform 用這一步的值,骨骼姿勢用**上一步結束時**的姿勢,所以骨骼目標固定落後一步(1/120 s),結果與實體求值順序無關(`tests/rig.rs::the_hand_follows_the_other_puppets_hand_one_step_late` 精確驗證)。
 - **確定性與存檔**:彈簧鏈尾端點、look-at 角度與 socket 解析點在 `metrics.animation.players.ID.rig`(只有用到時才出現,所以既有世界的 `state_hash` 不變),同一 scenario 重播雜湊一致。Checkpoint 的 `systems.animation.evaluate.players.ID.rig` 保存每段模擬點(現在 / 上一步)、look-at 角度與目標、socket 解析點與實體矩陣,讀檔後逐步相同;內容有 rig 但存檔沒有(舊存檔)、或鏈不一致時明確拒絕。
 - **配置**:彈簧與 look-at 用重複使用的緩衝區,穩定步進 0 次配置(`tests/rig.rs::springs_and_look_at_do_not_allocate_while_stepping` 用計數配置器量 240 步);一般雙骨 IK 沿用原本的解算路徑。
 - **Debug 繪製**:元件 `debug:true` 時場景畫出彈簧關節(青)、碰撞體(洋紅,球 / 膠囊兩端各一個方塊)、look-at 的面向射線與目標(黃);Play 與遊戲畫面都看得到。
-- **編寫**:ACL `rig SEL spring|collider|look ID key=value..`、`rig SEL spring|collider|look ID remove`、`rig SEL ik ID socket=ENTITY[:BONE] [offset=x,y,z] | socket=none`、`rig SEL debug on|off`(`ops::rig_edit`);編輯器 `rig.edit` 取同樣的參數作用在選取上;Inspector 的 `animation.spring` / `animation.look_at` 表單由登錄的 schema 產生。
+- **編寫**:ACL `rig SEL spring|collider|look ID key=value..`、`rig SEL spring|collider|look ID remove`、`rig SEL ik ID socket=ENTITY[:BONE] [offset=x,y,z] | socket=none`、`rig SEL debug on|off`、`rig SEL attach ENTITY[:BONE] [position=x,y,z] [rotation=x,y,z]|none|remove`(`ops::rig_edit`);編輯器 `rig.edit` 取同樣的參數作用在選取上;Inspector 的 `animation.spring` / `animation.look_at` 表單由登錄的 schema 產生。
 
 ```powershell
 .\target\debug\axiom.exe --db data/rig-lab.sqlite --pack content/rig-lab play --start
@@ -149,6 +149,22 @@ ACL:`animctl C create|remove`、`animctl C state add|remove|rename|set ..`、`an
 ```
 
 示範內容包 `content/rig-lab`:`scripts/build-rig-lab.py`(只用 Python 標準函式庫,輸出固定)產生的程序化人偶 `puppet.glb`(馬尾 6 根骨、雙骨手臂、脖子與頭)。A 左右擺動,馬尾甩動並撞到頭與背的碰撞體,頭看著相機;B 的右手 IK 綁在 A 的左手(牽手),頭看著 A 的頭。
+
+### 掛在骨頭上的東西 `animation.attachment`
+
+手上拿的杯子、帽子、腰上的燈。元件放在**被掛的實體**上,任何有 `core.transform` 的實體都可以,不必有動畫:
+
+```json
+"animation.attachment": {"to": {"entity": "hero", "bone": "hand.R", "position": [0, 0.08, 0.02], "rotation": [0, 0, 0, 1]}}
+```
+
+- 位置與旋轉在骨骼的座標裡;不寫 `bone` 就掛在那個實體的原點。只跟位置與旋轉,**大小維持自己的**(匯入的骨架常帶 0.01 之類的縮放)。
+- 每個固定步在**所有角色擺好姿勢之後**才放,所以和手在同一步,不落後;可以一個掛一個(手上的杯子、杯子裡的吸管)。階段 30 之前的系統(相機、觸發區)看到的是上一步的位置。
+- 執行中用動作 `animation.attach`:`{entity, to: {…}}` 換手或拿起,`{entity, to: null}` 放開,放開後留在原地。物件要先有這個元件;一開始沒人拿就寫 `{}`。檢查點會存誰拿著;熱重載時,元件沒被編輯就維持遊戲中的狀態。
+- 掛載對象停用時,物件停在原地。掛載對象必須是內容裡的實體,不能是執行中生出來的。
+- 有這個元件的實體由 `animation.evaluate` 移動:它的碰撞體會跟著走(運動學),不能同時是剛體、導航代理、補間或相機跟隨的對象,也不能有父節點;互相掛著會被拒絕。它自己可以有子節點。
+- 在編輯器裡拖動掛著的實體沒有作用(下一步就回到骨頭上),要改元件的 `position`、`rotation`。動畫時間軸拖動預覽時,掛著的東西不會跟著動。
+- `observe` 的 `metrics.animation.attached` 列出現在誰掛在哪裡。
 
 ### 接地 IK `animation.ground_ik`
 
@@ -171,6 +187,7 @@ ACL:`animctl C create|remove`、`animctl C state add|remove|rename|set ..`、`an
 - 以最低的接觸球底端計算地面淨空。穿入時沿世界 Y 抬起 `hips`，懸空距離在 `max_float_snap` 內則降低。位移受 `max_pelvis_shift` 限制，`smoothing` 是指數平滑的時間常數（秒），設 0 會立即調整。每個實體最多 16 個接觸球。
 - 接著用解析雙骨 IK 將肢端移到平面上方 `foot_height`，保留原先的世界 XZ 目標。中間骨離地至少 `min_middle_y` 才會解算。肢端在 `snap_above` 距離內時會逐漸接手，`prevent_penetration` 開啟時也會修正低於目標高度的姿勢。用 `pole_offset` 指定彎曲方向，向量用靜止模型座標表示並跟隨髖骨轉動。每個實體最多 8 條鏈，各鏈支援 `weight` 與 `enabled`。
 - 寫入時用執行期同一個編譯檢查(骨骼名稱與鏈的父子結構)驗證接地設定,只拒絕**這次寫入新造成**的錯誤:前一版(同一世界、同一模型)沒缺的骨骼名稱,或前一版能編譯、這次不能的鏈結構;舊內容原本就有的錯誤不會擋住修正或調參。整個世界匯入成不同的世界 ID 時不沿用舊世界的豁免。只調參數、不改骨骼綁定的寫入不讀模型。模型或匯入選項變更時重新檢查該實體的接地綁定。若已儲存的修訂在執行時無法解析接地綁定，該實體暫停接地，其他動畫照常執行。可在 `observe` 的播放器 `rig.ground_ik.fault` 找到原因，並提交修訂修正。
+- 動作 `animation.grounding`(`{entity, enabled}`)在執行中開關接地,例如跳起來時關掉。蓋過元件的 `enabled`,直到元件被編輯;檢查點會存。切換是立即的,沒有漸變。
 - `observe` 的播放器 `rig.ground_ik` 回報 `pelvis_shift`、`active_chains` 及位移前的 `min_clearance`（公尺）。接地阻止 aim-only 再求解時，該 IK 的 `applied_weight` 為零，`residual` 以最後的端點位置計算。暫停片段時仍會接地。Checkpoint 保存平滑位移，缺少對應狀態時拒絕載入。熱重載以延續的即時變換重新求值。元件定義相同會沿用位移，定義變更時重新開始。
 
 `content/ground-ik-lab` 示範高台上的雙腳著地、手臂朝向標記與馬尾彈簧。實體 Y 為 0.65 m，`floor_y` 為 0.16 m，高台表面位於世界 Y = 0.81 m。人偶資產可用 `python scripts/build-rig-lab.py --ground` 重建。

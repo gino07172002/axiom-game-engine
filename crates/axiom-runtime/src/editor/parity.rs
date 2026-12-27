@@ -3206,12 +3206,24 @@ fn rig_edits_match_the_rig_verb() {
         on(&["puppet/a", "puppet/b"], "debug on"),
         "rig entities[id=puppet/a,id=puppet/b] debug on",
     );
+    // Anything can hang on a bone.
+    for arg in [
+        "attach puppet/a:hand.L position=0,0.1,0 rotation=0,90,0",
+        "attach puppet/a",
+        "attach none",
+    ] {
+        let verb = format!("rig stage/backdrop {arg}");
+        assert_parity(lab.clone(), on(&["stage/backdrop"], arg), &verb);
+    }
     // Refusals become problems on both paths: a missing collider, a new chain without
     // root, an entity without animation.player, an unknown option.
     for (ids, arg) in [
         (&["puppet/a"][..], "collider nope remove"),
         (&["puppet/a"][..], "spring cape stiffness=2"),
         (&["stage/floor"][..], "spring cape root=body"),
+        (&["stage/floor"][..], "attach nobody:hand"),
+        (&["stage/floor"][..], "attach remove"),
+        (&["stage/floor"][..], "attach stage/floor"),
     ] {
         let mut e = Editor::new(lab.clone(), 1, None);
         e.set_component_hints(&crate::installed_registry().authoring);

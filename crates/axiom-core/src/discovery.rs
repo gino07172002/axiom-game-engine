@@ -147,7 +147,7 @@ pub fn unity_mapping() -> Value {
             {
                 "unity": "Directional / Point / Spot / Area Light",
                 "axiom": "render.light component",
-                "notes": "GPU packs up to 4 directional lights and top 32 frustum-culled, distance/influence-prioritized local lights per frame (up to 128 authored local lights per active scene, 256 per world). Shadow casters: Sun 0 + up to 2 spots + 1 point cube."
+                "notes": "GPU packs up to 4 directional lights and top 32 frustum-culled, distance/influence-prioritized local lights per frame (up to 512 authored local lights in the active scenes, 1024 per world, those that are off included). Shadow casters: Sun 0 + up to 2 spots + 1 point cube."
             },
             {
                 "unity": "Lighting Settings (Skybox, Ambient Trilight, Fog, PostProcess Volume)",

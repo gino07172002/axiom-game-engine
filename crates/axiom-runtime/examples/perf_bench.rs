@@ -175,6 +175,27 @@ fn generated_physics(bodies: usize) -> Result<World> {
     }))?)
 }
 
+/// `lamps` point lights that are on, 3 m apart in rows in front of the camera, over a floor:
+/// what choosing the ones to draw costs per frame.
+fn generated_lamps(lamps: usize) -> Result<World> {
+    let mut entities = vec![
+        json!({"id":"camera","components":{"core.transform":{"position":[0,3,4]},"render.camera":{"projection":{"kind":"perspective","fov_degrees":70},"near":0.1,"far":200,"viewport":[0,0,1,1],"active":true}}}),
+        json!({"id":"floor","components":{"core.transform":{"position":[0,-0.5,0],"scale":[200,1,200]},"render.mesh":{"parts":[{"color":[0.5,0.5,0.5]}]}}}),
+    ];
+    for i in 0..lamps {
+        let (x, z) = ((i % 16) as f32 * 3.0 - 22.5, -((i / 16) as f32) * 3.0);
+        entities.push(
+            json!({"id":format!("lamp/{i}"),"components":{"core.transform":{"position":[x,2.5,z]},
+            "render.light":{"kind":"point","range":6,"intensity":1.0 + (i % 5) as f32 * 0.2}}}),
+        );
+    }
+    Ok(serde_json::from_value(json!({
+        "schema_version":2,"id":format!("lamps-{lamps}"),"title":"Lamp bench",
+        "capabilities":{"core":1,"render":1},"systems":[],
+        "entities":entities
+    }))?)
+}
+
 /// `zones` sphere trigger zones (radius 1, 4 m grid) and `movers` tagged movers drifting
 /// through them (2 m grid, 0.5 m/s): the brute-force overlap test at `zones x movers`.
 fn generated_triggers(zones: usize, movers: usize) -> Result<World> {
@@ -485,6 +506,9 @@ fn main() -> Result<()> {
     let (name, world) = if let Some(n) = arg("--generated") {
         let n: usize = n.parse()?;
         (format!("generated-{n}"), generated(n)?)
+    } else if let Some(lamps) = arg("--generated-lamps") {
+        let world = generated_lamps(lamps.parse()?)?;
+        (world.id.clone(), world)
     } else if let Some(spec) = arg("--generated-triggers") {
         let (zones, movers) = spec
             .split_once('x')
@@ -634,6 +658,7 @@ fn main() -> Result<()> {
     let (mut frame_ms, mut frame_allocs, mut frame_bytes) = (vec![], vec![], vec![]);
     let (mut copy_ms, mut copy_allocs) = (vec![], vec![]);
     let (mut obs_ms, mut obs_allocs, mut obs_json_ms) = (vec![], vec![], vec![]);
+    let (mut light_ms, mut lights) = (vec![], json!(null));
     let mut instances = 0;
     for _ in 0..240 {
         runtime.step(&input);
@@ -644,6 +669,10 @@ fn main() -> Result<()> {
         let (a2, b2) = counters();
         frame_allocs.push((a2 - a) as f64);
         frame_bytes.push((b2 - b) as f64);
+        let t = Instant::now();
+        let packed = std::hint::black_box(axiom_runtime::lighting::pack(&frame));
+        light_ms.push(ms(t));
+        lights = json!({"drawn":packed.local_count,"dropped":packed.dropped,"culled":packed.culled_frustum});
         instances =
             frame.instances.len() + frame.views.iter().map(|v| v.instances.len()).sum::<usize>();
         let (a, _) = counters();
@@ -730,6 +759,7 @@ fn main() -> Result<()> {
         "instances":instances,
         "step":{"ticks":ticks,"ms":dist(step_ms),"allocs":dist(step_allocs),"alloc_bytes":dist(step_bytes)},
         "render_frame":{"ms":dist(frame_ms),"allocs":dist(frame_allocs),"alloc_bytes":dist(frame_bytes)},
+        "light_pack":{"ms":dist(light_ms),"local":lights},
         "instance_copy":{"ms":dist(copy_ms),"allocs":dist(copy_allocs)},
         "observation":{"ms":dist(obs_ms),"allocs":dist(obs_allocs),"json_ms":dist(obs_json_ms)},
         "state_clone":{"ms":dist(clone_ms),"allocs":dist(clone_allocs)},

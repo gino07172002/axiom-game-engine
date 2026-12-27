@@ -61,6 +61,12 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - **新增**:世界裡最多 256 個反射探針(以前 32 個),同時用 8 個:先看 `priority`,再看離攝影機多近,走動時自動換。`observe` 的 `ibl` 多了 `probes` 與 `in_use`(超過 8 個時)。動作 `render.bake_probes` 多了選填的 `probe`,只重拍一個。見 `docs/lighting.zh-TW.md`。
 - **新增**:動作 `render.material_values`:執行中改 `render.shaders` 材質的 `tint` 與參數,存進 checkpoint;外掛可在 `extract` 用 `RenderFrame::set_material_parameter`、`set_material_tint` 改單一幀。見 `docs/shaders.zh-TW.md`。
 - **新增**:自訂材質的 WGSL 函式 `axiom_environment`(探針與天空的反射)、`axiom_lightmap_light`(烘焙光照貼圖)、`axiom_screen_uv` 與 `axiom_scene_behind`(水與玻璃背後的畫面與深度)。這幾個名稱與 `axiom_sky_environment` 不能再當內容自己的函式名。
+- **新增**:`RuntimeSystem::before_frame`:外掛每個畫面呼叫一次的可變掛點,不影響模擬與重播。自己寫主迴圈的程式要在 `render_frame` 之前呼叫 `WorldRuntime::before_frame(seconds)`。見 `docs/user-guide.zh-TW.md`。
+- **新增**:外掛 HUD 可以顯示 `ui.document.images` 的圖片:`HudValues::image(path, id)` 配合文件的 `Image texture=@path`,以及 `Painter::image`。見 `docs/user-guide.zh-TW.md`。
+- **新增**:元件 `animation.attachment` 與動作 `animation.attach`:把任何實體掛在骨頭上(手上的東西、帽子),和骨頭同一步到位,執行中可以換手、放開,檢查點會存。ACL `rig SEL attach`。見 `docs/skeletal-animation.zh-TW.md`。
+- **新增**:動作 `animation.ik` 多了 `ramp_seconds`(權重平滑過去),而且可以只給 `weight` 或 `pole`;動作 `animation.grounding` 在執行中開關 `animation.ground_ik`。**破壞性**(只影響用欄位建立的程式):`IkArgs` 多了 `ramp_seconds`。
+- **新增**:`animation.spring` 的碰撞體可以是別的實體的骨骼(`entity`),也可以是平面(`normal`)。**破壞性**(只影響直接用 `axiom_animation::rig` 的程式):`SpringCollider` 多了 `entity`、`normal`;`CompiledSpring::apply_with_claims` 與 `debug_shapes` 多了 `others`,後者的碰撞體改以 `Shape` 給出。
+- 作用中的場景的局部燈光上限從 128 盞提高到 512 盞,全世界從 256 盞提高到 1024 盞(關著的也算)。每一幀仍然畫 32 盞。
 - **破壞性**(只影響自己組渲染的程式):`RenderFrame` 多了 `materials`(填 `Default::default()`)與 `probe_bakes`;`MeshRenderer::prepare` 多了 `reads_lightmap`(填 `&|_| false`),`MeshRenderer::layouts` 多回傳一個 layout,移除 `ShaderGpu::bind_for`。
 
 ## 未發行(引擎／玩法解耦 M6)

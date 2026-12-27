@@ -46,11 +46,16 @@ EDIT (any number, atomic):
   rig SEL spring CHAIN [root=BONE] [tip=BONE|none] [stiffness=0..64] [drag=0..1] [gravity=x,y,z] [radius=M]
         [colliders=ID,..|all] [enabled=on|off]   animation.spring chain (new chains need root=)
   rig SEL collider ID [bone=BONE] [radius=M] [offset=x,y,z] [tail=x,y,z|none]   sphere / capsule on a bone
+                                  [normal=x,y,z|none]: a plane instead, through offset; [entity=ENTITY|none]: on a
+                                  bone of another entity, or on that entity itself with bone=none
   rig SEL look CHAIN [bones=B[:W],..] [target=camera|point:x,y,z|ENTITY[:BONE]] [max_yaw=DEG] [max_pitch=DEG]
         [weight=0..1] [smoothing=S] [forward=x,y,z] [up=x,y,z] [enabled=on|off]   animation.look_at chain
   rig SEL spring|collider|look ID remove | rig SEL debug on|off (draw joints, colliders, facing rays)
   rig SEL ik ID socket=ENTITY[:BONE] [offset=x,y,z] | rig SEL ik ID socket=none   IK target follows a bone
                                   (one fixed step lag); each SEL needs an animation.player
+  rig SEL attach ENTITY[:BONE] [position=x,y,z] [rotation=x,y,z]   animation.attachment: any object with a transform
+                                  hangs on a bone (degrees; in the space of the bone) | rig SEL attach none (waits for
+                                  the action animation.attach) | rig SEL attach remove
   interact SEL [event=E] [prompt=TEXT] [range=M] [action=BUTTON]   interact.target on each object
                                   (defaults: event interacted declared with interactor/target, action interact -> KeyE)
   audio clip ID tone|engine|fountain|creak|footstep   procedural clip in audio.library

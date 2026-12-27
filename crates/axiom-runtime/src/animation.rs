@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{any::Any, collections::BTreeMap, sync::Arc};
 
+mod attach;
 #[path = "animation_choreo.rs"]
 mod choreo;
 #[path = "animation_parts.rs"]
@@ -231,6 +232,8 @@ struct Controller {
     fade: Option<Fade>,
     twists: BTreeMap<String, Arc<CompiledTwist>>,
     ik: BTreeMap<String, Arc<CompiledIk>>,
+    /// Weights on their way (`animation.ik` with `ramp_seconds`): (from, to, elapsed, duration).
+    ik_ramps: BTreeMap<String, (f32, f32, f32, f32)>,
     overrides: BTreeMap<usize, Quat>,
     fault: Option<String>,
     ik_results: BTreeMap<String, IkResult>,
@@ -391,6 +394,7 @@ impl Controller {
             playing: config.playing,
             speed: config.speed,
             ramp: None,
+            ik_ramps: BTreeMap::new(),
             looping: config.looping,
             pose: asset.skeleton.rest_pose(),
             sampled: asset.skeleton.rest_pose(),
@@ -473,6 +477,19 @@ impl Controller {
             }
         }
         Ok(())
+    }
+    /// Advances the IK weights on their way by `dt` seconds.
+    fn ramp_ik(&mut self, dt: f32) {
+        let ik = &mut self.ik;
+        self.ik_ramps.retain(|id, (from, to, elapsed, duration)| {
+            *elapsed += dt;
+            let k = (*elapsed / *duration).min(1.0);
+            if let Some(ik) = ik.get_mut(id) {
+                // In place: nobody else holds a player's constraints while it steps.
+                Arc::make_mut(ik).source.weight = (*from + (*to - *from) * k).clamp(0.0, 1.0);
+            }
+            k < 1.0
+        });
     }
     /// Advances `animation.morph` ramps by `dt` seconds; whether any ran.
     fn ramp_morphs(&mut self, dt: f32) -> bool {
@@ -844,12 +861,15 @@ pub struct AnimationSystem {
     scrubbed: Option<Scrub>,
     /// Reused list of this step's resolved rig targets.
     rig_points: Vec<Option<Vec3>>,
+    /// ..and of where the colliders of other entities are.
+    rig_frames: Vec<Option<Mat4>>,
     /// `animation.choreography` stages and the running one (`animation.stage`).
     choreo: choreo::Choreo,
     /// `behavior.program` animation reads this system publishes each step.
     reads: Vec<choreo::ReadSlot>,
     /// `animation.parts` click capsules.
     parts: parts::Parts,
+    attachments: attach::Attachments,
 }
 
 /// An entity posed by the editor's Animation timeline for one extraction: only the drawn
@@ -1119,6 +1139,8 @@ pub fn register(registry: &mut RuntimeRegistry) {
             let choreo = choreo::Choreo::build(state, &players)?;
             let reads = choreo::resolve_reads(state, &players)?;
             let parts = parts::Parts::build(state, &players)?;
+            let attachments = attach::Attachments::build(state, &players)?;
+            attachments.place(state, &players);
             let system = AnimationSystem {
                 players,
                 markers,
@@ -1127,9 +1149,11 @@ pub fn register(registry: &mut RuntimeRegistry) {
                 emit_fault: None,
                 scrubbed: None,
                 rig_points: vec![],
+                rig_frames: vec![],
                 choreo,
                 reads,
                 parts,
+                attachments,
             };
             system.check_rig_targets(state)?;
             system.publish(state);
@@ -1255,6 +1279,7 @@ impl RuntimeSystem for AnimationSystem {
                     }
                 }
             }
+            p.ramp_ik(FIXED_DT);
             if let Some(rig) = &mut p.rig {
                 // Rig simulation advances every step, also while paused.
                 rig.dt = FIXED_DT;
@@ -1283,6 +1308,7 @@ impl RuntimeSystem for AnimationSystem {
                 p.compose_morphs();
             }
         }
+        self.attachments.place(state, &self.players);
         let stage_done = self.stage_cycles();
         self.fire_markers(state);
         if stage_done {
@@ -1345,6 +1371,7 @@ impl RuntimeSystem for AnimationSystem {
             stage: self.choreo.save(),
             picks: self.parts.save(),
             pending: state.animation_cues.pending.clone(),
+            attached: self.attachments.save(),
         };
         Some(serde_json::to_value(saved).map_err(Into::into))
     }
@@ -1404,6 +1431,7 @@ impl RuntimeSystem for AnimationSystem {
         }
         self.choreo.load(saved.stage.as_ref())?;
         self.parts.load(saved.picks.as_ref())?;
+        (self.attachments).load(state, &self.players, saved.attached)?;
         state.animation_cues.pending = saved.pending;
         self.publish(state);
         Ok(())
@@ -1438,6 +1466,9 @@ impl RuntimeSystem for AnimationSystem {
             }
             if action == "pick" {
                 return self.pick_command(state, args);
+            }
+            if action == "attach" {
+                return self.attach_command(state, args);
             }
             if action == "inspect" {
                 let entity = args
@@ -1483,6 +1514,7 @@ impl RuntimeSystem for AnimationSystem {
             "stage_speed" => choreo::stage_speed_arg(args).map(drop),
             "stage_stop" => choreo::stage_stop_args(args),
             "pick" => Ok(()),
+            "attach" => self.plan_attach(state, args).map(drop),
             "inspect" => args
                 .get("entity")
                 .and_then(Value::as_str)
@@ -1608,6 +1640,8 @@ impl RuntimeSystem for AnimationSystem {
                 })
         });
         self.parts.transfer(&old.parts);
+        (self.attachments).transfer(&old.attachments, next, &self.players);
+        self.attachments.place(next, &self.players);
         self.publish(next);
         Ok(())
     }
@@ -1689,6 +1723,9 @@ impl RuntimeSystem for AnimationSystem {
         if let Some(pick) = self.parts.metrics() {
             out["pick"] = pick;
         }
+        if let Some(attached) = self.attachments.metrics() {
+            out["attached"] = attached;
+        }
         BTreeMap::from([("animation".into(), out)])
     }
 }
@@ -1736,6 +1773,7 @@ impl AnimationSystem {
             }
             "ik" => {
                 let a: IkArgs = serde_json::from_value(args.clone())?;
+                a.validate()?;
                 let mut bound = None;
                 let mut c =
                     p.ik.get(&a.id)
@@ -1752,19 +1790,32 @@ impl AnimationSystem {
                         bound = self.socket_now(state, entity, &socket);
                         c.socket = Some(socket);
                     }
-                    _ => anyhow::bail!("give either target or socket"),
+                    // Only the weight or the pole changes.
+                    _ => bound = p.rig.as_ref().and_then(|rig| rig.ik_target(&a.id)),
                 }
                 if let Some(pole) = a.pole {
                     c.pole = pole
                 }
                 if let Some(weight) = a.weight {
-                    c.weight = weight
+                    p.ik_ramps.remove(&a.id);
+                    if a.ramp_seconds > 0.0 {
+                        let ramp = (c.weight, weight, 0.0, a.ramp_seconds);
+                        p.ik_ramps.insert(a.id.clone(), ramp);
+                    } else {
+                        c.weight = weight
+                    }
                 }
                 p.ik.insert(a.id.clone(), Arc::new(c.compile(&p.asset.skeleton)?));
                 p.rebind_ik();
                 if let Some(rig) = &mut p.rig {
                     rig.set_ik_point(&a.id, bound);
                 }
+            }
+            "grounding" => {
+                let a: GroundArgs = serde_json::from_value(args.clone())?;
+                let rig = p.rig.as_mut();
+                let set = rig.is_some_and(|rig| rig.set_grounding(a.enabled));
+                ensure!(set, "{entity} has no working animation.ground_ik");
             }
             "morph" => {
                 let a: MorphArgs = serde_json::from_value(args.clone())?;
@@ -2173,6 +2224,8 @@ struct SavedPlayer {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ik: BTreeMap<String, axiom_animation::ik::TwoBoneIk>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ik_ramps: BTreeMap<String, (f32, f32, f32, f32)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     twists: BTreeMap<String, bool>,
     marker_fresh: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2273,6 +2326,9 @@ struct SavedAnimation {
     /// Plays queued by commands or other systems and not applied yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending: Vec<PlayArgs>,
+    /// What each entity with `animation.attachment` hangs on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    attached: BTreeMap<String, Option<axiom_animation::attach::Holder>>,
 }
 
 fn save_layer(c: &controller::Compiled, l: &controller::Layer) -> SavedLayer {
@@ -2326,6 +2382,7 @@ impl Controller {
                 .iter()
                 .map(|(id, c)| (id.clone(), c.source.clone()))
                 .collect(),
+            ik_ramps: self.ik_ramps.clone(),
             twists: self
                 .twists
                 .iter()
@@ -2450,6 +2507,17 @@ impl Controller {
             self.ik
                 .insert(id.clone(), Arc::new(c.compile(&self.asset.skeleton)?));
         }
+        for (id, (from, to, elapsed, duration)) in &s.ik_ramps {
+            ensure!(
+                self.ik.contains_key(id)
+                    && [from, to].iter().all(|w| (0.0..=1.0).contains(*w))
+                    && (0.0..=60.0).contains(duration)
+                    && (0.0..=*duration).contains(elapsed)
+                    && *duration > 0.0,
+                "invalid checkpoint IK ramp {id}"
+            );
+        }
+        self.ik_ramps.clone_from(&s.ik_ramps);
         for (id, enabled) in &s.twists {
             let mut t = self.twists[id].source.clone();
             t.enabled = *enabled;
