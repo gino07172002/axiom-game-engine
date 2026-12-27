@@ -475,7 +475,9 @@ impl LightCells {
         let count = cover(side);
         cells.from = low.extend(1.0 / side).to_array();
         cells.count = count.extend(0.0).to_array();
-        let half = Vec3::splat(side * 0.5);
+        // Far from the origin the corner of a cell is only known roughly.
+        let half = side * 0.5 + 1e-6 * low.abs().max(high.abs()).max_element();
+        let half = Vec3::splat(half);
         let [nx, ny, nz] = count.to_array().map(|n| n as usize);
         for (bit, light) in lights.iter().map(LightReach::of).enumerate() {
             let first = ((light.low - low) / side - 0.01).floor().max(Vec3::ZERO);
@@ -1799,6 +1801,35 @@ struct Point { p: vec4<f32>, n: vec4<f32> }
         }
         assert!(reaching > 20_000, "{reaching}");
         assert!(listed < all / 2, "{listed} of {all}, {reaching} reach");
+    }
+
+    #[test]
+    fn a_small_light_at_the_edge_of_a_cell_of_a_wide_grid() {
+        let lamp = |x: f32, range: f32| GpuLocalLight {
+            position_range: [x, 0.0, 0.0, range],
+            ..Zeroable::zeroed()
+        };
+        let ends = [lamp(-250_116.5, 1.0), lamp(250_116.5, 1.0)];
+        let grid = LightCells::of(&ends);
+        let (from, count) = (grid.from[0], grid.count[0]);
+        let mut reached = 0;
+        for edge in 1..count as usize {
+            for (light, point) in [(-0.004, 0.004), (0.004, -0.004)] {
+                let edge = from + edge as f32 / grid.from[3];
+                let (at, p) = (edge + light, edge + point);
+                if (p - at).abs() >= 0.01 {
+                    continue;
+                }
+                reached += 1;
+                let cells = LightCells::of(&[ends[0], ends[1], lamp(at, 0.01)]);
+                assert_eq!((cells.from, cells.count), (grid.from, grid.count));
+                let row = |v: f32| ((v - cells.from[1]) * cells.from[3]).floor();
+                let (x, yz) = (((p - from) * cells.from[3]).floor(), row(0.0));
+                let i = (x + count * (yz + cells.count[1] * yz)) as usize;
+                assert_ne!(cells.lights[i / 4][i % 4] & 4, 0, "{at} {p}");
+            }
+        }
+        assert!(reached > 200, "{reached}");
     }
 
     #[test]

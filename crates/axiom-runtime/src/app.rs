@@ -3204,6 +3204,7 @@ impl App {
     /// Player settings (plan S1), once per frame and only on change: loads the file when the
     /// world changes, applies changed settings to the host (master volume), and writes them
     /// back (atomically, on a short-lived thread: never file I/O on the frame).
+    /// A headless run reads the file and leaves it as it is.
     fn sync_player_settings(&mut self) {
         if self.runtime.state.compiled.source.id != self.settings_world {
             self.settings_world = self.runtime.state.compiled.source.id.clone();
@@ -3260,6 +3261,9 @@ impl App {
         }
         if rev != self.settings_written {
             self.settings_written = rev;
+            if self.is_headless() {
+                return;
+            }
             let path = self.settings_file(&self.settings_world);
             let text = serde_json::to_string_pretty(&settings.to_json()).unwrap_or_default();
             let _ = std::thread::Builder::new()
@@ -3277,6 +3281,13 @@ impl App {
                         eprintln!("settings: could not write {}: {e}", path.display());
                     }
                 });
+        }
+    }
+
+    /// The player's file comes before what commands and steps of a new world change.
+    fn read_settings_of_a_new_world(&mut self) {
+        if self.runtime.state.compiled.source.id != self.settings_world {
+            self.sync_player_settings();
         }
     }
 
@@ -4446,6 +4457,7 @@ impl App {
                 "apply or reload the inspector draft before playing"
             );
             let mut preview = self.prepare_runtime(world, rev)?;
+            self.runtime.apply_queued_settings();
             self.runtime.carry_player_settings(&mut preview);
             self.edit_runtime = Some(std::mem::replace(&mut self.runtime, preview));
         } else {
@@ -4635,6 +4647,7 @@ impl App {
     fn frame(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         // The frame profile includes write results and bridge requests handled here.
         let mut phases = FramePhases::start(Instant::now());
+        self.read_settings_of_a_new_world();
         self.poll_writes(std::time::Duration::ZERO)?;
         self.handle_commands();
         let now = Instant::now();
@@ -4730,10 +4743,7 @@ impl App {
         self.runtime.set_system_profiling(profiling);
         self.poll_world_watch(elapsed);
         let script_wait = self.prepare_current_shot()?;
-        // The player's file comes before what the first step changes.
-        if self.runtime.state.compiled.source.id != self.settings_world {
-            self.sync_player_settings();
-        }
+        self.read_settings_of_a_new_world();
         let mut steps = 0;
         if self.ui.playing && !self.ui.console && (self.focused || self.is_headless()) {
             steps = self.advance(if self.is_headless() {
@@ -5943,15 +5953,51 @@ mod tests {
         let mut settings = *app.runtime.player_settings().0;
         settings.master = 0.3;
         app.runtime.restore_player_settings(settings);
+        let queue = |app: &mut App, music: f64| {
+            let state = &mut app.runtime.state;
+            state.queue_setting("audio.music", json!(music)).unwrap();
+        };
+        queue(&mut app, 0.7);
         app.editor_play(true).unwrap();
-        assert_eq!(app.runtime.player_settings(), (&settings, 1));
-        app.runtime
-            .state
-            .queue_setting("audio.music", json!(0.2))
-            .unwrap();
+        settings.music = 0.7;
+        assert_eq!(app.runtime.player_settings(), (&settings, 2));
+        queue(&mut app, 0.2);
         app.editor_play(false).unwrap();
         settings.music = 0.2;
-        assert_eq!(app.runtime.player_settings(), (&settings, 2));
+        assert_eq!(app.runtime.player_settings(), (&settings, 3));
+        // What the editor's world asked for before Play is done, not still waiting.
+        app.runtime.apply_queued_settings();
+        assert_eq!(app.runtime.player_settings(), (&settings, 3));
+    }
+
+    /// A game writes what changed to the player's file; a headless run only reads the file.
+    #[test]
+    fn headless_runs_do_not_write_the_players_file() {
+        let dir = std::env::temp_dir().join(format!("axiom-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = editor_app_with(World::empty("settings"));
+        app.options.db = dir.join("world.sqlite");
+        let file = app.settings_file("settings");
+        let mut change = |headless: bool, music: f32| {
+            app.options.smoke_frames = headless.then_some(1);
+            app.sync_player_settings();
+            let mut settings = *app.runtime.player_settings().0;
+            settings.music = music;
+            app.runtime.restore_player_settings(settings);
+            app.sync_player_settings();
+        };
+        let written = |ms: u64| {
+            let end = Instant::now() + std::time::Duration::from_millis(ms);
+            while !file.exists() && Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            file.exists()
+        };
+        change(true, 0.3);
+        assert!(!written(500));
+        change(false, 0.4);
+        assert!(written(20_000));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

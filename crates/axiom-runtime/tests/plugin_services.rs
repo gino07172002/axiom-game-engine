@@ -342,6 +342,16 @@ fn queue_setting_changes_the_players_settings_at_the_end_of_the_step() {
     assert_eq!(changed, rev + 1);
     let hash = axiom_runtime::scenario::state_hash;
     assert_eq!(hash(&r).unwrap(), hash(&other).unwrap());
+    // A later command wins over what waits, and answers with it.
+    set(&mut r, "audio.music", json!(0.5)).unwrap();
+    set(&mut r, "audio.sfx", json!(0.5)).unwrap();
+    let sfx = RuntimeCommand::Setting {
+        key: "audio.sfx".into(),
+        value: json!(0.6),
+    };
+    let reply = r.command(&sfx).unwrap();
+    assert_eq!(reply["settings"]["audio.music"], 0.5);
+    assert_eq!(r.player_settings().0.sfx, 0.6);
     // One that waits outlives a reload and is no reason to refuse a save.
     set(&mut r, "audio.music", json!(0.2)).unwrap();
     let saved = r.checkpoint().unwrap();
@@ -353,6 +363,13 @@ fn queue_setting_changes_the_players_settings_at_the_end_of_the_step() {
     assert_eq!(other.player_settings().0.music, 1.0);
     r.restore_checkpoint(&saved).unwrap();
     assert_eq!(r.player_settings().0.music, 0.4);
+    // Another world has settings of its own; the host sees that they changed.
+    let changed = r.player_settings().1;
+    let mut elsewhere = world();
+    elsewhere.id = "elsewhere".into();
+    r.reconcile(elsewhere, 3).unwrap();
+    assert_eq!(r.player_settings().0.music, 1.0);
+    assert!(r.player_settings().1 > changed);
 }
 
 #[test]

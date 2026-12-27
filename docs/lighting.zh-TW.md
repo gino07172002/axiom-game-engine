@@ -31,7 +31,7 @@
 
 - 每個世界最多 **4 盞 directional**、**32 盞 point / spot / area**(所有帶 `render.light` 的實體都算,不論啟用與否或場景狀態,結果因此是確定的)。超過時交易失敗(`directional light budget exceeded` / `point/spot/area light budget exceeded`)。
 - GPU 的局部光陣列有 32 格,由編寫的燈光和 VFX 粒子光源(`vfx.library` renderer `light`)共用:**編寫的燈光先放(依實體編寫順序),VFX 光源接在後面(依 emitter 順序)**,放不下的丟棄。32 格沒有改:每格從 32 bytes 增加到 80 bytes,每個 view 的 uniform 從 1280 bytes 增加到 3072 bytes(8 個相機共 24 KB);加入天空後再增加到 3328 bytes(8 個相機共 26 KB);加入 `clip` 後每格 112 bytes,每個 view 4352 bytes(8 個相機共 34 KB);加入燈光方格(下一條)後每個 view 8448 bytes(8 個相機共 66 KB)。有 `clip` 的燈,盒子不在畫面裡時不佔格子。
-- **燈光方格**(`crates/axiom-runtime/src/lighting.rs` 的 `LightCells`):畫面用到的局部光所照得到的空間切成最多 1024 個立方格,每格記下哪些燈可能照到它。像素只算自己那一格的燈,不必 32 盞全部問一遍。面光源以燈面的長方形(圓形取外接的正方形)和正面那一側計算,所以長條燈不會再被背後或樓上的像素算到。結果與逐盞計算相同,只影響速度。同一個像素被很多盞燈照到時仍然是每盞都要算;要更快,就減少 `range` 或替房間裡的燈加 `clip`。燈沒有變動時方格不重算。
+- **燈光方格**(`crates/axiom-runtime/src/lighting.rs` 的 `LightCells`):畫面用到的局部光所照得到的空間切成最多 1024 個立方格,每格記下哪些燈可能照到它。像素只算自己那一格的燈,不必 32 盞全部問一遍。面光源以燈面的長方形(圓形取外接的正方形)和正面那一側計算,所以長條燈不會再被背後或樓上的像素算到。結果與逐盞計算相同,只影響速度。同一個像素被很多盞燈照到時仍然是每盞都要算;要更快,就減少 `range` 或替房間裡的燈加 `clip`。燈沒有變動時方格不重算。自訂材質自己逐盞取燈(`axiom_additional_light`)或用 `axiom_local_lights_banded` 時仍是全部的燈都算。
 
 ### 平行光(directional)
 

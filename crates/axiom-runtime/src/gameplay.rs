@@ -142,8 +142,9 @@ pub struct Gameplay {
     /// Open `ui.document` pages, bottom to top (`open` / `close` commands, plan M6).
     pub pages: Vec<String>,
     fade: Option<FadeProgress>,
-    /// A copy of the player's settings (kept by `WorldRuntime`), for setting sliders.
-    pub settings: axiom_core::settings::PlayerSettings,
+    /// A copy of the player's settings (kept by `WorldRuntime`), for setting sliders. Systems
+    /// cannot read them: replays would differ from player to player.
+    pub(crate) settings: axiom_core::settings::PlayerSettings,
 }
 struct Budget(usize);
 impl Budget {
@@ -370,7 +371,7 @@ impl Gameplay {
             .with_context(|| format!("unknown slider {widget}"))
     }
     /// The committed value of slider `s`: its variable, else its last successful `slide`.
-    pub fn slider_value(&self, s: &BoundSlider) -> f64 {
+    pub(crate) fn slider_value(&self, s: &BoundSlider) -> f64 {
         if let Some(key) = &s.setting {
             return self.settings.number(key).unwrap_or(s.value);
         }
