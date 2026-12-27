@@ -15,15 +15,21 @@
 //! and the wheel, gathered between frames ([`Hud::area`]).
 
 use crate::{
-    content_hud::Nav,
+    bound_ui::PreparedImage,
+    content_hud::{straight_alpha, Nav},
     marks::{Marks, Painter},
     ui::Action,
     ui_host::{check_target, Pointer},
     world::{RuntimeState, WorldRuntime},
 };
 use anyhow::{Context, Result};
-use axiom_ui::{wgpu, App, FontSystem, KeyModifiers, PointerButton, UiKeyEvent, UiSession};
-use std::{borrow::Cow, cell::RefCell, fmt::Write, rc::Rc, sync::Arc, time::Instant};
+use axiom_ui::{
+    wgpu, App, FontSystem, KeyModifiers, PointerButton, ResourceHandle, TextureFilter, UiKeyEvent,
+    UiSession,
+};
+use std::{
+    borrow::Cow, cell::RefCell, collections::BTreeMap, fmt::Write, rc::Rc, sync::Arc, time::Instant,
+};
 
 /// How far (logical pixels) the pointer may move in a click on an area.
 const CLICK_SLOP: f32 = 6.0;
@@ -146,6 +152,7 @@ pub struct HudValues<'a> {
     fresh: bool,
     revised: bool,
     reveal: &'a mut Option<(String, String)>,
+    pictures: &'a mut Vec<Picture>,
 }
 
 impl HudValues<'_> {
@@ -166,6 +173,22 @@ impl HudValues<'_> {
         if self.session.state_bool(path) != Some(value) {
             self.session.set_state(path, value);
         }
+    }
+    /// Shows the picture `id` of the content's `ui.document.images` in what the document binds
+    /// with `texture=@path` (`Image texture=@icon w=48 h=48 fit="contain"`); nothing for an ID
+    /// that the content does not have, such as "".
+    pub fn image(&mut self, path: &str, id: &str) {
+        if let Some(picture) = self.pictures.iter_mut().find(|p| p.path == path) {
+            if picture.id != id {
+                id.clone_into(&mut picture.id);
+            }
+            return;
+        }
+        self.pictures.push(Picture {
+            path: path.to_owned(),
+            id: id.to_owned(),
+            image: None,
+        });
     }
     /// The value of the slider `#name <-> name -> name`. While the pointer drags it, it keeps
     /// what the pointer gives. Returns what it shows.
@@ -202,6 +225,21 @@ pub(crate) struct Control {
     usable: Option<[f32; 2]>,
 }
 
+/// A picture that a document shows.
+struct Picture {
+    path: String,
+    /// Its ID in `ui.document.images`.
+    id: String,
+    image: Option<Arc<PreparedImage>>,
+}
+
+/// The pictures on the renderer of a session, which belongs to a device and a format.
+#[derive(Default)]
+struct Uploaded {
+    on: Option<(wgpu::Device, wgpu::TextureFormat)>,
+    images: Vec<(Arc<PreparedImage>, ResourceHandle)>,
+}
+
 struct Entry {
     /// The system's ID in the world's schedule.
     system: String,
@@ -213,6 +251,8 @@ struct Entry {
     commands: Rc<RefCell<Vec<HudCommand>>>,
     /// The elements that give the pointer to the HUD.
     areas: Vec<String>,
+    pictures: Vec<Picture>,
+    uploaded: Uploaded,
     /// `Hud::update` has not run on this document yet.
     fresh: bool,
     shown: bool,
@@ -307,6 +347,70 @@ impl Entry {
 
     fn has(&self, id: &str) -> bool {
         self.rect(id).is_some()
+    }
+
+    /// Finds what the pictures show now, and lets go of what the content no longer has.
+    fn find_pictures(&mut self, images: Option<&BTreeMap<String, Arc<PreparedImage>>>) {
+        for picture in &mut self.pictures {
+            let image = images.and_then(|images| images.get(&picture.id));
+            if picture.image.as_ref().map(Arc::as_ptr) != image.map(Arc::as_ptr) {
+                picture.image = image.cloned();
+            }
+        }
+        let session = &mut self.session;
+        self.uploaded.images.retain(|(image, handle)| {
+            let kept = images.is_some_and(|all| all.values().any(|i| Arc::ptr_eq(i, image)));
+            if !kept {
+                session.release_texture(*handle);
+            }
+            kept
+        });
+    }
+
+    /// Uploads the pictures that are shown for the first time and binds them all.
+    fn show_pictures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+    ) {
+        if self.pictures.is_empty() {
+            return;
+        }
+        // The session makes a new renderer for another device or format.
+        let same = |(on, as_): &(wgpu::Device, _)| on == device && *as_ == format;
+        if !self.uploaded.on.as_ref().is_some_and(same) {
+            self.uploaded.images.clear();
+            self.uploaded.on = Some((device.clone(), format));
+        }
+        for picture in &self.pictures {
+            let mut handle = 0;
+            if let Some(image) = &picture.image {
+                let images = &mut self.uploaded.images;
+                let known = images.iter().find(|(i, _)| Arc::ptr_eq(i, image));
+                handle = match known {
+                    Some((_, handle)) => handle.id,
+                    None => {
+                        let [w, h] = image.image.size;
+                        let new = self.session.upload_texture_rgba(
+                            device,
+                            queue,
+                            format,
+                            w as u32,
+                            h as u32,
+                            &straight_alpha(image),
+                            false,
+                            TextureFilter::Linear,
+                        );
+                        images.push((image.clone(), new));
+                        new.id
+                    }
+                };
+            }
+            if self.session.state_f64(&picture.path) != Some(f64::from(handle)) {
+                self.session.set_state(&picture.path, f64::from(handle));
+            }
+        }
     }
 
     /// Lays the document out, and scrolls to what the HUD asked to see.
@@ -479,8 +583,10 @@ impl PluginHuds {
                         || entry.fresh,
                     fresh: std::mem::take(&mut entry.fresh),
                     reveal: &mut reveal,
+                    pictures: &mut entry.pictures,
                 },
             );
+            entry.find_pictures(state.gameplay.as_ref().map(|g| &g.images));
             // Hit areas follow the values and the size at once.
             if entry.shown {
                 entry.lay_out(w, h, reveal)?;
@@ -545,6 +651,8 @@ impl PluginHuds {
             session,
             commands,
             areas: areas.iter().map(|id| (*id).to_owned()).collect(),
+            pictures: Vec::new(),
+            uploaded: Uploaded::default(),
             fresh: true,
             shown: false,
             rev: 0,
@@ -1089,6 +1197,7 @@ impl PluginHuds {
             )?;
         }
         for entry in self.entries.iter_mut().filter(|e| e.shown) {
+            entry.show_pictures(device, queue, target.format());
             draws += entry
                 .session
                 .encode_to_view(
@@ -1432,6 +1541,74 @@ Window #root \"\" pointer_events=none:
             .unwrap();
         over.shown = true;
         assert_eq!(huds.pointer(Pointer::Up, at.0, at.1).unwrap(), (true, None));
+    }
+
+    /// A document shows the content's pictures by their IDs, each uploaded once.
+    #[test]
+    fn a_document_shows_pictures_of_the_content() {
+        let registry = crate::installed_registry();
+        let world = axiom_core::ContentPackage::load(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/axiom-town"),
+            &registry.authoring,
+        )
+        .unwrap()
+        .world;
+        let mut runtime = WorldRuntime::new(world, 1, registry).unwrap();
+        crate::bound_ui::prepare_assets(runtime.state.gameplay.as_mut()).unwrap();
+        let images = runtime.state.gameplay.unwrap().images;
+        let mut huds = written(
+            "use Studio
+
+Window #root \"\" pointer_events=none:
+  Row anchor=top-left offset=20,20 gap=12:
+    Image #a texture=@a w=40 h=40
+    Image #b texture=@b w=40 h=40
+    Image #c texture=@c w=40 h=40
+",
+        );
+        let Some((device, queue, target)) = crate::content_hud::test_target([1280, 720]) else {
+            return;
+        };
+        let mut show = |ids: [&str; 3], images| {
+            let entry = &mut huds.entries[0];
+            let (mut scratch, mut reveal) = (String::new(), None);
+            let mut values = HudValues {
+                session: &mut entry.session,
+                scratch: &mut scratch,
+                held: None,
+                fresh: true,
+                revised: true,
+                reveal: &mut reveal,
+                pictures: &mut entry.pictures,
+            };
+            for (path, id) in ["a", "b", "c"].into_iter().zip(ids) {
+                values.image(path, id);
+            }
+            entry.find_pictures(images);
+            huds.render_or_fail(&device, &queue, &target, 1.0, 16.0);
+            assert!(huds.take_failure().is_none());
+            let entry = &mut huds.entries[0];
+            let shown = ["a", "b", "c"].map(|path| entry.session.state_f64(path).unwrap());
+            (shown, entry.uploaded.images.len())
+        };
+        let ([a, b, c], uploaded) = show(["tracker", "dialog", "missing"], Some(&images));
+        assert!(a > 0.0 && b > 0.0 && a != b);
+        assert_eq!((c, uploaded), (0.0, 2));
+        // The same picture twice, and one that was there before.
+        let shown = show(["dialog", "dialog", ""], Some(&images));
+        assert_eq!(shown, ([b, b, 0.0], 2));
+        assert_eq!(
+            show(["tracker", "dialog", ""], Some(&images)).0,
+            [a, b, 0.0]
+        );
+        // Another content has other pictures, or none.
+        let mut other = images.clone();
+        other.retain(|id, _| id == "dialog");
+        assert_eq!(
+            show(["tracker", "dialog", ""], Some(&other)),
+            ([0.0, b, 0.0], 1)
+        );
+        assert_eq!(show(["tracker", "dialog", ""], None), ([0.0; 3], 0));
     }
 
     /// A button whose middle is covered is asked again where it was pressed.

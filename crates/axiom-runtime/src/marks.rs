@@ -129,13 +129,32 @@ impl Painter<'_> {
         [x, y, w, h]
     }
 
+    /// The picture `id` of the content's `ui.document.images`, stretched over `[x, y, w, h]` and
+    /// multiplied by `tint` (white leaves it as it is). Nothing when the content has no such
+    /// image.
+    pub fn image(&mut self, rect: [f32; 4], id: &str, tint: [u8; 4]) {
+        self.picture(rect, id, tint, None);
+    }
+
     /// A nine-slice frame of the content's `ui.document` theme, stretched over
     /// `[x, y, w, h]`. Nothing when the content has no such image.
     pub fn frame(&mut self, rect: [f32; 4], frame: &UiFrame, opacity: f32) {
-        let Some(image) = self.gameplay.and_then(|g| g.images.get(&frame.image)) else {
+        let tint = [255, 255, 255, (opacity.clamp(0.0, 1.0) * 255.0) as u8];
+        let nine_slice = NineSlice {
+            margins: frame.slice,
+            center: match frame.center {
+                FrameCenter::Stretch => NineSliceCenter::Stretch,
+                FrameCenter::Tile => NineSliceCenter::Tile,
+                FrameCenter::Hidden => NineSliceCenter::Hidden,
+            },
+        };
+        self.picture(rect, &frame.image, tint, Some(nine_slice));
+    }
+
+    fn picture(&mut self, rect: [f32; 4], id: &str, tint: [u8; 4], nine_slice: Option<NineSlice>) {
+        let Some(image) = self.gameplay.and_then(|g| g.images.get(id)) else {
             return;
         };
-        let tint = [255, 255, 255, (opacity.clamp(0.0, 1.0) * 255.0) as u8];
         if shape(rect, 0.0).validate().is_err() || tint[3] == 0 {
             return;
         }
@@ -147,14 +166,7 @@ impl Painter<'_> {
             src_rect: Rect::new(0.0, 0.0, w as f32, h as f32),
             dst_rect: Rect::new(x, y, rw, rh),
             tint: rgba(tint),
-            nine_slice: Some(NineSlice {
-                margins: frame.slice,
-                center: match frame.center {
-                    FrameCenter::Stretch => NineSliceCenter::Stretch,
-                    FrameCenter::Tile => NineSliceCenter::Tile,
-                    FrameCenter::Hidden => NineSliceCenter::Hidden,
-                },
-            }),
+            nine_slice,
         });
     }
 
@@ -499,6 +511,32 @@ mod tests {
             assert!(huds.render_or_fail(device, queue, target, 1.5, 16.0) > 0);
             assert!(huds.take_failure().is_none());
         }
+        // A picture that is no frame, by its ID.
+        let (mut marks, fonts) = (Marks::default(), FontSystem::with_system_defaults());
+        let gameplay = runtime.state.gameplay.as_ref();
+        marks.begin(gameplay, [800.0, 600.0]);
+        let mut painter = Painter {
+            pointer: None,
+            marks: &mut marks,
+            fonts: &fonts,
+            gameplay,
+        };
+        painter.image([4.0, 5.0, 60.0, 70.0], "tracker", [9, 8, 7, 200]);
+        painter.image([4.0, 5.0, 60.0, 70.0], "missing", [255; 4]);
+        painter.image([4.0, f32::NAN, 60.0, 70.0], "tracker", [255; 4]);
+        painter.image([4.0, 5.0, 60.0, 70.0], "tracker", [255, 255, 255, 0]);
+        marks.list.validate().unwrap();
+        let [w, h] = gameplay.unwrap().images["tracker"].image.size;
+        assert_eq!(
+            marks.list.commands,
+            [DisplayCmd::DrawImage {
+                texture: marks.images[0].0,
+                src_rect: Rect::new(0.0, 0.0, w as f32, h as f32),
+                dst_rect: Rect::new(4.0, 5.0, 60.0, 70.0),
+                tint: rgba([9, 8, 7, 200]),
+                nine_slice: None,
+            }]
+        );
         runtime.state.gameplay = None;
         prepare(&mut huds, &runtime);
         assert!(huds.marks.images.is_empty());

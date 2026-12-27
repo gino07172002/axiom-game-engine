@@ -274,13 +274,7 @@ impl Gpu {
                 continue;
             }
             let [w, h] = image.image.size;
-            // Axiom UI draws images with straight alpha; egui keeps them premultiplied.
-            let rgba: Vec<u8> = image
-                .image
-                .pixels
-                .iter()
-                .flat_map(|c| c.to_srgba_unmultiplied())
-                .collect();
+            let rgba = straight_alpha(image);
             self.renderer.upload_rgba_texture(
                 &self.device,
                 queue,
@@ -292,6 +286,12 @@ impl Gpu {
             self.uploaded.push(*handle);
         }
     }
+}
+
+/// Axiom UI draws images with straight alpha; egui keeps them premultiplied.
+pub(crate) fn straight_alpha(image: &PreparedImage) -> Vec<u8> {
+    let pixels = image.image.pixels.iter();
+    pixels.flat_map(|c| c.to_srgba_unmultiplied()).collect()
 }
 
 /// What a target does when used.

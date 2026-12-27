@@ -1152,6 +1152,12 @@ pub trait RuntimeSystem: Any + Send {
     ) -> Result<()> {
         Ok(())
     }
+    /// Once before each drawn frame, after its fixed steps, also while the game waits: for work
+    /// that only the picture needs (which lamps to show, what a camera sees), however many
+    /// steps the frame had. `seconds` since the last one. What it leaves in `self` is for
+    /// [`Self::extract`]: a replay draws other frames, so `step` and `save_state` must not
+    /// read it.
+    fn before_frame(&mut self, _state: &RuntimeState, _seconds: f32) {}
     /// Adds what this system draws. A camera belongs where the step put it: static meshes were
     /// left out by where the cameras were before any system extracted, for the picture and for
     /// the reflection probes near it, so a cut made here shows places with holes.
@@ -3877,6 +3883,16 @@ impl WorldRuntime {
     /// IDs of the installed systems in step order.
     pub fn system_ids(&self) -> impl ExactSizeIterator<Item = &str> {
         self.systems.iter().map(|(id, _)| id.as_str())
+    }
+    /// Lets the systems prepare a drawn frame ([`RuntimeSystem::before_frame`]). A host calls it
+    /// once before [`Self::render_frame`].
+    pub fn before_frame(&mut self, seconds: f32) {
+        if self.state.poisoned {
+            return;
+        }
+        for (_, system) in &mut self.systems {
+            system.before_frame(&self.state, seconds);
+        }
     }
     /// Starts or stops measuring each system's `step` wall time (debug tooling; the
     /// simulation is unchanged). Turning it on allocates one slot per system, once.

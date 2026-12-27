@@ -752,3 +752,78 @@ fn discover_lists_the_plugin_services() {
         assert!(services.contains_key(name), "missing service {name}");
     }
 }
+
+/// Counts its steps and what the frames between them saw.
+#[derive(Default)]
+struct PerFrame {
+    steps: u32,
+    frames: Vec<(u64, f32)>,
+}
+
+impl RuntimeSystem for PerFrame {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn checkpoint_supported(&self) -> bool {
+        true
+    }
+    fn step(&mut self, _: &mut RuntimeState, _: &ActionMap) {
+        self.steps += 1;
+    }
+    fn before_frame(&mut self, state: &RuntimeState, seconds: f32) {
+        self.frames.push((state.tick, seconds));
+    }
+}
+
+struct PerFramePlugin;
+
+impl Plugin for PerFramePlugin {
+    fn id(&self) -> &str {
+        "test.per_frame"
+    }
+    fn register(&self, registry: &mut RuntimeRegistry) {
+        let id = "per_frame.step";
+        registry
+            .authoring
+            .capabilities
+            .insert("per_frame".into(), 1);
+        registry.authoring.systems.insert(
+            id.into(),
+            SystemDescriptor {
+                id: id.into(),
+                capability: "per_frame".into(),
+                phase: 10,
+                after: vec![],
+                reads: vec![],
+                writes: vec![],
+            },
+        );
+        registry
+            .factories
+            .insert(id.into(), |_| Ok(Box::new(PerFrame::default())));
+    }
+}
+
+#[test]
+fn a_system_prepares_each_drawn_frame_once_whatever_the_steps() {
+    let mut world = World::empty("per_frame");
+    world.capabilities.insert("per_frame".into(), 1);
+    world.systems = vec!["per_frame.step".into()];
+    let runtime = || {
+        let registry = RuntimeRegistry::core().with(PerFramePlugin);
+        WorldRuntime::new(world.clone(), 1, registry).unwrap()
+    };
+    let (mut slow, mut undrawn) = (runtime(), runtime());
+    // A picture at 10 a second, then one while the game waits.
+    for _ in 0..12 {
+        slow.step(&ActionMap::default());
+        undrawn.step(&ActionMap::default());
+    }
+    slow.before_frame(0.1);
+    slow.before_frame(0.02);
+    let system = slow.system::<PerFrame>().unwrap();
+    assert_eq!(system.steps, 12);
+    assert_eq!(system.frames, [(12, 0.1), (12, 0.02)]);
+    let hash = axiom_runtime::scenario::state_hash;
+    assert_eq!(hash(&slow).unwrap(), hash(&undrawn).unwrap());
+}

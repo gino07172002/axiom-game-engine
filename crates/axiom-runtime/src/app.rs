@@ -4792,12 +4792,13 @@ impl App {
         self.poll_world_watch(elapsed);
         let script_wait = self.prepare_current_shot()?;
         let mut steps = 0;
+        let seconds = if self.is_headless() {
+            1.0 / 60.0
+        } else {
+            elapsed
+        };
         if self.ui.playing && !self.ui.console && (self.focused || self.is_headless()) {
-            steps = self.advance(if self.is_headless() {
-                1.0 / 60.0
-            } else {
-                elapsed
-            });
+            steps = self.advance(seconds);
         } else {
             self.accumulator = 0.0;
             self.tapped.clear();
@@ -5236,6 +5237,7 @@ impl App {
         self.frames += 1;
         let final_frame = self.options.smoke_frames.is_some_and(|n| self.frames >= n);
         phases.mark("actions_history_audio");
+        self.runtime.before_frame(seconds);
         let screen = self.screen();
         let frame = if self.chrome() {
             self.editor
