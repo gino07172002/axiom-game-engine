@@ -1,6 +1,6 @@
 // Reflection Probes & Image-Based Lighting (Phase E1, bindings 6-10 of group 0).
 // Shared by scene (render.mesh cubes), mesh (GLB / static_mesh / geometry), and custom surface shaders.
-// Cube array slots 0..7 = active scene reflection probes (priority-sorted); slot 8 = global sky IBL.
+// Cube array slots 0..7 = active reflection probes, wherever each stays (`params.z`); slot 8 = global sky IBL.
 struct GpuReflectionProbe {
     // xyz = world center, w = specular intensity
     center_intensity: vec4<f32>,

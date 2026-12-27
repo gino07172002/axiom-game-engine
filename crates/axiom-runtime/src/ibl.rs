@@ -1158,10 +1158,68 @@ pub struct FrameWorldSig {
     pub sky: u64,
 }
 
-/// CPU-sorted active reflection probe plan for one rendered frame.
+/// The world instance and ID of the probe that has each cube layer.
+pub(crate) type LayerOwners = [Option<(u64, String)>; MAX_PROBES];
+
+/// What decides which probes a frame uses, besides the probes themselves.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ProbeChoice<'a> {
+    /// The cameras; without any, distance does not count.
+    pub eyes: &'a [Vec3],
+    /// The probes of the last frame ([`IblGpu::layer_owners`]): they keep their layers.
+    pub owners: Option<&'a LayerOwners>,
+    /// Whether those also win against one that is only a little nearer, so a camera that walks
+    /// to and fro does not have two probes captured in turn. Not for a strict capture: its
+    /// picture must not depend on the way the camera came.
+    pub sticky: bool,
+}
+
+impl ProbeChoice<'_> {
+    fn owner_layer(&self, world: u64, id: &str) -> Option<usize> {
+        self.owners?.iter().position(|owner| {
+            owner
+                .as_ref()
+                .is_some_and(|(w, owner)| *w == world && owner == id)
+        })
+    }
+
+    /// Meters from the nearest camera to the box of `sp`; less than any distance inside it.
+    fn distance(&self, sp: &SceneProbe, world: u64) -> f32 {
+        let extents = Vec3::from_array(sp.probe.box_extents);
+        let distance = self
+            .eyes
+            .iter()
+            .map(|eye| {
+                ((*eye - sp.position).abs() - extents)
+                    .max(Vec3::ZERO)
+                    .length()
+            })
+            .min_by(f32::total_cmp)
+            .filter(|d| *d > 0.0);
+        match distance {
+            None => f32::NEG_INFINITY,
+            Some(d) if self.sticky && self.owner_layer(world, &sp.id).is_some() => {
+                d * KEPT_PROBE_DISTANCE - KEPT_PROBE_METERS
+            }
+            Some(d) => d,
+        }
+    }
+}
+
+/// A probe in use counts as this much nearer than it is ([`ProbeChoice::sticky`]).
+const KEPT_PROBE_DISTANCE: f32 = 0.8;
+const KEPT_PROBE_METERS: f32 = 1.0;
+
+/// The probes one rendered frame uses, in the order they cover each other.
 #[derive(Clone, Debug)]
 pub struct IblPlan {
     pub probes: Vec<SceneProbe>,
+    /// The cube layer of each of `probes`.
+    pub(crate) layers: Vec<usize>,
+    /// How often `render.bake_probes` named each of `probes`.
+    bakes: Vec<u64>,
+    /// Enabled probes of the frame, those left out included.
+    declared: usize,
     pub uniform: IblUniform,
     pub equirect_sky: Option<(String, f32, f32, f32)>,
     pub world_sig: FrameWorldSig,
@@ -1184,19 +1242,27 @@ impl IblPlan {
         world_sig: FrameWorldSig,
         failed_paths: &BTreeMap<String, String>,
     ) -> Self {
-        Self::build_with_atlases(frame, world_sig, failed_paths, &|_| None)
+        let choice = ProbeChoice::default();
+        Self::build_with_atlases(frame, world_sig, failed_paths, choice, &|_| None)
     }
 
-    /// [`Self::build_filtered`] with the content of the lightmap atlases the renderer samples,
-    /// so an `OnChange` scene probe re-bakes once an atlas of a mesh it captures finishes
-    /// loading, is replaced on disk, or falls back.
-    pub fn build_with_atlases(
+    /// [`Self::build_filtered`] with the cameras and the probes in use (`choice`), and with the
+    /// content of the lightmap atlases the renderer samples, so an `OnChange` scene probe
+    /// re-bakes once an atlas of a mesh it captures finishes loading, is replaced on disk, or
+    /// falls back.
+    ///
+    /// Of more probes than fit, those of the highest priority are used, then those whose box a
+    /// camera is in, then the nearest boxes, the smaller ones and the first IDs. In use they
+    /// cover each other by priority, then smaller box, then ID, wherever the cameras are.
+    pub(crate) fn build_with_atlases(
         frame: &RenderFrame,
         world_sig: FrameWorldSig,
         failed_paths: &BTreeMap<String, String>,
+        choice: ProbeChoice<'_>,
         atlas: crate::probe_reach::AtlasContent<'_>,
     ) -> Self {
-        let mut active: Vec<SceneProbe> = frame
+        let world = frame.world_instance_id;
+        let mut usable: Vec<(f32, &SceneProbe)> = frame
             .probes
             .iter()
             .filter(|sp| match &sp.probe.source {
@@ -1205,25 +1271,47 @@ impl IblPlan {
                 }
                 _ => true,
             })
-            .cloned()
+            .map(|sp| (0.0, sp))
             .collect();
-        // Sort by descending priority, tie-broken by smaller box volume (nested room wins),
-        // then deterministic entity ID.
-        active.sort_by(|a, b| {
-            let vol = |p: &SceneProbe| {
-                p.probe.box_extents[0] * p.probe.box_extents[1] * p.probe.box_extents[2]
-            };
-            b.probe
-                .priority
-                .cmp(&a.probe.priority)
-                .then_with(|| {
-                    vol(a)
-                        .partial_cmp(&vol(b))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
+        let volume = |sp: &SceneProbe| sp.probe.box_extents.iter().product::<f32>();
+        let covers = |a: &SceneProbe, b: &SceneProbe| {
+            volume(a)
+                .total_cmp(&volume(b))
                 .then_with(|| a.id.cmp(&b.id))
+        };
+        if usable.len() > MAX_PROBES {
+            for (distance, sp) in &mut usable {
+                *distance = choice.distance(sp, world);
+            }
+            usable.sort_unstable_by(|(near_a, a), (near_b, b)| {
+                (b.probe.priority.cmp(&a.probe.priority))
+                    .then_with(|| near_a.total_cmp(near_b))
+                    .then_with(|| covers(a, b))
+            });
+            usable.truncate(MAX_PROBES);
+        }
+        usable.sort_unstable_by(|(_, a), (_, b)| {
+            (b.probe.priority.cmp(&a.probe.priority)).then_with(|| covers(a, b))
         });
-        active.truncate(MAX_PROBES);
+        let active: Vec<SceneProbe> = usable.into_iter().map(|(_, sp)| sp.clone()).collect();
+        // A probe that was in use stays in its layer; the others take the free ones.
+        let kept: Vec<Option<usize>> = active
+            .iter()
+            .map(|sp| choice.owner_layer(world, &sp.id))
+            .collect();
+        let mut free = (0..MAX_PROBES).filter(|layer| !kept.contains(&Some(*layer)));
+        let layers: Vec<usize> = kept
+            .iter()
+            .map(|layer| {
+                layer
+                    .or_else(|| free.next())
+                    .expect("one layer for each probe in use")
+            })
+            .collect();
+        let bakes = active
+            .iter()
+            .map(|sp| frame.probe_bakes.get(&sp.id).copied().unwrap_or(0))
+            .collect();
 
         let mut uniform = IblUniform::default();
         uniform.header[0] = active.len() as f32;
@@ -1244,7 +1332,7 @@ impl IblPlan {
                 params: [
                     sp.probe.diffuse_intensity,
                     sp.probe.priority as f32,
-                    slot as f32,
+                    layers[slot] as f32,
                     0.0,
                 ],
             };
@@ -1271,6 +1359,9 @@ impl IblPlan {
         let content = crate::probe_reach::signatures(frame, &active, atlas);
         Self {
             probes: active,
+            layers,
+            bakes,
+            declared: frame.probes.len(),
             uniform,
             equirect_sky,
             world_sig,
@@ -1558,13 +1649,14 @@ fn probe_signature(
     world_instance_id: u64,
     world_sig: FrameWorldSig,
     content: u64,
-    bake_epoch: u64,
+    // Of all probes, and of this one alone.
+    bakes: (u64, u64),
     sky_baked_sig: Option<u64>,
 ) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     world_instance_id.hash(&mut h);
     sp.id.hash(&mut h);
-    bake_epoch.hash(&mut h);
+    bakes.hash(&mut h);
     match &sp.probe.source {
         ReflectionProbeSource::Scene {
             near,
@@ -1746,8 +1838,10 @@ pub struct IblGpu {
     core_build_error: Option<(u64, String)>,
     pipeline_builds: u64,
     last_build_ms: f64,
-    /// Per-slot `(world_instance_id, owner_id, signature)` so neither a probe shifting into
-    /// another probe's slot nor a freshly switched/restarted world with the same probe ID can
+    /// The probe each cube layer is given to, baked or not.
+    layer_owners: LayerOwners,
+    /// What each cube layer (and the sky's) shows: `(world_instance_id, owner_id, signature)`, so
+    /// neither a probe that takes another probe's layer nor a freshly switched/restarted world with the same probe ID can
     /// EVER sample a stale cubemap while waiting to bake.
     slot_state: [Option<(u64, String, u64)>; MAX_PROBES + 1],
     /// Round-robin cursor preventing high-priority moving `OnChange` probes from starving others.
@@ -1764,6 +1858,7 @@ pub struct IblGpu {
     /// a 17+ HDRI reload batch before the next frame!) automatically clears `failed_images`.
     failed_tokens: BTreeMap<String, PublishToken>,
     /// Observable counters of the last frame.
+    last_declared_probes: usize,
     pub last_active_probes: usize,
     pub last_bakes: u64,
     pub total_bakes: u64,
@@ -1914,6 +2009,8 @@ impl IblGpu {
             sampler,
             allocated: false,
             bake: None,
+            layer_owners: Default::default(),
+            last_declared_probes: 0,
             build_job: None,
             live_build_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             build_spawns: 0,
@@ -1987,6 +2084,8 @@ impl IblGpu {
         let zero = IblUniform::default();
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&zero));
         self.slot_state.fill(None);
+        self.layer_owners.fill(None);
+        self.last_declared_probes = 0;
         self.last_active_probes = 0;
         self.last_bakes = 0;
         self.last_has_sky_ibl = false;
@@ -2484,6 +2583,14 @@ impl IblGpu {
         sync_bake: bool,
         scene_capture_ready: bool,
     ) -> PreparedIblFrame {
+        for (layer, owner) in self.layer_owners.iter_mut().enumerate() {
+            let index = plan.layers.iter().position(|l| *l == layer);
+            let id = index.map(|i| plan.probes[i].id.as_str());
+            let current = owner.as_ref().map(|(world, id)| (*world, id.as_str()));
+            if current != id.map(|id| (plan.world_instance_id, id)) {
+                *owner = id.map(|id| (plan.world_instance_id, id.to_owned()));
+            }
+        }
         if !self.allocated {
             return PreparedIblFrame {
                 sky_image: None,
@@ -2542,11 +2649,12 @@ impl IblGpu {
         let mut refresh_candidates = Vec::new();
 
         for (slot, sp) in plan.probes.iter().enumerate() {
-            let owner_matches = self.slot_state[slot]
+            let baked = &self.slot_state[plan.layers[slot]];
+            let owner_matches = baked
                 .as_ref()
                 .is_some_and(|(inst, owner, _)| *inst == plan.world_instance_id && owner == &sp.id);
             let current_sig = if owner_matches {
-                self.slot_state[slot].as_ref().map(|(_, _, s)| *s)
+                baked.as_ref().map(|(_, _, s)| *s)
             } else {
                 None
             };
@@ -2555,7 +2663,7 @@ impl IblGpu {
                 plan.world_instance_id,
                 plan.world_sig,
                 plan.content[slot],
-                plan.bake_epoch,
+                (plan.bake_epoch, plan.bakes[slot]),
                 sky_target_sig,
             );
 
@@ -2620,14 +2728,15 @@ impl IblGpu {
         }
         // Pass 2: round-robin refreshes starting from `self.refresh_cursor`.
         let mut next_refresh_cursor = self.refresh_cursor;
-        if n > 0 && !refresh_candidates.is_empty() {
-            let start = self.refresh_cursor % n;
-            let mut rotated = refresh_candidates.clone();
-            rotated.sort_by_key(|&s| (s + n - start) % n);
-            for slot in rotated {
+        if !refresh_candidates.is_empty() {
+            // By layer: the order in the plan changes as probes come and go.
+            let start = self.refresh_cursor % MAX_PROBES;
+            refresh_candidates
+                .sort_unstable_by_key(|&s| (plan.layers[s] + MAX_PROBES - start) % MAX_PROBES);
+            for slot in refresh_candidates {
                 if selected_slots.len() < budget {
                     selected_slots.push(slot);
-                    next_refresh_cursor = (slot + 1) % n;
+                    next_refresh_cursor = (plan.layers[slot] + 1) % MAX_PROBES;
                 } else {
                     pending_bakes += 1;
                 }
@@ -2685,6 +2794,7 @@ impl IblGpu {
     {
         self.last_bakes = 0;
         self.last_pending_bakes = prepared.pending_bakes;
+        self.last_declared_probes = plan.declared;
         self.was_active = true;
 
         if !self.allocated {
@@ -2994,6 +3104,7 @@ impl IblGpu {
         // 3. Execute scheduled local probe bakes (unbaked first, then round-robin refreshes).
         for &slot in &prepared.selected_slots {
             let sp = &plan.probes[slot];
+            let layer = plan.layers[slot];
             let Some(sig) = prepared.probe_sigs[slot] else {
                 continue;
             };
@@ -3022,8 +3133,8 @@ impl IblGpu {
                             *background_color,
                         );
                     }
-                    filter_slot(encoder, bake, &mut bake_bytes, slot);
-                    if self.slot_state[slot]
+                    filter_slot(encoder, bake, &mut bake_bytes, layer);
+                    if self.slot_state[layer]
                         .as_ref()
                         .is_some_and(|(world, owner, _)| {
                             *world == plan.world_instance_id && *owner == sp.id
@@ -3032,7 +3143,7 @@ impl IblGpu {
                         self.refresh_history |= 1;
                         self.last_refreshed.clone_from(&sp.id);
                     }
-                    self.slot_state[slot] = Some((plan.world_instance_id, sp.id.clone(), sig));
+                    self.slot_state[layer] = Some((plan.world_instance_id, sp.id.clone(), sig));
                     self.last_bakes += 1;
                     self.total_bakes += 1;
                 }
@@ -3050,8 +3161,8 @@ impl IblGpu {
                             rotation_degrees.to_radians(),
                             1.0,
                         );
-                        filter_slot(encoder, bake, &mut bake_bytes, slot);
-                        self.slot_state[slot] = Some((plan.world_instance_id, sp.id.clone(), sig));
+                        filter_slot(encoder, bake, &mut bake_bytes, layer);
+                        self.slot_state[layer] = Some((plan.world_instance_id, sp.id.clone(), sig));
                         self.last_bakes += 1;
                         self.total_bakes += 1;
                     }
@@ -3089,8 +3200,8 @@ impl IblGpu {
                         pass.set_bind_group(0, &bake.bake_g0_bind, &[off]);
                         pass.draw(0..3, 0..1);
                     }
-                    filter_slot(encoder, bake, &mut bake_bytes, slot);
-                    self.slot_state[slot] = Some((plan.world_instance_id, sp.id.clone(), sig));
+                    filter_slot(encoder, bake, &mut bake_bytes, layer);
+                    self.slot_state[layer] = Some((plan.world_instance_id, sp.id.clone(), sig));
                     self.last_bakes += 1;
                     self.total_bakes += 1;
                 }
@@ -3102,12 +3213,13 @@ impl IblGpu {
         // is ready ONLY if its baked cubemap belongs to the exact current world & probe ID.
         let mut ready_probe_count = 0usize;
         for (slot, sp) in plan.probes.iter().enumerate() {
+            let layer = plan.layers[slot];
             let failed = matches!(prepared.probe_images[slot], Some(ImageState::Failed));
             if failed {
-                self.slot_state[slot] = None;
+                self.slot_state[layer] = None;
             }
             let slot_ready = !failed
-                && self.slot_state[slot]
+                && self.slot_state[layer]
                     .as_ref()
                     .is_some_and(|(inst, owner, _)| {
                         *inst == plan.world_instance_id && owner == &sp.id
@@ -3122,9 +3234,11 @@ impl IblGpu {
             }
         }
 
-        // Clear cached ownership for now-unused probe slots.
-        for slot in &mut self.slot_state[plan.probes.len().min(MAX_PROBES)..MAX_PROBES] {
-            *slot = None;
+        // Clear cached ownership for now-unused layers.
+        for (layer, slot) in self.slot_state[..MAX_PROBES].iter_mut().enumerate() {
+            if !plan.layers.contains(&layer) {
+                *slot = None;
+            }
         }
 
         self.last_active_probes = ready_probe_count;
@@ -3195,7 +3309,7 @@ impl IblGpu {
     }
 
     /// Strictly validates EVERY declared IBL resource on a headless `--screenshot` / `snapshot`
-    /// frame — including disabled declarations, lower-priority 9th+ probes, full top-8 plan
+    /// frame — including disabled declarations, probes beyond the eight in use, full top-8 plan
     /// membership, and exact `file_sig` identity between revalidated disk bytes and the prepared
     /// images about to be baked — returning `Some(reason)` on any mismatch or failure.
     pub fn validate_headless_frame(
@@ -3205,7 +3319,7 @@ impl IblGpu {
         prepared: &PreparedIblFrame,
         scene_capture_ready: bool,
     ) -> Option<String> {
-        self.validate_headless_frame_with(frame, plan, prepared, scene_capture_ready, None)
+        self.validate_headless_frame_with(frame, plan, prepared, scene_capture_ready, &[], None)
     }
 
     /// [`Self::validate_headless_frame`] against `revalidated`, the frame's earlier
@@ -3217,6 +3331,7 @@ impl IblGpu {
         plan: &IblPlan,
         prepared: &PreparedIblFrame,
         scene_capture_ready: bool,
+        eyes: &[Vec3],
         revalidated: Option<&HeadlessImages>,
     ) -> Option<String> {
         if plan.needs_full_gpu() {
@@ -3264,7 +3379,17 @@ impl IblGpu {
         }
         // Verify ZERO enabled top-8 probes were excluded from `plan.probes` (e.g. a previously
         // failed probe that recovered on disk AFTER `build_filtered` ran).
-        let expected_top = IblPlan::build(frame, plan.world_sig);
+        let choice = ProbeChoice {
+            eyes,
+            ..Default::default()
+        };
+        let expected_top = IblPlan::build_with_atlases(
+            frame,
+            plan.world_sig,
+            &BTreeMap::new(),
+            choice,
+            &|_| None,
+        );
         if plan.probes.len() != expected_top.probes.len()
             || plan
                 .probes
@@ -3295,7 +3420,7 @@ impl IblGpu {
                     ));
                 }
             }
-            let owned = self.slot_state[slot]
+            let owned = self.slot_state[plan.layers[slot]]
                 .as_ref()
                 .is_some_and(|(inst, owner, _)| *inst == plan.world_instance_id && owner == &sp.id);
             let baking_now = prepared.selected_slots.contains(&slot);
@@ -3349,6 +3474,11 @@ impl IblGpu {
         self.building() || !self.pending_images.is_empty() || self.last_pending_bakes > 0
     }
 
+    /// The probe each cube layer is given to, for the [`ProbeChoice`] of the next frame.
+    pub(crate) fn layer_owners(&self) -> &LayerOwners {
+        &self.layer_owners
+    }
+
     pub fn observation(&self) -> Option<serde_json::Value> {
         let building = self.building();
         let pending_images = self.pending_images.len();
@@ -3375,7 +3505,14 @@ impl IblGpu {
                 self.last_refreshed
             )
         });
+        // Only of interest when some are left out.
+        let in_use = (self.last_declared_probes > MAX_PROBES).then(|| {
+            let owners = self.layer_owners.iter().flatten();
+            owners.map(|(_, id)| id.as_str()).collect::<Vec<_>>()
+        });
         Some(serde_json::json!({
+            "probes": self.last_declared_probes,
+            "in_use": in_use,
             "active_probes": self.last_active_probes,
             "sky_ibl": self.last_has_sky_ibl,
             "last_bakes": self.last_bakes,
@@ -4252,6 +4389,7 @@ mod tests {
             lightmaps: Default::default(),
             world_instance_id: 1,
             probe_bake_epoch: 0,
+            probe_bakes: Default::default(),
         };
         let mut failed = BTreeMap::new();
         failed.insert("env/missing.hdr".into(), "not found".into());
@@ -4367,7 +4505,7 @@ mod tests {
         frame.scene_lights[0].direction = Vec3::new(0.5, -0.866, 0.0).normalize();
         let turned = content(&frame);
         assert!(turned.iter().zip(&moved).all(|(a, b)| a != b));
-        let on_change = |content| probe_signature(&plan.probes[0], 1, sig1, content, 0, None);
+        let on_change = |content| probe_signature(&plan.probes[0], 1, sig1, content, (0, 0), None);
         assert_ne!(on_change(moved[0]), on_change(turned[0]));
         let sig3 = sig_tex;
 
@@ -4375,21 +4513,21 @@ mod tests {
         // world_instance_id change (world switch / restart), bake_epoch (`render.bake_probes`),
         // and sky_baked_sig changes when `capture_sky: true`.
         assert_eq!(
-            probe_signature(&plan.probes[2], 1, sig1, 1, 0, Some(77)),
-            probe_signature(&plan.probes[2], 1, sig3, 2, 0, Some(77))
+            probe_signature(&plan.probes[2], 1, sig1, 1, (0, 0), Some(77)),
+            probe_signature(&plan.probes[2], 1, sig3, 2, (0, 0), Some(77))
         );
         assert_ne!(
-            probe_signature(&plan.probes[2], 1, sig3, 2, 0, Some(77)),
-            probe_signature(&plan.probes[2], 2, sig3, 2, 0, Some(77)),
+            probe_signature(&plan.probes[2], 1, sig3, 2, (0, 0), Some(77)),
+            probe_signature(&plan.probes[2], 2, sig3, 2, (0, 0), Some(77)),
             "fresh world_instance_id must invalidate OnLoad probe"
         );
         assert_ne!(
-            probe_signature(&plan.probes[2], 1, sig3, 2, 0, Some(77)),
-            probe_signature(&plan.probes[2], 1, sig3, 2, 1, Some(77))
+            probe_signature(&plan.probes[2], 1, sig3, 2, (0, 0), Some(77)),
+            probe_signature(&plan.probes[2], 1, sig3, 2, (1, 0), Some(77))
         );
         assert_ne!(
-            probe_signature(&plan.probes[2], 1, sig3, 2, 0, Some(77)),
-            probe_signature(&plan.probes[2], 1, sig3, 2, 0, Some(88))
+            probe_signature(&plan.probes[2], 1, sig3, 2, (0, 0), Some(77)),
+            probe_signature(&plan.probes[2], 1, sig3, 2, (0, 0), Some(88))
         );
     }
 
@@ -4820,6 +4958,7 @@ mod tests {
             lightmaps: Default::default(),
             world_instance_id: 1,
             probe_bake_epoch: 0,
+            probe_bakes: Default::default(),
         };
         let sig0 = frame_world_signature(&frame);
         let plan = IblPlan::build(&frame, sig0);
@@ -5312,6 +5451,7 @@ mod tests {
             lightmaps: Default::default(),
             world_instance_id: 10,
             probe_bake_epoch: 0,
+            probe_bakes: Default::default(),
         };
         let p_w1 = IblPlan::build(&onload_frame, frame_world_signature(&onload_frame));
         let pr_w1 = ibl.prepare_frame(&p_w1, true, true);
@@ -5494,6 +5634,213 @@ mod tests {
         device.poll(wgpu::Maintain::Wait);
         axiom_core::forget_verified_env_path(&hdr_path_str);
         let _ = std::fs::remove_file(&hdr_path);
+    }
+
+    /// `rooms` probes of the same priority in a row along X, 10 m apart, each filling its room.
+    fn row_of_rooms(rooms: usize) -> crate::world::WorldRuntime {
+        let mut world = axiom_core::World::empty("ibl_rooms");
+        world.capabilities.insert("core".into(), 1);
+        world.capabilities.insert("render".into(), 1);
+        for room in 0..rooms {
+            world.entities.push(axiom_core::Entity {
+                id: format!("room{room}"),
+                label: None,
+                prefab: None,
+                tags: vec![],
+                components: [
+                    (
+                        "core.transform".into(),
+                        serde_json::json!({"position": [room as f32 * 10.0, 2.0, 0.0]}),
+                    ),
+                    (
+                        "render.reflection_probe".into(),
+                        serde_json::json!({
+                            "box_extents": [5.0, 2.0, 5.0],
+                            "source": {"mode": "gradient", "sky": [0.8, 0.7, 0.6],
+                                "equator": [0.5, 0.5, 0.5], "ground": [0.2, 0.2, 0.2]}
+                        }),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            });
+        }
+        crate::world::WorldRuntime::new(world, 1, crate::installed_registry()).unwrap()
+    }
+
+    fn choose(
+        frame: &RenderFrame,
+        eyes: &[Vec3],
+        owners: Option<&LayerOwners>,
+        sticky: bool,
+    ) -> IblPlan {
+        let choice = ProbeChoice {
+            eyes,
+            owners,
+            sticky,
+        };
+        let sig = FrameWorldSig::default();
+        IblPlan::build_with_atlases(frame, sig, &BTreeMap::new(), choice, &|_| None)
+    }
+
+    #[test]
+    fn the_probes_of_the_nearest_rooms_are_used() {
+        let mut frame = row_of_rooms(50).render_frame();
+        let eye = |x: f32| [Vec3::new(x, 1.6, 0.0)];
+        let ids = |plan: &IblPlan| {
+            let mut rooms: Vec<usize> = plan
+                .probes
+                .iter()
+                .map(|sp| sp.id["room".len()..].parse().unwrap())
+                .collect();
+            rooms.sort_unstable();
+            rooms
+        };
+        for room in 0..50 {
+            let plan = choose(&frame, &eye(room as f32 * 10.0), None, false);
+            assert_eq!(plan.probes.len(), MAX_PROBES);
+            assert!(ids(&plan).contains(&room), "room {room}: {:?}", ids(&plan));
+            assert_eq!(plan.layers, [0, 1, 2, 3, 4, 5, 6, 7]);
+        }
+        // Two cameras: each has the probe of its room.
+        let two = choose(&frame, &[eye(0.0)[0], eye(490.0)[0]], None, false);
+        assert!(ids(&two).contains(&0) && ids(&two).contains(&49));
+        // The priority comes before the distance, the box a camera is in before a nearer one.
+        let far = frame.probes.iter_mut().find(|sp| sp.id == "room40");
+        far.unwrap().probe.priority = 1;
+        let plan = choose(&frame, &eye(0.0), None, false);
+        assert_eq!(plan.probes[0].id, "room40");
+        assert_eq!(ids(&plan), [0, 1, 2, 3, 4, 5, 6, 40]);
+        // In use they cover each other by the size of their boxes, not by the distance.
+        let hall = frame.probes.iter_mut().find(|sp| sp.id == "room0").unwrap();
+        hall.probe.box_extents = [30.0, 5.0, 30.0];
+        let plan = choose(&frame, &eye(0.0), None, false);
+        assert_eq!(plan.probes[7].id, "room0");
+    }
+
+    #[test]
+    fn a_probe_in_use_keeps_its_layer_and_wins_against_one_a_little_nearer() {
+        let frame = row_of_rooms(50).render_frame();
+        let owners_of = |plan: &IblPlan| -> LayerOwners {
+            let mut owners = LayerOwners::default();
+            for (sp, layer) in plan.probes.iter().zip(&plan.layers) {
+                assert!(owners[*layer].is_none(), "layer {layer} given twice");
+                owners[*layer] = Some((plan.world_instance_id, sp.id.clone()));
+            }
+            owners
+        };
+        // At 200 the rooms 16 and 24 are equally far: the ID decides, and the other one does
+        // not take over right behind the middle.
+        let at = |x: f32| [Vec3::new(x, 1.6, 0.0)];
+        let mut owners = owners_of(&choose(&frame, &at(200.0), None, true));
+        let holds = |owners: &LayerOwners, id: &str| {
+            let owner = |o: &Option<(u64, String)>| o.as_ref().is_some_and(|(_, o)| o == id);
+            owners.iter().position(owner)
+        };
+        assert!(holds(&owners, "room16").is_some() && holds(&owners, "room24").is_none());
+        let started = owners.clone();
+        for x in [200.5, 199.5, 201.0, 199.0, 200.5] {
+            owners = owners_of(&choose(&frame, &at(x), Some(&owners), true));
+            assert_eq!(owners, started, "at {x}");
+            // A strict capture shows the nearest, whatever was in use.
+            let strict = choose(&frame, &at(x), Some(&owners), false);
+            let fresh = choose(&frame, &at(x), None, false);
+            let ids = |plan: &IblPlan| -> Vec<String> {
+                plan.probes.iter().map(|sp| sp.id.clone()).collect()
+            };
+            assert_eq!(ids(&strict), ids(&fresh), "at {x}");
+        }
+        let left = holds(&owners, "room16");
+        owners = owners_of(&choose(&frame, &at(209.0), Some(&owners), true));
+        assert_eq!(holds(&owners, "room24"), left, "it takes the layer left free");
+        for (layer, owner) in owners.iter().enumerate() {
+            assert!(Some(layer) == left || *owner == started[layer]);
+        }
+        // The probes of another world are not the ones in use.
+        let mut other = row_of_rooms(50).render_frame();
+        other.world_instance_id = frame.world_instance_id + 1;
+        let plan = choose(&other, &at(209.0), Some(&owners), true);
+        assert_eq!(plan.layers, [0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn a_walk_through_many_rooms_bakes_each_probe_once() {
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
+        else {
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&Default::default(), None))
+        else {
+            return;
+        };
+        let mut ibl = IblGpu::new(&device);
+        let (prefilter, irradiance, brdf, bake) = allocate_ibl_core(&device, &ibl.sampler);
+        ibl.prefilter_view = prefilter;
+        ibl.irradiance_view = irradiance;
+        ibl.brdf_view = brdf;
+        ibl.bake = Some(bake);
+        ibl.allocated = true;
+        let mut rt = row_of_rooms(50);
+        let mut show = |rt: &crate::world::WorldRuntime, x: f32| {
+            let frame = rt.render_frame();
+            let eyes = [Vec3::new(x, 1.6, 0.0)];
+            let plan = choose(&frame, &eyes, Some(ibl.layer_owners()), true);
+            let prepared = ibl.prepare_frame(&plan, false, false);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            ibl.bake_frame(
+                &device,
+                &queue,
+                &mut encoder,
+                &plan,
+                prepared,
+                |_, _, _, _, _, _, _| {},
+            );
+            queue.submit(Some(encoder.finish()));
+            device.poll(wgpu::Maintain::Wait);
+            (ibl.total_bakes, ibl.last_active_probes, ibl.observation())
+        };
+        for _ in 0..4 {
+            show(&rt, 0.0);
+        }
+        assert_eq!(show(&rt, 0.0).0, 8);
+        // Half a meter each frame, from the first room to the last one.
+        for step in 0..=980 {
+            let x = step as f32 * 0.5;
+            let (_, active, seen) = show(&rt, x);
+            let room = format!("room{}", (x / 10.0).round());
+            let in_use = seen.unwrap()["in_use"].to_string();
+            assert!(active >= 7 && in_use.contains(&room), "at {x}: {in_use}");
+        }
+        assert_eq!(show(&rt, 490.0).0, 50, "each probe is baked once on the way");
+
+        // One of them alone again; one that is not in use only when it comes into use.
+        let bake = |rt: &mut crate::world::WorldRuntime, args| {
+            rt.command(&axiom_core::gameplay::RuntimeCommand::Call {
+                capability: "render".into(),
+                action: "bake_probes".into(),
+                args,
+            })
+        };
+        bake(&mut rt, serde_json::json!({"probe": "room49"})).unwrap();
+        bake(&mut rt, serde_json::json!({"probe": "room3"})).unwrap();
+        assert_eq!(show(&rt, 490.0).0, 51);
+        assert_eq!(show(&rt, 490.0).0, 51);
+        for wrong in [
+            serde_json::json!({"probe": "nowhere"}),
+            serde_json::json!({"probe": 3}),
+            serde_json::json!({"prob": "room3"}),
+        ] {
+            assert!(bake(&mut rt, wrong).is_err());
+        }
+        assert_eq!(show(&rt, 490.0).0, 51);
+        bake(&mut rt, serde_json::json!({})).unwrap();
+        for _ in 0..4 {
+            show(&rt, 490.0);
+        }
+        assert_eq!(show(&rt, 490.0).0, 59);
+        device.poll(wgpu::Maintain::Wait);
     }
 
     #[test]
@@ -5899,6 +6246,7 @@ mod tests {
                     lightmaps: Default::default(),
                     world_instance_id: 20,
                     probe_bake_epoch: 0,
+                    probe_bakes: Default::default(),
                 };
                 assert!(
                     ibl.revalidate_headless_declared_images(&disabled_frame)
@@ -6134,6 +6482,7 @@ mod tests {
             lightmaps: Default::default(),
             world_instance_id: 1,
             probe_bake_epoch: 0,
+            probe_bakes: Default::default(),
         };
         let plan = IblPlan::build(&frame, frame_world_signature(&frame));
         let main_tid = std::thread::current().id();

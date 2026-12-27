@@ -23,8 +23,8 @@ pub const MAX_SPOT_SHADOWS: usize = 2;
 pub const MAX_POINT_SHADOWS: usize = 1;
 /// Active GPU reflection probe slots per frame (plus 1 dedicated slot for global sky IBL).
 pub const MAX_REFLECTION_PROBES: usize = 8;
-/// Total authored `render.reflection_probe` entities allowed per world.
-pub const MAX_AUTHORED_REFLECTION_PROBES: usize = 32;
+/// Total authored `render.reflection_probe` entities allowed per world, in all its scenes.
+pub const MAX_AUTHORED_REFLECTION_PROBES: usize = 256;
 /// Reflection probe cubemap face resolution, specular GGX mip levels, irradiance cubemap size,
 /// and split-sum BRDF LUT resolution (texels per side).
 pub const IBL_CUBEMAP_RES: u32 = 128;
@@ -1305,11 +1305,11 @@ pub fn reflection_probe_schema() -> Value {
         "box_projection": "optional bool (default true): Unity-style box-projected parallax correction for indoor reflections",
         "intensity": "optional 0..8 (default 1.0): specular IBL multiplier",
         "diffuse_intensity": "optional 0..2 (default 0.5): blends prefiltered diffuse irradiance over global ambient inside the probe volume",
-        "priority": "optional integer -100..100 (default 0): higher priority wins where volumes overlap (tie-broken by smaller volume)",
+        "priority": "optional integer -100..100 (default 0): higher priority wins where volumes overlap (tie-broken by smaller volume), and is used first when there are more probes than fit",
         "source": "{mode: scene, near? 0.1, far? 120, capture_sky? true, background_color? [0,0,0]} | {mode: equirectangular, path: '.hdr/.png', rotation_degrees? 0} | {mode: gradient, sky, equator, ground: rgb}",
         "refresh": "optional on_load | on_change (default on_change) for scene probes; on_change captures again whenever something within far of the probe (along each axis) changes, so keep far small or use on_load near things that always move",
         "enabled": "optional bool (default true)",
-        "budget": format!("up to {MAX_AUTHORED_REFLECTION_PROBES} authored probes per world; top {MAX_REFLECTION_PROBES} active probes packed on GPU ({IBL_CUBEMAP_RES}x{IBL_CUBEMAP_RES} Rgba16Float, {IBL_PREFILTER_MIPS} GGX mips + {IBL_IRRADIANCE_RES}x{IBL_IRRADIANCE_RES} irradiance)")
+        "budget": format!("up to {MAX_AUTHORED_REFLECTION_PROBES} authored probes per world; {MAX_REFLECTION_PROBES} at a time on the GPU, by priority, then those whose box the camera is in, then the nearest boxes ({IBL_CUBEMAP_RES}x{IBL_CUBEMAP_RES} Rgba16Float, {IBL_PREFILTER_MIPS} GGX mips + {IBL_IRRADIANCE_RES}x{IBL_IRRADIANCE_RES} irradiance)")
     })
 }
 

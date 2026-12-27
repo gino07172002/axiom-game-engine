@@ -302,6 +302,8 @@ pub struct RenderFrame {
     pub world_instance_id: u64,
     /// Incremented by `render.bake_probes` to force re-baking all active probes.
     pub probe_bake_epoch: u64,
+    /// How often `render.bake_probes` named each probe, by ID.
+    pub probe_bakes: std::sync::Arc<std::collections::BTreeMap<String, u64>>,
 }
 /// One authored reflection probe in world space.
 #[derive(Clone, Debug)]

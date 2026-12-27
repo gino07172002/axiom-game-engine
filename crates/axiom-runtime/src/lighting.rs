@@ -1045,6 +1045,7 @@ pub(crate) mod tests {
             world_rev: 0,
             world_instance_id: 0,
             probe_bake_epoch: 0,
+            probe_bakes: Default::default(),
         }
     }
     fn light(id: &str, v: serde_json::Value, position: Vec3, direction: Vec3) -> SceneLight {

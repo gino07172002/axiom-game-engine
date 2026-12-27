@@ -1108,11 +1108,21 @@ impl Renderer {
         if has_ibl_sources || has_lightmaps {
             self.ibl.poll_images(snapshot.probe_bake_epoch);
         }
+        let eyes: Vec<Vec3> = if has_ibl_sources {
+            snapshot.views.iter().map(|v| v.eye).collect()
+        } else {
+            vec![]
+        };
         let ibl_plan = if has_ibl_sources {
             Some(crate::ibl::IblPlan::build_with_atlases(
                 snapshot,
                 crate::ibl::frame_world_signature_with_shadow(snapshot, self.shadow_texels),
                 self.ibl.failed_paths(),
+                crate::ibl::ProbeChoice {
+                    eyes: &eyes,
+                    owners: Some(self.ibl.layer_owners()),
+                    sticky: !strict,
+                },
                 // The atlases of the previous `prepare`: a probe captured while an atlas
                 // was loading re-bakes on the next frame. A strict capture uses the atlases it
                 // revalidated, so its probes never keep reflections of a replaced atlas.
@@ -1466,6 +1476,7 @@ impl Renderer {
                         plan,
                         &prepared,
                         scene_capture_ready,
+                        &eyes,
                         Some(&strict_images),
                     ) {
                         return Err(axiom_core::Diagnostic::error(

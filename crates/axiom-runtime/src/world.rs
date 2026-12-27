@@ -1310,6 +1310,18 @@ pub struct RuntimeRegistry {
     /// Declared runtime extensions by key (`crate::extension`).
     pub extensions: BTreeMap<String, crate::extension::ExtensionSpec>,
 }
+/// The `probe` of a `render.bake_probes` call.
+fn named_probe(args: &Value) -> Result<Option<&str>> {
+    let args = args
+        .as_object()
+        .context("render.bake_probes arguments must be an object")?;
+    if let Some(key) = args.keys().find(|key| *key != "probe") {
+        anyhow::bail!("render.bake_probes has no argument '{key}' (probe)");
+    }
+    args.get("probe")
+        .map(|id| id.as_str().context("probe must be the ID of an entity"))
+        .transpose()
+}
 fn plugins_topic() -> Value {
     serde_json::json!({
         "installed": {},
@@ -1772,11 +1784,11 @@ impl RuntimeRegistry {
         authoring.action(
             "render.bake_probes",
             "render",
-            serde_json::json!({"effect":"invalidates cached reflection probe cubemaps so active probes re-bake on the next rendered frame"}),
-            |v| {
-                ensure!(v.is_object(), "render.bake_probes arguments must be an object");
-                Ok(())
-            },
+            serde_json::json!({
+                "probe": "optional ID of an entity with render.reflection_probe: only this one is captured again (from the picture in memory if its source is a picture)",
+                "effect": "without probe: every reflection probe and the picture sky are captured again on the next rendered frame, and their pictures are read again"
+            }),
+            |v| named_probe(v).map(drop),
         );
         authoring.action(
             "render.lightmap_weights",
@@ -2259,6 +2271,8 @@ pub struct WorldRuntime {
     camera_trail: std::collections::VecDeque<Vec3>,
     /// Incremented by `render.bake_probes` to force re-baking cached reflection probe cubemaps.
     probe_bake_epoch: u64,
+    /// How often it named each probe.
+    probe_bakes: std::sync::Arc<BTreeMap<String, u64>>,
     /// Unique per-world-instance ID (changes on new world / Restart; preserved on same-world
     /// reconcile) so fresh worlds never inherit an outgoing world's `OnLoad` reflection probes.
     world_instance_id: u64,
@@ -2348,6 +2362,19 @@ impl WorldRuntime {
         );
         Ok(())
     }
+    /// `id` is a reflection probe of this world, active or not.
+    fn check_probe(&self, id: &str) -> Result<()> {
+        let compiled = &self.state.compiled;
+        let entity = compiled.indices.get(id).map(|i| &compiled.entities[*i]);
+        if entity.is_none_or(|e| e.reflection_probe.is_none()) {
+            return Err(Diagnostic::error(
+                "unknown_probe",
+                "/command/args/probe",
+                format!("no entity with render.reflection_probe has the ID '{id}'"),
+            ));
+        }
+        Ok(())
+    }
     /// The action exists, its capability is enabled here and `args` fit its schema.
     fn check_call_schema(&self, capability: &str, action: &str, args: &Value) -> Result<()> {
         let id = format!("{capability}.{action}");
@@ -2424,7 +2451,10 @@ impl WorldRuntime {
                 | ("render", "set_environment")
                 | ("render", "bake_probes")
         ) {
-            return Ok(());
+            return match named_probe(args) {
+                Ok(Some(probe)) if action == "bake_probes" => self.check_probe(probe),
+                _ => Ok(()),
+            };
         }
         for (_, system) in &self.systems {
             if let Some(result) = system.check_command(&self.state, capability, action, args) {
@@ -2872,6 +2902,18 @@ impl WorldRuntime {
                 );
             }
             if capability == "render" && action == "bake_probes" {
+                if let Some(probe) = named_probe(args)? {
+                    self.check_probe(probe)?;
+                    let entities = &self.state.compiled;
+                    let bakes = std::sync::Arc::make_mut(&mut self.probe_bakes);
+                    // Only what is in the world, however many probes come and go.
+                    bakes.retain(|id, _| entities.indices.contains_key(id));
+                    let count = bakes.entry(probe.to_owned()).or_default();
+                    *count += 1;
+                    return Ok(
+                        serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"result":{"probe":probe,"bakes":*count}}),
+                    );
+                }
                 self.probe_bake_epoch = self.probe_bake_epoch.wrapping_add(1);
                 return Ok(
                     serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"result":{"bake_epoch":self.probe_bake_epoch}}),
@@ -3356,6 +3398,7 @@ impl WorldRuntime {
             env_blend: None,
             camera_trail: std::collections::VecDeque::new(),
             probe_bake_epoch: 0,
+            probe_bakes: Default::default(),
             world_instance_id: {
                 static WORLD_INST: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(1);
@@ -3484,6 +3527,7 @@ impl WorldRuntime {
                 .clone()
                 .filter(|b| env_allowed(&b.from) && env_allowed(&b.to));
             next.probe_bake_epoch = self.probe_bake_epoch;
+            next.probe_bakes = self.probe_bakes.clone();
             next.lightmaps.carry(&self.lightmaps);
             next.state.scene_active_override =
                 self.state.scene_active_override.as_ref().and_then(|flags| {
@@ -4131,6 +4175,7 @@ impl WorldRuntime {
             world_rev: self.rev as u64,
             world_instance_id: self.world_instance_id,
             probe_bake_epoch: self.probe_bake_epoch,
+            probe_bakes: self.probe_bakes.clone(),
         }
     }
     /// What the sun shadow map is centred on (`None`: the world origin).
@@ -4186,6 +4231,7 @@ impl WorldRuntime {
             world_rev: self.rev as u64,
             world_instance_id: self.world_instance_id,
             probe_bake_epoch: self.probe_bake_epoch,
+            probe_bakes: self.probe_bakes.clone(),
         };
         for (i, e) in self.state.compiled.entities.iter().enumerate() {
             if !self.state.compiled.enabled[i] {
