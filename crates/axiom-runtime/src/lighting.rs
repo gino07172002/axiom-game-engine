@@ -1809,27 +1809,43 @@ struct Point { p: vec4<f32>, n: vec4<f32> }
             position_range: [x, 0.0, 0.0, range],
             ..Zeroable::zeroed()
         };
-        let ends = [lamp(-250_116.5, 1.0), lamp(250_116.5, 1.0)];
-        let grid = LightCells::of(&ends);
-        let (from, count) = (grid.from[0], grid.count[0]);
-        let mut reached = 0;
-        for edge in 1..count as usize {
-            for (light, point) in [(-0.004, 0.004), (0.004, -0.004)] {
-                let edge = from + edge as f32 / grid.from[3];
-                let (at, p) = (edge + light, edge + point);
-                if (p - at).abs() >= 0.01 {
-                    continue;
+        // Of each width but the first, some corner is off by more than the light has room for.
+        for width in [250_116.5, 79_954.29, 95_425.53, 107_857.31, 147_491.45] {
+            let ends = [lamp(-width, 1.0), lamp(width, 1.0)];
+            let grid = LightCells::of(&ends);
+            let (from, count) = (grid.from[0], grid.count[0]);
+            let mut reached = 0;
+            for edge in 1..count as usize {
+                for (light, point) in [(-0.004, 0.004), (0.004, -0.004)] {
+                    let edge = from + edge as f32 / grid.from[3];
+                    let (at, p) = (edge + light, edge + point);
+                    if (p - at).abs() >= 0.01 {
+                        continue;
+                    }
+                    reached += 1;
+                    let cells = LightCells::of(&[ends[0], ends[1], lamp(at, 0.01)]);
+                    assert_eq!((cells.from, cells.count), (grid.from, grid.count));
+                    let row = |v: f32| ((v - cells.from[1]) * cells.from[3]).floor();
+                    let (x, yz) = (((p - from) * cells.from[3]).floor(), row(0.0));
+                    let i = (x + count * (yz + cells.count[1] * yz)) as usize;
+                    assert_ne!(cells.lights[i / 4][i % 4] & 4, 0, "{at} {p}");
                 }
-                reached += 1;
-                let cells = LightCells::of(&[ends[0], ends[1], lamp(at, 0.01)]);
-                assert_eq!((cells.from, cells.count), (grid.from, grid.count));
-                let row = |v: f32| ((v - cells.from[1]) * cells.from[3]).floor();
-                let (x, yz) = (((p - from) * cells.from[3]).floor(), row(0.0));
-                let i = (x + count * (yz + cells.count[1] * yz)) as usize;
-                assert_ne!(cells.lights[i / 4][i % 4] & 4, 0, "{at} {p}");
             }
+            assert!(reached > 200, "{reached}");
         }
-        assert!(reached > 200, "{reached}");
+    }
+
+    /// The cells at the corners of the box around a light are out of its reach.
+    #[test]
+    fn a_cell_has_no_light_that_only_its_box_touches() {
+        let mut light = GpuLocalLight::zeroed();
+        light.position_range = [0.0, 0.0, 0.0, 10.0];
+        let cells = LightCells::of(&[light]);
+        let [x, y, z] = [0, 1, 2].map(|i| cells.count[i] as usize);
+        let bits = |i: usize| cells.lights[i / 4][i % 4];
+        assert_eq!(bits(0), 0);
+        assert_eq!(bits(x * y * z - 1), 0);
+        assert_eq!(bits(x / 2 + x * (y / 2 + y * (z / 2))), 1);
     }
 
     #[test]
