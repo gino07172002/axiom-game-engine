@@ -236,6 +236,8 @@ struct App {
     settings_world: String,
     settings_applied: u64,
     settings_written: u64,
+    /// Writes the settings file; a later one waits for it.
+    settings_writer: Option<std::thread::JoinHandle<()>>,
     /// Settings change count last applied to the window and surface (plan S3); they may not
     /// exist yet when the audio volumes are applied.
     display_applied: u64,
@@ -1132,6 +1134,7 @@ impl App {
             frame_due: Instant::now(),
             windowed_size: None,
             settings_written: 0,
+            settings_writer: None,
             game_ctx: None,
             game_input: false,
             game_pointer: false,
@@ -3202,11 +3205,15 @@ impl App {
     }
 
     /// Player settings (plan S1), only on change: loads the file when the world changes and
-    /// applies changed settings to the host (volumes, display).
+    /// applies changed settings to the host (volumes, display). What a world asked for while it
+    /// was built is a default: the file of the player comes before it.
     fn apply_player_settings(&mut self) {
         if self.runtime.state.compiled.source.id != self.settings_world {
             self.settings_world = self.runtime.state.compiled.source.id.clone();
             let path = self.settings_file(&self.settings_world);
+            if let Some(writer) = self.settings_writer.take() {
+                let _ = writer.join();
+            }
             if let Ok(raw) = axiom_core::read_bounded_string(&path, 65_536, "player settings") {
                 let base = *self.runtime.player_settings().0;
                 let (settings, problems) = match serde_json::from_str::<serde_json::Value>(&raw) {
@@ -3220,6 +3227,7 @@ impl App {
                         path.display()
                     ));
                 }
+                self.runtime.drop_queued_settings();
                 self.runtime.restore_player_settings(settings);
             }
             self.settings_written = self.runtime.player_settings().1;
@@ -3276,9 +3284,13 @@ impl App {
             }
             let path = self.settings_file(&self.settings_world);
             let text = serde_json::to_string_pretty(&settings.to_json()).unwrap_or_default();
-            let _ = std::thread::Builder::new()
+            let earlier = self.settings_writer.take();
+            self.settings_writer = std::thread::Builder::new()
                 .name("axiom-settings-write".into())
                 .spawn(move || {
+                    if let Some(earlier) = earlier {
+                        let _ = earlier.join();
+                    }
                     let write = || -> std::io::Result<()> {
                         if let Some(dir) = path.parent() {
                             std::fs::create_dir_all(dir)?;
@@ -3290,7 +3302,8 @@ impl App {
                     if let Err(e) = write() {
                         eprintln!("settings: could not write {}: {e}", path.display());
                     }
-                });
+                })
+                .ok();
         }
     }
 
@@ -6046,7 +6059,7 @@ mod tests {
         let mut app = editor_app_with(World::empty("settings"));
         app.options.db = dir.join("world.sqlite");
         let file = app.settings_file("settings");
-        let mut change = |headless: bool, music: f32| {
+        let change = |app: &mut App, headless: bool, music: f32| {
             app.options.smoke_frames = headless.then_some(1);
             app.sync_player_settings();
             let mut settings = *app.runtime.player_settings().0;
@@ -6054,17 +6067,22 @@ mod tests {
             app.runtime.restore_player_settings(settings);
             app.sync_player_settings();
         };
-        let written = |ms: u64| {
-            let end = Instant::now() + std::time::Duration::from_millis(ms);
-            while !file.exists() && Instant::now() < end {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            file.exists()
-        };
-        change(true, 0.3);
-        assert!(!written(500));
-        change(false, 0.4);
-        assert!(written(20_000));
+        change(&mut app, true, 0.3);
+        assert!(app.settings_writer.is_none());
+        for music in [0.7, 0.6, 0.5, 0.4] {
+            change(&mut app, false, music);
+        }
+        // Coming back to the world: its file is complete, and comes before what a plugin asks
+        // for while the world is built.
+        let next = app.prepare_runtime(World::empty("other"), 2).unwrap();
+        app.change_runtime(next);
+        assert!(file.exists());
+        assert_eq!(app.runtime.player_settings().0.music, 1.0);
+        let mut next = app.prepare_runtime(World::empty("settings"), 3).unwrap();
+        next.state.queue_setting("audio.music", json!(0.8)).unwrap();
+        app.change_runtime(next);
+        app.runtime.apply_queued_settings();
+        assert_eq!(app.runtime.player_settings().0.music, 0.4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -518,8 +518,9 @@ impl RuntimeState {
     /// Changes a setting of the player (`axiom_core::settings`) at the end of the step or top-level
     /// command, as the `setting` command does; of several values for one key the last counts.
     /// Settings are not simulation state: they are not in checkpoints, and no simulation may
-    /// depend on them. What a system asks for while its world is rebuilt (load, content reload,
-    /// editor Play) is dropped: the settings of the player are in effect already.
+    /// depend on them. What a system asks for while its world is built is a default: it is
+    /// dropped when the player has a settings file, or when the world is rebuilt (load, content
+    /// reload, editor Play), where the settings of the player are in effect already.
     pub fn queue_setting(&mut self, key: &str, value: Value) -> Result<()> {
         // Work queued on a poisoned state would never run.
         ensure!(
@@ -2550,6 +2551,9 @@ impl WorldRuntime {
         self.state.queued_call_count = 0;
         self.apply_queued_settings();
     }
+    pub(crate) fn drop_queued_settings(&mut self) {
+        self.state.queued_settings.clear();
+    }
     pub(crate) fn apply_queued_settings(&mut self) {
         if !self.state.queued_settings.is_empty() {
             let settings = self.asked_settings();
@@ -2643,7 +2647,7 @@ impl WorldRuntime {
     /// runtime's player settings, with those still queued here, in place of what `next` asked
     /// for while it was built. Both are of the same world.
     pub(crate) fn carry_player_settings(&self, next: &mut WorldRuntime) {
-        next.state.queued_settings.clear();
+        next.drop_queued_settings();
         next.player = self.player;
         next.player_rev = self.player_rev;
         if let Some(g) = &mut next.state.gameplay {
