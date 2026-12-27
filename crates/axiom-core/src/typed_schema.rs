@@ -188,7 +188,10 @@ fn field(id: &str, key: &str, text: Option<&str>, value: Option<&Value>) -> Valu
         node.insert("description".into(), json!(text));
         let lower = text.to_ascii_lowercase();
         if ty.is_none() {
-            ty = if lower.starts_with("bool") {
+            ty = if text.trim_start_matches("optional ").starts_with('{') {
+                // Whatever its fields are.
+                Some("object")
+            } else if lower.starts_with("bool") {
                 Some("boolean")
             } else if lower.contains("integer") {
                 Some("integer")

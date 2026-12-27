@@ -5,7 +5,7 @@
 //! `cargo run [--release] -p axiom-runtime --example perf_bench -- --generated-triggers 256x1024`
 //! `cargo run [--release] -p axiom-runtime --example perf_bench -- --generated-paths 64x1024`
 //! `cargo run [--release] -p axiom-runtime --example perf_bench -- --generated-nav 256 [--nav-budget 4096]
-//! `cargo run [--release] -p axiom-runtime --example perf_bench -- --generated-interact 256x64``
+//! `cargo run [--release] -p axiom-runtime --example perf_bench -- --generated-interact 256x64 [--aim]`
 //! `cargo run [--release] -p axiom-runtime --example perf_bench -- --generated-tween 1024x4`
 //! `cargo run [--release] -p axiom-runtime --example perf_bench -- --generated-audio 256`
 //! `cargo run [--release] -p axiom-runtime --example perf_bench -- --generated-camera 8x1024`
@@ -222,7 +222,9 @@ fn generated_triggers(zones: usize, movers: usize) -> Result<World> {
 /// `targets` interactables (range 2 m, 3 m grid, alternate priorities, every third with a
 /// 120 degree view angle) and `players` tagged interactors drifting through them (0.6 m/s,
 /// spinning so facing changes): `targets x players` brute-force focus tests per step.
-fn generated_interact(targets: usize, players: usize) -> Result<World> {
+///
+/// `aim`: every target must be aimed at and has a collider; the first player has a camera.
+fn generated_interact(targets: usize, players: usize, aim: bool) -> Result<World> {
     let mut entities = vec![];
     for i in 0..targets {
         let (x, z) = ((i % 16) as f32 * 3.0 - 22.5, (i / 16) as f32 * 3.0 - 22.5);
@@ -230,16 +232,27 @@ fn generated_interact(targets: usize, players: usize) -> Result<World> {
         if i % 3 == 0 {
             target["view_angle"] = json!(120.0);
         }
-        entities.push(json!({"id":format!("target/{i}"),"components":{"core.transform":{"position":[x,0,z]},"interact.target":target}}));
+        let mut components = json!({"core.transform":{"position":[x,0,z]}});
+        if aim {
+            target["aim"] = json!({});
+            components["physics.collider"] =
+                json!({"shape":{"shape":"box","half_extents":[0.4,0.4,0.4]}});
+        }
+        components["interact.target"] = target;
+        entities.push(json!({"id":format!("target/{i}"),"components":components}));
     }
     for i in 0..players {
         let (x, z) = ((i % 8) as f32 * 5.0 - 20.0, (i / 8) as f32 * 5.0 - 20.0);
         entities.push(json!({"id":format!("player/{i}"),"tags":["player"],"components":{"core.transform":{"position":[x,0,z]},
             "core.motion":{"velocity":[0.6,0,0.3],"angular_velocity":[0,0.8,0]}}}));
     }
+    if aim {
+        entities.push(json!({"id":"eye","parent":"player/0","components":{"core.transform":{},
+            "render.camera":{"projection":{"kind":"perspective","fov_degrees":60},"near":0.05,"far":200,"viewport":[0,0,1,1],"active":true}}}));
+    }
     Ok(serde_json::from_value(json!({
         "schema_version":2,"id":format!("interact-{targets}x{players}"),"title":"Interaction bench",
-        "capabilities":{"core":1,"motion":1,"interact":1},"systems":["motion.integrate","interact.focus"],
+        "capabilities":{"core":1,"motion":1,"interact":1,"render":1,"physics":1},"systems":["motion.integrate","interact.focus"],
         "entities":entities,
         "resources":{"input.bindings":{"buttons":{"interact":"KeyE"}}}
     }))?)
@@ -525,7 +538,8 @@ fn main() -> Result<()> {
         let (targets, players) = spec
             .split_once('x')
             .context("--generated-interact TARGETSxPLAYERS")?;
-        let world = generated_interact(targets.parse()?, players.parse()?)?;
+        let aim = std::env::args().any(|a| a == "--aim");
+        let world = generated_interact(targets.parse()?, players.parse()?, aim)?;
         (world.id.clone(), world)
     } else if let Some(spec) = arg("--generated-tween") {
         let (components, tracks) = spec

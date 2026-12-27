@@ -243,6 +243,7 @@ impl RuntimeSystem for GeometrySystem {
                     crate::mesh_style::spaces(s, matrices[*slot], |_| glam::Mat4::IDENTITY)
                 }),
                 cast_shadow: true,
+                shown: true,
                 static_geometry: false,
                 pass_bounds: None,
                 lightmap: lightmap.clone(),

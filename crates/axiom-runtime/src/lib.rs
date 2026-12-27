@@ -25,6 +25,7 @@ pub mod fsm;
 pub mod gamepad;
 pub mod gameplay;
 pub mod geometry;
+mod gpu_clock;
 pub mod gpu_timing;
 pub mod hdr;
 pub mod hdr_build;

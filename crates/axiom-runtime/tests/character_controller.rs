@@ -263,16 +263,16 @@ fn slopes_up_to_the_limit_are_walked_and_steeper_ones_slid_down() {
     go(&mut r, 2.0, AHEAD);
     let p = at(&r, "me");
     assert!(p.y < 0.1 && p.z < 1.1, "{p}");
-    // Nor out of a fall.
+    // Nor out of a fall: the ramp is 1.43 m high here, 1.65 m where the round foot touches it.
     call(
         &mut r,
         "place",
-        json!({"id":"me","position":[0.0, 1.5, 2.0],"yaw":0}),
+        json!({"id":"me","position":[0.0, 1.8, 2.0],"yaw":0}),
     )
     .unwrap();
     for _ in 0..120 {
         go(&mut r, FIXED_DT, AHEAD);
-        assert!(at(&r, "me").y < 1.51, "{}", at(&r, "me"));
+        assert!(at(&r, "me").y < 1.81, "{}", at(&r, "me"));
     }
     // Put onto it, it comes down.
     call(
@@ -611,6 +611,8 @@ fn impossible_worlds_are_refused_with_a_reason() {
         .compile(&installed_registry().authoring)
         .unwrap();
     unscheduled.systems.clear();
+    let mut moved = with(&|c| c["core.motion"] = json!({"velocity":[1,0,0]}));
+    moved.capabilities.insert("motion".into(), 1);
     let followed = |more: Value| {
         let mut camera = eyes();
         camera["components"]["camera.follow"] = json!({"target":"me"});
@@ -620,10 +622,7 @@ fn impossible_worlds_are_refused_with_a_reason() {
     };
     for (w, reason) in [
         (unscheduled, "needs the character.move system"),
-        (
-            with(&|c| c["core.motion"] = json!({"velocity":[1,0,0]})),
-            "takes one mover",
-        ),
+        (moved, "takes one mover"),
         (
             with(&|c| c["character.controller"]["pushes"] = json!(true)),
             "collider of its own",

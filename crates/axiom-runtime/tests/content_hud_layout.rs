@@ -264,6 +264,35 @@ fn in_development_play_the_hud_is_laid_out_below_the_bar() {
     }
 }
 
+/// `--no-chrome`: neither a bar nor the note that the game is paused is in the picture.
+#[test]
+fn without_chrome_nothing_of_the_tools_is_drawn() {
+    for (scene, r) in scenes() {
+        let drawn = |no_chrome: bool, player: bool| {
+            let ctx = egui::Context::default();
+            let mut ui = UiState {
+                no_chrome,
+                player,
+                content_hud: true,
+                plugin_hud: true,
+                ..Default::default()
+            };
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |ctx| {
+                let _ = r.draw_ui(ctx, &mut ui);
+            });
+            let shapes = output.shapes.iter();
+            let shapes = shapes.filter(|s| !matches!(s.shape, egui::Shape::Noop));
+            (shapes.count(), ui.hud_top)
+        };
+        assert_eq!(drawn(true, false), (0, 0.0), "{scene}");
+        assert!(drawn(false, true).0 > 0, "{scene}: a paused game says so");
+    }
+}
+
 /// egui's zoom (Ctrl +) makes the development bar taller on screen: what the HUD is told is its
 /// height in window pixels, not in egui points.
 #[test]

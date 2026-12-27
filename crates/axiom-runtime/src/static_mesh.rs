@@ -15,7 +15,7 @@ use axiom_animation::{
 use axiom_core::{SystemDescriptor, World};
 use glam::{Mat4, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -31,10 +31,6 @@ const MAX_SCENE_STATIC_VERTICES: usize = 2_000_000;
 /// Above this the cache drops what no world uses; what is in use stays, up to a full library.
 const STATIC_CACHE_ENTRIES: usize = 64;
 const STATIC_CACHE_DIR_FILES: usize = 512;
-
-fn default_true() -> bool {
-    true
-}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,13 +49,46 @@ pub struct MeshSource {
     pub options: ImportOptions,
 }
 
+/// `render.static_mesh.cast_shadow`: `true`, `false` or `"only"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Value", into = "Value")]
+pub enum CastShadow {
+    #[default]
+    Yes,
+    No,
+    /// It has a shadow and is not seen itself.
+    Only,
+}
+
+impl TryFrom<Value> for CastShadow {
+    type Error = String;
+    fn try_from(v: Value) -> std::result::Result<Self, String> {
+        match v {
+            Value::Bool(true) => Ok(Self::Yes),
+            Value::Bool(false) => Ok(Self::No),
+            Value::String(s) if s == "only" => Ok(Self::Only),
+            v => Err(format!("cast_shadow is true, false or \"only\", not {v}")),
+        }
+    }
+}
+
+impl From<CastShadow> for Value {
+    fn from(cast: CastShadow) -> Self {
+        match cast {
+            CastShadow::Yes => Value::Bool(true),
+            CastShadow::No => Value::Bool(false),
+            CastShadow::Only => "only".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StaticMesh {
     /// Key in the `render.mesh_library` resource.
     pub mesh: String,
-    #[serde(default = "default_true")]
-    pub cast_shadow: bool,
+    #[serde(default)]
+    pub cast_shadow: CastShadow,
     /// Optional material / mesh / node group names to hide.
     #[serde(default)]
     pub hidden: Vec<String>,
@@ -275,7 +304,7 @@ struct StaticEntry {
     slot: usize,
     mesh_id: String,
     baked: Arc<BakedStaticMesh>,
-    cast_shadow: bool,
+    cast_shadow: CastShadow,
     hidden: PartMask,
     style: Option<Arc<crate::mesh_style::MeshStyle>>,
     lightmap: Option<Arc<crate::lightmap::MeshLightmap>>,
@@ -419,15 +448,18 @@ impl RuntimeSystem for StaticMeshSystem {
             let e = &state.compiled.entities[entry.slot];
             let model = matrices[entry.slot];
             let mut pass_bounds = None;
+            let casts = entry.cast_shadow != CastShadow::No;
+            let shown = entry.cast_shadow != CastShadow::Only;
             if !view_frustums.is_empty() {
                 let (wmin, wmax) =
                     transform_aabb(model, entry.baked.local_min, entry.baked.local_max);
-                let in_view = view_frustums
-                    .iter()
-                    .any(|planes| aabb_in_frustum(planes, wmin, wmax));
-                let in_shadow = entry.cast_shadow && casting.maps(sun_map, (wmin, wmax));
-                let in_probe = (reaches.iter())
-                    .any(|reach| reach.needs((wmin, wmax), entry.cast_shadow, &casting));
+                let in_view = shown
+                    && view_frustums
+                        .iter()
+                        .any(|planes| aabb_in_frustum(planes, wmin, wmax));
+                let in_shadow = casts && casting.maps(sun_map, (wmin, wmax));
+                let in_probe =
+                    (reaches.iter()).any(|reach| reach.needs((wmin, wmax), casts, &casting));
                 if !in_view && !in_shadow && !in_probe {
                     continue;
                 }
@@ -453,7 +485,8 @@ impl RuntimeSystem for StaticMeshSystem {
                 hidden: entry.hidden,
                 style: entry.style.clone(),
                 style_space: [model; 2],
-                cast_shadow: entry.cast_shadow,
+                cast_shadow: casts,
+                shown,
                 static_geometry: true,
                 lightmap: entry.lightmap.clone(),
                 pass_bounds,
@@ -584,7 +617,7 @@ pub fn register(r: &mut RuntimeRegistry) {
         "render",
         json!({
             "mesh": "mesh ID in render.mesh_library",
-            "cast_shadow": "optional bool (default true)",
+            "cast_shadow": "optional: true (default), false, or \"only\": it casts its shadow and is not seen itself (a simple stand-in for something that cannot cast one, such as foliage cut out by its texture)",
             "hidden": "optional array of material/mesh/node group names to hide",
             "tags": "optional array of semantic tags (up to 32)"
         }),
@@ -828,6 +861,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_mesh_may_be_there_only_for_its_shadow() {
+        let cast = |v: Value| -> Result<CastShadow> {
+            let mesh: StaticMesh =
+                serde_json::from_value(json!({"mesh": "prop", "cast_shadow": v}))?;
+            Ok(mesh.cast_shadow)
+        };
+        for (v, expected) in [
+            (json!(true), CastShadow::Yes),
+            (json!(false), CastShadow::No),
+            (json!("only"), CastShadow::Only),
+        ] {
+            assert_eq!(cast(v.clone()).unwrap(), expected);
+            assert_eq!(Value::from(expected), v);
+        }
+        let error = cast(json!("yes")).unwrap_err().to_string();
+        assert!(error.contains("not \"yes\""), "{error}");
+        let plain: StaticMesh = serde_json::from_value(json!({"mesh": "prop"})).unwrap();
+        assert_eq!(plain.cast_shadow, CastShadow::Yes);
+
+        let glb = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../content/animation/rigify.glb");
+        let mut world = World::empty("shadow-only");
+        world.capabilities.insert("render".into(), 1);
+        world.systems.push(SYSTEM.into());
+        world
+            .resources
+            .insert(LIBRARY.into(), json!({"meshes": {"prop": {"path": glb}}}));
+        let entity = |id: &str, components: Value| -> Entity {
+            serde_json::from_value(json!({"id": id, "components": components})).unwrap()
+        };
+        let down = glam::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2).to_array();
+        world.entities = vec![
+            entity(
+                "cam",
+                json!({"core.transform": {"position": [0, 1, 6]}, "render.camera": Camera::perspective()}),
+            ),
+            entity(
+                "sun",
+                json!({"core.transform": {"rotation": down}, "render.light": {"kind": "directional", "shadows": true}}),
+            ),
+            entity(
+                "stand_in",
+                json!({"core.transform": {}, "render.static_mesh": {"mesh": "prop", "cast_shadow": "only"}}),
+            ),
+            entity(
+                "far",
+                json!({"core.transform": {"position": [0, 0, -900]}, "render.static_mesh": {"mesh": "prop", "cast_shadow": "only"}}),
+            ),
+        ];
+        let rt = WorldRuntime::new(&world, 1, crate::installed_registry()).unwrap();
+        let frame = rt.render_frame();
+        let found: Vec<_> = frame
+            .meshes
+            .iter()
+            .map(|m| {
+                (
+                    m.id.as_str(),
+                    m.cast_shadow,
+                    m.shown,
+                    m.pass_bounds.is_some(),
+                )
+            })
+            .collect();
+        // The far one is before the camera, but no shadow map reaches it.
+        assert_eq!(found, [("stand_in", true, false, true)]);
+    }
+
     /// Two rooms beside each other along x; the camera is in the first and looks at the second.
     #[test]
     fn meshes_in_rooms_no_opening_leads_to_are_left_out_of_the_picture() {
@@ -946,7 +1047,11 @@ mod tests {
             drawn(&runtime(&routed).render_frame())
         };
         assert_eq!(seen("a"), drawn(&frame));
-        assert_eq!(seen("b").len(), 3);
+        // The first prop is behind that one and has no shadow.
+        assert_eq!(
+            seen("b"),
+            [("there".into(), true), ("there_with_shadow".into(), true)]
+        );
         // A system can still turn the camera.
         frame.views[0].forward *= -1.0;
         assert!(drawn(&frame)[1].1);

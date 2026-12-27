@@ -44,6 +44,8 @@ const MOVED: f32 = 0.25;
 const STEP_RATE: f32 = 3.0;
 /// How high above a ramp the pivot of an entity on it may be.
 const PIVOT: f32 = 1.2;
+/// How high above a ramp the feet of an agent put onto it may be.
+const PUT: f32 = 0.5;
 /// Ticks of no progress before a re-plan, and re-plans before failing with `stuck`.
 const STUCK_TICKS: u16 = 60;
 const MAX_REPATHS: u8 = 3;
@@ -647,7 +649,7 @@ impl NavSystem {
         if let Some(f) = storeys.floor_at(feet, &self.floor_closed) {
             agent.layer = storeys.floors[f].layer;
         }
-        let Some((k, forward, _)) = storeys.ramp_at(feet, 0.5, &self.floor_closed) else {
+        let Some((k, forward, _)) = storeys.ramp_at(feet, PUT, &self.floor_closed) else {
             return;
         };
         let ends = &self.ends[agent.ends].1;
@@ -688,7 +690,8 @@ impl NavSystem {
             let feet = world - Vec3::Y * agent.lift;
             let floor = grid.storeys.floor_at(feet, &self.floor_closed);
             let same = floor.is_none_or(|f| grid.storeys.floors[f].layer == layer);
-            if link.is_none() && same && !grid.storeys.flat() {
+            let ramp = grid.storeys.ramp_at(feet, PUT, &self.floor_closed);
+            if link.is_none() && same && ramp.is_none() {
                 self.agents[a].left = world;
                 continue;
             }
@@ -1745,11 +1748,21 @@ impl RuntimeSystem for NavSystem {
         };
         let same_grid = old.key == self.key;
         if let (Some(grid), Some(was)) = (&self.grid, &old.grid) {
+            // What was closed is known; what is closed now although it was not is noticed at the
+            // next step, by those on their way there too.
+            for (k, floor) in grid.storeys.floors.iter().enumerate() {
+                let before = was.storeys.floors.iter().position(|f| f.id == floor.id);
+                if let Some(o) = before {
+                    self.floor_closed[k] = old.floor_closed[o];
+                }
+            }
             // What nav.open did stays until the link is authored otherwise.
             for (k, link) in grid.storeys.links.iter().enumerate() {
                 let same = |l: &&axiom_core::nav_floors::Link| l.id == link.id;
                 let before = was.storeys.links.iter().position(|l| same(&l));
-                if let Some(o) = before.filter(|&o| was.storeys.links[o].open == link.open) {
+                let Some(o) = before else { continue };
+                self.link_closed[k] = old.link_closed[o];
+                if was.storeys.links[o].open == link.open {
                     self.open[k] = old.open[o];
                 }
             }

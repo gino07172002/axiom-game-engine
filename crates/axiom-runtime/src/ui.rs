@@ -18,6 +18,8 @@ pub struct UiState {
     pub console: bool,
     /// Shipped-game chrome (`RunMode::Play { player: Some(_) }`): no developer bar or console.
     pub player: bool,
+    /// Neither a developer bar nor the note that the game is paused (`--no-chrome`).
+    pub no_chrome: bool,
     pub command: String,
     pub output: Vec<String>,
     pub fps: f32,
@@ -128,6 +130,11 @@ pub fn draw_generic(
         .as_ref()
         .and_then(|g| g.compiled.ui.as_ref())
         .is_some_and(|d| d.chrome == axiom_core::gameplay::Chrome::Compact);
+    if ui.no_chrome {
+        let mut actions = vec![];
+        draw_world_overlays(ctx, state, ui, &mut actions);
+        return actions;
+    }
     if ui.player {
         return draw_player(ctx, state, ui);
     }

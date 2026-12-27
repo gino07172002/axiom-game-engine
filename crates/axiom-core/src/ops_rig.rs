@@ -318,6 +318,12 @@ fn attach_edit(
                 format!("entity '{holder}' not found"),
             ));
         }
+        if holder == id {
+            return Err(invalid(
+                format!("{at}/to"),
+                format!("{id} cannot hang on itself"),
+            ));
+        }
         value["to"] = to.clone();
     }
     if components.get(ATTACH_COMPONENT) == Some(&value) {

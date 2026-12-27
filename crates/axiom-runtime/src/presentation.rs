@@ -368,6 +368,8 @@ pub struct MeshFrame {
     pub style_space: [Mat4; 2],
     /// Whether this mesh casts shadows into sun & local shadow maps (default true).
     pub cast_shadow: bool,
+    /// False: it is only here for its shadow (`render.static_mesh.cast_shadow: "only"`).
+    pub shown: bool,
     /// True for immutable static meshes whose GPU vertex/index/texture buffers may be shared
     /// across instances referencing the same asset key.
     pub static_geometry: bool,

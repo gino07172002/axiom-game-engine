@@ -1282,6 +1282,7 @@ fn surface(s: SurfaceInput) -> vec4<f32> {
 {}
 {}
 {}
+{}
 fn axiom_local_shadow(l: LocalLight, p: vec3<f32>, n: vec3<f32>) -> f32 {{ return 0.25; }}
 var<private> axiom_shaded_normal: vec3<f32>;
 fn sun_shadow(light: vec4<f32>, p: vec3<f32>, n: vec3<f32>) -> f32 {{ return 0.75; }}
@@ -1360,6 +1361,7 @@ fn clip_ok(p: vec3<f32>, n: vec3<f32>) -> bool {{
 }}
 "#,
             include_str!("lighting.wgsl"),
+            include_str!("ibl.wgsl"),
             include_str!("toon.wgsl"),
             include_str!("surface_lighting.wgsl")
         );

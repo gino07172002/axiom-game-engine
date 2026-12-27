@@ -310,7 +310,7 @@ mod tests {
 
     fn world() -> axiom_core::World {
         let mut world = axiom_core::World::empty("materials");
-        for capability in ["core", "render", "save"] {
+        for capability in ["core", "render", "shader", "save"] {
             world.capabilities.insert(capability.into(), 1);
         }
         world.systems.push("geometry.prepare".into());

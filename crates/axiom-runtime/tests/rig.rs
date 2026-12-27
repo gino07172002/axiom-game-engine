@@ -1352,11 +1352,12 @@ fn hair_lands_on_other_characters_and_on_the_floor() {
     component(&mut w, "stage/floor", "core.transform")["position"][1] = json!(free.y + 1.0);
     assert!(tip(w.clone()).0.distance(free) < 1e-3);
     // One that is not there does not push.
-    let mut r = runtime(world(ball));
-    r.edit_state((), |s, ()| {
-        let slot = s.compiled.indices["puppet/a"];
-        s.compiled.enabled[slot] = false;
-    });
+    let mut w = world(ball);
+    w.scenes = serde_json::from_value(json!([
+        {"id": "off", "active": false, "entities": ["puppet/a"]}
+    ]))
+    .unwrap();
+    let mut r = runtime(w);
     run(&mut r, 240);
     let alone = vec3(&rig(&r, "puppet/b")["spring"]["ponytail"]);
     assert!(alone.distance(free) < 0.01, "{alone} {free}");

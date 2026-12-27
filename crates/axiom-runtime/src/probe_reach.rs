@@ -1108,6 +1108,7 @@ mod tests {
             style: None,
             style_space: [Mat4::IDENTITY; 2],
             cast_shadow: true,
+            shown: true,
             static_geometry: true,
             lightmap: None,
             pass_bounds: None,

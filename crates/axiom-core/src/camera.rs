@@ -255,12 +255,13 @@ pub struct CameraFollow {
     pub input: FollowInput,
     #[serde(default)]
     pub collision: FollowCollision,
-    /// The target's meshes, those below it and those that hang on it fade close to the camera.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub near_fade: Option<NearFade>,
     /// A disabled follow leaves the camera where it is.
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// The target's meshes, those below it and those that hang on it fade close to the camera.
+    /// (New fields go last: old worlds hold these as arrays in this order.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near_fade: Option<NearFade>,
 }
 
 impl CameraFollow {

@@ -15,6 +15,7 @@
 | `range` | 公尺 0.1..100,預設 2。互動者與目標的**世界樞紐點**(含 parent)之間的 3D 距離 ≤ range 才可互動 |
 | `exit_margin` | 公尺 0..100,預設 0。遲滯:已經被聚焦的目標要超過 range + exit_margin 才放開(和 `trigger.zone` 的 `exit_margin` 同義),避免提示在邊界閃爍 |
 | `view_angle` | 度 1..360,預設 360(不要求朝向)。目標必須落在互動者朝向 ±view_angle/2 之內(XZ 平面)。互動者的朝向 = 世界 +Z(引擎的模型慣例,和 `fsm.agent`、`path.follow` 一樣) |
+| `aim` | 選填,預設沒有。寫了就要**準心對著它**才會被聚焦(見下節「準心」):`{size?:[x,y,z], offset?:[x,y,z], radius?, through?}`,`{}` 就能用 |
 | `prompt` | 在地化 key,或直接寫文字(UI catalog 找不到這個 key 時原樣顯示),≤ 256 bytes;`""` = 預設提示 `Interact`(也可以在 catalog 加 `Interact` 這個 key 來翻譯) |
 | `action` | `input.bindings` 的**按鈕名稱**,預設 `interact`。runtime 不寫死任何按鍵:按鍵由綁定決定(town 是 `"interact":"KeyE"`)。`""` = 沒有按鍵,只能用 `interact.use` |
 | `event` | 使用時發出的 `behavior.program` 事件,`""` = 不發。payload 只能宣告文字欄位 `interactor`(互動者 ID)和 / 或 `target`(目標 ID),或不宣告欄位 |
@@ -28,11 +29,24 @@
 
 ## 聚焦與使用
 
-- **聚焦**:每個固定步,替每個互動者在它可用的目標中挑一個:先比 `priority`(大者勝),再比距離(近者勝),再比朝向(越正面越好),全部相同時取編寫順序在前的。可用 = 啟用、場景啟用、沒有 once 用掉、不在 cooldown、在 range 內(已聚焦的用 range + exit_margin)、符合 view_angle、互動者符合 `interactor` filter。互動者本身停用或死亡就沒有焦點。
+- **聚焦**:每個固定步,替每個互動者在它可用的目標中挑一個:先比 `priority`(大者勝),再來是準心對著的(有 `aim`)勝過不需要對準的,再比距離(近者勝;有 `aim` 的比沿視線的距離),再比朝向(越正面越好),全部相同時取編寫順序在前的。可用 = 啟用、場景啟用、沒有 once 用掉、不在 cooldown、在 range 內(已聚焦的用 range + exit_margin)、符合 view_angle、`aim` 對準而且沒有被擋住、互動者符合 `interactor` filter。互動者本身停用或死亡就沒有焦點。
 - **本機互動者(local interactor)**:鍵盤只驅動「所有目標 filter 聯集中,編寫順序第一個啟用且活著的實體」(單人遊戲就是玩家)。提示 UI 也顯示它的焦點。其他互動者(例如 AI 夥伴)用 `interact.use` 指定。
 - **按鍵**:目標 `action` 按鈕的上升緣(按住不會重複觸發),使用的是**上一步算出來的焦點**,也就是玩家當時看到的提示;按鈕必須是那個焦點目標的 `action`(其他按鈕不作用)。按下時會再確認目標仍然啟用、場景仍啟用、沒有被 once 用掉、不在 cooldown(同一步稍早的規則可能改變這些);距離與朝向則以提示顯示時為準。`interact.use` 不指定 target 時也一樣。
 - **時機**:系統 phase 7,在 `behavior.execute`(5)之後、`fsm.step`(8)與所有移動系統之前。順序:先處理按鍵,再用上一幀顯示的位置重新計算焦點,最後更新提示。這正好是 FSM `near` / `far` 條件看到的時機,所以 town 的移植能逐 tick 相同。
 - **使用** = 使用次數 +1、設定 cooldown、記錄、發出事件(和 `trigger.zone`、FSM 狀態事件走同一條 gameplay 指令路徑);`runtime.bindings` 在同一步結束時執行(由 `interact.use` 動作觸發的,在下一步的步界執行)。
+
+## 準心(`aim`)
+
+```json
+"interact.target":{"range":2.5,"prompt":"open_drawer","event":"open_drawer","aim":{"size":[0.5,0.2,0.05],"offset":[0,0.6,0.3]}}
+```
+
+- 從攝影機的位置,沿畫面正中央射出一條線;線碰到目標的形狀,而且中間沒有東西擋住,才算對準。上下(俯仰)也算在內。`range`、`view_angle` 等其他條件照舊,所以攝影機離得遠的第三人稱遊戲也一樣用互動者到目標的距離。
+- **目標的形狀**:寫了 `size` 就是目標自己座標裡、中心在 `offset` 的盒子(公尺,每邊 0.01..100;會跟著目標縮放、旋轉);沒寫就用它的 `physics.collider`,再沒有就用 `render.mesh` 的部件。只有 `render.static_mesh` 或 `render.geometry` 的目標兩者都沒有,要寫 `size`,否則交易失敗。
+- `radius`(0..1 公尺,預設 0):線差這麼多也算碰到,小東西用。
+- **會擋住的東西**和會擋住跟隨攝影機的相同:不是感應器的 `physics.collider`、有 `render.mesh` 的 `nav.blocker`、標了 `camera.blocker` 的網格(會動的也算)。只有平面範圍、沒有網格的 `nav.blocker` 不知道多高,不擋。互動者自己、目標自己和掛在它們下面的東西不擋。目標掛在別的東西上(桌子的抽屜)時,桌子會擋,但抽屜面和桌面齊平(差 5 公分以內)仍然對得到。`through: true` 不檢查遮擋。
+- **誰的攝影機**:作用中的攝影機裡,跟隨這個互動者的(`camera.follow`)、掛在它下面的、或它自己就是攝影機的第一個;本機互動者都沒有時用第一個作用中的攝影機。沒有攝影機的互動者(AI 夥伴)不看準心,只看距離與 `view_angle`。
+- `interact.use` 指定目標時也要對準;不行時原因是 `the interactor's view is not on it (aim)` 或 `wall is in the way (aim)`(寫出擋住的實體),`interact.inspect` 也列出來。
 
 ## 提示 UI(`ui.document`)
 
@@ -78,14 +92,14 @@
 
 | 預算 | 值 | 超過時 |
 |---|---|---|
-| 每個世界的目標 | 256 | 交易失敗(`interact_budget`) |
-| 每步的互動者 × 目標檢查數(每個目標的 filter 候選數總和) | 16,384(= 256 × 64) | 執行期建立失敗;執行中因 spawn 超過時系統停止,`interact.halted` 寫明原因 |
+| 每個世界的目標 | 1,024 | 交易失敗(`interact_budget`) |
+| 每步的互動者 × 目標檢查數(每個目標的 filter 候選數總和) | 16,384(例如 256 個目標 × 64 個互動者,或 1,024 × 16) | 執行期建立失敗;執行中因 spawn 超過時系統停止,`interact.halted` 寫明原因 |
 | 每個 filter 的 tag / 元件 | 各 8 | 交易失敗 |
 | 每步發出的事件 | 按鍵最多 1 次(只有本機互動者) | — |
 
 ## 複雜度與量測
 
-每一步:算出每個可用互動者的世界樞紐點與朝向(O(互動者)),每個目標的樞紐點(O(目標)),然後**每個目標只掃它 filter 的候選**:O(Σ 目標 × filter 候選),由 16,384 的預算封頂。沒有用觸發區的空間網格:目標最多 256 個、檢查只是一次減法、長度與比較,上限時的成本見下表(release 實測),所以暴力法足夠。暫存陣列(姿勢、最佳候選、目標樞紐點)在建立 / spawn 時配置、每步重用,提示只在本機焦點改變時更新(`Arc<str>` 共用字串,不複製)。
+每一步:算出每個可用互動者的世界樞紐點與朝向(O(互動者)),每個目標的樞紐點(O(目標)),然後**每個目標只掃它 filter 的候選**:O(Σ 目標 × filter 候選),由 16,384 的預算封頂。沒有用觸發區的空間網格:目標最多 1,024 個、檢查只是一次減法、長度與比較,有 `aim` 的只在距離與朝向都符合之後才算準心,上限時的成本見下表(release 實測),所以暴力法足夠。暫存陣列(姿勢、最佳候選、目標樞紐點)在建立 / spawn 時配置、每步重用,提示只在本機焦點改變時更新(`Arc<str>` 共用字串,不複製)。
 
 量測(**release**,`perf_bench --generated-interact TxP`:T 個 range 2 m 的目標每 3 m 一個、每三個有一個 view_angle 120°,P 個 `player` 以 0.6 m/s 漂移並自轉;每個設定一個新程序,1200 步;3 回合,步長含 `motion.integrate`):
 

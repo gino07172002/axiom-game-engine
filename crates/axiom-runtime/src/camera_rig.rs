@@ -215,14 +215,14 @@ fn round(v: f32, scale: f64) -> f64 {
 
 /// The shapes of marked entities that move (`axiom_core::camera::moving_blockers`).
 #[derive(Default)]
-struct Moving {
+pub(crate) struct Moving {
     slots: Vec<usize>,
     /// Where they are in this step, each with the slot it belongs to.
-    shapes: Vec<(Shape, u32)>,
+    pub(crate) shapes: Vec<(Shape, u32)>,
 }
 
 impl Moving {
-    fn new(state: &RuntimeState) -> Result<Self> {
+    pub(crate) fn new(state: &RuntimeState) -> Result<Self> {
         let c = &state.compiled;
         let slots = moving_blockers(&c.entities, &c.parents, &state.registry.movers)?;
         let mut moving = Self {
@@ -233,7 +233,7 @@ impl Moving {
         Ok(moving)
     }
 
-    fn place(&mut self, state: &RuntimeState) {
+    pub(crate) fn place(&mut self, state: &RuntimeState) {
         self.shapes.clear();
         for &slot in &self.slots {
             let shapes = moving_shapes(&state.compiled.entities[slot], world_matrix(state, slot));

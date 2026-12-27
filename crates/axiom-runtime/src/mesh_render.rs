@@ -873,6 +873,8 @@ struct ActiveMesh {
     outline: Option<std::sync::Arc<crate::mesh_style::MeshStyle>>,
     /// False disables shadow casting for this mesh (`render.static_mesh.cast_shadow = false`).
     cast_shadow: bool,
+    /// False: no picture has it, only shadow maps ([`MeshFrame::shown`]).
+    shown: bool,
     /// World model transform of this mesh (used to transform per-primitive centers for capture sort).
     model: glam::Mat4,
     /// The box around its vertices in model space.
@@ -1804,11 +1806,12 @@ impl MeshRenderer {
                 hidden: frame.hidden,
                 outline: frame.style.clone().filter(|_| outline),
                 cast_shadow: frame.cast_shadow,
+                shown: frame.shown,
                 model: frame.model,
                 bounds: mesh.bounds,
                 lightmap: lightmap_bind,
                 pass_bounds: frame.pass_bounds,
-                in_view: true,
+                in_view: frame.shown,
                 in_shadow_map: true,
             });
         }
@@ -1845,7 +1848,7 @@ impl MeshRenderer {
         let passes = passes();
         for active in &mut self.active {
             if let Some(bounds) = active.pass_bounds {
-                active.in_view = passes.show(bounds);
+                active.in_view = active.shown && passes.show(bounds);
                 active.in_shadow_map = passes.shadow(bounds);
             }
         }
@@ -2116,7 +2119,7 @@ impl MeshRenderer {
         out: &mut Vec<(f32, Surface)>,
     ) {
         for (mesh, active) in (0..).zip(&self.active) {
-            if !(probe || active.in_view) {
+            if !(active.shown && (probe || active.in_view)) {
                 continue;
             }
             for (part, m) in (0..).zip(&self.meshes[&active.key].materials) {
@@ -2204,7 +2207,7 @@ impl MeshRenderer {
             &self.camera,
             &[camera_slot * crate::render::GLOBALS_STRIDE],
         );
-        for active in &self.active {
+        for active in self.active.iter().filter(|a| a.shown) {
             let mesh = &self.meshes[&active.key];
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -2986,6 +2989,7 @@ pub(crate) mod tests {
             frame.static_geometry = true;
             frame.model = glam::Mat4::from_translation(glam::Vec3::X * x as f32);
             frame.cast_shadow = x != 1;
+            frame.shown = x != 3;
             frames.push(frame);
         }
         let mut no_atlas = |_: &str| unreachable!("no lightmap");
@@ -3002,6 +3006,33 @@ pub(crate) mod tests {
                 &|_| false,
             )
             .unwrap();
+        // What is only there for its shadow is in no picture.
+        let shown: Vec<_> = meshes.active.iter().map(|a| a.in_view).collect();
+        assert_eq!(shown, [true, true, true, false, true]);
+        meshes.sort_near_first([glam::Vec3::ZERO; 2].into_iter());
+        assert_eq!((meshes.shown, meshes.near_first.len()), (4, 8));
+        assert!(meshes.near_first.iter().all(|&(_, i)| i != 3));
+        for active in &mut meshes.active {
+            active.pass_bounds = Some((glam::Vec3::splat(-1.0), glam::Vec3::splat(1.0)));
+        }
+        let view = crate::world::CameraOverride {
+            eye: glam::Vec3::Z * 5.0,
+            target: glam::Vec3::ZERO,
+            fov_degrees: 45.0,
+            near: 0.1,
+            far: 100.0,
+        };
+        let frame = ball.render_frame();
+        let lighting = crate::lighting::pack(&frame);
+        meshes.cull(|| {
+            crate::probe_reach::MainPasses::of(&frame, &[view.view()], [64, 64], &lighting)
+        });
+        let shown: Vec<_> = meshes.active.iter().map(|a| a.in_view).collect();
+        assert_eq!(shown, [true, true, true, false, true]);
+        meshes
+            .active
+            .iter_mut()
+            .for_each(|a| a.in_shadow_map = true);
         meshes.active[2].in_shadow_map = false;
         let depth = device
             .create_texture(&wgpu::TextureDescriptor {

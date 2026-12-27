@@ -36,7 +36,7 @@
 ### 平行光(directional)
 
 - 使用**第一盞啟用中的** directional(依實體編寫順序)當主光,其餘(最多到第 4 盞)也會照明,但**只有第一盞能投射陰影**,而且要它的 `shadows: true`。第一盞 `shadows: false` 時,陰影 pass 直接跳過。
-- 陰影矩陣沿著該平行光方向,範圍沿用 `render.settings.shadow_extent`,中心固定在**世界原點**(跟舊版一樣;不跟著相機移動,所以大場景遠處沒有陰影)。
+- 陰影矩陣沿著該平行光方向,範圍沿用 `render.settings.shadow_extent`,中心預設固定在**世界原點**,所以大場景遠處沒有陰影;`render.settings.shadow_follow_camera: true` 時中心跟著作用中的相機移動,場景可以再用 `scenes` 的 `shadow_extent` 各自設範圍。
 - 世界裡**沒有任何啟用的 directional** 時,沿用舊版寫死的太陽(方向 `(-0.45,0.85,0.35)`、顏色 `(1.12,1.0,0.82)`、舊的陰影矩陣)。所以停用唯一一盞 directional 會讓預設太陽回來;要「沒有太陽」請把 intensity 設成 0。
 
 ### 點光源、聚光燈
@@ -66,12 +66,13 @@
 
 - **預算**(`World::compile` 檢查,和燈光數量預算一樣計算所有帶 `render.light` 的實體,不論啟用與否):`shadows: true` 的 spot 最多 **2** 盞、point 最多 **1** 盞;超過時交易失敗(`light_budget`:`spot light shadow budget exceeded (3 > 2)` / `point light shadow budget exceeded (2 > 1)`)。directional 的 `shadows` 不計入(只有第一盞會投影)。
 - 投影的燈光:啟用中、在作用場景裡、`shadows: true` 的 spot / point,依實體編寫順序。編輯器 Inspector 尚未提交的草稿預覽不經過 compile,所以畫面上可能暫時超過預算:超出的燈光照明但不投影,`observe` 的 `local_shadows.ignored` 會計數。
+- **只投影、看不見的替身**:`render.static_mesh` 的 `cast_shadow: "only"`。鏤空(mask)與半透明的材質不投影,所以樹葉、鐵絲網可以自己設 `cast_shadow: false`,再放一個形狀簡單的不透明替身負責影子。替身不出現在畫面、外框與反射探針裡,只畫進太陽與局部燈光的陰影貼圖。
 - 誰會遮光 / 被遮:方塊部件(不透明,和平行光陰影同一條規則:自訂材質 alpha opaque / inherit)與匯入 / 程序網格的不透明 primitive 都會**投射**;方塊、網格(含 `render.toon`)、自訂材質的 `axiom_local_light` 都會**接收**。網格投影到局部燈光陰影**不需要**編寫平行光(和太陽陰影不同:局部陰影是新內容,沒有舊畫面要保留)。VFX 粒子不接收局部陰影,也不投影。每個 view 自己的 instance(編輯器輔助線)不投影。
 - 太陽的偏移:沿法線移 1.5 個 texel、再往太陽方向移 1 個 texel(一個 texel = `shadow_extent` × 2 ÷ 2048 公尺,最多算 0.136 m),加上深度 pass 的 slope bias。離遮擋物比這更近的地方照得到光:`shadow_extent` 13 m 時約 3 cm、33 m 時約 8 cm、120 m 時約 29 cm,所以薄牆旁、桌腳邊需要貼合的影子時把範圍縮小(可搭配 `shadow_follow_camera`)。沒有編寫燈光的世界保留舊畫面:固定 0.34 m。
 - 聚光燈 / 點光源的偏移:shader 沿法線移 1.5 個陰影貼圖 texel、再往燈光方向移 1 個 texel(以該點到燈光的距離換算成公尺),加上深度 pass 本身的 slope bias(和太陽相同)。很靠近燈光的牆角會有些許 peter-panning;燈光放在物體**裡面**時會被該物體完全擋住(近平面 = range 的 1%,夾在 0.01–0.1 m)。
 - 每幀都重畫有投影燈光的陰影面(沒有偵測靜態場景):要正確偵測就得比對每幀所有方塊 instance、網格變形與燈光矩陣,而角色、轉動的方塊、VFX 幾乎每幀都在變;量測見下方「量測(聚光燈 / 點光源陰影)」。沒有投影燈光時不跑任何 pass,也不配置貼圖。
 - 記憶體:第一次出現投影燈光時才配置 spot 陣列(1024² × 2 層 Depth32,8 MiB)與 point 陣列(512² × 6 層,6 MiB),之後保留;之前綁的是 1×1 佔位貼圖。陰影 pass 重用平行光的兩條深度 pipeline(每個面把矩陣寫進相機 globals 後面的額外槽位),**沒有新增 pipeline 變體**;陰影貼圖大小與視窗無關,所以改變視窗大小不影響。
-- `observe` 的 `metrics.local_shadows`(只在有投影燈光的 GPU 執行時出現):`casters`(id、kind)、`faces`(這幀的深度 pass 數)、`ignored`、`resolution`。GPU 時間在 Profiler(`editor.debug.profiler.gpu.mean_ms.local_shadows`),或 Play 時設 `AXIOM_GPU_TIMING=1` 搭配 `--smoke-frames`,最後的 JSON 會有 `gpu_timing.mean_ms`。
+- `observe` 的 `metrics.local_shadows`(只在有投影燈光的 GPU 執行時出現):`casters`(id、kind)、`faces`(這幀的深度 pass 數)、`ignored`、`resolution`。GPU 時間在 Profiler(`editor.debug.profiler.gpu.mean_ms.local_shadows`),或 Play 時設 `AXIOM_GPU_TIMING=1` 搭配 `--smoke-frames`,最後的 JSON 會有 `gpu_timing.mean_ms`。同一處的 `clock` 是量測期間 GPU 的時脈(約每秒問一次 `nvidia-smi`;沒有它就寫 `unavailable`):`mhz.min` / `mhz.max`、上限 `max_mhz`、`held_back_by`(省電、過熱等降頻原因)與 `steady`。`steady: false` 或兩次的 `mhz` 差很多時,時間不能互相比較。
 - 範例:`content/shadow-lab`(聚光燈照著角色與方塊、點光源在方塊之間、牆後的箱子測試漏光)。
 
 點光源為什麼用 cube 不用雙拋物面(dual-paraboloid):雙拋物面只要 2 個 pass,但投影是非線性的,只在頂點上做;這個引擎的場景大多是低面數方塊(一面牆每面只有 2 個三角形),大三角形在拋物面空間裡會被「拉直」,陰影邊緣明顯錯位,除非把幾何細分。cube 的 6 個透視面是線性投影,方塊與網格都正確;代價是 6 個深度 pass,量測見下方。
@@ -121,7 +122,7 @@
 
 - `metallic` 0..1(預設 0):0 = 絕緣體(正入射 4% 反射),1 = 金屬(反射染上 base color,沒有漫射)。`smoothness` 0..1(預設 0.5):1 = 鏡面般清楚的天空反射,0 = 模糊成 trilight。
 - 作用在該物件**所有** `render.mesh` 方塊部件,以及它的匯入 / 程序網格(`animation.player`、`render.geometry`;網格只在世界有編寫燈光時生效,跟網格的光照模型同一個條件)。自訂材質(`render.material`)的物件由材質 shader 決定外觀,不套用。
-- 反射內容:有 `sky` 時是天空(smoothness 越低越往 trilight 模糊,smoothness > 0.95 時看得到日盤),沒有 `sky` 時是 trilight。Fresnel 用 Schlick + 依 smoothness 的掠射項。**不會反射其他物體**(沒有反射探針、沒有 SSR,理由見 `docs/plan-engine-next.zh-TW.md` 的 R ADR);陰影裡的表面仍反射天空(沒有反射遮蔽)。
+- 反射內容:在 `render.reflection_probe` 的盒子裡是那個探針拍到的東西(見下面「同時用到哪些反射探針」);其他地方有 `sky` 時是天空(smoothness 越低越往 trilight 模糊,smoothness > 0.95 時看得到日盤),沒有 `sky` 時是 trilight。Fresnel 用 Schlick + 依 smoothness 的掠射項。沒有螢幕空間反射(SSR):探針拍攝之後才移動的物體不會出現在反射裡,除非探針重拍;陰影裡的表面仍反射天空(沒有反射遮蔽)。
 - 沒有 `render.surface` 的物件畫面完全不變。
 - 編輯器:Inspector ▸ Add component ▸ `render.surface`(滑桿範圍來自 schema);ACL `add SEL render.surface [JSON]`、`set SEL render.surface/smoothness 0.9`。
 

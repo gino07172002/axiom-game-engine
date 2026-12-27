@@ -96,6 +96,9 @@ pub struct RunOptions {
     pub pack_dir: Option<PathBuf>,
     /// Leaves out the frame-rate readout of a development Play window (`play --no-fps`).
     pub hide_fps: bool,
+    /// Leaves out the developer bar of a development Play window (`--no-chrome`): the picture is
+    /// that of the shipped game, also while it is paused.
+    pub hide_chrome: bool,
 }
 impl Default for RunOptions {
     fn default() -> Self {
@@ -114,6 +117,7 @@ impl Default for RunOptions {
             watch: false,
             pack_dir: None,
             hide_fps: false,
+            hide_chrome: false,
         }
     }
 }
@@ -309,6 +313,8 @@ struct App {
     /// Play without editor under `AXIOM_GPU_TIMING=1`: summed section ms, summed total ms and
     /// measured frames (reported with the `--smoke-frames` result).
     play_gpu: Option<([f64; crate::gpu_timing::SECTIONS], f64, u64)>,
+    /// The clock of the GPU meanwhile, from the first measured frame on.
+    gpu_clock: Option<crate::gpu_clock::Watch>,
     /// Multi-angle batch snapshot runner (`axiom snapshot --camera-script`, G-05).
     script_state: Option<ScriptState>,
     /// Pack `world.json` hot-reload watcher (`--watch`, G-06).
@@ -1046,6 +1052,7 @@ impl App {
         let ui = UiState {
             playing: editor.is_none() && options.start_play,
             player: matches!(options.mode, RunMode::Play { player: Some(_) }),
+            no_chrome: options.hide_chrome,
             port: options.port,
             command: r#"{"op":"query"}"#.into(),
             // A shipped game does not greet the player with a revision number.
@@ -1145,6 +1152,7 @@ impl App {
                 0.0,
                 0,
             )),
+            gpu_clock: None,
             script_state,
             world_watch,
         })
@@ -1494,7 +1502,7 @@ impl App {
     fn hud_view(&self) -> crate::plugin_hud::HudView {
         crate::plugin_hud::HudView {
             playing: self.ui.playing,
-            player: self.ui.player,
+            player: self.ui.player || self.ui.no_chrome,
             console: self.ui.console,
         }
     }
@@ -4737,6 +4745,8 @@ impl App {
             // the smoke result's `gpu_timing` or a render.environment.post setting is on, for
             // the pass times `observe` reports (render_post.gpu_ms).
             let play_gpu = &mut self.play_gpu;
+            let clock = &mut self.gpu_clock;
+            let adapter = &renderer.gpu;
             renderer
                 .timer
                 .set_enabled(play_gpu.is_some() || renderer.finish.settings.any());
@@ -4748,6 +4758,7 @@ impl App {
                     }
                     *total += f64::from(frame.total);
                     *frames += 1;
+                    clock.get_or_insert_with(|| crate::gpu_clock::Watch::start(adapter.clone()));
                 }
                 finish.record(frame);
             });
@@ -5533,6 +5544,7 @@ impl App {
                 result["gpu_timing"] = serde_json::json!({
                     "frames": frames,
                     "unavailable": unavailable,
+                    "clock": self.gpu_clock.as_ref().map(|c| c.report()),
                     "total_mean_ms": total / n,
                     "mean_ms": crate::gpu_timing::Section::ALL
                         .iter()
@@ -5549,6 +5561,19 @@ impl App {
 
 /// Brings `hud` (if any) up to date with the game of `runtime` and the session state of `ui`
 /// for a window of `size` physical pixels at `scale`.
+/// A picture is of the size that was asked for or there is none.
+fn fits_window(asked: (u32, u32), got: (u32, u32)) -> Result<()> {
+    anyhow::ensure!(
+        asked == got,
+        "the picture was to be {}x{} pixels, but the system allows a window of {}x{}: ask for a size that fits the screen",
+        asked.0,
+        asked.1,
+        got.0,
+        got.1
+    );
+    Ok(())
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -5566,25 +5591,28 @@ impl ApplicationHandler for App {
                 })
                 .unwrap_or(winit::dpi::LogicalSize::new(1280.0, 800.0));
             // QA captures at an exact size: AXIOM_WINDOW_SIZE=1920x1080 (physical pixels).
-            let size: winit::dpi::Size = if let Some((w, h)) = self.options.window_size {
-                winit::dpi::PhysicalSize::new(w, h).into()
-            } else {
-                match std::env::var("AXIOM_WINDOW_SIZE")
+            let exact = self.options.window_size.or_else(|| {
+                std::env::var("AXIOM_WINDOW_SIZE")
                     .ok()
                     .and_then(|v| {
                         let (w, h) = v.split_once('x')?;
                         Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
                     })
                     .filter(|&(w, h)| (640..=7680).contains(&w) && (480..=4320).contains(&h))
-                {
-                    Some((w, h)) => winit::dpi::PhysicalSize::new(w, h).into(),
-                    None => size.into(),
-                }
+            });
+            let size: winit::dpi::Size = match exact {
+                Some((w, h)) => winit::dpi::PhysicalSize::new(w, h).into(),
+                None => size.into(),
             };
             let headless = self.is_headless();
+            // The smallest a person can make it; a picture may be smaller.
+            let smallest = winit::dpi::LogicalSize::new(960.0, 600.0);
+            let smallest = (!(headless && exact.is_some())).then_some(smallest.into());
+            let mut attributes = Window::default_attributes();
+            attributes.min_inner_size = smallest;
             let window = Arc::new(
                 event_loop.create_window(
-                    Window::default_attributes()
+                    attributes
                         .with_title(match &self.options.mode {
                             RunMode::Play {
                                 player: Some(title),
@@ -5597,10 +5625,12 @@ impl ApplicationHandler for App {
                         })
                         .with_window_icon(crate::branding::window_icon())
                         .with_inner_size(size)
-                        .with_min_inner_size(winit::dpi::LogicalSize::new(960.0, 600.0))
                         .with_visible(!headless),
                 )?,
             );
+            if let Some(exact) = self.options.window_size.filter(|_| headless) {
+                fits_window(exact, window.inner_size().into())?;
+            }
             let mut renderer = pollster::block_on(Renderer::new(window.clone()))?;
             renderer.wait_post_build = headless;
             renderer.set_texture_cache(self.options.db.with_extension("textures"));

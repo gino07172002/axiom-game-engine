@@ -304,7 +304,7 @@ fn walls_and_blockers_belong_to_their_floor() {
     // leaves a gap at the south edge.
     let solid = json!({"id":"wall","components":{
         "core.transform":{"position":[0,1,1]},
-        "physics.collider":{"shape":{"kind":"box","half_extents":[0.2,1.0,5.0]}}}});
+        "physics.collider":{"shape":{"shape":"box","half_extents":[0.2,1.0,5.0]}}}});
     let w = building_with(json!([
         agent("low", [-3.0, 0.0, 0.0], json!({"target":{"point":[3,0,0]}})),
         agent(

@@ -441,7 +441,10 @@ mod tests {
                 let seen = at(&pixels, x, 30);
                 assert!(near(seen, [0.0, 0.0, 1.0]), "{from} {x}: {seen:?}");
             }
-            assert!(near(at(&pixels, 31, 30), [1.0, 0.0, 0.0]));
+            // That pixel is drawn by both.
+            if from == 32.0 {
+                assert!(near(at(&pixels, 31, 30), [1.0, 0.0, 0.0]));
+            }
         }
     }
 

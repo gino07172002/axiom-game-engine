@@ -261,6 +261,9 @@ enum Command {
         /// Do not show the frame rate in the corner of the window.
         #[arg(long)]
         no_fps: bool,
+        /// Draw no developer bar: what the shipped game shows.
+        #[arg(long)]
+        no_chrome: bool,
         /// Watch GLB/glTF assets and pack world.json for live hot reload.
         #[arg(long)]
         watch: bool,
@@ -299,6 +302,9 @@ enum Command {
         debug_overlay: Vec<String>,
         #[arg(long)]
         start: bool,
+        /// Draw no developer bar: what the shipped game shows.
+        #[arg(long)]
+        no_chrome: bool,
     },
     /// Standalone GLB / glTF inspector with coplanar z-fighting report & multi-angle studio render (G-05/G-17).
     #[command(name = "inspect-glb")]
@@ -445,6 +451,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
         smoke_frames: None,
         screenshot: None,
         no_fps: false,
+        no_chrome: false,
         watch: false,
         debug_overlay: vec![],
     });
@@ -586,6 +593,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
         smoke_frames,
         screenshot,
         no_fps,
+        no_chrome,
         watch,
         debug_overlay,
     } = command
@@ -618,6 +626,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             debug_overlay: overlay,
             watch,
             hide_fps: no_fps,
+            hide_chrome: no_chrome,
             pack_dir: cli.pack,
             ..Default::default()
         };
@@ -637,6 +646,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
         height,
         debug_overlay,
         start,
+        no_chrome,
     } = command
     {
         ensure!(cli.connect.is_none(), "snapshot cannot use --connect");
@@ -673,6 +683,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
             }),
             window_size,
             debug_overlay: Some(default_overlay),
+            hide_chrome: no_chrome,
             ..Default::default()
         };
         return match pack.as_deref() {

@@ -485,12 +485,14 @@ impl Controller {
         let ik = &mut self.ik;
         self.ik_ramps.retain(|id, (from, to, elapsed, duration)| {
             *elapsed += dt;
-            let k = (*elapsed / *duration).min(1.0);
+            // The last step is the one that ends nearest to it, whatever the sum was rounded to.
+            let over = *elapsed + dt * 0.5 >= *duration;
+            let k = if over { 1.0 } else { *elapsed / *duration };
             if let Some(ik) = ik.get_mut(id) {
                 // In place: nobody else holds a player's constraints while it steps.
                 Arc::make_mut(ik).source.weight = (*from + (*to - *from) * k).clamp(0.0, 1.0);
             }
-            k < 1.0
+            !over
         });
     }
     /// Advances `animation.morph` ramps by `dt` seconds; whether any ran.
@@ -1681,6 +1683,7 @@ impl RuntimeSystem for AnimationSystem {
                         })
                     }),
                     cast_shadow: true,
+                    shown: true,
                     static_geometry: false,
                     pass_bounds: None,
                     lightmap: None,

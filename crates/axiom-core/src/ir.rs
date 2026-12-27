@@ -266,11 +266,7 @@ impl World {
             .filter_map(|e| Some((e.id.as_str(), e.trigger.as_ref()?)))
             .collect();
         crate::trigger::validate_world(self, &zones)?;
-        let interactables: Vec<(&str, &crate::interact::InteractTarget)> = entities
-            .iter()
-            .filter_map(|e| Some((e.id.as_str(), e.interact.as_ref()?)))
-            .collect();
-        crate::interact::validate_world(self, &interactables)?;
+        crate::interact::validate_world(self, &entities)?;
         let sources: Vec<_> = entities
             .iter()
             .filter_map(|e| {

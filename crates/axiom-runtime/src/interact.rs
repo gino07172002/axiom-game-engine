@@ -9,22 +9,27 @@
 //! step does not allocate. Uses emit `behavior.program` events through the same gameplay
 //! command path as trigger zones and FSM state events, so rules and `runtime.bindings` run.
 //!
+//! A target with `aim` also needs the middle of the interactor's view on it ([`Sight`]).
+//!
 //! The system runs in phase 7 (after behavior.execute, before fsm.step and the movers): focus
 //! is computed from the positions the previous frame showed, exactly the timing the
 //! FSM `near` conditions use.
 use crate::{
+    camera_rig::Moving,
     gameplay::Prompt,
     trigger::{pivot, world_matrix},
     world::*,
 };
 use anyhow::{ensure, Context, Result};
 use axiom_core::{
+    camera::{collect_blockers, collider_shape, BlockerSource},
     gameplay::{RuntimeCommand, Scalar},
     interact::*,
+    raycast::{BlockerGrid, CastScratch, Shape},
     trigger::TriggerFilter,
     InputBindings,
 };
-use glam::{Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -55,6 +60,7 @@ struct Target {
     margin: f32,
     /// cos(view_angle / 2); `None` = any facing.
     min_cos: Option<f32>,
+    aim: Option<Aim>,
     prompt: Arc<str>,
     action: Option<usize>,
     event: Option<usize>,
@@ -98,10 +104,13 @@ enum Reason {
     InteractorUnavailable,
     OutOfRange(f32),
     Facing,
+    NotAimed,
+    /// By the entity in this slot.
+    Hidden(u32),
 }
 
 impl Reason {
-    fn text(self, range: f32) -> String {
+    fn text(self, state: &RuntimeState, range: f32) -> String {
         match self {
             Reason::Disabled => "target is disabled".into(),
             Reason::Inactive => "target is in an inactive scene".into(),
@@ -111,24 +120,131 @@ impl Reason {
             Reason::InteractorUnavailable => "interactor is disabled or dead".into(),
             Reason::OutOfRange(d) => format!("out of range ({d:.2} m > {range} m)"),
             Reason::Facing => "outside the target's view_angle".into(),
+            Reason::NotAimed => "the interactor's view is not on it (aim)".into(),
+            Reason::Hidden(by) => {
+                let by = &state.compiled.entities[by as usize].id;
+                format!("{by} is in the way (aim)")
+            }
         }
     }
 }
 
-/// Candidate ordering key: higher priority, nearer, more in front, earlier authored.
+/// Candidate ordering key: higher priority, aimed at, nearer, more in front, earlier authored.
 #[derive(Clone, Copy)]
 struct Candidate {
     target: u16,
     priority: i32,
+    aimed: bool,
+    /// Between the pivots; along the ray when `aimed`.
     distance: f32,
     cos: f32,
 }
 
 impl Candidate {
     fn beats(&self, other: &Candidate) -> bool {
-        (self.priority, other.distance, self.cos, other.target)
-            > (other.priority, self.distance, other.cos, self.target)
+        let ahead = (self.priority, self.aimed, other.distance, self.cos);
+        let behind = (other.priority, other.aimed, self.distance, other.cos);
+        (ahead, other.target) > (behind, self.target)
     }
+}
+
+/// Where an interactor stands and what it sees.
+#[derive(Clone, Copy, Default)]
+struct Pose {
+    at: Vec3,
+    /// XZ direction it faces.
+    facing: Vec2,
+    /// Enabled and alive.
+    usable: bool,
+    /// The eye and the direction of its view, looked up only when some target has `aim`.
+    view: Option<(Vec3, Vec3)>,
+}
+
+/// What decides whether a view is on the targets with `aim`: the cameras, and what blocks sight
+/// (the shapes that block follow cameras).
+struct Sight {
+    /// Slots with `render.camera`, ascending.
+    cameras: Vec<u32>,
+    grid: BlockerGrid,
+    moving: Moving,
+    scratch: CastScratch,
+}
+
+/// Meters that a target may lie behind the surface it is set into.
+const FLUSH: f32 = 0.05;
+/// Blockers tested on the way to a target.
+const MAX_SIGHT_TESTS: usize = 512;
+
+impl Sight {
+    fn new(state: &RuntimeState) -> Result<Self> {
+        let c = &state.compiled;
+        let blockers = collect_blockers(&c.entities, &c.parents, &state.registry.movers)?;
+        // A rectangle on the map says nothing of how high it is.
+        let seen = blockers.into_iter().filter(|b| {
+            b.source != BlockerSource::NavBlocker || c.entities[b.owner].mesh.is_some()
+        });
+        let grid = BlockerGrid::new(seen.map(|b| (b.shape, b.owner as u32)).collect(), 0.0);
+        // Sized now, so that no step allocates.
+        let mut scratch = CastScratch::default();
+        grid.cast(Vec3::ZERO, Vec3::ZERO, 0.0, 0, &mut scratch, |_| true);
+        Ok(Self {
+            cameras: vec![],
+            grid,
+            moving: Moving::new(state)?,
+            scratch,
+        })
+    }
+
+    /// The first blocker of an active scene on `way` from `eye`, but for the interactor and the
+    /// target with what hangs on them.
+    fn blocker(
+        &mut self,
+        state: &RuntimeState,
+        (eye, way): (Vec3, Vec3),
+        ends: [usize; 2],
+    ) -> Option<u32> {
+        let c = &state.compiled;
+        let skip = |owner: u32| {
+            let mut above = std::iter::successors(Some(owner as usize), |&i| c.parents[i]);
+            !c.enabled[owner as usize] || above.any(|i| ends.contains(&i))
+        };
+        let moving = self.moving.shapes.iter().filter(|(_, owner)| !skip(*owner));
+        let moving = moving
+            .filter_map(|(shape, owner)| Some((shape.cast(eye, way, 0.0)?, *owner)))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let still = self
+            .grid
+            .cast(eye, way, 0.0, MAX_SIGHT_TESTS, &mut self.scratch, skip);
+        let still = still.hit.map(|(t, shape)| (t, self.grid.owner(shape)));
+        let first = still.into_iter().chain(moving);
+        first.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, o)| o)
+    }
+}
+
+/// How far along the unit vector `forward` from `eye` the target of `aim` at `slot` is met.
+fn aimed_at(state: &RuntimeState, slot: usize, aim: &Aim, eye: Vec3, forward: Vec3) -> Option<f32> {
+    let m = world_matrix(state, slot);
+    let e = &state.compiled.entities[slot];
+    let meets = |shape: Shape| {
+        if shape.contains(eye, aim.radius) {
+            return Some(0.0);
+        }
+        let (lo, hi) = shape.bounds(aim.radius);
+        let far = (eye - lo).abs().max((eye - hi).abs()).length();
+        Some(shape.cast(eye, forward * far, aim.radius)? * far)
+    };
+    if let Some(size) = aim.size {
+        let (size, offset) = (Vec3::from_array(size), Vec3::from_array(aim.offset));
+        let to_box = Mat4::from_scale_rotation_translation(size, Quat::IDENTITY, offset);
+        return meets(Shape::unit_box(m * to_box));
+    }
+    if let Some(collider) = &e.collider {
+        return meets(collider_shape(collider, m));
+    }
+    let parts = e.mesh.iter().flat_map(|mesh| &mesh.parts);
+    parts
+        .filter_map(|p| meets(Shape::unit_box(m * p.transform.matrix())))
+        .min_by(f32::total_cmp)
 }
 
 pub struct InteractSystem {
@@ -144,10 +260,11 @@ pub struct InteractSystem {
     focus: Vec<Option<u16>>,
     /// Entity slot -> index in `union` (`NONE` otherwise).
     union_index: Vec<u32>,
-    /// Per union member, refreshed each step: world pivot, XZ facing, usable (enabled + alive).
-    poses: Vec<(Vec3, Vec2, bool)>,
+    /// Per union member, refreshed each step.
+    poses: Vec<Pose>,
     best: Vec<Option<Candidate>>,
-    target_pivots: Vec<Vec3>,
+    /// When some target has `aim`.
+    sight: Option<Sight>,
     /// Entity slots already matched against the filters (runtime spawns and despawns).
     slots: crate::world::SlotTracker,
     pairs: usize,
@@ -202,7 +319,7 @@ impl InteractSystem {
             union_index: vec![],
             poses: vec![],
             best: vec![],
-            target_pivots: vec![],
+            sight: None,
             slots: crate::world::SlotTracker::new(state),
             pairs: 0,
             published: None,
@@ -276,6 +393,7 @@ impl InteractSystem {
                 range: t.range,
                 margin: t.exit_margin,
                 min_cos: (t.view_angle < 360.0).then(|| (t.view_angle.to_radians() * 0.5).cos()),
+                aim: t.aim.clone(),
                 prompt: t.prompt_text().into(),
                 action,
                 event,
@@ -300,7 +418,9 @@ impl InteractSystem {
                 "interaction events need the behavior.execute system"
             );
         }
-        system.target_pivots = vec![Vec3::ZERO; system.targets.len()];
+        if system.targets.iter().any(|t| t.aim.is_some()) {
+            system.sight = Some(Sight::new(state)?);
+        }
         system.scan(state, true);
         if let Some(reason) = system.halted.take() {
             anyhow::bail!(reason);
@@ -344,6 +464,9 @@ impl InteractSystem {
             });
             for slot in gone {
                 self.forget(slot);
+                if let Some(sight) = &mut self.sight {
+                    sight.cameras.retain(|&c| c != slot);
+                }
             }
         }
         for slot in added {
@@ -357,6 +480,10 @@ impl InteractSystem {
             }
             if state.transforms[slot].is_none() {
                 continue;
+            }
+            if let Some(sight) = self.sight.as_mut().filter(|_| e.camera.is_some()) {
+                let at = sight.cameras.partition_point(|&c| c < slot as u32);
+                sight.cameras.insert(at, slot as u32);
             }
             let mut any = false;
             let tags = state.compiled.tag_index.set(slot);
@@ -384,8 +511,7 @@ impl InteractSystem {
         for (i, &s) in self.union.iter().enumerate() {
             self.union_index[s as usize] = i as u32;
         }
-        self.poses
-            .resize(self.union.len(), (Vec3::ZERO, Vec2::ZERO, false));
+        self.poses.resize(self.union.len(), Pose::default());
         self.best.resize(self.union.len(), None);
         self.pairs = self
             .targets
@@ -407,14 +533,63 @@ impl InteractSystem {
             .position(|&s| state.compiled.enabled[s as usize] && alive(state, s as usize))
     }
 
-    /// World pivot and XZ facing (world +Z) of an entity.
-    fn pose(state: &RuntimeState, slot: usize) -> (Vec3, Vec2) {
+    /// World pivot and XZ facing (world +Z) of an entity that can interact.
+    fn pose(state: &RuntimeState, slot: usize) -> Pose {
         let m = world_matrix(state, slot);
         let forward = m.transform_vector3(Vec3::Z);
-        (
-            m.w_axis.truncate(),
-            Vec2::new(forward.x, forward.z).normalize_or_zero(),
-        )
+        Pose {
+            at: m.w_axis.truncate(),
+            facing: Vec2::new(forward.x, forward.z).normalize_or_zero(),
+            usable: true,
+            view: None,
+        }
+    }
+
+    /// Where every interactor stands and what it sees. The view of one is the first active
+    /// camera that follows it, is it or hangs on it; the local one sees else through the first
+    /// active camera.
+    fn look(&mut self, state: &RuntimeState) {
+        for (pose, &slot) in self.poses.iter_mut().zip(&self.union) {
+            let slot = slot as usize;
+            *pose = if state.compiled.enabled[slot] && alive(state, slot) {
+                Self::pose(state, slot)
+            } else {
+                Pose::default()
+            };
+        }
+        let local = self.local(state);
+        let Some(sight) = &mut self.sight else {
+            return;
+        };
+        sight.moving.place(state);
+        let c = &state.compiled;
+        let mut first = None;
+        for &camera in &sight.cameras {
+            let slot = camera as usize;
+            let e = &c.entities[slot];
+            if !c.enabled[slot] || e.camera.as_ref().is_none_or(|c| !c.active) {
+                continue;
+            }
+            let m = world_matrix(state, slot);
+            let forward = m.transform_vector3(-Vec3::Z).normalize_or_zero();
+            if forward == Vec3::ZERO {
+                continue;
+            }
+            let view = (m.w_axis.truncate(), forward);
+            first.get_or_insert(view);
+            let whose = match &e.camera_follow {
+                Some(follow) => c.indices.get(&follow.target).copied(),
+                None => Some(slot),
+            };
+            let whose = std::iter::successors(whose, |&i| c.parents[i])
+                .find_map(|i| self.union_index.get(i).filter(|&&u| u != NONE));
+            if let Some(&u) = whose {
+                self.poses[u as usize].view.get_or_insert(view);
+            }
+        }
+        if let Some(u) = local {
+            self.poses[u].view = self.poses[u].view.or(first);
+        }
     }
 
     /// Target-level eligibility (enabled, active scene, once, cooldown), independent of who
@@ -442,8 +617,7 @@ impl InteractSystem {
         &self,
         state: &RuntimeState,
         t: usize,
-        here: Vec3,
-        facing: Vec2,
+        pose: Pose,
         at: Vec3,
         focused: bool,
     ) -> Result<Candidate, Reason> {
@@ -456,59 +630,74 @@ impl InteractSystem {
         };
         // Compares the length itself (not squared) so the boundary matches FSM near/far
         // conditions bit for bit.
-        let distance = (at - here).length();
+        let mut distance = (at - pose.at).length();
         if distance > reach {
             return Err(Reason::OutOfRange(distance));
         }
-        let flat = Vec2::new(at.x - here.x, at.z - here.z);
-        let cos = if flat.length_squared() < 1e-8 || facing == Vec2::ZERO {
+        let flat = Vec2::new(at.x - pose.at.x, at.z - pose.at.z);
+        let cos = if flat.length_squared() < 1e-8 || pose.facing == Vec2::ZERO {
             1.0
         } else {
-            facing.dot(flat.normalize())
+            pose.facing.dot(flat.normalize())
         };
         if target.min_cos.is_some_and(|min| cos < min) {
             return Err(Reason::Facing);
         }
+        let mut aimed = false;
+        if let (Some(aim), Some((eye, forward))) = (&target.aim, pose.view) {
+            distance = aimed_at(state, target.slot, aim, eye, forward).ok_or(Reason::NotAimed)?;
+            aimed = true;
+        }
         Ok(Candidate {
             target: t as u16,
             priority: target.priority,
+            aimed,
             distance,
             cos,
         })
     }
 
+    /// Whether nothing is in the way to a target that union member `u` aims at.
+    fn seen(&mut self, state: &RuntimeState, u: usize, c: &Candidate) -> Result<(), Reason> {
+        let target = &self.targets[usize::from(c.target)];
+        let through = target.aim.as_ref().is_none_or(|aim| aim.through);
+        let (Some(sight), Some((eye, forward))) = (&mut self.sight, self.poses[u].view) else {
+            return Ok(());
+        };
+        if through || !c.aimed || c.distance <= FLUSH {
+            return Ok(());
+        }
+        let way = forward * (c.distance - FLUSH);
+        let ends = [self.union[u] as usize, target.slot];
+        match sight.blocker(state, (eye, way), ends) {
+            Some(by) => Err(Reason::Hidden(by)),
+            None => Ok(()),
+        }
+    }
+
     /// Recomputes every interactor's focus (Σ targets × filter candidates tests).
     fn refocus(&mut self, state: &RuntimeState) {
-        for (i, &s) in self.union.iter().enumerate() {
-            let slot = s as usize;
-            let usable = state.compiled.enabled[slot] && alive(state, slot);
-            self.poses[i] = if usable {
-                let (p, f) = Self::pose(state, slot);
-                (p, f, true)
-            } else {
-                (Vec3::ZERO, Vec2::ZERO, false)
-            };
-        }
+        self.look(state);
         self.best.fill(None);
         for t in 0..self.targets.len() {
-            self.target_pivots[t] = pivot(state, self.targets[t].slot);
-        }
-        for t in 0..self.targets.len() {
+            if self.ready(state, t).is_err() {
+                continue;
+            }
             let filter = self.targets[t].filter;
-            let at = self.target_pivots[t];
+            let at = pivot(state, self.targets[t].slot);
             for k in 0..self.filters[filter].slots.len() {
                 let s = self.filters[filter].slots[k] as usize;
                 if s == self.targets[t].slot {
                     continue;
                 }
                 let u = self.union_index[s] as usize;
-                let (here, facing, usable) = self.poses[u];
-                if !usable {
+                let pose = self.poses[u];
+                if !pose.usable {
                     continue;
                 }
                 let focused = self.focus[u] == Some(t as u16);
-                if let Ok(c) = self.check(state, t, here, facing, at, focused) {
-                    if self.best[u].is_none_or(|b| c.beats(&b)) {
+                if let Ok(c) = self.check(state, t, pose, at, focused) {
+                    if self.best[u].is_none_or(|b| c.beats(&b)) && self.seen(state, u, &c).is_ok() {
                         self.best[u] = Some(c);
                     }
                 }
@@ -644,7 +833,7 @@ impl InteractSystem {
             return Err(unavailable(format!(
                 "{}: {}",
                 self.names[u],
-                Reason::InteractorUnavailable.text(0.0)
+                Reason::InteractorUnavailable.text(state, 0.0)
             )));
         }
         let t = match args.get("target").and_then(Value::as_str) {
@@ -659,17 +848,18 @@ impl InteractSystem {
                     return Err(unavailable(format!(
                         "{} cannot use {id}: {}",
                         self.names[u],
-                        Reason::Filter.text(0.0)
+                        Reason::Filter.text(state, 0.0)
                     )));
                 }
-                let (here, facing) = Self::pose(state, slot);
+                self.look(state);
                 let at = pivot(state, self.targets[t].slot);
                 let focused = self.focus[u] == Some(t as u16);
-                if let Err(reason) = self.check(state, t, here, facing, at, focused) {
+                let found = self.check(state, t, self.poses[u], at, focused);
+                if let Err(reason) = found.and_then(|c| self.seen(state, u, &c)) {
                     return Err(unavailable(format!(
                         "{} cannot use {id}: {}",
                         self.names[u],
-                        reason.text(self.targets[t].range)
+                        reason.text(state, self.targets[t].range)
                     )));
                 }
                 t
@@ -681,7 +871,7 @@ impl InteractSystem {
                 // Focus is from the last step; the target may have been used, disabled or
                 // deactivated since (range / facing stay as the prompt showed them).
                 if let Err(reason) = self.ready(state, t) {
-                    return Err(unavailable(reason.text(0.0)));
+                    return Err(unavailable(reason.text(state, 0.0)));
                 }
                 t
             }
@@ -695,7 +885,7 @@ impl InteractSystem {
         }))
     }
 
-    fn inspect(&self, state: &RuntimeState, id: &str) -> Result<Value> {
+    fn inspect(&mut self, state: &RuntimeState, id: &str) -> Result<Value> {
         if let Some(t) = self.target_index(id) {
             let target = &self.targets[t];
             let focused_by: Vec<&str> = self
@@ -728,8 +918,14 @@ impl InteractSystem {
         })?;
         let slot = self.union[u] as usize;
         let usable = state.compiled.enabled[slot] && alive(state, slot);
-        let (here, facing) = Self::pose(state, slot);
-        let targets: Vec<Value> = (0..self.targets.len())
+        self.look(state);
+        // Of one that cannot interact now, what it could reach.
+        let pose = if usable {
+            self.poses[u]
+        } else {
+            Self::pose(state, slot)
+        };
+        let listed: Vec<usize> = (0..self.targets.len())
             .filter(|&t| {
                 self.targets[t].slot != slot
                     && self.filters[self.targets[t].filter]
@@ -738,19 +934,23 @@ impl InteractSystem {
                         .is_ok()
             })
             .take(OBSERVED)
+            .collect();
+        let targets: Vec<Value> = listed
+            .into_iter()
             .map(|t| {
                 let at = pivot(state, self.targets[t].slot);
                 let focused = self.focus[u] == Some(t as u16);
-                let distance = (at - here).length();
-                match self.check(state, t, here, facing, at, focused) {
+                let distance = (at - pose.at).length();
+                let found = self.check(state, t, pose, at, focused);
+                match found.and_then(|c| self.seen(state, u, &c)) {
                     Ok(_) if usable => {
                         json!({"id":self.target_ids[t],"eligible":true,"distance":distance})
                     }
                     Ok(_) => {
-                        json!({"id":self.target_ids[t],"eligible":false,"distance":distance,"reason":Reason::InteractorUnavailable.text(0.0)})
+                        json!({"id":self.target_ids[t],"eligible":false,"distance":distance,"reason":Reason::InteractorUnavailable.text(state, 0.0)})
                     }
                     Err(r) => {
-                        json!({"id":self.target_ids[t],"eligible":false,"distance":distance,"reason":r.text(self.targets[t].range)})
+                        json!({"id":self.target_ids[t],"eligible":false,"distance":distance,"reason":r.text(state, self.targets[t].range)})
                     }
                 }
             })

@@ -647,14 +647,248 @@ fn authoring_errors_are_recoverable_diagnostics() {
     w.entities[0].components.remove("core.transform");
     assert!(compile_error(&w).contains("requires core.transform"));
     let mut w = base();
+    w.entities[0].components.get_mut("interact.target").unwrap()["aim"] = json!({});
+    let e = compile_error(&w);
+    assert!(e.contains("/aim") && e.contains("give aim a size"), "{e}");
+    let shape = json!({"shape":{"shape":"sphere","radius":0.5}});
+    let physics = [("physics".to_owned(), 1)];
+    w.capabilities.extend(physics);
+    w.entities[0]
+        .components
+        .insert("physics.collider".into(), shape);
+    w.compile(&installed_registry().authoring).unwrap();
+    let mut w = base();
     w.capabilities.remove("interact");
     assert!(compile_error(&w).contains("interact"));
-    // Budget: 257 targets.
-    let many: Vec<Value> = (0..257)
+    // Budget: 1025 targets.
+    let many: Vec<Value> = (0..1025)
         .map(|i| target(&format!("t/{i}"), [i as f32, 0.0, 0.0], json!({})))
         .collect();
     let e = compile_error(&world(Value::Array(many)));
     assert!(e.contains("interact_budget"), "{e}");
+}
+
+/// A player with a camera of its own at eye height, which looks along -Z.
+fn seeing(id: &str, at: [f32; 3]) -> [Value; 2] {
+    let eye = json!({"id":format!("{id}/eye"),"parent":id,"components":{
+        "core.transform":{"position":[0,1.6,0]},
+        "render.camera":{"projection":{"kind":"perspective","fov_degrees":60},"near":0.05,"far":200,"viewport":[0,0,1,1],"active":true}}});
+    [mover(id, at, &["player"]), eye]
+}
+
+fn sights(entities: Vec<Value>) -> World {
+    let mut w = world(Value::Array(entities));
+    for capability in ["render", "physics", "camera", "motion"] {
+        w.capabilities.insert(capability.into(), 1);
+    }
+    w
+}
+
+/// Turns the eye of `id`: degrees to the left and up.
+fn turn(r: &mut WorldRuntime, id: &str, left: f32, up: f32) {
+    let eye = r.state().compiled.indices[&format!("{id}/eye")];
+    r.edit_state((eye, left, up), |s, (eye, left, up)| {
+        let turned = glam::Quat::from_rotation_y(left.to_radians())
+            * glam::Quat::from_rotation_x(up.to_radians());
+        s.transforms[eye].as_mut().unwrap().rotation = turned.to_array();
+    });
+    step(r);
+}
+
+fn boxed(id: &str, at: [f32; 3], half: [f32; 3]) -> Value {
+    json!({"id":id,"components":{"core.transform":{"position":at},
+        "physics.collider":{"shape":{"shape":"box","half_extents":half}}}})
+}
+
+fn reason(r: &mut WorldRuntime, interactor: &str, target: &str) -> String {
+    let seen = call(r, "inspect", json!({"id":interactor})).unwrap();
+    let mut targets = seen["targets"].as_array().unwrap().iter();
+    let found = targets.find(|t| t["id"] == target).unwrap();
+    assert_eq!(found["eligible"], found["reason"].is_null(), "{found}");
+    found["reason"].as_str().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn aimed_targets_are_focused_where_the_view_points() {
+    let aim = |more: Value| {
+        let mut target = json!({"range":4.0,"event":"talk","aim":{"size":[0.4,0.4,0.4]}});
+        let aim = target["aim"].as_object_mut().unwrap();
+        aim.extend(more.as_object().unwrap().clone());
+        target
+    };
+    let mut entities = seeing("hero", [0.0; 3]).to_vec();
+    entities.extend([
+        target("left", [-1.0, 1.6, -2.0], aim(json!({}))),
+        target("right", [1.0, 1.6, -2.0], aim(json!({}))),
+        // Its pivot is on the floor, the box to aim at higher.
+        target("low", [0.0, 0.0, -2.0], aim(json!({"offset":[0,0.4,0]}))),
+        target("far", [0.0, 1.6, -5.0], aim(json!({}))),
+        target("near", [0.0, 0.0, 1.0], json!({"range":4.0})),
+    ]);
+    let mut r = runtime(sights(entities));
+    step(&mut r);
+    // Straight ahead is only one out of range: what needs no aim is focused.
+    assert_eq!(focus(&r, "hero"), "near");
+    assert!(reason(&mut r, "hero", "far").contains("out of range"));
+    assert_eq!(
+        reason(&mut r, "hero", "left"),
+        "the interactor's view is not on it (aim)"
+    );
+    let side = 0.5f32.atan().to_degrees();
+    turn(&mut r, "hero", side, 0.0);
+    assert_eq!(focus(&r, "hero"), "left", "before a nearer one without aim");
+    assert_eq!(reason(&mut r, "hero", "left"), "");
+    turn(&mut r, "hero", -side, 0.0);
+    assert_eq!(focus(&r, "hero"), "right");
+    turn(&mut r, "hero", 0.0, -(0.6f32.atan().to_degrees()));
+    assert_eq!(focus(&r, "hero"), "low");
+    let error = call(&mut r, "use", json!({"target":"left"})).unwrap_err();
+    assert!(format!("{error:#}").contains("view is not on it"));
+    assert_eq!(call(&mut r, "use", json!({})).unwrap()["target"], "low");
+    // Beside it, within its radius or not.
+    for (radius, seen) in [(0.0, "near"), (0.2, "left")] {
+        let mut entities = seeing("hero", [0.0; 3]).to_vec();
+        entities.push(target(
+            "left",
+            [-0.35, 1.6, -2.0],
+            aim(json!({ "radius": radius })),
+        ));
+        entities.push(target("near", [0.0, 0.0, 1.0], json!({"range":4.0})));
+        let mut r = runtime(sights(entities));
+        step(&mut r);
+        assert_eq!(focus(&r, "hero"), seen);
+    }
+}
+
+#[test]
+fn the_nearest_along_the_view_wins_and_priority_goes_first() {
+    let at = |id: &str, z: f32, priority: i32| {
+        let aim = json!({"range":9.0,"priority":priority,"aim":{"size":[1,1,1]}});
+        target(id, [0.0, 1.6, z], aim)
+    };
+    for (behind, seen) in [(0, "front"), (1, "behind")] {
+        let mut entities = seeing("hero", [0.0; 3]).to_vec();
+        entities.extend([at("behind", -4.0, behind), at("front", -2.0, 0)]);
+        let mut r = runtime(sights(entities));
+        step(&mut r);
+        assert_eq!(focus(&r, "hero"), seen);
+    }
+}
+
+#[test]
+fn walls_hide_what_is_aimed_at() {
+    let button = |through: bool| {
+        let aim = json!({"range":4.0,"aim":{"size":[0.4,0.4,0.4],"through":through}});
+        target("button", [0.0, 1.6, -3.0], aim)
+    };
+    let run = |more: Vec<Value>| {
+        let mut entities = seeing("hero", [0.0; 3]).to_vec();
+        entities.extend(more);
+        let mut r = runtime(sights(entities));
+        step(&mut r);
+        r
+    };
+    let wall = || boxed("wall", [0.0, 1.0, -1.5], [2.0, 1.0, 0.1]);
+    let mut r = run(vec![button(false), wall()]);
+    assert!(focus(&r, "hero").is_null());
+    assert_eq!(reason(&mut r, "hero", "button"), "wall is in the way (aim)");
+    let error = call(&mut r, "use", json!({"target":"button"})).unwrap_err();
+    assert!(format!("{error:#}").contains("wall is in the way"));
+    assert_eq!(focus(&run(vec![button(true), wall()]), "hero"), "button");
+    // Behind it, a trigger volume, a rectangle on the map of the walkers, what the hero holds.
+    let mut sensor = wall();
+    sensor["components"]["physics.collider"]["sensor"] = json!(true);
+    let mut held = boxed("held", [0.0, 1.6, -0.5], [0.1; 3]);
+    held["parent"] = json!("hero");
+    let floor = json!({"id":"desk","components":{"core.transform":{"position":[0,0,-1.5]},"nav.blocker":{"half":[1.0,0.5]}}});
+    for clear in [
+        boxed("wall", [0.0, 1.0, -3.5], [2.0, 1.0, 0.1]),
+        sensor,
+        held,
+        floor,
+    ] {
+        let r = run(vec![button(false), clear.clone()]);
+        assert_eq!(focus(&r, "hero"), "button", "{clear}");
+    }
+    // Nor does one of a scene that is not there.
+    let mut entities = seeing("hero", [0.0; 3]).to_vec();
+    entities.extend([button(false), wall()]);
+    let mut w = sights(entities);
+    w.scenes =
+        serde_json::from_value(json!([{"id":"elsewhere","entities":["wall"],"active":false}]))
+            .unwrap();
+    let mut r = runtime(w);
+    step(&mut r);
+    assert_eq!(focus(&r, "hero"), "button");
+    r.set_active_scenes(Some(&["elsewhere".into()]));
+    step(&mut r);
+    assert_eq!(reason(&mut r, "hero", "button"), "wall is in the way (aim)");
+    // A door that moves out of the way.
+    let door = json!({"id":"door","components":{"core.transform":{"position":[0,1.6,-1.5]},
+        "render.mesh":{"parts":[{"color":[1,1,1]}]},"camera.blocker":{},
+        "core.motion":{"velocity":[1.2,0,0],"angular_velocity":[0,0,0]}}});
+    let mut entities = seeing("hero", [0.0; 3]).to_vec();
+    entities.extend([button(false), door]);
+    let mut w = sights(entities);
+    w.systems.push("motion.integrate".into());
+    let mut r = runtime(w);
+    step(&mut r);
+    assert_eq!(reason(&mut r, "hero", "button"), "door is in the way (aim)");
+    (0..60).for_each(|_| step(&mut r));
+    assert_eq!(focus(&r, "hero"), "button");
+}
+
+#[test]
+fn a_drawer_is_seen_in_the_front_of_its_desk_and_not_through_it() {
+    let own = json!({"range":4.0,"aim":{}});
+    let mut drawer = target("drawer", [0.0, 0.0, 0.3], own);
+    drawer["parent"] = json!("desk");
+    // Flush with the front of the desk, at z = -2.
+    drawer["components"]["render.mesh"] =
+        json!({"parts":[{"color":[1,1,1],"transform":{"scale":[0.4,0.4,0.4]}}]});
+    let desk = boxed("desk", [0.0, 1.6, -2.5], [0.5; 3]);
+    let mut entities = seeing("hero", [0.0; 3]).to_vec();
+    entities.extend([desk, drawer]);
+    let mut r = runtime(sights(entities));
+    step(&mut r);
+    assert_eq!(focus(&r, "hero"), "drawer");
+    r.set_position("hero", [0.0, 0.0, -5.0]);
+    turn(&mut r, "hero", 180.0, 0.0);
+    assert_eq!(reason(&mut r, "hero", "drawer"), "desk is in the way (aim)");
+}
+
+#[test]
+fn everyone_aims_with_their_own_camera_or_needs_only_the_distance() {
+    let at = |id: &str, x: f32| {
+        let aim = json!({"range":4.0,"aim":{"size":[0.4,0.4,0.4]}});
+        target(id, [x, 1.6, -2.0], aim)
+    };
+    let mut entities = seeing("one", [0.0; 3]).to_vec();
+    entities.extend(seeing("two", [3.0, 0.0, 0.0]));
+    entities.push(mover("mate", [3.0, 0.0, -1.0], &["player"]));
+    entities.extend([at("a", 0.0), at("b", 3.0)]);
+    let mut r = runtime(sights(entities.clone()));
+    step(&mut r);
+    assert_eq!(focus(&r, "one"), "a");
+    assert_eq!(focus(&r, "two"), "b");
+    assert_eq!(focus(&r, "mate"), "b", "no camera: the nearest");
+    turn(&mut r, "two", 90.0, 0.0);
+    assert_eq!(focus(&r, "one"), "a");
+    assert!(focus(&r, "two").is_null());
+    // The local one looks through the first active camera when none is its own, also one that
+    // follows somebody else or nobody.
+    let mut eye = entities.remove(1);
+    eye.as_object_mut().unwrap().remove("parent");
+    entities.push(eye);
+    let mut r = runtime(sights(entities.clone()));
+    step(&mut r);
+    assert_eq!(focus(&r, "one"), "b", "the camera of two is the first");
+    let two = entities.iter().position(|e| e["id"] == "two/eye").unwrap();
+    entities[two]["components"]["render.camera"]["active"] = json!(false);
+    let mut r = runtime(sights(entities));
+    step(&mut r);
+    assert_eq!(focus(&r, "one"), "a");
+    assert_eq!(focus(&r, "two"), "b", "it has no active camera");
 }
 
 #[test]

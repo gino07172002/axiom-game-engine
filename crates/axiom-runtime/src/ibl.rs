@@ -1588,7 +1588,7 @@ pub(crate) fn hash_mesh(
     } else {
         0u8.hash(h);
     }
-    m.cast_shadow.hash(h);
+    (m.cast_shadow, m.shown).hash(h);
     hash_mesh_lightmap(m.lightmap.as_deref(), weights, h);
     if let Some(st) = &m.style {
         1u8.hash(h);
