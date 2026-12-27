@@ -14,6 +14,7 @@ pub mod bound_ui;
 pub mod branding;
 pub mod bridge;
 pub mod camera_rig;
+pub mod character;
 pub mod checkpoint;
 pub mod content_hud;
 mod editor;
@@ -106,6 +107,7 @@ fn register_standard_modules(r: &mut world::RuntimeRegistry) {
     nav_agent::register(r);
     physics::register(r);
     camera_rig::register(r);
+    character::register(r);
     nameplate::register(r);
     ui_effects::register(r);
     vfx::register(r);

@@ -286,6 +286,8 @@ pub struct MeshRenderer {
     /// The distance and index of the meshes in view, nearest first: `shown` of them per camera.
     near_first: Vec<(f32, u32)>,
     shown: usize,
+    /// The entities whose meshes fade close to some view ([`Self::fade`]).
+    fading: Vec<(Arc<BTreeSet<String>>, Vec<String>)>,
     /// `@group(2)` of the built-in lit, outline, wireframe and capture pipelines, `@group(3)` of
     /// custom surfaces that read it.
     lightmaps: LightmapAtlases,
@@ -1221,8 +1223,15 @@ impl MeshRenderer {
             transforms,
             near_first: vec![],
             shown: 0,
+            fading: vec![],
             lightmaps,
         }
+    }
+    /// The entities that the next [`Self::prepare`] marks as fading close to a view.
+    pub(crate) fn fade(&mut self, fades: &[crate::presentation::NearFade]) {
+        self.fading.clear();
+        let fades = fades.iter().map(|f| (f.meshes.clone(), f.held.clone()));
+        self.fading.extend(fades);
     }
     /// Ensures the surface-format (LDR) wireframe pipeline is built. Never builds HDR wireframe
     /// inline: `wireframe_hdr` is built off-thread by `PostBuild` alongside `hdr_mesh`.
@@ -1631,6 +1640,8 @@ impl MeshRenderer {
                 None => (None, DrawLayers::NONE),
             };
             let mut sampled = false;
+            let fades = (self.fading.iter())
+                .any(|(meshes, held)| meshes.contains(&frame.id) || held.contains(&frame.id));
             let first = draw_index;
             let normal = frame.model.inverse().transpose();
             ensure!(normal.is_finite(), "singular mesh model transform");
@@ -1686,11 +1697,12 @@ impl MeshRenderer {
                 let uv4 = |u: &axiom_animation::UvTransform| {
                     [u.offset[0], u.offset[1], u.scale[0], u.scale[1]]
                 };
-                let uv1_mask = ((pbr.uv_transform.tex_coord == 1) as u32)
+                let bits = ((pbr.uv_transform.tex_coord == 1) as u32)
                     | (((pbr.uv_normal.tex_coord == 1) as u32) << 1)
                     | (((pbr.uv_mr.tex_coord == 1) as u32) << 2)
                     | (((pbr.uv_ao.tex_coord == 1) as u32) << 3)
-                    | (((pbr.uv_emissive.tex_coord == 1) as u32) << 4);
+                    | (((pbr.uv_emissive.tex_coord == 1) as u32) << 4)
+                    | (u32::from(fades) << 5);
                 let draw = Draw {
                     model: frame.model.to_cols_array_2d(),
                     normal: normal.to_cols_array_2d(),
@@ -1737,7 +1749,7 @@ impl MeshRenderer {
                     ],
                     uv_rot1: [
                         pbr.uv_emissive.rotation,
-                        uv1_mask as f32,
+                        bits as f32,
                         f32::from(pbr.emissive_texture.is_some()),
                         layers.baked,
                     ],

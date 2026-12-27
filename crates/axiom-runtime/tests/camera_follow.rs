@@ -203,6 +203,127 @@ fn walls_pull_the_camera_in_at_once_and_it_recovers_smoothly() {
     assert_eq!(inspect(&mut r, "cam")["actual"], 6.0);
 }
 
+/// What blocks the camera of `hero`, 6 m behind it (at +Z), and how far away it is then.
+fn blocked(r: &mut WorldRuntime) -> (Value, f64) {
+    let i = inspect(r, "cam");
+    (i["hit"].clone(), i["actual"].as_f64().unwrap())
+}
+
+fn behind(more: Value) -> Value {
+    let mut follow = json!({"target":"hero","distance":6,"pitch":0,"look_height":1,
+        "position_smoothing":0,"rotation_smoothing":0,"collision":{"radius":0.25,"recover":0}});
+    axiom_core::merge_json(&mut follow, &more);
+    camera("cam", follow)
+}
+
+#[test]
+fn a_marked_door_blocks_where_it_is_and_an_unmarked_one_never() {
+    // A leaf 2 m wide slides from the right into the line of sight in 1 s, and out again.
+    for (marked, collider) in [(true, true), (true, false), (false, true)] {
+        let mut door = json!({"id":"door","components":{"core.transform":{"position":[4,1,3]},
+            "tween.clips":{"clips":{"close":{"autoplay":true,"mode":"ping_pong","tracks":[
+                {"property":"core.transform/position","keys":[{"t":0,"v":[4,1,3]},{"t":1,"v":[0,1,3]}]}]}}}}});
+        if collider {
+            door["components"]["physics.collider"] =
+                json!({"shape":{"shape":"box","half_extents":[1,1,0.1]}});
+        } else {
+            door["components"]["render.mesh"] =
+                json!({"parts":[{"color":[1,1,1],"transform":{"scale":[2,2,0.2]}}]});
+        }
+        if marked {
+            door["components"]["camera.blocker"] = json!({});
+        }
+        let mut w = world(json!([hero([0.0; 3]), door, behind(json!({}))]));
+        w.capabilities.insert("tween".into(), 1);
+        w.systems.push("tween.animate".into());
+        let mut r = runtime(w);
+        steps(&mut r, 10);
+        assert_eq!(blocked(&mut r), (Value::Null, 6.0));
+        steps(&mut r, 110);
+        let (hit, actual) = blocked(&mut r);
+        if marked {
+            assert!(
+                hit == "door" && (actual - 2.65).abs() < 1e-3,
+                "{hit} {actual}"
+            );
+        } else {
+            assert_eq!((hit, actual), (Value::Null, 6.0));
+        }
+        steps(&mut r, 110);
+        assert_eq!(blocked(&mut r), (Value::Null, 6.0));
+        let summary = &r.observation().metrics["camera"];
+        assert_eq!(summary["moving_blockers"], usize::from(marked));
+    }
+}
+
+#[test]
+fn a_camera_looks_past_what_it_is_told_to() {
+    let leaves = |ignored: Value| {
+        let mut bush = wall("bush", [0.0, 0.0, 2.0], [1.0, 2.0, 0.1]);
+        bush["tags"] = json!(["leaves"]);
+        let twig = wall("twig", [0.0, 0.0, 1.0], [1.0, 2.0, 0.1]);
+        let back = wall("back", [0.0, 1.5, 5.0], [1.0, 1.5, 0.1]);
+        let follow = behind(json!({ "collision": ignored }));
+        let mut w = world(json!([hero([0.0; 3]), bush, twig, back, follow]));
+        // Below the bush: at z = 3.
+        w.relations.push(
+            serde_json::from_value(json!({"kind":"parent","source":"twig","target":"bush"}))
+                .unwrap(),
+        );
+        w
+    };
+    let hit = |ignored: Value| {
+        let mut r = runtime(leaves(ignored));
+        steps(&mut r, 1);
+        blocked(&mut r).0
+    };
+    assert_eq!(hit(json!({})), "bush");
+    assert_eq!(hit(json!({"ignore":["twig"]})), "bush");
+    assert_eq!(hit(json!({"ignore":["bush"]})), "back");
+    assert_eq!(hit(json!({"ignore_tags":["leaves"]})), "back");
+    assert_eq!(
+        hit(json!({"ignore":["back"],"ignore_tags":["leaves"]})),
+        Value::Null
+    );
+    let e = compile_error(&leaves(json!({"ignore":["hedge"]})));
+    assert!(e.contains("invalid_camera") && e.contains("hedge"), "{e}");
+}
+
+#[test]
+fn only_a_camera_with_near_fade_lets_its_target_fade() {
+    let hair = json!({"id":"hair","components":{"core.transform":{}}});
+    let scene = |more: Value| {
+        let mut other = camera("other", json!({"target":"hair"}));
+        other["components"]["render.camera"]["active"] = json!(false);
+        let mut w = world(json!([hero([0.0; 3]), hair, behind(more), other]));
+        w.relations.push(
+            serde_json::from_value(json!({"kind":"parent","source":"hair","target":"hero"}))
+                .unwrap(),
+        );
+        w
+    };
+    let mut r = runtime(scene(json!({})));
+    steps(&mut r, 1);
+    assert!(r.render_frame().near_fades.is_empty());
+    let mut r = runtime(scene(json!({"near_fade":{"start":0.6,"end":0.2}})));
+    steps(&mut r, 1);
+    let fades = r.render_frame().near_fades;
+    assert_eq!(fades.len(), 1);
+    assert_eq!(
+        (fades[0].view.as_str(), fades[0].range),
+        ("cam", [0.6, 0.2])
+    );
+    assert!(
+        fades[0].meshes.iter().eq(["hair", "hero"]),
+        "{:?}",
+        fades[0].meshes
+    );
+    for (start, end) in [(0.2, 0.6), (0.3, 0.3), (11.0, 0.0), (0.5, -0.1)] {
+        let e = compile_error(&scene(json!({"near_fade":{"start":start,"end":end}})));
+        assert!(e.contains("near_fade"), "{e}");
+    }
+}
+
 #[test]
 fn the_minimum_distance_wins_over_a_nearer_wall() {
     let mut r = runtime(world(json!([
@@ -683,7 +804,7 @@ fn authoring_errors_and_mover_conflicts_are_explicit() {
         e.contains("tween_conflict") && e.contains("camera.follow (moved by camera.rig)"),
         "{e}"
     );
-    // A camera_blocker mesh under an animated transform cannot stay static.
+    // Marked meshes and colliders under an animated transform move along; a nav.blocker would not.
     let mut w = world(json!([
         {"id":"door","tags":["camera_blocker"],"components":{"core.transform":{},
             "render.mesh":{"parts":[{"color":[1,1,1]}]},
@@ -691,17 +812,22 @@ fn authoring_errors_and_mover_conflicts_are_explicit() {
     ]));
     w.capabilities.insert("tween".into(), 1);
     w.systems = vec!["tween.animate".into()];
-    let e = code(&w);
-    assert!(
-        e.contains("tween_conflict") && e.contains("render.mesh tagged camera_blocker"),
-        "{e}"
-    );
+    let registry = installed_registry();
+    w.compile(&registry.authoring).unwrap();
     let door = w.entity_mut("door").unwrap();
     door.tags.clear();
     door.components.insert("camera.blocker".into(), json!({}));
+    door.components.insert(
+        "physics.collider".into(),
+        json!({"shape":{"shape":"box","half_extents":[0.5,1,0.05]}}),
+    );
+    w.compile(&registry.authoring).unwrap();
+    let door = w.entity_mut("door").unwrap();
+    door.components
+        .insert("nav.blocker".into(), json!({"half":[0.5,0.1]}));
     let e = code(&w);
     assert!(
-        e.contains("tween_conflict") && e.contains("render.mesh with camera.blocker"),
+        e.contains("tween_conflict") && e.contains("nav.blocker"),
         "{e}"
     );
     // A gameplay session that places its own camera (action.session in axiom-town).

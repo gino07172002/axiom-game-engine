@@ -196,7 +196,7 @@ pub struct PhysicsSystem {
     event_fault: Option<String>,
 }
 
-fn isometry(rotation: Quat, translation: Vec3) -> Isometry<Real> {
+pub(crate) fn isometry(rotation: Quat, translation: Vec3) -> Isometry<Real> {
     Isometry::from_parts(
         Translation::new(translation.x, translation.y, translation.z),
         Rotation::from_quaternion(nalgebra::Quaternion::new(

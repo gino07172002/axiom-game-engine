@@ -33,6 +33,8 @@ pub(crate) struct AnimationCues {
     pub bone_names: BTreeMap<String, std::collections::BTreeSet<String>>,
     pub socket_requests: BTreeMap<String, std::collections::BTreeSet<String>>,
     pub sockets: BTreeMap<(String, String), Mat4>,
+    /// What hangs on another entity (`animation.attachment`), with the ID of that one.
+    pub held: BTreeMap<String, String>,
     /// Entities whose one-shot clip (or controller one-shot state) has reached its end
     /// (FSM `clip_finished`). Changed only when an entity enters or leaves the set.
     pub finished: std::collections::BTreeSet<String>,
@@ -1140,6 +1142,7 @@ pub fn register(registry: &mut RuntimeRegistry) {
             let reads = choreo::resolve_reads(state, &players)?;
             let parts = parts::Parts::build(state, &players)?;
             let attachments = attach::Attachments::build(state, &players)?;
+            attachments.publish(state);
             attachments.place(state, &players);
             let system = AnimationSystem {
                 players,
@@ -1432,6 +1435,7 @@ impl RuntimeSystem for AnimationSystem {
         self.choreo.load(saved.stage.as_ref())?;
         self.parts.load(saved.picks.as_ref())?;
         (self.attachments).load(state, &self.players, saved.attached)?;
+        self.attachments.publish(state);
         state.animation_cues.pending = saved.pending;
         self.publish(state);
         Ok(())
@@ -1641,6 +1645,7 @@ impl RuntimeSystem for AnimationSystem {
         });
         self.parts.transfer(&old.parts);
         (self.attachments).transfer(&old.attachments, next, &self.players);
+        self.attachments.publish(next);
         self.attachments.place(next, &self.players);
         self.publish(next);
         Ok(())

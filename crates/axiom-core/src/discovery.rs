@@ -185,6 +185,11 @@ pub fn unity_mapping() -> Value {
                 "notes": "Use camera.override {eye, target, fov} to place a review camera in any game, 'axiom snapshot --camera-script' for single-startup multi-angle PNG capture, and 'axiom inspect-glb' for standalone GLB turntable + coplanar z-fighting analysis."
             },
             {
+                "unity": "CharacterController / Starter Assets first and third person",
+                "axiom": "character.controller + character.move (with a plain render.camera: first person; with camera.follow: third person)",
+                "notes": "Walks on and against physics.collider shapes: stairs up to step_height, slopes up to max_slope, crouch, jump, doors that push and lifts that carry (tween.clips on an entity with a collider). See docs/character.zh-TW.md."
+            },
+            {
                 "unity": "NavMesh / NavMeshObstacle / OffMeshLink / Area Volumes",
                 "axiom": "nav.grid + nav.agent + nav.blocker + nav.walkable_surfaces + nav.zones + nav.waypoints + nav.areas",
                 "notes": "Declare stairs/ramps/elevated floors in nav.walkable_surfaces, named 3D room volumes in nav.zones, multi-floor waypoint graphs in nav.waypoints, and per-area bounds/3D obstacles in nav.areas."

@@ -53,6 +53,7 @@ pub(crate) struct Globals {
     pub(crate) sky: [[f32; 4]; 4],
     pub(crate) sky_viewport: [f32; 4],
     pub(crate) cells: crate::lighting::LightCells,
+    pub(crate) near_fade: [f32; 4],
 }
 
 /// Draw commands the last `Renderer::render` recorded, counted on the CPU while recording (no
@@ -1385,7 +1386,11 @@ impl Renderer {
                 sky,
                 sky_viewport: viewport,
                 cells,
+                near_fade: [0.0; 4],
             };
+            if let Some(fade) = snapshot.near_fades.iter().find(|f| f.view == v.id) {
+                global.near_fade[..2].copy_from_slice(&fade.range);
+            }
             global.sky[3][2] = shown[3] / viewport[3] - 1.0;
             if self.unlit_view == Some(v.id.as_str()) {
                 unlit_globals(&mut global);
@@ -1577,6 +1582,7 @@ impl Renderer {
                                 sky: cap_sky,
                                 sky_viewport: [0.0, 0.0, res, res],
                                 cells: probe_cells,
+                                near_fade: [0.0; 4],
                             };
                             let slot_idx = (crate::ibl::CAPTURE_SLOT_BASE + slot * 6 + face) as u64;
                             self.queue.write_buffer(
@@ -1598,6 +1604,7 @@ impl Renderer {
                 &snapshot.scene_lights,
             );
             let ibl = &mut self.ibl;
+            self.meshes.fade(&snapshot.near_fades);
             self.meshes.prepare(
                 &self.device,
                 &self.queue,

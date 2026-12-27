@@ -23,7 +23,8 @@
 | `position_smoothing` | 半衰期秒數 0..5,預設 0.1。注視點追上目標的速度(0 = 剛性)。注視點**不會落後穿過牆**(見下) |
 | `rotation_smoothing` | 半衰期秒數 0..5,預設 0.1。yaw、pitch、期望距離逼近目標值(輸入、`camera.follow.set`)的速度 |
 | `input` | `{yaw_axis, pitch_axis, zoom_axis}`:`input.bindings` 的**軸名稱**(`""` = 無;不寫死按鍵),`yaw_speed` 度/秒 0..720(預設 120)、`pitch_speed`(預設 60)、`zoom_speed` 公尺/秒 0..100(預設 4)。正向 = yaw 增加 / 抬高 / 拉遠 |
-| `collision` | `{enabled 預設 true, radius 公尺 0..2 預設 0.2, recover 半衰期秒數 0..5 預設 0.25}` |
+| `collision` | `{enabled 預設 true, radius 公尺 0..2 預設 0.2, recover 半衰期秒數 0..5 預設 0.25, ignore 實體 ID 清單, ignore_tags tag 清單}` |
+| `near_fade` | 選填 `{start 公尺 0..10, end 預設 0}`:目標離鏡頭太近的部分不畫(見下) |
 | `enabled` | 預設 true。停用時相機留在原地(不寫 transform) |
 
 需求:同一個實體要有 `render.camera` 與 `core.transform`,而且必須是**根實體**(沒有 parent;相機寫的是世界姿態);世界要排入 `camera.rig`。
@@ -45,7 +46,7 @@
 
 ## 碰撞:哪些東西會擋相機
 
-在建立執行期時(背景 worker 上)收集一次,用**編寫時的姿態**,放進均勻 XZ 格子:
+沒有系統移動的東西在建立執行期時(背景 worker 上)收集一次,用**編寫時的姿態**,放進均勻 XZ 格子;會動的(門、推車、電梯)每一步看它現在在哪裡:
 
 | 來源 | 形狀 |
 |---|---|
@@ -53,9 +54,21 @@
 | `nav.blocker` | XZ 矩形(和行走者相同:實體編寫的位置 + offset,不旋轉)。高度 = 同一個實體自己的 `render.mesh` 部件包圍盒;**沒有 mesh 時視為無限高**(隱形牆) |
 | 有 `camera.blocker` 元件(或已棄用的 tag `camera_blocker`)的實體的 `render.mesh` 部件 | 每個部件一個有向方塊(單位方塊 × 部件矩陣) |
 
-`camera.blocker` 是沒有欄位的標記元件(`{}`,capability `camera`),取代舊的魔術 tag:Inspector 的 render.mesh 卡片上的「Blocks follow cameras」勾選 = Object ▸ Blocks Follow Cameras… on|off = ACL `camera SEL blocker on|off`(`ops::set_camera_blocker`;沒有 mesh 時拒絕;關閉時也移除舊 tag;從 prefab 繼承的標記要改 prefab)。舊 tag 仍然有效(行為不變),但 `verify` 會在 `diagnostics` 列出 `deprecated_tag`;`axiom migrate` = ACL `migrate camera_blocker` = World ▸ Migrate Legacy Camera Blockers 在一個修訂裡把 tag 換成元件(沒有 mesh 的實體 tag 本來就不擋任何東西,只移除 tag)。沒有 mesh 的 `camera.blocker` 不擋任何東西(不是錯誤)。
+`camera.blocker` 是沒有欄位的標記元件(`{}`,capability `camera`),取代舊的魔術 tag:Inspector 的 render.mesh 卡片上的「Blocks follow cameras」勾選 = Object ▸ Blocks Follow Cameras… on|off = ACL `camera SEL blocker on|off`(`ops::set_camera_blocker`;沒有 mesh 也沒有碰撞體時拒絕;關閉時也移除舊 tag;從 prefab 繼承的標記要改 prefab)。舊 tag 仍然有效(行為不變),但 `verify` 會在 `diagnostics` 列出 `deprecated_tag`;`axiom migrate` = ACL `migrate camera_blocker` = World ▸ Migrate Legacy Camera Blockers 在一個修訂裡把 tag 換成元件(沒有 mesh 也沒有碰撞體的實體,tag 本來就不擋任何東西,只移除 tag)。
 
-不擋相機的:被系統移動的實體(任何 mover 元件、`path.follow`、或在它們底下的子孫)、執行期生成的實體、跟隨目標本身與它的子孫、所在場景未啟用的實體。被 tween 動畫的物件不能當靜態阻擋:`nav.blocker`、`physics.collider` 與擋相機的 mesh(`camera.blocker` / 舊 tag)放在被 tween 動畫的階層裡是編寫錯誤 `tween_conflict`。
+**會動的東西要標記才擋**:它或它的祖先被某個系統移動時,只有帶 `camera.blocker`(或舊 tag)的實體會擋相機 —— 用它的 `physics.collider` 與 `render.mesh` 部件(有哪個用哪個)。不然路過的行人、被推開的箱子都會讓相機一直前後跳。最多 256 個(`camera_budget`)。
+
+不擋相機的:被系統移動而沒有標記的實體、執行期生成的實體、跟隨目標本身與它的子孫、`collision.ignore` / `ignore_tags` 指名的實體與它們的子孫、所在場景未啟用的實體。
+
+`collision.ignore` 是實體 ID 的清單,`ignore_tags` 是 tag 的清單(各最多 64 個):樹葉、欄杆、玻璃這種擋了反而難看的東西。
+
+## 太近的模型淡出(`near_fade`)
+
+`"near_fade":{"start":0.6,"end":0.25}`:跟隨目標(含子孫,以及 `animation.attachment` 掛在它身上的東西)離相機比 `start` 公尺近的部分開始變稀,到 `end` 完全不畫。相機被牆推到背後時,看到的是前方,不是角色的後腦勺。
+
+- 用有順序的 4×4 網點丟棄像素,不是半透明:不需要排序,也不改變深度與後處理。
+- 只影響這台相機的畫面;影子照舊。`render.mesh` 的方塊部件不會淡出,只有模型(`render.static_mesh`、動畫角色)會。
+- 不寫就沒有這個效果,也沒有額外成本。
 
 **Sphere cast 的近似**:半徑 r 的球沿線段移動 = 線段對「每個形狀膨脹 r」做射線測試。膠囊是精確的(半徑 + r);方塊膨脹後保留尖角(沒有圓角),所以在邊與角附近會提早最多 r·(√3−1) 停下 —— 保守,不會比真正接觸晚。
 
@@ -141,7 +154,7 @@ action 控制器的相機也能用滑鼠滾輪縮放,不必換成 `camera.follow
 
 ## 限制
 
-- 只擋靜態幾何;移動中的物件(門、車)不擋相機。不做遮擋物淡出。
+- 會動的東西要標 `camera.blocker` 才擋。擋在相機和目標之間的東西不會淡出,只有目標自己會(`near_fade`)。
 - `nav.blocker` 不旋轉;沒有 mesh 的 blocker 無限高。
 - 方塊的 sphere cast 在邊角保守(見上)。
 - 沒有滑鼠環繞;沒有肩膀側移(lateral offset)。

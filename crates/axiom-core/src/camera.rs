@@ -8,12 +8,12 @@
 //! action controller's camera convention); positive pitch raises the camera. Angles are
 //! authored in degrees.
 //!
-//! What blocks the camera (static geometry, collected once when the runtime is built, at the
-//! authored pose): `physics.collider` shapes, `nav.blocker` rectangles, and the
+//! What blocks the camera at the authored pose (static geometry, collected once when the runtime
+//! is built): `physics.collider` shapes, `nav.blocker` rectangles, and the
 //! `render.mesh` parts of entities with the [`BLOCKER_COMPONENT`] marker (or the deprecated
-//! [`BLOCKER_TAG`]). Entities moved by a system (any
-//! mover component, `path.follow`, or under one) and the followed target's own hierarchy
-//! never block. See docs/camera-follow.zh-TW.md.
+//! [`BLOCKER_TAG`]). Entities moved by a system (any mover component, `path.follow`, a transform
+//! track, or under one) block only with that marker, where they are at the moment (a door); the
+//! followed target's own hierarchy never blocks. See docs/camera-follow.zh-TW.md.
 use crate::raycast::Shape;
 use crate::{CompiledEntity, Diagnostic};
 use anyhow::{ensure, Result};
@@ -26,10 +26,15 @@ use std::collections::BTreeMap;
 pub const MAX_FOLLOW_CAMERAS: usize = crate::MAX_CAMERAS;
 /// Static blocker shapes collected for follow cameras per world.
 pub const MAX_CAMERA_BLOCKERS: usize = 8192;
+/// Shapes of marked entities that move, per world. Every cast tests all of them.
+pub const MAX_MOVING_BLOCKERS: usize = 256;
+/// Entities and tags one camera may look past.
+pub const MAX_IGNORED: usize = 64;
 /// Shapes one cast may test (the camera's two casts per step each have this budget). Above
 /// it the camera stops at its minimum distance and `observe camera` counts `over_budget`.
 pub const MAX_BLOCKER_TESTS: usize = 512;
-/// Marker component: the entity's `render.mesh` parts block follow cameras.
+/// Marker component: the entity's `render.mesh` parts block follow cameras; on an entity that
+/// moves, its `physics.collider` does too.
 pub const BLOCKER_COMPONENT: &str = "camera.blocker";
 /// Deprecated tag with the meaning of [`BLOCKER_COMPONENT`]: still honoured, reported by
 /// `verify` as `deprecated_tag`, converted by `migrate camera_blocker`.
@@ -179,6 +184,12 @@ pub struct FollowCollision {
     /// is immediate (the camera never passes through a blocker to smooth).
     #[serde(default = "default_recover")]
     pub recover: f32,
+    /// Entity IDs that do not block this camera, with everything below them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore: Vec<String>,
+    /// Entities with one of these tags do not block this camera, nor does what is below them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore_tags: Vec<String>,
 }
 
 impl Default for FollowCollision {
@@ -187,8 +198,20 @@ impl Default for FollowCollision {
             enabled: true,
             radius: default_radius(),
             recover: default_recover(),
+            ignore: vec![],
+            ignore_tags: vec![],
         }
     }
+}
+
+/// How the followed one gives way when the camera is close: pixels nearer to the eye than `end`
+/// meters are not drawn, those farther than `start` all are, in between ever fewer.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NearFade {
+    pub start: f32,
+    #[serde(default)]
+    pub end: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -232,6 +255,9 @@ pub struct CameraFollow {
     pub input: FollowInput,
     #[serde(default)]
     pub collision: FollowCollision,
+    /// The target's meshes, those below it and those that hang on it fade close to the camera.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near_fade: Option<NearFade>,
     /// A disabled follow leaves the camera where it is.
     #[serde(default = "yes")]
     pub enabled: bool,
@@ -254,6 +280,7 @@ impl CameraFollow {
             rotation_smoothing: default_smoothing(),
             input: FollowInput::default(),
             collision: FollowCollision::default(),
+            near_fade: None,
             enabled: true,
         }
     }
@@ -324,6 +351,28 @@ impl CameraFollow {
             within(self.collision.recover, 0.0, 5.0),
             "collision recover is a half-life of 0..5 seconds"
         );
+        let ignored = [&self.collision.ignore, &self.collision.ignore_tags];
+        ensure!(
+            ignored.iter().all(|list| list.len() <= MAX_IGNORED),
+            "collision ignore and ignore_tags take at most {MAX_IGNORED} each"
+        );
+        for id in &self.collision.ignore {
+            crate::valid_id(id).map_err(|e| anyhow::anyhow!("collision ignore: {e:#}"))?;
+        }
+        ensure!(
+            (self.collision.ignore_tags.iter()).all(|t| (1..=64).contains(&t.len())),
+            "collision ignore_tags take tags of 1..64 characters"
+        );
+        if let Some(fade) = &self.near_fade {
+            ensure!(
+                within(fade.end, 0.0, 10.0) && within(fade.start, 0.0, 10.0),
+                "near_fade start and end must be 0..10 meters"
+            );
+            ensure!(
+                fade.end < fade.start,
+                "near_fade end (nothing left) must be nearer than start (all there)"
+            );
+        }
         Ok(())
     }
 }
@@ -343,13 +392,14 @@ pub fn follow_schema() -> Value {
         "position_smoothing": "half-life seconds 0..5, default 0.1: how the look point trails the target (0 = rigid). The look point never trails through a blocker",
         "rotation_smoothing": "half-life seconds 0..5, default 0.1: yaw, pitch and distance approach their goals (input, camera.follow.set)",
         "input": "{yaw_axis, pitch_axis, zoom_axis: input.bindings axis names (\"\" = none; keys are never hard-coded; the mouse wheel is the pseudo keys WheelUp / WheelDown, one fixed step per notch), yaw_speed deg/s 0..720 default 120, pitch_speed default 60, zoom_speed m/s 0..100 default 4, drag: bool (primary-button drag over the game view orbits), drag_yaw deg per view width default 360, drag_pitch deg per view height default 180}",
-        "collision": format!("{{enabled default true, radius meters 0..{MAX_COLLISION_RADIUS} default 0.2 (sphere cast), recover half-life seconds 0..5 default 0.25}}: the camera stops in front of blockers at once and moves back out smoothly; never closer than min_distance"),
-        "blockers": format!("static, at the authored pose: physics.collider box/capsule/sphere, nav.blocker (height = the entity's own render.mesh bounds, else unbounded), render.mesh parts of entities with the {BLOCKER_COMPONENT} component (or the deprecated tag {BLOCKER_TAG}). Moving entities (any mover, path.follow, or under one), the target's hierarchy and entities in inactive scenes never block"),
+        "collision": format!("{{enabled default true, radius meters 0..{MAX_COLLISION_RADIUS} default 0.2 (sphere cast), recover half-life seconds 0..5 default 0.25, ignore: [entity ID], ignore_tags: [tag] (up to {MAX_IGNORED} each; these and what is below them do not block this camera)}}: the camera stops in front of blockers at once and moves back out smoothly; never closer than min_distance"),
+        "near_fade": "optional {start: meters 0..10, end: meters, default 0, nearer than start}: pixels of the target (its meshes, those below it and those that hang on it by animation.attachment) nearer to the eye than end are not drawn, those beyond start all are, dithered in between; not the box parts of render.mesh; shadows stay",
+        "blockers": format!("static, at the authored pose: physics.collider box/capsule/sphere, nav.blocker (height = the entity's own render.mesh bounds, else unbounded), render.mesh parts of entities with the {BLOCKER_COMPONENT} component (or the deprecated tag {BLOCKER_TAG}). Entities that move (any mover, path.follow, a transform track, or under one) block only with {BLOCKER_COMPONENT}: their mesh parts and physics.collider, where they are at the moment. The target's hierarchy and entities in inactive scenes never block"),
         "enabled": "bool, default true: a disabled follow leaves the camera where it is",
         "requires": "render.camera and core.transform on the same entity; the camera must be a root entity (no parent); system camera.rig (capability camera)",
         "conflicts": "authoring error camera_conflict: another mover on the camera, or a resource that drives the camera (e.g. action.session / fps / rts camera field); tween transform tracks and path.follow report tween_conflict / path_conflict",
         "runtime": "fixed step (120 Hz) after every mover and camera rig, before audio.spatial; actions camera.follow.set {id, target?, distance?, yaw?, pitch?} | camera.activate {id} | camera.inspect {id} | camera.summary; observe metrics `camera` (desired vs actual distance, hit entity)",
-        "budget": format!("{MAX_FOLLOW_CAMERAS} follow cameras, {MAX_CAMERA_BLOCKERS} blocker shapes per world, {MAX_BLOCKER_TESTS} shape tests per cast (over budget: the camera stays at min_distance and observe counts it)"),
+        "budget": format!("{MAX_FOLLOW_CAMERAS} follow cameras, {MAX_CAMERA_BLOCKERS} blocker shapes per world ({MAX_MOVING_BLOCKERS} that move), {MAX_BLOCKER_TESTS} shape tests per cast (over budget: the camera stays at min_distance and observe counts it)"),
         "checkpoint": "not supported: worlds scheduling camera.rig refuse checkpoints explicitly"
     })
 }
@@ -367,16 +417,52 @@ impl CameraBlocker {
 
 pub fn blocker_schema() -> Value {
     json!({
-        "requires": format!("render.mesh on the same entity (without one it blocks nothing); capability camera. Replaces the deprecated tag {BLOCKER_TAG}, which still blocks but verify reports it (deprecated_tag; ACL `migrate camera_blocker` converts it)"),
-        "edit": "marker with no fields ({}): every render.mesh part of the entity blocks follow cameras as a box, at the authored pose; moving entities never block (see camera.follow blockers). Inspector checkbox 'Blocks follow cameras' = ACL `camera SEL blocker on|off`"
+        "requires": format!("render.mesh, or physics.collider on an entity that moves, on the same entity (without either it blocks nothing); capability camera. Replaces the deprecated tag {BLOCKER_TAG}, which still blocks but verify reports it (deprecated_tag; ACL `migrate camera_blocker` converts it)"),
+        "edit": "marker with no fields ({}): every render.mesh part of the entity blocks follow cameras as a box; on an entity that moves (a door) also its physics.collider, all where they are at the moment (see camera.follow blockers). Inspector checkbox 'Blocks follow cameras' = ACL `camera SEL blocker on|off`"
     })
 }
 
-/// Whether a compiled entity's `render.mesh` parts block follow cameras: the
-/// [`BLOCKER_COMPONENT`] marker or the deprecated [`BLOCKER_TAG`].
-pub fn mesh_blocks(e: &CompiledEntity) -> bool {
-    e.mesh.is_some()
-        && (e.components.contains_key(BLOCKER_COMPONENT) || e.tags.iter().any(|t| t == BLOCKER_TAG))
+/// Whether a compiled entity has the [`BLOCKER_COMPONENT`] marker or the deprecated
+/// [`BLOCKER_TAG`].
+fn marked(e: &CompiledEntity) -> bool {
+    e.components.contains_key(BLOCKER_COMPONENT) || e.tags.iter().any(|t| t == BLOCKER_TAG)
+}
+
+/// The slots of the entities that block follow cameras although they move (see
+/// [`moving_shapes`]).
+pub fn moving_blockers(
+    entities: &[CompiledEntity],
+    parents: &[Option<usize>],
+    movers: &BTreeMap<String, String>,
+) -> Result<Vec<usize>> {
+    let blocks = |i: usize| {
+        let e = &entities[i];
+        marked(e)
+            && moving_shapes(e, Mat4::IDENTITY).next().is_some()
+            && crate::navigation::moved_by_system(entities, parents, movers, i)
+    };
+    let slots: Vec<_> = (0..entities.len()).filter(|i| blocks(*i)).collect();
+    let shapes = slots
+        .iter()
+        .map(|&i| moving_shapes(&entities[i], Mat4::IDENTITY).count());
+    let shapes: usize = shapes.sum();
+    if shapes > MAX_MOVING_BLOCKERS {
+        return Err(Diagnostic::error(
+            "camera_budget",
+            "/entities",
+            format!("{shapes} shapes with {BLOCKER_COMPONENT} move, at most {MAX_MOVING_BLOCKERS} may (mesh parts and physics.collider)"),
+        ));
+    }
+    Ok(slots)
+}
+
+/// What of a marked entity that moves blocks follow cameras while it is at `m`.
+pub fn moving_shapes(e: &CompiledEntity, m: Mat4) -> impl Iterator<Item = Shape> + '_ {
+    let parts = e.mesh.iter().flat_map(|mesh| &mesh.parts);
+    let collider = e.collider.as_ref().filter(|c| !c.sensor);
+    parts
+        .map(move |p| Shape::unit_box(m * p.transform.matrix()))
+        .chain(collider.map(move |c| collider_shape(c, m)))
 }
 
 /// `deprecated_tag` diagnostics (`verify`): authored entities still tagged [`BLOCKER_TAG`].
@@ -452,7 +538,7 @@ pub fn collect_blockers(
 ) -> Result<Vec<Blocker>> {
     let mut out = vec![];
     for (i, e) in entities.iter().enumerate() {
-        let tagged = mesh_blocks(e);
+        let tagged = e.mesh.is_some() && marked(e);
         let blocker = e.components.get("nav.blocker");
         // Sensors are trigger volumes, not walls.
         let collider = e.collider.as_ref().filter(|c| !c.sensor);
@@ -683,6 +769,15 @@ pub fn validate_world(
                 ),
             ));
         }
+        for (i, id) in follow.collision.ignore.iter().enumerate() {
+            if !indices.contains_key(id) {
+                return Err(invalid(
+                    &e.id,
+                    &format!("/collision/ignore/{i}"),
+                    format!("entity {id} does not exist"),
+                ));
+            }
+        }
         for (field, axis) in follow.input.axes() {
             if !axes.axes.contains_key(axis) {
                 return Err(invalid(
@@ -732,6 +827,7 @@ pub fn validate_world(
             .enabled
     }) {
         collect_blockers(entities, parents, &registry.movers)?;
+        moving_blockers(entities, parents, &registry.movers)?;
     }
     Ok(())
 }

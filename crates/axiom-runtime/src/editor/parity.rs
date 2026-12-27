@@ -1307,7 +1307,21 @@ fn camera_blockers_and_their_migration_match_acl() {
         },
         "camera stage/rack blocker off",
     );
-    // Already on: no write in either path; a non-mesh is refused.
+    // A door that has only a collider.
+    assert_parity(
+        headless(
+            &World::empty("blank"),
+            "create empty id=door\nadd door physics.collider",
+        ),
+        |e| {
+            e.select(Some("door".into()));
+            vec![e
+                .run_command_with("object.camera_blocker", Some("on"))
+                .unwrap()]
+        },
+        "camera door blocker on",
+    );
+    // Already on: no write in either path; without mesh and collider it is refused.
     let mut e = Editor::new(blocking.clone(), 1, Some("stage/rack".into()));
     assert!(e.camera_blocker_selection(true).is_none());
     let mut e = Editor::new(lab(), 1, Some("stage/camera".into()));
@@ -1476,6 +1490,20 @@ fn add_component_brings_its_capability_and_systems_like_acl() {
     let made = headless(&start, "add gate trigger.zone");
     assert_eq!(made.capabilities.get("trigger"), Some(&1));
     assert!(made.systems.iter().any(|s| s == "trigger.detect"));
+    // A walker, with the system that moves it.
+    assert_parity(
+        start.clone(),
+        |e| {
+            e.select(Some("gate".into()));
+            vec![e
+                .run_command_with("object.add_component", Some("character.controller"))
+                .unwrap()]
+        },
+        "add gate character.controller",
+    );
+    let made = headless(&start, "add gate character.controller");
+    assert_eq!(made.capabilities.get("character"), Some(&1));
+    assert!(made.systems.iter().any(|s| s == "character.move"));
     // physics.collider: capability only; the component then opens in the Inspector form.
     assert_parity(
         start.clone(),

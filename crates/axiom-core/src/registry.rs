@@ -227,8 +227,19 @@ impl Registry {
     pub fn core() -> Self {
         let mut r = Self::default();
         for id in [
-            "core", "render", "physics", "motion", "trigger", "path", "nav", "interact", "tween",
-            "audio", "camera", "debug",
+            "core",
+            "character",
+            "render",
+            "physics",
+            "motion",
+            "trigger",
+            "path",
+            "nav",
+            "interact",
+            "tween",
+            "audio",
+            "camera",
+            "debug",
         ] {
             r.capabilities.insert(id.into(), 1);
         }
@@ -407,6 +418,16 @@ impl Registry {
         r.movers.insert("nav.agent".into(), "nav.steer".into());
         r.movers.insert("camera.follow".into(), "camera.rig".into());
         typed!(r.component(
+            crate::character::CONTROLLER,
+            "character",
+            crate::character::schema(),
+            crate::character::CharacterController
+        ));
+        r.movers.insert(
+            crate::character::CONTROLLER.into(),
+            crate::character::SYSTEM.into(),
+        );
+        typed!(r.component(
             "physics.collider",
             "physics",
             json!({"shape":"box + half_extents[3] | capsule + half_height, radius (along local Y) | sphere + radius","friction":format!("optional number 0..{}, default 0.5 (physics.step; two touching colliders use the average)", crate::physics::MAX_FRICTION),"restitution":"optional number 0..1, default 0 (physics.step bounciness; the larger of two touching colliders applies)","sensor":"bool, default false: physics.step trigger volume (reports overlaps, never pushes; not a camera blocker, nav obstacle or FPS cover; not on a dynamic body)","on_enter":"behavior.program event when another physics collider starts touching (solid) or overlapping (sensor) this one (\"\" = none); may declare text fields self, other","on_exit":"behavior.program event when that contact or overlap ends (\"\" = none); same payload rule"}), Collider));
@@ -526,6 +547,24 @@ impl Registry {
                     crate::physics::BODY.into(),
                     crate::physics::JOINT.into(),
                     crate::physics::SETTINGS.into(),
+                ],
+                writes: vec!["core.transform".into()],
+                after: vec![],
+            },
+        );
+        r.systems.insert(
+            crate::character::SYSTEM.into(),
+            SystemDescriptor {
+                id: crate::character::SYSTEM.into(),
+                capability: "character".into(),
+                // After the movers of doors and lifts (motion 10, path 12, nav 13, tween 14);
+                // before physics.step (22), whose bodies its collider pushes, and the zones (25).
+                phase: 18,
+                reads: vec![
+                    crate::character::CONTROLLER.into(),
+                    "core.transform".into(),
+                    "physics.collider".into(),
+                    "input.bindings".into(),
                 ],
                 writes: vec!["core.transform".into()],
                 after: vec![],

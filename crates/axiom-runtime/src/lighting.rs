@@ -1028,6 +1028,7 @@ pub(crate) mod tests {
             instances: vec![],
             views: vec![],
             meshes: vec![],
+            near_fades: vec![],
             rooms: None,
             materials: Default::default(),
             shaders: Default::default(),

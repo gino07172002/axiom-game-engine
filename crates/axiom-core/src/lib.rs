@@ -4,6 +4,7 @@ pub mod assets;
 pub mod audio;
 pub mod blocker;
 pub mod camera;
+pub mod character;
 pub mod diff;
 pub mod discovery;
 pub mod gameplay;

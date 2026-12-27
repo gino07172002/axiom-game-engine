@@ -153,6 +153,23 @@ impl Shape {
         }
     }
 
+    /// The direction out of the shape at a point on its surface.
+    pub fn normal_at(&self, p: Vec3) -> Vec3 {
+        match *self {
+            Self::Box { center, axes, half } => {
+                let d = p - center;
+                let out = |i: usize| d.dot(axes[i]).abs() - half[i];
+                let i = (1..3).fold(0, |a, b| if out(b) > out(a) { b } else { a });
+                axes[i] * d.dot(axes[i]).signum()
+            }
+            Self::Capsule { a, b, .. } => {
+                let ab = b - a;
+                let t = ((p - a).dot(ab) / ab.length_squared().max(1e-12)).clamp(0.0, 1.0);
+                (p - a - ab * t).normalize_or(Vec3::Y)
+            }
+        }
+    }
+
     /// Where a sphere of radius `inflate` moving from `origin` along `segment` first touches
     /// this shape, as a fraction of the segment in 0..=1.
     ///
@@ -202,6 +219,22 @@ pub struct BlockerGrid {
 pub struct CastScratch {
     marks: Vec<u32>,
     query: u32,
+}
+
+impl CastScratch {
+    /// Starts a query over `shapes` shapes; returns the mark of those it has seen.
+    fn begin(&mut self, shapes: usize) -> u32 {
+        if self.marks.len() != shapes {
+            self.marks = vec![0; shapes];
+            self.query = 0;
+        }
+        self.query = self.query.wrapping_add(1);
+        if self.query == 0 {
+            self.marks.fill(0);
+            self.query = 1;
+        }
+        self.query
+    }
 }
 
 /// Result of [`BlockerGrid::cast`].
@@ -292,6 +325,42 @@ impl BlockerGrid {
         (self.starts.len().saturating_sub(1), self.big.len(), CELL)
     }
 
+    /// Calls `visit` once for every shape whose bounds may touch the box `lo`..`hi`. Does not
+    /// allocate once `scratch` has grown to the shape count.
+    pub fn near(
+        &self,
+        lo: Vec3,
+        hi: Vec3,
+        scratch: &mut CastScratch,
+        mut visit: impl FnMut(usize),
+    ) {
+        if self.shapes.is_empty() {
+            return;
+        }
+        let query = scratch.begin(self.shapes.len());
+        let mut test = |i: usize| {
+            if std::mem::replace(&mut scratch.marks[i], query) == query {
+                return;
+            }
+            let (a, b) = self.shapes[i].bounds(0.0);
+            if a.cmple(hi).all() && b.cmpge(lo).all() {
+                visit(i);
+            }
+        };
+        self.big.iter().for_each(|&i| test(i as usize));
+        let (x0, z0, x1, z1) = (cell(lo.x), cell(lo.z), cell(hi.x), cell(hi.z));
+        if (x1 - x0 + 1).saturating_mul(z1 - z0 + 1) > MAX_QUERY_CELLS {
+            (0..self.shapes.len()).for_each(test);
+            return;
+        }
+        let buckets = self.starts.len() - 1;
+        for (x, z) in (z0..=z1).flat_map(|z| (x0..=x1).map(move |x| (x, z))) {
+            let b = Self::bucket(x, z, buckets);
+            let items = &self.items[self.starts[b] as usize..self.starts[b + 1] as usize];
+            items.iter().for_each(|&i| test(i as usize));
+        }
+    }
+
     /// Nearest shape a sphere of radius `inflate` (at most the grid's `max_inflate`) touches
     /// moving from `origin` along `segment`, testing at most `budget` shapes. `skip(owner)`
     /// excludes shapes by their caller value. Does not allocate once `scratch` has grown to
@@ -310,16 +379,7 @@ impl BlockerGrid {
             return out;
         }
         debug_assert!(inflate <= self.max_inflate + 1e-6);
-        if scratch.marks.len() != self.shapes.len() {
-            scratch.marks = vec![0; self.shapes.len()];
-            scratch.query = 0;
-        }
-        scratch.query = scratch.query.wrapping_add(1);
-        if scratch.query == 0 {
-            scratch.marks.fill(0);
-            scratch.query = 1;
-        }
-        let query = scratch.query;
+        let query = scratch.begin(self.shapes.len());
         let mut test = |i: usize, out: &mut Cast| -> bool {
             if scratch.marks[i] == query {
                 return true;
@@ -380,6 +440,52 @@ impl BlockerGrid {
 mod tests {
     use super::*;
     use glam::Quat;
+
+    #[test]
+    fn what_is_near_is_found_once_and_nothing_else() {
+        let slab = |x: f32, half: f32| {
+            let half = Vec3::new(half, 1.0, half);
+            Shape::aligned(Vec3::new(x, 0.0, 0.0) - half, Vec3::new(x, 0.0, 0.0) + half)
+        };
+        // A floor over many cells, one of several cells, one far off.
+        let shapes = vec![
+            (slab(0.0, 200.0), 7),
+            (slab(5.0, 6.0), 8),
+            (slab(90.0, 1.0), 9),
+        ];
+        let grid = BlockerGrid::new(shapes, 0.0);
+        let mut scratch = CastScratch::default();
+        for _ in 0..2 {
+            let mut found = vec![];
+            let (lo, hi) = (Vec3::new(-3.0, 0.5, -9.0), Vec3::new(9.0, 2.0, 9.0));
+            grid.near(lo, hi, &mut scratch, |i| found.push(grid.owner(i)));
+            assert_eq!(found, [7, 8]);
+        }
+        let mut above = 0;
+        let (lo, hi) = (Vec3::new(0.0, 1.5, 0.0), Vec3::new(1.0, 2.0, 1.0));
+        grid.near(lo, hi, &mut scratch, |_| above += 1);
+        assert_eq!(above, 0);
+    }
+
+    #[test]
+    fn the_normal_points_out_of_the_side_that_was_met() {
+        let turned = Quat::from_rotation_z(0.5);
+        let ramp = Shape::unit_box(Mat4::from_scale_rotation_translation(
+            Vec3::new(40.0, 0.2, 2.0),
+            turned,
+            Vec3::ZERO,
+        ));
+        let from = Vec3::new(3.0, 30.0, 0.0);
+        let t = ramp.cast(from, Vec3::NEG_Y * 60.0, 0.0).unwrap();
+        let normal = ramp.normal_at(from + Vec3::NEG_Y * 60.0 * t);
+        assert!(normal.distance(turned * Vec3::Y) < 1e-3, "{normal}");
+        let ball = Shape::Capsule {
+            a: Vec3::ZERO,
+            b: Vec3::ZERO,
+            radius: 2.0,
+        };
+        assert!(ball.normal_at(Vec3::X * 2.0).distance(Vec3::X) < 1e-6);
+    }
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-4

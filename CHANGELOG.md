@@ -68,6 +68,11 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - **新增**:`animation.spring` 的碰撞體可以是別的實體的骨骼(`entity`),也可以是平面(`normal`)。**破壞性**(只影響直接用 `axiom_animation::rig` 的程式):`SpringCollider` 多了 `entity`、`normal`;`CompiledSpring::apply_with_claims` 與 `debug_shapes` 多了 `others`,後者的碰撞體改以 `Shape` 給出。
 - 作用中的場景的局部燈光上限從 128 盞提高到 512 盞,全世界從 256 盞提高到 1024 盞(關著的也算)。每一幀仍然畫 32 盞。
 - **破壞性**(只影響自己組渲染的程式):`RenderFrame` 多了 `materials`(填 `Default::default()`)與 `probe_bakes`;`MeshRenderer::prepare` 多了 `reads_lightmap`(填 `&|_| false`),`MeshRenderer::layouts` 多回傳一個 layout,移除 `ShaderGpu::bind_for`。
+- **新增**:元件 `character.controller` 與系統 `character.move`(capability `character`):通用步行控制器。撞牆、沿牆滑、樓梯、斜坡、蹲、跳、被門推開、跟著電梯走;第一人稱、第三人稱(搭配 `camera.follow`)或沒有相機。動作 `character.place`、`character.control`、`character.inspect`。見 `docs/character.zh-TW.md`。
+- **新增**:`camera.follow` 的 `collision.ignore`、`collision.ignore_tags`(這台相機不理會的實體與 tag)與 `near_fade`(跟隨目標離鏡頭太近的部分不畫)。見 `docs/camera-follow.zh-TW.md`。
+- 行為:被系統移動的實體(門、推車)帶 `camera.blocker` 時會擋跟隨相機,用它當下的位置;只有 `physics.collider`、沒有 mesh 的門也可以標。沒有標記的照舊不擋。
+- 行為:被 tween 移動的階層裡可以有 `physics.collider` 與 `camera.blocker`(以前是 `tween_conflict`);`nav.blocker` 仍然不行。`navigation::moved_by_system` 對 tween 的 transform 軌也回傳 true。
+- **破壞性**(只影響直接呼叫或用欄位建立的程式):移除 `axiom_core::camera::mesh_blocks`;`FollowCollision` 多了 `ignore`、`ignore_tags`,`CameraFollow` 多了 `near_fade`,`RenderFrame` 多了 `near_fades`(填 `vec![]` 就是原本的行為),`AnimationCues` 多了 `held`。
 
 ## 未發行(引擎／玩法解耦 M6)
 

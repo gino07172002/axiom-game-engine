@@ -74,17 +74,19 @@
 - 要排入 `tween.animate`;`on_finish` 與變數軌還要 `behavior.execute`;事件要在 `behavior.program` 宣告,payload 規則如上;變數要宣告成數字。
 - `target` 必須存在,而且是元件所在實體或它的子孫;目標要有被動到的元件(`core.transform` / `render.light` / `render.mesh`)。
 - **移動者衝突**:transform 軌的目標若同時被另一個系統移動(`Registry::movers`:`core.motion`、`nav.agent`、`fsm.agent`、`rts.unit`、`action.actor`、`fps.*`,以及 `path.follow`)→ `tween_conflict`。只動燈光或網格顏色則沒問題。要讓移動中的物件擺動,把補間放在它的子實體上。
-- **靜態障礙**:transform 軌的目標或它的祖先如果被補間,而子樹裡有 `nav.blocker` 或 `physics.collider` → `tween_conflict`(見下一節)。
+- **靜態障礙**:transform 軌的目標或它的祖先如果被補間,而子樹裡有 `nav.blocker` → `tween_conflict`(見下一節)。`physics.collider` 與 `camera.blocker` 可以被補間:它們跟著動。
 - 同一個屬性只能由一個元件動(兩個元件寫同一個實體的 rotation、同一個變數 → `tween_conflict`);同一個片段裡也不能有兩條軌寫同一個東西(`rotation` 和 `yaw` 算同一個)。不同片段可以動同一個屬性(一次只播一個)。
 
 ## 門與導航(nav.blocker)
 
-**移動中的 blocker 不支援,也沒有開關。** 導航格子(`nav.grid`)在建立執行期時從靜態障礙算一次,依內容雜湊快取在程序內;`nav.blocker` 也在建立時被 FSM 代理與動作控制器各自複製一份。執行期改 blocker 需要三個系統同時增量更新(格子的 clearance、代理的障礙桶、動作控制器的碰撞矩形),這一版沒有做,所以直接把「被補間的子樹裡有靜態障礙」定為編寫錯誤,不讓畫面和碰撞默默不一致。
+**移動中的 blocker 不支援,也沒有開關。** 導航格子(`nav.grid`)在建立執行期時從靜態障礙算一次,依內容雜湊快取在程序內;`nav.blocker` 也在建立時被 FSM 代理與動作控制器各自複製一份。執行期改 blocker 需要三個系統同時增量更新(格子的 clearance、代理的障礙桶、動作控制器的碰撞矩形),這一版沒有做,所以直接把「被補間的子樹裡有 `nav.blocker`」定為編寫錯誤,不讓畫面和碰撞默默不一致。
+
+**會擋人的門**:給門扇 `physics.collider`。`character.controller`(見 `docs/character.zh-TW.md`)會被它擋住、推開;剛體也是。再加 `camera.blocker`,跟隨相機也會被它擋住。導航代理(`nav.agent`、FSM、動作控制器)仍然不看它。FPS 控制器在建立時複製碰撞體的位置,會動的門在它眼中停在編寫的地方。
 
 街道 demo 的做法:
 1. 門扇(有 mesh、被 `yaw` 軌轉動)**不要**加 `nav.blocker`。門框兩側的牆各自是 blocker,門洞留空,導航代理永遠可以通過門洞。
 2. 「門關著不能過」用遊戲邏輯表達:門口放一個 `trigger.zone`,規則依 `open` 變數決定要不要把玩家擋回來或顯示提示;或者讓 NPC 的 `nav.go` 只在 `door_moved` 事件後才下達。
-3. 需要真的會阻擋的門,等導航的動態障礙(增量更新格子)完成;那是另一個里程碑。
+3. 需要擋住**導航代理**的門,等導航的動態障礙(增量更新格子)完成;那是另一個里程碑。
 
 ## 播放與動作(不需要 GPU)
 

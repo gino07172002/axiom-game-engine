@@ -621,12 +621,30 @@ pub fn clips_schema() -> Value {
         },
         "values": "absolute: position/scale local [x,y,z]; rotation Euler XYZ degrees; yaw degrees about +Y (whole rotation); colors rgb 0..1; light intensity 0..100; mesh emission 0..16 (every part). Interpolated per number; keys hold outside their range",
         "enabled": "bool, default true: a disabled component never advances and refuses actions",
-        "conflicts": "authoring error tween_conflict: transform tracks on an entity moved by another system (core.motion, path.follow, nav.agent, fsm.agent, rts.unit, action.actor, fps.*); transform tracks on (or above) a nav.blocker or physics.collider (static obstacles do not follow); two components animating the same property",
+        "conflicts": "authoring error tween_conflict: transform tracks on an entity moved by another system (core.motion, path.follow, nav.agent, fsm.agent, rts.unit, action.actor, fps.*); transform tracks on (or above) a nav.blocker (it does not follow; a physics.collider does: it pushes bodies and people, and navigation walks through it); two components animating the same property",
         "requires": "system tween.animate (capability tween); on_finish and variable tracks need behavior.execute",
         "actions": "tween.play {id, clip, reverse?, restart?} | tween.stop {id} | tween.seek {id, time, clip?} | tween.inspect {id} | tween.summary",
         "budget": format!("{MAX_TWEENS} components, {MAX_WORLD_TRACKS} tracks, {MAX_WORLD_KEYS} keys per world; {MAX_TWEEN_EVENTS_PER_STEP} on_finish events per step (more wait for the next step)"),
         "checkpoint": "not supported: worlds scheduling tween.animate refuse checkpoints explicitly",
         "edit": "ACL: tween SEL clip NAME [property=P] [target=ID] [duration=S] [mode=M] [speed=X] [autoplay=on|off] [on_finish=E] | tween ID clip NAME set|remove | tween ID track CLIP add P [target=ID] | tween ID track CLIP remove I | tween ID key CLIP TRACK add T [VALUE] [ease=E] | ... move I T | ... remove I"
+    })
+}
+
+/// Whether a transform track moves entity `slot` or something above it. A track animates its own
+/// entity or one below it, so only the components of `slot` and its ancestors can.
+pub fn animates(
+    entities: &[crate::CompiledEntity],
+    parents: &[Option<usize>],
+    slot: usize,
+) -> bool {
+    let above =
+        |from: usize| std::iter::successors(Some(from), |&i| parents[i]).take(entities.len());
+    above(slot).any(|owner| {
+        let clips = entities[owner].tween.iter().flat_map(|t| t.clips.values());
+        clips.flat_map(|c| &c.tracks).any(|track| {
+            Property::parse(&track.property).is_ok_and(|p| p.is_transform())
+                && (track.target.is_empty() || above(slot).any(|i| entities[i].id == track.target))
+        })
     })
 }
 
@@ -851,30 +869,20 @@ pub fn validate_world(
             }
         }
     }
-    // Static obstacles are rasterized / copied once at their authored place.
+    // The rectangles of walkers are copied once at their authored place.
     for (slot, e) in entities.iter().enumerate() {
-        // Camera blocker meshes are collected at their authored pose too (camera.rs).
-        let obstacle = ["nav.blocker", "physics.collider"]
-            .into_iter()
-            .find(|c| e.components.contains_key(*c))
-            .or_else(|| crate::camera::mesh_blocks(e).then_some("render.mesh"));
-        let Some(obstacle) = obstacle else { continue };
-        let what = if obstacle != "render.mesh" {
-            obstacle.to_owned()
-        } else if e.components.contains_key(crate::camera::BLOCKER_COMPONENT) {
-            format!("render.mesh with {}", crate::camera::BLOCKER_COMPONENT)
-        } else {
-            format!("render.mesh tagged {}", crate::camera::BLOCKER_TAG)
-        };
+        if !e.components.contains_key("nav.blocker") {
+            continue;
+        }
         let mut cursor = Some(slot);
         let mut depth = 0;
         while let Some(c) = cursor {
             if moved[c] {
                 return Err(crate::Diagnostic::error(
                     "tween_conflict",
-                    format!("/entities/@{}/components/{obstacle}", crate::local::escape(&e.id)),
+                    format!("/entities/@{}/components/nav.blocker", crate::local::escape(&e.id)),
                     format!(
-                        "{} has {what}, a static obstacle, and a tween animates the transform of {}; obstacles do not follow runtime transforms. Keep the obstacle off the animated hierarchy (see docs/tweens.zh-TW.md)",
+                        "{} has nav.blocker, a static obstacle, and a tween animates the transform of {}; it would not follow. Use physics.collider on what moves (see docs/tweens.zh-TW.md)",
                         e.id, entities[c].id
                     ),
                 ));

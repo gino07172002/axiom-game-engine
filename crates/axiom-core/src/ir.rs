@@ -406,6 +406,7 @@ impl World {
         crate::tween::validate_world(self, r, &entities, &ids, &parents)?;
         crate::camera::validate_world(self, r, &entities, &ids, &parents)?;
         crate::physics::validate_world(self, r, &entities, &parents)?;
+        crate::character::validate_world(self, r, &entities, &ids, &parents)?;
         let schedule = r.schedule(self)?;
         r.validate_world(self)?;
         Ok(CompiledWorld {

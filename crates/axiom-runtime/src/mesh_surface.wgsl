@@ -26,6 +26,7 @@ fn axiom_toon_style() -> AxiomToonStyle {
     let base_color = select(mesh_base(uv, false), whole, mode == 1.0);
     let color = mesh_decal(base_color, uv, v.world, n)
         * material_surface.tint;
+    if mesh_faded(v.clip.xy, v.world) { discard; }
     let result = surface(SurfaceInput(color, v.world, n, uv,
         normalize(g.eye_time.xyz - v.world), g.eye_time.w, max(dot(n, light), 0.0),
         mesh_shadow(v.world, n), material_surface.params, vec4<f32>(t_dir, v.tangent.w), v.uv1,

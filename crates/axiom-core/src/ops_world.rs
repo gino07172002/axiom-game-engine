@@ -404,6 +404,9 @@ pub fn default_value(world: &World, registry: &Registry, id: &str) -> Option<Val
         "path.spline" => Some(json!(crate::path::PathSpline::preset())),
         "nav.blocker" => Some(json!({"half":[0.5,0.5],"offset":[0.0,0.0]})),
         "nav.agent" => Some(json!(crate::navigation::NavAgent::default())),
+        crate::character::CONTROLLER => {
+            Some(json!(crate::character::CharacterController::default()))
+        }
         "interact.target" => Some(json!(crate::interact::InteractTarget::default())),
         "audio.listener" => Some(json!(crate::audio::AudioListener::default())),
         "physics.collider" => Some(json!(Collider::new(ColliderShape::Box {

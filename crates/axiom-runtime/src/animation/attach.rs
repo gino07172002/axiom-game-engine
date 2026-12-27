@@ -133,6 +133,15 @@ impl Attachments {
         (!self.all.is_empty()).then(|| held.into())
     }
 
+    /// Tells the other systems what hangs on what; after every change of that.
+    pub(super) fn publish(&self, state: &mut RuntimeState) {
+        let held = self.order.iter().filter_map(|i| {
+            let a = &self.all[*i];
+            Some((a.id.clone(), a.to.as_ref()?.entity.clone()))
+        });
+        state.animation_cues.held = held.collect();
+    }
+
     /// Puts each where its holder is now.
     pub(super) fn place(&self, state: &mut RuntimeState, players: &BTreeMap<String, Controller>) {
         for i in &self.order {
@@ -237,6 +246,7 @@ impl AnimationSystem {
         let (entry, to, order) = self.plan_attach(state, args)?;
         self.attachments.all[entry].to = to;
         self.attachments.order = order;
+        self.attachments.publish(state);
         self.attachments.place(state, &self.players);
         Ok(json!({"attached": self.attachments.metrics()}))
     }

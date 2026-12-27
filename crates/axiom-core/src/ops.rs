@@ -986,8 +986,8 @@ pub fn add_camera_follow(
 
 /// Inspector "Blocks follow cameras" / ACL `camera SEL blocker on|off`: puts (`on`) or
 /// removes the `camera.blocker` marker on each entity; `on` adds the `camera` capability when
-/// missing and needs a `render.mesh` (authored or from the prefab). Either way the deprecated
-/// `camera_blocker` tag is dropped (`off` must stop the tag from blocking too). Entities that
+/// missing and needs a `render.mesh` or `physics.collider` (authored or from the prefab).
+/// Either way the deprecated `camera_blocker` tag is dropped (`off` must stop the tag from blocking too). Entities that
 /// already are in the requested state get no edit.
 pub fn set_camera_blocker(world: &World, ids: &[String], on: bool) -> Result<Vec<Edit>> {
     use crate::camera::{BLOCKER_COMPONENT, BLOCKER_TAG};
@@ -1012,11 +1012,14 @@ pub fn set_camera_blocker(world: &World, ids: &[String], on: bool) -> Result<Vec
             continue;
         }
         let resolved = world.resolved_components(entity);
-        if on && !resolved.contains_key("render.mesh") {
+        let shaped = ["render.mesh", "physics.collider"]
+            .iter()
+            .any(|c| resolved.contains_key(*c));
+        if on && !shaped {
             return Err(Diagnostic::error(
                 "invalid_value",
                 format!("{}/components/{BLOCKER_COMPONENT}", entity_path(id)),
-                format!("'{id}' has no render.mesh; only mesh parts block follow cameras"),
+                format!("'{id}' has no render.mesh and no physics.collider; without a shape it blocks nothing"),
             ));
         }
         let from_prefab = entity
@@ -1068,23 +1071,24 @@ pub fn set_camera_blocker(world: &World, ids: &[String], on: bool) -> Result<Vec
 
 /// ACL `migrate camera_blocker` / editor World ▸ Migrate legacy camera blockers / `axiom
 /// migrate`: every entity tagged with the deprecated `camera_blocker` gets the
-/// `camera.blocker` component instead (when it has a mesh; without one the tag blocked
-/// nothing and is only dropped). Same blocking result, one batch; no tagged entity = no edits.
+/// `camera.blocker` component instead (when it has a mesh or a collider; without either the tag
+/// blocked nothing and is only dropped). Same blocking result, one batch; no tagged entity = no edits.
 pub fn migrate_camera_blocker_tags(world: &World) -> Result<Vec<Edit>> {
     let tagged: Vec<&Entity> = world
         .entities
         .iter()
         .filter(|e| e.tags.iter().any(|t| t == crate::camera::BLOCKER_TAG))
         .collect();
-    let (meshes, bare): (Vec<&Entity>, Vec<&Entity>) = tagged
-        .into_iter()
-        .partition(|e| world.resolved_components(e).contains_key("render.mesh"));
-    let ids = meshes.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+    let (shaped, bare): (Vec<&Entity>, Vec<&Entity>) = tagged.into_iter().partition(|e| {
+        let c = world.resolved_components(e);
+        c.contains_key("render.mesh") || c.contains_key("physics.collider")
+    });
+    let ids = shaped.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
     let mut edits = vec![];
     if !ids.is_empty() {
         edits = set_camera_blocker(world, &ids, true)?;
     }
-    // Without a mesh only the tag goes (any authored camera.blocker stays as it is).
+    // Without a shape only the tag goes (any authored camera.blocker stays as it is).
     edits.extend(bare.iter().map(|e| {
         Edit::Core(CoreEdit::SetField {
             target: Target::Entity { id: e.id.clone() },

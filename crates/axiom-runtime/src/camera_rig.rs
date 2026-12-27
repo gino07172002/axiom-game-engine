@@ -15,15 +15,16 @@
 //! a sphere cast from the look point toward the desired eye gives the allowed distance. The
 //! camera moves in to a nearer allowed distance at once and back out smoothly (`recover`),
 //! never closer than `min_distance`. Static blockers are collected once per runtime build
-//! and bucketed in a grid; a steady step does not allocate.
-use crate::trigger::pivot;
+//! and bucketed in a grid, those of marked entities that move are placed anew every step; a
+//! steady step does not allocate.
+use crate::trigger::{pivot, world_matrix};
 use crate::world::*;
 use anyhow::{ensure, Context, Result};
 use axiom_core::camera::*;
-use axiom_core::raycast::{BlockerGrid, CastScratch};
+use axiom_core::raycast::{BlockerGrid, Cast, CastScratch, Shape};
 use glam::Vec3;
 use serde_json::{json, Value};
-use std::{any::Any, f32::consts::TAU};
+use std::{any::Any, collections::BTreeSet, f32::consts::TAU, sync::Arc};
 
 struct Rig {
     slot: usize,
@@ -34,8 +35,11 @@ struct Rig {
     /// The target came from `camera.follow.set` (kept across a reload that leaves the
     /// authored component unchanged).
     target_set: bool,
-    /// Sorted slots that never block this camera: the target and its descendants.
+    /// Sorted slots that never block this camera: the target, what `collision.ignore` and
+    /// `ignore_tags` name, and everything below them.
     excluded: Vec<usize>,
+    /// With `near_fade`: the IDs of the target and what is below it.
+    fading: Arc<BTreeSet<String>>,
     /// `(target ID, bone)` socket the look point follows (`target_bone`), the key of
     /// `animation_cues.sockets` kept here so a step looks it up without allocating.
     socket: Option<(String, String)>,
@@ -104,6 +108,7 @@ impl Rig {
             target_id: def.target.clone(),
             target_set: false,
             excluded: vec![],
+            fading: Default::default(),
             socket: def
                 .target_bone
                 .as_ref()
@@ -139,26 +144,26 @@ impl Rig {
         self.goals_set = false;
     }
 
-    /// The target and every entity under it.
+    /// Finds what belongs to the target and what this camera looks past.
     fn exclude(&mut self, state: &RuntimeState) {
-        let parents = &state.compiled.parents;
-        self.excluded = (0..parents.len())
-            .filter(|&i| {
-                let mut cursor = Some(i);
-                let mut depth = 0;
-                while let Some(c) = cursor {
-                    if c == self.target {
-                        return true;
-                    }
-                    cursor = parents[c];
-                    depth += 1;
-                    if depth > parents.len() {
-                        break;
-                    }
-                }
-                false
-            })
+        let c = &state.compiled;
+        let collision = &self.def.collision;
+        let ignored = |i: usize| {
+            let e = &c.entities[i];
+            collision.ignore.contains(&e.id)
+                || e.tags.iter().any(|t| collision.ignore_tags.contains(t))
+        };
+        let above =
+            |i: usize| std::iter::successors(Some(i), |&i| c.parents[i]).take(c.parents.len());
+        let own = |i: usize| above(i).any(|i| i == self.target);
+        let slots = 0..c.parents.len();
+        self.excluded = (slots.clone())
+            .filter(|&i| own(i) || above(i).any(ignored))
             .collect();
+        if self.def.near_fade.is_some() {
+            let own = slots.filter(|&i| own(i)).map(|i| c.entities[i].id.clone());
+            self.fading = Arc::new(own.collect());
+        }
     }
 
     fn json(&self, state: &RuntimeState, names: &[String], grid: &BlockerGrid) -> Value {
@@ -208,6 +213,56 @@ fn round(v: f32, scale: f64) -> f64 {
     (f64::from(v) * scale).round() / scale
 }
 
+/// The shapes of marked entities that move (`axiom_core::camera::moving_blockers`).
+#[derive(Default)]
+struct Moving {
+    slots: Vec<usize>,
+    /// Where they are in this step, each with the slot it belongs to.
+    shapes: Vec<(Shape, u32)>,
+}
+
+impl Moving {
+    fn new(state: &RuntimeState) -> Result<Self> {
+        let c = &state.compiled;
+        let slots = moving_blockers(&c.entities, &c.parents, &state.registry.movers)?;
+        let mut moving = Self {
+            slots,
+            shapes: vec![],
+        };
+        moving.place(state);
+        Ok(moving)
+    }
+
+    fn place(&mut self, state: &RuntimeState) {
+        self.shapes.clear();
+        for &slot in &self.slots {
+            let shapes = moving_shapes(&state.compiled.entities[slot], world_matrix(state, slot));
+            self.shapes.extend(shapes.map(|s| (s, slot as u32)));
+        }
+    }
+}
+
+/// What a sphere of `radius` meets first on the way: how far, and the slot it belongs to.
+fn cast(
+    (grid, moving, scratch): (&BlockerGrid, &Moving, &mut CastScratch),
+    from: Vec3,
+    way: Vec3,
+    radius: f32,
+    skip: impl Fn(u32) -> bool,
+) -> (Cast, Option<(f32, usize)>) {
+    let mut found = grid.cast(from, way, radius, MAX_BLOCKER_TESTS, scratch, &skip);
+    let mut hit = found.hit.map(|(t, shape)| (t, grid.owner(shape)));
+    for (shape, owner) in moving.shapes.iter().filter(|(_, owner)| !skip(*owner)) {
+        found.tests += 1;
+        if let Some(t) = shape.cast(from, way, radius) {
+            if hit.is_none_or(|(first, _)| t < first) {
+                hit = Some((t, *owner));
+            }
+        }
+    }
+    (found, hit.map(|(t, owner)| (t, owner as usize)))
+}
+
 pub struct CameraRigSystem {
     rigs: Vec<Rig>,
     /// Entity IDs by slot at build (blocker owners are always built entities).
@@ -215,6 +270,7 @@ pub struct CameraRigSystem {
     /// Cameras whose `render.camera.active` is set, kept for observe.
     active: Vec<String>,
     grid: BlockerGrid,
+    moving: Moving,
     scratch: CastScratch,
     /// Camera made the active one by `camera.activate` (re-applied after a reload that leaves
     /// the authored camera flags unchanged).
@@ -246,7 +302,13 @@ impl CameraRigSystem {
             );
             rigs.push(Rig::new(state, slot, def)?);
         }
-        let grid = if rigs.iter().any(|r| r.def.collision.enabled) {
+        let collide = rigs.iter().any(|r| r.def.collision.enabled);
+        let moving = if collide {
+            Moving::new(state)?
+        } else {
+            Moving::default()
+        };
+        let grid = if collide {
             let blockers = collect_blockers(
                 &compiled.entities,
                 &compiled.parents,
@@ -276,6 +338,7 @@ impl CameraRigSystem {
             names: compiled.entities.iter().map(|e| e.id.clone()).collect(),
             active: active_cameras(state),
             grid,
+            moving,
             scratch,
             activated: None,
             authored_active: authored_active(state),
@@ -320,6 +383,7 @@ impl CameraRigSystem {
             "active": self.active,
             "activated": self.activated,
             "blockers": self.grid.len(),
+            "moving_blockers": self.moving.shapes.len(),
             "grid": {"cells": cells, "always_tested": big, "cell": cell},
             "over_budget": self.rigs.iter().map(|r| r.over_budget).sum::<u64>(),
             "halted": self.halted,
@@ -565,9 +629,15 @@ impl RuntimeSystem for CameraRigSystem {
         let Self {
             rigs,
             grid,
+            moving,
             scratch,
             ..
         } = self;
+        let casts = |r: &Rig| r.def.enabled && r.def.collision.enabled;
+        if rigs.iter().any(casts) {
+            moving.place(state);
+        }
+        let moving = &*moving;
         for r in rigs.iter_mut() {
             if !r.def.enabled || !state.compiled.enabled[r.slot] {
                 continue;
@@ -627,24 +697,23 @@ impl RuntimeSystem for CameraRigSystem {
                 r.focus = trailing;
                 r.focus_hit = None;
                 if collide && trailing != pivot {
-                    let cast = grid.cast(
+                    let (found, hit) = cast(
+                        (grid, moving, scratch),
                         pivot,
                         trailing - pivot,
                         radius,
-                        MAX_BLOCKER_TESTS,
-                        scratch,
                         skip,
                     );
-                    if cast.over_budget {
+                    if found.over_budget {
                         r.focus = pivot;
                         r.over_budget += 1;
-                    } else if let Some((t, shape)) = cast.hit {
+                    } else if let Some((t, owner)) = hit {
                         // Stop just short of the contact: a look point on a blocker's
                         // surface would count as inside it and the next cast would ignore it.
                         let length = (trailing - pivot).length();
                         let back = ((t * length - FOCUS_BACKOFF).max(0.0)) / length;
                         r.focus = pivot + (trailing - pivot) * back;
-                        r.focus_hit = Some(grid.owner(shape) as usize);
+                        r.focus_hit = Some(owner);
                     }
                 }
             } else {
@@ -659,21 +728,20 @@ impl RuntimeSystem for CameraRigSystem {
             r.hit = None;
             r.tests = 0;
             if collide {
-                let cast = grid.cast(
+                let (found, hit) = cast(
+                    (grid, moving, scratch),
                     r.focus,
                     dir * r.distance,
                     radius,
-                    MAX_BLOCKER_TESTS,
-                    scratch,
                     skip,
                 );
-                r.tests = cast.tests;
-                if cast.over_budget {
+                r.tests = found.tests;
+                if found.over_budget {
                     r.allowed = def.min_distance;
                     r.over_budget += 1;
-                } else if let Some((t, shape)) = cast.hit {
+                } else if let Some((t, owner)) = hit {
                     r.allowed = r.distance * t;
-                    r.hit = Some(grid.owner(shape) as usize);
+                    r.hit = Some(owner);
                 }
             }
             r.actual = if !r.started || r.allowed < r.actual || !r.pulled {
@@ -834,6 +902,24 @@ impl RuntimeSystem for CameraRigSystem {
     }
     fn metrics(&self) -> std::collections::BTreeMap<String, Value> {
         std::collections::BTreeMap::from([("camera".into(), self.summary())])
+    }
+    fn extract(&self, state: &RuntimeState, frame: &mut crate::presentation::RenderFrame) {
+        for r in self.rigs.iter().filter(|r| r.def.enabled) {
+            let Some(fade) = &r.def.near_fade else {
+                continue;
+            };
+            if !frame.views.iter().any(|v| v.id == r.id) {
+                continue;
+            }
+            let held = &state.animation_cues.held;
+            let held = held.iter().filter(|(_, holder)| r.fading.contains(*holder));
+            frame.near_fades.push(crate::presentation::NearFade {
+                view: r.id.clone(),
+                range: [fade.start, fade.end],
+                meshes: r.fading.clone(),
+                held: held.map(|(id, _)| id.clone()).collect(),
+            });
+        }
     }
     fn uses_screen_pointer(&self) -> bool {
         self.rigs.iter().any(|r| r.def.input.drag)

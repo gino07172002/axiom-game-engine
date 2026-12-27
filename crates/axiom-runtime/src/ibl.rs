@@ -4395,6 +4395,7 @@ mod tests {
             )],
             views: vec![],
             meshes: vec![],
+            near_fades: vec![],
             rooms: None,
             materials: Default::default(),
             shaders: Default::default(),
@@ -5141,6 +5142,7 @@ mod tests {
             instances: vec![],
             views: vec![],
             meshes: vec![],
+            near_fades: vec![],
             rooms: None,
             materials: Default::default(),
             shaders: Default::default(),
@@ -5295,6 +5297,7 @@ mod tests {
                 sky: [[0.0; 4]; 4],
                 sky_viewport: [0.0, 0.0, IBL_CUBEMAP_RES as f32, IBL_CUBEMAP_RES as f32],
                 cells: bytemuck::Zeroable::zeroed(),
+                near_fade: [0.0; 4],
             };
             let slot_idx = (CAPTURE_SLOT_BASE + face) as u64;
             queue.write_buffer(
@@ -5641,6 +5644,7 @@ mod tests {
             instances: vec![],
             views: vec![],
             meshes: vec![],
+            near_fades: vec![],
             rooms: None,
             materials: Default::default(),
             shaders: Default::default(),
@@ -6603,6 +6607,7 @@ mod tests {
                     instances: vec![],
                     views: vec![],
                     meshes: vec![],
+                    near_fades: vec![],
                     rooms: None,
                     materials: Default::default(),
                     shaders: Default::default(),
@@ -6821,6 +6826,7 @@ mod tests {
             instances: vec![],
             views: vec![],
             meshes: vec![],
+            near_fades: vec![],
             rooms: None,
             materials: Default::default(),
             shaders: Default::default(),

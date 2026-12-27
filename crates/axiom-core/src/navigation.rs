@@ -392,8 +392,8 @@ pub fn authored_matrix(
 }
 
 /// True when a system moves entity `slot` itself or through an ancestor (a body under an
-/// agent): `nav.agent`, `path.follow` or any `movers` component. Such colliders are not
-/// static obstacles.
+/// agent): `nav.agent`, `path.follow`, any `movers` component or a transform track of
+/// `tween.clips`. Such colliders are not static obstacles.
 pub fn moved_by_system(
     entities: &[CompiledEntity],
     parents: &[Option<usize>],
@@ -405,7 +405,7 @@ pub fn moved_by_system(
             || e.follow.is_some()
             || e.components.keys().any(|c| movers.contains_key(c))
     };
-    let mut moved = moves(&entities[slot]);
+    let mut moved = moves(&entities[slot]) || crate::tween::animates(entities, parents, slot);
     let mut cursor = parents[slot];
     let mut depth = 0;
     while let (Some(p), false) = (cursor, moved) {

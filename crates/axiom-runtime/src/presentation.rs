@@ -260,6 +260,18 @@ impl RenderView {
         Some([vx + (ndc.x + 1.0) * vw * 0.5, vy + (1.0 - ndc.y) * vh * 0.5])
     }
 }
+/// Meshes that give way to a view close by (`camera.follow.near_fade`). Those of one view do so for
+/// every view that has a near fade.
+pub struct NearFade {
+    /// ID of the [`RenderView`] they fade for.
+    pub view: String,
+    /// Meters from the eye: all there from the first, gone at the second.
+    pub range: [f32; 2],
+    /// IDs of the entities with the meshes.
+    pub meshes: std::sync::Arc<std::collections::BTreeSet<String>>,
+    /// More of them.
+    pub held: Vec<String>,
+}
 pub struct RenderFrame {
     /// False: no world view is visible (editor Scene tab hidden); only the interface is drawn
     /// over a cleared background (no shadow, world, VFX or post passes, no engine.preview).
@@ -269,6 +281,7 @@ pub struct RenderFrame {
     pub instances: Vec<Instance>,
     pub views: Vec<RenderView>,
     pub meshes: Vec<MeshFrame>,
+    pub near_fades: Vec<NearFade>,
     /// `render.rooms`, by which the renderer leaves out meshes that have `pass_bounds`.
     pub rooms: Option<std::sync::Arc<crate::rooms::Rooms>>,
     pub shaders: std::sync::Arc<crate::shader::Prepared>,

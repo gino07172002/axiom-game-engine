@@ -28,12 +28,23 @@ struct Out { @builtin(position) clip:vec4<f32>, @location(0) normal:vec3<f32>, @
 @vertex fn vs_mesh_shadow(@location(0) position:vec3<f32>,@location(5) x:vec4<f32>,@location(6) y:vec4<f32>,@location(7) z:vec4<f32>,@location(8) w:vec4<f32>)->@builtin(position) vec4<f32>{
  return g.light_vp*mat4x4<f32>(x,y,z,w)*vec4<f32>(position,1.0);
 }
+// Whether this pixel of a mesh that fades close to the camera (uv_rot1.y + 32) is left out: ever
+// more of them towards the eye, by an ordered 4x4 pattern.
+fn mesh_faded(pixel:vec2<f32>,world:vec3<f32>)->bool{
+ if g.near_fade.x<=0.0 || (u32(d.uv_rot1.y+0.5)&32u)==0u {return false;}
+ let there=(distance(world,g.eye_time.xyz)-g.near_fade.y)/(g.near_fade.x-g.near_fade.y);
+ let p=vec2<u32>(pixel)&vec2<u32>(3u);
+ let q=p.x^p.y;
+ let rank=((q&1u)<<3u)|((p.y&1u)<<2u)|(q&2u)|((p.y&2u)>>1u);
+ return there<(f32(rank)+0.5)/16.0;
+}
 // render.outline inverted hull: front faces culled, pushed out along the world normal. Pixel
 // widths become meters at the vertex's depth (a pixel spans 2*w/(height*P11) world units; P11 is
 // the length of view_proj's second row, the view rotation being orthonormal), so camera-facing
 // vertices move toward the camera like the meter mode instead of sliding sideways on screen
 // (which flips small triangles' winding and lets the hull cover the surface). Position only.
-@vertex fn vs_outline(@location(0) position:vec3<f32>,@location(1) normal:vec3<f32>)->@builtin(position) vec4<f32>{
+struct Outline { @builtin(position) clip:vec4<f32>, @location(0) world:vec3<f32> }
+@vertex fn vs_outline(@location(0) position:vec3<f32>,@location(1) normal:vec3<f32>)->Outline{
  let p=(d.model*vec4<f32>(position,1.0)).xyz;
  let m=(d.normal*vec4<f32>(normal,0.0)).xyz;
  let nl=length(m);
@@ -45,8 +56,11 @@ struct Out { @builtin(position) clip:vec4<f32>, @location(0) normal:vec3<f32>, @
   let w=(g.view_proj*vec4<f32>(p,1.0)).w;
   width=-width*2.0*w/(max(axiom_window_pixels(g.sky_viewport.w),1.0)*p11);
  }
- return g.view_proj*vec4<f32>(p+n*width,1.0);
-}@fragment fn fs_outline()->@location(0) vec4<f32>{
+ let world=p+n*width;
+ return Outline(g.view_proj*vec4<f32>(world,1.0),world);
+}
+@fragment fn fs_outline(v:Outline)->@location(0) vec4<f32>{
+ if mesh_faded(v.clip.xy,v.world) {discard;}
  return vec4<f32>(unpack4x8unorm(d.colors.w).rgb,1.0);
 }
 // Sun-0 shadow at a world position; 1 without authored lighting (the legacy look has none).
@@ -199,6 +213,7 @@ fn pbr_ggx(n:vec3<f32>,v:vec3<f32>,l:vec3<f32>,f0:vec3<f32>,roughness:f32)->vec3
  let duv2=dpdy(uv_n);
  var color=mesh_base(uv_b,d.params.x>0.5 && d.params.x<1.5);
  if d.params.x>0.5 && color.a<max(d.params.y,0.003){discard;}
+ if mesh_faded(v.clip.xy,v.world) {discard;}
  let n_geom=normalize(v.normal);
  var n=mesh_perturb_normal(n_geom,front,v.tangent,uv_n,dp1,dp2,duv1,duv2);
  let debug_mode=g.view_params.w;
