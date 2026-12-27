@@ -885,7 +885,8 @@ mod tests {
         steps(&mut runtime, 119);
         assert!(set(&mut runtime, json!({"weights": {"lamp": 1}})).is_err());
         steps(&mut runtime, 1);
-        set(&mut runtime, json!({"weights": {"lamp": 1}})).unwrap();
+        // The hall is as authored again: an edit of it shows.
+        set(&mut runtime, json!({"weights": {"lamp": 1}, "clear": true})).unwrap();
         // An edit that needs another atlas from the start: both do not fit, the edit counts.
         let mut edited = runtime.state().compiled.source.clone();
         let lightmaps = edited.resources.get_mut(LIGHTMAPS).unwrap();
