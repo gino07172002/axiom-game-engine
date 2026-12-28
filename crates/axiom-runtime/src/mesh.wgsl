@@ -7,7 +7,7 @@
 // lightmap = scale_offset of TEXCOORD_1 (uv1 * xy + zw) in the atlas of each layer;
 // lightmap_amount = its weight times intensity (0 = not sampled); uv_rot1.w = 0: no lightmap, else
 // 1 + the share of the ambient / IBL diffuse light that is added.
-struct Draw { model:mat4x4<f32>, normal:mat4x4<f32>, color:vec4<f32>, params:vec4<f32>, toon:vec4<f32>, style:vec4<f32>, face:vec4<f32>, decal_u:vec4<f32>, decal_v:vec4<f32>, decal_w:vec4<f32>, colors:vec4<u32>, emissive:vec4<f32>, pbr:vec4<f32>, pbr_flags:vec4<f32>, uv_base:vec4<f32>, uv_normal:vec4<f32>, uv_mr:vec4<f32>, uv_ao:vec4<f32>, uv_emissive:vec4<f32>, uv_rot0:vec4<f32>, uv_rot1:vec4<f32>, lightmap:array<vec4<f32>,4>, lightmap_amount:vec4<f32> }
+struct Draw { color:vec4<f32>, params:vec4<f32>, toon:vec4<f32>, style:vec4<f32>, face:vec4<f32>, decal_u:vec4<f32>, decal_v:vec4<f32>, decal_w:vec4<f32>, colors:vec4<u32>, emissive:vec4<f32>, pbr:vec4<f32>, pbr_flags:vec4<f32>, uv_base:vec4<f32>, uv_normal:vec4<f32>, uv_mr:vec4<f32>, uv_ao:vec4<f32>, uv_emissive:vec4<f32>, uv_rot0:vec4<f32>, uv_rot1:vec4<f32>, lightmap:array<vec4<f32>,4>, lightmap_amount:vec4<f32> }
 @group(1) @binding(0) var<uniform> d:Draw;
 @group(1) @binding(1) var base:texture_2d<f32>;
 @group(1) @binding(2) var base_sampler:sampler;
@@ -18,10 +18,15 @@ struct Draw { model:mat4x4<f32>, normal:mat4x4<f32>, color:vec4<f32>, params:vec
 @group(1) @binding(7) var ao_map:texture_2d<f32>;
 @group(1) @binding(8) var emissive_map:texture_2d<f32>;
 struct Out { @builtin(position) clip:vec4<f32>, @location(0) normal:vec3<f32>, @location(1) uv:vec2<f32>, @location(2) world:vec3<f32>, @location(3) tangent:vec4<f32>, @location(4) uv1:vec2<f32> }
-@vertex fn vertex_main(@location(0) position:vec3<f32>,@location(1) normal:vec3<f32>,@location(2) uv:vec2<f32>,@location(3) tangent:vec4<f32>,@location(4) uv1:vec2<f32>)->Out{
- let world=d.model*vec4<f32>(position,1.);
- var o:Out;o.clip=g.view_proj*world;o.normal=(d.normal*vec4<f32>(normal,0.)).xyz;o.uv=uv;o.world=world.xyz;
- o.tangent=vec4<f32>((d.model*vec4<f32>(tangent.xyz,0.)).xyz,tangent.w);o.uv1=uv1;return o;
+// Of the instance: meshes that differ in nothing else are one draw.
+struct AxiomPlace { @location(5) x:vec4<f32>, @location(6) y:vec4<f32>, @location(7) z:vec4<f32>, @location(8) w:vec4<f32>, @location(9) normal_x:vec3<f32>, @location(10) normal_y:vec3<f32>, @location(11) normal_z:vec3<f32> }
+fn axiom_place_model(p:AxiomPlace)->mat4x4<f32>{return mat4x4<f32>(p.x,p.y,p.z,p.w);}
+fn axiom_place_normal(p:AxiomPlace)->mat3x3<f32>{return mat3x3<f32>(p.normal_x,p.normal_y,p.normal_z);}
+@vertex fn vertex_main(@location(0) position:vec3<f32>,@location(1) normal:vec3<f32>,@location(2) uv:vec2<f32>,@location(3) tangent:vec4<f32>,@location(4) uv1:vec2<f32>,place:AxiomPlace)->Out{
+ let model=axiom_place_model(place);
+ let world=model*vec4<f32>(position,1.);
+ var o:Out;o.clip=g.view_proj*world;o.normal=axiom_place_normal(place)*normal;o.uv=uv;o.world=world.xyz;
+ o.tangent=vec4<f32>((model*vec4<f32>(tangent.xyz,0.)).xyz,tangent.w);o.uv1=uv1;return o;
 }
 // Sun depth pass (authored lighting only): meshes cast into the same map as cubes.
 // The transform is of the instance: all entities with one mesh are one draw.
@@ -44,9 +49,9 @@ fn mesh_faded(pixel:vec2<f32>,world:vec3<f32>)->bool{
 // vertices move toward the camera like the meter mode instead of sliding sideways on screen
 // (which flips small triangles' winding and lets the hull cover the surface). Position only.
 struct Outline { @builtin(position) clip:vec4<f32>, @location(0) world:vec3<f32> }
-@vertex fn vs_outline(@location(0) position:vec3<f32>,@location(1) normal:vec3<f32>)->Outline{
- let p=(d.model*vec4<f32>(position,1.0)).xyz;
- let m=(d.normal*vec4<f32>(normal,0.0)).xyz;
+@vertex fn vs_outline(@location(0) position:vec3<f32>,@location(1) normal:vec3<f32>,place:AxiomPlace)->Outline{
+ let p=(axiom_place_model(place)*vec4<f32>(position,1.0)).xyz;
+ let m=axiom_place_normal(place)*normal;
  let nl=length(m);
  var n=vec3<f32>(0.0);
  if nl>1e-8 {n=m/nl;}

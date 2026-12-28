@@ -938,8 +938,8 @@ fn has_vertex_hook(hook: &str) -> bool {
 /// otherwise compile unchanged and silently drop the vertex hook.
 const CUBE_WORLD: &str = "let world = model * vec4<f32>(v.position, 1.0);";
 const CUBE_WORLD_HOOKED: &str = "let world = model * vec4<f32>(vertex_offset(v.position,v.normal,vec2<f32>(0.0),g.eye_time.w,material_surface.params), 1.0);";
-const MESH_WORLD: &str = "let world=d.model*vec4<f32>(position,1.);";
-const MESH_WORLD_HOOKED: &str = "let world=d.model*vec4<f32>(vertex_offset(position,normal,uv,g.eye_time.w,material_surface.params),1.);";
+const MESH_WORLD: &str = "let world=model*vec4<f32>(position,1.);";
+const MESH_WORLD_HOOKED: &str = "let world=model*vec4<f32>(vertex_offset(position,normal,uv,g.eye_time.w,material_surface.params),1.);";
 const ABI_TEX_STUBS: [(&str, &str); 4] = [
     (
         "return vec4<f32>(1.0,1.0,1.0,0.0);",
@@ -1131,10 +1131,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "exactly once")]
     fn a_template_without_the_injection_line_is_an_engine_error() {
-        let reformatted = crate::lighting::MESH_WGSL.replace(
-            MESH_WORLD,
-            "let world = d.model * vec4<f32>(position, 1.0);",
-        );
+        let reformatted = crate::lighting::MESH_WGSL
+            .replace(MESH_WORLD, "let world = model * vec4<f32>(position, 1.0);");
         fragment(
             &reformatted,
             "fn surface(s: SurfaceInput) -> vec4<f32> { return s.base_color; }",

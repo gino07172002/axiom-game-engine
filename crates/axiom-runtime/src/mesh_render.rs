@@ -19,7 +19,24 @@ struct Vertex {
     tangent: [f32; 4],
     uv1: [f32; 2],
 }
-pub(crate) fn mesh_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+/// Where an instance of a mesh stands (`AxiomPlace` in mesh.wgsl).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Place {
+    model: [[f32; 4]; 4],
+    normal: [[f32; 3]; 3],
+}
+/// The vertices, and the [`Place`] of each instance.
+pub(crate) fn mesh_vertex_layouts() -> [wgpu::VertexBufferLayout<'static>; 2] {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![5=>Float32x4,6=>Float32x4,7=>Float32x4,8=>Float32x4,9=>Float32x3,10=>Float32x3,11=>Float32x3];
+    let places = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Place>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &ATTRIBUTES,
+    };
+    [mesh_vertex_layout(), places]
+}
+fn mesh_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     const ATTRIBUTES: [wgpu::VertexAttribute; 5] =
         wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32x2];
     wgpu::VertexBufferLayout {
@@ -59,7 +76,7 @@ pub(crate) fn color_pipelines(
                         module: shader,
                         entry_point: Some("vertex_main"),
                         compilation_options: Default::default(),
-                        buffers: &[mesh_vertex_layout()],
+                        buffers: &mesh_vertex_layouts(),
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: shader,
@@ -105,7 +122,7 @@ pub(crate) fn color_pipelines(
             module: shader,
             entry_point: Some("vs_outline"),
             compilation_options: Default::default(),
-            buffers: &[mesh_vertex_layout()],
+            buffers: &mesh_vertex_layouts(),
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
@@ -149,7 +166,7 @@ pub(crate) fn wireframe_pipeline(
             module: shader,
             entry_point: Some("vertex_main"),
             compilation_options: Default::default(),
-            buffers: &[mesh_vertex_layout()],
+            buffers: &mesh_vertex_layouts(),
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
@@ -181,8 +198,6 @@ pub(crate) fn wireframe_pipeline(
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Draw {
-    model: [[f32; 4]; 4],
-    normal: [[f32; 4]; 4],
     color: [f32; 4],
     params: [f32; 4],
     /// Stylized look (mesh.wgsl documents each field; all zero = none).
@@ -221,6 +236,14 @@ fn draw_buffer(device: &wgpu::Device, draws: usize) -> wgpu::Buffer {
     })
 }
 const FIRST_TRANSFORMS: usize = 1024;
+fn place_buffer(device: &wgpu::Device, count: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("mesh places"),
+        size: (count * std::mem::size_of::<Place>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
 fn transform_buffer(device: &wgpu::Device, count: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("shadow caster transforms"),
@@ -286,9 +309,13 @@ pub struct MeshRenderer {
     casters: Vec<Caster>,
     casting: usize,
     transforms: wgpu::Buffer,
-    /// The distance and index of the meshes in view, nearest first: `shown` of them per camera.
-    near_first: Vec<(f32, u32)>,
+    /// The meshes in view in the order they are drawn, `shown` of them per camera.
+    near_first: Vec<Near>,
     shown: usize,
+    /// The [`Place`] of each of `active`, then of each of `near_first`.
+    places: wgpu::Buffer,
+    /// While meshes are prepared: the first of `active` by [`look`].
+    looks: std::collections::HashMap<u64, u32>,
     /// The entities whose meshes fade close to some view ([`Self::fade`]).
     fading: Vec<(Arc<BTreeSet<String>>, Vec<String>)>,
     /// `@group(2)` of the built-in lit, outline, wireframe and capture pipelines, `@group(3)` of
@@ -860,11 +887,37 @@ struct Caster {
     geometry: usize,
     active: u32,
 }
+/// A mesh in the view of a camera. Those that follow each other with the same `alike` and
+/// `from` are one draw.
+#[derive(Clone, Copy)]
+struct Near {
+    /// The squared distance of the nearest mesh of that draw.
+    from: f32,
+    alike: u32,
+    distance: f32,
+    active: u32,
+}
+/// Meshes that look alike are one draw up to this many times as far away as the nearest of them,
+/// and always up to so many meters: farther ones would be shaded before what hides them.
+const TOGETHER: f32 = 2.0;
+/// Of the uniforms of the first part of a mesh: equal for meshes that look alike.
+fn look(geometry: usize, hidden: &axiom_animation::PartMask, uniforms: &[u8]) -> u64 {
+    let part = &uniforms[..uniforms.len().min(std::mem::size_of::<Draw>())];
+    let part = part.as_chunks::<8>().0.iter();
+    let words = part.map(|w| u64::from_ne_bytes(*w));
+    let words = words.chain(hidden.iter().copied());
+    words.fold(geometry as u64, |hash, word| {
+        (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95)
+    })
+}
 struct ActiveMesh {
     key: String,
     /// The address of its vertices: meshes that share them have the same.
     geometry: usize,
     first: usize,
+    /// The first mesh with the same uniforms, textures and geometry (itself without one). Only
+    /// their places differ.
+    alike: u32,
     material: Option<String>,
     material_slots: Option<std::sync::Arc<axiom_core::MaterialSlots>>,
     /// Primitives not drawn (`MeshFrame::hidden`).
@@ -877,6 +930,7 @@ struct ActiveMesh {
     shown: bool,
     /// World model transform of this mesh (used to transform per-primitive centers for capture sort).
     model: glam::Mat4,
+    normal: glam::Mat3,
     /// The box around its vertices in model space.
     bounds: (glam::Vec3, glam::Vec3),
     /// The bound `render.lightmap` atlases (else the black default group).
@@ -889,6 +943,12 @@ struct ActiveMesh {
 }
 
 impl ActiveMesh {
+    fn place(&self) -> Place {
+        Place {
+            model: self.model.to_cols_array_2d(),
+            normal: self.normal.to_cols_array_2d(),
+        }
+    }
     /// The same parts of the same buffers cast a shadow.
     fn casts_like(&self, other: &Self) -> bool {
         self.geometry == other.geometry
@@ -1238,6 +1298,8 @@ impl MeshRenderer {
             meshes: BTreeMap::new(),
             textures: MeshTextures::new(device, queue),
             active: vec![],
+            places: place_buffer(device, FIRST_TRANSFORMS),
+            looks: Default::default(),
             casters: vec![],
             casting: 0,
             transforms,
@@ -1378,7 +1440,8 @@ impl MeshRenderer {
         reads_lightmap: &dyn Fn(&str) -> bool,
     ) -> Result<()> {
         let weights = lightmaps.weights.as_slice();
-        let mut active = vec![];
+        self.looks.clear();
+        let mut active: Vec<ActiveMesh> = vec![];
         let mut keep = BTreeSet::new();
         let mut uniforms = vec![];
         let mut draw_index = 0;
@@ -1676,6 +1739,7 @@ impl MeshRenderer {
             let first = draw_index;
             let normal = frame.model.inverse().transpose();
             ensure!(normal.is_finite(), "singular mesh model transform");
+            let normal = glam::Mat3::from_mat4(normal);
             let face =
                 frame
                     .style
@@ -1735,8 +1799,6 @@ impl MeshRenderer {
                     | (((pbr.uv_emissive.tex_coord == 1) as u32) << 4)
                     | (u32::from(fades) << 5);
                 let draw = Draw {
-                    model: frame.model.to_cols_array_2d(),
-                    normal: normal.to_cols_array_2d(),
                     color: m.color,
                     params,
                     toon: style.toon,
@@ -1797,10 +1859,11 @@ impl MeshRenderer {
             self.lightmaps
                 .stats
                 .count(unused, &frame.id, frame.lightmap.as_ref());
-            active.push(ActiveMesh {
+            let mut mesh = ActiveMesh {
                 key,
                 geometry: Arc::as_ptr(&frame.vertices) as usize,
                 first,
+                alike: active.len() as u32,
                 material: frame.material.clone(),
                 material_slots: frame.material_slots.clone(),
                 hidden: frame.hidden,
@@ -1808,12 +1871,32 @@ impl MeshRenderer {
                 cast_shadow: frame.cast_shadow,
                 shown: frame.shown,
                 model: frame.model,
+                normal,
                 bounds: mesh.bounds,
                 lightmap: lightmap_bind,
                 pass_bounds: frame.pass_bounds,
                 in_view: frame.shown,
                 in_shadow_map: true,
-            });
+            };
+            let of = |first: usize| first * DRAW_STRIDE;
+            let own = &uniforms[of(first)..];
+            if !own.is_empty() {
+                let look = look(mesh.geometry, &mesh.hidden, own);
+                let alike = *self.looks.entry(look).or_insert(mesh.alike);
+                if let Some(other) = active.get(alike as usize) {
+                    // Whatever a part shows is in its uniforms, its textures or its lightmaps.
+                    if other.casts_like(&mesh)
+                        && other.lightmap == mesh.lightmap
+                        && uniforms[of(other.first)..].starts_with(own)
+                    {
+                        mesh.alike = alike;
+                        mesh.first = other.first;
+                        uniforms.truncate(of(first));
+                        draw_index = first;
+                    }
+                }
+            }
+            active.push(mesh);
         }
         if !uniforms.is_empty() {
             queue.write_buffer(&self.draws, 0, &uniforms);
@@ -1879,20 +1962,67 @@ impl MeshRenderer {
             }
         }
     }
-    /// Sorts the meshes for [`Self::draw`]: what is near hides what is behind it before that is
-    /// shaded. Of surfaces at exactly the same depth the one drawn first stays.
-    pub(crate) fn sort_near_first(&mut self, eyes: impl Iterator<Item = glam::Vec3>) {
+    /// Sorts the meshes for [`Self::draw`], after [`Self::cull`]: what is near hides what is
+    /// behind it before that is shaded. Those that look alike follow the nearest of them, as far
+    /// as [`TOGETHER`] goes. Of surfaces at exactly the same depth the one drawn first stays.
+    pub(crate) fn sort_near_first(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        eyes: impl Iterator<Item = glam::Vec3>,
+    ) {
         self.near_first.clear();
         self.shown = 0;
         for eye in eyes {
             let start = self.near_first.len();
             for (active, i) in self.active.iter().zip(0..).filter(|(a, _)| a.in_view) {
-                self.near_first
-                    .push((distance_squared(eye, &active.model, active.bounds), i));
+                let distance = distance_squared(eye, &active.model, active.bounds);
+                self.near_first.push(Near {
+                    from: distance,
+                    alike: active.alike,
+                    distance,
+                    active: i,
+                });
             }
             self.shown = self.near_first.len() - start;
-            self.near_first[start..]
-                .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let seen = &mut self.near_first[start..];
+            let nearer = |a: &Near, b: &Near| {
+                let nearer = a.distance.total_cmp(&b.distance);
+                nearer.then(a.active.cmp(&b.active))
+            };
+            seen.sort_unstable_by(|a, b| a.alike.cmp(&b.alike).then_with(|| nearer(a, b)));
+            for alike in seen.chunk_by_mut(|a, b| a.alike == b.alike) {
+                let mut from = alike[0].distance;
+                for near in alike {
+                    if near.distance > from.max(1.0) * TOGETHER * TOGETHER {
+                        from = near.distance;
+                    }
+                    near.from = from;
+                }
+            }
+            seen.sort_unstable_by(|a, b| {
+                let first = a.from.total_cmp(&b.from).then(a.alike.cmp(&b.alike));
+                first.then_with(|| nearer(a, b))
+            });
+        }
+        self.place(device, queue);
+    }
+    fn place(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let count = self.active.len() + self.near_first.len();
+        let size = (count * std::mem::size_of::<Place>()) as u64;
+        let Some(size) = std::num::NonZeroU64::new(size) else {
+            return;
+        };
+        if size.get() > self.places.size() {
+            self.places = place_buffer(device, count.next_power_of_two());
+        }
+        let near_first = self.near_first.iter();
+        let near_first = near_first.map(|near| &self.active[near.active as usize]);
+        if let Some(mut to) = queue.write_buffer_with(&self.places, 0, size) {
+            let to = to.as_chunks_mut::<{ std::mem::size_of::<Place>() }>().0;
+            for (to, active) in to.iter_mut().zip(self.active.iter().chain(near_first)) {
+                to.copy_from_slice(bytemuck::bytes_of(&active.place()));
+            }
         }
     }
     /// The opaque parts, nearest meshes first ([`Self::sort_near_first`]), then their outlines.
@@ -1909,8 +2039,13 @@ impl MeshRenderer {
         }
         pass.set_bind_group(0, &self.camera, &[camera * crate::render::GLOBALS_STRIDE]);
         let run = camera as usize * self.shown..(camera as usize + 1) * self.shown;
-        let near_first = self.near_first.get(run).unwrap_or_default().iter();
-        for active in near_first.map(|(_, i)| &self.active[*i as usize]) {
+        pass.set_vertex_buffer(1, self.places.slice(..));
+        let mut instances = 0..(self.active.len() + run.start) as u32;
+        let near_first = self.near_first.get(run).unwrap_or_default();
+        let together = |a: &Near, b: &Near| a.alike == b.alike && a.from == b.from;
+        for alike in near_first.chunk_by(together) {
+            instances = instances.end..instances.end + alike.len() as u32;
+            let active = &self.active[alike[0].active as usize];
             let mesh = &self.meshes[&active.key];
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -1924,9 +2059,10 @@ impl MeshRenderer {
                 {
                     continue;
                 }
-                self.draw_part(pass, active, (i, m), shaders, None, wireframe);
+                let part = (i, m, instances.clone());
+                self.draw_part(pass, active, part, shaders, None, wireframe);
                 calls += 1;
-                triangles += m.range.len() as u64 / 3;
+                triangles += m.range.len() as u64 / 3 * alike.len() as u64;
             }
         }
         if self.wireframe(wireframe).is_none() {
@@ -1944,13 +2080,13 @@ impl MeshRenderer {
         };
         pipeline.as_ref().filter(|_| on)
     }
-    /// One part of a mesh whose buffers and camera are set. `blended`: it is blended, over
-    /// the picture of [`crate::scene_behind`] if there is one.
+    /// One part of a mesh, at `instances` of the places, whose buffers and camera are set.
+    /// `blended`: it is blended, over the picture of [`crate::scene_behind`] if there is one.
     fn draw_part(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         active: &ActiveMesh,
-        (i, m): (usize, &Material),
+        (i, m, instances): (usize, &Material, std::ops::Range<u32>),
         shaders: &crate::shader_gpu::ShaderGpu,
         blended: Option<Option<&wgpu::BindGroup>>,
         wireframe: bool,
@@ -1976,7 +2112,7 @@ impl MeshRenderer {
             pass.set_bind_group(2, self.lightmap_group(active), &[]);
         }
         pass.set_bind_group(1, &m.bind, &[active.slot(i)]);
-        pass.draw_indexed(m.range.clone(), 0, 0..1);
+        pass.draw_indexed(m.range.clone(), 0, instances);
     }
     /// The blended `part` of `mesh` ([`Surface::Part`]) for a camera.
     pub(crate) fn draw_blended(
@@ -1988,17 +2124,19 @@ impl MeshRenderer {
         behind: Option<&wgpu::BindGroup>,
         wireframe: bool,
     ) -> (u32, u64) {
+        let place = mesh..mesh + 1;
         let active = &self.active[mesh as usize];
         let mesh = &self.meshes[&active.key];
         let m = &mesh.materials[part as usize];
         pass.set_bind_group(0, &self.camera, &[camera * crate::render::GLOBALS_STRIDE]);
+        pass.set_vertex_buffer(1, self.places.slice(..));
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
         let blended = Some(behind);
         self.draw_part(
             pass,
             active,
-            (part as usize, m),
+            (part as usize, m, place),
             shaders,
             blended,
             wireframe,
@@ -2026,7 +2164,7 @@ impl MeshRenderer {
     ) -> (u32, u64) {
         let (mut calls, mut triangles) = (0, 0);
         let mut bound = false;
-        for active in self.active.iter().filter(|a| a.in_view) {
+        for (active, place) in self.active.iter().zip(0..).filter(|(a, _)| a.in_view) {
             let Some(style) = &active.outline else {
                 continue;
             };
@@ -2055,7 +2193,7 @@ impl MeshRenderer {
                     continue;
                 }
                 pass.set_bind_group(1, &m.bind, &[active.slot(i)]);
-                pass.draw_indexed(m.range.clone(), 0, 0..1);
+                pass.draw_indexed(m.range.clone(), 0, place..place + 1);
                 calls += 1;
                 triangles += m.range.len() as u64 / 3;
             }
@@ -2168,6 +2306,7 @@ impl MeshRenderer {
         );
         let mat_id = active.material_for(m, prim_idx);
         let surface_meta = mat_id.and_then(|id| shaders.materials.get(id));
+        pass.set_vertex_buffer(1, self.places.slice(..));
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
         let double_sided = surface_meta
@@ -2184,7 +2323,8 @@ impl MeshRenderer {
             pass.set_bind_group(2, self.lightmap_group(active), &[]);
         }
         pass.set_bind_group(1, &m.bind, &[active.slot(prim_idx)]);
-        pass.draw_indexed(m.range.clone(), 0, 0..1);
+        let place = active_idx as u32;
+        pass.draw_indexed(m.range.clone(), 0, place..place + 1);
         (1, m.range.len() as u64 / 3)
     }
 
@@ -2207,7 +2347,8 @@ impl MeshRenderer {
             &self.camera,
             &[camera_slot * crate::render::GLOBALS_STRIDE],
         );
-        for active in self.active.iter().filter(|a| a.shown) {
+        pass.set_vertex_buffer(1, self.places.slice(..));
+        for (active, place) in self.active.iter().zip(0..).filter(|(a, _)| a.shown) {
             let mesh = &self.meshes[&active.key];
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -2233,7 +2374,7 @@ impl MeshRenderer {
                     pass.set_bind_group(2, self.lightmap_group(active), &[]);
                 }
                 pass.set_bind_group(1, &m.bind, &[active.slot(i)]);
-                pass.draw_indexed(m.range.clone(), 0, 0..1);
+                pass.draw_indexed(m.range.clone(), 0, place..place + 1);
                 calls += 1;
                 triangles += m.range.len() as u64 / 3;
             }
@@ -2601,11 +2742,25 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn renderer(device: &wgpu::Device, queue: &wgpu::Queue) -> MeshRenderer {
-        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+        renderer_seen_from(device, queue, &[bytemuck::Zeroable::zeroed()])
+    }
+    fn renderer_seen_from(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cameras: &[crate::render::Globals],
+    ) -> MeshRenderer {
+        let mut contents = vec![0; cameras.len() * crate::render::GLOBALS_STRIDE as usize];
+        for (to, camera) in contents
+            .chunks_mut(crate::render::GLOBALS_STRIDE as usize)
+            .zip(cameras)
+        {
+            let camera = bytemuck::bytes_of(camera);
+            to[..camera.len()].copy_from_slice(camera);
+        }
+        let globals = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
-            size: crate::render::GLOBALS_SIZE,
+            contents: &contents,
             usage: wgpu::BufferUsages::UNIFORM,
-            mapped_at_creation: false,
         });
         let shadow = wgpu::TextureDescriptor {
             label: None,
@@ -3009,9 +3164,9 @@ pub(crate) mod tests {
         // What is only there for its shadow is in no picture.
         let shown: Vec<_> = meshes.active.iter().map(|a| a.in_view).collect();
         assert_eq!(shown, [true, true, true, false, true]);
-        meshes.sort_near_first([glam::Vec3::ZERO; 2].into_iter());
+        meshes.sort_near_first(&device, &queue, [glam::Vec3::ZERO; 2].into_iter());
         assert_eq!((meshes.shown, meshes.near_first.len()), (4, 8));
-        assert!(meshes.near_first.iter().all(|&(_, i)| i != 3));
+        assert!(meshes.near_first.iter().all(|near| near.active != 3));
         for active in &mut meshes.active {
             active.pass_bounds = Some((glam::Vec3::splat(-1.0), glam::Vec3::splat(1.0)));
         }
@@ -3084,6 +3239,375 @@ pub(crate) mod tests {
         meshes.active[3].material = None;
         meshes.active[4].hidden = [1, 0, 0, 0];
         assert_eq!(draw(&mut meshes, false), (1, 2 * ball));
+        device.poll(wgpu::Maintain::Wait);
+    }
+
+    const SIDE: u32 = 64;
+    /// How [`picture`] draws.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum How {
+        Camera(u32),
+        Capture,
+    }
+    const EYES: [glam::Vec3; 2] = [glam::Vec3::ZERO, glam::Vec3::new(9.0, 1.0, -5.0)];
+    fn cameras() -> [crate::render::Globals; 2] {
+        let targets = [glam::Vec3::NEG_Z, glam::Vec3::new(0.0, 0.0, -5.0)];
+        [0, 1].map(|i| {
+            let from = glam::Mat4::look_at_rh(EYES[i], targets[i], glam::Vec3::Y);
+            let view = glam::Mat4::perspective_rh(1.5, 1.0, 0.1, 100.0) * from;
+            let mut globals: crate::render::Globals = bytemuck::Zeroable::zeroed();
+            globals.view_proj = view.to_cols_array_2d();
+            globals.inv_view_proj = view.inverse().to_cols_array_2d();
+            globals.eye_time = EYES[i].extend(0.0).to_array();
+            globals.sky_viewport = [0.0, 0.0, SIDE as f32, SIDE as f32];
+            globals.view_params = [0.1, 100.0, 0.0, 0.0];
+            globals.ambient = [
+                [0.9, 0.2, 0.1, 0.0],
+                [0.1, 0.6, 0.2, 1.0],
+                [0.1, 0.1, 0.8, 0.0],
+            ];
+            globals
+        })
+    }
+    /// The opaque parts of each of `groups` after the other, then the blended ones likewise: the
+    /// pixels, and the draws and triangles.
+    fn picture(
+        (device, queue): &(wgpu::Device, wgpu::Queue),
+        groups: &[Vec<MeshFrame>],
+        how: How,
+    ) -> (Vec<u8>, (u32, u64)) {
+        let mut meshes = renderer_seen_from(device, queue, &cameras());
+        let mut format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        if how == How::Capture {
+            format = crate::hdr::HDR_FORMAT;
+            let (layout, shader, _) = meshes.hdr_inputs(false);
+            meshes.install_hdr(color_pipelines(device, &layout, &shader, format), None);
+        }
+        let shaders = crate::shader_gpu::ShaderGpu::new(
+            device,
+            queue,
+            format,
+            &meshes.camera_layout,
+            meshes.layouts(),
+        );
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: SIDE,
+                height: SIDE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let depth = crate::render::depth_view(device, SIDE, SIDE, "test depth", false);
+        let mut drawn = (0, 0);
+        let mut first = true;
+        for blend in [false, true] {
+            for frames in groups {
+                let mut no_atlas = |_: &str| unreachable!("no lightmap");
+                meshes
+                    .prepare(
+                        device,
+                        queue,
+                        frames,
+                        &Default::default(),
+                        true,
+                        &BTreeMap::new(),
+                        &mut no_atlas,
+                        &|_| false,
+                    )
+                    .unwrap();
+                meshes.sort_near_first(device, queue, EYES.into_iter());
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let load = if first {
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                } else {
+                    wgpu::LoadOp::Load
+                };
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: if first {
+                                wgpu::LoadOp::Clear(1.0)
+                            } else {
+                                wgpu::LoadOp::Load
+                            },
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                first = false;
+                let mut count = |(calls, triangles)| {
+                    drawn.0 += calls;
+                    drawn.1 += triangles;
+                };
+                let glass = |f: &MeshFrame| f.asset.materials[0].alpha == AlphaMode::Blend;
+                let glass = (0..).zip(frames).filter(|(_, f)| glass(f));
+                match (blend, how) {
+                    (false, How::Camera(camera)) => {
+                        count(meshes.draw(&mut pass, camera, &shaders, false));
+                    }
+                    (false, How::Capture) => {
+                        count(meshes.draw_hdr_capture_opaque(&mut pass, 0, &shaders));
+                    }
+                    (true, How::Camera(camera)) => {
+                        for (i, _) in glass {
+                            let part = (i, 0);
+                            count(
+                                meshes.draw_blended(&mut pass, camera, &shaders, part, None, false),
+                            );
+                        }
+                    }
+                    (true, How::Capture) => {
+                        for (i, _) in glass {
+                            count(meshes.draw_hdr_capture_primitive(
+                                &mut pass, 0, &shaders, i as usize, 0, true,
+                            ));
+                        }
+                    }
+                }
+                drop(pass);
+                queue.submit([encoder.finish()]);
+            }
+        }
+        let row = SIDE * format.block_copy_size(None).unwrap();
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(SIDE * row),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &read,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            target.size(),
+        );
+        queue.submit([encoder.finish()]);
+        read.slice(..)
+            .map_async(wgpu::MapMode::Read, |mapped| mapped.unwrap());
+        device.poll(wgpu::Maintain::Wait);
+        let pixels = read.slice(..).get_mapped_range().to_vec();
+        (pixels, drawn)
+    }
+
+    /// Meshes that look alike are one draw, and the picture is that of each drawn alone.
+    #[test]
+    fn meshes_drawn_together_look_as_if_drawn_alone() {
+        let Some(device) = crate::mesh_textures::tests::device() else {
+            return;
+        };
+        let ball = ball();
+        let mesh = |place: [f32; 3], turn: f32, scale: [f32; 3]| {
+            let mut frame = ball.render_frame().meshes.remove(0);
+            frame.static_geometry = true;
+            let turn = glam::Quat::from_axis_angle(glam::Vec3::new(0.6, 0.0, 0.8), turn);
+            frame.model =
+                glam::Mat4::from_scale_rotation_translation(scale.into(), turn, place.into());
+            frame
+        };
+        let glass = |place| {
+            let mut frame = mesh(place, 0.0, [1.5; 3]);
+            let mut asset = axiom_animation::Asset::clone(&frame.asset);
+            asset.key = "glass".into();
+            asset.materials[0].alpha = AlphaMode::Blend;
+            asset.materials[0].color = [0.2, 0.9, 0.4, 0.5];
+            frame.asset = Arc::new(asset);
+            frame
+        };
+        let outlined = |place| {
+            let mut frame = mesh(place, 0.4, [1.0, 1.4, 1.0]);
+            let look = crate::mesh_style::PrimitiveStyle {
+                outline: 0.1,
+                colors: [0, 0, 0, 0xff00_80ff],
+                ..Default::default()
+            };
+            frame.style = Some(Arc::new(crate::mesh_style::MeshStyle {
+                primitives: vec![look],
+                face: None,
+                decal: None,
+                decal_bone: None,
+            }));
+            frame
+        };
+        let shiny = || {
+            let mut frame = mesh([1.6, -1.0, -3.0], 0.3, [1.0; 3]);
+            frame.surface = Some(axiom_core::RenderSurface {
+                metallic: 0.9,
+                smoothness: 0.1,
+            });
+            frame
+        };
+        // From the first camera the third is behind the second, and the fourth far away.
+        let frames = || {
+            vec![
+                mesh([-1.5, 0.0, -4.0], 0.7, [1.0, 2.0, 0.5]),
+                mesh([0.0, 1.0, -3.0], 1.9, [2.0, 0.6, 1.0]),
+                shiny(),
+                mesh([0.4, 1.0, -4.5], 0.0, [1.6; 3]),
+                mesh([1.0, 1.0, -30.0], 0.2, [9.0; 3]),
+                outlined([-1.4, 1.8, -4.0]),
+                outlined([-1.2, -1.8, -4.4]),
+                glass([0.2, 0.2, -2.5]),
+                glass([-0.8, 0.1, -2.0]),
+            ]
+        };
+        let triangles = frames()[0].asset.indices.len() as u64 / 3;
+        for (how, calls) in [
+            // The near ones, the far one, the shiny one, the outlined ones and two outlines.
+            (How::Camera(0), 4 + 2 + 2),
+            (How::Camera(1), 4 + 2 + 2),
+            // Each for itself, without outlines.
+            (How::Capture, 7 + 2),
+        ] {
+            let together = picture(&device, &[frames()], how);
+            let single: Vec<_> = frames().into_iter().map(|f| vec![f]).collect();
+            let single = picture(&device, &single, how);
+            let outlines = if how == How::Capture { 0 } else { 2 };
+            assert_eq!(together.1, (calls, (9 + outlines) * triangles), "{how:?}");
+            assert_eq!(single.1, (9 + outlines as u32, together.1 .1), "{how:?}");
+            let differs = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+            assert_eq!(differs(&together.0, &single.0), 0, "{how:?}");
+            // Each of them is in the picture.
+            for left_out in 0..9 {
+                let mut frames = frames();
+                frames.remove(left_out);
+                let without = picture(&device, &[frames], how);
+                let seen = differs(&together.0, &without.0);
+                assert!(seen > 40, "{how:?} {left_out}: {seen}");
+            }
+        }
+    }
+
+    /// Only what differs in nothing but its place is drawn together.
+    #[test]
+    fn meshes_that_look_different_are_drawn_alone() {
+        let Some((device, queue)) = crate::mesh_textures::tests::device() else {
+            return;
+        };
+        let mut meshes = renderer(&device, &queue);
+        let ball = ball();
+        let mut asset = axiom_animation::Asset::clone(&ball.render_frame().meshes.remove(0).asset);
+        asset.materials[0].pbr.has_uv1 = true;
+        // A second part, so that one can be hidden.
+        asset.materials.push(asset.materials[0].clone());
+        let asset = Arc::new(asset);
+        let frame = |change: &dyn Fn(&mut MeshFrame)| {
+            let mut frame = ball.render_frame().meshes.remove(0);
+            frame.static_geometry = true;
+            frame.asset = asset.clone();
+            change(&mut frame);
+            frame
+        };
+        let baked = |name: &str, x: f32| {
+            let mut lightmap = Arc::unwrap_or_clone(lightmap(&[name]));
+            lightmap.layers[0].scale_offset[2] = x;
+            Some(Arc::new(lightmap))
+        };
+        let moved = |f: &mut MeshFrame| f.model = glam::Mat4::from_translation(glam::Vec3::X);
+        let frames = [
+            frame(&|_| {}),
+            frame(&moved),
+            frame(&|f| f.material = Some("other".into())),
+            frame(&|f| f.hidden = [1, 0, 0, 0]),
+            frame(&|f| f.hidden = [2, 0, 0, 0]),
+            frame(&|f| f.surface = Some(Default::default())),
+            frame(&|f| f.lightmap = baked("alike_a", 0.0)),
+            frame(&|f| f.lightmap = baked("alike_b", 0.0)),
+            frame(&|f| f.lightmap = baked("alike_a", 0.5)),
+            frame(&|f| {
+                moved(f);
+                f.lightmap = baked("alike_a", 0.0);
+            }),
+            frame(&|f| f.static_geometry = false),
+            frame(&|f| f.hidden = [3, 0, 0, 0]),
+            frame(&|f| f.hidden = [3, 0, 0, 0]),
+            frame(&moved),
+        ];
+        let image = |bytes_hash| {
+            Arc::new(crate::ibl::EquirectImage {
+                width: 1,
+                height: 1,
+                rgba16f: vec![0; 4],
+                file_sig: 0,
+                bytes_hash,
+            })
+        };
+        let images = [image(1), image(2)];
+        let mut load = |path: &str| {
+            crate::ibl::AtlasLoad::Ready(images[usize::from(path.contains("alike_b"))].clone())
+        };
+        meshes
+            .prepare(
+                &device,
+                &queue,
+                &frames,
+                &Default::default(),
+                true,
+                &BTreeMap::new(),
+                &mut load,
+                &|_| false,
+            )
+            .unwrap();
+        let alike: Vec<_> = meshes.active.iter().map(|a| a.alike).collect();
+        assert_eq!(alike, [0, 0, 2, 3, 4, 5, 6, 7, 8, 6, 10, 11, 12, 0]);
+        // Those that are drawn together share their uniforms.
+        let slots: Vec<_> = meshes.active.iter().map(|a| a.first).collect();
+        assert_eq!(slots, [0, 0, 2, 4, 5, 6, 8, 10, 12, 8, 14, 16, 16, 0]);
+
+        // Together only as far as twice the distance of the nearest, or 2 m.
+        let mut runs = |distances: &[f32]| {
+            let frames: Vec<_> = distances.iter().map(|_| frame(&|_| {})).collect();
+            let (none, images) = (Default::default(), BTreeMap::new());
+            meshes
+                .prepare(
+                    &device,
+                    &queue,
+                    &frames,
+                    &none,
+                    true,
+                    &images,
+                    &mut load,
+                    &|_| false,
+                )
+                .unwrap();
+            for (active, x) in meshes.active.iter_mut().zip(distances) {
+                active.model = glam::Mat4::from_translation(glam::Vec3::X * *x);
+                active.bounds = Default::default();
+            }
+            meshes.sort_near_first(&device, &queue, [glam::Vec3::ZERO].into_iter());
+            let runs = (meshes.near_first).chunk_by(|a, b| a.alike == b.alike && a.from == b.from);
+            runs.map(|run| run.iter().map(|near| near.active).collect())
+                .collect::<Vec<Vec<u32>>>()
+        };
+        assert_eq!(runs(&[9.0, 5.0, 10.1, 10.0]), [vec![1, 0, 3], vec![2]]);
+        assert_eq!(runs(&[0.1, 2.0, 2.1, 0.0]), [vec![3, 0, 1], vec![2]]);
         device.poll(wgpu::Maintain::Wait);
     }
 

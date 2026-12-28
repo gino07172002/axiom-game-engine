@@ -688,7 +688,7 @@ impl Compiler {
             label: Some(id),
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
-        let triangle = [crate::mesh_render::mesh_vertex_layout()];
+        let triangle = crate::mesh_render::mesh_vertex_layouts();
         let cube = crate::render::cube_vertex_layouts();
         let buffers = if mesh {
             triangle.as_slice()
