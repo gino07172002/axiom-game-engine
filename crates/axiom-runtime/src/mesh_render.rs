@@ -2915,6 +2915,10 @@ pub(crate) mod tests {
                     &|_| false,
                 )
                 .unwrap();
+            // Each has its place, once for itself and once for the camera.
+            meshes.sort_near_first(&device, &queue, [glam::Vec3::ZERO].into_iter());
+            let places = 2 * count * std::mem::size_of::<Place>();
+            assert!(meshes.places.size() >= places as u64);
             let mesh = meshes.meshes.values().next().unwrap();
             let geometry = (mesh.vertices.clone(), mesh.indices.clone(), mesh.bounds);
             let bounds = mesh.materials[0].bounds;
@@ -3494,6 +3498,29 @@ pub(crate) mod tests {
             assert_eq!(single.1, (9 + outlines as u32, together.1 .1), "{how:?}");
             let differs = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(a, b)| a != b).count();
             assert_eq!(differs(&together.0, &single.0), 0, "{how:?}");
+            // So does a mesh at the origin whose vertices are where the transform puts them.
+            let mut there = frames();
+            for frame in &mut there {
+                let normal = frame.model.inverse().transpose();
+                let place = |v: &axiom_animation::SkinnedVertex| axiom_animation::SkinnedVertex {
+                    position: frame.model.transform_point3(v.position),
+                    normal: normal.transform_vector3(v.normal),
+                    ..*v
+                };
+                frame.vertices = Arc::new(frame.vertices.iter().map(place).collect());
+                frame.static_geometry = false;
+                frame.model = glam::Mat4::IDENTITY;
+            }
+            // Each has vertices of its own.
+            for (i, frame) in there.iter_mut().enumerate() {
+                frame.id = format!("there{i}");
+            }
+            if how != How::Capture {
+                let there = picture(&device, &[there], how);
+                let far = |(a, b): &(&u8, &u8)| a.abs_diff(**b) > 3;
+                let far = together.0.iter().zip(&there.0).filter(far).count();
+                assert!(far < 40, "{how:?}: {far}");
+            }
             // Each of them is in the picture.
             for left_out in 0..9 {
                 let mut frames = frames();

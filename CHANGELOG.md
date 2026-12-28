@@ -84,6 +84,8 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 修正:`snapshot --width --height` 在系統縮放大於 100% 時可能拍出別的大小。現在就是指定的大小,系統給不了時會失敗並說明。
 - **新增**:`gpu_timing` 的 `clock`:量測期間 GPU 的時脈範圍、降頻原因,以及是否穩定(NVIDIA)。
 - 修正:型別化 schema 把某些巢狀欄位(例如 `camera.follow` 的 `collision`)寫成字串或整數,現在是物件。
+- 效能:主畫面裡,只有位置不同的模型(同一個模型、材質、光照貼圖位置與外觀)一次畫完,最遠到其中最近一個的兩倍距離。`observe` 的 `draw.calls` 因此變少,`triangles` 不變。兩個面剛好同深度時,勝出的可能和以前不同。量測見 `docs/perf-baseline.zh-TW.md`。
+- **破壞性**(只影響直接用 `lighting::MESH_WGSL` 或 `MESH_SURFACE_WGSL` 建管線的程式):`Draw` 少了 `model` 與 `normal`,`vertex_main` 與 `vs_outline` 改從第二個頂點緩衝讀每個實例的位置(`AxiomPlace`,location 5–11)。材質的 WGSL 掛點不受影響。
 
 ## 未發行(引擎／玩法解耦 M6)
 
