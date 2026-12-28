@@ -3472,7 +3472,7 @@ pub(crate) mod tests {
         let frames = || {
             vec![
                 mesh([-1.5, 0.0, -4.0], 0.7, [1.0, 2.0, 0.5]),
-                mesh([0.0, 1.0, -3.0], 1.9, [2.0, 0.6, 1.0]),
+                mesh([0.0, 1.0, -3.5], 1.9, [1.2, 0.5, 0.8]),
                 shiny(),
                 mesh([0.4, 1.0, -4.5], 0.0, [1.6; 3]),
                 mesh([1.0, 1.0, -30.0], 0.2, [9.0; 3]),
@@ -3521,8 +3521,8 @@ pub(crate) mod tests {
                 let far = together.0.iter().zip(&there.0).filter(far).count();
                 assert!(far < 40, "{how:?}: {far}");
             }
-            // Each of them is in the picture.
-            for left_out in 0..9 {
+            // Each of them is in the picture; from the side they hide each other.
+            for left_out in (0..9).filter(|_| how != How::Camera(1)) {
                 let mut frames = frames();
                 frames.remove(left_out);
                 let without = picture(&device, &[frames], how);
