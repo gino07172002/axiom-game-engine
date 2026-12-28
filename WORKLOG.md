@@ -1,16 +1,29 @@
 # WORKLOG
 
-## 2026-12-27 — Claude (Opus 5.6) — Written, not run yet: probes and shaders, character batch, camera + controller, several floors (branches stacked, nothing pushed)
+## 2026-12-29 — Claude (Opus 5.6) — Six batches: probes and shaders, characters, camera and controller, several floors, texture memory, small gaps (branch `small-gaps`, pushed to `main`)
 
-**State:** four batches on top of each other, each clean under clippy and reviewed by me; **no test of any of them has run**. The order agreed on is review first, then one build for tests, red tests and mutants.
-- `probes-shaders` (`53f2599`): E-11, E-48. Codex rounds 1 to 4 answered, round 5 waits for the quota.
-- `character-batch` (`8530ec9`): G-UI-01, G-ANIM-01/03/04, E-36, E-51. Not reviewed by Codex.
-- `camera-character` (`02a38ce`): `character.controller`, camera blockers that move, near fade. Not reviewed by Codex.
-- `multi-floor` (`c0d67c2`): `nav.agent` on the floors and ramps of `nav.walkable_surfaces`, `nav.link`, `nav.open`. Not reviewed by Codex.
+**NOT REVIEWED BY CODEX.** The user asked on 2026-12-27 to skip Codex for now; I reviewed each batch myself until a pass was clean. Codex saw only the first batch (four rounds, no release). To review later: `7e957a4..c493ed4`.
 
-**To do at the build:** lamps in release (`perf_bench --generated-lamps 128/256/512`; lower the limit if `light_pack` is above 0.5 ms at 512); the GPU test that compares `GLOBALS_SIZE` with WGSL; the near fade as a picture; `perf_bench --generated-nav` before and after, because the search now has layers and links in its inner loop.
+**Done:**
+- E-11: 256 reflection probes, the nearest eight in use, one baked alone. E-48: custom surfaces read the environment, lightmaps and the picture behind them; `render.material_values`.
+- G-UI-01, E-36, G-ANIM-01/03/04, E-51: pictures in plugin HUDs, `before_frame`, things that hang on bones, IK weights that take time, hair that meets other characters, 512 lamps.
+- `character.controller`; camera blockers that move; near fade.
+- `nav.agent` over several floors, `nav.link`, `nav.open`.
+- E-08: mesh textures compressed in the background (BC7, BC5) with a disk cache; lightmaps take half, budget 16M texels.
+- E-20 aim, E-21 1024 targets, E-40 `--no-chrome`, E-41 exact snapshot size, E-42 GPU clock, E-49 `cast_shadow: "only"`. E-50 needed no code: leaves 80 m away are still there in a picture.
 
-**Learned:** I overwrote an existing test file (`tests/character.rs`) with a new one of the same name and saw it only in the diff statistics: check that a "new" file is new. The first plan for several floors missed `nav.walkable_surfaces`, which was already there: search `discovery.rs` before inventing a resource.
+**Verification (debug):** full gate on `c493ed4`: 1878 passed / 0 failed / 9 ignored in 111 programs, doc tests, fmt, clippy, the external fixture and B1-B3 exit 0. 118 mutants: 117 caught, 1 equivalent (an early exit in the corner cast). The first gate found six real engine errors, all fixed. `scripts/m1-smoke-test.ps1 -SkipM0` passed (`artifacts/m1-20261229-054745-624`).
+
+**Measured** (release without LTO, MX150; `docs/perf-baseline.zh-TW.md`): mesh textures of the large school scene 299 to 75 MB; choosing among 512 lamps 0.045 ms; navigation of 256 agents 0.71 to 0.78 ms a step, **slower by a tenth**; interaction 0.095 to 0.088 ms. Five views against `d3c6160`: same draws and triangles, 42-96 single pixels of 1.7 million differ by more than 16/255. Pictures looked at: water, two cameras, HDR, near fade, stand-in shadows, snapshot size.
+
+**Not verified:** a live window (real mouse, keyboard); the time of single frames while textures are swapped; GPU times (the card was throttled by heat); the long smokes since `37f52c4`; interaction with 1024 targets after the fix.
+
+**Learned:**
+- The release measurements found what neither the review nor 118 mutants did: interaction had become 2.8 times slower. Measure before and after whenever a hot loop is touched.
+- My first round of measurements ran beside another job of mine, because `ps` in Git Bash does not show arguments and the wait ended at once. Check that the machine is free (`tasklist`) and print it with the numbers.
+- A test picture was wrong because my script took the wrong code block out of a document: look at the picture, not only at the exit code.
+
+**Next:** E-06 for the main pass (measure first), then E-35, E-32, E-33, E-14, E-23.
 
 ## 2026-12-27 — Claude (Opus 5.6) — Light cells, shadow casters drawn together, player settings from plugins (E-03, E-06 shadow half, E-47; branch `pixel-cost`, pushed to `main`)
 
