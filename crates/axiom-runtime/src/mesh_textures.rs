@@ -647,12 +647,9 @@ pub(crate) mod tests {
             })
             .collect();
         let mut modes = std::collections::BTreeSet::new();
-        for (usage, format, step) in [
-            (Use::Linear, axiom_texture::Format::Bc7, 0.5 / 255.0),
-            // Rounded to 8 bits here, and GPUs weigh the ends of BC5 with few bits: a GeForce
-            // MX150 is off by up to 0.6 % of the block's range. A wrong step would be off by a
-            // seventh of it.
-            (Use::Normal, axiom_texture::Format::Bc5, 2.5 / 255.0),
+        for (usage, format) in [
+            (Use::Linear, axiom_texture::Format::Bc7),
+            (Use::Normal, axiom_texture::Format::Bc5),
         ] {
             let mut blocks = vec![];
             // Some of these are refused as pictures; the blocks are fine.
@@ -694,8 +691,20 @@ pub(crate) mod tests {
                 for (k, meant) in axiom_texture::decode(*block, format).iter().enumerate() {
                     let at = (i / 16 * 4 + k / 4) * 64 + i % 16 * 4 + k % 4;
                     for c in 0..4 {
-                        let off = shown[at][c] - f32::from(meant[c]) / 255.0;
-                        assert!(off.abs() < step, "{usage:?} {i} {k} {c}: {off}");
+                        let off = shown[at][c] * 255.0 - f32::from(meant[c]);
+                        // Rounded to 8 bits here, and GPUs weigh the ends of BC5 with few bits:
+                        // a GeForce MX150 is off by up to 1.12 % of the range between them
+                        // (measured over 10240 pairs). A wrong step would be off by a seventh.
+                        let range = match (format, c) {
+                            (axiom_texture::Format::Bc5, 0 | 1) => {
+                                f32::from(block[c * 8].abs_diff(block[c * 8 + 1]))
+                            }
+                            _ => 0.0,
+                        };
+                        assert!(
+                            off.abs() < 0.51 + 0.012 * range,
+                            "{usage:?} {i} {k} {c}: {off} of {range}"
+                        );
                     }
                 }
             }
