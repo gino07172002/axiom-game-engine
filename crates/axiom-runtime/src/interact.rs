@@ -611,6 +611,16 @@ impl InteractSystem {
         Ok(())
     }
 
+    /// How far away target `t` can be used: farther while it is focused.
+    fn reach(&self, t: usize, focused: bool) -> f32 {
+        let target = &self.targets[t];
+        if focused {
+            target.range + target.margin
+        } else {
+            target.range
+        }
+    }
+
     /// Eligibility of target `t` for the interactor at `pose`, ignoring the filter and the
     /// interactor's own state. `focused` widens the range by the exit margin.
     fn check(
@@ -623,15 +633,10 @@ impl InteractSystem {
     ) -> Result<Candidate, Reason> {
         self.ready(state, t)?;
         let target = &self.targets[t];
-        let reach = if focused {
-            target.range + target.margin
-        } else {
-            target.range
-        };
         // Compares the length itself (not squared) so the boundary matches FSM near/far
         // conditions bit for bit.
         let mut distance = (at - pose.at).length();
-        if distance > reach {
+        if distance > self.reach(t, focused) {
             return Err(Reason::OutOfRange(distance));
         }
         let flat = Vec2::new(at.x - pose.at.x, at.z - pose.at.z);
@@ -691,11 +696,13 @@ impl InteractSystem {
                     continue;
                 }
                 let u = self.union_index[s] as usize;
-                let pose = self.poses[u];
-                if !pose.usable {
+                let pose = &self.poses[u];
+                let focused = self.focus[u] == Some(t as u16);
+                // Nearly every pair ends here; `check` for all of them took three times as long.
+                if !pose.usable || (at - pose.at).length() > self.reach(t, focused) {
                     continue;
                 }
-                let focused = self.focus[u] == Some(t as u16);
+                let pose = *pose;
                 if let Ok(c) = self.check(state, t, pose, at, focused) {
                     if self.best[u].is_none_or(|b| c.beats(&b)) && self.seen(state, u, &c).is_ok() {
                         self.best[u] = Some(c);
