@@ -617,6 +617,90 @@ fn clip_fields(light: &crate::presentation::SceneLight) -> [[f32; 4]; 2] {
     [middle.extend(specular).to_array(), [x, y, z, 1.0]]
 }
 
+impl GpuLocalLight {
+    /// A point, spot or area light without a shadow map.
+    pub fn of(s: &crate::presentation::SceneLight) -> Self {
+        let l = &s.light;
+        let (kind, params) = match l.kind {
+            LightKind::Spot => {
+                let cone = l.spot.expect("validated spot");
+                let outer = (cone.outer_degrees.to_radians() * 0.5).cos();
+                // smoothstep needs inner > outer; equal angles become a hard edge.
+                let inner = (cone.inner_degrees.to_radians() * 0.5)
+                    .cos()
+                    .max(outer + 1e-4);
+                (KIND_SPOT, [inner, outer, 0.0, 0.0])
+            }
+            LightKind::Area => {
+                let area = l.area.expect("validated area");
+                let kind = match area.shape {
+                    AreaShape::Rect => KIND_RECT,
+                    AreaShape::Disk => KIND_DISK,
+                };
+                (kind, [0.0, 0.0, area.size[0] * 0.5, area.size[1] * 0.5])
+            }
+            _ => (KIND_POINT, [0.0; 4]),
+        };
+        let [clip_middle, clip_half] = clip_fields(s);
+        let [r, g, b] = l.color;
+        Self {
+            position_range: s.position.extend(l.range.unwrap_or(1.0)).to_array(),
+            color_intensity: [r, g, b, l.intensity],
+            direction_kind: s.direction.extend(kind).to_array(),
+            params,
+            axis: s.right.extend(l.source_radius.unwrap_or(0.0)).to_array(),
+            clip_middle,
+            clip_half,
+        }
+    }
+
+    /// Where the light comes from at `p`, from there, and how much of it a surface with the unit
+    /// normal `n` gets, without shadows: `local_light_sample` and `axiom_light_clipped` of
+    /// lighting.wgsl.
+    pub fn sample(&self, p: Vec3, n: Vec3) -> (Vec3, f32) {
+        let xyz = |v: [f32; 4]| Vec3::new(v[0], v[1], v[2]);
+        let (mut at, axis, right) = (
+            xyz(self.position_range),
+            xyz(self.direction_kind),
+            xyz(self.axis),
+        );
+        let kind = self.direction_kind[3];
+        let [inner, outer, half_x, half_y] = self.params;
+        let up = right.cross(axis);
+        let local = p - at;
+        if kind == KIND_RECT {
+            at += right * local.dot(right).clamp(-half_x, half_x)
+                + up * local.dot(up).clamp(-half_y, half_y);
+        } else if kind == KIND_DISK {
+            let planar = local - axis * local.dot(axis);
+            at += planar * (half_x / planar.length().max(1e-5)).min(1.0);
+        }
+        let toward = at - p;
+        if self.clip_half[3] > 0.5 {
+            let d = p - xyz(self.clip_middle);
+            let from = Vec3::new(d.dot(right), d.dot(up), d.dot(axis));
+            if from.abs().cmpgt(xyz(self.clip_half)).any() {
+                return (toward, 0.0);
+            }
+        }
+        let distance = toward.length();
+        let falloff = (1.0 - distance / self.position_range[3]).max(0.0).powi(2);
+        let l = (toward + Vec3::splat(1e-5)).normalize_or_zero();
+        let mut wrap = (self.axis[3] / distance.max(1e-4)).clamp(0.0, 1.0);
+        let mut cone = 1.0;
+        if kind == KIND_SPOT {
+            let t = ((-l).dot(axis) - outer) / (inner - outer);
+            let t = t.clamp(0.0, 1.0);
+            cone = t * t * (3.0 - 2.0 * t);
+        } else if kind != KIND_POINT {
+            wrap = 0.0;
+            cone = (-l).dot(axis).max(0.0);
+        }
+        let ndl = ((n.dot(l) + wrap) / (1.0 + wrap)).max(0.0);
+        (toward, falloff * ndl * cone)
+    }
+}
+
 pub fn pack(frame: &RenderFrame) -> PackedLighting {
     pack_with_texels(frame, SUN_SHADOW_TEXELS)
 }
@@ -700,31 +784,11 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
         if l.kind == LightKind::Directional {
             continue;
         }
-        let (kind, mut params) = match l.kind {
-            LightKind::Spot => {
-                let cone = l.spot.expect("validated spot");
-                let outer = (cone.outer_degrees.to_radians() * 0.5).cos();
-                // smoothstep needs inner > outer; equal angles become a hard edge.
-                let inner = (cone.inner_degrees.to_radians() * 0.5)
-                    .cos()
-                    .max(outer + 1e-4);
-                (KIND_SPOT, [inner, outer, 0.0, 0.0])
-            }
-            LightKind::Area => {
-                let area = l.area.expect("validated area");
-                let kind = match area.shape {
-                    AreaShape::Rect => KIND_RECT,
-                    AreaShape::Disk => KIND_DISK,
-                };
-                (kind, [0.0, 0.0, area.size[0] * 0.5, area.size[1] * 0.5])
-            }
-            _ => (KIND_POINT, [0.0; 4]),
-        };
+        let mut gpu = GpuLocalLight::of(s);
         let mut casts_shadow = false;
         // Spot / point casters: params.zw = (1 + first shadow face, texel size per meter).
-        if let Some([face, texel]) = local_shadows.params(i) {
-            params[2] = face;
-            params[3] = texel;
+        if let Some(face_texel) = local_shadows.params(i) {
+            gpu.params[2..].copy_from_slice(&face_texel);
             casts_shadow = true;
         }
         let range = l.range.unwrap_or(1.0);
@@ -752,21 +816,6 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
                 continue;
             }
         }
-        let [clip_middle, clip_half] = clip_fields(s);
-        let gpu = GpuLocalLight {
-            position_range: [s.position.x, s.position.y, s.position.z, range],
-            color_intensity: [l.color[0], l.color[1], l.color[2], l.intensity],
-            direction_kind: [s.direction.x, s.direction.y, s.direction.z, kind],
-            params,
-            axis: [
-                s.right.x,
-                s.right.y,
-                s.right.z,
-                l.source_radius.unwrap_or(0.0),
-            ],
-            clip_middle,
-            clip_half,
-        };
         candidates.push(Candidate {
             gpu,
             order,
@@ -925,51 +974,18 @@ pub fn pack_local_lights_for_point(
         if l.kind == LightKind::Directional {
             continue;
         }
-        let (kind, mut params) = match l.kind {
-            LightKind::Spot => {
-                let cone = l.spot.expect("validated spot");
-                let outer = (cone.outer_degrees.to_radians() * 0.5).cos();
-                let inner = (cone.inner_degrees.to_radians() * 0.5)
-                    .cos()
-                    .max(outer + 1e-4);
-                (KIND_SPOT, [inner, outer, 0.0, 0.0])
-            }
-            LightKind::Area => {
-                let area = l.area.expect("validated area");
-                let kind = match area.shape {
-                    AreaShape::Rect => KIND_RECT,
-                    AreaShape::Disk => KIND_DISK,
-                };
-                (kind, [0.0, 0.0, area.size[0] * 0.5, area.size[1] * 0.5])
-            }
-            _ => (KIND_POINT, [0.0; 4]),
-        };
+        let mut gpu = GpuLocalLight::of(s);
         let mut casts_shadow = false;
-        if let Some([face, texel]) = local_shadows.params(i) {
-            params[2] = face;
-            params[3] = texel;
+        if let Some(face_texel) = local_shadows.params(i) {
+            gpu.params[2..].copy_from_slice(&face_texel);
             casts_shadow = true;
         }
         let range = l.range.unwrap_or(1.0);
         if s.position.distance(center) > corner_far + light_reach(s) {
             continue;
         }
-        let [clip_middle, clip_half] = clip_fields(s);
         cands.push(Cand {
-            gpu: GpuLocalLight {
-                position_range: [s.position.x, s.position.y, s.position.z, range],
-                color_intensity: [l.color[0], l.color[1], l.color[2], l.intensity],
-                direction_kind: [s.direction.x, s.direction.y, s.direction.z, kind],
-                params,
-                axis: [
-                    s.right.x,
-                    s.right.y,
-                    s.right.z,
-                    l.source_radius.unwrap_or(0.0),
-                ],
-                clip_middle,
-                clip_half,
-            },
+            gpu,
             order,
             casts_shadow,
             authored: true,
@@ -1773,6 +1789,131 @@ struct Point { p: vec4<f32>, n: vec4<f32> }
         assert_eq!(shade(600.0, true)[4], 0.0);
         // The look of worlds without authored lighting stays.
         assert_eq!(shade(13.0, false), [1.0, 1.0, 1.0, 1.0, 0.0]);
+    }
+
+    /// `GpuLocalLight::sample` says what the shader does.
+    #[test]
+    fn the_light_of_a_lamp_is_the_same_here_and_in_the_shader() {
+        use wgpu::util::DeviceExt;
+        let Some((device, queue)) = gpu() else {
+            return;
+        };
+        let lamp = |v: serde_json::Value| {
+            let toward = Vec3::new(0.2, -1.0, 0.1);
+            let mut light = light("lamp", v, Vec3::new(0.3, 2.0, -0.2), toward);
+            light.right = Vec3::Z.reject_from_normalized(light.direction).normalize();
+            GpuLocalLight::of(&light)
+        };
+        let lamps = [
+            lamp(json!({"kind":"point","range":5})),
+            lamp(json!({"kind":"point","range":5,"source_radius":0.8})),
+            lamp(json!({"kind":"spot","range":6,"spot":{"inner_degrees":30,"outer_degrees":80}})),
+            lamp(json!({"kind":"area","range":4,"area":{"shape":"rect","size":[1.5,0.5]}})),
+            lamp(json!({"kind":"area","range":4,"area":{"shape":"disk","size":[1.2,1.2]}})),
+            lamp(json!({"kind":"point","range":5,
+                "clip":{"half":[1.0,0.7,1.5],"offset":[0.2,0.1,-0.5]}})),
+        ];
+        let mut globals = crate::render::Globals::zeroed();
+        globals.lights[..lamps.len()].copy_from_slice(&lamps);
+        let mut points: Vec<[[f32; 4]; 2]> = vec![];
+        for i in 0..64 {
+            let turn = i as f32 * 2.4;
+            let p = Vec3::new(turn.cos(), 0.0, turn.sin()) * (i as f32 * 0.045);
+            let p = p.with_y((i % 5) as f32 * 0.6);
+            let n = Vec3::new((turn * 1.7).sin() * 0.6, 1.0, (turn * 0.9).cos() * 0.6);
+            points.push([
+                p.extend(0.0).to_array(),
+                n.normalize().extend(0.0).to_array(),
+            ]);
+        }
+        let source = [
+            include_str!("lighting.wgsl"),
+            "fn axiom_local_shadow(l: LocalLight, p: vec3<f32>, n: vec3<f32>) -> f32 { return 1.0; }
+@group(0) @binding(1) var<storage, read> points: array<array<vec4<f32>, 2>>;
+@group(0) @binding(2) var<storage, read_write> lit: array<f32>;
+@compute @workgroup_size(1) fn shade() {
+    let count = arrayLength(&points);
+    for (var i = 0u; i < arrayLength(&lit); i = i + 1u) {
+        let point = points[i % count];
+        let s = local_light_sample(g.lights[i / count], point[0].xyz, point[1].xyz);
+        lit[i] = s.falloff * s.ndl * s.cone;
+        if axiom_light_clipped(i / count, point[0].xyz) { lit[i] = 0.0; }
+    }
+}",
+        ]
+        .concat();
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some("shade"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let buffer = |contents: &[u8], usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents,
+                usage,
+            })
+        };
+        let blank = vec![0.0f32; lamps.len() * points.len()];
+        let uniform = buffer(bytemuck::bytes_of(&globals), wgpu::BufferUsages::UNIFORM);
+        let input = buffer(bytemuck::cast_slice(&points), wgpu::BufferUsages::STORAGE);
+        let lit = buffer(
+            bytemuck::cast_slice(&blank),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        );
+        let read = buffer(
+            bytemuck::cast_slice(&blank),
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        );
+        let entries: Vec<_> = [&uniform, &input, &lit]
+            .into_iter()
+            .zip(0..)
+            .map(|(buffer, binding)| wgpu::BindGroupEntry {
+                binding,
+                resource: buffer.as_entire_binding(),
+            })
+            .collect();
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&lit, 0, &read, 0, lit.size());
+        queue.submit([encoder.finish()]);
+        read.slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::Maintain::Wait);
+        let bytes = read.slice(..).get_mapped_range();
+        let shown: &[f32] = bytemuck::cast_slice(&bytes);
+        let mut dark = 0;
+        for (l, lamp) in lamps.iter().enumerate() {
+            let mut some = 0;
+            for (i, [p, n]) in points.iter().enumerate() {
+                let here = lamp
+                    .sample(Vec3::from_slice(&p[..3]), Vec3::from_slice(&n[..3]))
+                    .1;
+                let there = shown[l * points.len() + i];
+                assert!((here - there).abs() < 2e-4, "{l} {i}: {here} {there}");
+                some += usize::from(here > 0.01);
+                dark += usize::from(here == 0.0);
+            }
+            assert!(some > 8, "{l}: {some}");
+        }
+        assert!(dark > 20, "{dark}");
     }
 
     /// At any point the cell has at least the lights that `local_light_sample` is not 0 for, and

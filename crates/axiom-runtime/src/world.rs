@@ -4243,9 +4243,12 @@ impl WorldRuntime {
     pub(crate) fn render_frame_seen_by(&self, others: &[RenderView]) -> RenderFrame {
         self.extract(Culling::Views(others))
     }
-    /// The meshes of the world, whether a camera sees them or not.
+    /// [`Self::render_frame`] with all that is there, whether a camera sees it or not.
+    pub fn render_frame_of_all(&self) -> RenderFrame {
+        self.extract(Culling::Nothing)
+    }
     pub(crate) fn every_mesh(&self) -> Vec<crate::presentation::MeshFrame> {
-        self.extract(Culling::Nothing).meshes
+        self.render_frame_of_all().meshes
     }
     fn extract(&self, culling: Culling<'_>) -> RenderFrame {
         let matrices = self.state.matrices();

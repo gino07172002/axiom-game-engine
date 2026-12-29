@@ -2,7 +2,7 @@
 
 工作線 E3(計畫:`docs/plan-engine-gaps-e3.zh-TW.md`)。對應 Unity 的 **Baked Lightmaps、Mixed lights 的 Baked Indirect 模式**:引擎外烘好的間接光圖集取代內建 lit shader 的環境光 / IBL 漫射;直接光、點光 / 聚光、高光與自發光照樣即時計算。會改變的光(電燈、時段)用下面的「分層與權重」。AI 代理從 `discover lightmaps` 取得同一份流程,`discover unity_mapping` 有對照列。
 
-引擎**不會**自己烘焙(沒有 path tracer、沒有 UV 展開)。圖集在 Blender 或其他工具烘好,以內容套件宣告。
+圖集可以用 `axiom lightmap-bake` 烘(見「用引擎烘焙」),或在 Blender 等工具烘好,都以內容套件宣告。執行期不烘焙。
 
 ## 資料模型
 
@@ -102,6 +102,40 @@
 
 只有「有編寫燈光」的世界(有 directional `render.light`,或 `render.environment` 有 ambient / fog / sky)才走新的 lit 路徑並取樣光照貼圖。舊版外觀的世界會把每個掛了元件的物件記成 `unused.legacy_look`。
 
+## 用引擎烘焙:`axiom lightmap-bake`
+
+```sh
+axiom --pack PACK lightmap-bake --job bake.json --out NEW_PACK
+axiom --db new.sqlite --pack NEW_PACK play
+```
+
+在 CPU 上追蹤光線,把結果寫成一份**新的**套件:原套件的副本,加上 `lightmaps/<map>.hdr`、`render.lightmaps` 的宣告和每個目標的 `render.lightmap`。原套件不會改;`--out` 必須是還不存在的資料夾。同樣的輸入每次都得到同樣的檔案,與執行緒數(`--threads`)無關。要重烘時,從原套件再烘一次。
+
+```json
+{"texels_per_meter": 16, "samples": 64, "bounces": 4,
+ "targets": ["floor", "wall-*"],
+ "exclude": ["door"],
+ "layers": [{"map": "room", "environment": true, "lights": ["ceiling-*"], "direct": true}]}
+```
+
+| 欄位 | 說明 |
+|---|---|
+| `texels_per_meter` | 每公尺幾個圖素,預設 16。全部目標拼進一張圖,放不下(單邊 2048)會報錯 |
+| `samples` | 每個圖素射出幾條光線,預設 64。越多雜訊越少,時間等比增加 |
+| `bounces` | 光最多被幾個表面反彈,預設 4,0 = 沒有反彈光 |
+| `targets` | 要烘的實體(`render.static_mesh` 或 `render.geometry`)。`*` 代表任何文字,以下的名單也是 |
+| `exclude` | 烘焙時當作不存在的實體,例如會開的門、包住燈泡的燈罩 |
+| `layers` | 目前只能有一層 |
+| `map` | `render.lightmaps` 的 ID,也是檔名 |
+| `environment` | 烘環境光(`ambient` 的顏色、漸層或天空),會被物體擋住 |
+| `lights` | 烘哪些 `render.light`(要是開著的) |
+| `direct` | `false`(預設):只烘這些燈的**反彈光**,燈在遊戲裡照樣即時亮。`true`:連直接光和影子一起烘,並在新套件裡關掉這些燈,否則會亮兩次 |
+
+- **亮度和引擎一致**:燈的衰減、錐角、範圍、`clip` 用和著色器相同的公式;空曠處的環境光等於沒有光照貼圖時的環境光。但烘焙的燈一律有影子,也不受同畫面 32 盞的限制。
+- **誰會擋光**:開著的 `render.static_mesh`、`render.geometry`、`render.mesh`,除了 `exclude`、有 `physics.body` 或 `animation.player` 的、`cast_shadow: false` 的,以及半透明的材質。會被動作或程式移動的東西要自己列在 `exclude`。離燈不到 `source_radius` 的東西不擋那盞燈。
+- 單面材質的背面擋光但不反光。圖素的周圍大多是背面時,當作在物體裡面,改用旁邊的亮度;報告的 `inside` 是這種圖素的數量。
+- **目前的限制**:模型要有自己的 `TEXCOORD_1`,在 0..1 之內且不重疊;貼圖用平均顏色反光;鏤空當成不透明;自發光不發光;天空圖片(`equirectangular`)的光還不能烘;沒有去雜訊;實體要寫在套件自己的 `world.json`,不能來自相依套件。
+
 ## 用 Blender 烘焙(E3 M5 已實測)
 
 腳本 `D:\ref\scripts\bake_lightmap.py`(repo 外的工具鏈,Blender 5.2.2 實測)以 JSON 設定檔驅動,無頭執行;`--python-exit-code 1` 讓 Python 錯誤變成非 0 結束碼:
@@ -197,5 +231,5 @@
 ## 不支援
 
 - **Light Probes**(給動態物件的烘焙 SH):沒有。替代:`render.reflection_probe` 的 `diffuse_intensity` 反彈、場景層級的 `render.environment` ambient、SSAO、局部點光 / 聚光。
-- Shadowmask / Subtractive 模式、方向性光照貼圖(directional lightmaps)、引擎內烘焙。
+- Shadowmask / Subtractive 模式、方向性光照貼圖(directional lightmaps)、執行中或編輯器內烘焙。
 - toon、unlit、方塊網格、骨架網格不取樣光照貼圖;自訂材質只有在 shader 呼叫 `axiom_lightmap_light` 時才取樣(`docs/shaders.zh-TW.md`「光照貼圖」)。

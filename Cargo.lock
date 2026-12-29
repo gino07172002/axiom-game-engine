@@ -207,6 +207,7 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "axiom-animation",
+ "axiom-bake",
  "axiom-core",
  "axiom-devtools",
  "axiom-official",
@@ -237,6 +238,20 @@ dependencies = [
  "base64",
  "glam",
  "gltf",
+ "image",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "axiom-bake"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "axiom-animation",
+ "axiom-core",
+ "axiom-runtime",
+ "glam",
  "image",
  "serde",
  "serde_json",

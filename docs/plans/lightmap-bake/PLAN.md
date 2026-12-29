@@ -1,6 +1,6 @@
 # 計畫:引擎自己的光照貼圖烘焙工具(E-35)
 
-狀態:計畫完成,M1 未開工。流程:`rigorous-plan`,每個 milestone 用 `rigorous-change`。
+狀態:M1 進行中。流程:`rigorous-plan`,每個 milestone 用 `rigorous-change`。
 
 ## 0. 需求與成功樣貌
 
@@ -96,3 +96,13 @@
 ## 5. 執行協定
 
 每個 milestone 走 `rigorous-change`,自審後只編譯一次跑測試與突變,完整檢查通過才推送;偏離計畫時先在這裡寫補記。
+
+## 6. 補記
+
+**2026-12-30,M1 開工時:**
+
+1. **決策 #4 改為 `axiom-bake` 依賴 `axiom-runtime`。** 原計畫只依賴 `axiom-core` 與 `axiom-animation`。勘查發現「世界變成三角形、材質、燈」的規則都在 `axiom-runtime`,照抄一份遲早會不同步。改成讀引擎的 `RenderFrame`(不剔除),看到的就是引擎要畫的。反方向不變:執行期不依賴 `axiom-bake`,CI 的依賴檢查加了一條。
+2. **燈種提前到 M1。** 引擎的燈光公式寫成 Rust 後(`GpuLocalLight::sample`,在 `lighting.rs`,和著色器用同一個 GPU 測試比對),四種燈的成本相同,所以點光、聚光、面光、方向光都支援,M3 不再包含。
+3. **簡單的拼圖提前到 M1。** 房間由好幾個實體組成,一張圖就需要拼。M3 剩下多張圖、`shared` 與分層。
+4. **關燈的方式:** 點光、聚光、面光寫 `enabled: false`;方向光寫 `intensity: 0`,因為世界沒有開著的方向光時引擎會補一盞內建的太陽。
+5. BVH、圖素覆蓋與 `.hdr` 寫入由 Codex(gpt-6.2-sol)寫,Claude 審過後併入。

@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use std::{
     io::{BufRead, Read},
     path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 /// Removes a temporary PID-scoped SQLite database (and its WAL/SHM sidecars) when dropped.
@@ -158,6 +159,18 @@ enum Command {
         /// build with plugins must pass the player built with the same plugins.
         #[arg(long)]
         player: Option<PathBuf>,
+    },
+    /// Bake the light of --pack into lightmaps, and write the package with them to a new folder
+    /// (docs/lightmaps.zh-TW.md; the job: `discover lightmaps`). --pack stays as it is.
+    LightmapBake {
+        /// What to bake: targets, layers of light, texels per meter, samples.
+        #[arg(long)]
+        job: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Default: all processors but one. The result is the same with any number.
+        #[arg(long)]
+        threads: Option<usize>,
     },
     /// Drive a running editor (--connect): select/frame objects, switch dock, capture a PNG.
     View {
@@ -827,6 +840,24 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
         )?;
         return print(&report, cli.pretty);
     }
+    if let Command::LightmapBake { job, out, threads } = command {
+        ensure!(cli.connect.is_none(), "lightmap-bake cannot use --connect");
+        let pack = cli.pack.context("lightmap-bake requires --pack DIR")?;
+        let text = axiom_core::read_bounded_string(&job, 1_048_576, "bake job")?;
+        let job = axiom_bake::job::Job::parse(&text)?;
+        let threads = threads.unwrap_or_else(axiom_bake::default_threads);
+        ensure!((1..=256).contains(&threads), "threads must be 1..256");
+        let shown = AtomicUsize::new(0);
+        let report =
+            axiom_bake::bake_package(&pack, &job, &out, &registry, threads, &|done, all| {
+                let percent = done * 100 / all.max(1);
+                // One line per tenth.
+                if percent / 10 > shown.fetch_max(percent / 10, Ordering::Relaxed) {
+                    eprintln!("baked {done} of {all} texels ({percent} %)");
+                }
+            })?;
+        return print(&report, cli.pretty);
+    }
     if let Command::Editor {
         port,
         select,
@@ -1248,6 +1279,7 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
         | Command::Snapshot { .. }
         | Command::InspectGlb { .. }
         | Command::Package { .. }
+        | Command::LightmapBake { .. }
         | Command::AnimationInspect { .. }
         | Command::AnimationDemo { .. }
         | Command::AnimationRetarget { .. } => unreachable!(),

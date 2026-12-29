@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 axiom-animation.workspace = true
 axiom-core.workspace = true
+axiom-runtime.workspace = true
 anyhow.workspace = true
 glam.workspace = true
 serde.workspace = true

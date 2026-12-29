@@ -12,6 +12,7 @@ axiom-runtime.workspace = true
 axiom-official.workspace = true
 axiom-devtools.workspace = true
 axiom-animation.workspace = true
+axiom-bake.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 clap = { version = "4", features = ["derive"] }
