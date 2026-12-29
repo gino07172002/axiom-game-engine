@@ -1638,23 +1638,7 @@ mod tests {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let shadow = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("test shadow"),
-                size: wgpu::Extent3d {
-                    width: 4,
-                    height: 4,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let shadow = crate::sun_levels::SunMap::new(&device, 4, 1).all;
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("test shadow sampler"),
             compare: Some(wgpu::CompareFunction::LessEqual),
