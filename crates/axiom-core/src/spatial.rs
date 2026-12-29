@@ -1622,6 +1622,7 @@ mod tests {
             active: true,
             environment: None,
             shadow_extent: None,
+            shadow_distance: None,
             exclusive_group: Some("region".into()),
         });
         w.scenes.push(crate::Scene {
@@ -1630,6 +1631,7 @@ mod tests {
             active: true,
             environment: None,
             shadow_extent: None,
+            shadow_distance: None,
             exclusive_group: Some("region".into()),
         });
         assert!(w.compile(&reg).is_err());

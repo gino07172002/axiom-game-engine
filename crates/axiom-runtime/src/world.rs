@@ -4173,7 +4173,8 @@ impl WorldRuntime {
         }
         env
     }
-    /// Effective render settings (incorporating active scene `shadow_extent` & runtime override).
+    /// Effective render settings (incorporating active scene `shadow_extent` and
+    /// `shadow_distance` & runtime override).
     pub fn effective_settings(&self) -> RenderSettings {
         let mut settings = self.settings.clone();
         let active = self.state.active_scene_flags();
@@ -4181,6 +4182,9 @@ impl WorldRuntime {
             if is_active {
                 if let Some(ext) = scene.shadow_extent {
                     settings.shadow_extent = ext;
+                }
+                if let Some(far) = scene.shadow_distance {
+                    settings.shadow_distance = Some(far).filter(|far| *far > 0.0);
                 }
             }
         }

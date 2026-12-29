@@ -683,6 +683,7 @@ mod tests {
                 .unwrap(),
             ),
             shadow_extent: Some(12.0),
+            shadow_distance: None,
             exclusive_group: None,
         });
         let mut cam_e = Entity::new("cam");
@@ -1089,6 +1090,7 @@ mod tests {
                 active: true,
                 environment: None,
                 shadow_extent: None,
+                shadow_distance: None,
                 exclusive_group: Some("region".into()),
             },
             Scene {
@@ -1097,6 +1099,7 @@ mod tests {
                 active: false,
                 environment: None,
                 shadow_extent: None,
+                shadow_distance: None,
                 exclusive_group: Some("region".into()),
             },
             Scene {
@@ -1105,6 +1108,7 @@ mod tests {
                 active: false,
                 environment: None,
                 shadow_extent: None,
+                shadow_distance: None,
                 exclusive_group: None,
             },
         ];

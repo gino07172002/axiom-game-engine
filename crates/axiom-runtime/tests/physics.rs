@@ -596,6 +596,7 @@ fn bodies_built_in_an_inactive_scene_collide_once_it_is_active() {
         active: false,
         environment: None,
         shadow_extent: None,
+        shadow_distance: None,
         exclusive_group: None,
     });
     let mut r = runtime(w);

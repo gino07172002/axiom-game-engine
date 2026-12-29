@@ -174,6 +174,7 @@ fn compatibility_deletes_share_the_v2_reference_cleanup_and_prefab_resolution() 
         active: true,
         environment: None,
         shadow_extent: None,
+        shadow_distance: None,
         exclusive_group: None,
     });
     w.compile(&axiom_fps::registry()).unwrap();

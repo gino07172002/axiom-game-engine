@@ -152,7 +152,7 @@ pub fn unity_mapping() -> Value {
             {
                 "unity": "Lighting Settings (Skybox, Ambient Trilight, Fog, PostProcess Volume)",
                 "axiom": "render.environment (world default) + Scene.environment (per-scene override) + render.set_environment runtime action + postfx.volume",
-                "notes": "Ambient supports color, gradient (Unity Trilight), and sky irradiance. Switching scenes automatically applies Scene.environment and Scene.shadow_extent; render.set_environment supports smooth cross-fade."
+                "notes": "Ambient supports color, gradient (Unity Trilight), and sky irradiance. Switching scenes automatically applies Scene.environment, Scene.shadow_extent and Scene.shadow_distance; render.set_environment supports smooth cross-fade."
             },
             {
                 "unity": "Reflection Probe / HDRI Skybox / Image-Based Lighting (IBL)",
@@ -176,7 +176,7 @@ pub fn unity_mapping() -> Value {
             },
             {
                 "unity": "Scene / SceneManager.LoadScene",
-                "axiom": "world.scenes (with active flag, optional environment and shadow_extent) + behavior 'scene' action",
+                "axiom": "world.scenes (with active flag, optional environment, shadow_extent and shadow_distance) + behavior 'scene' action",
                 "notes": "Light budgets are scene-aware: inactive scenes do not consume active light budgets."
             },
             {

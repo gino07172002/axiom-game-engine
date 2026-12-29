@@ -880,10 +880,22 @@ fn lightmap_bind(
         ],
     })
 }
+/// Which shadows [`MeshRenderer::draw_shadow`] draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Casts {
+    /// Those in a map of the sun ([`crate::sun_levels`]).
+    Sun(u8),
+    /// Those in the maps of the local lights: all that are in any map of the frame.
+    Lamps,
+    /// Those a probe capture may show, also what the maps of the frame leave out.
+    Probe,
+}
 /// Sorts by what draws together ([`MeshRenderer::sort_casters`]).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Caster {
     only_probes: bool,
+    /// The first and the last map of the sun it is in.
+    levels: (u8, u8),
     geometry: usize,
     active: u32,
 }
@@ -1938,11 +1950,27 @@ impl MeshRenderer {
     }
     /// Sorts the meshes for [`Self::draw_shadow`], after [`Self::cull`]: those that share their
     /// geometry follow each other.
-    pub(crate) fn sort_casters(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    pub(crate) fn sort_casters(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        sun: &crate::sun_levels::SunLevels,
+    ) {
+        const NO_LEVEL: (u8, u8) = (u8::MAX, u8::MAX);
+        let levels = |a: &ActiveMesh| {
+            if sun.maps().len() == 1 || !a.in_shadow_map {
+                return (0, 0);
+            }
+            // No shadow pass moves vertices as a hook does: the box is that of the caster.
+            let (low, high) = a.bounds;
+            let item = crate::static_mesh::transform_aabb(a.model, low, high);
+            sun.holding(item).unwrap_or(NO_LEVEL)
+        };
         self.casters.clear();
         let casters = self.active.iter().zip(0..).filter(|(a, _)| a.cast_shadow);
         self.casters.extend(casters.map(|(a, active)| Caster {
             only_probes: !a.in_shadow_map,
+            levels: levels(a),
             geometry: a.geometry,
             active,
         }));
@@ -2202,20 +2230,22 @@ impl MeshRenderer {
     }
     /// Draws the opaque mesh primitives (after any surface material's alpha) into a depth pass
     /// whose `light_vp` is in the globals slot at `camera_offset` (0 = the sun). Masked and
-    /// blended primitives do not cast. `probe`: the pass is for a probe capture, which also shows
-    /// what the frame's own shadow maps leave out.
-    pub fn draw_shadow(
+    /// blended primitives do not cast.
+    pub(crate) fn draw_shadow(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         shaders: &crate::shader_gpu::ShaderGpu,
         camera_offset: u32,
-        probe: bool,
+        casts: Casts,
     ) -> (u32, u64) {
         let (mut calls, mut triangles) = (0, 0);
-        let shown = if probe {
-            self.casters.len()
-        } else {
-            self.casting
+        let shown = match casts {
+            Casts::Probe => self.casters.len(),
+            Casts::Sun(_) | Casts::Lamps => self.casting,
+        };
+        let in_pass = |(first, last): (u8, u8)| match casts {
+            Casts::Sun(level) => (first..=last).contains(&level),
+            Casts::Lamps | Casts::Probe => true,
         };
         if shown == 0 {
             return (calls, triangles);
@@ -2225,8 +2255,13 @@ impl MeshRenderer {
         pass.set_vertex_buffer(1, self.transforms.slice(..));
         let active = |c: &Caster| &self.active[c.active as usize];
         let mut instances = 0..0;
-        for alike in self.casters[..shown].chunk_by(|a, b| active(a).casts_like(active(b))) {
+        let together =
+            |a: &Caster, b: &Caster| a.levels == b.levels && active(a).casts_like(active(b));
+        for alike in self.casters[..shown].chunk_by(together) {
             instances = instances.end..instances.end + alike.len() as u32;
+            if !in_pass(alike[0].levels) {
+                continue;
+            }
             let active = active(&alike[0]);
             let mesh = &self.meshes[&active.key];
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
@@ -3209,8 +3244,9 @@ pub(crate) mod tests {
                 view_formats: &[],
             })
             .create_view(&Default::default());
-        let draw = |meshes: &mut MeshRenderer, probe: bool| {
-            meshes.sort_casters(&device, &queue);
+        let one = lighting.sun_levels;
+        let draw = |meshes: &mut MeshRenderer, sun, casts| {
+            meshes.sort_casters(&device, &queue, sun);
             let mut encoder = device.create_command_encoder(&Default::default());
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
@@ -3226,23 +3262,47 @@ pub(crate) mod tests {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            let drawn = meshes.draw_shadow(&mut pass, &shaders, 0, probe);
+            let drawn = meshes.draw_shadow(&mut pass, &shaders, 0, casts);
             drop(pass);
             queue.submit([encoder.finish()]);
             drawn
         };
         let ball = frames[0].asset.indices.len() as u64 / 3;
-        assert_eq!(draw(&mut meshes, false), (1, 3 * ball));
-        assert_eq!(draw(&mut meshes, true), (1, 4 * ball));
+        let sun = Casts::Sun(0);
+        assert_eq!(draw(&mut meshes, &one, sun), (1, 3 * ball));
+        assert_eq!(draw(&mut meshes, &one, Casts::Lamps), (1, 3 * ball));
+        assert_eq!(draw(&mut meshes, &one, Casts::Probe), (1, 4 * ball));
         let order: Vec<_> = meshes.casters.iter().map(|c| c.active).collect();
         assert_eq!((order, meshes.casting), (vec![0, 3, 4, 2], 3));
         // Another material may cast where this one does not.
         meshes.active[3].material = Some("other".into());
-        assert_eq!(draw(&mut meshes, false), (3, 3 * ball));
+        assert_eq!(draw(&mut meshes, &one, sun), (3, 3 * ball));
         // Nor is a mesh drawn whose only part is hidden.
         meshes.active[3].material = None;
         meshes.active[4].hidden = [1, 0, 0, 0];
-        assert_eq!(draw(&mut meshes, false), (1, 2 * ball));
+        assert_eq!(draw(&mut meshes, &one, sun), (1, 2 * ball));
+        meshes.active[4].hidden = [0; 4];
+        // With more than one map of the sun a mesh is in those that can show its shadow, by where
+        // it is itself: only one lies in the first map, and one reaches into two.
+        let far = crate::sun_levels::tests::frame(glam::Vec3::Z);
+        let far = crate::lighting::pack(&far).sun_levels;
+        for (active, x) in [(0, 0.0), (2, 5.0), (3, 15.0), (4, 27.0)] {
+            meshes.active[active].model = glam::Mat4::from_translation(glam::Vec3::X * x);
+        }
+        for (casts, drawn) in [
+            (Casts::Sun(0), 1),
+            (Casts::Sun(1), 2),
+            (Casts::Sun(2), 1),
+            (Casts::Lamps, 3),
+            (Casts::Probe, 4),
+        ] {
+            let (_, triangles) = draw(&mut meshes, &far, casts);
+            assert_eq!(triangles, drawn * ball, "{casts:?}");
+        }
+        // The light of a lamp can fall on one that is in no map of the sun.
+        meshes.active[0].model = glam::Mat4::from_translation(glam::Vec3::X * 200.0);
+        assert_eq!(draw(&mut meshes, &far, sun).1, 0);
+        assert_eq!(draw(&mut meshes, &far, Casts::Lamps).1, 3 * ball);
         device.poll(wgpu::Maintain::Wait);
     }
 

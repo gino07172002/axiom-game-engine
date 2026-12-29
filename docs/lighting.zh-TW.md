@@ -37,7 +37,11 @@
 ### 平行光(directional)
 
 - 使用**第一盞啟用中的** directional(依實體編寫順序)當主光,其餘(最多到第 4 盞)也會照明,但**只有第一盞能投射陰影**,而且要它的 `shadows: true`。第一盞 `shadows: false` 時,陰影 pass 直接跳過。
-- 陰影矩陣沿著該平行光方向,範圍沿用 `render.settings.shadow_extent`,中心預設固定在**世界原點**,所以大場景遠處沒有陰影;`render.settings.shadow_follow_camera: true` 時中心跟著作用中的相機移動,場景可以再用 `scenes` 的 `shadow_extent` 各自設範圍。
+- 陰影矩陣沿著該平行光方向,範圍沿用 `render.settings.shadow_extent`,中心預設固定在**世界原點**,所以大場景遠處沒有陰影;`render.settings.shadow_follow_camera: true` 時中心跟著作用中的相機移動,場景可以再用 `scenes` 的 `shadow_extent` 各自設範圍。要近處清楚、遠處也有影子時用 `shadow_distance`(見下一條)。
+- **太陽陰影分級**:`render.settings.shadow_distance`(1–1000 m,預設不設)讓太陽陰影從同一個中心延伸到這個距離。`shadow_extent` 是近處那張細的陰影圖,往外再加 1 張(距離是它的 4 倍以內)或 2 張(超過 4 倍,中間那張取兩者的幾何平均)較粗的;每張圖最外面 10% 漸變成下一張,最後一張漸變成沒有陰影。例如 `{"shadow_extent": 13, "shadow_distance": 120, "shadow_follow_camera": true}`:半徑 13、39.5、120 m,一個 texel 1.3、3.9、11.7 cm。場景可以用 `scenes` 的 `shadow_distance` 蓋過它,`0` = 這個場景只要近處那張(室內)。
+  - 代價:每張圖都是 `quality.shadows` 的大小(2048² 是 16 MiB),也各要一個深度 pass。匯入 / 程序網格只畫進看得到它影子的那幾張;方塊部件每張都畫。沒有設、或不大於 `shadow_extent` 時只有一張,和以前相同。
+  - 遠處那幾張的偏移照各自的 texel 算,沒有 0.136 m 上限。反射探針的擷取仍用自己的一張陰影圖。沒有編寫燈光的世界不分級。
+  - `observe` 的 `metrics.quality.shadow_levels` 是目前有幾張。
 - 世界裡**沒有任何啟用的 directional** 時,沿用舊版寫死的太陽(方向 `(-0.45,0.85,0.35)`、顏色 `(1.12,1.0,0.82)`、舊的陰影矩陣)。所以停用唯一一盞 directional 會讓預設太陽回來;要「沒有太陽」請把 intensity 設成 0。
 
 ### 點光源、聚光燈

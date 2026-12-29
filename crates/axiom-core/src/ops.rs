@@ -809,6 +809,7 @@ pub fn create_scene(world: &World, id: &str, active: bool) -> Result<Vec<Edit>> 
             active,
             environment: None,
             shadow_extent: None,
+            shadow_distance: None,
             exclusive_group: None,
         }),
     })])
@@ -2865,6 +2866,7 @@ mod tests {
             active: true,
             environment: None,
             shadow_extent: None,
+            shadow_distance: None,
             exclusive_group: None,
         });
         w

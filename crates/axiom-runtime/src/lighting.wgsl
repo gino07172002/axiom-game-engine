@@ -16,10 +16,11 @@ struct SunLight {direction_shadow:vec4<f32>,color:vec4<f32>,specular:vec4<f32>}
 // cells: which lights may reach the points of a cell, a bit each (lighting.rs, LightCells);
 // cells_from = (corner of cell 0, cells per metre).
 // near_fade = (metres from the eye where all of a mesh that fades is there, where nothing is; 0 = off).
+// sun_far = the sun shadow maps wider than light_vp, sun_levels.x = how many there are (sun_levels.rs).
 // sky_viewport = this view's viewport (x, y, width, height) in framebuffer pixels.
 // ambient_ground.w = 1 while the view renders into the HDR target (render.environment.post.hdr):
 // lit shaders then write linear radiance and the post pass tone maps (hdr.rs).
-struct Globals { view_proj: mat4x4<f32>, light_vp: mat4x4<f32>, eye_time: vec4<f32>, accent: vec4<f32>, lights:array<LocalLight,32>, view_params:vec4<f32>, suns:array<SunLight,4>, ambient_sky:vec4<f32>, ambient_equator:vec4<f32>, ambient_ground:vec4<f32>, fog:vec4<f32>, inv_view_proj: mat4x4<f32>, sky_zenith:vec4<f32>, sky_horizon:vec4<f32>, sky_ground:vec4<f32>, sky_sun:vec4<f32>, sky_viewport:vec4<f32>, cells_from:vec4<f32>, cells_count:vec4<f32>, cells:array<vec4<u32>,256>, near_fade:vec4<f32> }
+struct Globals { view_proj: mat4x4<f32>, light_vp: mat4x4<f32>, eye_time: vec4<f32>, accent: vec4<f32>, lights:array<LocalLight,32>, view_params:vec4<f32>, suns:array<SunLight,4>, ambient_sky:vec4<f32>, ambient_equator:vec4<f32>, ambient_ground:vec4<f32>, fog:vec4<f32>, inv_view_proj: mat4x4<f32>, sky_zenith:vec4<f32>, sky_horizon:vec4<f32>, sky_ground:vec4<f32>, sky_sun:vec4<f32>, sky_viewport:vec4<f32>, cells_from:vec4<f32>, cells_count:vec4<f32>, cells:array<vec4<u32>,256>, near_fade:vec4<f32>, sun_far:array<mat4x4<f32>,2>, sun_levels:vec4<f32> }
 @group(0) @binding(0) var<uniform> g: Globals;
 fn axiom_window_pixels(framebuffer:f32)->f32 {return framebuffer*(1.0+g.sky_sun.z);}
 

@@ -622,6 +622,7 @@ pub fn frontier_world() -> Result<World> {
             accent: [0.98, 0.78, 0.35],
             shadow_extent: 72.0,
             shadow_follow_camera: false,
+            shadow_distance: None,
         }),
     );
     w.resources.insert("input.bindings".into(),json!({"axes":{"camera.x":{"positive":"KeyD","negative":"KeyA"},"camera.z":{"positive":"KeyS","negative":"KeyW"},"camera.zoom":{"positive":"KeyE","negative":"KeyQ"}},"buttons":{},"capture_pointer":false}));

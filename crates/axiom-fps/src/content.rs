@@ -76,6 +76,7 @@ pub fn convert(old: &LegacyWorld) -> Result<World> {
             accent: old.arena.accent,
             shadow_extent: old.arena.half_size * 1.5,
             shadow_follow_camera: false,
+            shadow_distance: None,
         }),
     );
     w.resources.insert(

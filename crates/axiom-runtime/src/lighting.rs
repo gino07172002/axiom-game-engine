@@ -281,6 +281,8 @@ pub struct PackedLighting {
     /// Sun 0 renders and samples the shadow map.
     pub shadow: bool,
     pub light_vp: Mat4,
+    /// All shadow maps of sun 0; the first is `light_vp`.
+    pub sun_levels: crate::sun_levels::SunLevels,
     /// Sky, equator, ground (rgb); `ambient[1][3]` = 1 when lighting is authored.
     pub ambient: [[f32; 4]; 3],
     pub fog: [f32; 4],
@@ -328,6 +330,17 @@ pub fn sun_light_vp(toward: Vec3, extent: f32) -> Mat4 {
 /// whole shadow-map texels in light space, so a moving centre does not make shadow edges
 /// shimmer.
 pub fn sun_light_vp_at(toward: Vec3, extent: f32, center: Vec3, texels: u32) -> Mat4 {
+    sun_light_vp_deep(toward, extent, center, texels, 95.0)
+}
+
+/// [`sun_light_vp_at`] seen from `depth` before the centre, and reaching as far behind it.
+pub(crate) fn sun_light_vp_deep(
+    toward: Vec3,
+    extent: f32,
+    center: Vec3,
+    texels: u32,
+    depth: f32,
+) -> Mat4 {
     let up = if toward.y.abs() > 0.99 {
         Vec3::Z
     } else {
@@ -342,8 +355,8 @@ pub fn sun_light_vp_at(toward: Vec3, extent: f32, center: Vec3, texels: u32) -> 
         local.z,
     );
     let center = view.inverse().transform_point3(snapped);
-    Mat4::orthographic_rh(-extent, extent, -extent, extent, 1.0, 190.0)
-        * Mat4::look_at_rh(center + toward * 95.0, center, up)
+    Mat4::orthographic_rh(-extent, extent, -extent, extent, 1.0, 2.0 * depth)
+        * Mat4::look_at_rh(center + toward * depth, center, up)
 }
 
 /// Sun shadow map resolution (the depth target in `render.rs`).
@@ -409,18 +422,17 @@ fn sun_map_vp(frame: &RenderFrame, extent: f32, texels: u32) -> Mat4 {
     }
 }
 
-/// The volume of the sun shadow map for culling meshes, a bit larger than the map; `None` when
+/// The volume of the (widest) sun shadow map for culling meshes, a bit larger than the map; `None` when
 /// the sun casts no shadow of them. The centre may still move a little until the frame is drawn.
 pub(crate) fn sun_map_for_culling(frame: &RenderFrame) -> Option<Mat4> {
     const LARGER: f32 = 8.0;
     if !authored(frame) || shadow_suns(frame)[0].is_none() {
         return None;
     }
-    let map = sun_map_vp(
-        frame,
-        frame.settings.shadow_extent + LARGER,
-        SUN_SHADOW_TEXELS,
-    );
+    let map = crate::sun_levels::widest(frame, LARGER, SUN_SHADOW_TEXELS).unwrap_or_else(|| {
+        let extent = frame.settings.shadow_extent + LARGER;
+        sun_map_vp(frame, extent, SUN_SHADOW_TEXELS)
+    });
     // Its depth goes from 0 to 1 over 169 m (the legacy map) or more.
     let deeper = LARGER / 169.0;
     let depth = 1.0 / (1.0 + 2.0 * deeper);
@@ -619,7 +631,11 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
         .filter(|l| l.light.kind == LightKind::Directional)
         .take(GPU_SUNS)
         .collect();
-    let light_vp = sun_map_vp(frame, extent, texels);
+    let sun_levels = crate::sun_levels::SunLevels::of(frame, texels).unwrap_or_else(|| {
+        let only = sun_map_vp(frame, extent, texels);
+        crate::sun_levels::SunLevels::one(only)
+    });
+    let light_vp = sun_levels.maps()[0];
     let (sun_count, shadow) = if directional.is_empty() {
         let toward = Vec3::from_array(DEFAULT_SUN_TOWARD).normalize();
         let [r, g, b] = DEFAULT_SUN_COLOR;
@@ -864,6 +880,7 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
         sun_count,
         shadow,
         light_vp,
+        sun_levels,
         ambient: [
             [sky[0], sky[1], sky[2], sun_count as f32],
             [
@@ -1051,7 +1068,12 @@ pub(crate) mod tests {
             probe_bakes: Default::default(),
         }
     }
-    fn light(id: &str, v: serde_json::Value, position: Vec3, direction: Vec3) -> SceneLight {
+    pub(crate) fn light(
+        id: &str,
+        v: serde_json::Value,
+        position: Vec3,
+        direction: Vec3,
+    ) -> SceneLight {
         let light: RenderLight = serde_json::from_value(v).unwrap();
         light.validate().unwrap();
         SceneLight {
@@ -1605,36 +1627,24 @@ pub(crate) mod tests {
         assert_eq!((lit(6.5), lit(7.5)), (1, 0));
     }
 
-    /// The real `sun_shadow` against a shadow map that holds one wall across the light: what is
-    /// close behind the wall is in its shadow, and the wall itself is lit at any angle.
-    #[test]
-    fn the_sun_shadow_starts_close_behind_what_casts_it() {
+    /// What the real `sun_shadow` says at `points` (place and normal), with shadow maps that hold
+    /// one wall each across the light, at `walls` (clip depth).
+    pub(crate) fn sun_shadow_at(
+        (device, queue): &(wgpu::Device, wgpu::Queue),
+        globals: &crate::render::Globals,
+        walls: &[f32],
+        points: &[[[f32; 4]; 2]],
+    ) -> Vec<f32> {
         use wgpu::util::DeviceExt;
-        let instance = wgpu::Instance::new(&Default::default());
-        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
-        else {
-            eprintln!("skipping sun shadow readback: no GPU adapter");
-            return;
-        };
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default(), None)).unwrap();
-        // Behind the wall (m), and the normal there.
-        let points: [([f32; 4], [f32; 4]); 5] = [
-            ([0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]),
-            ([0.0, 0.0, 0.0, 0.0], [0.0, 0.98, 0.199, 0.0]),
-            ([0.0, 0.0, -0.05, 0.0], [0.0, 1.0, 0.0, 0.0]),
-            ([0.0, 0.0, -0.15, 0.0], [0.0, 0.0, 1.0, 0.0]),
-            ([0.0, 0.0, -0.4, 0.0], [0.0, 0.0, 1.0, 0.0]),
-        ];
         let source = [
             include_str!("lighting.wgsl"),
             include_str!("toon.wgsl"),
             include_str!("shadow.wgsl"),
             "fn axiom_local_shadow(l: LocalLight, p: vec3<f32>, n: vec3<f32>) -> f32 { return 1.0; }
 struct Point { p: vec4<f32>, n: vec4<f32> }
-@group(0) @binding(3) var<storage, read_write> points: array<Point, 5>;
+@group(0) @binding(3) var<storage, read_write> points: array<Point>;
 @compute @workgroup_size(1) fn shade() {
-    for (var i = 0; i < 5; i = i + 1) {
+    for (var i = 0u; i < arrayLength(&points); i = i + 1u) {
         let p = points[i].p.xyz;
         points[i].p.w = sun_shadow(g.light_vp * vec4<f32>(p, 1.0), p, points[i].n.xyz);
     }
@@ -1659,63 +1669,43 @@ struct Point { p: vec4<f32>, n: vec4<f32> }
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
-        let shade = |extent: f32, authored: bool| -> Vec<f32> {
-            let light_vp = sun_light_vp(Vec3::Z, extent);
-            let map = device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d {
-                    width: SUN_SHADOW_TEXELS,
-                    height: SUN_SHADOW_TEXELS,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            let view = map.create_view(&Default::default());
-            let mut globals = crate::render::Globals::zeroed();
-            globals.light_vp = light_vp.to_cols_array_2d();
-            globals.suns[0].direction_shadow = [0.0, 0.0, 1.0, 1.0];
-            globals.ambient[1][3] = f32::from(u8::from(authored));
-            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytemuck::bytes_of(&globals),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let storage = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytemuck::cast_slice(points.map(|(p, n)| [p, n]).as_flattened()),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            });
-            let readback = device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: storage.size(),
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
-            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[
-                    entry(0, uniform.as_entire_binding()),
-                    entry(1, wgpu::BindingResource::TextureView(&view)),
-                    entry(2, wgpu::BindingResource::Sampler(&sampler)),
-                    entry(3, storage.as_entire_binding()),
-                ],
-            });
-            let mut encoder = device.create_command_encoder(&Default::default());
+        let map = crate::sun_levels::SunMap::new(device, SUN_SHADOW_TEXELS, walls.len());
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::bytes_of(globals),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let storage = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(points),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: storage.size(),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                entry(0, uniform.as_entire_binding()),
+                entry(1, wgpu::BindingResource::TextureView(&map.all)),
+                entry(2, wgpu::BindingResource::Sampler(&sampler)),
+                entry(3, storage.as_entire_binding()),
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for (view, wall) in map.layers.iter().zip(walls) {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &view,
+                    view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(light_vp.project_point3(Vec3::ZERO).z),
+                        load: wgpu::LoadOp::Clear(*wall),
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -1723,22 +1713,57 @@ struct Point { p: vec4<f32>, n: vec4<f32> }
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bind, &[]);
-                pass.dispatch_workgroups(1, 1, 1);
-            }
-            encoder.copy_buffer_to_buffer(&storage, 0, &readback, 0, storage.size());
-            queue.submit([encoder.finish()]);
-            let slice = readback.slice(..);
-            let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-            device.poll(wgpu::Maintain::Wait);
-            rx.recv().unwrap().unwrap();
-            let bytes = slice.get_mapped_range();
-            let values: &[f32] = bytemuck::cast_slice(&bytes);
-            values.iter().skip(3).step_by(8).copied().collect()
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&storage, 0, &readback, 0, storage.size());
+        queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let bytes = slice.get_mapped_range();
+        let values: &[f32] = bytemuck::cast_slice(&bytes);
+        values.iter().skip(3).step_by(8).copied().collect()
+    }
+    pub(crate) fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(&Default::default());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()));
+        let Some(adapter) = adapter else {
+            eprintln!("skipping sun shadow readback: no GPU adapter");
+            return None;
+        };
+        Some(pollster::block_on(adapter.request_device(&Default::default(), None)).unwrap())
+    }
+
+    /// The real `sun_shadow` against a shadow map that holds one wall across the light: what is
+    /// close behind the wall is in its shadow, and the wall itself is lit at any angle.
+    #[test]
+    fn the_sun_shadow_starts_close_behind_what_casts_it() {
+        let Some(gpu) = gpu() else {
+            return;
+        };
+        // Behind the wall (m), and the normal there.
+        let points = [
+            [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            [[0.0, 0.0, 0.0, 0.0], [0.0, 0.98, 0.199, 0.0]],
+            [[0.0, 0.0, -0.05, 0.0], [0.0, 1.0, 0.0, 0.0]],
+            [[0.0, 0.0, -0.15, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            [[0.0, 0.0, -0.4, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        ];
+        let shade = |extent: f32, authored: bool| -> Vec<f32> {
+            let light_vp = sun_light_vp(Vec3::Z, extent);
+            let mut globals = crate::render::Globals::zeroed();
+            globals.light_vp = light_vp.to_cols_array_2d();
+            globals.suns[0].direction_shadow = [0.0, 0.0, 1.0, 1.0];
+            globals.ambient[1][3] = f32::from(u8::from(authored));
+            let wall = light_vp.project_point3(Vec3::ZERO).z;
+            sun_shadow_at(&gpu, &globals, &[wall], &points)
         };
         for extent in [13.0, 33.0] {
             assert_eq!(shade(extent, true), [1.0, 1.0, 0.0, 0.0, 0.0], "{extent}");

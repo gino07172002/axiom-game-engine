@@ -217,6 +217,7 @@ fn parent_transform_and_disabled_scenes_affect_extraction() {
         active: false,
         environment: None,
         shadow_extent: None,
+        shadow_distance: None,
         exclusive_group: None,
     });
     r.reconcile(w, 2).unwrap();

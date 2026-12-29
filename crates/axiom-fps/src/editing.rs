@@ -153,6 +153,7 @@ pub fn handle(w: &mut World, kind: &str, args: &Value) -> Result<bool> {
                             accent: updated.arena.accent,
                             shadow_extent: updated.arena.half_size * 1.5,
                             shadow_follow_camera: false,
+                            shadow_distance: None,
                         }),
                     );
                     if let Some(e) = w.entity_mut("scene/arena") {

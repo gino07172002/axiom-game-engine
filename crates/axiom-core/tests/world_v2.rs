@@ -106,6 +106,7 @@ fn duplicate_ids_dangling_references_and_parent_cycles_fail() {
         active: true,
         environment: None,
         shadow_extent: None,
+        shadow_distance: None,
         exclusive_group: None,
     });
     assert!(w.compile(&Registry::core()).is_err());
@@ -119,6 +120,7 @@ fn inactive_scene_members_are_disabled_and_globals_remain_active() {
         active: false,
         environment: None,
         shadow_extent: None,
+        shadow_distance: None,
         exclusive_group: None,
     });
     assert_eq!(
@@ -239,4 +241,27 @@ fn multiple_cameras_require_valid_viewports() {
     );
     w.entities[1].components.get_mut("render.camera").unwrap()["viewport"] = json!([0.5, 0, 1, 1]);
     assert!(w.compile(&Registry::core()).is_err());
+}
+#[test]
+fn sun_shadows_reach_a_sane_distance() {
+    let compile = |settings: serde_json::Value, scene: serde_json::Value| {
+        let mut w = with_entities(json!([]));
+        w.capabilities.insert("render".into(), 1);
+        w.resources.insert("render.settings".into(), settings);
+        w.scenes.push(serde_json::from_value(scene).unwrap());
+        w.compile(&Registry::core()).map(|_| ())
+    };
+    let settings = |far: f32| json!({"accent":[1,1,1],"shadow_extent":13,"shadow_distance":far});
+    let scene = |far: f32| json!({"id":"room","entities":[],"active":true,"shadow_distance":far});
+    for far in [1.0, 120.0, 1000.0] {
+        compile(settings(far), scene(far)).unwrap();
+    }
+    // Only a scene can switch it off.
+    compile(settings(1.0), scene(0.0)).unwrap();
+    for far in [0.0, 0.5, -1.0, 1001.0] {
+        assert!(compile(settings(far), scene(1.0)).is_err(), "{far}");
+    }
+    for far in [0.5, -1.0, 1001.0] {
+        assert!(compile(settings(1.0), scene(far)).is_err(), "{far}");
+    }
 }

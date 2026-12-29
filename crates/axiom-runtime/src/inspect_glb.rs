@@ -516,6 +516,7 @@ pub fn build_studio_world(
             accent: [0.35, 0.55, 0.65],
             shadow_extent: extent,
             shadow_follow_camera: true,
+            shadow_distance: None,
         }),
     );
     w.resources.insert(

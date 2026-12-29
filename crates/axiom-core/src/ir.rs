@@ -370,6 +370,13 @@ impl World {
                     s.id
                 );
             }
+            if let Some(far) = s.shadow_distance {
+                ensure!(
+                    far == 0.0 || (1.0..=1000.0).contains(&far),
+                    "invalid shadow_distance in scene '{}': 0 or 1..=1000",
+                    s.id
+                );
+            }
             let mut local = BTreeSet::new();
             for id in &s.entities {
                 let &i = ids.get(id).context("scene references missing entity")?;
@@ -502,6 +509,9 @@ pub struct Scene {
     /// active at a time (validated at compile time and enforced at runtime).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclusive_group: Option<String>,
+    /// `render.settings.shadow_distance` while the scene is active; 0 = only `shadow_extent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_distance: Option<f32>,
 }
 
 fn rotation() -> [f32; 4] {
@@ -772,6 +782,10 @@ pub struct RenderSettings {
     pub shadow_extent: f32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shadow_follow_camera: bool,
+    /// How far from their centre the sun shadows reach (m), in coarser maps beyond
+    /// `shadow_extent`. Absent: only as far as that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_distance: Option<f32>,
 }
 impl Default for RenderSettings {
     fn default() -> Self {
@@ -779,6 +793,7 @@ impl Default for RenderSettings {
             accent: [0.18, 0.93, 0.78],
             shadow_extent: 33.0,
             shadow_follow_camera: false,
+            shadow_distance: None,
         }
     }
 }

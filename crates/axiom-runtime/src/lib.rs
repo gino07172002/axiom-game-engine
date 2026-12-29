@@ -68,6 +68,7 @@ pub mod snapshot;
 pub mod spatial_audio;
 pub mod ssao;
 pub mod static_mesh;
+pub mod sun_levels;
 mod texture_jobs;
 pub mod trigger;
 pub mod tween;

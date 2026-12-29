@@ -239,7 +239,7 @@ mod tests {
         });
         let ibl = crate::ibl::IblGpu::new(&device);
         let local = crate::shadow_local::LocalShadowGpu::new(&device);
-        let shadow = crate::render::depth_view(&device, 4, 4, "test shadow", true);
+        let shadow = crate::sun_levels::SunMap::new(&device, 4, 1).all;
         let compare = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()

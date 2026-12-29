@@ -484,7 +484,7 @@ impl Registry {
         r.resource(
             "render.settings",
             "render",
-            json!({"accent":"rgb[3]","shadow_extent":"positive number","shadow_follow_camera":"optional bool (default false): center sun shadow box on active camera focus"}),
+            json!({"accent":"rgb[3]","shadow_extent":"positive number","shadow_follow_camera":"optional bool (default false): center sun shadow box on active camera focus","shadow_distance":"optional 1..1000 (m): sun shadows reach this far from their center, coarser beyond shadow_extent (up to 3 shadow maps); absent = only shadow_extent"}),
             |v| {
                 let s: RenderSettings = serde_json::from_value(v.clone())?;
                 ensure!(
@@ -492,7 +492,8 @@ impl Registry {
                         .iter()
                         .all(|&v| v.is_finite() && (0.0..=1.0).contains(&v))
                         && s.shadow_extent.is_finite()
-                        && (1.0..=1000.0).contains(&s.shadow_extent),
+                        && (1.0..=1000.0).contains(&s.shadow_extent)
+                        && s.shadow_distance.is_none_or(|far| (1.0..=1000.0).contains(&far)),
                     "invalid render settings"
                 );
                 Ok(())

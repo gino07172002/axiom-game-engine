@@ -37,6 +37,7 @@ fn fixture() -> Store {
         active: false,
         environment: None,
         shadow_extent: None,
+        shadow_distance: None,
         exclusive_group: None,
     }];
     Store::memory_with(Registry::core(), world).unwrap()

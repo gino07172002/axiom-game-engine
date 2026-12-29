@@ -108,6 +108,7 @@ fn disabled_and_scene_inactive_lights_are_not_drawn() {
         active: false,
         environment: None,
         shadow_extent: None,
+        shadow_distance: None,
         exclusive_group: None,
     });
     let runtime = WorldRuntime::new(world, 1, installed_registry()).unwrap();

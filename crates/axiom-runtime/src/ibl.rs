@@ -1651,8 +1651,9 @@ pub fn frame_world_signature_with_shadow(frame: &RenderFrame, shadow_texels: u32
     for c in frame.settings.accent {
         c.to_bits().hash(&mut h);
     }
-    // Not where it is: a capture in a world with a moving shadow centre renders its own shadow.
-    frame.shadow_center.is_some().hash(&mut h);
+    // Not where it is: a capture in a world with a moving shadow centre, or with shadows that
+    // reach far, renders its own shadow.
+    (frame.shadow_center.is_some() || crate::sun_levels::reach_far(frame)).hash(&mut h);
     // A first sky counts here, also for the probes that do not capture the sky.
     crate::lighting::authored(frame).hash(&mut h);
     // Hash custom shader/material value content (stable across unrelated WorldRuntime rebuilds).
@@ -5247,7 +5248,7 @@ mod tests {
             &scene_shader,
             crate::hdr::HDR_FORMAT,
         );
-        let shadow_view = crate::render::depth_view(&device, 64, 64, "test shadow", true);
+        let shadow_view = crate::sun_levels::SunMap::new(&device, 64, 1).all;
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("test shadow pcf"),
             compare: Some(wgpu::CompareFunction::LessEqual),
@@ -5342,6 +5343,8 @@ mod tests {
                 sky_viewport: [0.0, 0.0, IBL_CUBEMAP_RES as f32, IBL_CUBEMAP_RES as f32],
                 cells: bytemuck::Zeroable::zeroed(),
                 near_fade: [0.0; 4],
+                sun_far: [[[0.0; 4]; 4]; 2],
+                sun_levels: [0.0; 4],
             };
             let slot_idx = (CAPTURE_SLOT_BASE + face) as u64;
             queue.write_buffer(

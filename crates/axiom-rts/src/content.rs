@@ -367,6 +367,7 @@ pub fn demo_world(population: usize) -> Result<World> {
             accent: [0.2, 0.85, 0.7],
             shadow_extent: 64.0,
             shadow_follow_camera: false,
+            shadow_distance: None,
         }),
     );
     w.resources.insert("input.bindings".into(),json!({"axes":{"camera.x":{"positive":"KeyD","negative":"KeyA"},"camera.z":{"positive":"KeyS","negative":"KeyW"},"camera.zoom":{"positive":"KeyE","negative":"KeyQ"}},"buttons":{},"capture_pointer":false}));

@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, Weak};
 const SUN_SHADOW_RANGE: f32 = 190.0;
 /// How many texels beside a point a shadow map is still read for it: the corner of the bilinear
 /// 3x3 filter and the offset along the normal (shadow.wgsl, shadow_local.wgsl).
-const FILTER_TEXELS: f32 = 4.5;
+pub(crate) const FILTER_TEXELS: f32 = 4.5;
 /// The smallest sun shadow map a renderer uses (`Renderer::set_shadow_texels`): the shadow
 /// quality of the player decides nothing here.
 const COARSEST_SUN_MAP: f32 = 512.0;
@@ -168,7 +168,7 @@ impl Casting {
 pub(crate) struct MainPasses {
     views: Vec<([Vec4; 6], Option<crate::rooms::Seen>)>,
     rooms: Option<Arc<crate::rooms::Rooms>>,
-    /// The matrix of the sun shadow map, when meshes are in one.
+    /// The matrix of the (widest) sun shadow map, when meshes are in one.
     sun_map: Option<Mat4>,
     casting: Casting,
 }
@@ -191,7 +191,10 @@ impl MainPasses {
         Self {
             views: views.collect(),
             rooms: frame.rooms.clone(),
-            sun_map: (lighting.shadow && lighting.authored).then_some(lighting.light_vp),
+            sun_map: (lighting.shadow && lighting.authored).then(|| {
+                let maps = lighting.sun_levels.maps();
+                maps[maps.len() - 1]
+            }),
             casting: Casting::with_plan(frame, &lighting.local_shadows),
         }
     }

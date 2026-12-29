@@ -1,4 +1,5 @@
 use crate::blended::Surface;
+use crate::mesh_render::Casts;
 use crate::presentation::{Instance, RenderFrame, RenderView};
 use anyhow::{Context, Result};
 use axiom_core::settings::SsaoQuality;
@@ -37,6 +38,15 @@ pub(crate) const GLOBALS_SIZE: u64 = std::mem::size_of::<Globals>() as u64;
 const _: () = assert!(GLOBALS_SIZE <= GLOBALS_STRIDE as u64);
 /// Byte offset of `light_vp` in `Globals` (the only field the depth passes read).
 const LIGHT_VP_OFFSET: u64 = std::mem::offset_of!(Globals, light_vp) as u64;
+/// The slots after those of the probe captures: the sun shadow maps wider than the first.
+const SUN_LEVEL_SLOT_BASE: usize = crate::ibl::CAPTURE_SLOT_BASE + crate::ibl::CAPTURE_FACE_SLOTS;
+/// The slot with the matrix of a sun shadow map; the first is that of the cameras.
+fn sun_level_slot(level: usize) -> u32 {
+    match level {
+        0 => 0,
+        _ => (SUN_LEVEL_SLOT_BASE + level - 1) as u32,
+    }
+}
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct Globals {
@@ -54,6 +64,8 @@ pub(crate) struct Globals {
     pub(crate) sky_viewport: [f32; 4],
     pub(crate) cells: crate::lighting::LightCells,
     pub(crate) near_fade: [f32; 4],
+    pub(crate) sun_far: [[[f32; 4]; 4]; crate::sun_levels::MAX - 1],
+    pub(crate) sun_levels: [f32; 4],
 }
 
 /// Draw commands the last `Renderer::render` recorded, counted on the CPU while recording (no
@@ -111,7 +123,7 @@ pub struct Renderer {
     instances: wgpu::Buffer,
     depth: wgpu::TextureView,
     depth_epoch: u64,
-    shadow: wgpu::TextureView,
+    shadow: crate::sun_levels::SunMap,
     can_capture: bool,
     /// While a blended surface sees the picture behind it.
     behind: Option<crate::scene_behind::SceneBehind>,
@@ -433,7 +445,7 @@ impl Renderer {
         surface.configure(&device, &config);
         let timer = crate::gpu_timing::GpuTimer::new(adapter.features(), device.features(), &queue);
         let depth = depth_view(&device, config.width, config.height, "scene depth", true);
-        let shadow = depth_view(&device, 2048, 2048, "sun shadow", true);
+        let shadow = crate::sun_levels::SunMap::new(&device, 2048, 1);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow PCF"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -445,9 +457,10 @@ impl Renderer {
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera globals"),
-            // Camera slots, then local shadow faces, then reflection probe cubemap capture faces.
+            // Camera slots, then local shadow faces, then reflection probe cubemap capture faces,
+            // then the wider sun shadow maps.
             size: u64::from(GLOBALS_STRIDE)
-                * (crate::ibl::CAPTURE_SLOT_BASE + crate::ibl::CAPTURE_FACE_SLOTS) as u64,
+                * (SUN_LEVEL_SLOT_BASE + crate::sun_levels::MAX - 1) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -472,7 +485,7 @@ impl Renderer {
             &device,
             &layout,
             &uniform,
-            &shadow,
+            &shadow.all,
             &sampler,
             &local_shadows,
             &ibl,
@@ -557,7 +570,7 @@ impl Renderer {
             &queue,
             format,
             &uniform,
-            &shadow,
+            &shadow.all,
             &sampler,
             &local_shadows,
             &ibl,
@@ -725,7 +738,7 @@ impl Renderer {
         }
     }
 
-    /// Player `quality.shadows` (plan S4): the sun shadow map's size. A change replaces the
+    /// Player `quality.shadows` (plan S4): the size of each sun shadow map. A change replaces the
     /// depth texture (allocation only, no upload) and rebinds the scene; the next frame's
     /// depth pass fills it.
     pub fn set_shadow_texels(&mut self, texels: u32) {
@@ -734,12 +747,13 @@ impl Renderer {
             return;
         }
         self.shadow_texels = texels;
-        self.shadow = depth_view(&self.device, texels, texels, "sun shadow", true);
+        let layers = self.shadow.layers.len();
+        self.shadow = crate::sun_levels::SunMap::new(&self.device, texels, layers);
         self.bind = scene_bind(
             &self.device,
             &self.scene_layout,
             &self.uniform,
-            &self.shadow,
+            &self.shadow.all,
             &self.shadow_sampler,
             &self.local_shadows,
             &self.ibl,
@@ -747,7 +761,7 @@ impl Renderer {
         self.meshes.rebind_camera(
             &self.device,
             &self.uniform,
-            &self.shadow,
+            &self.shadow.all,
             &self.shadow_sampler,
             &self.local_shadows,
             &self.ibl,
@@ -773,10 +787,10 @@ impl Renderer {
         self.ssao.quality = quality;
     }
 
-    /// `observe` -> `metrics.quality`: the sun shadow map size, whether the player allows FXAA,
-    /// how ambient occlusion is drawn and the pixels of the world (`display.render_scale`).
+    /// `observe` -> `metrics.quality`: the sun shadow map size and how many there are, whether the
+    /// player allows FXAA, how ambient occlusion is drawn and the pixels of the world (`display.render_scale`).
     pub fn quality_observation(&self) -> serde_json::Value {
-        serde_json::json!({"shadow_map":self.shadow_texels,"fxaa":self.player_fxaa,"ssao":self.ssao.quality.name(),"world_size":self.world_size()})
+        serde_json::json!({"shadow_map":self.shadow_texels,"shadow_levels":self.shadow.layers.len(),"fxaa":self.player_fxaa,"ssao":self.ssao.quality.name(),"world_size":self.world_size()})
     }
 
     /// The present mode the surface is configured with, as `observe` reports it.
@@ -1379,6 +1393,7 @@ impl Renderer {
             self.local_lights = (lighting.local_count, lighting.dropped);
         }
         let light_vp = lighting.light_vp;
+        let (sun_far, sun_levels) = lighting.sun_levels.uniform();
         let sky = lighting.sky_uniform();
         let locals = &lighting.locals[..lighting.local_count];
         if self.light_cells.0 != locals {
@@ -1457,6 +1472,8 @@ impl Renderer {
                 sky_viewport: viewport,
                 cells,
                 near_fade: [0.0; 4],
+                sun_far,
+                sun_levels,
             };
             if let Some(fade) = snapshot.near_fades.iter().find(|f| f.view == v.id) {
                 global.near_fade[..2].copy_from_slice(&fade.range);
@@ -1513,9 +1530,24 @@ impl Renderer {
         // when the view comes back).
         if snapshot.draw_world {
             self.queue.write_buffer(&self.uniform, 0, &uniforms);
+            let sun_maps = lighting.sun_levels.maps();
+            for (level, map) in sun_maps.iter().enumerate().skip(1) {
+                let slot = u64::from(sun_level_slot(level) * GLOBALS_STRIDE);
+                let map = map.to_cols_array();
+                let at = slot + LIGHT_VP_OFFSET;
+                (self.queue).write_buffer(&self.uniform, at, bytemuck::bytes_of(&map));
+            }
             let mut need_rebind = self
                 .local_shadows
                 .ensure(&self.device, &lighting.local_shadows);
+            if self.shadow.layers.len() != sun_maps.len() {
+                self.shadow = crate::sun_levels::SunMap::new(
+                    &self.device,
+                    self.shadow_texels,
+                    sun_maps.len(),
+                );
+                need_rebind = true;
+            }
             if let Some(plan) = &ibl_plan {
                 if self
                     .ibl
@@ -1529,7 +1561,7 @@ impl Renderer {
                     &self.device,
                     &self.scene_layout,
                     &self.uniform,
-                    &self.shadow,
+                    &self.shadow.all,
                     &self.shadow_sampler,
                     &self.local_shadows,
                     &self.ibl,
@@ -1537,7 +1569,7 @@ impl Renderer {
                 self.meshes.rebind_camera(
                     &self.device,
                     &self.uniform,
-                    &self.shadow,
+                    &self.shadow.all,
                     &self.shadow_sampler,
                     &self.local_shadows,
                     &self.ibl,
@@ -1602,9 +1634,11 @@ impl Renderer {
                             }
                         }
                         // A moving shadow centre (it follows the camera) must not decide what a
-                        // capture shows: its signature leaves the centre out.
+                        // capture shows: its signature leaves the centre out. Nor do the maps that
+                        // reach far, whose depth goes further than `probe_reach` counts with.
                         let probe_light_vp = if lighting.shadow
                             && (snapshot.shadow_center.is_some()
+                                || sun_levels[0] > 0.0
                                 || sp.position.length() > main_shadow_extent * 0.25)
                         {
                             probe_custom_shadow[slot] = true;
@@ -1653,6 +1687,8 @@ impl Renderer {
                                 sky_viewport: [0.0, 0.0, res, res],
                                 cells: probe_cells,
                                 near_fade: [0.0; 4],
+                                sun_far,
+                                sun_levels: [0.0; 4],
                             };
                             let slot_idx = (crate::ibl::CAPTURE_SLOT_BASE + slot * 6 + face) as u64;
                             self.queue.write_buffer(
@@ -1693,7 +1729,7 @@ impl Renderer {
             let size = [self.config.width, self.config.height];
             self.meshes
                 .cull(|| crate::probe_reach::MainPasses::of(snapshot, views, size, &lighting));
-            self.meshes.sort_casters(&self.device, &self.queue);
+            (self.meshes).sort_casters(&self.device, &self.queue, &lighting.sun_levels);
             let eyes = views.iter().map(|v| v.eye);
             self.meshes.sort_near_first(&self.device, &self.queue, eyes);
             if strict {
@@ -1805,12 +1841,13 @@ impl Renderer {
             }
         };
         let render_sun_shadow =
-            |enc: &mut wgpu::CommandEncoder, camera_offset: u32, stats: &mut FrameStats| {
+            |enc: &mut wgpu::CommandEncoder, level: usize, stats: &mut FrameStats| {
+                let camera_offset = sun_level_slot(level) * GLOBALS_STRIDE;
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("sun depth"),
                     color_attachments: &[],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.shadow,
+                        view: &self.shadow.layers[level],
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(1.0),
                             store: wgpu::StoreOp::Store,
@@ -1828,15 +1865,20 @@ impl Renderer {
                 // Imported / procedural meshes cast only where they also receive (authored
                 // lighting), so the legacy look keeps its cube-only shadow map.
                 if lighting.authored {
-                    let (calls, triangles) =
-                        self.meshes
-                            .draw_shadow(&mut pass, &self.shaders, camera_offset, false);
+                    let (calls, triangles) = self.meshes.draw_shadow(
+                        &mut pass,
+                        &self.shaders,
+                        camera_offset,
+                        Casts::Sun(level as u8),
+                    );
                     stats.add(calls, triangles);
                 }
             };
         // Sun 0 without shadows: the shadow map is not sampled, so skip its depth pass.
         if lighting.shadow && snapshot.draw_world {
-            render_sun_shadow(&mut encoder, 0, &mut stats);
+            for level in 0..lighting.sun_levels.maps().len() {
+                render_sun_shadow(&mut encoder, level, &mut stats);
+            }
             self.timer
                 .mark(&mut encoder, crate::gpu_timing::Section::Shadows);
         }
@@ -1853,7 +1895,8 @@ impl Renderer {
                     pass.set_vertex_buffer(1, self.instances.slice(..));
                     cast_cubes(pass, &mut stats);
                     let (calls, triangles) =
-                        self.meshes.draw_shadow(pass, &self.shaders, offset, false);
+                        self.meshes
+                            .draw_shadow(pass, &self.shaders, offset, Casts::Lamps);
                     stats.add(calls, triangles);
                 },
             );
@@ -1876,7 +1919,7 @@ impl Renderer {
             let geometry_ref = &geometry;
             let device_ref = &self.device;
             let queue_ref = &self.queue;
-            let shadow_view_ref = &self.shadow;
+            let shadow_view_ref = &self.shadow.layers[0];
             let shadow_pipe_ref = &self.shadow_pipeline;
             let shadow_bind_ref = &self.shadow_bind;
             let authored_lighting = lighting.authored;
@@ -1910,7 +1953,12 @@ impl Renderer {
                 }
                 if authored_lighting {
                     // Offset 0 is the frame's own shadow map again.
-                    meshes_ref.draw_shadow(&mut spass, shaders_ref, cam_offset, cam_offset != 0);
+                    let casts = if cam_offset == 0 {
+                        Casts::Sun(0)
+                    } else {
+                        Casts::Probe
+                    };
+                    meshes_ref.draw_shadow(&mut spass, shaders_ref, cam_offset, casts);
                 }
             };
             let blended = &mut blended;
@@ -2765,7 +2813,7 @@ pub(crate) fn scene_bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout 
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
                     multisampled: false,
                 },
                 count: None,
@@ -3296,7 +3344,7 @@ mod tests {
         let [.., pipeline] =
             scene_color_pipelines(&device, (&pipeline_layout, &layout), &shader, format);
         let depth = depth_view(&device, SIDE, SIDE, "test depth", false);
-        let shadow = depth_view(&device, 4, 4, "test shadow", true);
+        let shadow = crate::sun_levels::SunMap::new(&device, 4, 1).all;
         let compare = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
