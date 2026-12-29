@@ -597,8 +597,9 @@ mod tests {
             let i = i as usize;
             let mut v = asset.vertices[i].clone();
             v.uv1 = Vec2::ZERO;
-            // Made by the engine and written down, it is rounded once more when it is read.
+            // Made by the engine and written down, they are rounded once more when they are read.
             v.tangent = v.tangent.map(|t| (t * 1.0e4).round() + 0.0);
+            v.normal = (v.normal * 1.0e4).round() + Vec3::ZERO;
             let own = asset.morphs.offsets[i] as usize..asset.morphs.offsets[i + 1] as usize;
             format!("{v:?} {:?}", &asset.morphs.deltas[own])
         };

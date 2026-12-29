@@ -14,6 +14,9 @@ pub struct Job {
     /// Surfaces the light is thrown back by on its way.
     #[serde(default = "bounces")]
     pub bounces: u32,
+    /// Smooth the noise that few rays leave.
+    #[serde(default = "yes")]
+    pub denoise: bool,
     /// Entities that get a lightmap. As in every list of entities here, `*` stands for any text.
     pub targets: Vec<String>,
     /// Entities that are not there for the bake.
@@ -51,6 +54,9 @@ fn texels_per_meter() -> f32 {
 }
 fn samples() -> u32 {
     64
+}
+fn yes() -> bool {
+    true
 }
 fn bounces() -> u32 {
     4

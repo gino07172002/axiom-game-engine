@@ -171,6 +171,10 @@ enum Command {
         /// Default: all processors but one. The result is the same with any number.
         #[arg(long)]
         threads: Option<usize>,
+        /// Folder that keeps the light of each layer, so that only what changed is baked again.
+        /// It can be deleted at any time.
+        #[arg(long)]
+        cache: Option<PathBuf>,
     },
     /// Drive a running editor (--connect): select/frame objects, switch dock, capture a PNG.
     View {
@@ -840,7 +844,13 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
         )?;
         return print(&report, cli.pretty);
     }
-    if let Command::LightmapBake { job, out, threads } = command {
+    if let Command::LightmapBake {
+        job,
+        out,
+        threads,
+        cache,
+    } = command
+    {
         ensure!(cli.connect.is_none(), "lightmap-bake cannot use --connect");
         let pack = cli.pack.context("lightmap-bake requires --pack DIR")?;
         let text = axiom_core::read_bounded_string(&job, 1_048_576, "bake job")?;
@@ -848,14 +858,20 @@ fn execute(registry: axiom_runtime::world::RuntimeRegistry) -> Result<()> {
         let threads = threads.unwrap_or_else(axiom_bake::default_threads);
         ensure!((1..=256).contains(&threads), "threads must be 1..256");
         let shown = AtomicUsize::new(0);
-        let report =
-            axiom_bake::bake_package(&pack, &job, &out, &registry, threads, &|done, all| {
-                let percent = done * 100 / all.max(1);
-                // One line per tenth.
-                if percent / 10 > shown.fetch_max(percent / 10, Ordering::Relaxed) {
-                    eprintln!("baked {done} of {all} texels ({percent} %)");
-                }
-            })?;
+        let progress = |done: usize, all: usize| {
+            let percent = done * 100 / all.max(1);
+            // One line per tenth.
+            if percent / 10 > shown.fetch_max(percent / 10, Ordering::Relaxed) {
+                eprintln!("baked {done} of {all} texels ({percent} %)");
+            }
+            true
+        };
+        let run = axiom_bake::Run {
+            threads,
+            cache: cache.as_deref(),
+            progress: &progress,
+        };
+        let report = axiom_bake::bake_package(&pack, &job, &out, &registry, &run)?;
         return print(&report, cli.pretty);
     }
     if let Command::Editor {

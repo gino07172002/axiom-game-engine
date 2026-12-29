@@ -79,14 +79,25 @@ impl Point {
     }
 }
 
+/// The light of a place in one layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Lit {
+    /// Straight from the lamps, when the layer has that: exact.
+    pub straight: Vec3,
+    /// By way of other surfaces and from the environment: the mean of the rays.
+    pub around: Vec3,
+    /// How far off that mean may be, squared.
+    pub variance: Vec3,
+}
+
 /// The light of each layer.
-pub type Lit = [Vec3; MAX_LIGHTMAP_LAYERS];
+pub type Lits = [Lit; MAX_LIGHTMAP_LAYERS];
 
 pub struct Tracer<'a> {
     pub scene: &'a Scene,
-    /// At most as many as in [`Lit`]. The rays do not depend on them: a layer is the same whatever
+    /// At most as many as in [`Lits`]. The rays do not depend on them: a layer is the same whatever
     /// others are baked with it.
-    pub layers: &'a [Light],
+    pub layers: &'a [&'a Light],
     pub samples: u32,
     pub bounces: u32,
 }
@@ -121,9 +132,10 @@ impl Tracer<'_> {
 
     /// The light at `p`, the `texel`th place asked for, or `None` when it is inside of something:
     /// most of what is around it shows its back.
-    pub fn at(&self, p: &Point, texel: u64, rays: &mut u64) -> Option<Lit> {
+    pub fn at(&self, p: &Point, texel: u64, rays: &mut u64) -> Option<Lits> {
         let mut inside = 0;
-        let mut sum = Lit::default();
+        // Of the rays and of their squares.
+        let mut sums = [[Vec3::ZERO; 2]; MAX_LIGHTMAP_LAYERS];
         let turn = Random::new(texel, 0).pair();
         for sample in 0..self.samples {
             let mut random = Random::new(texel, u64::from(sample) + 1);
@@ -136,13 +148,14 @@ impl Tracer<'_> {
             let mut from = *p;
             let mut uv = even;
             let mut left = Vec3::ONE;
+            let mut found = [Vec3::ZERO; MAX_LIGHTMAP_LAYERS];
             for bounce in 0..=self.bounces {
                 let direction = from.direction(uv);
                 *rays += 1;
                 let hit =
                     (self.scene.bvh).closest(from.at, direction, 0.0, FAR, |h| self.scene.solid(h));
                 let Some(hit) = hit else {
-                    for (sum, light) in sum.iter_mut().zip(self.layers) {
+                    for (sum, light) in found.iter_mut().zip(self.layers) {
                         if let Some(environment) = &light.environment {
                             *sum += left * environment.from(from.normal, direction);
                         }
@@ -165,22 +178,30 @@ impl Tracer<'_> {
                 if left == Vec3::ZERO {
                     break;
                 }
-                for (sum, light) in sum.iter_mut().zip(self.layers) {
+                for (sum, light) in found.iter_mut().zip(self.layers) {
                     *sum += left * self.lamps(light, &from, rays);
                 }
                 uv = random.pair();
+            }
+            for ([sum, squares], found) in sums.iter_mut().zip(found) {
+                *sum += found;
+                *squares += found * found;
             }
         }
         if inside * 2 > self.samples {
             return None;
         }
-        for (sum, light) in sum.iter_mut().zip(self.layers) {
-            *sum /= self.samples as f32;
+        let count = self.samples as f32;
+        let mut lits = Lits::default();
+        for ((lit, light), [sum, squares]) in lits.iter_mut().zip(self.layers).zip(sums) {
+            lit.around = sum / count;
+            let spread = (squares / count - lit.around * lit.around).max(Vec3::ZERO);
+            lit.variance = spread / (count - 1.0).max(1.0);
             if light.direct {
-                *sum += self.lamps(light, p, rays);
+                lit.straight = self.lamps(light, p, rays);
             }
         }
-        Some(sum)
+        Some(lits)
     }
 }
 

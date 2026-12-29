@@ -2,6 +2,8 @@
 //! not depend on it. The result is the same for the same input, however many threads work.
 pub mod atlas;
 pub mod bvh;
+mod cache;
+pub mod denoise;
 pub mod hdr;
 pub mod job;
 pub mod light;
@@ -26,7 +28,7 @@ use serde_json::{json, Value};
 use std::{
     path::Path,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Mutex,
     },
     time::Instant,
@@ -50,6 +52,16 @@ pub struct Baked {
     /// that of their neighbours.
     pub texels: Vec<[usize; 2]>,
     pub rays: u64,
+}
+
+/// What a bake uses besides what it bakes.
+pub struct Run<'a> {
+    pub threads: usize,
+    /// Folder that keeps the light of each layer, by all that it depends on.
+    pub cache: Option<&'a Path>,
+    /// Hears how many texels of how many are done, from any thread. The bake ends when it says
+    /// `false`.
+    pub progress: &'a (dyn Fn(usize, usize) -> bool + Sync),
 }
 
 /// A texel of a target and what it shows.
@@ -122,16 +134,14 @@ fn work(targets: &[Target], places: &Places) -> Result<Vec<Work>> {
     Ok(work)
 }
 
-/// Bakes the light of each layer. `progress` hears how many texels of how many are done, from any
-/// thread.
+/// Bakes the light of each layer.
 pub fn bake(
     scene: &Scene,
     targets: &[Target],
     places: &Places,
-    layers: &[Light],
+    layers: &[&Light],
     job: &Job,
-    threads: usize,
-    progress: &(dyn Fn(usize, usize) + Sync),
+    run: &Run,
 ) -> Result<Baked> {
     ensure!(layers.len() <= MAX_LIGHTMAP_LAYERS, "too many layers");
     let work = work(targets, places)?;
@@ -142,52 +152,85 @@ pub fn bake(
         bounces: job.bounces,
     };
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    let results = Mutex::new((vec![None; work.len()], 0u64));
+    // By texel and layer.
+    let blank = vec![None; work.len() * layers.len()];
+    let results = Mutex::new((blank, 0u64));
+    let ended = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        for _ in 0..threads.max(1) {
-            scope.spawn(|| loop {
-                let from = next.fetch_add(PORTION, Ordering::Relaxed);
-                let Some(rest) = work.get(from..).filter(|w| !w.is_empty()) else {
-                    return;
-                };
-                let portion = &rest[..rest.len().min(PORTION)];
-                let mut rays = 0;
-                let lit: Vec<_> = (portion.iter().zip(from as u64..))
-                    .map(|(w, i)| tracer.at(&w.point, i, &mut rays))
-                    .collect();
-                {
-                    let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
-                    results.0[from..from + lit.len()].copy_from_slice(&lit);
-                    results.1 += rays;
+        for _ in 0..run.threads.max(1) {
+            scope.spawn(|| {
+                while !ended.load(Ordering::Relaxed) {
+                    let from = next.fetch_add(PORTION, Ordering::Relaxed);
+                    let Some(rest) = work.get(from..).filter(|w| !w.is_empty()) else {
+                        return;
+                    };
+                    let portion = &rest[..rest.len().min(PORTION)];
+                    let mut rays = 0;
+                    let lit: Vec<_> = (portion.iter().zip(from as u64..))
+                        .flat_map(|(w, i)| {
+                            let lits = tracer.at(&w.point, i, &mut rays);
+                            (0..layers.len()).map(move |layer| lits.map(|l| l[layer]))
+                        })
+                        .collect();
+                    {
+                        let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
+                        let at = from * layers.len();
+                        results.0[at..at + lit.len()].copy_from_slice(&lit);
+                        results.1 += rays;
+                    }
+                    let count = done.fetch_add(portion.len(), Ordering::Relaxed) + portion.len();
+                    if !(run.progress)(count, work.len()) {
+                        ended.store(true, Ordering::Relaxed);
+                    }
                 }
-                let count = done.fetch_add(lit.len(), Ordering::Relaxed) + lit.len();
-                progress(count, work.len());
             });
         }
     });
+    ensure!(!ended.into_inner(), "the bake was ended");
     let (lit, rays) = results.into_inner().unwrap_or_else(|e| e.into_inner());
 
-    let blank = |(w, h): &(u32, u32)| (w * h) as usize;
     let mut texels = vec![[0; 2]; targets.len()];
-    for (w, light) in work.iter().zip(&lit) {
-        texels[w.target][usize::from(light.is_none())] += 1;
+    for (w, lits) in work.iter().zip(lit.chunks_exact(layers.len())) {
+        texels[w.target][usize::from(lits[0].is_none())] += 1;
     }
     let mut images = vec![];
     for layer in 0..layers.len() {
-        let mut pages: Vec<_> = (places.pages.iter())
-            .map(|p| (vec![Vec3::ZERO; blank(p)], vec![false; blank(p)]))
-            .collect();
-        for (w, light) in work.iter().zip(&lit) {
-            if let Some(light) = light {
-                let (pixels, valid) = &mut pages[places.rects[w.target].0];
-                (pixels[w.pixel], valid[w.pixel]) = (light[layer], true);
+        let mut pages = vec![];
+        for (page, &(width, height)) in places.pages.iter().enumerate() {
+            let own = (work
+                .iter()
+                .zip(lit.iter().skip(layer).step_by(layers.len())))
+            .filter(|(w, _)| places.rects[w.target].0 == page)
+            .filter_map(|(w, lit)| Some((w, lit.as_ref()?)));
+            let mut pixels = vec![Vec3::ZERO; (width * height) as usize];
+            let mut valid = vec![false; pixels.len()];
+            if job.denoise {
+                let mut shown = vec![None; pixels.len()];
+                for (w, lit) in own.clone() {
+                    shown[w.pixel] = Some(denoise::Texel {
+                        light: lit.around,
+                        variance: lit.variance,
+                        at: w.point.at,
+                        normal: w.point.normal,
+                    });
+                }
+                let apart = 1.0 / job.texels_per_meter;
+                pixels = denoise::denoise(&shown, width, height, apart, run.threads)?;
+            } else {
+                for (w, lit) in own.clone() {
+                    pixels[w.pixel] = lit.around;
+                }
             }
+            for (w, lit) in own {
+                pixels[w.pixel] += lit.straight;
+                valid[w.pixel] = true;
+            }
+            for (_, rect) in places.rects.iter().filter(|(p, _)| *p == page) {
+                spread(&mut pixels, &mut valid, width, rect)?;
+            }
+            pages.push(pixels);
         }
-        for (page, rect) in &places.rects {
-            let (pixels, valid) = &mut pages[*page];
-            spread(pixels, valid, places.pages[*page].0, rect)?;
-        }
-        images.push(pages.into_iter().map(|(pixels, _)| pixels).collect());
+        images.push(pages);
     }
     Ok(Baked {
         images,
@@ -225,8 +268,7 @@ pub fn bake_package(
     job: &Job,
     out: &Path,
     registry: &RuntimeRegistry,
-    threads: usize,
-    progress: &(dyn Fn(usize, usize) + Sync),
+    run: &Run,
 ) -> Result<Value> {
     let started = Instant::now();
     let output = output::Output::prepare(pack, out)?;
@@ -252,14 +294,44 @@ pub fn bake_package(
     output.check(&plan)?;
     let read = started.elapsed();
 
-    let baked = bake(&scene, &targets, &places, &lights, job, threads, progress)?;
-    let maps = output.write(&plan, &baked.images, registry)?;
-    let shown: Vec<_> = (targets.iter().zip(&places.rects).zip(&baked.texels))
-        .map(|((t, (page, r)), [own, inside])| {
-            json!({"id": t.id, "shared": t.shared, "page": page + 1,
-                "rect": [r.x, r.y, r.width, r.height], "texels": own + inside, "inside": inside})
-        })
+    let cache = (run.cache)
+        .map(|folder| cache::Cache::new(folder, &scene, &targets, &places, job))
+        .transpose()?;
+    let known: Vec<Option<cache::Entry>> = (lights.iter())
+        .map(|light| cache.as_ref()?.read(light))
         .collect();
+    let mut rays = 0;
+    let missing: Vec<&Light> = (lights.iter().zip(&known))
+        .filter_map(|(light, known)| known.is_none().then_some(light))
+        .collect();
+    let mut texels = known.iter().flatten().map(|k| k.texels.clone()).next();
+    let mut fresh = vec![];
+    if !missing.is_empty() {
+        let baked = bake(&scene, &targets, &places, &missing, job, run)?;
+        if let Some(cache) = &cache {
+            for (light, pages) in missing.iter().zip(&baked.images) {
+                cache.write(light, pages, &baked.texels)?;
+            }
+        }
+        (rays, texels, fresh) = (baked.rays, Some(baked.texels), baked.images);
+    }
+    let cached: Vec<&str> = (job.layers.iter().zip(&known))
+        .filter_map(|(layer, known)| known.as_ref().map(|_| layer.map.as_str()))
+        .collect();
+    let mut fresh = fresh.into_iter();
+    let images: Vec<_> = (known.into_iter())
+        .filter_map(|known| known.map(|k| k.pages).or_else(|| fresh.next()))
+        .collect();
+    let maps = output.write(&plan, &images, registry)?;
+    let shown: Vec<_> = (targets
+        .iter()
+        .zip(&places.rects)
+        .zip(texels.iter().flatten()))
+    .map(|((t, (page, r)), [own, inside])| {
+        json!({"id": t.id, "shared": t.shared, "page": page + 1,
+                "rect": [r.x, r.y, r.width, r.height], "texels": own + inside, "inside": inside})
+    })
+    .collect();
     let lights: Vec<_> = (job.layers.iter().zip(&lights))
         .map(|(layer, light)| json!({"map": layer.map, "lights": light.ids}))
         .collect();
@@ -270,8 +342,9 @@ pub fn bake_package(
         "models": models.iter().map(|m| output.inside(m)).collect::<Result<Vec<_>>>()?,
         "layers": lights,
         "triangles": scene.corners.len(),
-        "rays": baked.rays,
-        "threads": threads,
+        "cached": cached,
+        "rays": rays,
+        "threads": run.threads,
         "seconds": {"read": read.as_secs_f32(), "all": started.elapsed().as_secs_f32()},
     }))
 }

@@ -108,6 +108,7 @@ pub struct Target {
     pub uv: Vec<[Vec2; 3]>,
 }
 
+#[derive(Debug)]
 pub enum Lamp {
     Local(Box<GpuLocalLight>),
     /// Toward it, and its color.
@@ -419,6 +420,14 @@ impl Light {
             direct: layer.direct,
             ids: ids.into_iter().map(String::from).collect(),
         })
+    }
+}
+
+impl Light {
+    /// All that its light depends on, but not the names.
+    pub fn about(&self) -> String {
+        let environment = self.environment.as_ref().map(|e| (e.trilight, &e.sky));
+        format!("{:?} {environment:?} {}", self.lamps, self.direct)
     }
 }
 

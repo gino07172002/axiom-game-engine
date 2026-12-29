@@ -1,5 +1,5 @@
 //! Whole bakes of small packages, against light that can be worked out by hand.
-use axiom_bake::{bake_package, job::Job};
+use axiom_bake::{bake_package, job::Job, Run};
 use axiom_runtime::standard_registry;
 use base64::Engine;
 use glam::{Quat, Vec2, Vec3};
@@ -72,19 +72,30 @@ impl Lab {
         serde_json::from_str(&fs::read_to_string(folder.join("world.json")).unwrap()).unwrap()
     }
     fn try_bake(&self, job: Value, out: &str, threads: usize) -> Result<Value, String> {
-        let mut all = json!({"targets": ["floor"], "texels_per_meter": 4, "samples": 32});
+        let run = Run {
+            threads,
+            cache: None,
+            progress: &|_, _| true,
+        };
+        self.run(job, out, &run)
+    }
+    fn run(&self, job: Value, out: &str, run: &Run) -> Result<Value, String> {
+        let mut all = json!({"targets": ["floor"], "texels_per_meter": 4, "samples": 32,
+            "denoise": false});
         axiom_core::merge_json(&mut all, &job);
         let job = Job::parse(&all.to_string()).map_err(|e| format!("{e:#}"))?;
         let registry = standard_registry();
         let out = self.0.join(out);
-        bake_package(&self.pack(), &job, &out, &registry, threads, &|_, _| {})
-            .map_err(|e| format!("{e:#}"))
+        bake_package(&self.pack(), &job, &out, &registry, run).map_err(|e| format!("{e:#}"))
     }
     fn bake(&self, job: Value) -> Value {
         self.try_bake(job, "out", 4).unwrap()
     }
     fn image(&self) -> Image {
-        let bytes = fs::read(self.0.join("out/lightmaps/light.hdr")).unwrap();
+        self.image_of("out")
+    }
+    fn image_of(&self, out: &str) -> Image {
+        let bytes = fs::read(self.0.join(out).join("lightmaps/light.hdr")).unwrap();
         let decoder = image::codecs::hdr::HdrDecoder::new(std::io::Cursor::new(bytes)).unwrap();
         let width = decoder.metadata().width;
         let image = image::DynamicImage::from_decoder(decoder)
@@ -347,7 +358,7 @@ fn any_number_of_threads_makes_the_same_package() {
     let lab = Lab::new(0.2, entities);
     let layers = json!([{"map": "light", "environment": true, "lights": ["lamp"], "direct": true}]);
     let read = |out: &str, threads| {
-        lab.try_bake(json!({"layers": layers}), out, threads)
+        lab.try_bake(json!({"layers": layers, "denoise": true}), out, threads)
             .unwrap();
         ["world.json", "lightmaps/light.hdr"].map(|f| fs::read(lab.0.join(out).join(f)).unwrap())
     };
@@ -674,4 +685,133 @@ fn light_falls_through_what_is_cut_out() {
     assert!((lit("MASK") - 1.25).abs() < 0.02);
     assert!((lit("BLEND") - 1.25).abs() < 0.02);
     assert!(lit("OPAQUE") < 0.1);
+}
+
+/// A floor with things on it, in the light of the sky and of a lamp.
+fn furnished(intensity: f32, width: f32) -> Vec<Value> {
+    let light = json!({"kind": "point", "range": 6, "intensity": intensity});
+    vec![
+        floor(),
+        lamp("lamp", [0.0, 2.0, 0.0], light),
+        cube("box", [0.7, 0.5, 0.0], [width, 1.0, 0.5]),
+        cube("post", [-1.0, 1.0, -1.0], [0.3, 2.0, 0.3]),
+    ]
+}
+
+#[test]
+fn only_layers_that_changed_are_baked_again() {
+    let lab = Lab::new(0.3, furnished(2.0, 0.5));
+    let folder = lab.0.join("cache");
+    let layers = json!([{"map": "day", "environment": true},
+        {"map": "light", "lights": ["lamp"], "direct": true}]);
+    let mut count = 0;
+    let mut bake = |samples: u32, kept: bool| {
+        count += 1;
+        let run = Run {
+            threads: 3,
+            cache: kept.then_some(folder.as_path()),
+            progress: &|_, _| true,
+        };
+        let out = format!("out-{count}");
+        let job = json!({"layers": layers, "samples": samples, "denoise": true});
+        let report = lab.run(job, &out, &run).unwrap();
+        let files = ["day", "light"]
+            .map(|m| fs::read(lab.0.join(&out).join(format!("lightmaps/{m}.hdr"))).unwrap());
+        (report, files)
+    };
+    let (first, fresh) = bake(16, true);
+    assert_eq!(first["cached"], json!([]));
+    let (again, same) = bake(16, true);
+    assert_eq!(
+        (&again["cached"], &again["rays"]),
+        (&json!(["day", "light"]), &json!(0))
+    );
+    assert_eq!(again["targets"], first["targets"]);
+    assert!(fresh == same);
+    let change = |entities: Vec<Value>| {
+        let mut world = Lab::world(&lab.pack());
+        world["entities"] = json!(entities);
+        lab.write(&world);
+    };
+    // Another lamp: the sky is still the same.
+    change(furnished(3.0, 0.5));
+    let (report, files) = bake(16, true);
+    assert_eq!(report["cached"], json!(["day"]));
+    assert!(files == bake(16, false).1 && files[0] == fresh[0] && files[1] != fresh[1]);
+    // What stands in the light, or how it is baked, concerns all layers.
+    assert_eq!(bake(17, true).0["cached"], json!([]));
+    change(furnished(3.0, 0.6));
+    let (report, files) = bake(16, true);
+    assert_eq!(report["cached"], json!([]));
+    // Files that are not whole count as none.
+    for entry in fs::read_dir(&folder).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..bytes.len() - 12]).unwrap();
+    }
+    let (report, repaired) = bake(16, true);
+    assert_eq!(report["cached"], json!([]));
+    assert!(files == repaired);
+}
+
+#[test]
+fn a_bake_can_be_ended() {
+    let lab = Lab::new(0.3, vec![floor()]);
+    let run = Run {
+        threads: 2,
+        cache: None,
+        progress: &|done, _| done < 64,
+    };
+    let error = lab.run(json!({"layers": sky()}), "out", &run).unwrap_err();
+    assert!(error.contains("ended"), "{error}");
+    assert_eq!(fs::read_dir(&lab.0).unwrap().count(), 1);
+}
+
+/// Against many more rays: less noise, and the shadows around the feet of things still there.
+#[test]
+fn a_denoised_bake_is_closer_to_the_truth() {
+    let lab = Lab::new(0.3, furnished(2.0, 0.5));
+    let layers = json!([{"map": "light", "environment": true, "lights": ["lamp"]}]);
+    let bake = |samples: u32, denoise: bool, out: &str| {
+        let job = json!({"layers": layers, "samples": samples, "denoise": denoise,
+            "texels_per_meter": 12});
+        lab.try_bake(job, out, 6).unwrap();
+        lab.image_of(out).pixels
+    };
+    let truth = bake(6000, false, "truth");
+    let error = |pixels: Vec<Vec3>| {
+        let sum: f32 = (pixels.iter().zip(&truth))
+            .map(|(a, b)| (*a - *b).length_squared())
+            .sum();
+        (sum / truth.len() as f32).sqrt()
+    };
+    let (raw, smooth) = (
+        error(bake(64, false, "raw")),
+        error(bake(64, true, "smooth")),
+    );
+    println!("{raw} {smooth}");
+    assert!(smooth < raw * 0.7, "{raw} {smooth}");
+}
+
+#[test]
+fn light_straight_from_a_lamp_is_not_smoothed() {
+    let lab = Lab::new(0.3, furnished(2.0, 0.5));
+    let layers = |direct| json!([{"map": "light", "lights": ["lamp"], "direct": direct}]);
+    let bake = |direct: bool, bounces: u32, denoise: bool, out: &str| {
+        let job = json!({"layers": layers(direct), "bounces": bounces, "denoise": denoise});
+        lab.try_bake(job, out, 6).unwrap();
+        lab.image_of(out).pixels
+    };
+    let straight = bake(true, 0, false, "straight");
+    assert!(straight.iter().any(|p| p.x > 0.0));
+    assert_eq!(straight, bake(true, 0, true, "smooth"));
+    let (all, around) = (bake(true, 2, true, "all"), bake(false, 2, true, "around"));
+    for ((all, straight), around) in all.iter().zip(&straight).zip(&around) {
+        // Numbers of an .hdr share an exponent.
+        let least = all.max_element() * 0.02 + 1.0e-4;
+        assert!(
+            all.abs_diff_eq(*straight + *around, least),
+            "{all} {straight} {around}"
+        );
+    }
 }
