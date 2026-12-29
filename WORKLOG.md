@@ -1,5 +1,23 @@
 # WORKLOG
 
+## 2026-12-29 — Claude (Opus 5.6) and Codex (gpt-6.2-sol) — Faster start (branch `fast-load`, pushed to `main`)
+
+**Who:** Codex wrote the boot sequence (`app/boot.rs`, `loading.rs`, `Renderer::draw_loading`, `UiHost::loading`) and `Store::install_world`; Claude wrote the loaders and reviewed Codex's part. **Claude's part was not reviewed by Codex.**
+
+**Done:** an embedded picture is decoded once however many models hold it (`import::decode`, keyed by its encoded bytes). A model file is read once. `Asset::key` no longer hashes decoded pixels. A `.glb` that names no other file does not depend on its folder, so changing one model reloads one. `load_many::in_order` loads up to four at a time, with the results and the first error as before. The window opens first and shows the title and a progress bar while the world is built in a job; headless runs keep their order. A pack equal to the current revision writes none.
+
+**From a study of the start-up, not done:** a cooked cache on disk (loading 299 models takes 2.1 s now, so it could save less than that); `wgpu` pipeline cache (Vulkan only in wgpu 24; post pipelines took 0.1 to 0.4 s warm, on a worker). Its claim that 89,000 `stat` calls were a bottleneck did not hold: 0.14 s.
+
+**Verification (debug):** full gate on `4d652cf`: 1899 passed / 0 failed / 9 ignored in 111 programs, doc tests, fmt, clippy, the external fixture and B1-B3 exit 0. 18 mutants, all caught (four were alive at first: one line was redundant and went, three tests got stronger). In a real window (release): the picture of the loading screen looked at, closing while loading ends the process in 1.1 s with exit 0, closing afterwards exits 0, two starts leave one revision. Headless pictures of the large school (292 and 78 models) are the same pixel for pixel as before. `scripts/m1-smoke-test.ps1 -SkipM0` passed (`artifacts/m1-20261229-221455-965`).
+
+**Measured:** `docs/perf-baseline.zh-TW.md`. 299 models 41.9 to 2.1 s; a school of 292 models: window after 41.5 to 2.4 s, loaded after 41.6 to 7.6 s. One run each, warm file cache.
+
+**Not verified:** a cold file cache; the editor and the packaged player in a real window (only `play`); keys held while loading.
+
+**Learned:** a script that asks for `MainWindowHandle` got winit's helper window, and its numbers looked plausible. The tiny picture gave it away.
+
+**Next:** E-14 (sun shadow cascades), E-23 (static colliders), E-35 (lightmap bake tool).
+
 ## 2026-12-29 — Claude (Opus 5.6) — Equal meshes in one draw, highlights of local lights, a sharp panorama sky (E-06 main pass, E-33, E-32; branch `sky-specular`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX** (the user asked to skip it for now); reviewed by myself. Range: `49c9134..60d3792`.
