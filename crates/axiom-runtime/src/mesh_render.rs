@@ -1098,7 +1098,7 @@ impl MeshRenderer {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -2797,28 +2797,12 @@ pub(crate) mod tests {
             contents: &contents,
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let shadow = wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: 4,
-                height: 4,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        };
         MeshRenderer::new(
             device,
             queue,
             wgpu::TextureFormat::Rgba8UnormSrgb,
             &globals,
-            &device
-                .create_texture(&shadow)
-                .create_view(&Default::default()),
+            &crate::sun_levels::SunMap::new(device, 4, 1).all,
             &device.create_sampler(&wgpu::SamplerDescriptor {
                 compare: Some(wgpu::CompareFunction::LessEqual),
                 ..Default::default()
