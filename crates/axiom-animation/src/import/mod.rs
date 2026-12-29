@@ -363,7 +363,7 @@ fn picture_key(bytes: &[u8]) -> PictureKey {
     (bytes.len(), content_hash(bytes), second.finish())
 }
 /// Decodes `bytes`, or takes the pixels of the same picture in another asset. A thread that
-/// wants a picture another one is decoding waits for it. `check` is as in [`decode_new`].
+/// wants a picture another one is decoding waits for it. `check` is for [`decode_new`].
 fn decode(bytes: &[u8], check: impl FnOnce(u32, u32) -> Result<()>) -> Result<Texture> {
     ensure!(
         bytes.len() <= MAX_ENCODED_TEXTURE,
@@ -385,7 +385,6 @@ fn decode(bytes: &[u8], check: impl FnOnce(u32, u32) -> Result<()>) -> Result<Te
     };
     let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(rgba) = known.rgba.upgrade() {
-        check(known.width, known.height)?;
         return Ok(Texture {
             width: known.width,
             height: known.height,
@@ -486,6 +485,71 @@ mod loading_tests {
             threads.map(|t| t.join().unwrap()).to_vec()
         });
         assert_eq!(decoded.iter().sum::<usize>(), 1, "{decoded:?}");
+    }
+
+    /// The same file with another picture beside it is another asset.
+    #[test]
+    fn the_key_names_the_pictures_an_asset_refers_to() {
+        let folder = std::env::temp_dir().join(format!("axiom-asset-key-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut corners = vec![];
+        let floats = [
+            [0f32, 0., 0., 1., 0., 0., 0., 1., 0.].as_slice(),
+            &[0., 0., 1., 0., 0., 1., 0., 0., 1.],
+            &[0., 0., 1., 0., 0., 1.],
+        ];
+        for f in floats.concat() {
+            corners.extend(f.to_le_bytes());
+        }
+        corners.extend([0u8, 0, 1, 0, 2, 0]);
+        std::fs::write(folder.join("a.bin"), &corners).unwrap();
+        let file = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "panel", "mesh": 0}],
+            "images": [{"uri": "a.png"}],
+            "textures": [{"source": 0}],
+            "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+            "meshes": [{"primitives": [{
+                "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+                "indices": 3,
+                "material": 0
+            }]}],
+            "buffers": [{"uri": "a.bin", "byteLength": corners.len()}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 72, "byteLength": 24},
+                {"buffer": 0, "byteOffset": 96, "byteLength": 6}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"},
+                {"bufferView": 3, "componentType": 5123, "count": 3, "type": "SCALAR"}
+            ]
+        });
+        let path = folder.join("a.gltf");
+        std::fs::write(&path, file.to_string()).unwrap();
+        let key = |shade| {
+            std::fs::write(folder.join("a.png"), png(shade)).unwrap();
+            load(&path, &Default::default()).unwrap().key
+        };
+        let first = key(21);
+        assert_ne!(first, key(22));
+        assert_eq!(first, key(21));
+        // So is one with another corner, or with other options.
+        corners[0..4].copy_from_slice(&(-1f32).to_le_bytes());
+        std::fs::write(folder.join("a.bin"), &corners).unwrap();
+        let moved = key(21);
+        assert_ne!(first, moved);
+        let strict = ImportOptions {
+            strict: true,
+            ..Default::default()
+        };
+        assert_ne!(moved, load(&path, &strict).unwrap().key);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

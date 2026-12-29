@@ -29,6 +29,25 @@ Window #root "":
     Button #fps_chip @hud.fps w=170 h=26 -> hud.toggle
 "#;
 
+const LOADING: &str = r#"use Studio
+
+Window #root "":
+  Column fill align=center justify=center gap=12 pad=24:
+    Text @title w=420 wrap=true font=26 color=#e6ebf4
+    Progress #progress text=@progress w=420 h=22 min=0 max=1 value=@fraction font=12 bg=#232b38 bar_color=#517cb8
+"#;
+
+fn loading_progress((done, total): (usize, usize)) -> (f64, String) {
+    if total == 0 {
+        (0.0, "Loading world…".into())
+    } else {
+        (
+            done.min(total) as f64 / total as f64,
+            format!("{done} / {total}"),
+        )
+    }
+}
+
 /// Widgets of [`FPS_HUD`] that take presses.
 const FPS_HUD_TARGETS: &[&str] = &["fps_chip"];
 
@@ -86,9 +105,31 @@ impl UiHost {
             })
             .into_session()
             .context("Axiom UI frame-rate readout")?;
-        Ok(Self {
+        Ok(Self::new(session, FPS_HUD_TARGETS))
+    }
+
+    pub(crate) fn loading(title: &str) -> Result<Self> {
+        let (fraction, progress) = loading_progress((0, 0));
+        let session = App::new()
+            .load_aul(LOADING)
+            .state("title", title)
+            .state("progress", progress)
+            .state("fraction", fraction)
+            .into_session()
+            .context("Axiom UI loading screen")?;
+        Ok(Self::new(session, &[]))
+    }
+
+    pub(crate) fn set_loading_progress(&mut self, counts: (usize, usize)) {
+        let (fraction, progress) = loading_progress(counts);
+        self.session.set_state("progress", progress);
+        self.session.set_state("fraction", fraction);
+    }
+
+    fn new(session: UiSession, targets: &'static [&'static str]) -> Self {
+        Self {
             session,
-            targets: FPS_HUD_TARGETS,
+            targets,
             scale: 1.0,
             owns_release: false,
             gesture: false,
@@ -100,7 +141,7 @@ impl UiHost {
             frames: 0,
             window_s: 0.0,
             shown: None,
-        })
+        }
     }
 
     /// Whether the readout shows the frame time as well.
@@ -354,6 +395,19 @@ pub(crate) fn check_target(target: &wgpu::Texture) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_readout_shows_counts_when_a_total_is_known() {
+        assert_eq!(loading_progress((0, 0)), (0.0, "Loading world…".into()));
+        assert_eq!(loading_progress((0, 4)), (0.0, "0 / 4".into()));
+        assert_eq!(loading_progress((5, 4)), (1.0, "5 / 4".into()));
+        let mut host = UiHost::loading("Example world").unwrap();
+        host.set_loading_progress((1, 4));
+        host.layout(1280, 720, 1.0).unwrap();
+        assert_eq!(host.session.state_str("title"), Some("Example world"));
+        assert_eq!(host.session.state_str("progress"), Some("1 / 4"));
+        assert_eq!(host.session.state_f64("fraction"), Some(0.25));
+    }
 
     fn laid_out(scale: f32) -> UiHost {
         let mut host = UiHost::fps_hud().unwrap();

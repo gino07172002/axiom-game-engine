@@ -308,6 +308,44 @@ impl Store {
             .connection
             .query_row("SELECT MAX(rev) FROM revisions", [], |r| r.get(0))?)
     }
+    /// Installs startup content and returns its revision, keeping the current revision if
+    /// both worlds decode to the same content.
+    pub fn install_world(&mut self, world: &World) -> Result<i64> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (rev, previous) = Self::latest_in(&tx, &self.registry)?;
+        let next = crate::local::at(
+            "/edits/0",
+            self.registry.decode_new(serde_json::to_value(world)?),
+        )?;
+        let unchanged = previous == next || {
+            let mut decoded = next.clone();
+            self.registry.normalize(&mut decoded);
+            previous == decoded
+        };
+        if unchanged {
+            previous.compile(&self.registry)?;
+            self.registry.validate_write(&previous, Some(&previous))?;
+            tx.commit()?;
+            return Ok(rev);
+        }
+
+        next.compile(&self.registry)?;
+        previous.compile(&self.registry)?;
+        self.registry.validate_write(&next, Some(&previous))?;
+        tx.execute(
+            "INSERT INTO revisions(world,reason,author) VALUES (?1,'apply',?2)",
+            params![
+                serde_json::to_string(&next)?,
+                self.author.map(Author::as_str)
+            ],
+        )?;
+        let rev = tx.last_insert_rowid();
+        tx.commit()?;
+        self.remember(rev, std::sync::Arc::new(next));
+        Ok(rev)
+    }
     pub fn apply(&mut self, expected_rev: Option<i64>, edits: Vec<Edit>) -> Result<Value> {
         self.edit(expected_rev, edits, true)
     }
@@ -1310,4 +1348,97 @@ impl StoredTargets {
 /// Whether `edit` selects its targets when it is applied (`set_where`).
 fn is_set_where(edit: &Edit) -> bool {
     matches!(edit, Edit::Core(CoreEdit::SetWhere { .. }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installing_the_seed_keeps_only_the_initial_revision() {
+        let world = World::empty("pack");
+        let mut store = Store::memory_with(Registry::core(), world.clone()).unwrap();
+        assert_eq!(store.install_world(&world).unwrap(), 1);
+        let history = store.execute(Request::History { limit: None }).unwrap();
+        assert_eq!(history["revisions"].as_array().unwrap().len(), 1);
+        assert_eq!(history["revisions"][0]["reason"], "initialize");
+    }
+
+    #[test]
+    fn installing_the_same_decoded_world_preserves_the_stored_revision() {
+        let mut store = Store::memory().unwrap();
+        let mut legacy = json!(World::empty("pack"));
+        legacy["capabilities"]["audio"] = json!(1);
+        legacy["resources"]["audio.library"] = json!([]);
+        let raw = legacy.to_string();
+        store
+            .connection
+            .execute(
+                "INSERT INTO revisions(world,reason) VALUES (?1,'legacy')",
+                [&raw],
+            )
+            .unwrap();
+        let decoded = store.registry.decode(legacy.clone()).unwrap();
+        assert_ne!(decoded.resources["audio.library"], json!([]));
+
+        assert_eq!(store.install_world(&decoded).unwrap(), 2);
+        let legacy = store.registry.decode_new(legacy).unwrap();
+        assert_eq!(store.install_world(&legacy).unwrap(), 2);
+        assert_eq!(store.revision().unwrap(), 2);
+        assert_eq!(store.revision_json(2).unwrap(), raw);
+    }
+
+    #[test]
+    fn installing_a_different_world_keeps_the_previous_world_undoable() {
+        let mut store = Store::memory().unwrap();
+        let (_, previous) = store.current_shared().unwrap();
+        let next = World::empty("pack");
+        store.set_author(Some(Author::Human));
+        assert_eq!(store.install_world(&next).unwrap(), 2);
+        let (rev, current) = store.current_shared().unwrap();
+        assert_eq!((rev, current.as_ref()), (2, &next));
+        let history = store.execute(Request::History { limit: None }).unwrap();
+        assert_eq!(history["revisions"][0]["reason"], "apply");
+        assert_eq!(history["revisions"][0]["author"], "human");
+        let undo = store
+            .execute(Request::Undo {
+                rev: 1,
+                expected_rev: Some(2),
+            })
+            .unwrap();
+        assert_eq!(undo["rev"], 3);
+        assert_eq!(store.current().unwrap(), (3, (*previous).clone()));
+    }
+
+    #[test]
+    fn installing_does_not_overwrite_a_revision_that_cannot_be_read() {
+        let mut stale = World::empty("stale");
+        stale.title = "a".repeat(129);
+        let bad_worlds = [
+            (
+                json!({"schema_version":999}),
+                "unsupported world schema version",
+            ),
+            (json!(stale), "title exceeds 128 bytes"),
+        ];
+        for (world, message) in bad_worlds {
+            let mut store = Store::memory().unwrap();
+            store.current_shared().unwrap();
+            let raw = world.to_string();
+            store
+                .connection
+                .execute(
+                    "INSERT INTO revisions(world,reason) VALUES (?1,'stale')",
+                    [&raw],
+                )
+                .unwrap();
+            // Nor is one that is not valid accepted because it is the same.
+            for next in [&World::empty("pack"), &stale] {
+                let error = store.install_world(next).unwrap_err();
+                assert!(format!("{error:#}").contains(message), "{error:#}");
+            }
+            assert_eq!(store.revision().unwrap(), 2);
+            assert_eq!(store.revision_json(2).unwrap(), raw);
+        }
+    }
 }

@@ -11,6 +11,7 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 
 ## 未發行(Axiom UI 遷移 M1)
 
+- 行為:Play、發行版玩家程式與編輯器先開啟視窗,並在背景建立世界。載入畫面顯示世界標題與進度。套件內容與資料庫目前版本相同時,不新增修訂版。
 - **新增**:模組 `axiom_runtime::ui_host`(`UiHost`):以 Axiom UI(`D:\Axiom_UI`,git 依賴固定在 `89a4aff`)繪製、疊在每一幀最上層的介面,並集中決定哪些滑鼠輸入給它。開發用的 Play 視窗(非編輯器、非發行版玩家程式、非 headless 擷取)左上角多了一個 FPS 讀數,點一下切換是否顯示幀時間。
 - `Renderer::render` 的簽名不變。
 - **新增**:模組 `axiom_runtime::plugin_hud` 與 `RuntimeSystem::hud`(預設 `None`)。系統實作 `Hud`,以 AUL 文件加上每幀寫入的值描述 HUD,由宿主用 Axiom UI 繪製;外掛不需要依賴任何 UI 套件。編輯器的 Game 分頁也用它顯示。範例:`crates/plugins/action/src/hud.rs`。

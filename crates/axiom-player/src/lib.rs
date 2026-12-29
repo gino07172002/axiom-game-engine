@@ -1,7 +1,7 @@
 //! Windowed player for a packaged game (docs/plan-packaging.zh-TW.md, P2).
 //!
 //! Reads `game.json` beside its own executable, keeps the database and saves in
-//! `%APPDATA%\Axiom\<id>\` (the game folder stays read-only), re-imports the shipped pack on
+//! `%APPDATA%\Axiom\<id>\` (the game folder stays read-only), checks the shipped pack on
 //! every launch and runs it with player chrome: no developer bar, console or loopback port.
 //! There is no console window, so startup errors go to `crash.log` and a message box
 //! (`AXIOM_PLAYER_NO_DIALOG=1` skips the box for automation).
@@ -45,9 +45,16 @@ struct Game {
 /// Runs the player with `registry`: `axiom_official::official_registry()` in the stock
 /// `axiom-player.exe`, `axiom_runtime::standard_registry()` in `axiom-player-neutral.exe`.
 pub fn main_with(registry: RuntimeRegistry) {
-    std::panic::set_hook(Box::new(|info| report(&format!("panic: {info}"))));
+    let main_thread = std::thread::current().id();
+    std::panic::set_hook(Box::new(move |info| {
+        // A modal dialog on a worker would block unwinding and delay run's error report.
+        report(
+            &format!("panic: {info}"),
+            std::thread::current().id() == main_thread,
+        );
+    }));
     if let Err(error) = run(registry) {
-        report(&format!("{error:#}"));
+        report(&format!("{error:#}"), true);
         std::process::exit(1);
     }
 }
@@ -75,8 +82,7 @@ fn run(registry: RuntimeRegistry) -> Result<()> {
                 player: Some(game.title),
             },
             load_slot: None,
-            // The shipped pack is the truth: re-import it on every launch (paths are absolute
-            // in the database, so the folder may have moved since the last run).
+            // Reinstall the shipped pack if it changed or moved (the stored paths are absolute).
             replace_world: true,
             db,
             port: args.port,
@@ -210,7 +216,7 @@ fn locations(
 }
 
 /// Writes the crash log (best effort) and tells the person, since there is no console.
-fn report(message: &str) {
+fn report(message: &str, show_dialog: bool) {
     let (log, db) = CRASH_LOG.lock().ok().and_then(|g| g.clone()).map_or_else(
         || (std::env::temp_dir().join("axiom-player-crash.log"), None),
         |(log, db)| (log, Some(db)),
@@ -232,7 +238,7 @@ fn report(message: &str) {
         .ok()
         .and_then(|_| write_log(&log, db.as_deref(), body.as_bytes()));
     eprintln!("axiom-player: {message}");
-    if std::env::var_os(NO_DIALOG).is_some_and(|v| v == "1") {
+    if !show_dialog || std::env::var_os(NO_DIALOG).is_some_and(|v| v == "1") {
         return;
     }
     let detail = match written {

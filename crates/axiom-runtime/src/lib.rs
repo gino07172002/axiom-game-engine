@@ -37,6 +37,7 @@ pub mod jobs;
 pub mod lighting;
 pub mod lightmap;
 mod load_many;
+pub(crate) mod loading;
 pub mod marks;
 pub mod material_values;
 pub mod measure;

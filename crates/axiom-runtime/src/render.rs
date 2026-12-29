@@ -800,6 +800,58 @@ impl Renderer {
         self.resize_world();
     }
 
+    pub(crate) fn draw_loading(
+        &self,
+        window: &Window,
+        ui: Option<&mut crate::ui_host::UiHost>,
+    ) -> Result<()> {
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return Ok(());
+        }
+        let frame = match self.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(&self.device, &self.config);
+                return Ok(());
+            }
+            Err(wgpu::SurfaceError::Timeout) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let view = frame.texture.create_view(&Default::default());
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("loading background"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.008,
+                        g: 0.011,
+                        b: 0.017,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        }));
+        self.queue.submit([encoder.finish()]);
+        if let Some(ui) = ui {
+            ui.render(
+                &self.device,
+                &self.queue,
+                &frame.texture,
+                window.scale_factor() as f32,
+                0.0,
+            )?;
+        }
+        window.pre_present_notify();
+        frame.present();
+        Ok(())
+    }
+
     fn resize_world(&mut self) {
         let [width, height] = self.world_size();
         self.depth = depth_view(&self.device, width, height, "scene depth", true);

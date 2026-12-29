@@ -21,6 +21,8 @@ use winit::{
     window::{CursorGrabMode, Window, WindowId},
 };
 
+mod boot;
+
 /// Watchdog for an editor scenario job (1,000,000 debug-build ticks take about 13 min).
 pub const SCENARIO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
@@ -119,6 +121,11 @@ impl Default for RunOptions {
             hide_fps: false,
             hide_chrome: false,
         }
+    }
+}
+impl RunOptions {
+    fn is_headless(&self) -> bool {
+        self.smoke_frames.is_some() || self.camera_script.is_some()
     }
 }
 pub enum RunMode {
@@ -328,6 +335,13 @@ struct ScriptState {
     configured: bool,
     hidden_by_shot: Vec<String>,
     results: Vec<crate::snapshot::ShotResult>,
+}
+
+struct PreparedRuntime {
+    runtime: WorldRuntime,
+    script_state: Option<ScriptState>,
+    world_watch: Option<WorldWatch>,
+    asset_reload: crate::asset_reload::Reload,
 }
 
 struct WorldWatch {
@@ -727,8 +741,7 @@ pub struct ReloadTimings {
 pub fn run(options: RunOptions, registry: RuntimeRegistry, initial: World) -> Result<()> {
     let mut store = Store::open_with(&options.db, registry.authoring.clone(), initial.clone())?;
     if options.replace_world {
-        let revision = store.revision()?;
-        store.apply(Some(revision), vec![axiom_core::Edit::replace(initial)])?;
+        store.install_world(&initial)?;
     }
     run_with_store(options, registry, store)
 }
@@ -751,25 +764,15 @@ pub fn run_lazy(
 }
 
 fn run_with_store(options: RunOptions, registry: RuntimeRegistry, store: Store) -> Result<()> {
-    let editor_mode = matches!(options.mode, RunMode::Editor { .. });
-    let mut app = App::new(options, registry, store)?;
-    app.gamepads = crate::gamepad::Gamepads::new(true);
-    if editor_mode {
-        app.enable_writer(None)?;
+    if !options.is_headless() {
+        return boot::run(options, registry, store);
     }
+    let mut app = App::new(options, registry, store)?;
+    app.enable_host()?;
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let ran = event_loop.run_app(&mut app);
-    app.close_settings(std::time::Duration::from_secs(2));
-    // A scenario still being recorded, or one Stop handed to its writer job, is written now.
-    app.close_recording(std::time::Duration::from_secs(10));
-    // Edits submitted before the window closed are committed (or reported) before exit.
-    let flushed = app.close_writes(crate::writer::SHUTDOWN_FLUSH);
-    ran?;
-    if let Some(error) = app.error {
-        return Err(error);
-    }
-    flushed
+    app.finish(ran)
 }
 
 /// One measured edit → live sample (milliseconds, main-thread wall clock).
@@ -966,7 +969,19 @@ impl App {
         // editor unless a bridge request is being handled (`requester`).
         store.set_author(Some(Author::Human));
         let (rev, world) = store.current()?;
-        let editor = match &options.mode {
+        let editor = Self::make_editor(&options, &registry, &world, rev);
+        let runtime = WorldRuntime::new(world, rev, registry.clone())?;
+        let runtime = Self::prepare_startup(&options, runtime)?;
+        Self::from_runtime(options, registry, store, editor, runtime)
+    }
+
+    fn make_editor(
+        options: &RunOptions,
+        registry: &RuntimeRegistry,
+        world: &World,
+        rev: i64,
+    ) -> Option<Editor> {
+        match &options.mode {
             RunMode::Play { .. } => None,
             RunMode::Editor { selected, pack } => {
                 let mut editor = Editor::new(world.clone(), rev, selected.clone());
@@ -993,8 +1008,10 @@ impl App {
                 editor.set_build_plugins(registry.plugins.clone());
                 Some(editor)
             }
-        };
-        let mut runtime = WorldRuntime::new(world, rev, registry.clone())?;
+        }
+    }
+
+    fn prepare_startup(options: &RunOptions, mut runtime: WorldRuntime) -> Result<PreparedRuntime> {
         if let Some(overlay) = &options.debug_overlay {
             runtime.set_debug_overlay(overlay.clone());
         }
@@ -1016,7 +1033,10 @@ impl App {
             asset_reload.watch = true;
         }
         if let Some(slot) = &options.load_slot {
-            anyhow::ensure!(editor.is_none(), "editor starts from the committed scene");
+            anyhow::ensure!(
+                matches!(options.mode, RunMode::Play { .. }),
+                "editor starts from the committed scene"
+            );
             runtime.load_slot(
                 &options
                     .db
@@ -1026,6 +1046,28 @@ impl App {
                 slot,
             )?;
         }
+        Ok(PreparedRuntime {
+            runtime,
+            script_state,
+            world_watch,
+            asset_reload,
+        })
+    }
+
+    fn from_runtime(
+        options: RunOptions,
+        registry: RuntimeRegistry,
+        store: Store,
+        editor: Option<Editor>,
+        prepared: PreparedRuntime,
+    ) -> Result<Self> {
+        let PreparedRuntime {
+            runtime,
+            script_state,
+            world_watch,
+            asset_reload,
+        } = prepared;
+        let rev = runtime.rev;
         let mut first_observation = runtime.observation();
         if let Some(editor) = &editor {
             first_observation
@@ -2020,7 +2062,7 @@ impl App {
     }
 
     fn is_headless(&self) -> bool {
-        self.options.smoke_frames.is_some() || self.options.camera_script.is_some()
+        self.options.is_headless()
     }
 
     fn poll_world_watch(&mut self, elapsed: f32) {
@@ -2039,26 +2081,19 @@ impl App {
         watch.last_stamp = next_stamp;
         let pack_dir = watch.pack_dir.clone();
         match axiom_core::ContentPackage::load(&pack_dir, &self.store.registry) {
-            Ok(pkg) => {
-                if let Ok(rev) = self.store.revision() {
-                    match self
-                        .store
-                        .apply(Some(rev), vec![axiom_core::Edit::replace(pkg.world)])
-                    {
-                        Ok(_) => {
-                            let _ = self.reload();
-                            self.ui
-                                .output
-                                .push("HOT-RELOAD  world.json reloaded".into());
-                        }
-                        Err(e) => {
-                            self.ui
-                                .output
-                                .push(format!("HOT-RELOAD  world.json apply failed: {e:#}"));
-                        }
-                    }
+            Ok(pkg) => match self.store.install_world(&pkg.world) {
+                Ok(_) => {
+                    let _ = self.reload();
+                    self.ui
+                        .output
+                        .push("HOT-RELOAD  world.json reloaded".into());
                 }
-            }
+                Err(e) => {
+                    self.ui
+                        .output
+                        .push(format!("HOT-RELOAD  world.json apply failed: {e:#}"));
+                }
+            },
             Err(e) => {
                 self.ui.output.push(format!(
                     "HOT-RELOAD  world.json parse/validate failed: {e:#}"
@@ -5574,115 +5609,167 @@ fn fits_window(asked: (u32, u32), got: (u32, u32)) -> Result<()> {
     Ok(())
 }
 
+fn open_window(
+    event_loop: &ActiveEventLoop,
+    options: &RunOptions,
+    world_title: &str,
+) -> Result<(Arc<Window>, Renderer)> {
+    let size = event_loop
+        .primary_monitor()
+        .map(|monitor| {
+            let screen = monitor.size().to_logical::<f64>(monitor.scale_factor());
+            winit::dpi::LogicalSize::new(
+                (screen.width * 0.94).clamp(960.0, 1440.0),
+                (screen.height * 0.88).clamp(600.0, 900.0),
+            )
+        })
+        .unwrap_or(winit::dpi::LogicalSize::new(1280.0, 800.0));
+    // QA captures at an exact size: AXIOM_WINDOW_SIZE=1920x1080 (physical pixels).
+    let exact = options.window_size.or_else(|| {
+        std::env::var("AXIOM_WINDOW_SIZE")
+            .ok()
+            .and_then(|v| {
+                let (w, h) = v.split_once('x')?;
+                Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+            })
+            .filter(|&(w, h)| (640..=7680).contains(&w) && (480..=4320).contains(&h))
+    });
+    let size: winit::dpi::Size = match exact {
+        Some((w, h)) => winit::dpi::PhysicalSize::new(w, h).into(),
+        None => size.into(),
+    };
+    let headless = options.is_headless();
+    // The smallest a person can make it; a picture may be smaller.
+    let smallest = winit::dpi::LogicalSize::new(960.0, 600.0);
+    let smallest = (!(headless && exact.is_some())).then_some(smallest.into());
+    let mut attributes = Window::default_attributes();
+    attributes.min_inner_size = smallest;
+    let window = Arc::new(
+        event_loop.create_window(
+            attributes
+                .with_title(match &options.mode {
+                    RunMode::Play {
+                        player: Some(title),
+                    } => title.clone(),
+                    _ => format!(
+                        "AXIOM{} / {}",
+                        if matches!(&options.mode, RunMode::Editor { .. }) {
+                            " Editor"
+                        } else {
+                            ""
+                        },
+                        world_title
+                    ),
+                })
+                .with_window_icon(crate::branding::window_icon())
+                .with_inner_size(size)
+                .with_visible(!headless),
+        )?,
+    );
+    if let Some(exact) = options.window_size.filter(|_| headless) {
+        fits_window(exact, window.inner_size().into())?;
+    }
+    let mut renderer = pollster::block_on(Renderer::new(window.clone()))?;
+    renderer.wait_post_build = headless;
+    renderer.set_texture_cache(options.db.with_extension("textures"));
+    Ok((window, renderer))
+}
+
+impl App {
+    fn attach_window(&mut self, window: Arc<Window>, mut renderer: Renderer) -> Result<()> {
+        let headless = self.is_headless();
+        renderer.prepare_shaders(self.runtime.shaders())?;
+        if let Some(editor) = &mut self.editor {
+            // Asset thumbnails render off-screen on this device (from their worker).
+            editor.set_gpu(renderer.device.clone(), renderer.queue.clone());
+        }
+        // Interactive window: revisions activate in the background from now on.
+        self.background_activation = true;
+        self.ui.gpu = renderer.gpu.clone();
+        self.egui_state = Some(egui_winit::State::new(
+            self.ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        ));
+        // A development Play window (not the editor, not a shipped player, not a headless
+        // capture) shows the Axiom UI frame-rate readout, on a surface it can draw on (a
+        // window without an 8-bit RGBA/BGRA surface goes without it rather than failing
+        // every frame).
+        if self.editor.is_none()
+            && !self.ui.player
+            && !self.options.hide_fps
+            && !headless
+            && crate::ui_host::UiHost::draws_on(renderer.config.format)
+        {
+            let size = window.inner_size();
+            let mut host = crate::ui_host::UiHost::fps_hud()?;
+            host.layout(size.width, size.height, window.scale_factor() as f32)?;
+            self.ui_host = Some(host);
+        }
+        // Axiom UI draws the game's interface, in the editor's Play too.
+        if crate::ui_host::UiHost::draws_on(renderer.config.format) {
+            let hud = crate::content_hud::ContentHud::new();
+            self.plugin_huds = Some(crate::plugin_hud::PluginHuds::with_fonts(hud.fonts()));
+            if let Some(editor) = &mut self.editor {
+                editor.panels = editor::panel::Panels::with_fonts(hud.fonts());
+                let scale = window.scale_factor() as f32;
+                self.bars = Some(editor::bars::Bars::new(hud.fonts(), scale)?);
+            }
+            self.content_hud = Some(hud);
+            self.ui.content_hud = true;
+            self.ui.plugin_hud = true;
+        }
+        if !headless {
+            let size = window.inner_size();
+            if (size.width, size.height) != (renderer.config.width, renderer.config.height) {
+                renderer.resize(size);
+            }
+            self.focused = window.has_focus();
+        }
+        self.window = Some(window);
+        self.renderer = Some(renderer);
+        self.last = Instant::now();
+        self.capture();
+        Ok(())
+    }
+
+    fn enable_host(&mut self) -> Result<()> {
+        self.gamepads = crate::gamepad::Gamepads::new(true);
+        if self.editor.is_some() {
+            self.enable_writer(None)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, ran: Result<(), winit::error::EventLoopError>) -> Result<()> {
+        self.close_settings(std::time::Duration::from_secs(2));
+        // A scenario still being recorded, or one Stop handed to its writer job, is written now.
+        self.close_recording(std::time::Duration::from_secs(10));
+        // Edits submitted before the window closed are committed (or reported) before exit.
+        let flushed = self.close_writes(crate::writer::SHUTDOWN_FLUSH);
+        ran?;
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        flushed
+    }
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
         }
         let result = (|| -> Result<()> {
-            let size = event_loop
-                .primary_monitor()
-                .map(|monitor| {
-                    let screen = monitor.size().to_logical::<f64>(monitor.scale_factor());
-                    winit::dpi::LogicalSize::new(
-                        (screen.width * 0.94).clamp(960.0, 1440.0),
-                        (screen.height * 0.88).clamp(600.0, 900.0),
-                    )
-                })
-                .unwrap_or(winit::dpi::LogicalSize::new(1280.0, 800.0));
-            // QA captures at an exact size: AXIOM_WINDOW_SIZE=1920x1080 (physical pixels).
-            let exact = self.options.window_size.or_else(|| {
-                std::env::var("AXIOM_WINDOW_SIZE")
-                    .ok()
-                    .and_then(|v| {
-                        let (w, h) = v.split_once('x')?;
-                        Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
-                    })
-                    .filter(|&(w, h)| (640..=7680).contains(&w) && (480..=4320).contains(&h))
-            });
-            let size: winit::dpi::Size = match exact {
-                Some((w, h)) => winit::dpi::PhysicalSize::new(w, h).into(),
-                None => size.into(),
-            };
-            let headless = self.is_headless();
-            // The smallest a person can make it; a picture may be smaller.
-            let smallest = winit::dpi::LogicalSize::new(960.0, 600.0);
-            let smallest = (!(headless && exact.is_some())).then_some(smallest.into());
-            let mut attributes = Window::default_attributes();
-            attributes.min_inner_size = smallest;
-            let window = Arc::new(
-                event_loop.create_window(
-                    attributes
-                        .with_title(match &self.options.mode {
-                            RunMode::Play {
-                                player: Some(title),
-                            } => title.clone(),
-                            _ => format!(
-                                "AXIOM{} / {}",
-                                if self.editor.is_some() { " Editor" } else { "" },
-                                self.runtime.state.compiled.source.title
-                            ),
-                        })
-                        .with_window_icon(crate::branding::window_icon())
-                        .with_inner_size(size)
-                        .with_visible(!headless),
-                )?,
-            );
-            if let Some(exact) = self.options.window_size.filter(|_| headless) {
-                fits_window(exact, window.inner_size().into())?;
-            }
-            let mut renderer = pollster::block_on(Renderer::new(window.clone()))?;
-            renderer.wait_post_build = headless;
-            renderer.set_texture_cache(self.options.db.with_extension("textures"));
-            renderer.prepare_shaders(self.runtime.shaders())?;
-            if let Some(editor) = &mut self.editor {
-                // Asset thumbnails render off-screen on this device (from their worker).
-                editor.set_gpu(renderer.device.clone(), renderer.queue.clone());
-            }
-            // Interactive window: revisions activate in the background from now on.
-            self.background_activation = true;
-            self.ui.gpu = renderer.gpu.clone();
-            self.egui_state = Some(egui_winit::State::new(
-                self.ctx.clone(),
-                egui::ViewportId::ROOT,
-                &window,
-                Some(window.scale_factor() as f32),
-                None,
-                None,
-            ));
-            // A development Play window (not the editor, not a shipped player, not a headless
-            // capture) shows the Axiom UI frame-rate readout, on a surface it can draw on (a
-            // window without an 8-bit RGBA/BGRA surface goes without it rather than failing
-            // every frame).
-            if self.editor.is_none()
-                && !self.ui.player
-                && !self.options.hide_fps
-                && !headless
-                && crate::ui_host::UiHost::draws_on(renderer.config.format)
-            {
-                let size = window.inner_size();
-                let mut host = crate::ui_host::UiHost::fps_hud()?;
-                host.layout(size.width, size.height, window.scale_factor() as f32)?;
-                self.ui_host = Some(host);
-            }
-            // Axiom UI draws the game's interface, in the editor's Play too.
-            if crate::ui_host::UiHost::draws_on(renderer.config.format) {
-                let hud = crate::content_hud::ContentHud::new();
-                self.plugin_huds = Some(crate::plugin_hud::PluginHuds::with_fonts(hud.fonts()));
-                if let Some(editor) = &mut self.editor {
-                    editor.panels = editor::panel::Panels::with_fonts(hud.fonts());
-                    let scale = window.scale_factor() as f32;
-                    self.bars = Some(editor::bars::Bars::new(hud.fonts(), scale)?);
-                }
-                self.content_hud = Some(hud);
-                self.ui.content_hud = true;
-                self.ui.plugin_hud = true;
-            }
-            self.window = Some(window);
-            self.renderer = Some(renderer);
-            self.last = Instant::now();
-            self.capture();
-            Ok(())
+            let (window, renderer) = open_window(
+                event_loop,
+                &self.options,
+                &self.runtime.state.compiled.source.title,
+            )?;
+            self.attach_window(window, renderer)
         })();
         if let Err(e) = result {
             self.error = Some(e);

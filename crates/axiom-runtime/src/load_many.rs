@@ -19,6 +19,7 @@ pub(crate) fn in_order<T: Sync, R: Send + Sync>(
     let results: Vec<OnceLock<Result<R>>> = items.iter().map(|_| OnceLock::new()).collect();
     let failed = AtomicBool::new(false);
     let next = Mutex::new(0);
+    crate::loading::expect(items.len());
     let work = || loop {
         let i = {
             let mut next = next.lock().unwrap_or_else(PoisonError::into_inner);
@@ -31,14 +32,19 @@ pub(crate) fn in_order<T: Sync, R: Send + Sync>(
         let result = load(&items[i]);
         failed.fetch_or(result.is_err(), Ordering::Relaxed);
         let _ = results[i].set(result);
+        crate::loading::finished();
     };
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let threads = threads.min(MAX_THREADS).min(items.len());
     std::thread::scope(|scope| {
-        for _ in 1..threads {
-            scope.spawn(work);
-        }
+        let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
         work();
+        for other in others {
+            if let Err(panic) = other.join() {
+                // With its own message.
+                std::panic::resume_unwind(panic);
+            }
+        }
     });
     let mut ended = false;
     let results = results.into_iter().map_while(OnceLock::into_inner);
@@ -61,10 +67,12 @@ mod tests {
         assert!(in_order(&[], || false, |_: &usize| Ok(())).is_empty());
         for _ in 0..20 {
             // 11 fails at once, 9 later.
+            let loaded = AtomicUsize::new(0);
             let some = in_order(
                 &items,
                 || false,
                 |i| {
+                    loaded.fetch_add(1, Ordering::Relaxed);
                     if *i == 9 {
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
@@ -74,6 +82,27 @@ mod tests {
             );
             assert_eq!(some.len(), 10);
             assert_eq!(some[9].as_ref().unwrap_err().to_string(), "9");
+            assert!(loaded.into_inner() < items.len());
+        }
+    }
+
+    #[test]
+    fn a_panic_keeps_its_message() {
+        let here = std::thread::current().id();
+        for elsewhere in [false, true] {
+            if elsewhere && std::thread::available_parallelism().map_or(1, |n| n.get()) == 1 {
+                continue;
+            }
+            let load = |i: &usize| {
+                if elsewhere && std::thread::current().id() == here {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    return Ok(());
+                }
+                panic!("item {i}")
+            };
+            let all = std::panic::AssertUnwindSafe(|| in_order(&[7; 8], || false, load));
+            let panic = std::panic::catch_unwind(all).unwrap_err();
+            assert_eq!(panic.downcast_ref::<String>().unwrap(), "item 7");
         }
     }
 
