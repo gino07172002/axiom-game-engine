@@ -1462,6 +1462,14 @@ fn draw_component_gizmos(
                         pen.loop_through(&arc(position, a, b, radius, 0.0, TAU, 25)[..24], color);
                     }
                 }
+                axiom_core::ColliderShape::Mesh { .. }
+                | axiom_core::ColliderShape::Convex { .. } => crate::collision::outline(
+                    &state.source,
+                    &collider.shape,
+                    matrices[i],
+                    500,
+                    |a, b| pen.line(a, b, color),
+                ),
             }
         }
         if let Some(agent) = e.components.get("fsm.agent") {

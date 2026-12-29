@@ -682,6 +682,14 @@ pub enum ColliderShape {
     Sphere {
         radius: f32,
     },
+    /// The surface of an entry of `render.mesh_library`. Only for what nothing moves.
+    Mesh {
+        mesh: String,
+    },
+    /// The convex hull around an entry of `render.mesh_library`. Only for what nothing moves.
+    Convex {
+        mesh: String,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -728,6 +736,10 @@ impl Collider {
                 radius,
             } => vec![half_height, radius],
             ColliderShape::Sphere { radius } => vec![radius],
+            ColliderShape::Mesh { ref mesh } | ColliderShape::Convex { ref mesh } => {
+                valid_id(mesh).context("mesh")?;
+                vec![]
+            }
         };
         ensure!(
             v.iter()

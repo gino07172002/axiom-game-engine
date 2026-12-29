@@ -24,6 +24,8 @@
 {"shape":{"shape":"box","half_extents":[0.5,0.5,0.5]},"friction":0.8,"restitution":0.2}
 {"shape":{"shape":"capsule","half_height":0.5,"radius":0.35}}
 {"shape":{"shape":"sphere","radius":1}}
+{"shape":{"shape":"mesh","mesh":"stairs"}}
+{"shape":{"shape":"convex","mesh":"rock"}}
 ```
 
 | 欄位 | 說明 |
@@ -31,6 +33,25 @@
 | `shape` | `box`(`half_extents`)、`capsule`(沿本地 Y,`half_height` 是兩端球心距離的一半)、**`sphere`(新增)**。尺寸 0.001..10000 m。實體縮放套用方式與導航 / 相機阻擋相同:箱子各軸乘縮放,膠囊與球的半徑乘最大縮放 |
 | `friction` | 選填,0..10,預設 0.5(兩個碰撞體取平均) |
 | `restitution` | 選填,0..1,預設 0(兩個碰撞體取較大者:彈力球在預設地板上照樣彈) |
+
+### 用模型當碰撞體(`mesh` / `convex`)
+
+`mesh` 是 `render.mesh_library` 裡的 ID。`mesh` 用模型的表面(樓梯、斜面、有門洞的牆都照形狀擋),`convex` 用包住整個模型的凸包(凹進去的地方會填滿,較省)。
+
+```json
+{"id":"house","components":{
+  "core.transform":{"position":[0,0,0]},
+  "render.static_mesh":{"mesh":"house"},
+  "physics.collider":{"shape":{"shape":"mesh","mesh":"house-collision"}}}}
+```
+
+- **誰會碰到**:剛體(`physics.step`)、角色(`character.move`)、跟隨相機、互動的視線與瞄準。位置、旋轉、縮放(含父實體)都算進去。
+- **誰碰不到**:導航格子不讀模型,要擋 `nav.agent` 請另外放 `nav.blocker`;FPS、RTS、Action 自己的碰撞也不看它。
+- **只能放在不會動的實體上**:有 `physics.body`、自己或祖先被其他系統移動、或 `sensor: true` 時是 `invalid_physics`,模型 ID 不存在也是。會動的東西用方塊、膠囊、球。
+- **面要朝外**(glTF 的逆時針為正面):剛體依正面決定往哪邊推。角色、相機和視線兩面都擋。
+- **沒有內部**:表面是空心的,從裡面看也是牆。
+- **上限**:一個模型 20,000 個三角形;角色、相機、視線各自最多用到整個世界 65,536 個(長過 16 m 的邊會切成兩段,也算在內)。超過時建立世界失敗並說明原因。請另做一個簡單的碰撞模型,不要直接用畫面上的高面數模型。
+- 模型檔案改了,資產重新載入時碰撞也跟著換。
 
 `physics.body`(新元件,需要同一實體上的 `physics.collider` 與 `core.transform`、根實體、`physics.step` 系統):
 

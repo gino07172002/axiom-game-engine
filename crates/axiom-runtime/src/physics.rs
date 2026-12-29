@@ -15,7 +15,7 @@ use anyhow::{ensure, Context, Result};
 use axiom_core::gameplay::{RuntimeCommand, Scalar};
 use axiom_core::physics::*;
 use axiom_core::{Collider, ColliderShape, Diagnostic};
-use glam::{Quat, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use rapier3d::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -205,9 +205,33 @@ pub(crate) fn isometry(rotation: Quat, translation: Vec3) -> Isometry<Real> {
     )
 }
 
-fn shape(collider: &Collider, scale: Vec3) -> ColliderBuilder {
+/// The shape of a collider made of a model that `m` places, and where to put it.
+fn model_shape(
+    solid: &crate::collision::Solid,
+    hull: bool,
+    m: Mat4,
+) -> Result<(ColliderBuilder, Isometry<Real>)> {
+    let (_, rotation, translation) = m.to_scale_rotation_translation();
+    let still = Mat4::from_rotation_translation(rotation, translation);
+    // Scale and shear go into the points.
+    let own = still.inverse() * m;
+    let points = solid.points.iter().map(|p| own.transform_point3(*p));
+    let points: Vec<_> = points.map(|p| point![p.x, p.y, p.z]).collect();
+    let builder = if hull {
+        ColliderBuilder::convex_mesh(points, &solid.triangles).context("the hull is flat")?
+    } else {
+        // Balls roll over the edges inside a flat floor without a bump.
+        let flags = TriMeshFlags::FIX_INTERNAL_EDGES;
+        ColliderBuilder::trimesh_with_flags(points, solid.triangles.clone(), flags)
+            .map_err(|e| anyhow::anyhow!("no surface: {e:?}"))?
+    };
+    Ok((builder, isometry(rotation, translation)))
+}
+
+/// The shape of a collider, but for one made of a model ([`model_shape`]).
+fn shape(collider: &Collider, scale: Vec3) -> Result<ColliderBuilder> {
     let scale = scale.abs();
-    let mut builder = match collider.shape {
+    Ok(match collider.shape {
         ColliderShape::Box { half_extents } => {
             let h = Vec3::from_array(half_extents) * scale;
             ColliderBuilder::cuboid(h.x, h.y, h.z)
@@ -217,7 +241,14 @@ fn shape(collider: &Collider, scale: Vec3) -> ColliderBuilder {
             radius,
         } => ColliderBuilder::capsule_y(half_height * scale.y, radius * scale.max_element()),
         ColliderShape::Sphere { radius } => ColliderBuilder::ball(radius * scale.max_element()),
-    };
+        ColliderShape::Mesh { .. } | ColliderShape::Convex { .. } => {
+            anyhow::bail!("only what nothing moves may have a collider made of a model")
+        }
+    })
+}
+
+/// Everything of a collider but its shape.
+fn surface(collider: &Collider, mut builder: ColliderBuilder) -> ColliderBuilder {
     if let Some(friction) = collider.friction {
         builder = builder.friction(friction);
     }
@@ -312,6 +343,7 @@ impl PhysicsSystem {
         };
         let matrices = state.matrices();
         let mut moving = 0;
+        let mut models = crate::collision::Models::default();
         for (slot, e) in compiled.entities.iter().enumerate() {
             let Some(collider) = &e.collider else {
                 continue;
@@ -384,7 +416,7 @@ impl PhysicsSystem {
                     let handle = system.bodies.insert(body);
                     // The body's enabled flag switches its collider (rapier never re-enables a
                     // collider that was itself built disabled when its body is enabled).
-                    let mut builder = shape(collider, scale).user_data(index);
+                    let mut builder = surface(collider, shape(collider, scale)?).user_data(index);
                     if role == Role::Dynamic {
                         builder = builder.mass(mass);
                     }
@@ -395,11 +427,21 @@ impl PhysicsSystem {
                     (Some(handle), collider)
                 }
                 None => {
-                    let (scale, rotation, translation) =
-                        matrices[slot].to_scale_rotation_translation();
-                    let builder = shape(collider, scale)
+                    let m = matrices[slot];
+                    let (builder, position) = match crate::collision::model_of(&collider.shape) {
+                        Some((mesh, hull)) => {
+                            let solid = models.get(&compiled.source, mesh, hull)?;
+                            model_shape(&solid, hull, m)
+                                .with_context(|| format!("physics.collider on {}", e.id))?
+                        }
+                        None => {
+                            let (scale, rotation, at) = m.to_scale_rotation_translation();
+                            (shape(collider, scale)?, isometry(rotation, at))
+                        }
+                    };
+                    let builder = surface(collider, builder)
                         .user_data(index)
-                        .position(isometry(rotation, translation))
+                        .position(position)
                         .enabled(enabled);
                     (None, system.colliders.insert(builder))
                 }

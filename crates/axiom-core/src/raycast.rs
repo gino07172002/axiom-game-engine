@@ -1,8 +1,8 @@
-//! Segment casts against static blocker shapes (oriented boxes and capsules), shared by the
+//! Segment casts against static blocker shapes (oriented boxes, capsules, triangles), shared by the
 //! follow camera and anything else that needs "how far can I go along this line".
 //!
 //! A sphere cast of radius `r` is a segment cast against each shape inflated by `r` (the
-//! Minkowski sum). For capsules that is exact (radius + r). For boxes the inflation keeps
+//! Minkowski sum). For capsules (radius + r) and triangles that is exact. For boxes the inflation keeps
 //! sharp edges and corners instead of rounding them, so near an edge the cast stops up to
 //! `r * (sqrt(3) - 1)` early: conservative (never later than the true contact).
 //!
@@ -21,6 +21,23 @@ pub enum Shape {
     },
     /// Segment `a`..`b` swept by a sphere of `radius`.
     Capsule { a: Vec3, b: Vec3, radius: f32 },
+    /// A piece of a surface: it has two sides and nothing in it.
+    Triangle { a: Vec3, b: Vec3, c: Vec3 },
+}
+
+/// Whether `p`, on the plane of the triangle with the normal `n` (any length), is on it.
+fn on_triangle(p: Vec3, [a, b, c]: [Vec3; 3], n: Vec3) -> bool {
+    // An edge belongs to both of its triangles: nothing slips through between them.
+    let slack = -1e-6 * n.length_squared();
+    [(a, b), (b, c), (c, a)]
+        .iter()
+        .all(|(a, b)| (*b - *a).cross(p - *a).dot(n) >= slack)
+}
+
+fn segment_distance_squared(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let ab = b - a;
+    let t = ((p - a).dot(ab) / ab.length_squared().max(1e-20)).clamp(0.0, 1.0);
+    p.distance_squared(a + ab * t)
 }
 
 /// Smallest root of `a t^2 + 2 b t + c = 0` that is >= 0 when the start is outside.
@@ -75,6 +92,10 @@ impl Shape {
                 let r = Vec3::splat(radius + inflate);
                 (a.min(b) - r, a.max(b) + r)
             }
+            Self::Triangle { a, b, c } => {
+                let r = Vec3::splat(inflate);
+                (a.min(b).min(c) - r, a.max(b).max(c) + r)
+            }
         }
     }
 
@@ -93,6 +114,18 @@ impl Shape {
                     0.0
                 };
                 p.distance_squared(a + ab * t) <= (radius + inflate) * (radius + inflate)
+            }
+            Self::Triangle { a, b, c } => {
+                if inflate <= 0.0 {
+                    return false;
+                }
+                let n = (b - a).cross(c - a);
+                let off = (p - a).dot(n) / n.length();
+                let edges = [(a, b), (b, c), (c, a)];
+                off.abs() <= inflate
+                    && (on_triangle(p, [a, b, c], n)
+                        || (edges.iter())
+                            .any(|(a, b)| segment_distance_squared(p, *a, *b) <= inflate * inflate))
             }
         }
     }
@@ -150,6 +183,28 @@ impl Shape {
                 }
                 best
             }
+            Self::Triangle { a, b, c } => {
+                let n = (b - a).cross(c - a).normalize();
+                let (off, along) = ((origin - a).dot(n), segment.dot(n));
+                let side = off.signum();
+                // The plane pushed out toward the origin, then the rounded edges.
+                let t = (side * inflate - off) / along;
+                if along * side < 0.0 && t >= 0.0 {
+                    let p = origin + segment * t;
+                    if on_triangle(p, [a, b, c], n * (b - a).cross(c - a).length()) {
+                        return Some(t);
+                    }
+                }
+                if inflate <= 0.0 {
+                    return None;
+                }
+                let edges =
+                    [(a, b), (b, c), (c, a)].map(|(a, b)| Self::Capsule { a, b, radius: 0.0 });
+                let met = edges
+                    .iter()
+                    .filter_map(|e| e.enter(origin, segment, inflate));
+                met.min_by(f32::total_cmp)
+            }
         }
     }
 
@@ -166,6 +221,10 @@ impl Shape {
                 let ab = b - a;
                 let t = ((p - a).dot(ab) / ab.length_squared().max(1e-12)).clamp(0.0, 1.0);
                 (p - a - ab * t).normalize_or(Vec3::Y)
+            }
+            Self::Triangle { a, b, c } => {
+                let n = (b - a).cross(c - a).normalize_or(Vec3::Y);
+                n * (p - a).dot(n).signum()
             }
         }
     }
@@ -485,6 +544,57 @@ mod tests {
             radius: 2.0,
         };
         assert!(ball.normal_at(Vec3::X * 2.0).distance(Vec3::X) < 1e-6);
+    }
+
+    #[test]
+    fn a_triangle_is_met_from_both_sides_and_at_its_rounded_edges() {
+        let [a, b, c] = [Vec3::ZERO, Vec3::Z * 4.0, Vec3::X * 4.0];
+        let t = Shape::Triangle { a, b, c };
+        let far = |from: Vec3, way: Vec3, r: f32| Some(t.cast(from, way, r)? * way.length());
+        let down = Vec3::NEG_Y * 10.0;
+        for (side, r) in [(1.0, 0.0), (-1.0, 0.0), (1.0, 0.25), (-1.0, 0.25)] {
+            let from = Vec3::new(1.0, 3.0 * side, 1.0);
+            let d = far(from, down * side, r).unwrap();
+            assert!(close(d, 3.0 - r), "{d}");
+            assert_eq!(far(from, -down * side, r), None);
+            assert!(
+                t.normal_at(Vec3::new(1.0, 0.1 * side, 1.0))
+                    .distance(Vec3::Y * side)
+                    < 1e-6
+            );
+        }
+        // Beside the edge x = 0: a ray misses, a ball of 0.5 m touches it 0.4 m above.
+        let beside = Vec3::new(-0.3, 3.0, 1.0);
+        assert_eq!(far(beside, down, 0.0), None);
+        assert!(close(far(beside, down, 0.5).unwrap(), 2.6));
+        assert_eq!(far(beside, down, 0.29), None);
+        // Beyond the slanted edge, though within the bounds.
+        assert_eq!(far(Vec3::new(3.0, 3.0, 3.0), down, 0.5), None);
+        // In its plane: only a ball meets it.
+        let flat = Vec3::new(-3.0, 0.0, 1.0);
+        assert_eq!(far(flat, Vec3::X * 10.0, 0.0), None);
+        assert!(close(far(flat, Vec3::X * 10.0, 0.5).unwrap(), 2.5));
+        assert_eq!(far(Vec3::new(1.0, 3.0, 1.0), Vec3::NEG_Y * 2.0, 0.5), None);
+        // Nothing is in it, but near it.
+        let on = Vec3::new(1.0, 0.2, 1.0);
+        assert!(!t.contains(on, 0.0) && !t.contains(on, 0.1) && t.contains(on, 0.3));
+        let off = Vec3::new(-0.3, 0.3, 1.0);
+        assert!(!t.contains(off, 0.4) && t.contains(off, 0.5));
+        let (low, high) = t.bounds(0.5);
+        assert_eq!(low, Vec3::splat(-0.5));
+        assert_eq!(high, Vec3::new(4.5, 0.5, 4.5));
+        // The edge between two of them is part of both.
+        let other = Shape::Triangle {
+            a: b,
+            b: Vec3::new(4.0, 0.0, 4.0),
+            c,
+        };
+        for i in 0..100 {
+            let x = i as f32 * 0.04;
+            let from = Vec3::new(x, 1.0, 4.0 - x);
+            let met = |s: &Shape| s.cast(from, down, 0.0).is_some();
+            assert!(met(&t) || met(&other), "{x}");
+        }
     }
 
     fn close(a: f32, b: f32) -> bool {

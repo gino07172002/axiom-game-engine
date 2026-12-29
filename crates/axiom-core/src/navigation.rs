@@ -456,7 +456,8 @@ pub fn moved_by_system(
     moved
 }
 
-/// World XZ footprint of a static collider, and from where to where it is high.
+/// World XZ footprint of a static collider, and from where to where it is high; `None` for one
+/// made of a model.
 fn collider_rect(collider: &crate::Collider, m: Mat4) -> Option<(Rect2, [f32; 2])> {
     let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
     let mut add = |p: Vec3, r: f32| {
@@ -487,6 +488,7 @@ fn collider_rect(collider: &crate::Collider, m: Mat4) -> Option<(Rect2, [f32; 2]
                 radius * scale.abs().max_element(),
             );
         }
+        crate::ColliderShape::Mesh { .. } | crate::ColliderShape::Convex { .. } => return None,
     }
     (lo.is_finite() && hi.is_finite()).then_some((([lo.x, lo.z], [hi.x, hi.z]), [lo.y, hi.y]))
 }

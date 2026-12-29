@@ -1,7 +1,7 @@
 //! `physics.body` / `physics.settings`: authoring side of the 3D rigid-body system
 //! `physics.step` (runtime: `axiom_runtime::physics`).
 //!
-//! Shapes and contact materials stay on `physics.collider` (box / capsule / sphere,
+//! Shapes and contact materials stay on `physics.collider` (box / capsule / sphere, or a model,
 //! `friction`, `restitution`). In a world that schedules `physics.step`:
 //! - an entity with `physics.collider` and `physics.body` is a simulated body (dynamic: gravity,
 //!   contacts, sleeping; kinematic: moves by its own velocity, pushes dynamic bodies);
@@ -373,6 +373,7 @@ pub fn validate_world(
     entities: &[crate::CompiledEntity],
     parents: &[Option<usize>],
 ) -> Result<()> {
+    validate_models(world, registry, entities, parents)?;
     validate_events(world, entities)?;
     validate_joints(entities)?;
     let bodies = entities.iter().filter(|e| e.body.is_some()).count();
@@ -473,6 +474,45 @@ pub fn validate_world(
             }
             cursor = parents[p];
         }
+    }
+    Ok(())
+}
+
+/// Colliders made of a model: one of the library, on what nothing moves.
+fn validate_models(
+    world: &crate::World,
+    registry: &crate::Registry,
+    entities: &[crate::CompiledEntity],
+    parents: &[Option<usize>],
+) -> Result<()> {
+    use crate::ColliderShape::{Convex, Mesh};
+    let library = world.resources.get("render.mesh_library");
+    let library = library.and_then(|l| l.get("meshes"));
+    for (slot, e) in entities.iter().enumerate() {
+        let Some(collider) = &e.collider else {
+            continue;
+        };
+        let (Mesh { mesh } | Convex { mesh }) = &collider.shape else {
+            continue;
+        };
+        let problem = if library.and_then(|l| l.get(mesh)).is_none() {
+            format!("unknown mesh '{mesh}' in render.mesh_library")
+        } else if collider.sensor {
+            "a collider made of a model cannot be a sensor (use box, capsule or sphere)".into()
+        } else if crate::navigation::moved_by_system(entities, parents, &registry.movers, slot) {
+            format!(
+                "{} moves; only what nothing moves may have a collider made of a model (use box, capsule or sphere)",
+                e.id
+            )
+        } else {
+            continue;
+        };
+        let at = crate::local::escape(&e.id);
+        return Err(crate::Diagnostic::error(
+            "invalid_physics",
+            format!("/entities/@{at}/components/physics.collider"),
+            problem,
+        ));
     }
     Ok(())
 }

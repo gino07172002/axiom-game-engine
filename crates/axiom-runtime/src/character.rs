@@ -129,6 +129,7 @@ enum Solid {
     Box(parry::Cuboid),
     Capsule(parry::Capsule),
     Ball(parry::Ball),
+    Triangle(parry::Triangle),
 }
 
 impl Solid {
@@ -137,6 +138,7 @@ impl Solid {
             Self::Box(s) => s,
             Self::Capsule(s) => s,
             Self::Ball(s) => s,
+            Self::Triangle(s) => s,
         }
     }
 
@@ -161,6 +163,11 @@ impl Solid {
                 let turn = Quat::from_mat3(&Mat3::from_cols(axes[0], axes[1], z)).normalize();
                 let at = crate::physics::isometry(turn, middle);
                 Some((at, Self::Box(parry::Cuboid::new(vector(size)))))
+            }
+            Shape::Triangle { a, b, c } => {
+                let corner = |p: Vec3| na::Point3::from(vector(p - origin));
+                let triangle = parry::Triangle::new(corner(a), corner(b), corner(c));
+                Some((na::Isometry3::identity(), Self::Triangle(triangle)))
             }
             Shape::Capsule { a, b, radius } => {
                 let at = crate::physics::isometry(Quat::IDENTITY, (a + b) * 0.5 - origin);
@@ -711,6 +718,7 @@ impl CharacterSystem {
             });
         }
         let (mut still, mut movers) = (vec![], vec![]);
+        let mut triangles = crate::collision::Triangles::default();
         if !all.is_empty() {
             for (slot, e) in c.entities.iter().enumerate() {
                 let Some(collider) = e.collider.as_ref().filter(|c| !c.sensor) else {
@@ -726,7 +734,11 @@ impl CharacterSystem {
                     slot,
                 );
                 let now = world_matrix(state, slot);
-                let shape = collider_shape(collider, now);
+                let Some(shape) = collider_shape(collider, now) else {
+                    let place = |shape| still.push((shape, slot as u32));
+                    triangles.place(&c.source, collider, now, place)?;
+                    continue;
+                };
                 if moved {
                     let body = e.body.as_ref();
                     movers.push(Mover {
@@ -762,8 +774,9 @@ impl CharacterSystem {
             let now = world_matrix(state, m.slot);
             if m.now != now {
                 m.now = now;
-                if let Some(collider) = &state.compiled.entities[m.slot].collider {
-                    m.shape = collider_shape(collider, m.now);
+                let collider = state.compiled.entities[m.slot].collider.as_ref();
+                if let Some(shape) = collider.and_then(|c| collider_shape(c, m.now)) {
+                    m.shape = shape;
                     m.bounds = m.shape.bounds(0.0);
                 }
             }

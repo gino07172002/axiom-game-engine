@@ -5,6 +5,7 @@
 //! transforms into rest-pose `SkinnedVertex` buffers and local AABBs, performs frustum
 //! culling per frame, and submits directly to `MeshRenderer` with zero CPU skinning and zero
 //! `animation.player` quota consumption.
+use crate::collision::{Solid, MAX_SOLID_TRIANGLES};
 use crate::presentation::{MeshFrame, RenderFrame, RenderView};
 use crate::world::{ActionMap, RuntimeRegistry, RuntimeState, RuntimeSystem};
 use anyhow::{ensure, Context, Result};
@@ -21,7 +22,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 
 pub const LIBRARY: &str = "render.mesh_library";
@@ -136,6 +137,44 @@ struct BakedStaticMesh {
     vertices: Arc<Vec<SkinnedVertex>>,
     local_min: Vec3,
     local_max: Vec3,
+    /// Its surface and its hull as colliders, made when one asks for them.
+    solids: [OnceLock<Result<Arc<Solid>, String>>; 2],
+}
+
+impl BakedStaticMesh {
+    fn surface(&self) -> Result<Solid> {
+        let triangles = self.asset.indices.len() / 3;
+        ensure!(
+            triangles <= MAX_SOLID_TRIANGLES,
+            "a model for a collider has at most {MAX_SOLID_TRIANGLES} triangles, this one {triangles}: use a simpler one"
+        );
+        Solid::of_mesh(&self.vertices, &self.asset.indices)
+    }
+    fn solid(&self, hull: bool) -> Result<Arc<Solid>> {
+        let made = self.solids[usize::from(hull)].get_or_init(|| {
+            let surface = self.surface();
+            let solid = if hull {
+                surface.and_then(|s| s.hull())
+            } else {
+                surface
+            };
+            solid.map(Arc::new).map_err(|e| format!("{e:#}"))
+        });
+        made.clone().map_err(anyhow::Error::msg)
+    }
+}
+
+/// The entry `mesh` of the library of a world.
+pub(crate) fn source(world: &World, mesh: &str) -> Result<MeshSource> {
+    let entry = world.resources.get(LIBRARY);
+    let entry = entry.and_then(|v| v.get("meshes")?.get(mesh));
+    let entry = entry.with_context(|| format!("unknown mesh '{mesh}' in {LIBRARY}"))?;
+    Ok(serde_json::from_value(entry.clone())?)
+}
+
+/// A model as a collider: its surface or the hull around it.
+pub(crate) fn solid(source: &MeshSource, hull: bool) -> Result<Arc<Solid>> {
+    load_cached(source)?.solid(hull)
 }
 
 static STATIC_MESH_CACHE: Mutex<BTreeMap<u64, Arc<BakedStaticMesh>>> = Mutex::new(BTreeMap::new());
@@ -195,6 +234,7 @@ fn bake_static_asset(asset: Asset) -> Result<BakedStaticMesh> {
         vertices: Arc::new(vertices),
         local_min,
         local_max,
+        solids: Default::default(),
     })
 }
 

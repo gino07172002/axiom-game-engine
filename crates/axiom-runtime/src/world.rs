@@ -4399,6 +4399,19 @@ impl WorldRuntime {
                                 color,
                             );
                         }
+                        axiom_core::ColliderShape::Mesh { .. }
+                        | axiom_core::ColliderShape::Convex { .. } => {
+                            let lines = &mut frame.debug_lines;
+                            let line = |a: Vec3, b: Vec3| {
+                                lines.push(crate::presentation::DebugLine {
+                                    start: a.to_array(),
+                                    end: b.to_array(),
+                                    color,
+                                })
+                            };
+                            let source = &self.state.compiled.source;
+                            crate::collision::outline(source, &c.shape, matrices[i], 500, line);
+                        }
                     }
                 }
                 if let Some(b) = e.components.get("nav.blocker").and_then(|v| {

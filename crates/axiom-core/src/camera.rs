@@ -463,7 +463,7 @@ pub fn moving_shapes(e: &CompiledEntity, m: Mat4) -> impl Iterator<Item = Shape>
     let collider = e.collider.as_ref().filter(|c| !c.sensor);
     parts
         .map(move |p| Shape::unit_box(m * p.transform.matrix()))
-        .chain(collider.map(move |c| collider_shape(c, m)))
+        .chain(collider.and_then(move |c| collider_shape(c, m)))
 }
 
 /// `deprecated_tag` diagnostics (`verify`): authored entities still tagged [`BLOCKER_TAG`].
@@ -501,9 +501,9 @@ pub struct Blocker {
 
 /// World-space shape of a `physics.collider` placed by `m` (scale applied like the
 /// navigation grid does: box extents through the matrix, capsule radius by the largest
-/// scale).
-pub fn collider_shape(collider: &crate::Collider, m: Mat4) -> Shape {
-    match collider.shape {
+/// scale). `None` for one made of a model, whose surface only the runtime knows.
+pub fn collider_shape(collider: &crate::Collider, m: Mat4) -> Option<Shape> {
+    Some(match collider.shape {
         crate::ColliderShape::Box { half_extents } => {
             Shape::unit_box(m * Mat4::from_scale(Vec3::from_array(half_extents) * 2.0))
         }
@@ -527,7 +527,8 @@ pub fn collider_shape(collider: &crate::Collider, m: Mat4) -> Shape {
                 radius: radius * scale.abs().max_element(),
             }
         }
-    }
+        crate::ColliderShape::Mesh { .. } | crate::ColliderShape::Convex { .. } => return None,
+    })
 }
 
 /// Static camera blockers of a compiled world. `movers` lists the components whose entities
@@ -556,9 +557,9 @@ pub fn collect_blockers(
                 .flat_map(|mesh| mesh.parts.iter())
                 .map(move |p| Shape::unit_box(m * p.transform.matrix()))
         };
-        if let Some(collider) = collider {
+        if let Some(shape) = collider.and_then(|c| collider_shape(c, m)) {
             out.push(Blocker {
-                shape: collider_shape(collider, m),
+                shape,
                 owner: i,
                 source: BlockerSource::Collider,
             });

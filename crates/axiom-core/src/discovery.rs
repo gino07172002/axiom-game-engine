@@ -196,7 +196,7 @@ pub fn unity_mapping() -> Value {
             },
             {
                 "unity": "Box/Sphere/Capsule Collider & Trigger vs MeshCollider",
-                "axiom": "physics.collider (box | capsule | sphere) + physics.body + trigger.zone",
+                "axiom": "physics.collider (box | capsule | sphere | mesh | convex; the last two from render.mesh_library, static only) + physics.body + trigger.zone",
                 "notes": "MeshCollider and Terrain Heightmap are not supported yet; approximate with compound boxes/obstacles and nav.walkable_surfaces ramps/floors."
             },
             {

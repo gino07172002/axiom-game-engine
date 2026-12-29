@@ -22,7 +22,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use axiom_core::{
-    camera::{collect_blockers, collider_shape, BlockerSource},
+    camera::{collider_shape, BlockerSource},
     gameplay::{RuntimeCommand, Scalar},
     interact::*,
     raycast::{BlockerGrid, CastScratch, Shape},
@@ -35,6 +35,7 @@ use serde_json::{json, Value};
 use std::{
     any::Any,
     collections::{BTreeMap, VecDeque},
+    ops::Range,
     sync::Arc,
 };
 
@@ -166,6 +167,8 @@ struct Sight {
     /// Slots with `render.camera`, ascending.
     cameras: Vec<u32>,
     grid: BlockerGrid,
+    /// The triangles in `grid` of each collider made of a model, by its slot, ascending.
+    models: Vec<(u32, Range<usize>)>,
     moving: Moving,
     scratch: CastScratch,
 }
@@ -178,18 +181,30 @@ const MAX_SIGHT_TESTS: usize = 512;
 impl Sight {
     fn new(state: &RuntimeState) -> Result<Self> {
         let c = &state.compiled;
-        let blockers = collect_blockers(&c.entities, &c.parents, &state.registry.movers)?;
+        let blockers = crate::collision::blockers(state)?;
         // A rectangle on the map says nothing of how high it is.
         let seen = blockers.into_iter().filter(|b| {
             b.source != BlockerSource::NavBlocker || c.entities[b.owner].mesh.is_some()
         });
-        let grid = BlockerGrid::new(seen.map(|b| (b.shape, b.owner as u32)).collect(), 0.0);
+        let seen: Vec<_> = seen.map(|b| (b.shape, b.owner as u32)).collect();
+        // The triangles of one collider follow each other.
+        let mut models: Vec<(u32, Range<usize>)> = vec![];
+        for (i, (shape, owner)) in seen.iter().enumerate() {
+            if matches!(shape, Shape::Triangle { .. }) {
+                match models.last_mut().filter(|(slot, _)| slot == owner) {
+                    Some((_, all)) => all.end = i + 1,
+                    None => models.push((*owner, i..i + 1)),
+                }
+            }
+        }
+        let grid = BlockerGrid::new(seen, 0.0);
         // Sized now, so that no step allocates.
         let mut scratch = CastScratch::default();
         grid.cast(Vec3::ZERO, Vec3::ZERO, 0.0, 0, &mut scratch, |_| true);
         Ok(Self {
             cameras: vec![],
             grid,
+            models,
             moving: Moving::new(state)?,
             scratch,
         })
@@ -222,7 +237,13 @@ impl Sight {
 }
 
 /// How far along the unit vector `forward` from `eye` the target of `aim` at `slot` is met.
-fn aimed_at(state: &RuntimeState, slot: usize, aim: &Aim, eye: Vec3, forward: Vec3) -> Option<f32> {
+fn aimed_at(
+    (state, sight): (&RuntimeState, Option<&Sight>),
+    slot: usize,
+    aim: &Aim,
+    eye: Vec3,
+    forward: Vec3,
+) -> Option<f32> {
     let m = world_matrix(state, slot);
     let e = &state.compiled.entities[slot];
     let meets = |shape: Shape| {
@@ -239,7 +260,15 @@ fn aimed_at(state: &RuntimeState, slot: usize, aim: &Aim, eye: Vec3, forward: Ve
         return meets(Shape::unit_box(m * to_box));
     }
     if let Some(collider) = &e.collider {
-        return meets(collider_shape(collider, m));
+        if let Some(shape) = collider_shape(collider, m) {
+            return meets(shape);
+        }
+        let sight = sight?;
+        let own = (sight.models).binary_search_by_key(&(slot as u32), |(slot, _)| *slot);
+        let triangles = sight.models[own.ok()?].1.clone();
+        return triangles
+            .filter_map(|i| meets(*sight.grid.shape(i)))
+            .min_by(f32::total_cmp);
     }
     let parts = e.mesh.iter().flat_map(|mesh| &mesh.parts);
     parts
@@ -650,7 +679,8 @@ impl InteractSystem {
         }
         let mut aimed = false;
         if let (Some(aim), Some((eye, forward))) = (&target.aim, pose.view) {
-            distance = aimed_at(state, target.slot, aim, eye, forward).ok_or(Reason::NotAimed)?;
+            let at = aimed_at((state, self.sight.as_ref()), target.slot, aim, eye, forward);
+            distance = at.ok_or(Reason::NotAimed)?;
             aimed = true;
         }
         Ok(Candidate {

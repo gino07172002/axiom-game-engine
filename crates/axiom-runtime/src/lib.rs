@@ -16,6 +16,7 @@ pub mod bridge;
 pub mod camera_rig;
 pub mod character;
 pub mod checkpoint;
+pub mod collision;
 pub mod content_hud;
 mod editor;
 pub mod events;

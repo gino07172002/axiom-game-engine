@@ -46,7 +46,7 @@ ACL:`add me character.controller {"camera":"eyes"}`,之後 `set me character.con
 
 ## 什麼是牆,什麼是地
 
-所有實體的 `physics.collider`(方塊、膠囊、球),除了感應器、自己階層裡的、所在場景沒啟用的。**不包含** `nav.blocker` 與 `render.mesh`:要擋人的東西要有碰撞體。執行期生成的碰撞體不算。
+所有實體的 `physics.collider`(方塊、膠囊、球、模型),除了感應器、自己階層裡的、所在場景沒啟用的。**不包含** `nav.blocker` 與 `render.mesh`:要擋人的東西要有碰撞體。執行期生成的碰撞體不算。
 
 - 沒有系統移動的碰撞體:用編寫時的位置,建立執行期時分好格子。
 - 會動的碰撞體(tween、`core.motion`、`path.follow`、剛體…):每一步看它現在在哪裡。

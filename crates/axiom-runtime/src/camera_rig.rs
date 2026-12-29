@@ -309,11 +309,7 @@ impl CameraRigSystem {
             Moving::default()
         };
         let grid = if collide {
-            let blockers = collect_blockers(
-                &compiled.entities,
-                &compiled.parents,
-                &state.registry.movers,
-            )?;
+            let blockers = crate::collision::blockers(state)?;
             let radius = rigs
                 .iter()
                 .map(|r| r.def.collision.radius)
