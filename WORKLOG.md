@@ -1,5 +1,21 @@
 # WORKLOG
 
+## 2026-12-29 — Claude (Opus 5.6) — Equal meshes in one draw, highlights of local lights, a sharp panorama sky (E-06 main pass, E-33, E-32; branch `sky-specular`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX** (the user asked to skip it for now); reviewed by myself. Range: `49c9134..60d3792`.
+
+**Done:** meshes that differ only in where they stand are one instanced draw. `render.light.specular` (0..1, default 0) gives point, spot and area lights a highlight in the shape of the lamp on glossy PBR meshes. The background of an `equirectangular` sky comes from the picture itself, not from the cube of 128 pixels a side; probe captures keep the cube.
+
+**Verification (debug):** full gate on `60d3792`: 1883 passed / 0 failed / 9 ignored in 111 programs, doc tests, fmt, clippy, the external fixture and B1-B3 exit 0. 33 mutants, all caught in the end (the first round left `i_order` and six of the highlights alive; each got a stronger test). `scripts/m1-smoke-test.ps1 -SkipM0` passed (`artifacts/m1-20261229-210912-115`). Release pictures: seven views of a large school scene, same draws and triangles, no pixel more than 56/255 apart and under 0.005 % over 16/255; lamps without the new field are the same byte for byte; the sky stands where it stood and its reflection matches; highlights looked at.
+
+**Measured** (release without LTO, half resolution, 3 x 40 frames): library 4,723 to 2,351 draws, CPU p50 / p95 11.4 / 16.8 to 8.1 / 12.3 ms; corridor 1,326 to 795, 6.4 / 9.1 to 4.9 / 7.4 ms.
+
+**Not verified:** a live window; GPU times (the card is throttled by heat). `render.mesh` cubes, toon and custom materials have no local highlights. The sky picture stays in video memory uncompressed (4096x2048: 64 MB, `observe.ibl.sky_picture_bytes`).
+
+**Learned:** clippy does not compile WGSL: a reserved word (`from`) cost a gate of 40 minutes. Run the shader tests first. A test that compares brightness needs enough of it: 3 of 255 steps cannot show a shape.
+
+**Next:** faster start (one decode per picture, loading threads, the window first), then E-14, E-23, E-35.
+
 ## 2026-12-29 — Claude (Opus 5.6) — Six batches: probes and shaders, characters, camera and controller, several floors, texture memory, small gaps (branch `small-gaps`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX.** The user asked on 2026-12-27 to skip Codex for now; I reviewed each batch myself until a pass was clean. Codex saw only the first batch (four rounds, no release). To review later: `7e957a4..c493ed4`.
