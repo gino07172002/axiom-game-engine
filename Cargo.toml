@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/axiom-combat", "crates/axiom-core", "crates/axiom-fps", "crates/axiom-rts", "crates/axiom-action", "crates/axiom-animation", "crates/axiom-texture", "crates/axiom-runtime", "crates/axiom-cli", "crates/axiom-player", "crates/axiom-player-official", "crates/axiom-player-neutral", "crates/axiom-player-rts", "crates/axiom-official", "crates/plugins/rhythm", "crates/plugins/showcase", "crates/axiom-devtools", "crates/plugins/fps", "crates/plugins/rts", "crates/plugins/action", "crates/plugins/combat", "crates/plugins/stats"]
+members = ["crates/axiom-combat", "crates/axiom-core", "crates/axiom-fps", "crates/axiom-rts", "crates/axiom-action", "crates/axiom-animation", "crates/axiom-texture", "crates/axiom-bake", "crates/axiom-runtime", "crates/axiom-cli", "crates/axiom-player", "crates/axiom-player-official", "crates/axiom-player-neutral", "crates/axiom-player-rts", "crates/axiom-official", "crates/plugins/rhythm", "crates/plugins/showcase", "crates/axiom-devtools", "crates/plugins/fps", "crates/plugins/rts", "crates/plugins/action", "crates/plugins/combat", "crates/plugins/stats"]
 resolver = "2"
 
 [workspace.package]
@@ -19,6 +19,7 @@ axiom-rts = { path = "crates/axiom-rts" }
 axiom-action = { path = "crates/axiom-action" }
 axiom-animation = { path = "crates/axiom-animation" }
 axiom-texture = { path = "crates/axiom-texture" }
+axiom-bake = { path = "crates/axiom-bake" }
 axiom-runtime = { path = "crates/axiom-runtime" }
 axiom-official = { path = "crates/axiom-official" }
 axiom-devtools = { path = "crates/axiom-devtools" }
@@ -35,6 +36,10 @@ opt-level = 2
 
 # Goes through every pixel of every texture: without optimizations minutes instead of seconds.
 [profile.dev.package.axiom-texture]
+opt-level = 3
+
+# Traces millions of rays.
+[profile.dev.package.axiom-bake]
 opt-level = 3
 
 [profile.dev]
