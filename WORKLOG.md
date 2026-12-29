@@ -1,5 +1,21 @@
 # WORKLOG
 
+## 2026-12-30 — Claude (Opus 5.6) — Colliders made of a model (E-23; branch `static-colliders`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX** (the user asked to skip it for now); reviewed by myself. Range: `d6d759a..785a254`.
+
+**Done:** `physics.collider` has two more shapes, `mesh` (the surface of an entry of `render.mesh_library`) and `convex` (the hull around it). Rigid bodies get them as rapier shapes; characters, follow cameras and sight get triangles placed in the world once (`collision.rs`, `raycast::Shape::Triangle`). Only for what nothing moves; no sensors. The navigation grid and the FPS, RTS and Action collision do not see them (`docs/physics.zh-TW.md`).
+
+**Verification (debug):** full gate on `785a254`: 1914 passed / 0 failed / 9 ignored in 112 programs, doc tests, fmt, clippy, the external fixture and B1-B3 exit 0. 19 mutants, all caught (two were alive at first: that a hull is filled was not tested). `scripts/m1-smoke-test.ps1 -SkipM0` passed (`artifacts/m1-20261230-013233-306`). Release, a small house whose one model is also its collider: balls lie on its platform and its floor, and the collider overlay fits it (looked at).
+
+**Not verified:** a large scene with such colliders (time to build, time of a step); a character walking in a live window.
+
+**Learned:** parry gives points of one plane a "hull" without a volume and no error; the engine refuses it now.
+
+**Backlog:** the collider overlay of spheres (and capsules) in `play` does not take the scale of the entity; the collision does.
+
+**Next:** E-35 (lightmap bake tool), E-04, E-15.
+
 ## 2026-12-30 — Claude (Opus 5.6) — Sun shadows near and far (E-14; branch `sun-cascades`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX** (the user asked to skip it for now); reviewed by myself. Range: `eca61ac..acc38a1`.
