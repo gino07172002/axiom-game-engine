@@ -1808,8 +1808,13 @@ struct Point { p: vec4<f32>, n: vec4<f32> }
             lamp(json!({"kind":"point","range":5})),
             lamp(json!({"kind":"point","range":5,"source_radius":0.8})),
             lamp(json!({"kind":"spot","range":6,"spot":{"inner_degrees":30,"outer_degrees":80}})),
-            lamp(json!({"kind":"area","range":4,"source_radius":0.8,
-                "area":{"shape":"rect","size":[1.5,0.5]}})),
+            {
+                // The shader takes no radius from an area lamp, whatever is written there.
+                let area = json!({"shape":"rect","size":[1.5,0.5]});
+                let mut lamp = lamp(json!({"kind":"area","range":4,"area":area}));
+                lamp.axis[3] = 0.8;
+                lamp
+            },
             lamp(json!({"kind":"area","range":4,"area":{"shape":"disk","size":[1.2,1.2]}})),
             lamp(json!({"kind":"point","range":5,
                 "clip":{"half":[1.0,0.7,1.5],"offset":[0.2,0.1,-0.5]}})),
