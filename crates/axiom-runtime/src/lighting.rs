@@ -69,7 +69,7 @@ pub struct GpuLocalLight {
     pub params: [f32; 4],
     pub axis: [f32; 4],
     /// `render.light.clip` in world space: the middle, and half the size along the local axes of
-    /// the light (w = 1: it has one).
+    /// the light (w = 1: it has one). `clip_middle` w = `render.light.specular`.
     pub clip_middle: [f32; 4],
     pub clip_half: [f32; 4],
 }
@@ -597,11 +597,12 @@ fn clip_box(light: &crate::presentation::SceneLight) -> Option<(Vec3, [Vec3; 2])
     Some((middle, [middle - half, middle + half]))
 }
 fn clip_fields(light: &crate::presentation::SceneLight) -> [[f32; 4]; 2] {
+    let specular = light.light.specular.unwrap_or(0.0);
     let (Some((middle, _)), Some(clip)) = (clip_box(light), light.light.clip) else {
-        return [[0.0; 4]; 2];
+        return [[0.0, 0.0, 0.0, specular], [0.0; 4]];
     };
     let [x, y, z] = clip.half;
-    [middle.extend(1.0).to_array(), [x, y, z, 1.0]]
+    [middle.extend(specular).to_array(), [x, y, z, 1.0]]
 }
 
 pub fn pack(frame: &RenderFrame) -> PackedLighting {
@@ -1515,6 +1516,26 @@ pub(crate) mod tests {
         assert_eq!((packed[0].0, packed[1].0), (0, 1));
         assert_eq!(packed[0].1 .1, 1);
         assert_eq!(packed[0].1, packed[1].1);
+    }
+
+    #[test]
+    fn the_highlight_of_a_light_reaches_the_shader_with_and_without_a_box() {
+        let mut frame = frame();
+        let clip = json!({"half":[1.0,1.0,1.0]});
+        for lamp in [
+            json!({"kind":"point","range":5.0}),
+            json!({"kind":"point","range":5.0,"specular":0.25}),
+            json!({"kind":"point","range":5.0,"specular":0.5,"clip":clip}),
+            json!({"kind":"point","range":5.0,"clip":clip}),
+        ] {
+            frame
+                .scene_lights
+                .push(light("lamp", lamp, Vec3::Y, -Vec3::Y));
+        }
+        let packed = pack(&frame);
+        let packed = packed.locals[..4].iter();
+        let packed: Vec<_> = packed.map(|l| (l.clip_middle[3], l.clip_half[3])).collect();
+        assert_eq!(packed, [(0.0, 0.0), (0.25, 0.0), (0.5, 1.0), (0.0, 1.0)]);
     }
 
     /// A lamp in the ceiling (its local z is up) whose box is the room below it.

@@ -668,6 +668,9 @@ mod tests {
         a.scene_lights[1].position = Vec3::X * 21.0;
         let lit = signature(&a);
         assert_ne!(lit, base);
+        a.scene_lights[1].light.specular = Some(1.0);
+        assert_ne!(signature(&a), lit);
+        a.scene_lights[1].light.specular = None;
         a.scene_lights[1].light.intensity = 2.0;
         assert_ne!(signature(&a), lit);
         a.scene_lights.pop();

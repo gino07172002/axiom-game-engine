@@ -22,6 +22,7 @@
 | `area` | 只限 `area`(且 area 必填):`{shape: rect\|disk, size:[w,h]}`,公尺 0.01..100;rect 沿本地 X / Y,disk 必須是 `[直徑, 直徑]`。大小不受 transform scale 影響 |
 | `source_radius` | 選填,只限 point / spot,0..range:讓明暗交界變柔和(近似球形光源) |
 | `clip` | 選填,只限 point / spot / area:`{half:[x,y,z], offset?:[x,y,z]}`,公尺,沿實體的本地軸(面光源朝下時,本地 Z 就是上下)。盒子外面完全照不到,用來讓燈不穿過牆和樓板。邊界是硬的,讓盒子伸進牆裡幾公分,牆面才不會落在邊界上。比陰影便宜,也不佔陰影名額;盒子裡的東西仍然不會互相遮光 |
+| `specular` | 選填,只限 point / spot / area,0..1,預設 0:這盞燈在光滑表面上的高光強度。見下方「局部燈的高光」 |
 | `shadows` | 預設 false。見下方「陰影」 |
 | `enabled` | 預設 true |
 
@@ -54,6 +55,15 @@
 3. 再乘上單面發光的餘弦 `max(dot(光軸, 代表點→表面), 0)`,所以只朝 -Z 那面發光。
 
 面積越大、照亮的區域越大(代表點會跟著移動),但亮度不會按面積積分,也沒有正確的鏡面反射形狀。schema 說明與編輯器選單都標了「approximate」。
+
+### 局部燈的高光
+
+`specular` 大於 0 的燈,會在打蠟的地板、桌面、金屬上照出反光(和太陽相同的 GGX 公式)。預設 0,所以原有世界的畫面與速度不變。
+
+- 要看得到,表面必須有 PBR 材質或 `render.surface`,而且世界有編寫光照(directional 或 `render.environment`)。`render.mesh` 方塊、`render.toon` 與自訂材質不會自動有。
+- 面光源的高光是燈的形狀(長條燈照出長條),point / spot 依 `source_radius` 變大。這也是**近似**:取離反射光線最近的一點,並依燈的大小調暗。
+- 只在漫射光照得到的範圍內出現,跟著同一個 `range`、`clip` 與陰影。
+- 每個被照到的像素都要多算一次,燈很多時只開看得出差別的那幾盞。GPU 的時間沒有量過。
 
 ### 陰影
 
@@ -105,6 +115,7 @@
 |---|---|---|
 | `gradient` | `zenith_color`、`horizon_color`、`ground_color`(rgb 0..1,必填)、`exponent` 0.1..8(預設 1)、`intensity` 0..8(預設 1) | 依**視線方向**:地平線以上 `mix(horizon, zenith, pow(up, exponent))`,地平線以下約 10° 內漸變到 ground |
 | `procedural` | `sun_size_degrees` 0..10(預設 1.5,0 = 不畫日盤)、`atmosphere` 0..4(預設 1,越大地平線霧帶越高、日落越紅;0 = 整片天頂色)、`ground_color`、`exposure` 0..8(預設 1) | 解析式日光天空,跟著**第一盞啟用的 directional**(沒有時是預設太陽)的方向與顏色:太陽高 = 藍天,接近地平線 = 暖色地平線,低於地平線 = 夜色;太陽周圍有光暈與日盤。**近似**,不是物理散射解算 |
+| `equirectangular` | `path`(`.hdr` 或 `.png` 全景圖,最寬 4096)、`intensity`(預設 1)、`rotation_degrees`(預設 0)。背景直接取原圖;反射與環境光用縮小過的版本。原圖留在顯示記憶體裡(4096×2048 是 64 MB) |
 
 - 背景天空在每個 view 用 inverse view-projection 算出像素的世界方向,所以會跟著相機轉;多相機各自正確(NDC 由像素位置和該 view 的 viewport 矩形算出:把 NDC 當 vertex→fragment varying 傳的版本在 MX150 Vulkan 驅動 32.0.15.6614 建立 pipeline 時直接當掉)。**正交相機**的每個像素方向相同,整片是同一個顏色。
 - 背景天空**不套**色調曲線與霧(跟舊版背景一樣直接輸出,只截到 1,所以 `gradient` 寫的顏色就是畫面上的顏色);物體上的反射與天空光則和其他光照一樣經過 `x/(x+0.7)` 與霧。所以完美鏡面裡的天空會比背後的天空暗一些,遠方霧化的地面也不會和地平線完全融合。

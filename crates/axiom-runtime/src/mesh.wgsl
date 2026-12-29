@@ -208,6 +208,43 @@ fn pbr_ggx(n:vec3<f32>,v:vec3<f32>,l:vec3<f32>,f0:vec3<f32>,roughness:f32)->vec3
  let f=f0+(vec3<f32>(1.0)-f0)*pow(1.0-vdh,5.0);
  return (d_term*gv*gl*f)/(4.0*ndv*ndl+0.0001)*ndl;
 }
+// The highlight of a local light, as if all of it came from the point of the lamp nearest to the
+// reflected ray (approximate, like the diffuse light of area lights).
+fn axiom_mesh_highlight(light:LocalLight,p:vec3<f32>,n:vec3<f32>,view:vec3<f32>,f0:vec3<f32>,roughness:f32)->vec3<f32>{
+ let kind=light.direction_kind.w;let axis=light.direction_kind.xyz;let r=reflect(-view,n);
+ var to=light.position_range.xyz-p;var size=light.axis.w;
+ if kind>1.5 {
+  // Where the ray meets the plane of the lamp, else far along it; then the nearest point on the lamp.
+  let toward=dot(r,axis);var far=light.position_range.w;
+  if toward<-0.001 {far=min(dot(to,axis)/toward,far*16.0);}
+  let local=r*far-to;let right=light.axis.xyz;let up=cross(right,axis);
+  var on=vec2<f32>(dot(local,right),dot(local,up));let half=light.params.zw;
+  if kind<2.5 {on=clamp(on,-half,half);} else {on*=min(1.0,half.x/max(length(on),0.00001));}
+  to+=right*on.x+up*on.y;size=min(half.x,half.y);
+ } else {
+  let across=r*dot(to,r)-to;to+=across*min(1.0,size/max(length(across),0.00001));
+ }
+ // A lamp of some size spreads its highlight: as bright in sum, so darker.
+ let a=max(roughness*roughness,0.02);let wide=min(a+0.5*size/max(length(to),0.0001),1.0);
+ return pbr_ggx(n,view,normalize(to),f0,roughness)*(a/wide)*(a/wide);
+}
+struct AxiomMeshLight {diffuse:vec3<f32>,specular:vec3<f32>}
+// `axiom_lighting`, and the highlights of the lights that have them.
+fn axiom_mesh_light(p:vec3<f32>,n:vec3<f32>,view:vec3<f32>,f0:vec3<f32>,roughness:f32,glossy:bool)->AxiomMeshLight{
+ var out:AxiomMeshLight;var left=axiom_lights_at(p);while left!=0u {
+  let i=firstTrailingBit(left);left&=left-1u;
+  if axiom_light_clipped(i,p) {continue;}
+  let light=g.lights[i];let sample=local_light_sample(light,p,n);
+  if sample.falloff*sample.ndl*sample.cone<=0.0 {continue;}
+  let visible=axiom_local_shadow(light,p,n);
+  out.diffuse+=light.color_intensity.rgb*light.color_intensity.w*sample.falloff*sample.ndl*sample.cone*visible;
+  let amount=light.clip_middle.w;
+  if glossy && amount>0.0 && visible>0.0 {
+   let power=light.color_intensity.rgb*light.color_intensity.w*sample.falloff*sample.cone*visible*amount;
+   out.specular+=power*axiom_mesh_highlight(light,p,n,view,f0,roughness);
+  }
+ }return out;
+}
 @fragment fn fragment_main(v:Out,@builtin(front_facing) front:bool)->@location(0) vec4<f32>{
  let uv_b=mesh_uv_slot(v.uv,v.uv1,d.uv_base,d.uv_rot0.x,0u);
  let uv_n=mesh_uv_slot(v.uv,v.uv1,d.uv_normal,d.uv_rot0.y,1u);
@@ -300,15 +337,17 @@ fn pbr_ggx(n:vec3<f32>,v:vec3<f32>,l:vec3<f32>,f0:vec3<f32>,roughness:f32)->vec3
    kept=d.uv_rot1.w-1.0;
    lightmap=axiom_lightmap(v.uv1,d.lightmap,d.lightmap_amount);
   }
+  let local=axiom_mesh_light(v.world,n,view,f0,roughness,use_pbr);
+  spec+=local.specular;
   var lit:vec3<f32>;
   if has_ibl {
    let ibl_out=axiom_ibl(v.world,n,view,color.rgb,metallic,raw_smoothness,ao,use_pbr);
    let indirect=ibl_out.diffuse*kept+diffuse*lightmap*ao;
-   lit=indirect+diffuse*(direct+axiom_lighting(v.world,n))+spec+ibl_out.specular+emissive;
+   lit=indirect+diffuse*(direct+local.diffuse)+spec+ibl_out.specular+emissive;
   } else {
    let reflection=select(vec3<f32>(0.0),axiom_reflection(color.rgb,n,view,metallic,raw_smoothness)*ao,use_pbr);
    let ambient=axiom_ambient(n)*kept+lightmap;
-   lit=diffuse*(ambient*ao+direct+axiom_lighting(v.world,n))+spec+reflection+emissive;
+   lit=diffuse*(ambient*ao+direct+local.diffuse)+spec+reflection+emissive;
   }
   lit=axiom_fog(lit,v.world);
   return vec4<f32>(axiom_tone(lit),alpha);

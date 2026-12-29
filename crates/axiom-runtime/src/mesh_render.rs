@@ -3276,11 +3276,19 @@ pub(crate) mod tests {
     /// The opaque parts of each of `groups` after the other, then the blended ones likewise: the
     /// pixels, and the draws and triangles.
     fn picture(
-        (device, queue): &(wgpu::Device, wgpu::Queue),
+        device: &(wgpu::Device, wgpu::Queue),
         groups: &[Vec<MeshFrame>],
         how: How,
     ) -> (Vec<u8>, (u32, u64)) {
-        let mut meshes = renderer_seen_from(device, queue, &cameras());
+        picture_seen_from(device, &cameras(), groups, how)
+    }
+    fn picture_seen_from(
+        (device, queue): &(wgpu::Device, wgpu::Queue),
+        cameras: &[crate::render::Globals],
+        groups: &[Vec<MeshFrame>],
+        how: How,
+    ) -> (Vec<u8>, (u32, u64)) {
+        let mut meshes = renderer_seen_from(device, queue, cameras);
         let mut format = wgpu::TextureFormat::Rgba8UnormSrgb;
         if how == How::Capture {
             format = crate::hdr::HDR_FORMAT;
@@ -3532,6 +3540,160 @@ pub(crate) mod tests {
         }
     }
 
+    /// A local light with `specular` shows its highlight where the ball reflects it, on glossy
+    /// surfaces only.
+    #[test]
+    fn a_local_light_has_a_highlight_where_it_is_reflected() {
+        use crate::lighting::{GpuLocalLight, KIND_DISK, KIND_POINT, KIND_RECT, KIND_SPOT};
+        let Some(device) = crate::mesh_textures::tests::device() else {
+            return;
+        };
+        let ball = ball();
+        // Black, so that all light it gives back is the highlight.
+        let mut black = axiom_animation::Asset::clone(&ball.render_frame().meshes[0].asset);
+        black.materials[0].color = [0.0, 0.0, 0.0, 1.0];
+        let black = Arc::new(black);
+        let middle = glam::Vec3::NEG_Z * 3.0;
+        let look = |light: GpuLocalLight, glossy: bool| {
+            let mut camera = cameras()[0];
+            camera.ambient[..3].copy_from_slice(&[
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0; 4],
+            ]);
+            camera.lights[0] = light;
+            camera.accent[3] = 1.0;
+            camera.cells = crate::lighting::LightCells::of(&camera.lights[..1]);
+            let mut frame = ball.render_frame().meshes.remove(0);
+            frame.model = glam::Mat4::from_scale_rotation_translation(
+                glam::Vec3::splat(1.8),
+                glam::Quat::IDENTITY,
+                middle,
+            );
+            frame.asset = black.clone();
+            frame.surface = glossy.then_some(axiom_core::RenderSurface {
+                metallic: 0.0,
+                smoothness: 0.75,
+            });
+            let how = How::Camera(0);
+            picture_seen_from(&device, &[camera], &[vec![frame]], how).0
+        };
+        let radius = {
+            let frame = ball.render_frame().meshes.remove(0);
+            let far = frame.vertices.iter().map(|v| v.position.length());
+            1.8 * far.fold(0.0, f32::max)
+        };
+        // Where the ball is hit by the ray through a pixel, and where that ray goes on.
+        let tangent = (1.5f32 * 0.5).tan();
+        let bounce = |x: f32, y: f32| {
+            let ndc = glam::vec2(x + 0.5, y + 0.5) / SIDE as f32 * 2.0 - 1.0;
+            let ray = glam::vec3(ndc.x * tangent, -ndc.y * tangent, -1.0).normalize();
+            let along = ray.dot(middle);
+            let root = along * along - middle.length_squared() + radius * radius;
+            (root > 0.0).then(|| {
+                let at = ray * (along - root.sqrt());
+                (at, ray.reflect((at - middle) / radius))
+            })
+        };
+        let brighter = |plain: &[u8], shiny: &[u8]| -> Vec<i32> {
+            let more = plain.iter().zip(shiny);
+            let more = more.map(|(a, b)| i32::from(*b) - i32::from(*a));
+            more.step_by(4).collect()
+        };
+        let lamp = glam::vec3(1.5, 1.8, 0.6);
+        let axis = (middle - lamp).normalize();
+        let right = axis.any_orthonormal_vector();
+        for (kind, params, source) in [
+            (KIND_POINT, [0.0; 4], 0.0),
+            (KIND_POINT, [0.0; 4], 0.3),
+            (KIND_SPOT, [0.9, 0.3, 0.0, 0.0], 0.0),
+            (KIND_RECT, [0.0, 0.0, 0.4, 0.2], 0.0),
+            (KIND_DISK, [0.0, 0.0, 0.3, 0.3], 0.0),
+        ] {
+            let light = |specular| GpuLocalLight {
+                position_range: lamp.extend(9.0).to_array(),
+                color_intensity: [1.0, 1.0, 1.0, 1.0],
+                direction_kind: axis.extend(kind).to_array(),
+                params,
+                axis: right.extend(source).to_array(),
+                clip_middle: [0.0, 0.0, 0.0, specular],
+                clip_half: [0.0; 4],
+            };
+            let plain = look(light(0.0), true);
+            let shiny = look(light(1.0), true);
+            let more = brighter(&plain, &shiny);
+            assert!(more.iter().all(|m| *m >= 0), "{kind} {source}");
+            let brightest = (0..more.len()).max_by_key(|i| more[*i]).unwrap();
+            assert!(more[brightest] > 8, "{kind} {source}: {}", more[brightest]);
+            // The brightest pixel shows the lamp: the ray that bounces off there goes to it.
+            let seen = [brightest as u32 % SIDE, brightest as u32 / SIDE].map(|v| v as f32);
+            let (at, way) = bounce(seen[0], seen[1]).unwrap();
+            let off = way.angle_between(lamp - at).to_degrees();
+            // As wide as the lamp is from there, and a pixel or two.
+            let wide = (params[2].hypot(params[3]).max(source) / lamp.distance(at)).atan();
+            assert!(off < 8.0 + wide.to_degrees(), "{kind} {source}: {off}");
+            // Half as strong is less, and a matte ball has none.
+            let half = look(light(0.5), true);
+            assert!(half[brightest * 4] < shiny[brightest * 4]);
+            assert!(half[brightest * 4] > plain[brightest * 4]);
+            assert_eq!(look(light(1.0), false), look(light(0.0), false));
+        }
+
+        // The highlight has the shape of the lamp.
+        let glow = |kind, params, source, power| {
+            let light = |specular| GpuLocalLight {
+                position_range: lamp.extend(9.0).to_array(),
+                color_intensity: [1.0, 1.0, 1.0, power],
+                direction_kind: axis.extend(kind).to_array(),
+                params,
+                axis: right.extend(source).to_array(),
+                clip_middle: [0.0, 0.0, 0.0, specular],
+                clip_half: [0.0; 4],
+            };
+            brighter(&look(light(0.0), true), &look(light(1.0), true))
+        };
+        let up = right.cross(axis);
+        for (kind, half, power) in [
+            (KIND_RECT, glam::vec2(1.5, 0.15), 3.0),
+            (KIND_RECT, glam::vec2(0.15, 1.5), 3.0),
+            (KIND_DISK, glam::vec2(1.0, 1.0), 25.0),
+        ] {
+            let more = glow(kind, [0.0, 0.0, half.x, half.y], 0.0, power);
+            let most = *more.iter().max().unwrap();
+            // Fine enough steps to compare, and not cut off.
+            assert!((20..230).contains(&most), "{kind} {half}: {most}");
+            let (mut on, mut off) = (0, 0);
+            for (i, more) in (0..).zip(more) {
+                let Some((at, way)) = bounce((i % SIDE) as f32, (i / SIDE) as f32) else {
+                    continue;
+                };
+                // Where that ray meets the plane of the lamp, in halves of the lamp.
+                let along = (lamp - at).dot(axis) / way.dot(axis);
+                let hit = at + way * along - lamp;
+                let hit = glam::vec2(hit.dot(right), hit.dot(up));
+                let far = if kind == KIND_DISK {
+                    hit.length() - half.x
+                } else {
+                    (hit.abs() - half).max_element()
+                };
+                if way.dot(axis) < -0.1 && far < -0.05 {
+                    on += 1;
+                    assert!(more * 10 > most * 3, "{kind} {half} {i}: {more} of {most}");
+                } else if way.dot(axis) < -0.1 && far > 2.0 {
+                    off += 1;
+                    assert!(more * 10 < most * 3, "{kind} {half} {i}: {more} of {most}");
+                }
+            }
+            assert!(on > 4 && off > 100, "{kind} {half}: {on} {off}");
+        }
+        // The light of a larger lamp is spread.
+        let brightest = |source| glow(KIND_POINT, [0.0; 4], source, 1.0).into_iter().max();
+        assert!(brightest(0.4) < brightest(0.0));
+        // At the edge of the cone of a spot there is less of it.
+        let edge = glow(KIND_SPOT, [1.05, 0.95, 0.0, 0.0], 0.0, 1.0);
+        assert!(edge.into_iter().max().map(|m| m * 3 / 2) < brightest(0.0));
+    }
+
     /// Only what differs in nothing but its place is drawn together.
     #[test]
     fn meshes_that_look_different_are_drawn_alone() {
@@ -3608,9 +3770,12 @@ pub(crate) mod tests {
         let slots: Vec<_> = meshes.active.iter().map(|a| a.first).collect();
         assert_eq!(slots, [0, 0, 2, 4, 5, 6, 8, 10, 12, 8, 14, 16, 16, 0]);
 
-        // Together only as far as twice the distance of the nearest, or 2 m.
+        // Together only as far as twice the distance of the nearest, or 2 m. Those at negative
+        // places look different.
         let mut runs = |distances: &[f32]| {
-            let frames: Vec<_> = distances.iter().map(|_| frame(&|_| {})).collect();
+            let other = |x: f32| (x < 0.0).then(|| "other".to_string());
+            let frames = distances.iter().map(|x| frame(&|f| f.material = other(*x)));
+            let frames: Vec<_> = frames.collect();
             let (none, images) = (Default::default(), BTreeMap::new());
             meshes
                 .prepare(
@@ -3635,6 +3800,9 @@ pub(crate) mod tests {
         };
         assert_eq!(runs(&[9.0, 5.0, 10.1, 10.0]), [vec![1, 0, 3], vec![2]]);
         assert_eq!(runs(&[0.1, 2.0, 2.1, 0.0]), [vec![3, 0, 1], vec![2]]);
+        // Whatever begins nearer is drawn first.
+        assert_eq!(runs(&[9.0, -7.0, 5.0]), [vec![2, 0], vec![1]]);
+        assert_eq!(runs(&[9.0, -4.0, 5.0]), [vec![1], vec![2, 0]]);
         device.poll(wgpu::Maintain::Wait);
     }
 

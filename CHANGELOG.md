@@ -86,6 +86,8 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 修正:型別化 schema 把某些巢狀欄位(例如 `camera.follow` 的 `collision`)寫成字串或整數,現在是物件。
 - 效能:主畫面裡,只有位置不同的模型(同一個模型、材質、光照貼圖位置與外觀)一次畫完,最遠到其中最近一個的兩倍距離。`observe` 的 `draw.calls` 因此變少,`triangles` 不變。兩個面剛好同深度時,勝出的可能和以前不同。量測見 `docs/perf-baseline.zh-TW.md`。
 - **破壞性**(只影響直接用 `lighting::MESH_WGSL` 或 `MESH_SURFACE_WGSL` 建管線的程式):`Draw` 少了 `model` 與 `normal`,`vertex_main` 與 `vs_outline` 改從第二個頂點緩衝讀每個實例的位置(`AxiomPlace`,location 5–11)。材質的 WGSL 掛點不受影響。
+- **新增**:`render.light.specular`(0..1,預設 0,只限 point / spot / area):局部燈在光滑表面上的高光,面光源照出燈的形狀。**破壞性**(只影響用欄位建立 `RenderLight` 的程式):多了 `specular`,填 `None` 就是原本的畫面。見 `docs/lighting.zh-TW.md`「局部燈的高光」。
+- 行為:天空是全景圖(`sky` 的 `mode: equirectangular`)時,背景直接取原圖,不再是每面 128 像素的立方體貼圖,雲與遠山變清楚,很亮的太陽也會更集中、更亮。反射與環境光不變。原圖留在顯示記憶體裡(4096×2048 是 64 MB,2048×1024 是 16 MB),`observe` 的 `ibl.sky_picture_bytes` 有實際的數字。
 
 ## 未發行(引擎／玩法解耦 M6)
 

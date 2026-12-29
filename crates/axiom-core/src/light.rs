@@ -122,6 +122,8 @@ pub struct RenderLight {
     pub shadows: bool,
     #[serde(default = "yes")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specular: Option<f32>,
 }
 
 impl RenderLight {
@@ -137,6 +139,7 @@ impl RenderLight {
             clip: None,
             shadows,
             enabled: true,
+            specular: None,
         }
     }
     pub fn validate(&self) -> Result<()> {
@@ -203,6 +206,10 @@ impl RenderLight {
                 "source_radius must be 0..range"
             );
         }
+        if let Some(amount) = self.specular {
+            ensure!(local, "directional light always has highlights");
+            ensure!((0.0..=1.0).contains(&amount), "specular must be 0..1");
+        }
         if let Some(clip) = self.clip {
             ensure!(local, "directional light has no clip box");
             ensure!(
@@ -239,6 +246,7 @@ pub fn light_schema() -> Value {
         "area": "kind area only: {shape: rect|disk, size: [w,h] meters 0.01..100; disk = [d,d]}. APPROXIMATE: lit from the point on the shape closest to the surface (not LTC-accurate), one-sided along -Z",
         "source_radius": "optional, point/spot only, 0..range: softens the light terminator (approximate sphere light)",
         "clip": "optional, point/spot/area only: {half: [x,y,z], offset?: [x,y,z]} meters along the entity's local axes, a box outside of which the light has no effect, so that it does not shine through the walls of its room. Let it reach a few cm into the walls",
+        "specular": "optional, point/spot/area only, 0..1, default 0: how strong its highlight on glossy surfaces is (meshes with a PBR material or render.surface, in worlds with a directional light or render.environment). Costs GPU time for each pixel the light reaches",
         "shadows": format!("bool, default false. Directional: the first enabled directional light casts the shadow map, others are unshadowed. Spot: one {SPOT_SHADOW_RESOLUTION}^2 perspective map (outer_degrees <= {MAX_SHADOW_SPOT_DEGREES}). Point: cube map, six {POINT_SHADOW_RESOLUTION}^2 faces. Area shadows are not supported (rejected)"),
         "enabled": "bool, default true",
         "budget": format!("{MAX_DIRECTIONAL_LIGHTS} directional and {MAX_AUTHORED_LOCAL_LIGHTS} point/spot/area in the active scenes, also those that are off; {MAX_WORLD_LOCAL_LIGHTS} point/spot/area in all scenes. Each frame draws up to {MAX_LOCAL_LIGHTS} of those in view, VFX lights included: shadow casters first, then the strongest at the camera; shadows: true on at most {MAX_SPOT_SHADOWS} spot and {MAX_POINT_SHADOWS} point lights")
@@ -1644,7 +1652,7 @@ mod tests {
         assert_eq!(sun.intensity, 1.0);
         assert!(sun.enabled);
         light(
-            json!({"kind":"point","range":5,"source_radius":0.2,"color":[1,0.8,0.5],"intensity":3}),
+            json!({"kind":"point","range":5,"source_radius":0.2,"color":[1,0.8,0.5],"intensity":3,"specular":1}),
         )
         .unwrap();
         light(json!({"kind":"spot","range":9,"spot":{"inner_degrees":20,"outer_degrees":40}}))
@@ -1700,6 +1708,8 @@ mod tests {
         assert!(clip(json!({"offset":[0,1,0]})).contains("half"));
         assert!(err(json!({"kind":"directional","clip":{"half":[1,1,1]}})).contains("no clip"));
         assert!(err(json!({"kind":"point","range":1,"source_radius":2})).contains("source_radius"));
+        assert!(err(json!({"kind":"point","range":1,"specular":1.1})).contains("specular must"));
+        assert!(err(json!({"kind":"directional","specular":1})).contains("always has"));
         assert!(err(json!({"kind":"area","range":3,"source_radius":0.1,"area":{"shape":"rect","size":[1,1]}})).contains("source_radius"));
         assert!(err(
             json!({"kind":"area","range":3,"shadows":true,"area":{"shape":"rect","size":[1,1]}})

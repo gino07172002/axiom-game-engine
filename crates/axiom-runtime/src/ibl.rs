@@ -1504,6 +1504,7 @@ pub(crate) fn hash_scene_light(l: &crate::presentation::SceneLight, h: &mut impl
     l.light.intensity.to_bits().hash(h);
     l.light.range.map(f32::to_bits).hash(h);
     l.light.source_radius.map(f32::to_bits).hash(h);
+    l.light.specular.map(f32::to_bits).hash(h);
     if let Some(clip) = l.light.clip {
         clip.half.map(f32::to_bits).hash(h);
         clip.offset.map(f32::to_bits).hash(h);
@@ -1768,6 +1769,22 @@ fn probe_signature(
     h.finish()
 }
 
+pub(crate) fn sky_picture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sky picture"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    })
+}
+
 struct BakeResources {
     equirect_layout: wgpu::BindGroupLayout,
     bake_uniform_buf: wgpu::Buffer,
@@ -1889,6 +1906,8 @@ pub(crate) enum AtlasLoad {
 
 /// GPU owner for Reflection Probes & Split-Sum IBL (`@group(0)` bindings 6..10).
 pub struct IblGpu {
+    /// The picture of `slot_state[SKY_SLOT]` for the background, and its bytes.
+    sky_picture: Option<(wgpu::BindGroup, u64)>,
     /// Bound uniform buffer read by scene & mesh shaders (`COPY_DST` updated via GPU copy).
     pub uniform: wgpu::Buffer,
     /// Staging buffer holding the active frame's `IblUniform`.
@@ -2082,6 +2101,7 @@ impl IblGpu {
             irradiance_view,
             brdf_view,
             sampler,
+            sky_picture: None,
             allocated: false,
             bake: None,
             layer_owners: Default::default(),
@@ -2108,6 +2128,15 @@ impl IblGpu {
             refresh_history: 0,
             last_refreshed: String::new(),
         }
+    }
+
+    /// `@group(1)` of the pipeline that draws the sky as background.
+    pub(crate) fn sky_picture(&self) -> Option<&wgpu::BindGroup> {
+        self.sky_picture.as_ref().map(|(picture, _)| picture)
+    }
+    fn forget_sky(&mut self) {
+        self.slot_state[SKY_SLOT] = None;
+        self.sky_picture = None;
     }
 
     /// Zeroes the GPU `IblUniform` and retires any in-flight pipeline/image jobs once when
@@ -2139,6 +2168,7 @@ impl IblGpu {
         {
             return;
         }
+        self.forget_sky();
         if let Some(active) = self.build_job.take() {
             active.job.detach_off_thread();
         }
@@ -2887,7 +2917,7 @@ impl IblGpu {
 
         let mut active_uniform = plan.uniform;
         if plan.equirect_sky.is_none() || (!prepared.sky_ready && !prepared.sky_pending) {
-            self.slot_state[SKY_SLOT] = None;
+            self.forget_sky();
         }
         if !prepared.sky_ready {
             active_uniform.header[1] = 0.0;
@@ -3134,6 +3164,7 @@ impl IblGpu {
                 pass.set_bind_group(1, &bind, &[]);
                 pass.draw(0..3, 0..1);
             }
+            view
         };
 
         // 2. Bake global equirectangular sky IBL (slot SKY_SLOT = 8) FIRST at unit intensity and
@@ -3148,7 +3179,18 @@ impl IblGpu {
                 .as_ref()
                 .is_some_and(|(_, owner, s)| owner == sky_path && *s == sig);
             if !matches_current {
-                render_equirect(device, queue, encoder, bake, &mut bake_bytes, img, 0.0, 1.0);
+                let view =
+                    render_equirect(device, queue, encoder, bake, &mut bake_bytes, img, 0.0, 1.0);
+                let picture = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sky picture"),
+                    layout: &sky_picture_layout(device),
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    }],
+                });
+                let bytes = u64::from(img.width) * u64::from(img.height) * 8;
+                self.sky_picture = Some((picture, bytes));
                 filter_slot(encoder, bake, &mut bake_bytes, SKY_SLOT);
                 self.slot_state[SKY_SLOT] = Some((0, sky_path.clone(), sig));
                 self.last_bakes += 1;
@@ -3589,6 +3631,7 @@ impl IblGpu {
             "in_use": in_use,
             "active_probes": self.last_active_probes,
             "sky_ibl": self.last_has_sky_ibl,
+            "sky_picture_bytes": self.sky_picture.as_ref().map(|(_, bytes)| bytes),
             "last_bakes": self.last_bakes,
             "total_bakes": self.total_bakes,
             "pending_bakes": self.last_pending_bakes,
@@ -4416,6 +4459,7 @@ mod tests {
                     area: None,
                     shadows: false,
                     source_radius: None,
+                    specular: None,
                     clip: None,
                     enabled: true,
                 },
@@ -5197,9 +5241,9 @@ mod tests {
             label: Some("test scene wgsl"),
             source: wgpu::ShaderSource::Wgsl(crate::lighting::SCENE_WGSL.into()),
         });
-        let [hdr_cube, _, _] = crate::render::scene_color_pipelines(
+        let [hdr_cube, ..] = crate::render::scene_color_pipelines(
             &device,
-            &scene_pl,
+            (&scene_pl, &scene_layout),
             &scene_shader,
             crate::hdr::HDR_FORMAT,
         );

@@ -3,7 +3,7 @@
 // params: spot = (cos inner half-angle, cos outer half-angle, shadow face, shadow texel);
 // point = (0, 0, shadow face, shadow texel) (shadow_local.wgsl; face 0 = unshadowed);
 // area = (0, 0, half width/radius, half height).
-// axis = (area right axis xyz, point/spot source radius).
+// axis = (area right axis xyz, point/spot source radius). clip_middle.w = strength of the highlight.
 struct LocalLight {position_range:vec4<f32>,color_intensity:vec4<f32>,direction_kind:vec4<f32>,params:vec4<f32>,axis:vec4<f32>,clip_middle:vec4<f32>,clip_half:vec4<f32>}
 // direction_shadow.xyz points TOWARD the light; w = 1 when this sun samples the shadow map.
 struct SunLight {direction_shadow:vec4<f32>,color:vec4<f32>,specular:vec4<f32>}

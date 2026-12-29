@@ -75,25 +75,51 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) world: vec3<f3
 @vertex fn vs_sky(@builtin(vertex_index) i:u32)->@builtin(position) vec4<f32> {
     let p=array<vec2<f32>,3>(vec2<f32>(-1.0,-1.0),vec2<f32>(3.0,-1.0),vec2<f32>(-1.0,3.0));return vec4<f32>(p[i],1.0,1.0);
 }
+// The world direction through a pixel. NDC comes from the pixel and the
+// view's viewport rectangle: a vs_sky that indexes its corner array and also passes NDC
+// as a varying crashed the NVIDIA MX150 Vulkan driver (32.0.15.6614) in pipeline creation.
+fn axiom_sky_direction(p:vec2<f32>)->vec3<f32> {
+    let rel=(p-g.sky_viewport.xy)/max(g.sky_viewport.zw,vec2<f32>(1.0));
+    let ndc=vec2<f32>(rel.x*2.0-1.0,1.0-rel.y*2.0);
+    let near=g.inv_view_proj*vec4<f32>(ndc,0.0,1.0);
+    let far=g.inv_view_proj*vec4<f32>(ndc,1.0,1.0);
+    return normalize(far.xyz/far.w-near.xyz/near.w);
+}
+fn axiom_sky_color(sky:vec3<f32>)->vec4<f32> {
+    return vec4<f32>(select(min(sky,vec3<f32>(1.0)),clamp(select(vec3<f32>(0.0),sky,sky==sky),vec3<f32>(0.0),vec3<f32>(8192.0)),g.ambient_ground.w>0.5),1.0);
+}
 @fragment fn fs_sky(@builtin(position) p:vec4<f32>)->@location(0) vec4<f32> {
     if g.sky_zenith.w<0.5 {
         // Legacy background: a fixed screen-space gradient (pixels from the top).
         let horizon=clamp(axiom_window_pixels(p.y)/1000.0,0.0,1.0);
         return vec4<f32>(mix(vec3<f32>(0.018,0.032,0.055),vec3<f32>(0.12,0.18,0.21),horizon),1.0);
     }
-    // Authored sky: the world direction through this pixel. NDC comes from the pixel and the
-    // view's viewport rectangle: a vs_sky that indexes its corner array and also passes NDC
-    // as a varying crashed the NVIDIA MX150 Vulkan driver (32.0.15.6614) in pipeline creation.
-    let rel=(p.xy-g.sky_viewport.xy)/max(g.sky_viewport.zw,vec2<f32>(1.0));
-    let ndc=vec2<f32>(rel.x*2.0-1.0,1.0-rel.y*2.0);
-    let near=g.inv_view_proj*vec4<f32>(ndc,0.0,1.0);
-    let far=g.inv_view_proj*vec4<f32>(ndc,1.0,1.0);
-    let d=normalize(far.xyz/far.w-near.xyz/near.w);
+    let d=axiom_sky_direction(p.xy);
     var sky=vec3<f32>(0.0);
     if ibl.sky_info.x>0.5 {
         sky=axiom_ibl_sky_background(d);
     } else {
         sky=axiom_sky(d,true);
     }
-    return vec4<f32>(select(min(sky,vec3<f32>(1.0)),clamp(select(vec3<f32>(0.0),sky,sky==sky),vec3<f32>(0.0),vec3<f32>(8192.0)),g.ambient_ground.w>0.5),1.0);
+    return axiom_sky_color(sky);
+}
+// The background from the picture of the sky itself; the cube of the reflections is too coarse.
+@group(1) @binding(0) var axiom_sky_picture:texture_2d<f32>;
+fn axiom_sky_texel(at:vec2<i32>,size:vec2<i32>)->vec3<f32> {
+    // Its left and right edges meet.
+    let x=((at.x%size.x)+size.x)%size.x;
+    return textureLoad(axiom_sky_picture,vec2<i32>(x,clamp(at.y,0,size.y-1)),0).rgb;
+}
+@fragment fn fs_sky_picture(@builtin(position) p:vec4<f32>)->@location(0) vec4<f32> {
+    let toward=axiom_sky_direction(p.xy);
+    // Another picture is still loading.
+    if ibl.sky_info.x<0.5 {return axiom_sky_color(axiom_sky(toward,true));}
+    // As fs_equirect_to_cube in ibl_bake.wgsl.
+    let d=axiom_ibl_rot_y(toward,ibl.sky_info.w);
+    let uv=vec2<f32>(atan2(d.z,d.x)/6.28318530718+0.5,0.5-asin(clamp(d.y,-1.0,1.0))/3.14159265359);
+    let size=vec2<i32>(textureDimensions(axiom_sky_picture));
+    let at=uv*vec2<f32>(size)-vec2<f32>(0.5);let low=vec2<i32>(floor(at));let part=at-floor(at);
+    let top=mix(axiom_sky_texel(low,size),axiom_sky_texel(low+vec2<i32>(1,0),size),part.x);
+    let bottom=mix(axiom_sky_texel(low+vec2<i32>(0,1),size),axiom_sky_texel(low+vec2<i32>(1,1),size),part.x);
+    return axiom_sky_color(max(mix(top,bottom,part.y),vec3<f32>(0.0))*ibl.header.z);
 }

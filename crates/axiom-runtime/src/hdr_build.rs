@@ -160,7 +160,7 @@ pub(crate) struct Inputs {
 pub(crate) struct Built {
     pub post: Option<Pipelines>,
     pub ssao: Option<SsaoPipelines>,
-    pub scene: Option<[wgpu::RenderPipeline; 3]>,
+    pub scene: Option<[wgpu::RenderPipeline; 4]>,
     pub scene_wireframe: Option<wgpu::RenderPipeline>,
     pub debug_line: Option<wgpu::RenderPipeline>,
     pub mesh: Option<(Vec<wgpu::RenderPipeline>, wgpu::RenderPipeline)>,
@@ -245,7 +245,12 @@ fn build(inputs: Inputs, progress: &Progress) -> Built {
         }
         if let Some((layout, shader, scene_layout, polygon_mode_line)) = &inputs.scene {
             let scope = ThreadErrorScope::begin(scope_mask::ALL);
-            let built = crate::render::scene_color_pipelines(device, layout, shader, HDR_FORMAT);
+            let built = crate::render::scene_color_pipelines(
+                device,
+                (layout, scene_layout),
+                shader,
+                HDR_FORMAT,
+            );
             let wire = polygon_mode_line.then(|| {
                 crate::render::cube_wireframe_pipeline(device, layout, shader, HDR_FORMAT)
             });

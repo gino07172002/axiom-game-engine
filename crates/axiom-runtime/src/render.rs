@@ -97,6 +97,7 @@ pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
+    sky_picture_pipeline: wgpu::RenderPipeline,
     sky_late_pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     bind: wgpu::BindGroup,
@@ -124,7 +125,7 @@ pub struct Renderer {
     /// those variants (`scene_color_pipelines` for `hdr::HDR_FORMAT`, built on first use).
     pipeline_layout: wgpu::PipelineLayout,
     scene_shader: wgpu::ShaderModule,
-    hdr_scene: Option<[wgpu::RenderPipeline; 3]>,
+    hdr_scene: Option<[wgpu::RenderPipeline; 4]>,
     /// Background build of the post / HDR pipelines (`hdr_build`).
     post_build: crate::hdr_build::PostBuild,
     /// Headless `--screenshot` runs: the capture frame waits (bounded) for a running build.
@@ -537,8 +538,8 @@ impl Renderer {
             multiview: None,
             cache: None,
         });
-        let [pipeline, sky_pipeline, sky_late_pipeline] =
-            scene_color_pipelines(&device, &pipeline_layout, &shader, format);
+        let [pipeline, sky_pipeline, sky_late_pipeline, sky_picture_pipeline] =
+            scene_color_pipelines(&device, (&pipeline_layout, &layout), &shader, format);
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("shared unit cube"),
             contents: bytemuck::cast_slice(&cube_vertices()),
@@ -596,6 +597,7 @@ impl Renderer {
             pipeline,
             shadow_pipeline,
             sky_pipeline,
+            sky_picture_pipeline,
             sky_late_pipeline,
             uniform,
             bind,
@@ -1867,7 +1869,7 @@ impl Renderer {
                 plan,
                 prepared,
                 |enc, slot, face, color_view, depth_view, capture_sky, bg| {
-                    let Some([hdr_cube, hdr_sky, hdr_sky_late]) = hdr_scene else {
+                    let Some([hdr_cube, hdr_sky, hdr_sky_late, _]) = hdr_scene else {
                         return;
                     };
                     let slot_idx = (crate::ibl::CAPTURE_SLOT_BASE + slot * 6 + face) as u32;
@@ -2058,9 +2060,27 @@ impl Renderer {
         } else {
             0
         };
-        let (base_cube_pipeline, sky_pipeline, sky_late_pipeline) = match &self.hdr_scene {
-            Some([cube, sky, late]) if hdr => (cube, sky, late),
-            _ => (&self.pipeline, &self.sky_pipeline, &self.sky_late_pipeline),
+        let (base_cube_pipeline, sky_pipeline, sky_late_pipeline, sky_picture_pipeline) =
+            match &self.hdr_scene {
+                Some([cube, sky, late, picture]) if hdr => (cube, sky, late, picture),
+                _ => (
+                    &self.pipeline,
+                    &self.sky_pipeline,
+                    &self.sky_late_pipeline,
+                    &self.sky_picture_pipeline,
+                ),
+            };
+        let sky_picture =
+            (self.ibl.sky_picture()).filter(|_| lighting.sky.mode == crate::lighting::SKY_EQUIRECT);
+        let draw_late_sky = |pass: &mut wgpu::RenderPass<'_>| {
+            match sky_picture {
+                Some(picture) => {
+                    pass.set_pipeline(sky_picture_pipeline);
+                    pass.set_bind_group(1, picture, &[]);
+                }
+                None => pass.set_pipeline(sky_late_pipeline),
+            }
+            pass.draw(0..3, 0..1);
         };
         let cube_pipeline = if wireframe {
             if hdr {
@@ -2165,8 +2185,7 @@ impl Renderer {
                     stats.add(calls, triangles);
                     if late_sky {
                         pass.set_bind_group(0, &self.bind, &[i as u32 * GLOBALS_STRIDE]);
-                        pass.set_pipeline(sky_late_pipeline);
-                        pass.draw(0..3, 0..1);
+                        draw_late_sky(&mut pass);
                         stats.add(1, 1);
                     }
                 }
@@ -2314,8 +2333,7 @@ impl Renderer {
                 // After every opaque draw, before the transparent ones (they blend over it).
                 if late_sky {
                     pass.set_bind_group(0, &self.bind, &[i as u32 * GLOBALS_STRIDE]);
-                    pass.set_pipeline(sky_late_pipeline);
-                    pass.draw(0..3, 0..1);
+                    draw_late_sky(&mut pass);
                     stats.add(1, 1);
                 }
                 let from = (i as u32, None);
@@ -2862,14 +2880,15 @@ pub(crate) fn depth_view(
         .create_view(&Default::default())
 }
 
-/// The cube pipeline and the two background / sky pipelines for colour `format` (the surface
-/// format, or `hdr::HDR_FORMAT` while HDR is on): `[cubes, legacy sky, authored sky]`.
+/// The cube pipeline and the background / sky pipelines for colour `format` (the surface
+/// format, or `hdr::HDR_FORMAT` while HDR is on): `[cubes, legacy sky, authored sky, picture of a
+/// sky]`. The layout of the first three, and that of their only bind group.
 pub(crate) fn scene_color_pipelines(
     device: &wgpu::Device,
-    pipeline_layout: &wgpu::PipelineLayout,
+    (pipeline_layout, scene_layout): (&wgpu::PipelineLayout, &wgpu::BindGroupLayout),
     shader: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
-) -> [wgpu::RenderPipeline; 3] {
+) -> [wgpu::RenderPipeline; 4] {
     let buffers = cube_vertex_layouts();
     let depth_state = wgpu::DepthStencilState {
         format: wgpu::TextureFormat::Depth32Float,
@@ -2909,10 +2928,10 @@ pub(crate) fn scene_color_pipelines(
     // Legacy background: drawn first, over everything (depth Always). An authored sky is
     // drawn after the opaque geometry instead (LessEqual against the cleared far depth),
     // so only the pixels where sky shows run its per-pixel direction and sky formula.
-    let sky = |label: &'static str, depth_compare: wgpu::CompareFunction| {
+    let sky = |label: &'static str, layout, entry, depth_compare: wgpu::CompareFunction| {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
-            layout: Some(pipeline_layout),
+            layout: Some(layout),
             vertex: wgpu::VertexState {
                 module: shader,
                 entry_point: Some("vs_sky"),
@@ -2921,7 +2940,7 @@ pub(crate) fn scene_color_pipelines(
             },
             fragment: Some(wgpu::FragmentState {
                 module: shader,
-                entry_point: Some("fs_sky"),
+                entry_point: Some(entry),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
@@ -2942,9 +2961,23 @@ pub(crate) fn scene_color_pipelines(
             cache: None,
         })
     };
-    let sky_pipeline = sky("sky", wgpu::CompareFunction::Always);
-    let sky_late_pipeline = sky("authored sky", wgpu::CompareFunction::LessEqual);
-    [pipeline, sky_pipeline, sky_late_pipeline]
+    let picture_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("sky picture"),
+        bind_group_layouts: &[scene_layout, &crate::ibl::sky_picture_layout(device)],
+        push_constant_ranges: &[],
+    });
+    let far = wgpu::CompareFunction::LessEqual;
+    [
+        pipeline,
+        sky(
+            "sky",
+            pipeline_layout,
+            "fs_sky",
+            wgpu::CompareFunction::Always,
+        ),
+        sky("authored sky", pipeline_layout, "fs_sky", far),
+        sky("sky picture", &picture_layout, "fs_sky_picture", far),
+    ]
 }
 
 pub(crate) fn cube_vertices() -> Vec<Vertex> {
@@ -3124,6 +3157,189 @@ mod tests {
         let start = source.find("@vertex fn vs_sky").unwrap();
         let body = &source[start..start + source[start..].find('}').unwrap()];
         assert!(body.contains("vec4<f32>(p[i],1.0,1.0)"), "{body}");
+    }
+
+    /// Each direction shows the pixel of the picture that the reflections have there, over the
+    /// seam behind and with the sky turned.
+    #[test]
+    fn the_background_is_the_picture_of_the_sky() {
+        use super::*;
+        let Some((device, queue)) = crate::mesh_textures::tests::device() else {
+            return;
+        };
+        const SIDE: u32 = 64;
+        let format = crate::hdr::HDR_FORMAT;
+        let texture = |width, height, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        // Red and green go once around, so that there is no jump at the seam; blue goes down.
+        const W: u32 = 256;
+        const H: u32 = 128;
+        let color = |x: f32, y: f32| {
+            let around = x / W as f32 * std::f32::consts::TAU;
+            [
+                around.cos() + 1.5,
+                around.sin() + 1.5,
+                y / H as f32 + 0.5,
+                1.0,
+            ]
+        };
+        let mut texels: Vec<u16> = vec![];
+        for y in 0..H {
+            for x in 0..W {
+                let color = color(x as f32 + 0.5, y as f32 + 0.5);
+                texels.extend(color.map(crate::ibl::f32_to_f16));
+            }
+        }
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let picture = texture(W, H, usage);
+        queue.write_texture(
+            picture.as_image_copy(),
+            bytemuck::cast_slice(&texels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(W * 8),
+                rows_per_image: None,
+            },
+            picture.size(),
+        );
+        let picture = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &crate::ibl::sky_picture_layout(&device),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(
+                    &picture.create_view(&Default::default()),
+                ),
+            }],
+        });
+        let ibl = crate::ibl::IblGpu::new(&device);
+        let turn = 0.7f32;
+        // header.z = intensity; sky_info: there is a picture, and how far it is turned.
+        let sky = [0.0, 1.0, 2.0, 0.0, 1.0, 4.0, 8.0, turn];
+        queue.write_buffer(&ibl.uniform, 0, bytemuck::cast_slice(&sky));
+        let layout = scene_bind_layout(&device);
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(crate::lighting::SCENE_WGSL.into()),
+        });
+        let [.., pipeline] =
+            scene_color_pipelines(&device, (&pipeline_layout, &layout), &shader, format);
+        let depth = depth_view(&device, SIDE, SIDE, "test depth", false);
+        let shadow = depth_view(&device, 4, 4, "test shadow", true);
+        let compare = device.create_sampler(&wgpu::SamplerDescriptor {
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let local = crate::shadow_local::LocalShadowGpu::new(&device);
+        for toward in [Vec3::X, Vec3::NEG_X, Vec3::NEG_Z, Vec3::new(0.3, 0.8, 0.4)] {
+            let view = Mat4::perspective_rh(1.4, 1.0, 0.1, 100.0)
+                * Mat4::look_at_rh(Vec3::ZERO, toward, Vec3::Y);
+            let mut globals: Globals = bytemuck::Zeroable::zeroed();
+            globals.inv_view_proj = view.inverse().to_cols_array_2d();
+            globals.sky_viewport = [0.0, 0.0, SIDE as f32, SIDE as f32];
+            // Linear, as with HDR.
+            globals.ambient[2][3] = 1.0;
+            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::bytes_of(&globals),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bind = scene_bind(&device, &layout, &uniform, &shadow, &compare, &local, &ibl);
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+            let target = texture(SIDE, SIDE, usage);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let view = target.create_view(&Default::default());
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations::default(),
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind, &[0]);
+                pass.set_bind_group(1, &picture, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let read = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(SIDE * SIDE * 8),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &read,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(SIDE * 8),
+                        rows_per_image: None,
+                    },
+                },
+                target.size(),
+            );
+            queue.submit([encoder.finish()]);
+            read.slice(..)
+                .map_async(wgpu::MapMode::Read, |mapped| mapped.unwrap());
+            device.poll(wgpu::Maintain::Wait);
+            let bytes = read.slice(..).get_mapped_range();
+            let pixels: &[[u16; 4]] = bytemuck::cast_slice(&bytes);
+            for (i, pixel) in (0..).zip(pixels) {
+                let at = glam::vec2((i % SIDE) as f32, (i / SIDE) as f32) + 0.5;
+                let ndc = at / SIDE as f32 * 2.0 - 1.0;
+                let from = view.inverse();
+                let far = from.project_point3(Vec3::new(ndc.x, -ndc.y, 1.0));
+                let w = (far - from.project_point3(Vec3::new(ndc.x, -ndc.y, 0.0))).normalize();
+                // fs_equirect_to_cube
+                let (c, s) = (turn.cos(), turn.sin());
+                let d = Vec3::new(w.x * c - w.z * s, w.y, w.x * s + w.z * c);
+                let u = d.z.atan2(d.x) / std::f32::consts::TAU + 0.5;
+                let v = 0.5 - d.y.clamp(-1.0, 1.0).asin() / std::f32::consts::PI;
+                let row = v * H as f32;
+                if !(0.5..H as f32 - 0.5).contains(&row) {
+                    continue;
+                }
+                let expected = color(u * W as f32, row);
+                for (got, expected) in pixel.iter().zip(expected).take(3) {
+                    // Of a half float between 2^-14 and 65504.
+                    let got = f32::from_bits((u32::from(*got) << 13) + (112 << 23));
+                    let off = (got - expected * 2.0).abs();
+                    assert!(off < 0.008, "{toward} {at}: {got} {expected}");
+                }
+            }
+        }
     }
 
     #[test]
