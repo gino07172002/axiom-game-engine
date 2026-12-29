@@ -325,7 +325,7 @@ fn what_cannot_be_a_collider_is_refused() {
         assert!(!build(&[], named("")).is_empty());
     }
     let error = build(&["physics.step"], solid("a", [0.0; 3], "convex", "flat"));
-    assert!(error.contains("hull"), "{error}");
+    assert!(error.contains("hull of the model is flat"), "{error}");
     let many: Vec<_> = (0..10_001)
         .map(|i| level([0.0, 1.0], [i as f32, i as f32 + 1.0], 0.0))
         .collect();

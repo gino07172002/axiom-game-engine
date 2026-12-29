@@ -72,11 +72,18 @@ impl Solid {
             .collect();
         let (points, triangles) = try_convex_hull(&points)
             .map_err(|e| anyhow::anyhow!("the model has no convex hull: {e:?}"))?;
-        ensure!(!triangles.is_empty(), "the model has no convex hull");
-        Ok(Self {
-            points: points.iter().map(|p| Vec3::new(p.x, p.y, p.z)).collect(),
-            triangles,
-        })
+        let points: Vec<_> = (points.iter()).map(|p| Vec3::new(p.x, p.y, p.z)).collect();
+        // Points of one plane have a hull too, but nothing tells which way out of it is.
+        let low = points.iter().copied().fold(Vec3::INFINITY, Vec3::min);
+        let high = points.iter().copied().fold(Vec3::NEG_INFINITY, Vec3::max);
+        let from = |i: u32| (points[i as usize] - low).as_dvec3();
+        let six = (triangles.iter()).map(|&[a, b, c]| from(a).dot(from(b).cross(from(c))));
+        let six = six.sum::<f64>().abs();
+        ensure!(
+            six > 1e-7 * f64::from(low.distance(high)).powi(3),
+            "the convex hull of the model is flat (use the shape mesh)"
+        );
+        Ok(Self { points, triangles })
     }
 }
 

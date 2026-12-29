@@ -36,7 +36,7 @@
 
 ### 用模型當碰撞體(`mesh` / `convex`)
 
-`mesh` 是 `render.mesh_library` 裡的 ID。`mesh` 用模型的表面(樓梯、斜面、有門洞的牆都照形狀擋),`convex` 用包住整個模型的凸包(凹進去的地方會填滿,較省)。
+`mesh` 是 `render.mesh_library` 裡的 ID。`mesh` 用模型的表面(樓梯、斜面、有門洞的牆都照形狀擋),`convex` 用包住整個模型的凸包(凹進去的地方會填滿,較省;模型要有厚度,一片平面請用 `mesh`)。
 
 ```json
 {"id":"house","components":{
