@@ -224,6 +224,32 @@ fn a_character_climbs_the_stairs_of_a_mesh_and_stops_at_its_wall() {
 }
 
 #[test]
+fn a_hull_is_filled_for_characters_and_bodies() {
+    let path = model("trough", &trough());
+    for (shape, y) in [("mesh", 0.0), ("convex", 2.0)] {
+        let entities = vec![
+            solid("trough", [0.0; 3], shape, "t"),
+            walker([0.0, 2.5, 0.0]),
+        ];
+        let mut r = runtime(world(&["character.move"], &[("t", &path)], entities));
+        steps(&mut r, 240, &[]);
+        assert!(
+            (at(&r, "me").y - y).abs() < 5e-3,
+            "{shape}: {}",
+            at(&r, "me")
+        );
+    }
+    // What begins inside is pushed out at the nearest side, the top.
+    let entities = vec![
+        solid("trough", [0.0; 3], "convex", "t"),
+        ball("ball", [0.0, 1.5, 0.0], json!({})),
+    ];
+    let mut r = runtime(world(&["physics.step"], &[("t", &path)], entities));
+    steps(&mut r, 600, &[]);
+    assert!((at(&r, "ball").y - 2.25).abs() < 0.02, "{}", at(&r, "ball"));
+}
+
+#[test]
 fn a_wall_of_a_mesh_stops_the_camera_from_either_side() {
     let path = model("wall", &[upright([-1.0, 1.0], [0.0, 3.0], 3.0)]);
     for turned in [false, true] {
