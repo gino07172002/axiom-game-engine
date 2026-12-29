@@ -961,48 +961,11 @@ impl AnimationSystem {
 }
 
 /// Imported assets shared across runtime rebuilds (derived data cached outside revisions).
-/// The key hashes the asset path, import options, the asset file bytes and the size and
-/// modification time of every file under the asset's directory (the only files an importer
-/// may read), so any input change misses. Bounded; unused entries are evicted first.
+/// The key is [`axiom_animation::import::signature`], so any input change misses. Bounded;
+/// unused entries are evicted first.
 const ASSET_CACHE_ENTRIES: usize = 16;
-const ASSET_CACHE_DIRECTORY_FILES: usize = 512;
 static ASSET_CACHE: std::sync::Mutex<BTreeMap<u64, Arc<Asset>>> =
     std::sync::Mutex::new(BTreeMap::new());
-
-fn asset_signature(source: &axiom_animation::authoring::Source) -> Option<u64> {
-    use std::hash::{Hash, Hasher};
-    let path = &source.path;
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > 134_217_728 {
-        return None;
-    }
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    path.hash(&mut hasher);
-    serde_json::to_string(&source.options)
-        .ok()?
-        .hash(&mut hasher);
-    std::fs::read(path).ok()?.hash(&mut hasher);
-    let root = path.parent().unwrap_or(std::path::Path::new("."));
-    let mut pending = vec![root.to_path_buf()];
-    let mut files = vec![];
-    while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir).ok()? {
-            let entry = entry.ok()?;
-            let meta = entry.metadata().ok()?;
-            if meta.is_dir() {
-                pending.push(entry.path());
-            } else {
-                files.push((entry.path(), meta.len(), meta.modified().ok()));
-            }
-            if files.len() + pending.len() > ASSET_CACHE_DIRECTORY_FILES {
-                return None;
-            }
-        }
-    }
-    files.sort();
-    files.hash(&mut hasher);
-    Some(hasher.finish())
-}
 
 #[cfg(test)]
 thread_local! {
@@ -1025,20 +988,18 @@ fn authored_controller<'a>(state: &'a RuntimeState, id: &str) -> Option<&'a Valu
 fn load_asset(source: &axiom_animation::authoring::Source) -> Result<Arc<Asset>> {
     #[cfg(test)]
     MODEL_LOADS.with(|loads| loads.set(loads.get() + 1));
-    let Some(key) = asset_signature(source) else {
-        return Ok(Arc::new(axiom_animation::import::load(
-            &source.path,
-            &source.options,
-        )?));
-    };
-    if let Some(asset) = ASSET_CACHE.lock().ok().and_then(|c| c.get(&key).cloned()) {
+    cached_asset(source)
+}
+fn cached_asset(source: &axiom_animation::authoring::Source) -> Result<Arc<Asset>> {
+    use axiom_animation::import;
+    let bytes = import::read_asset(&source.path)?;
+    let key = import::signature(&source.path, &bytes, &source.options);
+    let known = |key| ASSET_CACHE.lock().ok()?.get(&key).cloned();
+    if let Some(asset) = key.and_then(known) {
         return Ok(asset);
     }
-    let asset = Arc::new(axiom_animation::import::load(
-        &source.path,
-        &source.options,
-    )?);
-    if let Ok(mut cache) = ASSET_CACHE.lock() {
+    let asset = Arc::new(import::load_bytes(&source.path, &bytes, &source.options)?);
+    if let (Some(key), Ok(mut cache)) = (key, ASSET_CACHE.lock()) {
         if cache.len() >= ASSET_CACHE_ENTRIES {
             cache.retain(|_, a| Arc::strong_count(a) > 1);
         }
@@ -1061,13 +1022,23 @@ pub fn register(registry: &mut RuntimeRegistry) {
         .factories
         .insert("animation.evaluate".into(), |state| {
             let lib: Library = state.compiled.source.resource("animation.library")?;
+            let sources: Vec<_> = lib.assets.iter().collect();
+            #[cfg(test)]
+            MODEL_LOADS.with(|loads| loads.set(loads.get() + sources.len()));
+            let loaded = crate::load_many::in_order(
+                &sources,
+                || false,
+                |(id, source)| {
+                    let path = format!(
+                        "/resources/animation.library/assets/{}",
+                        axiom_core::local::escape(id)
+                    );
+                    at(&path, cached_asset(source))
+                },
+            );
             let mut assets = BTreeMap::new();
-            for (id, source) in &lib.assets {
-                let path = format!(
-                    "/resources/animation.library/assets/{}",
-                    axiom_core::local::escape(id)
-                );
-                assets.insert(id.clone(), at(&path, load_asset(source))?);
+            for ((id, _), asset) in sources.into_iter().zip(loaded) {
+                assets.insert(id.clone(), asset?);
             }
             ensure!(
                 assets.values().map(|a| a.vertices.len()).sum::<usize>() <= 1_000_000,

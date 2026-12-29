@@ -13,8 +13,8 @@ pub struct Bundle {
     pub clips: Vec<clip::Clip>,
     pub humanoid: humanoid::Profile,
 }
-pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
-    let mut b: Bundle = serde_json::from_slice(&std::fs::read(path)?)?;
+pub fn load(path: &Path, bytes: &[u8], options: &ImportOptions) -> Result<Asset> {
+    let mut b: Bundle = serde_json::from_slice(bytes)?;
     ensure!(b.version == 1, "unsupported .axrig version");
     let c = options.coordinates.unwrap_or(b.coordinates);
     let matrix = c.matrix()?;

@@ -224,7 +224,7 @@ fn sources(runtime: &WorldRuntime) -> Result<BTreeMap<String, Source>> {
 
 /// Files under a model's folder an importer may read besides the model file itself (glTF
 /// `.bin`, textures): path, size and modification time, sorted; the same inputs as the
-/// importer cache key (`animation::asset_signature`). Bounded like it.
+/// importer cache key (`axiom_animation::import::signature`). Bounded like it.
 const FOLDER_FILES: usize = 512;
 fn companions(source: &Source) -> Result<Vec<(PathBuf, u64, Option<SystemTime>)>> {
     let root = source

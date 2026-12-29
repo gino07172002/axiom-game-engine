@@ -17,61 +17,47 @@ pub const FORMATS: [(&str, &str); 4] = [
     ("glb", "GLB (binary glTF 2.0)"),
     ("axrig", "Unity export bridge bundle (.axrig v1)"),
 ];
+/// Largest asset file an importer reads.
+const MAX_ASSET_FILE: u64 = 134_217_728;
+/// The bytes of an asset file, for [`load_bytes`] and [`signature`].
+pub fn read_asset(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    ensure!(len <= MAX_ASSET_FILE, "asset file exceeds 128 MiB");
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(MAX_ASSET_FILE + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_ASSET_FILE,
+        "asset file exceeds 128 MiB"
+    );
+    Ok(bytes)
+}
 pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
-    let meta = std::fs::metadata(path)?;
-    ensure!(meta.len() <= 134_217_728, "asset file exceeds 128 MiB");
+    load_bytes(path, &read_asset(path)?, options)
+}
+/// [`load`] of a file whose `bytes` were read already; files it refers to are read here.
+pub fn load_bytes(path: &Path, bytes: &[u8], options: &ImportOptions) -> Result<Asset> {
     let extension = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     let mut asset = match extension.as_str() {
-        "pmx" => pmx::load(path, options)?,
-        "gltf" | "glb" => gltf::load(path, options)?,
-        "axrig" => bundle::load(path, options)?,
+        "pmx" => pmx::load(path, bytes, options)?,
+        "gltf" | "glb" => gltf::load(path, bytes, options)?,
+        "axrig" => bundle::load(path, bytes, options)?,
         _ => anyhow::bail!(
             "supported skeletal formats: {}; bake .blend/FBX/Unity curves through the export bridge",
             FORMATS.map(|(e, _)| format!(".{e}")).join(", ")
         ),
     };
-    let mut bytes = std::fs::read(path)?;
     // A successful import also fills the clip index, so validating a revision that uses an
     // asset this process already imported parses nothing. Keyed by the content clip IDs are
     // read from, as `clip_ids` reads it.
     let clip_key =
-        clip_source(&extension, &bytes).map(|source| (source.len(), content_hash(source)));
-    bytes.extend(serde_json::to_vec(options)?);
-    let mut hash = 0xcbf29ce484222325u64;
-    let mut mix = |bytes: &[u8]| {
-        for b in bytes {
-            hash = (hash ^ *b as u64).wrapping_mul(0x100000001b3)
-        }
-    };
-    mix(&bytes);
-    for v in &asset.vertices {
-        for f in v
-            .position
-            .to_array()
-            .into_iter()
-            .chain(v.normal.to_array())
-            .chain(v.uv.to_array())
-            .chain(v.weights)
-        {
-            mix(&f.to_le_bytes())
-        }
-        for j in v.joints {
-            mix(&j.to_le_bytes())
-        }
-    }
-    for index in &asset.indices {
-        mix(&index.to_le_bytes())
-    }
-    for t in &asset.textures {
-        mix(&t.width.to_le_bytes());
-        mix(&t.height.to_le_bytes());
-        mix(&t.rgba)
-    }
-    asset.key = format!("{hash:016x}");
+        clip_source(&extension, bytes).map(|source| (source.len(), content_hash(source)));
+    asset.key = format!("{:016x}", asset_hash(&asset, bytes, options)?);
     asset.validate()?;
     if options.strict {
         ensure!(
@@ -89,7 +75,36 @@ pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
     }
     Ok(asset)
 }
-use std::sync::{Arc, Mutex};
+/// Names the content of an imported asset: its file, and what came from others.
+fn asset_hash(asset: &Asset, bytes: &[u8], options: &ImportOptions) -> Result<u64> {
+    use std::hash::Hasher;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    hash.write(bytes);
+    hash.write(&serde_json::to_vec(options)?);
+    for v in &asset.vertices {
+        let floats = [
+            &v.position.to_array()[..],
+            &v.normal.to_array(),
+            &v.uv.to_array(),
+        ];
+        for f in floats.into_iter().flatten().chain(&v.weights) {
+            hash.write_u32(f.to_bits());
+        }
+        for j in v.joints {
+            hash.write_usize(j);
+        }
+    }
+    for index in &asset.indices {
+        hash.write_u32(*index);
+    }
+    for t in &asset.textures {
+        hash.write_u32(t.width);
+        hash.write_u32(t.height);
+        hash.write_u64(t.content);
+    }
+    Ok(hash.finish())
+}
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 /// (length, hash) of the bytes clip IDs are read from: the GLB JSON chunk, else the file.
 type ClipKey = (usize, u64);
 type ClipEntry = (ClipKey, Arc<Vec<String>>);
@@ -124,6 +139,53 @@ fn clip_source<'a>(extension: &str, bytes: &'a [u8]) -> Option<&'a [u8]> {
         }
         _ => None,
     }
+}
+/// Whether importing this file may read others. Only a `false` is certain.
+fn reads_others(path: &Path, bytes: &[u8]) -> bool {
+    let glb = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("glb"));
+    let Some(json) = clip_source("glb", bytes).filter(|_| glb) else {
+        return true;
+    };
+    // The name of the field, also when its letters are escaped.
+    let holds = |text: &[u8]| json.windows(text.len()).any(|part| part == text);
+    holds(b"\"uri\"") || holds(b"\\u00")
+}
+/// How many files beside an asset are looked at.
+const MAX_COMPANIONS: usize = 512;
+/// A key of all that an import depends on: the path, the options, the `bytes` of the file and,
+/// when it may read others, the size and modification time of every file under its folder.
+/// `None` when these are too many or cannot be listed.
+pub fn signature(path: &Path, bytes: &[u8], options: &ImportOptions) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    serde_json::to_string(options).ok()?.hash(&mut hasher);
+    bytes.hash(&mut hasher);
+    if !reads_others(path, bytes) {
+        return Some(hasher.finish());
+    }
+    let root = path.parent().unwrap_or(Path::new("."));
+    let mut pending = vec![root.to_path_buf()];
+    let mut files = vec![];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).ok()? {
+            let entry = entry.ok()?;
+            let meta = entry.metadata().ok()?;
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else {
+                files.push((entry.path(), meta.len(), meta.modified().ok()));
+            }
+            if files.len() + pending.len() > MAX_COMPANIONS {
+                return None;
+            }
+        }
+    }
+    files.sort();
+    files.hash(&mut hasher);
+    Some(hasher.finish())
 }
 /// The clip IDs importing `path` yields (glTF animations, `.axrig` clips; PMX has none),
 /// without importing it: only the glTF JSON / the bundle's clip IDs are parsed. Cached per
@@ -277,14 +339,75 @@ fn limits() -> image::Limits {
     limits.max_alloc = Some(67_108_864);
     limits
 }
-/// Decodes `bytes` with one decoder (a JPEG decoder copies the whole input when it is
-/// created), calling `check` with the header's dimensions before any pixel is decoded.
+/// Length and two hashes of an encoded picture.
+type PictureKey = (usize, u64, u64);
+/// What it was decoded to, while some asset holds the pixels.
+#[derive(Default)]
+struct Decoded {
+    width: u32,
+    height: u32,
+    content: u64,
+    rgba: Weak<Vec<u8>>,
+}
+static DECODED: Mutex<BTreeMap<PictureKey, Arc<Mutex<Decoded>>>> = Mutex::new(BTreeMap::new());
+#[cfg(test)]
+thread_local! {
+    /// Pictures this thread decoded.
+    static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn picture_key(bytes: &[u8]) -> PictureKey {
+    use std::hash::Hasher;
+    let mut second = std::collections::hash_map::DefaultHasher::new();
+    second.write_u8(1);
+    second.write(bytes);
+    (bytes.len(), content_hash(bytes), second.finish())
+}
+/// Decodes `bytes`, or takes the pixels of the same picture in another asset. A thread that
+/// wants a picture another one is decoding waits for it. `check` is as in [`decode_new`].
 fn decode(bytes: &[u8], check: impl FnOnce(u32, u32) -> Result<()>) -> Result<Texture> {
-    use image::ImageDecoder;
     ensure!(
         bytes.len() <= MAX_ENCODED_TEXTURE,
         "encoded image exceeds 32 MiB"
     );
+    let key = picture_key(bytes);
+    let known = {
+        let mut all = DECODED.lock().unwrap_or_else(PoisonError::into_inner);
+        if !all.contains_key(&key) {
+            // Those nobody waits for and whose pixels are gone.
+            all.retain(|_, known| {
+                Arc::get_mut(known).is_none_or(|known| {
+                    let known = known.get_mut().unwrap_or_else(PoisonError::into_inner);
+                    known.rgba.strong_count() > 0
+                })
+            });
+        }
+        all.entry(key).or_default().clone()
+    };
+    let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(rgba) = known.rgba.upgrade() {
+        check(known.width, known.height)?;
+        return Ok(Texture {
+            width: known.width,
+            height: known.height,
+            rgba,
+            content: known.content,
+        });
+    }
+    #[cfg(test)]
+    DECODES.with(|n| n.set(n.get() + 1));
+    let texture = decode_new(bytes, check)?;
+    *known = Decoded {
+        width: texture.width,
+        height: texture.height,
+        content: texture.content,
+        rgba: Arc::downgrade(&texture.rgba),
+    };
+    Ok(texture)
+}
+/// Decodes `bytes` with one decoder (a JPEG decoder copies the whole input when it is
+/// created), calling `check` with the header's dimensions before any pixel is decoded.
+fn decode_new(bytes: &[u8], check: impl FnOnce(u32, u32) -> Result<()>) -> Result<Texture> {
+    use image::ImageDecoder;
     let format = image::guess_format(bytes).unwrap_or(image::ImageFormat::Tga);
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     reader.limits(limits());
@@ -301,4 +424,113 @@ fn decode(bytes: &[u8], check: impl FnOnce(u32, u32) -> Result<()>) -> Result<Te
 }
 pub fn texture(bytes: &[u8]) -> Result<Texture> {
     decode(bytes, |_, _| Ok(()))
+}
+#[cfg(test)]
+mod loading_tests {
+    use super::*;
+
+    fn png(shade: u8) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(vec![]);
+        image::RgbaImage::from_pixel(8, 4, image::Rgba([shade, 7, 91, 255]))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+    fn decodes(work: impl FnOnce()) -> usize {
+        let before = DECODES.with(std::cell::Cell::get);
+        work();
+        DECODES.with(std::cell::Cell::get) - before
+    }
+
+    #[test]
+    fn a_picture_is_decoded_once_while_it_is_held() {
+        let (a, b) = (png(11), png(12));
+        let first = texture(&a).unwrap();
+        let mut again = None;
+        assert_eq!(decodes(|| again = Some(texture(&a).unwrap())), 0);
+        let again = again.unwrap();
+        assert!(Arc::ptr_eq(&first.rgba, &again.rgba));
+        assert_eq!((again.width, again.height), (8, 4));
+        assert_eq!(first.content, again.content);
+        let other = texture(&b).unwrap();
+        assert_ne!(other.rgba, first.rgba);
+        assert_ne!(other.content, first.content);
+        // The budget of the asset holds for a picture that is known, too.
+        let mut nearly = MAX_DECODED_TEXTURES - 8 * 4 * 4 + 1;
+        assert!(push_texture(&mut vec![], &mut nearly, &a).is_err());
+        nearly -= 1;
+        assert!(push_texture(&mut vec![], &mut nearly, &a).is_ok());
+        drop((first, again));
+        assert_eq!(decodes(|| drop(texture(&a).unwrap())), 1);
+        // One that cannot be decoded is an error every time.
+        for _ in 0..2 {
+            assert!(texture(&a[..a.len() / 2]).is_err());
+        }
+    }
+
+    #[test]
+    fn threads_that_want_the_same_picture_decode_it_once() {
+        let picture = png(13);
+        let start = std::sync::Barrier::new(4);
+        let decoded: Vec<_> = std::thread::scope(|scope| {
+            let threads = [(); 4].map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    let mut held = None;
+                    let n = decodes(|| held = Some(texture(&picture).unwrap()));
+                    start.wait();
+                    drop(held);
+                    n
+                })
+            });
+            threads.map(|t| t.join().unwrap()).to_vec()
+        });
+        assert_eq!(decoded.iter().sum::<usize>(), 1, "{decoded:?}");
+    }
+
+    #[test]
+    fn a_glb_that_refers_to_no_file_does_not_depend_on_its_folder() {
+        let folder = std::env::temp_dir().join(format!("axiom-signature-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let glb = |json: &str| {
+            let mut bytes = b"glTF\x02\0\0\0\0\0\0\0".to_vec();
+            bytes.extend((json.len() as u32).to_le_bytes());
+            bytes.extend(b"JSON");
+            bytes.extend(json.as_bytes());
+            bytes
+        };
+        let sign = |name: &str, bytes: &[u8]| {
+            signature(&folder.join(name), bytes, &Default::default()).unwrap()
+        };
+        let own = glb(r#"{"images":[{"bufferView":0}]}"#);
+        let refers = glb(r#"{"images":[{"uri":"a.png"}]}"#);
+        let escaped = glb(r#"{"images":[{"\u0075ri":"a.png"}]}"#);
+        let cases = [
+            ("a.glb", &own, false),
+            ("A.GLB", &own, false),
+            ("a.glb", &refers, true),
+            ("a.glb", &escaped, true),
+            ("a.gltf", &own, true),
+            ("a.pmx", &own, true),
+        ];
+        let sign_all = || cases.map(|(name, bytes, _)| sign(name, bytes));
+        let before = sign_all();
+        assert_eq!(before, sign_all());
+        std::fs::write(folder.join("a.png"), b"new").unwrap();
+        let after = sign_all();
+        for (i, (name, _, depends)) in cases.iter().enumerate() {
+            assert_eq!(before[i] != after[i], *depends, "{name} {i}");
+        }
+        assert_ne!(sign("a.glb", &own), sign("b.glb", &own));
+        assert_ne!(sign("a.glb", &own), sign("a.glb", &refers));
+        let strict = ImportOptions {
+            strict: true,
+            ..Default::default()
+        };
+        assert_ne!(
+            signature(&folder.join("a.glb"), &own, &strict),
+            Some(sign("a.glb", &own))
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }

@@ -1,13 +1,13 @@
 //! PMX 2.0/2.1 mesh and deform rig reader. Unsupported physics/morph blocks are diagnosed.
 use super::*;
 use glam::Vec4;
-struct Reader {
-    data: Vec<u8>,
+struct Reader<'a> {
+    data: &'a [u8],
     offset: usize,
     utf8: bool,
     sizes: [u8; 6],
 }
-impl Reader {
+impl Reader<'_> {
     fn bytes(&mut self, n: usize) -> Result<&[u8]> {
         let end = self.offset.checked_add(n).context("PMX offset overflow")?;
         let b = self.data.get(self.offset..end).context("truncated PMX")?;
@@ -80,9 +80,9 @@ impl Reader {
         }
     }
 }
-pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
+pub fn load(path: &Path, bytes: &[u8], options: &ImportOptions) -> Result<Asset> {
     let mut r = Reader {
-        data: std::fs::read(path)?,
+        data: bytes,
         offset: 0,
         utf8: false,
         sizes: [0; 6],

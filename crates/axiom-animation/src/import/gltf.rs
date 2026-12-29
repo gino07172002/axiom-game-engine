@@ -31,16 +31,10 @@ fn uri(root: &Path, value: &str) -> Result<Vec<u8>> {
         Ok(std::fs::read(path)?)
     }
 }
-/// Reads and parses a .gltf / .glb file. The GLB header's declared length is checked against
-/// the bytes read before the gltf crate sees it: the crate subtracts the 12-byte header from it
-/// unchecked and allocates the result before reading.
-fn open(path: &Path) -> Result<::gltf::Gltf> {
-    use std::io::Read;
-    let mut bytes = vec![];
-    std::fs::File::open(path)?
-        .take(134_217_729)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 134_217_728, "asset file exceeds 128 MiB");
+/// Parses a .gltf / .glb file. The GLB header's declared length is checked against its bytes
+/// before the gltf crate sees it: the crate subtracts the 12-byte header from it unchecked and
+/// allocates the result before reading.
+fn parse(bytes: &[u8]) -> Result<::gltf::Gltf> {
     if bytes.starts_with(b"glTF") {
         let declared = bytes
             .get(8..12)
@@ -52,7 +46,7 @@ fn open(path: &Path) -> Result<::gltf::Gltf> {
             bytes.len()
         );
     }
-    Ok(::gltf::Gltf::from_slice(&bytes)?)
+    Ok(::gltf::Gltf::from_slice(bytes)?)
 }
 
 /// Material names in the same node/primitive order as the imported asset, reading only
@@ -87,8 +81,8 @@ pub fn primitive_material_names(path: &Path) -> Result<Vec<Option<String>>> {
     Ok(names)
 }
 
-pub fn load(path: &Path, options: &ImportOptions) -> Result<Asset> {
-    let gltf = open(path)?;
+pub fn load(path: &Path, bytes: &[u8], options: &ImportOptions) -> Result<Asset> {
+    let gltf = parse(bytes)?;
     let doc = &gltf.document;
     let root = path.parent().unwrap_or(Path::new("."));
     ensure!(

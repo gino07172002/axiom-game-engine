@@ -88,6 +88,8 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - **破壞性**(只影響直接用 `lighting::MESH_WGSL` 或 `MESH_SURFACE_WGSL` 建管線的程式):`Draw` 少了 `model` 與 `normal`,`vertex_main` 與 `vs_outline` 改從第二個頂點緩衝讀每個實例的位置(`AxiomPlace`,location 5–11)。材質的 WGSL 掛點不受影響。
 - **新增**:`render.light.specular`(0..1,預設 0,只限 point / spot / area):局部燈在光滑表面上的高光,面光源照出燈的形狀。**破壞性**(只影響用欄位建立 `RenderLight` 的程式):多了 `specular`,填 `None` 就是原本的畫面。見 `docs/lighting.zh-TW.md`「局部燈的高光」。
 - 行為:天空是全景圖(`sky` 的 `mode: equirectangular`)時,背景直接取原圖,不再是每面 128 像素的立方體貼圖,雲與遠山變清楚,很亮的太陽也會更集中、更亮。反射與環境光不變。原圖留在顯示記憶體裡(4096×2048 是 64 MB,2048×1024 是 16 MB),`observe` 的 `ibl.sky_picture_bytes` 有實際的數字。
+- 效能:世界的模型載入快很多。同一張內嵌貼圖只解碼一次(以前每個模型各解一次),檔案只讀一次,`render.mesh_library` 與 `animation.library` 用最多 4 條執行緒載入。不參照外部檔案的 `.glb` 不再因為同資料夾的其他檔案改變而重新載入。299 個 GLB 的量測見 `docs/perf-baseline.zh-TW.md`。
+- **新增**:`axiom_animation::import::{read_asset, load_bytes, signature}`。`Asset::key` 的算法改了(同一個檔案的值和以前不同);它只在行程內有意義。**破壞性**(只影響用欄位建立的程式):`Texture` 多了私有欄位,用 `Texture::new` 建立。
 
 ## 未發行(引擎／玩法解耦 M6)
 

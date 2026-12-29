@@ -19,7 +19,10 @@ use serde_json::{json, Value};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 
 pub const LIBRARY: &str = "render.mesh_library";
 pub const COMPONENT: &str = "render.static_mesh";
@@ -30,7 +33,6 @@ pub const MAX_STATIC_ENTITIES: usize = 2048;
 const MAX_SCENE_STATIC_VERTICES: usize = 2_000_000;
 /// Above this the cache drops what no world uses; what is in use stays, up to a full library.
 const STATIC_CACHE_ENTRIES: usize = 64;
-const STATIC_CACHE_DIR_FILES: usize = 512;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,65 +140,6 @@ struct BakedStaticMesh {
 
 static STATIC_MESH_CACHE: Mutex<BTreeMap<u64, Arc<BakedStaticMesh>>> = Mutex::new(BTreeMap::new());
 
-fn file_signature(source: &MeshSource) -> Result<u64> {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-    };
-    mix(source.path.to_string_lossy().as_bytes());
-    mix(&[0xff]);
-    mix(&serde_json::to_vec(&source.options)?);
-    mix(&[0xfe]);
-    let data = std::fs::read(&source.path)
-        .with_context(|| format!("read static mesh {}", source.path.display()))?;
-    ensure!(
-        data.len() <= 134_217_728,
-        "static mesh {} exceeds 128 MiB",
-        source.path.display()
-    );
-    mix(&data);
-    // Mix companion files in the same folder (glTF .bin / external textures).
-    if let Some(dir) = source.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let mut files = vec![];
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(cur) = stack.pop() {
-            if files.len() >= STATIC_CACHE_DIR_FILES {
-                break;
-            }
-            if let Ok(entries) = std::fs::read_dir(&cur) {
-                for entry in entries.flatten() {
-                    if files.len() >= STATIC_CACHE_DIR_FILES {
-                        break;
-                    }
-                    let path = entry.path();
-                    if let Ok(meta) = entry.metadata() {
-                        if meta.is_dir() {
-                            stack.push(path);
-                        } else if meta.is_file() && path != source.path {
-                            let mtime = meta
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map_or(0, |d| d.as_nanos());
-                            files.push((path.to_string_lossy().into_owned(), meta.len(), mtime));
-                        }
-                    }
-                }
-            }
-        }
-        files.sort();
-        for (p, len, mt) in files {
-            mix(p.as_bytes());
-            mix(&len.to_le_bytes());
-            mix(&mt.to_le_bytes());
-        }
-    }
-    Ok(hash)
-}
-
 fn bake_static_asset(asset: Asset) -> Result<BakedStaticMesh> {
     let globals = &asset.skeleton.rest_global;
     let mut matrices = Vec::with_capacity(globals.len());
@@ -256,17 +199,16 @@ fn bake_static_asset(asset: Asset) -> Result<BakedStaticMesh> {
 }
 
 fn load_cached(source: &MeshSource) -> Result<Arc<BakedStaticMesh>> {
-    let sig = file_signature(source)?;
-    if let Some(hit) = STATIC_MESH_CACHE
-        .lock()
-        .ok()
-        .and_then(|c| c.get(&sig).cloned())
-    {
+    let bytes = import::read_asset(&source.path)
+        .with_context(|| format!("read static mesh {}", source.path.display()))?;
+    let sig = import::signature(&source.path, &bytes, &source.options);
+    let known = |sig| STATIC_MESH_CACHE.lock().ok()?.get(&sig).cloned();
+    if let Some(hit) = sig.and_then(known) {
         return Ok(hit);
     }
-    let asset = import::load(&source.path, &source.options)?;
+    let asset = import::load_bytes(&source.path, &bytes, &source.options)?;
     let baked = Arc::new(bake_static_asset(asset)?);
-    if let Ok(mut cache) = STATIC_MESH_CACHE.lock() {
+    if let (Some(sig), Ok(mut cache)) = (sig, STATIC_MESH_CACHE.lock()) {
         if cache.len() >= STATIC_CACHE_ENTRIES {
             cache.retain(|_, v| Arc::strong_count(v) > 1);
         }
@@ -652,9 +594,20 @@ pub fn register(r: &mut RuntimeRegistry) {
         lib.validate()?;
         let mut loaded: BTreeMap<String, Arc<BakedStaticMesh>> = BTreeMap::new();
         let mut total_verts = 0usize;
-        for (id, src) in &lib.meshes {
-            let baked = load_cached(src)
-                .with_context(|| format!("load static mesh '{id}' ({})", src.path.display()))?;
+        let meshes: Vec<_> = lib.meshes.iter().collect();
+        let loaded_verts = AtomicUsize::new(0);
+        let all = crate::load_many::in_order(
+            &meshes,
+            || loaded_verts.load(Ordering::Relaxed) > MAX_SCENE_STATIC_VERTICES,
+            |(id, src)| {
+                let baked = load_cached(src)
+                    .with_context(|| format!("load static mesh '{id}' ({})", src.path.display()))?;
+                loaded_verts.fetch_add(baked.asset.vertices.len(), Ordering::Relaxed);
+                Ok(baked)
+            },
+        );
+        for ((id, _), baked) in meshes.into_iter().zip(all) {
+            let baked = baked?;
             total_verts += baked.asset.vertices.len();
             ensure!(
                 total_verts <= MAX_SCENE_STATIC_VERTICES,

@@ -323,6 +323,8 @@ pub struct Texture {
     pub height: u32,
     /// Equal images made by [`Texture::new`] have the same `Arc`, whichever asset holds them.
     pub rgba: std::sync::Arc<Vec<u8>>,
+    /// Hash of the pixels [`Texture::new`] was given.
+    content: u64,
 }
 impl Texture {
     /// Takes the pixels of a live texture with the same content when there is one.
@@ -333,7 +335,8 @@ impl Texture {
         static LIVE: Mutex<Option<Pixels>> = Mutex::new(None);
         let mut hasher = DefaultHasher::new();
         hasher.write(&rgba);
-        let key = (width, height, hasher.finish());
+        let content = hasher.finish();
+        let key = (width, height, content);
         let live = |pixels: &Option<Pixels>| pixels.as_ref()?.get(&key)?.upgrade();
         let known = live(&LIVE.lock().unwrap_or_else(PoisonError::into_inner));
         // Compared outside the lock.
@@ -354,6 +357,7 @@ impl Texture {
             width,
             height,
             rgba,
+            content,
         }
     }
 }
