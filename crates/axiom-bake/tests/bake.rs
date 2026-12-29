@@ -1,7 +1,8 @@
 //! Whole bakes of small packages, against light that can be worked out by hand.
 use axiom_bake::{bake_package, job::Job};
-use axiom_runtime::world::RuntimeRegistry;
-use glam::Vec3;
+use axiom_runtime::standard_registry;
+use base64::Engine;
+use glam::{Quat, Vec2, Vec3};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -74,7 +75,7 @@ impl Lab {
         let mut all = json!({"targets": ["floor"], "texels_per_meter": 4, "samples": 32});
         axiom_core::merge_json(&mut all, &job);
         let job = Job::parse(&all.to_string()).map_err(|e| format!("{e:#}"))?;
-        let registry = RuntimeRegistry::core();
+        let registry = standard_registry();
         let out = self.0.join(out);
         bake_package(&self.pack(), &job, &out, &registry, threads, &|_, _| {})
             .map_err(|e| format!("{e:#}"))
@@ -186,6 +187,44 @@ fn direct_light_is_that_of_the_engine_with_shadows() {
 }
 
 #[test]
+fn a_bulb_does_not_stand_in_its_own_light() {
+    let lit = |radius: f32| {
+        let light = json!({"kind": "point", "range": 6, "source_radius": radius});
+        let bulb = cube("bulb", [0.0, 2.0, 0.0], [0.2, 0.2, 0.2]);
+        let lab = Lab::new(
+            0.0,
+            vec![floor(), lamp("lamp", [0.0, 2.0, 0.0], light), bulb],
+        );
+        let report = lab.bake(json!({"layers": direct(), "bounces": 0}));
+        lab.image().floor(&report, 0.0, 0.0).x
+    };
+    assert!(lit(0.3) > 0.1);
+    assert_eq!(lit(0.02), 0.0);
+}
+
+/// The outermost texels of the floor lie exactly below the wall.
+#[test]
+fn no_light_comes_in_where_a_wall_meets_the_floor() {
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let wall = plane(
+        "wall",
+        [-2.0, 2.0, 0.0],
+        [0.0, 0.0, -half, half],
+        [2.0, 4.0],
+    );
+    let mut sun = lamp("lamp", [0.0; 3], json!({"kind": "directional"}));
+    let turn = Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::new(1.0, -1.0, 0.0).normalize());
+    sun["components"]["core.transform"]["rotation"] = json!(turn.to_array());
+    let lab = Lab::new(0.0, vec![floor(), wall, sun]);
+    let report = lab.bake(json!({"layers": direct(), "bounces": 0}));
+    let image = lab.image();
+    for step in 0..=16 {
+        let z = step as f32 * 0.25 - 2.0;
+        assert_eq!(image.floor(&report, -2.0, z), Vec3::ZERO, "{z}");
+    }
+}
+
+#[test]
 fn a_sun_that_is_baked_stays_dark() {
     let mut sun = lamp(
         "lamp",
@@ -238,7 +277,8 @@ fn white_surfaces_give_back_the_light_they_keep_out() {
 #[test]
 fn a_lamp_that_stays_on_leaves_its_reflected_light_only() {
     let light = json!({"kind": "point", "range": 6, "intensity": 3});
-    let side = cube("side", [1.5, 1.0, 0.0], [0.2, 2.0, 3.0]);
+    let mut side = cube("side", [1.5, 1.0, 0.0], [0.2, 2.0, 3.0]);
+    side["components"]["render.mesh"]["parts"][0]["color"] = json!([0.8, 0.4, 0.0]);
     let lab = Lab::new(
         0.0,
         vec![floor(), lamp("lamp", [0.0, 1.5, 0.0], light), side],
@@ -251,6 +291,12 @@ fn a_lamp_that_stays_on_leaves_its_reflected_light_only() {
         image.floor(&report, -1.75, 0.0).x,
     );
     assert!(near > 0.03 && far > 0.0 && near > far * 3.0, "{near} {far}");
+    // In the color of the box.
+    let color = image.floor(&report, 1.0, 0.0);
+    assert!(
+        (color.y / color.x - 0.5).abs() < 0.02 && color.z == 0.0,
+        "{color}"
+    );
     let world = Lab::world(&lab.0.join("out"));
     assert_eq!(world["entities"][1], Lab::world(&lab.pack())["entities"][1]);
 }
@@ -356,4 +402,165 @@ fn a_bake_that_cannot_work_writes_nothing() {
     world["entities"].as_array_mut().unwrap().truncate(2);
     lab.write(&world);
     assert!(refused(json!({"layers": sky()}), "out").contains("does not author its lighting"));
+}
+
+/// A box of 1 m whose corners are repeated for each side, without TEXCOORD_1.
+fn box_model() -> Value {
+    let (mut positions, mut normals, mut indices) = (vec![], vec![], vec![]);
+    for axis in 0..3 {
+        for side in [-1.0f32, 1.0] {
+            let mut n = Vec3::ZERO;
+            n[axis] = side;
+            let mut u = Vec3::ZERO;
+            u[(axis + 1) % 3] = 0.5;
+            let v = n.cross(u);
+            let first = (positions.len() / 3) as u16;
+            for p in [-u - v, u - v, u + v, v - u] {
+                positions.extend((p + n * 0.5).to_array());
+                normals.extend(n.to_array());
+            }
+            indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+        }
+    }
+    let mut data: Vec<u8> = vec![];
+    data.extend(
+        positions
+            .iter()
+            .chain(&normals)
+            .flat_map(|v| v.to_le_bytes()),
+    );
+    data.extend(indices.iter().flat_map(|v: &u16| v.to_le_bytes()));
+    let text = base64::engine::general_purpose::STANDARD.encode(&data);
+    json!({
+        "asset": {"version": "2.0"},
+        "buffers": [{"byteLength": data.len(), "uri": format!("data:application/octet-stream;base64,{text}")}],
+        "bufferViews": [{"buffer": 0, "byteLength": 288}, {"buffer": 0, "byteOffset": 288, "byteLength": 288},
+            {"buffer": 0, "byteOffset": 576, "byteLength": 72}],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 24, "type": "VEC3", "min": [-0.5, -0.5, -0.5], "max": [0.5, 0.5, 0.5]},
+            {"bufferView": 1, "componentType": 5126, "count": 24, "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5123, "count": 36, "type": "SCALAR"}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2}]}],
+        "nodes": [{"mesh": 0}], "scenes": [{"nodes": [0]}], "scene": 0
+    })
+}
+
+/// Two boxes of one model, one of them mirrored, turned and stretched, under a slanted sun: each
+/// side has the light of its direction, found through what is written.
+#[test]
+fn a_model_without_a_second_set_of_coordinates_gets_one() {
+    let turned = Quat::from_rotation_y(0.4);
+    let boxes = [
+        (Vec3::new(0.0, 5.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+        (Vec3::new(9.0, 5.0, 0.0), turned, Vec3::new(-3.0, 0.5, 2.0)),
+    ];
+    let sun_turn = Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::new(-0.3, -0.8, -0.4).normalize());
+    let mut sun = lamp(
+        "lamp",
+        [0.0, 9.0, 0.0],
+        json!({"kind": "directional", "intensity": 0.8}),
+    );
+    sun["components"]["core.transform"]["rotation"] = json!(sun_turn.to_array());
+    let mut entities = vec![sun];
+    for (i, (position, rotation, scale)) in boxes.iter().enumerate() {
+        entities.push(json!({"id": format!("box-{i}"), "components": {
+            "core.transform": {"position": position.to_array(), "rotation": rotation.to_array(), "scale": scale.to_array()},
+            "render.static_mesh": {"mesh": "box"}
+        }}));
+    }
+    let lab = Lab::new(0.0, entities);
+    let mut world = Lab::world(&lab.pack());
+    world["resources"]["render.mesh_library"] = json!({"meshes": {"box": {"path": "box.gltf"}}});
+    lab.write(&world);
+    let model = box_model().to_string();
+    fs::write(lab.pack().join("box.gltf"), &model).unwrap();
+
+    let job = json!({"targets": ["box-*"], "layers": direct(), "bounces": 0, "samples": 1});
+    let report = lab.bake(job.clone());
+    assert_eq!(report["models"], json!(["box.gltf"]));
+    assert_eq!(
+        fs::read(lab.pack().join("box.gltf")).unwrap(),
+        model.as_bytes()
+    );
+    let out = lab.0.join("out");
+    let asset = axiom_animation::import::load(&out.join("box.gltf"), &Default::default()).unwrap();
+    let image = lab.image();
+    let height = image.pixels.len() as u32 / image.width;
+    let world = Lab::world(&out);
+    let sun = sun_turn * Vec3::Z;
+    let mut lit = 0;
+    for (i, (_, rotation, scale)) in boxes.iter().enumerate() {
+        let at = &world["entities"][i + 1]["components"]["render.lightmap"]["scale_offset"];
+        let at = [0, 1, 2, 3].map(|k| at[k].as_f64().unwrap() as f32);
+        for t in asset.indices.as_chunks::<3>().0 {
+            let v = t.map(|i| &asset.vertices[i as usize]);
+            let normal = (*rotation * (v[0].normal / *scale)).normalize();
+            let expected = 0.8 * normal.dot(sun).max(0.0);
+            lit += usize::from(expected > 0.05);
+            // The corners too: nothing of another side may be there.
+            for weights in [
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.3, 0.3, 0.4],
+            ] {
+                let uv = (0..3).map(|k| v[k].uv1 * weights[k]).sum::<Vec2>();
+                let x = (uv.x * at[0] + at[2]) * image.width as f32 - 0.5;
+                let y = (uv.y * at[1] + at[3]) * height as f32 - 0.5;
+                let near =
+                    |x: f32, y: f32| image.pixels[(y as u32 * image.width + x as u32) as usize].x;
+                let (left, up) = (x.floor(), y.floor());
+                let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+                let row = |y: f32| mix(near(left, y), near(left + 1.0, y), x - left);
+                let seen = mix(row(up), row(up + 1.0), y - up);
+                assert!(
+                    (seen - expected).abs() < 0.01,
+                    "{i} {normal}: {seen} {expected}"
+                );
+            }
+        }
+    }
+    assert_eq!(lit, 12);
+
+    // What was written can be baked again as it is.
+    let again = Lab(lab.0.with_extension("again"));
+    fs::create_dir_all(&again.0).unwrap();
+    fs::rename(&out, again.pack()).unwrap();
+    let report = again.bake(json!({"targets": ["box-*"], "layers": sky(), "samples": 1}));
+    assert_eq!(report["models"], json!([]));
+}
+
+/// The second box of a file gets a mesh of its own, and a name that no longer fits is noticed.
+#[test]
+fn a_file_with_one_mesh_twice_is_baked_at_both_places() {
+    let mut model = box_model();
+    model["nodes"] = json!([{"mesh": 0}, {"mesh": 0, "translation": [0, -3, 0]}]);
+    let entity = |hidden: Value| {
+        json!({"id": "boxes", "components": {
+            "core.transform": {"position": [0, 5, 0]},
+            "render.static_mesh": {"mesh": "box", "hidden": hidden}
+        }})
+    };
+    let bake = |hidden: Value| {
+        let lab = Lab::new(0.3, vec![entity(hidden)]);
+        let mut world = Lab::world(&lab.pack());
+        world["resources"]["render.mesh_library"] =
+            json!({"meshes": {"box": {"path": "box.gltf"}}});
+        lab.write(&world);
+        fs::write(lab.pack().join("box.gltf"), model.to_string()).unwrap();
+        let report = lab.try_bake(json!({"targets": ["boxes"], "layers": sky()}), "out", 4)?;
+        assert_eq!(report["models"], json!(["box.gltf"]));
+        let path = lab.0.join("out/box.gltf");
+        let asset = axiom_animation::import::load(&path, &Default::default()).unwrap();
+        let mut places: Vec<_> = (asset.vertices.iter())
+            .map(|v| v.uv1.to_array().map(f32::to_bits))
+            .collect();
+        places.sort_unstable();
+        places.dedup();
+        Ok::<_, String>(places.len())
+    };
+    // 12 sides, 4 corners each.
+    assert_eq!(bake(json!([])), Ok(48));
+    let error = bake(json!(["1/0/0"])).unwrap_err();
+    assert!(error.contains("the models written"), "{error}");
 }

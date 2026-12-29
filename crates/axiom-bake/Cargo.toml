@@ -9,6 +9,7 @@ axiom-animation.workspace = true
 axiom-core.workspace = true
 axiom-runtime.workspace = true
 anyhow.workspace = true
+base64 = "0.22"
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true

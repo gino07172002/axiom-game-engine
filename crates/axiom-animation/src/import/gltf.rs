@@ -81,6 +81,31 @@ pub fn primitive_material_names(path: &Path) -> Result<Vec<Option<String>>> {
     Ok(names)
 }
 
+fn read_buffers(gltf: &::gltf::Gltf, root: &Path) -> Result<Vec<Vec<u8>>> {
+    let mut buffers = vec![];
+    let mut total = 0;
+    for b in gltf.document.buffers() {
+        let data = match b.source() {
+            Source::Bin => gltf.blob.as_ref().context("missing GLB BIN chunk")?.clone(),
+            Source::Uri(value) => uri(root, value)?,
+        };
+        ensure!(data.len() >= b.length(), "truncated glTF buffer");
+        total += data.len();
+        ensure!(total <= 268_435_456, "total buffers exceed 256 MiB");
+        buffers.push(data);
+    }
+    Ok(buffers)
+}
+
+/// The buffers of a .gltf / .glb file (`path`: where files it refers to are looked for), with
+/// every accessor checked to lie inside of them.
+pub fn buffers(path: &Path, bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let gltf = parse(bytes)?;
+    let buffers = read_buffers(&gltf, path.parent().unwrap_or(Path::new(".")))?;
+    check_accessors(&gltf.document, &buffers)?;
+    Ok(buffers)
+}
+
 pub fn load(path: &Path, bytes: &[u8], options: &ImportOptions) -> Result<Asset> {
     let gltf = parse(bytes)?;
     let doc = &gltf.document;
@@ -103,18 +128,7 @@ pub fn load(path: &Path, bytes: &[u8], options: &ImportOptions) -> Result<Asset>
     }
     let coord = options.coordinates.unwrap_or_default();
     let basis = coord.matrix()?;
-    let mut buffers = vec![];
-    let mut total = 0;
-    for b in doc.buffers() {
-        let data = match b.source() {
-            Source::Bin => gltf.blob.as_ref().context("missing GLB BIN chunk")?.clone(),
-            Source::Uri(value) => uri(root, value)?,
-        };
-        ensure!(data.len() >= b.length(), "truncated glTF buffer");
-        total += data.len();
-        ensure!(total <= 268_435_456, "total buffers exceed 256 MiB");
-        buffers.push(data);
-    }
+    let buffers = read_buffers(&gltf, root)?;
     let mut textures = vec![];
     let mut decoded = 0;
     for image in doc.images() {
@@ -337,20 +351,13 @@ pub fn load(path: &Path, bytes: &[u8], options: &ImportOptions) -> Result<Asset>
                     }
                 }
                 if normals.is_none() {
-                    let mut generated = vec![Vec3::ZERO; positions.len()];
-                    for t in local.as_chunks::<3>().0 {
-                        let p = |i: u32| vertices[(base + i) as usize].position;
-                        let normal = (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0]));
-                        for &i in t {
-                            generated[i as usize] += normal;
-                        }
-                    }
-                    for (i, n) in generated.iter().enumerate() {
-                        vertices[base as usize + i].normal = n.try_normalize().unwrap_or(Vec3::Y);
-                    }
+                    generate_normals(
+                        &mut vertices[base as usize..base as usize + positions.len()],
+                        &local,
+                    );
                 }
                 if tangents.is_none() {
-                    compute_tangents(
+                    generate_tangents(
                         &mut vertices[base as usize..base as usize + positions.len()],
                         &local,
                     );
@@ -758,9 +765,24 @@ pub fn load(path: &Path, bytes: &[u8], options: &ImportOptions) -> Result<Asset>
     })
 }
 
+/// Smooth normals, larger triangles counting for more, for a primitive without `NORMAL`.
+pub fn generate_normals(vertices: &mut [Vertex], indices: &[u32]) {
+    let mut generated = vec![Vec3::ZERO; vertices.len()];
+    for t in indices.as_chunks::<3>().0 {
+        let p = |i: u32| vertices[i as usize].position;
+        let normal = (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0]));
+        for &i in t {
+            generated[i as usize] += normal;
+        }
+    }
+    for (v, n) in vertices.iter_mut().zip(generated) {
+        v.normal = n.try_normalize().unwrap_or(Vec3::Y);
+    }
+}
+
 /// Generates area-weighted smooth vertex tangents with Gram-Schmidt orthogonalization and
 /// bitangent handedness (`w = ±1`) when a glTF primitive does not author `TANGENT`.
-fn compute_tangents(verts: &mut [Vertex], indices: &[u32]) {
+pub fn generate_tangents(verts: &mut [Vertex], indices: &[u32]) {
     let mut tan1 = vec![Vec3::ZERO; verts.len()];
     let mut tan2 = vec![Vec3::ZERO; verts.len()];
     for tri in indices.as_chunks::<3>().0 {

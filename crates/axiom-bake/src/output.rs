@@ -1,11 +1,12 @@
 //! The package that is written: a copy of the source with its maps and what refers to them.
 use crate::{
+    model::Model,
     scene::{Lamp, Light, Target},
     Baked,
 };
 use anyhow::{ensure, Context, Result};
 use axiom_core::{ContentPackage, PackageManifest};
-use axiom_runtime::world::RuntimeRegistry;
+use axiom_runtime::{world::RuntimeRegistry, WorldRuntime};
 use serde_json::{json, Map, Value};
 use std::{
     fs,
@@ -103,8 +104,28 @@ impl Output {
         entities.iter().find(|e| e["id"] == id)
     }
 
+    /// The path of a model in the package.
+    fn inside<'a>(&self, model: &'a Model) -> Result<&'a Path> {
+        model.path.strip_prefix(&self.pack).with_context(|| {
+            format!(
+                "{} needs a TEXCOORD_1, and is not in the package",
+                model.path.display()
+            )
+        })
+    }
+
     /// Whether what is baked can be written, before it is.
-    pub fn check(&self, map: &str, targets: &[Target], light: &Light, direct: bool) -> Result<()> {
+    pub fn check(
+        &self,
+        map: &str,
+        targets: &[Target],
+        models: &[Model],
+        light: &Light,
+        direct: bool,
+    ) -> Result<()> {
+        for model in models {
+            self.inside(model)?;
+        }
         let lamps = light.ids.iter().filter(|_| direct);
         for id in targets.iter().map(|t| &t.id).chain(lamps) {
             let entity = self.entity(id).with_context(|| {
@@ -180,17 +201,19 @@ impl Output {
         Ok(world)
     }
 
+    /// Returns the models it changed.
     #[allow(clippy::too_many_arguments)]
     pub fn write(
         &self,
         map: &str,
         image: &[u8],
         targets: &[Target],
+        models: &[Model],
         baked: &Baked,
         light: &Light,
         direct: bool,
         registry: &RuntimeRegistry,
-    ) -> Result<()> {
+    ) -> Result<Vec<PathBuf>> {
         let lamps = light.ids.iter().zip(&light.lamps);
         let off: Vec<_> = lamps.filter(|_| direct).collect();
         let world = self.world(map, targets, baked, &off)?;
@@ -212,9 +235,20 @@ impl Output {
         fs::create_dir_all(file.parent().context("lightmaps")?)?;
         fs::write(&file, image).with_context(|| format!("write {}", file.display()))?;
         fs::write(partial.0.join(&self.world_path), text)?;
-        ContentPackage::load(&partial.0, &registry.authoring).context("the package written")?;
+        let mut changed = vec![];
+        for model in models {
+            let path = self.inside(model)?;
+            fs::write(partial.0.join(path), &model.bytes)
+                .with_context(|| format!("write {}", path.display()))?;
+            changed.push(path.to_path_buf());
+        }
+        let package = ContentPackage::load(&partial.0, &registry.authoring);
+        let package = package.context("the package written")?;
+        if !changed.is_empty() {
+            WorldRuntime::new(package.world, 1, registry.clone()).context("the models written")?;
+        }
         fs::rename(&partial.0, &self.out)
             .with_context(|| format!("finish {}", self.out.display()))?;
-        Ok(())
+        Ok(changed)
     }
 }

@@ -3,6 +3,7 @@
 use crate::{
     bvh::Bvh,
     job::{select, Job, Layer},
+    model::{self, Layout, Model},
 };
 use anyhow::{bail, ensure, Context, Result};
 use axiom_animation::{AlphaMode, Asset, Material, Texture};
@@ -177,7 +178,7 @@ fn albedo(color: Vec3, metallic: f32) -> Vec3 {
 }
 
 /// The parts of a mesh that are not hidden.
-fn shown(mesh: &MeshFrame) -> impl Iterator<Item = (usize, &Material)> {
+pub fn shown(mesh: &MeshFrame) -> impl Iterator<Item = (usize, &Material)> {
     let hidden = |i: usize| i < 256 && (mesh.hidden[i / 64] >> (i % 64)) & 1 == 1;
     (mesh.asset.materials.iter().enumerate()).filter(move |(i, _)| !hidden(*i))
 }
@@ -224,7 +225,8 @@ fn average(texture: &Texture) -> Vec3 {
     Vec3::from_array(sum.map(|v| (v / count) as f32))
 }
 
-fn target(mesh: &MeshFrame) -> Result<Target> {
+/// `layout`: its TEXCOORD_1 when the model has none.
+fn target(mesh: &MeshFrame, layout: Option<&Layout>) -> Result<Target> {
     let mut target = Target {
         id: mesh.id.clone(),
         corners: vec![],
@@ -232,18 +234,14 @@ fn target(mesh: &MeshFrame) -> Result<Target> {
         uv: vec![],
     };
     for (i, material) in shown(mesh) {
-        ensure!(
-            material.pbr.has_uv1,
-            "{}: material '{}' of its model has no TEXCOORD_1; a lightmap needs one for now",
-            mesh.id,
-            material.name.as_deref().unwrap_or(&material.id)
-        );
-        for t in triangles(&mesh.asset, i) {
+        let first = material.first_index as usize / 3;
+        for (k, t) in triangles(&mesh.asset, i).enumerate() {
             let v = t.map(|v| mesh.vertices[v]);
             let (corners, mirrored) = place(mesh.model, v.map(|v| v.position));
             let normals = corner_normals(mesh.model, v.map(|v| v.normal), face(&corners));
             target.normals.push(swap(normals, mirrored));
-            target.uv.push(swap(v.map(|v| v.uv1), mirrored));
+            let uv = layout.map_or(v.map(|v| v.uv1), |l| l[first + k]);
+            target.uv.push(swap(uv, mirrored));
             target.corners.push(corners);
         }
     }
@@ -256,12 +254,12 @@ fn moves(entity: &axiom_core::CompiledEntity) -> bool {
     entity.body.is_some() || entity.components.contains_key("animation.player")
 }
 
-/// What stands in the way of the light, and what gets it.
+/// What stands in the way of the light, what gets it, and models that need a TEXCOORD_1 for it.
 pub fn build(
     runtime: &WorldRuntime,
     frame: &RenderFrame,
     job: &Job,
-) -> Result<(Scene, Vec<Target>)> {
+) -> Result<(Scene, Vec<Target>, Vec<Model>)> {
     let state = runtime.state();
     let entities = &state.compiled.entities;
     let on = || {
@@ -293,10 +291,14 @@ pub fn build(
     let wanted = select("target", &job.targets, ids).with_context(|| {
         "targets are entities with render.static_mesh or render.geometry that do not move"
     })?;
-    let targets = (meshes.iter().filter(|m| wanted.contains(&m.id.as_str())))
-        .map(|m| target(m))
+    let wanted: Vec<&MeshFrame> = (meshes.into_iter())
+        .filter(|m| wanted.contains(&m.id.as_str()))
+        .collect();
+    let (layouts, models) = model::layouts(runtime, &wanted, job.texels_per_meter)?;
+    let targets = (wanted.iter())
+        .map(|m| target(m, layouts.get(&m.id)))
         .collect::<Result<_>>()?;
-    Ok((builder.build()?, targets))
+    Ok((builder.build()?, targets, models))
 }
 
 impl Light {

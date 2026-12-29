@@ -141,7 +141,7 @@ fn mesh_base(uv:vec2<f32>,mask:bool)->vec4<f32>{
 }
 // Tangent-space normal mapping (G-02).
 // Builds an orthonormal Gram-Schmidt TBN basis on the unflipped geometric normal `n_geom`
-// (matching `compute_tangents` in `gltf.rs`), then flips the final perturbed normal once for
+// (matching `generate_tangents` in `gltf.rs`), then flips the final perturbed normal once for
 // back-facing double-sided triangles (`!front`) per glTF 2.0. Switches to the scale-invariant
 // screen-space cotangent frame whenever the normal map uses TEXCOORD_1 or has rotation / flip /
 // non-uniform KHR_texture_transform scale.

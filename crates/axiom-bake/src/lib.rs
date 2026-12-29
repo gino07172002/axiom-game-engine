@@ -5,9 +5,11 @@ pub mod bvh;
 pub mod hdr;
 pub mod job;
 pub mod light;
+pub mod model;
 mod output;
 pub mod raster;
 pub mod scene;
+pub mod unwrap;
 
 use anyhow::{ensure, Context, Result};
 use atlas::Rect;
@@ -194,10 +196,10 @@ pub fn bake_package(
         axiom_runtime::lighting::pack(&frame).authored,
         "the world does not author its lighting (a directional light or render.environment), so it shows no lightmaps"
     );
-    let (scene, targets) = scene::build(&runtime, &frame, job)?;
+    let (scene, targets, models) = scene::build(&runtime, &frame, job)?;
     let layer = &job.layers[0];
     let light = Light::of(&frame, layer)?;
-    output.check(&layer.map, &targets, &light, layer.direct)?;
+    output.check(&layer.map, &targets, &models, &light, layer.direct)?;
     let read = started.elapsed();
 
     let baked = bake(
@@ -210,10 +212,11 @@ pub fn bake_package(
         progress,
     )?;
     let image = hdr::encode(&baked.pixels, baked.width, baked.height)?;
-    output.write(
+    let changed = output.write(
         &layer.map,
         &image,
         &targets,
+        &models,
         &baked,
         &light,
         layer.direct,
@@ -228,6 +231,7 @@ pub fn bake_package(
         "out": out,
         "map": {"id": layer.map, "width": baked.width, "height": baked.height, "bytes": image.len()},
         "targets": targets,
+        "models": changed,
         "lights": light.ids,
         "triangles": scene.corners.len(),
         "rays": baked.rays,
