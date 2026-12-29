@@ -2,6 +2,7 @@
 //! In the units of the engine: a lamp gives `color * intensity * GpuLocalLight::sample`, and a
 //! surface gives back that times its color (no 1/pi).
 use crate::scene::{face, Lamp, Light, Scene};
+use axiom_core::lightmap::MAX_LIGHTMAP_LAYERS;
 use glam::{Vec2, Vec3};
 
 /// Farther than anything.
@@ -78,19 +79,23 @@ impl Point {
     }
 }
 
+/// The light of each layer.
+pub type Lit = [Vec3; MAX_LIGHTMAP_LAYERS];
+
 pub struct Tracer<'a> {
     pub scene: &'a Scene,
-    pub light: &'a Light,
+    /// At most as many as in [`Lit`]. The rays do not depend on them: a layer is the same whatever
+    /// others are baked with it.
+    pub layers: &'a [Light],
     pub samples: u32,
     pub bounces: u32,
-    pub direct: bool,
 }
 
 impl Tracer<'_> {
-    /// What comes straight from the lamps.
-    fn lamps(&self, p: &Point, rays: &mut u64) -> Vec3 {
+    /// What comes straight from the lamps of a layer.
+    fn lamps(&self, light: &Light, p: &Point, rays: &mut u64) -> Vec3 {
         let mut sum = Vec3::ZERO;
-        for lamp in &self.light.lamps {
+        for lamp in &light.lamps {
             let (toward, part, until) = match lamp {
                 Lamp::Sun(toward, color) => (*toward, *color * p.normal.dot(*toward).max(0.0), FAR),
                 Lamp::Local(lamp) => {
@@ -106,7 +111,8 @@ impl Tracer<'_> {
                 continue;
             }
             *rays += 1;
-            if !self.scene.bvh.any(p.at, toward, 0.0, until, |_| true) {
+            let blocks = |hit: &_| self.scene.solid(hit);
+            if !self.scene.bvh.any(p.at, toward, 0.0, until, blocks) {
                 sum += part;
             }
         }
@@ -115,9 +121,9 @@ impl Tracer<'_> {
 
     /// The light at `p`, the `texel`th place asked for, or `None` when it is inside of something:
     /// most of what is around it shows its back.
-    pub fn at(&self, p: &Point, texel: u64, rays: &mut u64) -> Option<Vec3> {
+    pub fn at(&self, p: &Point, texel: u64, rays: &mut u64) -> Option<Lit> {
         let mut inside = 0;
-        let mut sum = Vec3::ZERO;
+        let mut sum = Lit::default();
         let turn = Random::new(texel, 0).pair();
         for sample in 0..self.samples {
             let mut random = Random::new(texel, u64::from(sample) + 1);
@@ -133,15 +139,18 @@ impl Tracer<'_> {
             for bounce in 0..=self.bounces {
                 let direction = from.direction(uv);
                 *rays += 1;
-                let hit = (self.scene.bvh).closest(from.at, direction, 0.0, FAR, |_| true);
+                let hit =
+                    (self.scene.bvh).closest(from.at, direction, 0.0, FAR, |h| self.scene.solid(h));
                 let Some(hit) = hit else {
-                    if let Some(environment) = &self.light.environment {
-                        sum += left * environment.from(from.normal, direction);
+                    for (sum, light) in sum.iter_mut().zip(self.layers) {
+                        if let Some(environment) = &light.environment {
+                            *sum += left * environment.from(from.normal, direction);
+                        }
                     }
                     break;
                 };
                 let i = hit.triangle as usize;
-                let paint = self.scene.paints[self.scene.paint_of[i] as usize];
+                let paint = &self.scene.paints[self.scene.paint_of[i] as usize];
                 if hit.back && !paint.double_sided {
                     inside += u32::from(bounce == 0);
                     break;
@@ -152,22 +161,26 @@ impl Tracer<'_> {
                 let weights = [1.0 - hit.u - hit.v, hit.u, hit.v];
                 let (corners, normals) = (&self.scene.corners[i], &self.scene.normals[i]);
                 from = Point::new(corners, normals, weights, -direction);
-                left *= paint.albedo;
+                left *= self.scene.color(&hit);
                 if left == Vec3::ZERO {
                     break;
                 }
-                sum += left * self.lamps(&from, rays);
+                for (sum, light) in sum.iter_mut().zip(self.layers) {
+                    *sum += left * self.lamps(light, &from, rays);
+                }
                 uv = random.pair();
             }
         }
         if inside * 2 > self.samples {
             return None;
         }
-        let mut light = sum / self.samples as f32;
-        if self.direct {
-            light += self.lamps(p, rays);
+        for (sum, light) in sum.iter_mut().zip(self.layers) {
+            *sum /= self.samples as f32;
+            if light.direct {
+                *sum += self.lamps(light, p, rays);
+            }
         }
-        Some(light)
+        Some(sum)
     }
 }
 

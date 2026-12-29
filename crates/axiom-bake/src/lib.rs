@@ -13,7 +13,10 @@ pub mod unwrap;
 
 use anyhow::{ensure, Context, Result};
 use atlas::Rect;
-use axiom_core::ContentPackage;
+use axiom_core::{
+    lightmap::{MAX_LIGHTMAP_LAYERS, MAX_LIGHTMAP_TEXELS},
+    ContentPackage,
+};
 use axiom_runtime::{world::RuntimeRegistry, WorldRuntime};
 use glam::Vec3;
 use job::Job;
@@ -32,23 +35,53 @@ use std::{
 /// Texels a thread takes at a time.
 const PORTION: usize = 64;
 
-/// A baked image and where each target is in it.
+/// Where each target is, on images that are the same for every layer.
+pub struct Places {
+    /// Width and height of the images.
+    pub pages: Vec<(u32, u32)>,
+    /// Image and place of each target.
+    pub rects: Vec<(usize, Rect)>,
+}
+
 pub struct Baked {
-    pub width: u32,
-    pub height: u32,
-    pub pixels: Vec<Vec3>,
-    pub rects: Vec<Rect>,
+    /// By layer and page.
+    pub images: Vec<Vec<Vec<Vec3>>>,
     /// Texels of each target with light of their own, and those inside of something, which got
     /// that of their neighbours.
     pub texels: Vec<[usize; 2]>,
     pub rays: u64,
 }
 
-/// A texel of the image and what it shows.
+/// A texel of a target and what it shows.
 struct Work {
-    pixel: usize,
     target: usize,
+    pixel: usize,
     point: Point,
+}
+
+/// Finds a place for all targets.
+pub fn arrange(targets: &[Target], job: &Job) -> Result<Places> {
+    let sizes: Vec<_> = (targets.iter())
+        .map(|t| atlas::size(t, job.texels_per_meter))
+        .collect::<Result<_>>()?;
+    let pages = atlas::pack(&sizes);
+    let mut rects = vec![None; targets.len()];
+    for (page, content) in pages.iter().enumerate() {
+        for &(i, rect) in &content.items {
+            rects[i] = Some((page, rect));
+        }
+    }
+    let pages: Vec<_> = pages.iter().map(|p| (p.width, p.height)).collect();
+    let texels: u64 = pages.iter().map(|(w, h)| u64::from(w * h)).sum();
+    let texels = texels * job.layers.len() as u64;
+    ensure!(
+        texels <= MAX_LIGHTMAP_TEXELS,
+        "the maps would have {texels} texels together, more than {MAX_LIGHTMAP_TEXELS}: lower texels_per_meter, or let equal meshes share their light"
+    );
+    Ok(Places {
+        pages,
+        rects: rects.into_iter().flatten().collect(),
+    })
 }
 
 /// A bit off the edge of the triangle: a point exactly in a corner of a room would be in the wall.
@@ -59,22 +92,10 @@ fn off_the_edge(corners: &[Vec3; 3], [a, b, c]: [f32; 3]) -> [f32; 3] {
     [a, b, c].map(|w| w + (1.0 / 3.0 - w) * part)
 }
 
-/// Bakes one layer. `progress` hears how many texels of how many are done, from any thread.
-pub fn bake(
-    scene: &Scene,
-    targets: &[Target],
-    light: &Light,
-    job: &Job,
-    direct: bool,
-    threads: usize,
-    progress: &(dyn Fn(usize, usize) + Sync),
-) -> Result<Baked> {
-    let sizes: Vec<_> = (targets.iter())
-        .map(|t| atlas::size(t, job.texels_per_meter))
-        .collect::<Result<_>>()?;
-    let (rects, width, height) = atlas::pack(&sizes)?;
+fn work(targets: &[Target], places: &Places) -> Result<Vec<Work>> {
     let mut work = vec![];
-    for (i, (target, rect)) in targets.iter().zip(&rects).enumerate() {
+    for (i, (target, (page, rect))) in targets.iter().zip(&places.rects).enumerate() {
+        let width = places.pages[*page].0;
         let uv: Vec<_> = (target.uv.iter())
             .map(|t| t.map(|uv| rect.texels(uv)))
             .collect();
@@ -98,13 +119,27 @@ pub fn bake(
             });
         }
     }
+    Ok(work)
+}
 
+/// Bakes the light of each layer. `progress` hears how many texels of how many are done, from any
+/// thread.
+pub fn bake(
+    scene: &Scene,
+    targets: &[Target],
+    places: &Places,
+    layers: &[Light],
+    job: &Job,
+    threads: usize,
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<Baked> {
+    ensure!(layers.len() <= MAX_LIGHTMAP_LAYERS, "too many layers");
+    let work = work(targets, places)?;
     let tracer = Tracer {
         scene,
-        light,
+        layers,
         samples: job.samples,
         bounces: job.bounces,
-        direct,
     };
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let results = Mutex::new((vec![None; work.len()], 0u64));
@@ -117,8 +152,8 @@ pub fn bake(
                 };
                 let portion = &rest[..rest.len().min(PORTION)];
                 let mut rays = 0;
-                let lit: Vec<_> = (portion.iter())
-                    .map(|w| tracer.at(&w.point, w.pixel as u64, &mut rays))
+                let lit: Vec<_> = (portion.iter().zip(from as u64..))
+                    .map(|(w, i)| tracer.at(&w.point, i, &mut rays))
                     .collect();
                 {
                     let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
@@ -132,24 +167,30 @@ pub fn bake(
     });
     let (lit, rays) = results.into_inner().unwrap_or_else(|e| e.into_inner());
 
-    let count = (width * height) as usize;
-    let mut pixels = vec![Vec3::ZERO; count];
+    let blank = |(w, h): &(u32, u32)| (w * h) as usize;
     let mut texels = vec![[0; 2]; targets.len()];
-    let mut valid = vec![false; count];
-    for (w, light) in work.iter().zip(lit) {
+    for (w, light) in work.iter().zip(&lit) {
         texels[w.target][usize::from(light.is_none())] += 1;
-        if let Some(light) = light {
-            (pixels[w.pixel], valid[w.pixel]) = (light, true);
-        }
     }
-    for rect in &rects {
-        spread(&mut pixels, &mut valid, width, rect)?;
+    let mut images = vec![];
+    for layer in 0..layers.len() {
+        let mut pages: Vec<_> = (places.pages.iter())
+            .map(|p| (vec![Vec3::ZERO; blank(p)], vec![false; blank(p)]))
+            .collect();
+        for (w, light) in work.iter().zip(&lit) {
+            if let Some(light) = light {
+                let (pixels, valid) = &mut pages[places.rects[w.target].0];
+                (pixels[w.pixel], valid[w.pixel]) = (light[layer], true);
+            }
+        }
+        for (page, rect) in &places.rects {
+            let (pixels, valid) = &mut pages[*page];
+            spread(pixels, valid, places.pages[*page].0, rect)?;
+        }
+        images.push(pages.into_iter().map(|(pixels, _)| pixels).collect());
     }
     Ok(Baked {
-        width,
-        height,
-        pixels,
-        rects,
+        images,
         texels,
         rays,
     })
@@ -197,42 +238,37 @@ pub fn bake_package(
         "the world does not author its lighting (a directional light or render.environment), so it shows no lightmaps"
     );
     let (scene, targets, models) = scene::build(&runtime, &frame, job)?;
-    let layer = &job.layers[0];
-    let light = Light::of(&frame, layer)?;
-    output.check(&layer.map, &targets, &models, &light, layer.direct)?;
+    let lights: Vec<_> = (job.layers.iter())
+        .map(|layer| Light::of(&frame, layer).with_context(|| format!("layer '{}'", layer.map)))
+        .collect::<Result<_>>()?;
+    let places = arrange(&targets, job)?;
+    let plan = output::Plan {
+        layers: &job.layers,
+        lights: &lights,
+        targets: &targets,
+        places: &places,
+        models: &models,
+    };
+    output.check(&plan)?;
     let read = started.elapsed();
 
-    let baked = bake(
-        &scene,
-        &targets,
-        &light,
-        job,
-        layer.direct,
-        threads,
-        progress,
-    )?;
-    let image = hdr::encode(&baked.pixels, baked.width, baked.height)?;
-    let changed = output.write(
-        &layer.map,
-        &image,
-        &targets,
-        &models,
-        &baked,
-        &light,
-        layer.direct,
-        registry,
-    )?;
-    let targets: Vec<_> = (targets.iter().zip(&baked.rects).zip(&baked.texels))
-        .map(|((t, r), [own, inside])| {
-            json!({"id": t.id, "rect": [r.x, r.y, r.width, r.height], "texels": own + inside, "inside": inside})
+    let baked = bake(&scene, &targets, &places, &lights, job, threads, progress)?;
+    let maps = output.write(&plan, &baked.images, registry)?;
+    let shown: Vec<_> = (targets.iter().zip(&places.rects).zip(&baked.texels))
+        .map(|((t, (page, r)), [own, inside])| {
+            json!({"id": t.id, "shared": t.shared, "page": page + 1,
+                "rect": [r.x, r.y, r.width, r.height], "texels": own + inside, "inside": inside})
         })
+        .collect();
+    let lights: Vec<_> = (job.layers.iter().zip(&lights))
+        .map(|(layer, light)| json!({"map": layer.map, "lights": light.ids}))
         .collect();
     Ok(json!({
         "out": out,
-        "map": {"id": layer.map, "width": baked.width, "height": baked.height, "bytes": image.len()},
-        "targets": targets,
-        "models": changed,
-        "lights": light.ids,
+        "maps": maps,
+        "targets": shown,
+        "models": models.iter().map(|m| output.inside(m)).collect::<Result<Vec<_>>>()?,
+        "layers": lights,
         "triangles": scene.corners.len(),
         "rays": baked.rays,
         "threads": threads,

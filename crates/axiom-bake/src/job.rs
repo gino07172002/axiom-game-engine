@@ -1,5 +1,6 @@
 //! `bake.json`: what the world itself does not say about its lightmaps.
 use anyhow::{ensure, Context, Result};
+use axiom_core::lightmap::MAX_LIGHTMAP_LAYERS;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -18,6 +19,9 @@ pub struct Job {
     /// Entities that are not there for the bake.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Groups of entities with the same mesh that show the light of the first, to save room.
+    #[serde(default)]
+    pub shared: Vec<Vec<String>>,
     pub layers: Vec<Layer>,
 }
 
@@ -25,8 +29,12 @@ pub struct Job {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layer {
-    /// ID in `render.lightmaps`, and the name of the file.
+    /// ID in `render.lightmaps`, and the name of the file. What does not fit goes into `<map>-2`
+    /// and so on.
     pub map: String,
+    /// The weight of `render.lightmaps` that turns the layer on and off.
+    #[serde(default)]
+    pub weight: Option<String>,
     /// The ambient light or the sky of the world.
     #[serde(default)]
     pub environment: bool,
@@ -67,11 +75,28 @@ impl Job {
         ensure!(self.bounces <= 16, "bounces must be 0..16");
         ensure!(!self.targets.is_empty(), "targets names no entity");
         ensure!(
-            self.layers.len() == 1,
-            "a job has one layer for now (got {})",
+            (1..=MAX_LIGHTMAP_LAYERS).contains(&self.layers.len()),
+            "a job has 1..{MAX_LIGHTMAP_LAYERS} layers (got {})",
             self.layers.len()
         );
-        for layer in &self.layers {
+        ensure!(
+            self.shared.iter().all(|group| !group.is_empty()),
+            "shared has an empty group"
+        );
+        for (i, layer) in self.layers.iter().enumerate() {
+            ensure!(
+                self.layers[..i].iter().all(|l| l.map != layer.map),
+                "two layers have the map '{}'",
+                layer.map
+            );
+            ensure!(
+                layer
+                    .weight
+                    .as_ref()
+                    .is_none_or(|w| (1..=64).contains(&w.len())),
+                "layer '{}': weight must be a name of 1..64 bytes",
+                layer.map
+            );
             let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
             ensure!(
                 (1..=64).contains(&layer.map.len()) && layer.map.chars().all(plain),
@@ -177,7 +202,16 @@ mod tests {
             (r#"{"bounces":17}"#, "bounces"),
             (r#"{"targets":[]}"#, "targets"),
             (r#"{"target":["a"]}"#, "unknown field"),
-            (r#"{"layers":[]}"#, "one layer"),
+            (r#"{"layers":[]}"#, "1..4 layers"),
+            (r#"{"shared":[[]]}"#, "empty group"),
+            (
+                r#"{"layers":[{"map":"m","environment":true},{"map":"m","environment":true}]}"#,
+                "two layers",
+            ),
+            (
+                r#"{"layers":[{"map":"m","environment":true,"weight":""}]}"#,
+                "weight must be",
+            ),
             (
                 r#"{"layers":[{"map":"../m","environment":true}]}"#,
                 "letters",

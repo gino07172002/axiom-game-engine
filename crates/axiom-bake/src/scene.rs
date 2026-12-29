@@ -1,12 +1,12 @@
 //! The world as the tracer sees it: triangles, what they are painted with, lamps and the sky.
 //! Taken from what the engine would draw, so that both agree on where everything is.
 use crate::{
-    bvh::Bvh,
+    bvh::{Bvh, Hit},
     job::{select, Job, Layer},
     model::{self, Layout, Model},
 };
 use anyhow::{bail, ensure, Context, Result};
-use axiom_animation::{AlphaMode, Asset, Material, Texture};
+use axiom_animation::{AlphaMode, Asset, Material, SkinnedVertex, Texture, UvTransform};
 use axiom_core::{light::Sky, LightKind};
 use axiom_runtime::{
     lighting::{pack, GpuLocalLight, SkyParams},
@@ -15,10 +15,12 @@ use axiom_runtime::{
 };
 use glam::{Mat4, Vec2, Vec3};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Paint {
-    /// Share of the light that comes back.
-    pub albedo: Vec3,
+    /// Share of the light that comes back, times what the picture shows.
+    pub color: Vec3,
+    pub picture: Option<Texture>,
+    /// There is nothing where the picture times the first number is below the second.
+    pub cutout: Option<[f32; 2]>,
     /// Its back is seen too.
     pub double_sided: bool,
 }
@@ -27,14 +29,79 @@ pub struct Paint {
 pub struct Scene {
     pub corners: Vec<[Vec3; 3]>,
     pub normals: Vec<[Vec3; 3]>,
+    /// Places in the pictures.
+    pub uv: Vec<[Vec2; 3]>,
     pub paint_of: Vec<u32>,
     pub paints: Vec<Paint>,
     pub bvh: Bvh,
+    /// Light for each step of an sRGB color.
+    linear: [f32; 256],
+}
+
+impl Scene {
+    fn paint(&self, hit: &Hit) -> &Paint {
+        &self.paints[self.paint_of[hit.triangle as usize] as usize]
+    }
+
+    /// Of the picture where the ray hits, repeated beyond its edges.
+    fn texel(&self, picture: &Texture, hit: &Hit) -> [u8; 4] {
+        let [a, b, c] = self.uv[hit.triangle as usize];
+        let uv = a * (1.0 - hit.u - hit.v) + b * hit.u + c * hit.v;
+        let at = |v: f32, size: u32| ((v.rem_euclid(1.0) * size as f32) as u32).min(size - 1);
+        let (x, y) = (at(uv.x, picture.width), at(uv.y, picture.height));
+        let i = (y * picture.width + x) as usize;
+        picture.rgba.as_chunks::<4>().0[i]
+    }
+
+    /// Whether there is something where the ray hits, and not the hole of a fence.
+    pub fn solid(&self, hit: &Hit) -> bool {
+        let paint = self.paint(hit);
+        let Some([alpha, least]) = paint.cutout else {
+            return true;
+        };
+        let picture = paint.picture.as_ref();
+        let shown = picture.map_or(1.0, |p| f32::from(self.texel(p, hit)[3]) / 255.0);
+        shown * alpha >= least
+    }
+
+    /// Share of the light that comes back from where the ray hits.
+    pub fn color(&self, hit: &Hit) -> Vec3 {
+        let paint = self.paint(hit);
+        let Some(picture) = &paint.picture else {
+            return paint.color;
+        };
+        let [r, g, b, _] = self
+            .texel(picture, hit)
+            .map(|v| self.linear[usize::from(v)]);
+        paint.color * Vec3::new(r, g, b)
+    }
+}
+
+/// As `mesh_uv_slot` in mesh.wgsl.
+fn picture_uv(v: &SkinnedVertex, to: &UvTransform) -> Vec2 {
+    let uv = if to.tex_coord == 1 { v.uv1 } else { v.uv };
+    let scaled = uv * Vec2::from(to.scale);
+    Vec2::from_angle(to.rotation).rotate(scaled) + Vec2::from(to.offset)
+}
+
+/// sRGB as light.
+fn linear() -> [f32; 256] {
+    std::array::from_fn(|v| {
+        let v = v as f64 / 255.0;
+        let v = if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        };
+        v as f32
+    })
 }
 
 /// A mesh that gets light baked.
 pub struct Target {
     pub id: String,
+    /// Others that show the same light.
+    pub shared: Vec<String>,
     pub corners: Vec<[Vec3; 3]>,
     pub normals: Vec<[Vec3; 3]>,
     /// TEXCOORD_1.
@@ -51,6 +118,8 @@ pub enum Lamp {
 pub struct Light {
     pub lamps: Vec<Lamp>,
     pub environment: Option<Environment>,
+    /// Also what comes straight from the lamps.
+    pub direct: bool,
     /// IDs of the lamps, in their order.
     pub ids: Vec<String>,
 }
@@ -80,6 +149,7 @@ fn swap<T: Copy>([a, b, c]: [T; 3], mirrored: bool) -> [T; 3] {
 struct Builder {
     corners: Vec<[Vec3; 3]>,
     normals: Vec<[Vec3; 3]>,
+    uv: Vec<[Vec2; 3]>,
     paint_of: Vec<u32>,
     paints: Vec<Paint>,
 }
@@ -90,12 +160,20 @@ impl Builder {
         self.paints.len() as u32 - 1
     }
 
-    fn triangle(&mut self, model: Mat4, corners: [Vec3; 3], normals: [Vec3; 3], paint: u32) {
+    fn triangle(
+        &mut self,
+        model: Mat4,
+        corners: [Vec3; 3],
+        normals: [Vec3; 3],
+        uv: [Vec2; 3],
+        paint: u32,
+    ) {
         let (corners, mirrored) = place(model, corners);
         self.normals.push(swap(
             corner_normals(model, normals, face(&corners)),
             mirrored,
         ));
+        self.uv.push(swap(uv, mirrored));
         self.corners.push(corners);
         self.paint_of.push(paint);
     }
@@ -109,7 +187,9 @@ impl Builder {
             0.0
         };
         let paint = self.paint(Paint {
-            albedo: albedo(Vec3::new(r, g, b), metallic),
+            color: albedo(Vec3::new(r, g, b), metallic),
+            picture: None,
+            cutout: None,
             double_sided: false,
         });
         let model = Mat4::from_cols_array_2d(&cube.model);
@@ -123,7 +203,8 @@ impl Builder {
                 let m = n * 0.5;
                 let square = [m - u - v, m + u - v, m + u + v, m - u + v];
                 for [a, b, c] in [[0, 1, 2], [0, 2, 3]] {
-                    self.triangle(model, [square[a], square[b], square[c]], [n; 3], paint);
+                    let corners = [square[a], square[b], square[c]];
+                    self.triangle(model, corners, [n; 3], [Vec2::ZERO; 3], paint);
                 }
             }
         }
@@ -141,8 +222,16 @@ impl Builder {
                 None if own.has_pbr_factors => own.metallic_factor,
                 None => 0.0,
             };
+            let [r, g, b, alpha] = material.color;
+            let texture = material.texture.and_then(|t| mesh.asset.textures.get(t));
             let paint = self.paint(Paint {
-                albedo: albedo(base_color(&mesh.asset, material), metallic),
+                color: albedo(Vec3::new(r, g, b), metallic),
+                picture: texture.cloned(),
+                cutout: match material.alpha {
+                    // As the shader: what cannot be seen at all is a hole too.
+                    AlphaMode::Mask(least) => Some([alpha, least.max(0.003)]),
+                    _ => None,
+                },
                 double_sided: material.double_sided,
             });
             for t in triangles(&mesh.asset, i) {
@@ -151,6 +240,7 @@ impl Builder {
                     mesh.model,
                     v.map(|v| v.position),
                     v.map(|v| v.normal),
+                    v.map(|v| picture_uv(&v, &own.uv_transform)),
                     paint,
                 );
             }
@@ -162,8 +252,10 @@ impl Builder {
             bvh: Bvh::new(&self.corners)?,
             corners: self.corners,
             normals: self.normals,
+            uv: self.uv,
             paint_of: self.paint_of,
             paints: self.paints,
+            linear: linear(),
         })
     }
 }
@@ -193,42 +285,11 @@ fn triangles(asset: &Asset, material: usize) -> impl Iterator<Item = [usize; 3]>
         .map(|t| t.map(|i| i as usize))
 }
 
-/// The color of a material: that of its texture on the average.
-fn base_color(asset: &Asset, material: &Material) -> Vec3 {
-    let [r, g, b, _] = material.color;
-    let texture = material.texture.and_then(|t| asset.textures.get(t));
-    Vec3::new(r, g, b) * texture.map_or(Vec3::ONE, average)
-}
-
-/// The mean of the pixels as light (they are sRGB), those that can be seen at all.
-fn average(texture: &Texture) -> Vec3 {
-    let linear: Vec<f64> = (0..256)
-        .map(|v| {
-            let v = f64::from(v) / 255.0;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        })
-        .collect();
-    let (mut sum, mut count) = ([0.0; 3], 0.0);
-    for p in texture.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0) {
-        for (sum, &v) in sum.iter_mut().zip(p) {
-            *sum += linear[usize::from(v)];
-        }
-        count += 1.0;
-    }
-    if count == 0.0 {
-        return Vec3::ONE;
-    }
-    Vec3::from_array(sum.map(|v| (v / count) as f32))
-}
-
 /// `layout`: its TEXCOORD_1 when the model has none.
 fn target(mesh: &MeshFrame, layout: Option<&Layout>) -> Result<Target> {
     let mut target = Target {
         id: mesh.id.clone(),
+        shared: vec![],
         corners: vec![],
         normals: vec![],
         uv: vec![],
@@ -247,6 +308,38 @@ fn target(mesh: &MeshFrame, layout: Option<&Layout>) -> Result<Target> {
     }
     ensure!(!target.corners.is_empty(), "{}: nothing to light", mesh.id);
     Ok(target)
+}
+
+/// Leaves one target of each group, the first that is named, with the others in its `shared`.
+fn share(mut targets: Vec<Target>, groups: &[Vec<String>]) -> Result<Vec<Target>> {
+    for group in groups {
+        let ids: Vec<String> = targets.iter().map(|t| t.id.clone()).collect();
+        let named = |patterns| {
+            select("shared", patterns, ids.iter().map(String::as_str))
+                .context("what is shared must be a target, and in one group only")
+        };
+        let first = named(&group[..1])?[0];
+        let all = named(group)?;
+        let (others, mut left): (Vec<_>, Vec<_>) =
+            (targets.into_iter()).partition(|t| t.id != first && all.contains(&t.id.as_str()));
+        let first = (left.iter_mut().find(|t| t.id == first)).context("shared")?;
+        ensure!(
+            first.shared.is_empty() && others.iter().all(|t| t.shared.is_empty()),
+            "{}: it is in two groups of shared",
+            first.id
+        );
+        for other in others {
+            ensure!(
+                other.uv == first.uv,
+                "{} and {} are shared, but their meshes are not the same",
+                first.id,
+                other.id
+            );
+            first.shared.push(other.id);
+        }
+        targets = left;
+    }
+    Ok(targets)
 }
 
 /// What moves cannot leave its shadow in a lightmap.
@@ -298,7 +391,7 @@ pub fn build(
     let targets = (wanted.iter())
         .map(|m| target(m, layouts.get(&m.id)))
         .collect::<Result<_>>()?;
-    Ok((builder.build()?, targets, models))
+    Ok((builder.build()?, share(targets, &job.shared)?, models))
 }
 
 impl Light {
@@ -323,6 +416,7 @@ impl Light {
         Ok(Self {
             lamps,
             environment,
+            direct: layer.direct,
             ids: ids.into_iter().map(String::from).collect(),
         })
     }
@@ -460,12 +554,85 @@ mod tests {
         }
     }
 
+    /// A square with a picture of two by two: white and grey above, black and a hole below.
     #[test]
-    fn a_texture_counts_as_its_mean_light() {
-        let texture = Texture::new(3, 1, vec![255, 0, 188, 255, 255, 0, 188, 255, 9, 9, 9, 0]);
-        let mean = average(&texture);
-        assert_eq!((mean.x, mean.y), (1.0, 0.0));
-        assert!((mean.z - 0.503).abs() < 0.002, "{mean}");
-        assert_eq!(average(&Texture::new(1, 1, vec![0; 4])), Vec3::ONE);
+    fn a_ray_sees_the_picture_and_its_holes() {
+        let picture = [
+            [255; 4],
+            [188, 188, 188, 255],
+            [0, 0, 0, 255],
+            [255, 255, 255, 40],
+        ];
+        let mut builder = Builder::default();
+        let paint = builder.paint(Paint {
+            color: Vec3::new(1.0, 0.5, 0.0),
+            picture: Some(Texture::new(2, 2, picture.concat())),
+            cutout: Some([1.0, 0.5]),
+            double_sided: false,
+        });
+        let corners = [Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y];
+        let to = UvTransform {
+            offset: [3.0, -1.0],
+            ..Default::default()
+        };
+        let uv = corners.map(|p| {
+            let v = SkinnedVertex {
+                position: p,
+                normal: Vec3::Z,
+                uv: p.truncate(),
+                tangent: [0.0; 4],
+                uv1: Vec2::ZERO,
+            };
+            picture_uv(&v, &to)
+        });
+        builder.triangle(Mat4::IDENTITY, corners, [Vec3::Z; 3], uv, paint);
+        let scene = builder.build().unwrap();
+        let hit = |x: f32, y: f32| {
+            let from = Vec3::new(x, y, 1.0);
+            let hit = scene.bvh.closest(from, Vec3::NEG_Z, 0.0, 9.0, |_| true);
+            hit.unwrap()
+        };
+        assert_eq!(scene.color(&hit(0.3, 0.2)), Vec3::new(1.0, 0.5, 0.0));
+        let grey = scene.color(&hit(0.7, 0.2));
+        assert!((grey - Vec3::new(0.503, 0.2515, 0.0)).abs().max_element() < 0.002);
+        assert!(scene.solid(&hit(0.3, 0.2)) && scene.solid(&hit(0.7, 0.2)));
+        assert!(!scene.solid(&hit(0.9, 0.7)));
+    }
+
+    #[test]
+    fn a_group_shows_the_light_of_the_first_that_is_named() {
+        let named = |id: &str, u: f32| Target {
+            id: id.into(),
+            shared: vec![],
+            corners: vec![],
+            normals: vec![],
+            uv: vec![[Vec2::splat(u); 3]],
+        };
+        let targets = || {
+            vec![
+                named("a", 0.0),
+                named("b1", 0.5),
+                named("b2", 0.5),
+                named("b3", 0.5),
+            ]
+        };
+        let share = |groups: &[&[&str]]| {
+            let own = |g: &&[&str]| g.iter().map(|s| s.to_string()).collect();
+            share(targets(), &groups.iter().map(own).collect::<Vec<_>>())
+                .map(|t| {
+                    let shown = |t: Target| format!("{}:{}", t.id, t.shared.join(" "));
+                    t.into_iter().map(shown).collect::<Vec<_>>().join(", ")
+                })
+                .map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!(share(&[&["b2", "b*"]]).unwrap(), "a:, b2:b1 b3");
+        assert_eq!(share(&[&["b*"]]).unwrap(), "a:, b1:b2 b3");
+        assert!(share(&[&["a", "b1"]]).unwrap_err().contains("not the same"));
+        assert!(share(&[&["b1", "b2"], &["b3", "b2"]])
+            .unwrap_err()
+            .contains("one group only"));
+        assert!(share(&[&["b1", "b2"], &["b1", "b3"]])
+            .unwrap_err()
+            .contains("two groups"));
     }
 }

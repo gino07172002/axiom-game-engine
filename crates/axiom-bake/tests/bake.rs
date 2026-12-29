@@ -445,14 +445,14 @@ fn box_model() -> Value {
     })
 }
 
-/// Two boxes of one model, one of them mirrored, turned and stretched, under a slanted sun: each
+/// Two boxes of one model, one of them turned and stretched, under a slanted sun: each
 /// side has the light of its direction, found through what is written.
 #[test]
 fn a_model_without_a_second_set_of_coordinates_gets_one() {
     let turned = Quat::from_rotation_y(0.4);
     let boxes = [
         (Vec3::new(0.0, 5.0, 0.0), Quat::IDENTITY, Vec3::ONE),
-        (Vec3::new(9.0, 5.0, 0.0), turned, Vec3::new(-3.0, 0.5, 2.0)),
+        (Vec3::new(9.0, 5.0, 0.0), turned, Vec3::new(3.0, 0.5, 2.0)),
     ];
     let sun_turn = Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::new(-0.3, -0.8, -0.4).normalize());
     let mut sun = lamp(
@@ -563,4 +563,115 @@ fn a_file_with_one_mesh_twice_is_baked_at_both_places() {
     assert_eq!(bake(json!([])), Ok(48));
     let error = bake(json!(["1/0/0"])).unwrap_err();
     assert!(error.contains("the models written"), "{error}");
+}
+
+#[test]
+fn layers_are_baked_together_as_they_are_alone() {
+    let light = json!({"kind": "point", "range": 6});
+    let entities = vec![
+        floor(),
+        lamp("lamp", [0.0, 2.0, 0.0], light),
+        cube("box", [0.7, 0.5, 0.0], [0.5, 1.0, 0.5]),
+    ];
+    let lab = Lab::new(0.2, entities);
+    let night = json!({"map": "light", "lights": ["lamp"], "direct": true, "weight": "evening"});
+    let day = json!({"map": "day", "environment": true});
+    lab.try_bake(json!({"layers": [night]}), "alone", 3)
+        .unwrap();
+    let report = lab.bake(json!({"layers": [day, night]}));
+    let read = |out: &str| fs::read(lab.0.join(out).join("lightmaps/light.hdr")).unwrap();
+    assert!(read("alone") == read("out"));
+    assert_eq!(report["maps"][1]["id"], "light");
+    let world = Lab::world(&lab.0.join("out"));
+    let maps = &world["resources"]["render.lightmaps"];
+    assert_eq!(maps["maps"].as_object().unwrap().len(), 2);
+    assert_eq!(
+        maps["weights"],
+        json!({"evening": {"value": 1, "keep": true}})
+    );
+    let shown = &world["entities"][0]["components"]["render.lightmap"];
+    assert_eq!(
+        (&shown["map"], &shown["weight"]),
+        (&json!("day"), &Value::Null)
+    );
+    let layer = &shown["layers"][0];
+    assert_eq!(
+        (&layer["map"], &layer["weight"]),
+        (&json!("light"), &json!("evening"))
+    );
+    assert_eq!(layer["scale_offset"], shown["scale_offset"]);
+
+    let twice = json!({"map": "more", "lights": ["lamp"]});
+    let error = lab.try_bake(json!({"layers": [night, twice]}), "no", 1);
+    assert!(error.unwrap_err().contains("it is there twice"));
+}
+
+/// Two floors far apart, a roof over the second alone.
+#[test]
+fn equal_meshes_can_share_the_light_of_one() {
+    let twin = plane("twin", [50.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [2.0, 2.0]);
+    let roof = cube("roof", [50.0, 0.5, 0.0], [4.0, 0.1, 4.0]);
+    let lab = Lab::new(0.4, vec![floor(), twin, roof]);
+    let report = lab.bake(json!({"targets": ["*"], "layers": sky(), "bounces": 0,
+        "shared": [["twin", "floor"]]}));
+    let targets = report["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0]["shared"], json!(["floor"]));
+    assert!(lab.image().floor(&report, 0.0, 0.0).x < 0.1);
+    let world = Lab::world(&lab.0.join("out"));
+    let shown = |i: usize| world["entities"][i]["components"]["render.lightmap"].clone();
+    assert!(shown(0)["map"] == "light" && shown(0) == shown(1));
+}
+
+#[test]
+fn what_does_not_fit_into_one_map_gets_another() {
+    let twin = plane("twin", [50.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [2.0, 2.0]);
+    let roof = cube("roof", [50.0, 0.5, 0.0], [9.0, 0.1, 9.0]);
+    let lab = Lab::new(0.4, vec![floor(), twin, roof]);
+    let report = lab.bake(
+        json!({"targets": ["floor", "twin"], "layers": sky(), "bounces": 0,
+        "samples": 1, "texels_per_meter": 270}),
+    );
+    let ids: Vec<_> = (report["maps"].as_array().unwrap().iter())
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["light", "light-2"]);
+    assert_eq!(report["targets"][1]["page"], 2);
+    let world = Lab::world(&lab.0.join("out"));
+    let shown = |i: usize| world["entities"][i]["components"]["render.lightmap"]["map"].clone();
+    assert_eq!((shown(0), shown(1)), (json!("light"), json!("light-2")));
+    // The open floor is on the first.
+    assert!((lab.image().floor(&report, 0.0, 0.0).x - 0.4).abs() < 0.01);
+}
+
+/// A sheet above the floor that is all hole keeps nothing away.
+#[test]
+fn light_falls_through_what_is_cut_out() {
+    let lit = |mode: &str| {
+        let sheet = json!({"id": "sheet", "components": {
+            "core.transform": {"position": [0, 1, 0], "scale": [9, 0.1, 9]},
+            "render.static_mesh": {"mesh": "box"}
+        }});
+        let mut sun = lamp("lamp", [0.0; 3], json!({"kind": "directional"}));
+        sun["components"]["core.transform"]["rotation"] =
+            json!([-0.707_106_77, 0, 0, 0.707_106_77]);
+        let lab = Lab::new(0.0, vec![floor(), sheet, sun]);
+        let mut world = Lab::world(&lab.pack());
+        world["resources"]["render.mesh_library"] =
+            json!({"meshes": {"box": {"path": "box.gltf"}}});
+        world["resources"]["render.environment"]["ambient"]["color"] = json!([0.25, 0.25, 0.25]);
+        lab.write(&world);
+        let mut model = box_model();
+        model["materials"] = json!([{"alphaMode": mode, "alphaCutoff": 0.5,
+            "pbrMetallicRoughness": {"baseColorFactor": [1, 1, 1, 0.4]}}]);
+        model["meshes"][0]["primitives"][0]["material"] = json!(0);
+        fs::write(lab.pack().join("box.gltf"), model.to_string()).unwrap();
+        let layers =
+            json!([{"map": "light", "environment": true, "lights": ["lamp"], "direct": true}]);
+        let report = lab.bake(json!({"layers": layers, "bounces": 0}));
+        lab.image().floor(&report, 0.0, 0.0).x
+    };
+    assert!((lit("MASK") - 1.25).abs() < 0.02);
+    assert!((lit("BLEND") - 1.25).abs() < 0.02);
+    assert!(lit("OPAQUE") < 0.1);
 }

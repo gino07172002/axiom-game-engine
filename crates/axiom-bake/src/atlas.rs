@@ -1,6 +1,6 @@
 //! Where the light of each mesh goes in the image.
 use crate::scene::Target;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use axiom_core::lightmap::MAX_LIGHTMAP_SIDE;
 use glam::Vec2;
 
@@ -72,40 +72,50 @@ pub fn size(target: &Target, density: f32) -> Result<(u32, u32)> {
     Ok((texels.x.max(2.0) as u32, texels.y.max(2.0) as u32))
 }
 
-/// Rows of rectangles, the highest first.
-fn shelves(sizes: &[(u32, u32)], order: &[usize], width: u32) -> Option<(Vec<Rect>, u32)> {
-    let mut rects = vec![
-        Rect {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0
-        };
-        sizes.len()
-    ];
+/// An image and the numbers of what is in it.
+#[derive(Debug)]
+pub struct Page {
+    pub width: u32,
+    pub height: u32,
+    pub items: Vec<(usize, Rect)>,
+}
+
+/// Rows of rectangles, the highest first, and what did not fit.
+fn shelves(sizes: &[(u32, u32)], order: &[usize], width: u32) -> (Page, Vec<usize>) {
+    let (mut items, mut left) = (vec![], vec![]);
     let (mut x, mut y, mut row) = (0, 0, 0);
     for &i in order {
         let (w, h) = (sizes[i].0 + 2 * EDGE, sizes[i].1 + 2 * EDGE);
-        if x + w > width {
-            (x, y, row) = (0, y + row, 0);
+        let (at, below) = if x + w > width { (0, y + row) } else { (x, y) };
+        if w > width || below + h > MAX_LIGHTMAP_SIDE {
+            left.push(i);
+            continue;
         }
-        if w > width || y + h > MAX_LIGHTMAP_SIDE {
-            return None;
+        if below > y {
+            row = 0;
         }
-        rects[i] = Rect {
+        (x, y) = (at, below);
+        let rect = Rect {
             x: x + EDGE,
             y: y + EDGE,
             width: sizes[i].0,
             height: sizes[i].1,
         };
+        items.push((i, rect));
         x += w;
         row = row.max(h);
     }
-    Some((rects, y + row))
+    let page = Page {
+        width,
+        height: y + row,
+        items,
+    };
+    (page, left)
 }
 
-/// A place for each size, and the size of the smallest image found for all of them.
-pub fn pack(sizes: &[(u32, u32)]) -> Result<(Vec<Rect>, u32, u32)> {
+/// A place for each size: in the smallest image found for all of them, or in several when one is
+/// not enough.
+pub fn pack(sizes: &[(u32, u32)]) -> Vec<Page> {
     let mut order: Vec<usize> = (0..sizes.len()).collect();
     order.sort_by_key(|&i| {
         (
@@ -114,13 +124,27 @@ pub fn pack(sizes: &[(u32, u32)]) -> Result<(Vec<Rect>, u32, u32)> {
             i,
         )
     });
-    (3..=MAX_LIGHTMAP_SIDE.ilog2())
-        .map(|p| 1 << p)
-        .filter_map(|width| shelves(sizes, &order, width).map(|(rects, h)| (rects, width, h)))
-        .min_by_key(|(_, w, h)| (w * h, w.abs_diff(*h)))
-        .with_context(|| {
-            format!("the targets do not fit into one map of {MAX_LIGHTMAP_SIDE} x {MAX_LIGHTMAP_SIDE} texels: lower texels_per_meter")
-        })
+    let smallest = |order: &[usize]| {
+        (3..=MAX_LIGHTMAP_SIDE.ilog2())
+            .map(|p| shelves(sizes, order, 1 << p))
+            .filter(|(_, left)| left.is_empty())
+            .map(|(page, _)| page)
+            .min_by_key(|p| (p.width * p.height, p.width.abs_diff(p.height)))
+    };
+    let mut pages = vec![];
+    while !order.is_empty() {
+        let (page, left) = match smallest(&order) {
+            Some(page) => (page, vec![]),
+            None => {
+                let (full, left) = shelves(sizes, &order, MAX_LIGHTMAP_SIDE);
+                let own: Vec<usize> = full.items.iter().map(|(i, _)| *i).collect();
+                (smallest(&own).unwrap_or(full), left)
+            }
+        };
+        pages.push(page);
+        order = left;
+    }
+    pages
 }
 
 #[cfg(test)]
@@ -133,6 +157,7 @@ mod tests {
         let t = |x: f32, z: f32| Vec2::new(x, z) * uv;
         Target {
             id: "quad".into(),
+            shared: vec![],
             corners: vec![[p(0.0, 0.0), p(0.0, 1.0), p(1.0, 1.0)]],
             normals: vec![[Vec3::Y; 3]],
             uv: vec![[t(0.0, 0.0), t(0.0, 1.0), t(1.0, 1.0)]],
@@ -154,12 +179,16 @@ mod tests {
     #[test]
     fn meshes_do_not_touch_in_the_image() {
         let sizes: Vec<_> = (0..60).map(|i| (3 + i * 7 % 50, 2 + i * 13 % 40)).collect();
-        let (rects, width, height) = pack(&sizes).unwrap();
-        for (i, a) in rects.iter().enumerate() {
-            assert_eq!((a.width, a.height), sizes[i]);
+        let [page] = &pack(&sizes)[..] else {
+            panic!("they fit into one");
+        };
+        let (width, height) = (page.width, page.height);
+        assert_eq!(page.items.len(), sizes.len());
+        for (k, (i, a)) in page.items.iter().enumerate() {
+            assert_eq!((a.width, a.height), sizes[*i]);
             assert!(a.x >= 1 && a.y >= 1);
             assert!(a.x + a.width < width && a.y + a.height < height);
-            for b in &rects[..i] {
+            for (_, b) in &page.items[..k] {
                 let apart = |a0, a1, b0, b1| a0 >= b1 + 2 || b0 >= a1 + 2;
                 assert!(
                     apart(a.x, a.x + a.width, b.x, b.x + b.width)
@@ -170,8 +199,19 @@ mod tests {
         }
         let used: u32 = sizes.iter().map(|(w, h)| w * h).sum();
         assert!(width * height < used * 2, "{width} x {height} for {used}");
-        assert!(pack(&[(2046, 1500), (2046, 1500)]).is_err());
-        assert!(pack(&[(2046, 2046)]).is_ok());
+        assert_eq!(pack(&[(2046, 2046)]).len(), 1);
+    }
+
+    #[test]
+    fn what_does_not_fit_goes_into_another_image() {
+        let pages = pack(&[(100, 40), (2046, 1500), (2046, 1400), (300, 500)]);
+        let numbers: Vec<Vec<usize>> = (pages.iter())
+            .map(|p| p.items.iter().map(|(i, _)| *i).collect())
+            .collect();
+        assert_eq!(numbers, [vec![1, 3, 0], vec![2]]);
+        assert_eq!((pages[0].width, pages[1].width), (2048, 2048));
+        assert_eq!(pages[1].height, 1402);
+        assert!(pages.iter().all(|p| p.height <= MAX_LIGHTMAP_SIDE));
     }
 
     #[test]
