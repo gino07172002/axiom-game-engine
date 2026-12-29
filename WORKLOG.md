@@ -1,5 +1,21 @@
 # WORKLOG
 
+## 2026-12-30 — Claude (Opus 5.6) — Sun shadows near and far (E-14; branch `sun-cascades`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX** (the user asked to skip it for now); reviewed by myself. Range: `eca61ac..acc38a1`.
+
+**Done:** `render.settings.shadow_distance` (and `scenes[].shadow_distance`, 0 = off there) adds one or two wider, coarser sun shadow maps round the same centre (`sun_levels.rs`). A point uses the finest map that has it, and each map gives way to the next in its outer tenth. All maps of a frame share one depth range, so a mesh is drawn only into the maps that can show its shadow. The maps are layers of one depth array. Without the field there is one map, as before. Probe captures keep one map of their own.
+
+**Verification (debug):** full gate on `acc38a1`: 1905 passed / 0 failed / 9 ignored in 111 programs, doc tests, fmt, clippy, the external fixture and B1-B3 exit 0. 22 mutants, all caught. `scripts/m1-smoke-test.ps1 -SkipM0` passed (`artifacts/m1-20261230-002239-135`). Release pictures: three views without the field are the same pixel for pixel as before; with 13 m and 120 m the legs of a chair keep their shadows and posts have shadows to about 120 m, with no visible seam (looked at); a school yard looked at.
+
+**Measured:** `docs/perf-baseline.zh-TW.md`. School yard with three maps: 102 to 211 shadow draws, CPU p50 5.97 to 6.67 ms, 16 to 48 MiB of maps.
+
+**Not verified:** GPU times (the card is throttled by heat); a moving camera in a live window. `render.mesh` cubes are drawn into every map. `render.set_environment` can change `shadow_extent` but not the distance.
+
+**Learned:** the binding of the sun map is declared twice (`scene_bind_layout` and the camera layout in `mesh_render.rs`), and clippy sees neither. `SunMap::new` is now the only place that makes one, also in tests.
+
+**Next:** E-23 (static trimesh / convex colliders), then E-35 (lightmap bake tool), E-04, E-15.
+
 ## 2026-12-29 — Claude (Opus 5.6) and Codex (gpt-6.2-sol) — Faster start (branch `fast-load`, pushed to `main`)
 
 **Who:** Codex wrote the boot sequence (`app/boot.rs`, `loading.rs`, `Renderer::draw_loading`, `UiHost::loading`) and `Store::install_world`; Claude wrote the loaders and reviewed Codex's part. **Claude's part was not reviewed by Codex.**
