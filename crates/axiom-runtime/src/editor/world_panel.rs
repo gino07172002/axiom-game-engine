@@ -940,7 +940,7 @@ impl Editor {
                 self.world_menu(ui, panel, at);
             } else if enabled {
                 let id = action.args.into_iter().next().unwrap_or_default();
-                requests.extend(self.world_panel.request(name, id, &self.world));
+                requests.extend(self.world_panel.request(name, id));
             }
         }
         for request in requests {
@@ -1024,7 +1024,7 @@ impl Editor {
 
 impl WorldPanel {
     /// What a control asks for. `id`: of the row it is in.
-    fn request(&self, name: &str, id: String, world: &World) -> Option<WorldRequest> {
+    fn request(&self, name: &str, id: String) -> Option<WorldRequest> {
         let rows = self.rows.as_ref()?;
         let chosen = |id: &String| (!id.is_empty()).then(|| id.clone());
         let of = |list: &[(Control, &str, &str, &str)]| {
@@ -1032,10 +1032,8 @@ impl WorldPanel {
             hit.map(|(_, value, ..)| (*value).to_owned())
         };
         Some(match name {
-            "apply_id" if self.id != world.id => WorldRequest::SetId(self.id.clone()),
-            "apply_title" if self.title != world.title => {
-                WorldRequest::SetTitle(self.title.clone())
-            }
+            "apply_id" => WorldRequest::SetId(self.id.clone()),
+            "apply_title" => WorldRequest::SetTitle(self.title.clone()),
             "capability_add" => WorldRequest::CapabilityAdd(chosen(&self.capability)?),
             "system_add" => WorldRequest::SystemAdd(chosen(&self.system)?),
             "resource_create" => {
@@ -1058,12 +1056,13 @@ impl WorldPanel {
                     let value = if rows.effect(&effect) { "off" } else { "on" };
                     return Some(WorldRequest::Post(effect, value.into()));
                 }
+                // One with more digits than are shown is not rounded by looking at it.
                 let id = name.strip_prefix("post_")?;
                 let at = SETTINGS.iter().position(|s| s.id == id)?;
-                let digits = SETTINGS[at].decimals;
-                let [now, new] = [authored(&rows.post)[at], self.draft[at]]
-                    .map(|value| format!("{value:.digits$}"));
-                return (now != new).then(|| WorldRequest::Post(id.into(), new));
+                let (now, value) = (authored(&rows.post)[at], self.draft[at]);
+                let new = format!("{value:.*}", SETTINGS[at].decimals);
+                let same = value == now || new.parse() == Ok(now);
+                return (!same).then(|| WorldRequest::Post(id.into(), new));
             }
         })
     }

@@ -420,17 +420,32 @@ fn world_fields_are_typed_and_numbers_follow_the_world() {
     assert!(h.editor.world_panel.title.contains("kept"));
     assert!(h.editor.world_panel.id.contains('z'));
     // Someone else's change shows.
-    let edits = ops::set_post(&h.editor.world, &registry, "exposure", "1.5").unwrap();
-    h.store
-        .execute(Request::Apply {
+    let elsewhere = |h: &mut Harness, value: &str| {
+        let edits = ops::set_post(&h.editor.world, &registry, "exposure", value).unwrap();
+        let request = Request::Apply {
             expected_rev: None,
             edits,
-        })
-        .unwrap();
-    let (rev, world) = h.store.current().unwrap();
-    h.editor.update(rev, world, true);
-    h.frame(vec![]);
-    assert_eq!(h.editor.world_panel.draft[0], 1.5);
+        };
+        h.store.execute(request).unwrap();
+        let (rev, world) = h.store.current().unwrap();
+        h.editor.update(rev, world, true);
+        h.frame(vec![]);
+        assert_eq!(h.editor.world_panel.draft[0], value.parse::<f32>().unwrap());
+    };
+    // One with more digits than are shown stays as it is.
+    elsewhere(&mut h, "1.234");
+    h.click("world:number:exposure");
+    assert!(h.frame(vec![enter()]).is_empty());
+    h.click("world:number:exposure");
+    h.frame(vec![Event::Text("1.23".into())]);
+    let before = h.editor.world.clone();
+    let actions = h.frame(vec![enter()]);
+    let edits = h.commit(actions);
+    assert_eq!(
+        json(&edits),
+        json(&ops::set_post(&before, &registry, "exposure", "1.23").unwrap())
+    );
+    elsewhere(&mut h, "1.5");
     // A drag that is broken off leaves the world's value and writes nothing.
     let from = h.rect("world:post:exposure").left_center() + vec2(12.0, 0.0);
     let press = Event::PointerButton {
