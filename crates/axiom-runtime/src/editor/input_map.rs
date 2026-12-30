@@ -4,16 +4,21 @@
 //! also has gamepad dropdowns (`input pad ..`) and the header the stick deadzone. Keys
 //! bound to more than one action are flagged (the runtime allows it; every action sees the
 //! key). Esc cancels a capture; the editor's shortcuts stand down while one is running.
+use super::bars::hex;
+use super::canvas;
 use super::icons::Icon;
-use super::tuning::mark;
+use super::panel::{Panel, PanelMenu, Spec};
+use super::parts::{self, control, Control, FIELD};
+use super::rows::{Cell, Click, Row, Text, GAP, TOOL};
 use super::{theme, Action, Dock, Editor};
 use axiom_core::ops::{self, InputEdit};
 use axiom_core::InputBindings;
-use egui::{Key, RichText, Ui};
+use axiom_ui::PointerButton;
+use egui::{Key, Ui};
 use serde_json::{json, Value};
 
 /// Which key of an action a capture writes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Slot {
     Button,
     Positive,
@@ -41,8 +46,8 @@ pub(crate) struct InputUi {
     pub capture: Option<Capture>,
     /// Name typed for Add Button / Add Axis.
     pub new_action: String,
-    /// Gamepad deadzone while it is being dragged or typed (written on release).
-    deadzone: Option<f32>,
+    /// The action and side whose gamepad menu is open.
+    pad: Option<(String, Slot)>,
     cache: Option<Model>,
     /// Times the table model was rebuilt (tests: not per frame).
     pub builds: usize,
@@ -52,6 +57,244 @@ struct Model {
     key: (i64, u64),
     bindings: Option<InputBindings>,
     conflicts: Vec<(String, Vec<String>)>,
+    /// The conflicts in a line.
+    clash: String,
+    lines: Vec<Line>,
+}
+
+/// A row of the table.
+enum Line {
+    Heading([&'static str; 5]),
+    Action { name: String, axis: bool },
+}
+
+const HEIGHT: f32 = 24.0;
+/// The action's name, at most and at least.
+const NAME: [f32; 2] = [150.0, 60.0];
+/// The key and gamepad cells, at most and at least.
+const CELL: [f32; 2] = [118.0, 40.0];
+const PAD_MENU: &str = "input_pad";
+
+const CREATE: Control = control!("create");
+const ADD_BUTTON: Control = control!("add_button");
+const ADD_AXIS: Control = control!("add_axis");
+const MOUSE: Control = control!("mouse_left");
+const CANCEL: Control = control!("cancel");
+
+fn spec(_scale: f32) -> Spec {
+    let (text, muted) = (hex(theme::TEXT), hex(theme::MUTED));
+    let mut bar = String::new();
+    for line in [
+        format!("Text \"input.bindings\" h=24 font=12.5 weight=600 color={text}\n"),
+        format!("Text @counts h=24 font=11.5 color={muted}\n"),
+        "Text #conflicts @conflicts h=24 font=11.5 color=@conflicts_ink\n".into(),
+        format!("Input #new_action placeholder=\"new action…\" w=130 {FIELD} disabled=@busy <-> name\n"),
+        ADD_BUTTON.button("\"+ Button\"", "tooltip=\"Then press the key to bind\""),
+        ADD_AXIS.button(
+            "\"+ Axis\"",
+            "tooltip=\"Press the positive key, then the negative key\"",
+        ),
+        format!("Box w=1 h=18 bg={}\n", hex(theme::BORDER)),
+        format!("Text \"Gamepad (XInput) deadzone\" h=24 font=12.5 color={muted}\n"),
+        format!("NumberInput #deadzone w=64 {FIELD} min=0 max=0.9 speed=0.005 precision=2 disabled=@busy <-> deadzone -> deadzone\n"),
+    ] {
+        bar += "      ";
+        bar += &line;
+    }
+    let document = format!(
+        r#"use Studio
+
+Window #root "":
+  Column fill gap=6:
+    Text "This world has no input map." visible=@none h=20 font=12.5 color={muted}
+    Row visible=@none:
+      {create}    WrapRow #bar gap=6 align=center visible=@some:
+{bar}    Text @clash visible=@has_clash pad=0 wrap=true font=11.5 color={warning}
+    WrapRow #capture gap=8 align=center visible=@capturing:
+      Text @prompt h=24 font=12.5 color={accent}
+      {mouse}      {cancel}    Rows #rows fill visible=@some
+"#,
+        create = CREATE.button("\"Create Input Map\"", ""),
+        mouse = MOUSE.button("\"Mouse Left\"", ""),
+        cancel = CANCEL.button("\"Cancel (Esc)\"", ""),
+        warning = hex(theme::WARNING),
+        accent = hex(theme::ACCENT),
+    );
+    Spec {
+        document,
+        widgets: vec![],
+    }
+}
+
+/// How wide the parts of a row are: the name, two keys, two gamepad inputs, the bin.
+#[derive(Clone, Copy)]
+struct Columns {
+    name: f32,
+    cell: f32,
+}
+
+#[derive(PartialEq)]
+enum Part {
+    Name,
+    Cell(usize),
+    Remove,
+}
+
+impl Columns {
+    fn of(width: f32) -> Self {
+        // The edges, the gaps, the bin and the scroll bar.
+        let room = width - 24.0 - GAP * 5.0 - TOOL;
+        let name = (room - CELL[0] * 4.0).clamp(NAME[1], NAME[0]);
+        let cell = ((room - name) / 4.0).clamp(CELL[1], CELL[0]);
+        Self { name, cell }
+    }
+
+    /// Where the cell `at` begins; the bin is after the last one.
+    fn x(&self, at: usize) -> f32 {
+        6.0 + self.name + GAP + at as f32 * (self.cell + GAP)
+    }
+
+    fn part(&self, x: f32) -> Part {
+        let at = (x - self.x(0) + GAP * 0.5) / (self.cell + GAP);
+        if at < 0.0 {
+            Part::Name
+        } else if at < 4.0 {
+            Part::Cell(at as usize)
+        } else if x < self.x(4) + TOOL + GAP * 0.5 {
+            Part::Remove
+        } else {
+            Part::Name
+        }
+    }
+}
+
+/// What the cell `at` of a row is: a key, or a gamepad input (`true`), of which side.
+fn slot_of(axis: bool, at: usize) -> Option<(Slot, bool)> {
+    match (axis, at) {
+        (false, 0 | 2) => Some((Slot::Button, at == 2)),
+        (true, 0 | 2) => Some((Slot::Positive, at == 2)),
+        (true, 1 | 3) => Some((Slot::Negative, at == 3)),
+        _ => None,
+    }
+}
+
+/// The key or the gamepad input an action has there.
+fn bound<'a>(b: &'a InputBindings, action: &str, slot: Slot, pad: bool) -> Option<&'a str> {
+    let (buttons, axes) = if pad {
+        (&b.gamepad.buttons, &b.gamepad.axes)
+    } else {
+        (&b.buttons, &b.axes)
+    };
+    match slot {
+        Slot::Button => buttons.get(action),
+        Slot::Positive => axes.get(action).map(|a| &a.positive),
+        Slot::Negative => axes.get(action).map(|a| &a.negative),
+    }
+    .map(String::as_str)
+}
+
+fn id_of(action: &str, axis: bool) -> u64 {
+    canvas::Key::default().add((action, axis)).finish()
+}
+
+impl Model {
+    fn build(key: (i64, u64), bindings: Option<InputBindings>) -> Self {
+        let conflicts = bindings
+            .as_ref()
+            .map(ops::input_conflicts)
+            .unwrap_or_default();
+        let clash: Vec<String> = conflicts
+            .iter()
+            .map(|(key, users)| format!("{} → {}", short(key), users.join(", ")))
+            .collect();
+        let mut lines = vec![];
+        if let Some(b) = &bindings {
+            let action = |axis| {
+                move |name: &String| Line::Action {
+                    name: name.clone(),
+                    axis,
+                }
+            };
+            lines.push(Line::Heading(["BUTTONS", "key", "", "gamepad", ""]));
+            lines.extend(b.buttons.keys().map(action(false)));
+            lines.push(Line::Heading(["AXES", "+", "−", "gamepad +", "gamepad −"]));
+            lines.extend(b.axes.keys().map(action(true)));
+        }
+        Self {
+            key,
+            bindings,
+            conflicts,
+            clash: clash.join(" · "),
+            lines,
+        }
+    }
+
+    fn write(&self, row: &mut Row, at: usize, c: &Columns, capture: Option<&Capture>, free: bool) {
+        let label = |text: &str, color, size, width| {
+            Cell::Text(Text {
+                text: text.to_owned(),
+                color,
+                size,
+                mono: false,
+                width,
+                cut: false,
+            })
+        };
+        let (name, axis) = match (&self.lines[at], &self.bindings) {
+            (Line::Action { name, axis }, Some(_)) => (name, *axis),
+            (Line::Heading(texts), _) => {
+                for (i, text) in texts.iter().enumerate() {
+                    let width = if i == 0 { c.name } else { c.cell };
+                    row.add(label(text, theme::MUTED, 11.0, width));
+                }
+                return;
+            }
+            _ => return,
+        };
+        let bindings = self.bindings.as_ref().expect("matched above");
+        row.id(id_of(name, axis)).tip(name);
+        row.add(label(name, theme::TEXT, 12.0, c.name));
+        for at in 0..4 {
+            let Some((slot, pad)) = slot_of(axis, at) else {
+                row.add(label("", theme::MUTED, 12.0, c.cell));
+                continue;
+            };
+            let now = bound(bindings, name, slot, pad);
+            let waits = |c: &&Capture| !pad && !c.new && c.action == *name && c.slot == slot;
+            let usual = if free { theme::TEXT } else { theme::MUTED };
+            let clash = |key: &str| !pad && self.conflicts.iter().any(|(k, _)| k == key);
+            let (text, ink, back) = match now {
+                _ if capture.filter(waits).is_some() => {
+                    ("press a key…".into(), theme::ACCENT, theme::ACCENT_SOFT)
+                }
+                Some(key) if clash(key) => {
+                    let back = theme::WARNING.gamma_multiply(0.14);
+                    (short(key).to_owned(), theme::WARNING, back)
+                }
+                Some(key) => (short(key).to_owned(), usual, theme::FIELD),
+                None => ("—".into(), theme::MUTED, theme::FIELD),
+            };
+            row.add(Cell::Field {
+                text,
+                ink,
+                back,
+                width: c.cell,
+            });
+            row.tip(["\nkey ", "\ngamepad "][usize::from(pad)]);
+            row.tip(match slot {
+                Slot::Button => "",
+                Slot::Positive => "+ ",
+                Slot::Negative => "− ",
+            });
+            row.tip(now.unwrap_or("—"));
+        }
+        if free {
+            row.add(Cell::Tool(Icon::Delete, None));
+            row.tip(
+                "\nClick a key, then press the new one (Esc cancels). The bin removes the action",
+            );
+        }
+    }
 }
 
 impl InputUi {
@@ -213,39 +456,8 @@ fn opposite(input: &str) -> &'static str {
         .unwrap_or("PadLStickDown")
 }
 
-/// A gamepad input dropdown; `Some(pick)` when the person chose a different entry
-/// (`Some(None)` = "—", no gamepad input).
-fn pad_choice(
-    ui: &mut Ui,
-    salt: String,
-    current: Option<&str>,
-    enabled: bool,
-) -> Option<Option<String>> {
-    let mut picked = None;
-    ui.add_enabled_ui(enabled, |ui| {
-        egui::ComboBox::from_id_salt(salt)
-            .width(118.0)
-            .selected_text(RichText::new(current.unwrap_or("—")).monospace())
-            .show_ui(ui, |ui| {
-                if ui.selectable_label(current.is_none(), "—").clicked() && current.is_some() {
-                    picked = Some(None);
-                }
-                for name in axiom_core::PAD_INPUTS {
-                    if ui.selectable_label(current == Some(name), name).clicked()
-                        && current != Some(name)
-                    {
-                        picked = Some(Some(name.to_owned()));
-                    }
-                }
-            });
-    });
-    picked
-}
-
 enum Intent {
-    Capture(String, Slot, bool),
     Bind(InputEdit),
-    Pad(String, Slot, Option<String>),
     Cancel,
 }
 
@@ -340,442 +552,372 @@ impl Editor {
 
     /// The Input Map tab body.
     pub(super) fn input_map_tab(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let key = (self.rev, self.world_version);
-        if self
-            .tuning
-            .input
-            .cache
-            .as_ref()
-            .is_none_or(|m| m.key != key)
-        {
-            let bindings = self.bindings();
-            let conflicts = bindings
-                .as_ref()
-                .map(ops::input_conflicts)
-                .unwrap_or_default();
-            self.tuning.input.cache = Some(Model {
-                key,
-                bindings,
-                conflicts,
-            });
-            self.tuning.input.builds += 1;
-        }
-        let model = self.tuning.input.cache.take().expect("built above");
-        let mut intents = vec![];
-        if self.previewing {
+        self.show_panel(ui, "input_map", spec, |e, ui, panel| {
+            e.input_map_frame(ui, panel, actions)
+        });
+    }
+
+    fn input_map_frame(
+        &mut self,
+        ui: &mut Ui,
+        panel: &mut Panel,
+        actions: &mut Vec<Action>,
+    ) -> anyhow::Result<()> {
+        panel.begin(ui)?;
+        let editable = !self.previewing;
+        if !editable {
             // Play pins a revision and owns the keys: no capture survives into it.
             self.tuning.input.capture = None;
         }
-        self.input_map_body(ui, &model, &mut intents, actions);
-        self.tuning.input.cache = Some(model);
-        for intent in intents {
-            match intent {
-                Intent::Capture(action, slot, new) => {
-                    self.tuning.input.capture = Some(Capture {
-                        action,
-                        slot,
-                        positive: None,
-                        new,
-                        modifiers: ui.input(|i| i.modifiers),
-                        drawn: ui.ctx().cumulative_pass_nr(),
-                        fresh: false,
-                    });
-                }
-                Intent::Cancel => self.tuning.input.capture = None,
-                Intent::Bind(edit) => {
-                    self.tuning.input.capture = None;
-                    actions.extend(self.input_edit(&edit));
-                }
-                Intent::Pad(action, slot, pick) => {
-                    actions.extend(self.input_pad_pick(&action, slot, pick));
-                }
+        self.input_refresh();
+        let picked = self.take_pick(PAD_MENU);
+        if let Some((action, slot)) = picked.as_ref().and(self.tuning.input.pad.take()) {
+            let pick = picked.filter(|name| !name.is_empty());
+            let now = self.input_bound(&action, slot, true);
+            if editable && now != pick {
+                actions.extend(self.input_pad_pick(&action, slot, pick));
             }
         }
-    }
-
-    fn input_map_body(
-        &mut self,
-        ui: &mut Ui,
-        model: &Model,
-        intents: &mut Vec<Intent>,
-        actions: &mut Vec<Action>,
-    ) {
-        let icons = self.icons;
-        let editable = !self.previewing;
-        let Some(bindings) = &model.bindings else {
-            ui.label(RichText::new("This world has no input map.").color(theme::MUTED));
-            let create = ui.add_enabled(editable, egui::Button::new("Create Input Map"));
-            mark!(self.rects, "input:create".into(), create.rect);
-            if create.clicked() {
-                match self.run_command("asset.new_input_map") {
+        // The key first: a click that starts a capture is not answered by a key of its frame.
+        let mut intent = self.input_capture_keys(ui);
+        if let Some(typed) = parts::typed(panel, ["name", "name_shown"]) {
+            typed.clone_into(&mut self.tuning.input.new_action);
+        }
+        self.input_clicks(ui, panel, editable, actions);
+        for action in panel.take() {
+            match action.name.as_str() {
+                "create" if editable => match self.run_command("asset.new_input_map") {
                     Ok(more) => actions.extend(more),
                     Err(e) => self.set_error(format!("{e:#}")),
+                },
+                "add_button" | "add_axis" if editable && self.new_action_blocked().is_none() => {
+                    let name = self.tuning.input.new_action.trim().to_owned();
+                    let slot = if action.name == "add_axis" {
+                        Slot::Positive
+                    } else {
+                        Slot::Button
+                    };
+                    self.start_capture(ui, name, slot, true);
                 }
+                "mouse_left" => {
+                    let key = ops::MOUSE_LEFT.to_owned();
+                    intent = intent.or_else(|| self.input_captured(key));
+                }
+                "cancel" => intent = Some(Intent::Cancel),
+                "deadzone" if editable && self.tuning.input.capture.is_none() => {
+                    let value = action.args.first().and_then(|v| v.parse::<f32>().ok());
+                    let now = self.bindings().map(|b| b.gamepad.deadzone);
+                    if let (Some(value), Some(now)) = (value, now) {
+                        if (value - now).abs() > 1e-6 {
+                            actions.extend(self.input_deadzone(value));
+                        }
+                    }
+                }
+                _ => {}
             }
-            return;
-        };
-        // A running capture: the key pressed this frame (the prompt itself is in the row).
+        }
+        match intent {
+            Some(Intent::Bind(edit)) => {
+                let capture = self.tuning.input.capture.take();
+                if capture.is_some_and(|c| c.new) {
+                    self.tuning.input.new_action.clear();
+                }
+                actions.extend(self.input_edit(&edit));
+            }
+            Some(Intent::Cancel) => self.tuning.input.capture = None,
+            None => {}
+        }
+        let blocked = self.new_action_blocked();
+        let st = &self.tuning.input;
+        let m = st.cache.as_ref().expect("refreshed above");
+        let result = panel.end(ui, Some("rows"), |panel| {
+            st.write(m, panel, editable, blocked);
+        });
+        #[cfg(test)]
+        st.mark(m, panel, &mut self.rects);
+        result
+    }
+
+    /// Brings the table up to the world.
+    fn input_refresh(&mut self) {
+        let key = (self.rev, self.world_version);
+        let stale = |m: &Model| m.key != key;
+        if self.tuning.input.cache.as_ref().is_none_or(stale) {
+            self.tuning.input.cache = Some(Model::build(key, self.bindings()));
+            self.tuning.input.builds += 1;
+        }
+    }
+
+    /// What the action `action` has there now.
+    fn input_bound(&self, action: &str, slot: Slot, pad: bool) -> Option<String> {
+        let model = self.tuning.input.cache.as_ref()?;
+        bound(model.bindings.as_ref()?, action, slot, pad).map(str::to_owned)
+    }
+
+    /// Why no action of the name typed can be added, if so.
+    fn new_action_blocked(&self) -> Option<&'static str> {
+        let st = &self.tuning.input;
+        let b = st.cache.as_ref()?.bindings.as_ref()?;
+        let name = st.new_action.trim();
+        if self.previewing {
+            Some("Stop Play first")
+        } else if st.capture.is_some() {
+            Some("Press the key first (Esc cancels)")
+        } else if name.is_empty() {
+            Some("Type its name first")
+        } else if b.buttons.contains_key(name) || b.axes.contains_key(name) {
+            Some("There is an action of that name")
+        } else if axiom_core::valid_id(name).is_err() {
+            Some("That is not a valid name")
+        } else {
+            None
+        }
+    }
+
+    fn start_capture(&mut self, ui: &Ui, action: String, slot: Slot, new: bool) {
+        self.tuning.input.capture = Some(Capture {
+            action,
+            slot,
+            positive: None,
+            new,
+            modifiers: ui.input(|i| i.modifiers),
+            drawn: ui.ctx().cumulative_pass_nr(),
+            fresh: false,
+        });
+    }
+
+    /// The key a running capture got this frame.
+    fn input_capture_keys(&mut self, ui: &Ui) -> Option<Intent> {
         let pass = ui.ctx().cumulative_pass_nr();
         let typing = super::panel::typing(ui.ctx());
-        if let Some(c) = self.tuning.input.capture.as_mut() {
-            // Hidden for a while: keys pressed meanwhile went elsewhere; start listening anew.
-            let fresh = std::mem::take(&mut c.fresh) || c.drawn + 2 < pass;
-            c.drawn = pass;
-            let got = if typing {
-                Some(Err(()))
-            } else if fresh {
-                None
-            } else {
-                captured(ui.ctx(), c.modifiers)
-            };
-            c.modifiers = ui.input(|i| i.modifiers);
-            // An existing action removed by another revision mid-capture: nothing to rebind.
-            let axis = bindings.axes.get(&c.action);
-            let gone = !c.new
-                && if c.slot == Slot::Button {
-                    !bindings.buttons.contains_key(&c.action)
-                } else {
-                    axis.is_none()
-                };
-            match got {
-                Some(Err(())) => intents.push(Intent::Cancel),
-                Some(Ok(_)) if gone => intents.push(Intent::Cancel),
-                Some(Ok(key)) => match c.slot {
-                    Slot::Button => intents.push(Intent::Bind(InputEdit::Button {
-                        action: c.action.clone(),
-                        key,
-                    })),
-                    Slot::Positive if c.new => {
-                        c.positive = Some(key);
-                        c.slot = Slot::Negative;
-                    }
-                    Slot::Positive => {
-                        let negative = axis.map(|a| a.negative.clone()).unwrap_or_default();
-                        intents.push(Intent::Bind(InputEdit::Axis {
-                            action: c.action.clone(),
-                            positive: key,
-                            negative,
-                        }));
-                    }
-                    Slot::Negative => {
-                        let positive = c
-                            .positive
-                            .clone()
-                            .or_else(|| axis.map(|a| a.positive.clone()))
-                            .unwrap_or_default();
-                        intents.push(Intent::Bind(InputEdit::Axis {
-                            action: c.action.clone(),
-                            positive,
-                            negative: key,
-                        }));
-                    }
-                },
-                None => {}
-            }
-        }
-        let capture = self.tuning.input.capture.clone();
-        // Header: counts, conflicts, add.
-        ui.horizontal(|ui| {
-            icons.show(ui, Icon::Input, 16.0, theme::ACCENT);
-            ui.label(RichText::new("input.bindings").strong().color(theme::TEXT));
-            theme::chip(
-                ui,
-                format!(
-                    "{} buttons · {} axes",
-                    bindings.buttons.len(),
-                    bindings.axes.len()
-                ),
-                theme::MUTED,
-            );
-            if model.conflicts.is_empty() {
-                theme::chip(ui, "no conflicts", theme::SUCCESS);
-            } else {
-                let chip = theme::chip(
-                    ui,
-                    format!("{} conflicting key(s)", model.conflicts.len()),
-                    theme::WARNING,
-                );
-                mark!(self.rects, "input:conflicts".into(), chip.rect);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_enabled_ui(editable && capture.is_none(), |ui| {
-                    let name = self.tuning.input.new_action.trim().to_owned();
-                    let known =
-                        bindings.buttons.contains_key(&name) || bindings.axes.contains_key(&name);
-                    let ok = !name.is_empty() && !known && axiom_core::valid_id(&name).is_ok();
-                    let axis = ui
-                        .add_enabled(ok, egui::Button::new("+ Axis"))
-                        .on_hover_text("Press the positive key, then the negative key");
-                    mark!(self.rects, "input:add_axis".into(), axis.rect);
-                    if axis.clicked() {
-                        intents.push(Intent::Capture(name.clone(), Slot::Positive, true));
-                    }
-                    let button = ui
-                        .add_enabled(ok, egui::Button::new("+ Button"))
-                        .on_hover_text("Then press the key to bind");
-                    mark!(self.rects, "input:add_button".into(), button.rect);
-                    if button.clicked() {
-                        intents.push(Intent::Capture(name, Slot::Button, true));
-                    }
-                    let field = ui.add(
-                        egui::TextEdit::singleline(&mut self.tuning.input.new_action)
-                            .id_salt("input_new_action")
-                            .hint_text("new action…")
-                            .desired_width(130.0),
-                    );
-                    mark!(self.rects, "input:new_action".into(), field.rect);
-                });
-            });
-        });
-        if !model.conflicts.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                icons.show(ui, Icon::Warning, 14.0, theme::WARNING);
-                for (key, users) in &model.conflicts {
-                    ui.label(
-                        RichText::new(format!("{} → {}", short(key), users.join(", ")))
-                            .size(11.5)
-                            .color(theme::WARNING),
-                    );
-                }
-            });
-        }
-        if let Some(c) = &capture {
-            if c.new {
-                theme::card().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        icons.show(ui, Icon::Record, 14.0, theme::ACCENT);
-                        let what = match (c.slot, &c.positive) {
-                            (Slot::Button, _) => format!("New button {}: press a key…", c.action),
-                            (Slot::Negative, Some(p)) => {
-                                format!(
-                                    "New axis {}: + {}; press the negative key…",
-                                    c.action,
-                                    short(p)
-                                )
-                            }
-                            _ => format!("New axis {}: press the positive key…", c.action),
-                        };
-                        ui.label(RichText::new(what).color(theme::TEXT));
-                        self.capture_extras(ui, c, intents);
-                    });
-                });
-            }
-        }
-        let pad_editable = editable && capture.is_none();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Gamepad (XInput) deadzone").color(theme::MUTED));
-            let authored = bindings.gamepad.deadzone;
-            let mut value = self.tuning.input.deadzone.unwrap_or(authored);
-            let r = ui.add_enabled(
-                pad_editable,
-                egui::DragValue::new(&mut value)
-                    .range(0.0..=0.9)
-                    .speed(0.005)
-                    .fixed_decimals(2),
-            );
-            mark!(self.rects, "input:deadzone".into(), r.rect);
-            self.tuning.input.deadzone = Some(value);
-            if r.drag_stopped() || r.lost_focus() {
-                self.tuning.input.deadzone = None;
-                if (value - authored).abs() > 1e-6 {
-                    actions.extend(self.input_deadzone(value));
-                }
-            } else if !r.dragged() && !r.has_focus() {
-                self.tuning.input.deadzone = None;
-            }
-            ui.label(
-                RichText::new("pad cells: a second input of each action (— = none)")
-                    .size(11.0)
-                    .color(theme::MUTED),
-            );
-        });
-        ui.add_space(4.0);
-        egui::ScrollArea::vertical()
-            .id_salt("input_map_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let conflicted = |k: &str| model.conflicts.iter().any(|(c, _)| c == k);
-                ui.label(RichText::new("BUTTONS").size(11.0).color(theme::MUTED));
-                for (action, key) in &bindings.buttons {
-                    ui.horizontal(|ui| {
-                        super::tuning::cell_label(
-                            ui,
-                            egui::vec2(150.0, 22.0),
-                            RichText::new(action).monospace().color(theme::TEXT),
-                        );
-                        self.key_cell(
-                            ui,
-                            action,
-                            Slot::Button,
-                            key,
-                            conflicted(key),
-                            capture.as_ref(),
-                            intents,
-                        );
-                        let pad = bindings.gamepad.buttons.get(action).map(String::as_str);
-                        ui.label(RichText::new("pad").color(theme::MUTED));
-                        if let Some(pick) =
-                            pad_choice(ui, format!("input_pad:{action}"), pad, pad_editable)
-                        {
-                            intents.push(Intent::Pad(action.clone(), Slot::Button, pick));
-                        }
-                        self.remove_cell(ui, action, editable && capture.is_none(), intents);
-                    });
-                }
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("AXES  (+ / −)")
-                        .size(11.0)
-                        .color(theme::MUTED),
-                );
-                for (action, axis) in &bindings.axes {
-                    ui.horizontal(|ui| {
-                        super::tuning::cell_label(
-                            ui,
-                            egui::vec2(150.0, 22.0),
-                            RichText::new(action).monospace().color(theme::TEXT),
-                        );
-                        ui.label(RichText::new("+").color(theme::MUTED));
-                        self.key_cell(
-                            ui,
-                            action,
-                            Slot::Positive,
-                            &axis.positive,
-                            conflicted(&axis.positive),
-                            capture.as_ref(),
-                            intents,
-                        );
-                        ui.label(RichText::new("−").color(theme::MUTED));
-                        self.key_cell(
-                            ui,
-                            action,
-                            Slot::Negative,
-                            &axis.negative,
-                            conflicted(&axis.negative),
-                            capture.as_ref(),
-                            intents,
-                        );
-                        let pad = bindings.gamepad.axes.get(action);
-                        ui.label(RichText::new("pad +").color(theme::MUTED));
-                        let positive = pad.map(|a| a.positive.as_str());
-                        if let Some(pick) =
-                            pad_choice(ui, format!("input_pad+:{action}"), positive, pad_editable)
-                        {
-                            intents.push(Intent::Pad(action.clone(), Slot::Positive, pick));
-                        }
-                        ui.label(RichText::new("−").color(theme::MUTED));
-                        let negative = pad.map(|a| a.negative.as_str());
-                        if let Some(pick) =
-                            pad_choice(ui, format!("input_pad-:{action}"), negative, pad_editable)
-                        {
-                            intents.push(Intent::Pad(action.clone(), Slot::Negative, pick));
-                        }
-                        self.remove_cell(ui, action, editable && capture.is_none(), intents);
-                    });
-                }
-            });
-    }
-
-    /// Mouse Left / Cancel buttons shown while a key is being captured.
-    fn capture_extras(&mut self, ui: &mut Ui, c: &Capture, intents: &mut Vec<Intent>) {
-        let mouse = ui.small_button("Mouse Left");
-        mark!(self.rects, "input:mouse_left".into(), mouse.rect);
-        if mouse.clicked() {
-            let key = ops::MOUSE_LEFT.to_owned();
-            match (c.slot, &c.positive) {
-                (Slot::Button, _) => intents.push(Intent::Bind(InputEdit::Button {
-                    action: c.action.clone(),
-                    key,
-                })),
-                (Slot::Negative, Some(p)) => intents.push(Intent::Bind(InputEdit::Axis {
-                    action: c.action.clone(),
-                    positive: p.clone(),
-                    negative: key,
-                })),
-                // Existing axes and the first key of a new one: same path as a key press.
-                _ => {
-                    if let Some(cap) = self.tuning.input.capture.as_mut() {
-                        if cap.new {
-                            cap.positive = Some(key);
-                            cap.slot = Slot::Negative;
-                        } else {
-                            let b = self.bindings();
-                            if let Some(axis) = b.as_ref().and_then(|b| b.axes.get(&c.action)) {
-                                let (positive, negative) = if c.slot == Slot::Positive {
-                                    (key, axis.negative.clone())
-                                } else {
-                                    (axis.positive.clone(), key)
-                                };
-                                intents.push(Intent::Bind(InputEdit::Axis {
-                                    action: c.action.clone(),
-                                    positive,
-                                    negative,
-                                }));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if ui.small_button("Cancel (Esc)").clicked() {
-            intents.push(Intent::Cancel);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn key_cell(
-        &mut self,
-        ui: &mut Ui,
-        action: &str,
-        slot: Slot,
-        key: &str,
-        conflict: bool,
-        capture: Option<&Capture>,
-        intents: &mut Vec<Intent>,
-    ) {
-        let waiting = capture.is_some_and(|c| !c.new && c.action == action && c.slot == slot);
-        let (text, color) = if waiting {
-            ("press a key…".to_owned(), theme::ACCENT)
-        } else if conflict {
-            (format!("⚠ {}", short(key)), theme::WARNING)
+        let c = self.tuning.input.capture.as_mut()?;
+        // Hidden for a while: keys pressed meanwhile went elsewhere; start listening anew.
+        let fresh = std::mem::take(&mut c.fresh) || c.drawn + 2 < pass;
+        c.drawn = pass;
+        let got = if typing {
+            Some(Err(()))
+        } else if fresh {
+            None
         } else {
-            (short(key).to_owned(), theme::TEXT)
+            captured(ui.ctx(), c.modifiers)
         };
-        let enabled = !self.previewing && (capture.is_none() || waiting);
-        let button = ui
-            .add_enabled(
-                enabled,
-                egui::Button::new(RichText::new(text).monospace().color(color))
-                    .min_size(egui::vec2(96.0, 22.0))
-                    .selected(waiting),
-            )
-            .on_hover_text(format!(
-                "{key} · click, then press the new key (Esc cancels)"
-            ));
-        mark!(
-            self.rects,
-            format!("input:key:{action}:{}", format!("{slot:?}").to_lowercase()),
-            button.rect
-        );
-        if waiting {
-            self.capture_extras(ui, capture.expect("waiting implies a capture"), intents);
-        } else if button.clicked() {
-            intents.push(Intent::Capture(action.to_owned(), slot, false));
+        c.modifiers = ui.input(|i| i.modifiers);
+        match got? {
+            Ok(key) => self.input_captured(key),
+            Err(()) => Some(Intent::Cancel),
         }
     }
 
-    fn remove_cell(&mut self, ui: &mut Ui, action: &str, enabled: bool, intents: &mut Vec<Intent>) {
-        let icons = self.icons;
-        let remove = ui
-            .add_enabled_ui(enabled, |ui| {
-                theme::icon_button(ui, icons, Icon::Delete, "Remove this action", false)
-            })
-            .inner;
-        mark!(self.rects, format!("input:remove:{action}"), remove.rect);
-        if remove.clicked() {
-            intents.push(Intent::Bind(InputEdit::Remove {
-                action: action.to_owned(),
-            }));
+    /// `key` is what the running capture waited for.
+    fn input_captured(&mut self, key: String) -> Option<Intent> {
+        let bindings = self.tuning.input.cache.as_ref()?.bindings.as_ref();
+        let c = self.tuning.input.capture.as_mut()?;
+        // An existing action removed by another revision mid-capture: nothing to rebind.
+        let Some(b) = bindings.filter(|b| c.new || bound(b, &c.action, c.slot, false).is_some())
+        else {
+            return Some(Intent::Cancel);
+        };
+        let action = c.action.clone();
+        let axis = b.axes.get(&c.action);
+        Some(Intent::Bind(match c.slot {
+            Slot::Button => InputEdit::Button { action, key },
+            Slot::Positive if c.new => {
+                c.positive = Some(key);
+                c.slot = Slot::Negative;
+                return None;
+            }
+            Slot::Positive => InputEdit::Axis {
+                action,
+                positive: key,
+                negative: axis.map(|a| a.negative.clone()).unwrap_or_default(),
+            },
+            Slot::Negative => InputEdit::Axis {
+                action,
+                positive: (c.positive.clone())
+                    .or_else(|| axis.map(|a| a.positive.clone()))
+                    .unwrap_or_default(),
+                negative: key,
+            },
+        }))
+    }
+
+    /// The clicks on the table: a key, a gamepad input, the bin.
+    fn input_clicks(
+        &mut self,
+        ui: &Ui,
+        panel: &mut Panel,
+        editable: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        let size = panel.size("rows");
+        let mut rows = panel.rows();
+        if !panel.holds() {
+            // Also when the panel was hidden with a button down.
+            rows.release();
+        }
+        let clicks: Vec<Click> = rows.clicks().collect();
+        drop(rows);
+        let c = Columns::of(size.x);
+        for click in clicks {
+            let st = &self.tuning.input;
+            let lines = st.cache.as_ref().map_or(&[][..], |m| &m.lines);
+            let row = lines.iter().position(|line| {
+                matches!(line, Line::Action { name, axis } if id_of(name, *axis) == click.id)
+            });
+            let usable = editable && st.capture.is_none() && click.button == PointerButton::Left;
+            let (Some(row), Some(part), true) = (row, click.part(|x, _| c.part(x)), usable) else {
+                continue;
+            };
+            let Line::Action { name, axis } = &lines[row] else {
+                continue;
+            };
+            let (action, axis) = (name.clone(), *axis);
+            match part {
+                Part::Name => {}
+                Part::Remove => actions.extend(self.input_edit(&InputEdit::Remove { action })),
+                Part::Cell(at) => match slot_of(axis, at) {
+                    Some((slot, false)) => self.start_capture(ui, action, slot, false),
+                    Some((slot, true)) => {
+                        let all = axiom_ui::Rect::new(0.0, 0.0, size.x, size.y);
+                        let place = panel.rows().place(all, row);
+                        let (Some(place), Some(list)) = (place, panel.rect("rows")) else {
+                            continue;
+                        };
+                        let at = list.min + egui::vec2(c.x(at), place.bottom() + 2.0);
+                        self.open_pad_menu(ui, at, action, slot);
+                    }
+                    None => {}
+                },
+            }
+        }
+    }
+
+    fn open_pad_menu(&mut self, ui: &Ui, at: egui::Pos2, action: String, slot: Slot) {
+        let choice = |name: &str| (name.to_owned(), name.to_owned());
+        let none = [("— (none)".to_owned(), String::new())];
+        let choices: Vec<_> = (none.into_iter())
+            .chain(axiom_core::PAD_INPUTS.map(choice))
+            .collect();
+        self.tuning.input.pad = Some((action.clone(), slot));
+        self.panel_menu = Some(PanelMenu {
+            panel: "input_map",
+            id: PAD_MENU,
+            at,
+            items: Box::new(move |e| {
+                let now = e.input_bound(&action, slot, true).unwrap_or_default();
+                parts::choices(PAD_MENU, &choices, |value| value == now)
+            }),
+        });
+        ui.ctx().request_repaint();
+    }
+}
+
+impl InputUi {
+    fn write(&self, m: &Model, panel: &mut Panel, editable: bool, blocked: Option<&str>) {
+        let capture = self.capture.as_ref();
+        let free = editable && capture.is_none();
+        let size = panel.size("rows");
+        let c = Columns::of(size.x);
+        let mut key = canvas::Key::default();
+        key.add((m.key, free));
+        key.add(capture.map(|c| (&c.action, c.slot, c.new)));
+        key.nums([c.name, c.cell]);
+        let mut rows = panel.rows();
+        rows.height = HEIGHT;
+        let mut shape = canvas::Key::default();
+        shape.nums([c.name, c.cell]);
+        rows.shape = shape.finish();
+        let changed = rows.fill(size.y, m.lines.len(), key.finish(), |at, row| {
+            m.write(row, at, &c, capture, free);
+        });
+        drop(rows);
+        if changed {
+            panel.redraw();
+        }
+        let v = &mut panel.values();
+        v.flag("none", m.bindings.is_none());
+        v.flag("some", m.bindings.is_some());
+        CREATE.blocked(v, (!editable).then_some("Stop Play first"));
+        MOUSE.ready(v, theme::TEXT);
+        CANCEL.ready(v, theme::TEXT);
+        v.flag("capturing", capture.is_some());
+        if let Some(c) = capture {
+            let action = &c.action;
+            match (c.slot, &c.positive) {
+                (Slot::Negative, Some(p)) => v.text(
+                    "prompt",
+                    format_args!("New axis {action}: + {}; press the negative key…", short(p)),
+                ),
+                (Slot::Button, _) if c.new => {
+                    v.text("prompt", format_args!("New button {action}: press a key…"));
+                }
+                _ if c.new => v.text(
+                    "prompt",
+                    format_args!("New axis {action}: press the positive key…"),
+                ),
+                _ => v.text("prompt", format_args!("{action}: press a key…")),
+            }
+        }
+        let Some(b) = &m.bindings else { return };
+        let (buttons, axes) = (b.buttons.len(), b.axes.len());
+        v.text("counts", format_args!("{buttons} buttons · {axes} axes"));
+        let clashes = m.conflicts.len();
+        v.flag("has_clash", clashes > 0);
+        v.text("clash", &m.clash);
+        if clashes > 0 {
+            v.text("conflicts", format_args!("{clashes} conflicting key(s)"));
+            v.ink("conflicts_ink", theme::WARNING);
+        } else {
+            v.text("conflicts", "no conflicts");
+            v.ink("conflicts_ink", theme::SUCCESS);
+        }
+        v.flag("busy", !free);
+        for name in ["name", "name_shown"] {
+            v.text(name, &self.new_action);
+        }
+        ADD_BUTTON.blocked(v, blocked);
+        ADD_AXIS.blocked(v, blocked);
+        v.number("deadzone", f64::from(b.gamepad.deadzone));
+    }
+
+    #[cfg(test)]
+    fn mark(
+        &self,
+        m: &Model,
+        panel: &Panel,
+        rects: &mut std::collections::HashMap<String, egui::Rect>,
+    ) {
+        rects.retain(|key, _| !key.starts_with("input:"));
+        let mut controls = vec!["create"];
+        if m.bindings.is_some() {
+            controls = vec!["new_action", "add_button", "add_axis", "deadzone"];
+            controls.extend((!m.conflicts.is_empty()).then_some("conflicts"));
+        }
+        if self.capture.is_some() {
+            controls.extend(["mouse_left", "cancel"]);
+        }
+        for id in controls {
+            rects.extend(panel.rect(id).map(|r| (format!("input:{id}"), r)));
+        }
+        let c = Columns::of(panel.size("rows").x);
+        for (at, line) in m.lines.iter().enumerate() {
+            let (Line::Action { name, axis }, Some(row)) = (line, panel.row_rect("rows", at))
+            else {
+                continue;
+            };
+            let part = |x: f32, w: f32| {
+                let min = row.min + egui::vec2(x, 0.0);
+                egui::Rect::from_min_size(min, egui::vec2(w, row.height()))
+            };
+            for at in 0..4 {
+                let Some((slot, pad)) = slot_of(*axis, at) else {
+                    continue;
+                };
+                let kind = if pad { "pad" } else { "key" };
+                let slot = format!("{slot:?}").to_lowercase();
+                rects.insert(format!("input:{kind}:{name}:{slot}"), part(c.x(at), c.cell));
+            }
+            rects.insert(format!("input:remove:{name}"), part(c.x(4), TOOL));
         }
     }
 }

@@ -124,16 +124,6 @@ pub(crate) fn card() -> Frame {
 }
 
 /// A square icon button (`selected` = toggled on). The tooltip names the action.
-pub(crate) fn icon_button(
-    ui: &mut Ui,
-    icons: Icons,
-    icon: Icon,
-    tooltip: &str,
-    selected: bool,
-) -> Response {
-    icon_button_sized(ui, icons, icon, tooltip, selected, 24.0)
-}
-
 pub(crate) fn icon_button_sized(
     ui: &mut Ui,
     icons: Icons,
@@ -174,18 +164,6 @@ pub(crate) fn icon_button_sized(
         );
     }
     response.on_hover_text(tooltip)
-}
-
-/// A small pill (tag summary, FPS chip, status values).
-pub(crate) fn chip(ui: &mut Ui, text: impl Into<String>, color: Color32) -> Response {
-    Frame::new()
-        .fill(CONTROL)
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(7, 1))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text.into()).size(11.5).color(color))
-        })
-        .response
 }
 
 /// A text button with a leading icon. `fill` = solid background (e.g. the accent Run button).

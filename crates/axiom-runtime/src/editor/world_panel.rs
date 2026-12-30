@@ -2,14 +2,19 @@
 //! Inspector's tag chips. Every write goes through `axiom_core::ops`, like the ACL verbs
 //! `world`, `capability`, `system`, `resource`, `tag`, `add` and `event declare`. The rows
 //! both draw are rebuilt only when the revision (or the staged world) changes, never per frame.
-use super::{Action, Editor};
+use super::bars::{hex, Values};
+use super::canvas::Key;
+use super::panel::{Panel, Spec};
+use super::parts::{self, control, Control, FIELD};
+use super::{theme, Action, Editor};
+use axiom_core::post;
 use axiom_core::{ops, World};
+use axiom_ui::TypedValue;
 use egui::{RichText, Ui};
 use serde_json::Value;
 
 const MUTED: egui::Color32 = egui::Color32::from_rgb(155, 174, 194);
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(105, 222, 195);
-const WARNING: egui::Color32 = egui::Color32::from_rgb(255, 178, 111);
 
 /// Identity of the world a cache was built from: the revision and the editor's world version
 /// (a staged write shows a new world at the same revision).
@@ -178,18 +183,19 @@ pub(crate) struct WorldPanel {
     pub(super) resource: String,
     /// JSON for the resource being created (prefilled with its default).
     resource_json: String,
-    id: String,
-    title: String,
+    pub(super) id: String,
+    pub(super) title: String,
     /// The world the id/title fields were loaded from (reloaded when it changes).
     meta_key: Option<WorldKey>,
     /// The world id/title last loaded into the fields.
     loaded: (String, String),
-    /// POST slider values while dragging (exposure, threshold, intensity, radius), reloaded
-    /// from the world when it changes.
-    pub(super) post_draft: [f32; 4],
-    /// SSAO slider values while dragging (intensity, radius, bias, power).
-    pub(super) ssao_draft: [f32; 4],
-    post_key: Option<WorldKey>,
+    /// The values of [`SETTINGS`] on screen: the world's, or those of a drag until its write
+    /// arrives.
+    pub(super) draft: [f32; SETTINGS.len()],
+    /// A write of one of them was sent for the world the panel shows.
+    sent: bool,
+    /// The world the draft is about.
+    draft_key: Option<WorldKey>,
     /// Row rebuilds so far (tests: the rows are not rebuilt per frame).
     #[cfg(test)]
     pub builds: usize,
@@ -199,6 +205,300 @@ impl WorldPanel {
     /// Drops the cached rows (e.g. after the registry changed).
     pub fn invalidate(&mut self) {
         self.rows = None;
+    }
+}
+
+/// A number of the `post` settings. Its slider, its field and their value have its ID.
+struct Setting {
+    id: &'static str,
+    label: &'static str,
+    range: (f32, f32),
+    decimals: usize,
+    /// The flag it is shown with.
+    with: &'static str,
+}
+
+const fn setting(
+    id: &'static str,
+    label: &'static str,
+    range: (f32, f32),
+    decimals: usize,
+    with: &'static str,
+) -> Setting {
+    Setting {
+        id,
+        label,
+        range,
+        decimals,
+        with,
+    }
+}
+
+const SETTINGS: [Setting; 8] = [
+    setting("exposure", "Exposure", post::EXPOSURE_RANGE, 2, "hdr"),
+    setting(
+        "threshold",
+        "Bloom threshold",
+        post::THRESHOLD_RANGE,
+        2,
+        "bloom",
+    ),
+    setting(
+        "intensity",
+        "Bloom intensity",
+        post::INTENSITY_RANGE,
+        2,
+        "bloom",
+    ),
+    setting("radius", "Bloom radius", post::RADIUS_RANGE, 2, "bloom"),
+    setting(
+        "ssao_intensity",
+        "SSAO intensity",
+        post::SSAO_INTENSITY_RANGE,
+        2,
+        "ssao",
+    ),
+    setting(
+        "ssao_radius",
+        "SSAO radius",
+        post::SSAO_RADIUS_RANGE,
+        2,
+        "ssao",
+    ),
+    setting("ssao_bias", "SSAO bias", post::SSAO_BIAS_RANGE, 3, "ssao"),
+    setting(
+        "ssao_power",
+        "SSAO power",
+        post::SSAO_POWER_RANGE,
+        2,
+        "ssao",
+    ),
+];
+
+/// The world's values of [`SETTINGS`].
+fn authored(post: &post::PostProcess) -> [f32; SETTINGS.len()] {
+    let hdr = post.hdr.unwrap_or_default();
+    let bloom = hdr.bloom.unwrap_or_default();
+    let ssao = post.ssao.unwrap_or_default();
+    [
+        hdr.exposure,
+        bloom.threshold,
+        bloom.intensity,
+        bloom.radius,
+        ssao.intensity,
+        ssao.radius,
+        ssao.bias,
+        ssao.power,
+    ]
+}
+
+const APPLY_ID: Control = control!("apply_id");
+const APPLY_TITLE: Control = control!("apply_title");
+const CAPABILITY: Control = control!("capability");
+const CAPABILITY_ADD: Control = control!("capability_add");
+const SYSTEM: Control = control!("system");
+const SYSTEM_ADD: Control = control!("system_add");
+const RESOURCE: Control = control!("resource");
+const RESOURCE_CREATE: Control = control!("resource_create");
+/// The sky modes and the anti-aliasing: the control, what it stands for, what it says.
+const SKY: [(Control, &str, &str, &str); 3] = [
+    (
+        control!("sky_gradient"),
+        "gradient",
+        "Gradient",
+        "Zenith / horizon / ground colours; adds the sky light (ambient mode sky) when no ambient is authored",
+    ),
+    (
+        control!("sky_procedural"),
+        "procedural",
+        "Procedural",
+        "Daylight sky following the first directional light; adds the sky light when no ambient is authored",
+    ),
+    (
+        control!("sky_none"),
+        "none",
+        "None",
+        "Legacy background; removes the sky and a sky-mode ambient",
+    ),
+];
+const ANTIALIASING: [(Control, &str, &str, &str); 2] = [
+    (
+        control!("aa_none"),
+        "none",
+        "None",
+        "No anti-aliasing (the legacy output)",
+    ),
+    (
+        control!("aa_fxaa"),
+        "fxaa",
+        "FXAA",
+        "Post-process edge filter on the final colours (not MSAA); can soften fine texture detail",
+    ),
+];
+const EFFECTS: [(Control, &str, &str, &str); 3] = [
+    (
+        control!("post_hdr"),
+        "hdr",
+        "HDR + ACES",
+        "16-bit float scene colour, exposure and ACES (Hill fitted) tone mapping",
+    ),
+    (
+        control!("post_bloom"),
+        "bloom",
+        "Bloom",
+        "Glow around bright (HDR) pixels; turns HDR on",
+    ),
+    (
+        control!("post_ssao"),
+        "ssao",
+        "SSAO",
+        "Screen-space ambient occlusion contact shadows on opaque geometry",
+    ),
+];
+/// The menus of what can be added.
+const MENUS: [&str; 3] = ["world_capability", "world_system", "world_resource"];
+
+fn spec(scale: f32) -> Spec {
+    let (text, muted, accent) = (hex(theme::TEXT), hex(MUTED), hex(ACCENT));
+    let mut doc = String::from(
+        "use Studio\n\nWindow #root \"\":\n  Column fill gap=4:\n    \
+         ScrollView #scroll fill pad=0:\n      Column #all w=@in gap=4 pad=4:\n",
+    );
+    let mut add = |depth: usize, line: &str| {
+        for _ in 0..depth + 4 {
+            doc += "  ";
+        }
+        doc += line.trim_end();
+        doc.push('\n');
+    };
+    let heading = |says: &str| format!("Text {says} h=20 pad=0 font=11 color={muted}");
+    let row = "Row gap=6 align=center:";
+    let line = format!("Box h=1 bg={}", hex(theme::BORDER));
+    let remove = |action: &str| {
+        format!(
+            "Button \"Remove\" h=20 radius=5 font=11 weight=400 bg={back} border={back} \
+             color=@r.ink disabled=@r.off disabled_tooltip=@r.why -> {action}(@r.id)",
+            back = hex(theme::CONTROL)
+        )
+    };
+    let mono = format!("Text @r.text h=20 pad=0 font=11.5 font_family=monospace color={text}");
+    add(0, &heading("\"WORLD\""));
+    for (id, label, apply) in [("id", "ID", APPLY_ID), ("title", "Title", APPLY_TITLE)] {
+        add(0, row);
+        add(
+            1,
+            &format!("Text \"{label}\" w=40 h=24 pad=0 font=12.5 color={text}"),
+        );
+        let action = apply.id;
+        add(
+            1,
+            &format!("Input #{id} w=240 {FIELD} disabled=@off <-> {id} -> {action}"),
+        );
+        add(1, &apply.button("\"Apply\"", ""));
+    }
+    let more = parts::opens(scale);
+    let choose = |c: &Control, value: &str| c.button(value, &format!("w=230 {more}"));
+    for (title, list, what, choice, button) in [
+        (
+            "@capabilities_title",
+            "capabilities",
+            "capability_remove",
+            choose(&CAPABILITY, "@capability_now"),
+            CAPABILITY_ADD.button("\"Add capability\"", ""),
+        ),
+        (
+            "@systems_title",
+            "systems",
+            "system_remove",
+            choose(&SYSTEM, "@system_now"),
+            SYSTEM_ADD.button(
+                "\"Add system\"",
+                "tooltip=\"Also adds its capability and the systems it runs after\"",
+            ),
+        ),
+        (
+            "@resources_title",
+            "resources",
+            "resource_remove",
+            choose(&RESOURCE, "@resource_now"),
+            RESOURCE_CREATE.button(
+                "\"Create resource\"",
+                "tooltip=\"With the JSON below (its default when one exists); adds its capability\"",
+            ),
+        ),
+    ] {
+        add(0, &line);
+        add(0, &heading(title));
+        add(0, &format!("for r in @{list} key=r.id:"));
+        add(1, "Row h=22 gap=6 align=center:");
+        add(2, &remove(what));
+        if list == "resources" {
+            add(2, &format!("Button @r.id h=20 pad=4 font=11.5 weight=400 bg=#00000000 border=#00000000 color={accent} disabled=@off tooltip=\"Open in the Inspector\" -> resource_open(@r.id)"));
+            add(2, &format!("Text @r.text h=20 pad=0 font=11 color={muted}"));
+        } else {
+            add(2, &mono);
+        }
+        add(0, row);
+        add(1, &choice);
+        add(1, &button);
+    }
+    add(0, "TextArea #json visible=@has_json h=110 font=12 font_family=monospace disabled=@off <-> json");
+    let toggles = |list: &[(Control, &str, &str, &str)]| -> Vec<String> {
+        list.iter()
+            .map(|(c, _, label, hint)| {
+                c.toggle(
+                    &format!("\"{label}\""),
+                    &format!("disabled=@off tooltip=\"{hint}\""),
+                )
+            })
+            .collect()
+    };
+    add(0, &line);
+    add(0, &heading("\"SKY · render.environment\""));
+    add(0, row);
+    toggles(&SKY).iter().for_each(|toggle| add(1, toggle));
+    add(
+        0,
+        &heading("\"Tune it in the Inspector: open render.environment above.\""),
+    );
+    add(0, &line);
+    add(0, &heading("\"POST · render.environment\""));
+    add(0, row);
+    add(
+        1,
+        &format!("Text \"Anti-aliasing\" h=24 pad=0 font=12.5 color={text}"),
+    );
+    toggles(&ANTIALIASING)
+        .iter()
+        .for_each(|toggle| add(1, toggle));
+    add(0, row);
+    toggles(&EFFECTS).iter().for_each(|toggle| add(1, toggle));
+    for s in &SETTINGS {
+        let Setting {
+            id,
+            label,
+            range: (min, max),
+            decimals,
+            with,
+        } = s;
+        let step = 0.1_f32.powi(*decimals as i32);
+        let speed = (max - min) / 300.0;
+        add(0, &format!("Row gap=6 align=center visible=@{with}:"));
+        add(
+            1,
+            &format!("Text \"{label}\" w=110 h=24 pad=0 font=12.5 color={text}"),
+        );
+        add(1, &format!("Slider #{id} w=200 h=24 min={min} max={max} step={step} show_value=false disabled=@off <-> {id} -> post_{id}"));
+        add(1, &format!("NumberInput #{id}_n w=70 {FIELD} min={min} max={max} step={step} speed={speed} precision={decimals} disabled=@off <-> {id} -> post_{id}"));
+    }
+    doc += &format!(
+        "    Text \"Apply or reload the Inspector draft (and stop Play) to change the world.\" visible=@off \
+         pad=0 wrap=true font=11 color={}\n",
+        hex(theme::WARNING)
+    );
+    Spec {
+        document: doc,
+        widgets: vec![],
     }
 }
 
@@ -589,8 +889,87 @@ impl Editor {
     /// Window ▸ World (a dock tab, floating by default). Drawn only while shown; its rows come
     /// from the per-revision cache.
     pub(super) fn world_tab(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        self.show_panel(ui, "world", spec, |e, ui, panel| {
+            e.world_frame(ui, panel, actions)
+        });
+    }
+
+    fn world_frame(
+        &mut self,
+        ui: &mut Ui,
+        panel: &mut Panel,
+        actions: &mut Vec<Action>,
+    ) -> anyhow::Result<()> {
+        panel.begin(ui)?;
+        self.world_refresh();
+        let enabled = !self.dirty() && !self.previewing;
+        let picks = MENUS.map(|menu| self.take_pick(menu));
+        let [capability, system, resource] = picks;
+        let st = &mut self.world_panel;
+        st.capability = capability.unwrap_or_else(|| std::mem::take(&mut st.capability));
+        st.system = system.unwrap_or_else(|| std::mem::take(&mut st.system));
+        if let Some(id) = resource {
+            st.resource_json = ops::default_value(&self.world, &self.registry, &id)
+                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                .unwrap_or_default();
+            st.resource = id;
+        }
+        for (names, field) in [
+            (["id", "id_shown"], &mut st.id),
+            (["title", "title_shown"], &mut st.title),
+            (["json", "json_shown"], &mut st.resource_json),
+        ] {
+            if let Some(typed) = parts::typed(panel, names) {
+                typed.clone_into(field);
+            }
+        }
+        for (value, setting) in st.draft.iter_mut().zip(&SETTINGS) {
+            // Also while it is dragged: the write comes with the release.
+            if let Some(moved) = panel.session().state_f64(setting.id) {
+                *value = moved as f32;
+            }
+        }
+        let mut requests = vec![];
+        for action in panel.take() {
+            let name = action.name.as_str();
+            if let Some(at) = [CAPABILITY.id, SYSTEM.id, RESOURCE.id]
+                .iter()
+                .position(|id| *id == name)
+            {
+                self.world_menu(ui, panel, at);
+            } else if enabled {
+                let id = action.args.into_iter().next().unwrap_or_default();
+                requests.extend(self.world_panel.request(name, id, &self.world));
+            }
+        }
+        for request in requests {
+            let post = matches!(request, WorldRequest::Post(..));
+            let made = self.world_request(request);
+            // One that was refused leaves the world's value.
+            self.world_panel.sent |= post && made.is_some();
+            actions.extend(made);
+        }
+        let st = &mut self.world_panel;
+        if let Some(rows) = st.rows.as_ref().filter(|_| !st.sent && !panel.holds()) {
+            st.draft = authored(&rows.post);
+        }
+        let st = &self.world_panel;
+        let result = panel.end(ui, Some("scroll"), |panel| {
+            let width = panel.size("scroll").x;
+            let v = &mut panel.values();
+            // Beside the scroll bar.
+            v.length("in", (width - 12.0).max(1.0));
+            st.write(v, &self.world, enabled);
+        });
+        #[cfg(test)]
+        mark(st, panel, &mut self.rects);
+        result
+    }
+
+    /// Brings the rows and the fields up to the world.
+    fn world_refresh(&mut self) {
         let key: WorldKey = (self.rev, self.world_version);
-        let mut panel = std::mem::take(&mut self.world_panel);
+        let panel = &mut self.world_panel;
         if panel.rows.as_ref().is_none_or(|r| r.key != key) {
             panel.rows = Some(WorldRows::build(key, &self.world, &self.registry));
             #[cfg(test)]
@@ -610,323 +989,218 @@ impl Editor {
             panel.loaded = (self.world.id.clone(), self.world.title.clone());
             panel.meta_key = Some(key);
         }
-        if panel.post_key != Some(key) {
-            let rows = panel.rows.as_ref().unwrap();
-            let hdr = rows.post.hdr.unwrap_or_default();
-            let bloom = hdr.bloom.unwrap_or_default();
-            let ssao = rows.post.ssao.unwrap_or_default();
-            panel.post_draft = [hdr.exposure, bloom.threshold, bloom.intensity, bloom.radius];
-            panel.ssao_draft = [ssao.intensity, ssao.radius, ssao.bias, ssao.power];
-            panel.post_key = Some(key);
+        if panel.draft_key != Some(key) {
+            (panel.draft_key, panel.sent) = (Some(key), false);
         }
-        let mut requests: Vec<WorldRequest> = vec![];
-        let enabled = !self.dirty() && !self.previewing;
-        let mut chose_resource = None;
-        #[cfg(test)]
-        let mut rects: Vec<(String, egui::Rect)> = vec![];
-        ui.vertical(|ui| {
-                let rows = panel.rows.as_ref().unwrap();
-                ui.spacing_mut().item_spacing.y = 3.0;
-                // Room for the warning line below the list.
-                let height = (ui.available_height() - 24.0).max(80.0);
-                ui.add_enabled_ui(enabled, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("editor_world_scroll")
-                        .auto_shrink([false, true])
-                        .max_height(height)
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("WORLD").small().color(MUTED));
-                            ui.horizontal(|ui| {
-                                ui.add_sized([40.0, 20.0], egui::Label::new("ID"));
-                                ui.add(egui::TextEdit::singleline(&mut panel.id).desired_width(240.0));
-                                if ui
-                                    .add_enabled(panel.id != self.world.id, egui::Button::new("Apply"))
-                                    .clicked()
-                                {
-                                    requests.push(WorldRequest::SetId(panel.id.clone()));
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.add_sized([40.0, 20.0], egui::Label::new("Title"));
-                                ui.add(egui::TextEdit::singleline(&mut panel.title).desired_width(240.0));
-                                if ui
-                                    .add_enabled(panel.title != self.world.title, egui::Button::new("Apply"))
-                                    .clicked()
-                                {
-                                    requests.push(WorldRequest::SetTitle(panel.title.clone()));
-                                }
-                            });
-                            ui.separator();
-                            ui.label(RichText::new(&rows.heading[0]).small().color(MUTED));
-                            for row in &rows.capabilities {
-                                ui.horizontal(|ui| {
-                                    let remove = ui
-                                        .add_enabled(row.locked.is_none(), egui::Button::new("Remove").small())
-                                        .on_disabled_hover_text(row.locked.as_deref().unwrap_or(""));
-                                    if remove.clicked() {
-                                        requests.push(WorldRequest::CapabilityRemove(row.id.clone()));
-                                    }
-                                    ui.label(RichText::new(&row.text).monospace().small());
-                                });
-                            }
-                            ui.horizontal(|ui| {
-                                let _combo = egui::ComboBox::from_id_salt("world_add_capability")
-                                    .selected_text(if panel.capability.is_empty() { "capability…" } else { panel.capability.as_str() })
-                                    .width(180.0)
-                                    .show_ui(ui, |ui| {
-                                        for c in &rows.missing_capabilities {
-                                            let item = ui.selectable_label(panel.capability == *c, c.as_str());
-                                            #[cfg(test)]
-                                            rects.push((format!("world:capability:{c}"), item.rect));
-                                            if item.clicked() {
-                                                panel.capability.clone_from(c);
-                                            }
-                                        }
-                                    });
-                                #[cfg(test)]
-                                rects.push(("world:capability_combo".into(), _combo.response.rect));
-                                let add = ui.add_enabled(!panel.capability.is_empty(), egui::Button::new("Add capability"));
-                                #[cfg(test)]
-                                rects.push(("world:capability_add".into(), add.rect));
-                                if add.clicked() {
-                                    requests.push(WorldRequest::CapabilityAdd(panel.capability.clone()));
-                                }
-                            });
-                            ui.separator();
-                            ui.label(RichText::new(&rows.heading[1]).small().color(MUTED));
-                            for row in &rows.systems {
-                                ui.horizontal(|ui| {
-                                    let remove = ui
-                                        .add_enabled(row.locked.is_none(), egui::Button::new("Remove").small())
-                                        .on_disabled_hover_text(row.locked.as_deref().unwrap_or(""));
-                                    if remove.clicked() {
-                                        requests.push(WorldRequest::SystemRemove(row.id.clone()));
-                                    }
-                                    ui.label(RichText::new(&row.text).monospace().small());
-                                });
-                            }
-                            ui.horizontal(|ui| {
-                                egui::ComboBox::from_id_salt("world_add_system")
-                                    .selected_text(if panel.system.is_empty() { "system…" } else { panel.system.as_str() })
-                                    .width(180.0)
-                                    .show_ui(ui, |ui| {
-                                        for (s, info) in &rows.missing_systems {
-                                            if ui
-                                                .selectable_label(panel.system == *s, s.as_str())
-                                                .on_hover_text(info.as_str())
-                                                .clicked()
-                                            {
-                                                panel.system.clone_from(s);
-                                            }
-                                        }
-                                    });
-                                let add = ui
-                                    .add_enabled(!panel.system.is_empty(), egui::Button::new("Add system"))
-                                    .on_hover_text("Also adds its capability and the systems it runs after");
-                                #[cfg(test)]
-                                rects.push(("world:system_add".into(), add.rect));
-                                if add.clicked() {
-                                    requests.push(WorldRequest::SystemAdd(panel.system.clone()));
-                                }
-                            });
-                            ui.separator();
-                            ui.label(RichText::new(&rows.heading[2]).small().color(MUTED));
-                            for row in &rows.resources {
-                                ui.horizontal(|ui| {
-                                    if ui.small_button("Remove").clicked() {
-                                        requests.push(WorldRequest::ResourceRemove(row.id.clone()));
-                                    }
-                                    if ui
-                                        .link(RichText::new(&row.id).monospace().color(ACCENT))
-                                        .on_hover_text("Open in the Inspector")
-                                        .clicked()
-                                    {
-                                        requests.push(WorldRequest::ResourceOpen(row.id.clone()));
-                                    }
-                                    ui.label(RichText::new(&row.text).small().color(MUTED));
-                                });
-                            }
-                            ui.horizontal(|ui| {
-                                egui::ComboBox::from_id_salt("world_add_resource")
-                                    .selected_text(if panel.resource.is_empty() { "resource…" } else { panel.resource.as_str() })
-                                    .width(180.0)
-                                    .show_ui(ui, |ui| {
-                                        for r in &rows.missing_resources {
-                                            if ui.selectable_label(panel.resource == *r, r.as_str()).clicked() {
-                                                chose_resource = Some(r.clone());
-                                            }
-                                        }
-                                    });
-                                let create = ui
-                                    .add_enabled(!panel.resource.is_empty(), egui::Button::new("Create resource"))
-                                    .on_hover_text("With the JSON below (its default when one exists); adds its capability");
-                                #[cfg(test)]
-                                rects.push(("world:resource_create".into(), create.rect));
-                                if create.clicked() {
-                                    requests.push(WorldRequest::ResourceCreate(
-                                        panel.resource.clone(),
-                                        panel.resource_json.clone(),
-                                    ));
-                                }
-                            });
-                            if !panel.resource.is_empty() {
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut panel.resource_json)
-                                        .code_editor()
-                                        .desired_rows(4)
-                                        .desired_width(f32::INFINITY),
-                                );
-                            }
-                            ui.separator();
-                            ui.label(RichText::new("SKY · render.environment").small().color(MUTED));
-                            ui.horizontal(|ui| {
-                                for (mode, label, hint) in [
-                                    ("gradient", "Gradient", "Zenith / horizon / ground colours; adds the sky light (ambient mode sky) when no ambient is authored"),
-                                    ("procedural", "Procedural", "Daylight sky following the first directional light; adds the sky light when no ambient is authored"),
-                                    ("none", "None", "Legacy background; removes the sky and a sky-mode ambient"),
-                                ] {
-                                    let item = ui
-                                        .selectable_label(rows.sky == mode, label)
-                                        .on_hover_text(hint);
-                                    #[cfg(test)]
-                                    rects.push((format!("world:sky:{mode}"), item.rect));
-                                    if item.clicked() && rows.sky != mode {
-                                        requests.push(WorldRequest::Sky(mode.into()));
-                                    }
-                                }
-                            });
-                            ui.label(
-                                RichText::new("Tune it in the Inspector: open render.environment above.")
-                                    .small()
-                                    .color(MUTED),
-                            );
-                            ui.separator();
-                            ui.label(RichText::new("POST · render.environment").small().color(MUTED));
-                            let post = &rows.post;
-                            ui.horizontal(|ui| {
-                                ui.label("Anti-aliasing");
-                                for (value, label, hint) in [
-                                    ("none", "None", "No anti-aliasing (the legacy output)"),
-                                    ("fxaa", "FXAA", "Post-process edge filter on the final colours (not MSAA); can soften fine texture detail"),
-                                ] {
-                                    let current = if post.fxaa() { "fxaa" } else { "none" };
-                                    let item = ui.selectable_label(current == value, label).on_hover_text(hint);
-                                    #[cfg(test)]
-                                    rects.push((format!("world:post:aa:{value}"), item.rect));
-                                    if item.clicked() && current != value {
-                                        requests.push(WorldRequest::Post("antialiasing".into(), value.into()));
-                                    }
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                let mut hdr = post.hdr.is_some();
-                                let item = ui
-                                    .checkbox(&mut hdr, "HDR + ACES")
-                                    .on_hover_text("16-bit float scene colour, exposure and ACES (Hill fitted) tone mapping");
-                                #[cfg(test)]
-                                rects.push(("world:post:hdr".into(), item.rect));
-                                if item.changed() {
-                                    requests.push(WorldRequest::Post("hdr".into(), if hdr { "on" } else { "off" }.into()));
-                                }
-                                let mut bloom = post.hdr.is_some_and(|h| h.bloom.is_some());
-                                let item = ui
-                                    .checkbox(&mut bloom, "Bloom")
-                                    .on_hover_text("Glow around bright (HDR) pixels; turns HDR on");
-                                #[cfg(test)]
-                                rects.push(("world:post:bloom".into(), item.rect));
-                                if item.changed() {
-                                    requests.push(WorldRequest::Post("bloom".into(), if bloom { "on" } else { "off" }.into()));
-                                }
-                                let mut ssao = post.ssao.is_some();
-                                let item = ui
-                                    .checkbox(&mut ssao, "SSAO")
-                                    .on_hover_text("Screen-space ambient occlusion contact shadows on opaque geometry");
-                                #[cfg(test)]
-                                rects.push(("world:post:ssao".into(), item.rect));
-                                if item.changed() {
-                                    requests.push(WorldRequest::Post("ssao".into(), if ssao { "on" } else { "off" }.into()));
-                                }
-                            });
-                            if let Some(hdr) = post.hdr {
-                                use axiom_core::post::{EXPOSURE_RANGE, INTENSITY_RANGE, RADIUS_RANGE, THRESHOLD_RANGE};
-                                let bloom = hdr.bloom.unwrap_or_default();
-                                let sliders = [
-                                    ("exposure", "Exposure", EXPOSURE_RANGE, hdr.exposure, true),
-                                    ("threshold", "Bloom threshold", THRESHOLD_RANGE, bloom.threshold, hdr.bloom.is_some()),
-                                    ("intensity", "Bloom intensity", INTENSITY_RANGE, bloom.intensity, hdr.bloom.is_some()),
-                                    ("radius", "Bloom radius", RADIUS_RANGE, bloom.radius, hdr.bloom.is_some()),
-                                ];
-                                for (k, (setting, label, (lo, hi), current, shown)) in sliders.into_iter().enumerate() {
-                                    if !shown {
-                                        continue;
-                                    }
-                                    let draft = &mut panel.post_draft[k];
-                                    let item = ui.add(egui::Slider::new(draft, lo..=hi).step_by(0.01).text(label));
-                                    #[cfg(test)]
-                                    rects.push((format!("world:post:{setting}"), item.rect));
-                                    // One write per gesture: on release (drag or click), or a typed /
-                                    // keyboard change while the pointer is not holding the slider.
-                                    let done = item.drag_stopped()
-                                        || item.clicked()
-                                        || (item.changed() && !item.is_pointer_button_down_on());
-                                    if done && *draft != current {
-                                        requests.push(WorldRequest::Post(setting.into(), format!("{:.2}", *draft)));
-                                    }
-                                }
-                            }
-                            if let Some(ssao) = post.ssao {
-                                use axiom_core::post::{
-                                    SSAO_BIAS_RANGE, SSAO_INTENSITY_RANGE, SSAO_POWER_RANGE,
-                                    SSAO_RADIUS_RANGE,
-                                };
-                                let sliders = [
-                                    ("ssao_intensity", "SSAO intensity", SSAO_INTENSITY_RANGE, ssao.intensity, 0.01),
-                                    ("ssao_radius", "SSAO radius", SSAO_RADIUS_RANGE, ssao.radius, 0.01),
-                                    ("ssao_bias", "SSAO bias", SSAO_BIAS_RANGE, ssao.bias, 0.001),
-                                    ("ssao_power", "SSAO power", SSAO_POWER_RANGE, ssao.power, 0.01),
-                                ];
-                                for (k, (setting, label, (lo, hi), current, step)) in sliders.into_iter().enumerate() {
-                                    let draft = &mut panel.ssao_draft[k];
-                                    let item = ui.add(egui::Slider::new(draft, lo..=hi).step_by(step).text(label));
-                                    #[cfg(test)]
-                                    rects.push((format!("world:post:{setting}"), item.rect));
-                                    let done = item.drag_stopped()
-                                        || item.clicked()
-                                        || (item.changed() && !item.is_pointer_button_down_on());
-                                    if done && *draft != current {
-                                        let formatted = if step < 0.01 {
-                                            format!("{:.3}", *draft)
-                                        } else {
-                                            format!("{:.2}", *draft)
-                                        };
-                                        requests.push(WorldRequest::Post(setting.into(), formatted));
-                                    }
-                                }
-                            }
-                        });
-                });
-                if !enabled {
-                    ui.label(
-                        RichText::new("Apply or reload the Inspector draft (and stop Play) to change the world.")
-                            .small()
-                            .color(WARNING),
-                    );
+    }
+
+    /// The menu of what can be added, under its control.
+    fn world_menu(&mut self, ui: &Ui, panel: &Panel, at: usize) {
+        let Some(rows) = &self.world_panel.rows else {
+            return;
+        };
+        let same = |id: &String| (id.clone(), id.clone());
+        let choices = match at {
+            0 => rows.missing_capabilities.iter().map(same).collect(),
+            1 => (rows.missing_systems.iter())
+                .map(|(id, info)| (format!("{id}  ({info})"), id.clone()))
+                .collect(),
+            _ => rows.missing_resources.iter().map(same).collect(),
+        };
+        let under = [CAPABILITY.id, SYSTEM.id, RESOURCE.id][at];
+        self.drop_down(
+            ui,
+            panel,
+            ["world", under, MENUS[at]],
+            choices,
+            move |e, id| {
+                let st = &e.world_panel;
+                [&st.capability, &st.system, &st.resource][at] == id
+            },
+        );
+    }
+}
+
+impl WorldPanel {
+    /// What a control asks for. `id`: of the row it is in.
+    fn request(&self, name: &str, id: String, world: &World) -> Option<WorldRequest> {
+        let rows = self.rows.as_ref()?;
+        let chosen = |id: &String| (!id.is_empty()).then(|| id.clone());
+        let of = |list: &[(Control, &str, &str, &str)]| {
+            let hit = list.iter().find(|(control, ..)| control.id == name);
+            hit.map(|(_, value, ..)| (*value).to_owned())
+        };
+        Some(match name {
+            "apply_id" if self.id != world.id => WorldRequest::SetId(self.id.clone()),
+            "apply_title" if self.title != world.title => {
+                WorldRequest::SetTitle(self.title.clone())
+            }
+            "capability_add" => WorldRequest::CapabilityAdd(chosen(&self.capability)?),
+            "system_add" => WorldRequest::SystemAdd(chosen(&self.system)?),
+            "resource_create" => {
+                WorldRequest::ResourceCreate(chosen(&self.resource)?, self.resource_json.clone())
+            }
+            "capability_remove" => WorldRequest::CapabilityRemove(id),
+            "system_remove" => WorldRequest::SystemRemove(id),
+            "resource_remove" => WorldRequest::ResourceRemove(id),
+            "resource_open" => WorldRequest::ResourceOpen(id),
+            _ => {
+                if let Some(mode) = of(&SKY) {
+                    return (mode != rows.sky).then_some(WorldRequest::Sky(mode));
                 }
+                if let Some(value) = of(&ANTIALIASING) {
+                    let now = if rows.post.fxaa() { "fxaa" } else { "none" };
+                    return (value != now)
+                        .then(|| WorldRequest::Post("antialiasing".into(), value));
+                }
+                if let Some(effect) = of(&EFFECTS) {
+                    let value = if rows.effect(&effect) { "off" } else { "on" };
+                    return Some(WorldRequest::Post(effect, value.into()));
+                }
+                let id = name.strip_prefix("post_")?;
+                let at = SETTINGS.iter().position(|s| s.id == id)?;
+                let digits = SETTINGS[at].decimals;
+                let [now, new] = [authored(&rows.post)[at], self.draft[at]]
+                    .map(|value| format!("{value:.digits$}"));
+                return (now != new).then(|| WorldRequest::Post(id.into(), new));
+            }
+        })
+    }
+
+    fn write(&self, v: &mut Values, world: &World, enabled: bool) {
+        let Some(rows) = &self.rows else { return };
+        let closed = (!enabled).then_some("Apply or reload the Inspector draft (and stop Play)");
+        v.flag("off", !enabled);
+        for (names, value) in [
+            (["id", "id_shown"], &self.id),
+            (["title", "title_shown"], &self.title),
+            (["json", "json_shown"], &self.resource_json),
+        ] {
+            names.into_iter().for_each(|name| v.text(name, value));
+        }
+        let same = |same: bool| same.then_some("The world has this one");
+        APPLY_ID.blocked(v, closed.or(same(self.id == world.id)));
+        APPLY_TITLE.blocked(v, closed.or(same(self.title == world.title)));
+        let titles = ["capabilities_title", "systems_title", "resources_title"];
+        for (name, title) in titles.into_iter().zip(&rows.heading) {
+            v.text(name, title);
+        }
+        for (names, list) in [
+            (["capabilities", "capabilities_key"], &rows.capabilities),
+            (["systems", "systems_key"], &rows.systems),
+            (["resources", "resources_key"], &rows.resources),
+        ] {
+            let mut key = Key::default();
+            key.add((rows.key, enabled));
+            parts::list(v, names, key, || {
+                let item = |row: &Row| {
+                    let why = closed.or(row.locked.as_deref());
+                    let ink = if why.is_some() { MUTED } else { theme::TEXT };
+                    parts::record([
+                        ("id", parts::text(&row.id)),
+                        ("text", parts::text(&row.text)),
+                        ("off", TypedValue::Bool(why.is_some())),
+                        ("why", parts::text(why.unwrap_or_default())),
+                        ("ink", parts::ink(ink)),
+                    ])
+                };
+                list.iter().map(item).collect()
             });
-        if let Some(id) = chose_resource {
-            panel.resource_json = ops::default_value(&self.world, &self.registry, &id)
-                .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                .unwrap_or_default();
-            panel.resource = id;
         }
-        self.world_panel = panel;
-        #[cfg(test)]
-        for (name, rect) in rects {
-            self.rects.insert(name, rect);
+        for (choose, add, name, now, none) in [
+            (
+                CAPABILITY,
+                CAPABILITY_ADD,
+                "capability_now",
+                &self.capability,
+                "capability…",
+            ),
+            (SYSTEM, SYSTEM_ADD, "system_now", &self.system, "system…"),
+            (
+                RESOURCE,
+                RESOURCE_CREATE,
+                "resource_now",
+                &self.resource,
+                "resource…",
+            ),
+        ] {
+            let empty = now.is_empty();
+            v.text(name, if empty { none } else { now });
+            choose.blocked(v, closed);
+            add.blocked(v, closed.or(empty.then_some("Choose one first")));
         }
-        for request in requests {
-            actions.extend(self.world_request(request));
+        v.flag("has_json", !self.resource.is_empty());
+        for (control, mode, ..) in &SKY {
+            control.on(v, *mode == rows.sky);
         }
+        for (control, value, ..) in &ANTIALIASING {
+            control.on(v, (*value == "fxaa") == rows.post.fxaa());
+        }
+        for (control, effect, ..) in &EFFECTS {
+            let on = rows.effect(effect);
+            control.on(v, on);
+            v.flag(effect, on);
+        }
+        for (setting, value) in SETTINGS.iter().zip(self.draft) {
+            v.number(setting.id, f64::from(value));
+        }
+    }
+}
+
+impl WorldRows {
+    /// Whether one of [`EFFECTS`] is on.
+    fn effect(&self, name: &str) -> bool {
+        match name {
+            "hdr" => self.post.hdr.is_some(),
+            "bloom" => self.post.hdr.is_some_and(|h| h.bloom.is_some()),
+            _ => self.post.ssao.is_some(),
+        }
+    }
+}
+
+#[cfg(test)]
+fn mark(st: &WorldPanel, panel: &Panel, rects: &mut std::collections::HashMap<String, egui::Rect>) {
+    rects.retain(|key, _| !key.starts_with("world:"));
+    let seen = panel.rect("scroll");
+    let mut mark = |key: String, id: &str| {
+        // What is scrolled away cannot be clicked.
+        let place = panel.rect(id).zip(seen).map(|(r, seen)| r.intersect(seen));
+        rects.extend(place.filter(|r| r.is_positive()).map(|r| (key, r)));
+    };
+    for id in [
+        "scroll",
+        "id",
+        "apply_id",
+        "title",
+        "apply_title",
+        "capability",
+        "capability_add",
+        "system",
+        "system_add",
+        "resource",
+        "resource_create",
+    ] {
+        mark(format!("world:{id}"), id);
+    }
+    if !st.resource.is_empty() {
+        mark("world:json".into(), "json");
+    }
+    for (control, value, ..) in &SKY {
+        mark(format!("world:sky:{value}"), control.id);
+    }
+    for (control, value, ..) in &ANTIALIASING {
+        mark(format!("world:post:aa:{value}"), control.id);
+    }
+    for (control, value, ..) in &EFFECTS {
+        mark(format!("world:post:{value}"), control.id);
+    }
+    let Some(rows) = &st.rows else { return };
+    for setting in SETTINGS.iter().filter(|s| rows.effect(s.with)) {
+        mark(format!("world:post:{}", setting.id), setting.id);
+        mark(
+            format!("world:number:{}", setting.id),
+            &format!("{}_n", setting.id),
+        );
     }
 }
 

@@ -134,21 +134,3 @@ impl Editor {
         })
     }
 }
-
-/// A left-aligned, truncated label in a fixed-size cell (table columns line up with their
-/// headers; `add_sized` would center the text).
-pub(super) fn cell_label(
-    ui: &mut egui::Ui,
-    size: egui::Vec2,
-    text: egui::RichText,
-) -> egui::Response {
-    ui.allocate_ui_with_layout(
-        size,
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.set_min_size(size);
-            ui.add(egui::Label::new(text).truncate())
-        },
-    )
-    .inner
-}

@@ -265,6 +265,74 @@ fn input_map_captures_keys_flags_conflicts_and_matches_acl() {
     assert_eq!(h.editor.tuning.input.builds, builds);
 }
 
+#[test]
+fn input_map_gamepad_cells_and_deadzone_match_acl() {
+    let start = package("axiom-town");
+    let mut h = Harness::sized(start.clone(), "window.input_map", vec2(1700.0, 2400.0));
+    // A gamepad input from the menu under the cell; the one there already writes nothing.
+    h.click("input:pad:attack:button");
+    let actions = h.pick("PadRB");
+    let pad = h.commit(actions);
+    assert_eq!(pad, acl(&start, "input pad attack PadRB"));
+    h.click("input:pad:attack:button");
+    assert!(h.pick("PadRB").is_empty());
+    h.click("input:pad:attack:button");
+    let actions = h.pick("— (none)");
+    let none = h.commit(actions);
+    assert_eq!(none, acl(&pad, "input pad attack off"));
+    h.click("input:pad:attack:button");
+    assert!(h.pick("— (none)").is_empty());
+    assert!(!h.editor.error, "{}", h.editor.status);
+    // The negative side of an axis.
+    h.click("input:pad:orbit:negative");
+    let actions = h.pick("PadLB");
+    let orbit = h.commit(actions);
+    assert_eq!(
+        orbit.resources["input.bindings"]["gamepad"]["axes"]["orbit"]["negative"],
+        "PadLB"
+    );
+    // The deadzone is written once, with the release of a drag.
+    let from = h.rect("input:deadzone").center();
+    let now = orbit.resources["input.bindings"]["gamepad"]["deadzone"].as_f64();
+    let to = now.unwrap_or(0.24) + 0.1;
+    let actions = h.drag(from, from + vec2(20.0, 0.0), 2);
+    let dragged = h.commit(actions);
+    assert_eq!(dragged, acl(&orbit, &format!("input deadzone {to:.2}")));
+    // Typed: with Enter, or by clicking elsewhere; Escape keeps the old one.
+    h.click("input:deadzone");
+    h.frame(vec![Event::Text("0.5".into())]);
+    let actions = h.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+    let typed = h.commit(actions);
+    assert_eq!(typed, acl(&dragged, "input deadzone 0.5"));
+    h.click("input:deadzone");
+    h.frame(vec![Event::Text("0.6".into())]);
+    let actions = h.click("input:new_action");
+    let left = h.commit(actions);
+    assert_eq!(left, acl(&typed, "input deadzone 0.6"));
+    h.click("input:deadzone");
+    h.frame(vec![Event::Text("0.7".into())]);
+    assert!(h.frame(vec![key(Key::Escape, Modifiers::NONE)]).is_empty());
+    assert!(h.click("input:new_action").is_empty());
+    // Without a name, or with one that is taken, nothing can be added.
+    h.click("input:add_button");
+    assert!(h.editor.tuning.input.capture.is_none());
+    h.click("input:new_action");
+    h.frame(vec![Event::Text("attack".into())]);
+    h.click("input:add_button");
+    assert!(h.editor.tuning.input.capture.is_none());
+    // While a key is awaited the rest of the table is closed.
+    h.click("input:key:attack:button");
+    let before = h.editor.tuning.input.capture.clone().unwrap().action;
+    assert!(h.click("input:remove:orbit").is_empty());
+    h.click("input:key:interact:button");
+    assert_eq!(
+        h.editor.tuning.input.capture.clone().unwrap().action,
+        before
+    );
+    h.click("input:cancel");
+    assert!(h.editor.tuning.input.capture.is_none());
+}
+
 impl Harness {
     /// One frame where only the modifiers change (how egui reports Shift / Ctrl / Alt).
     fn ctx_frame_with_modifiers(&mut self, modifiers: Modifiers) -> Vec<Action> {
@@ -1019,4 +1087,27 @@ fn a_vfx_click_is_for_the_emitter_it_was_aimed_at() {
     assert!(actions.is_empty(), "{} writes", actions.len());
     let actions = h.click("vfx:key_remove");
     h.commit(actions);
+}
+
+/// Writes `input_map*.png` and `world*.png` to `AXIOM_PANEL_PNG`.
+#[test]
+fn the_input_map_and_the_world_tab_are_drawn() {
+    let town = package("axiom-town");
+    let clash = acl(&town, "input button attack KeyE");
+    let bright = acl(&town, "post bloom on\npost ssao on");
+    for (name, world, tab, size) in [
+        ("input_map", &clash, "window.input_map", [1280, 1500]),
+        ("input_map_narrow", &clash, "window.input_map", [900, 1500]),
+        ("world", &bright, "window.world", [1280, 768]),
+        ("world_tall", &bright, "window.world", [1280, 2400]),
+    ] {
+        let mut h = Harness::sized(world.clone(), tab, vec2(size[0] as f32, size[1] as f32));
+        if name == "input_map" {
+            h.editor.input_capture_command(Some("orbit-")).unwrap();
+        }
+        let picture = super::panel::testing::picture(&mut h.editor, &h.runtime, name, size);
+        assert!(!h.editor.error, "{name}: {}", h.editor.status);
+        let Some(pixels) = picture else { return };
+        assert!(pixels.chunks(4).any(|p| p[..3] != pixels[..3]), "{name}");
+    }
 }

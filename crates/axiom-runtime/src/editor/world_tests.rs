@@ -60,6 +60,14 @@ impl Harness {
         actions.extend(self.frame(vec![press(false)]));
         actions
     }
+    /// Picks `label` in the menu a panel opened.
+    fn pick(&mut self, label: &str) -> Vec<Action> {
+        let mut bars = super::bars::drive::Driver::sized(&self.editor, [1280, 760], 1.0);
+        assert!(bars.open_panel_menu(&mut self.editor), "no menu");
+        let mut actions = bars.pick_open(&mut self.editor, label);
+        actions.extend(self.frame(vec![]));
+        actions
+    }
     /// Commits the single write in `actions` and shows the new revision, like the host.
     fn commit(&mut self, actions: Vec<Action>) -> Vec<Edit> {
         let [Action::Write {
@@ -176,12 +184,9 @@ fn world_window_adds_a_capability_and_caches_rows_per_revision() {
         h.editor.world_panel.builds, 1,
         "rows built once, not per frame"
     );
-    // Pick "audio" in the capability combo box (near the top of its scrolled list), then
-    // press Add capability.
-    h.click("world:capability_combo");
-    h.frame(vec![]);
-    h.click("world:capability:audio");
-    h.frame(vec![]);
+    // Pick "audio" in the menu of the capabilities, then press Add capability.
+    h.click("world:capability");
+    h.pick("audio");
     assert_eq!(h.editor.world_panel.capability, "audio");
     let clicked = h.click("world:capability_add");
     let edits = h.commit(clicked);
@@ -286,7 +291,7 @@ fn world_window_post_row_toggles_and_slider_write_through_the_shared_op() {
         .frame(vec![Event::PointerMoved(from), button(from, true)])
         .is_empty());
     assert!(h.frame(vec![Event::PointerMoved(to)]).is_empty());
-    let draft = h.editor.world_panel.post_draft[0];
+    let draft = h.editor.world_panel.draft[0];
     assert!(draft > 1.0, "dragged right: {draft}");
     let actions = h.frame(vec![button(to, false)]);
     let edits = h.commit(actions);
@@ -331,7 +336,7 @@ fn world_window_post_row_toggles_and_slider_write_through_the_shared_op() {
         .frame(vec![Event::PointerMoved(from), button(from, true)])
         .is_empty());
     assert!(h.frame(vec![Event::PointerMoved(to)]).is_empty());
-    let ssao_draft = h.editor.world_panel.ssao_draft[0];
+    let ssao_draft = h.editor.world_panel.draft[4];
     assert!(ssao_draft > 1.0, "dragged right: {ssao_draft}");
     let actions = h.frame(vec![button(to, false)]);
     let edits = h.commit(actions);
@@ -345,4 +350,78 @@ fn world_window_post_row_toggles_and_slider_write_through_the_shared_op() {
         post["ssao"]["intensity"].as_f64().unwrap(),
         ssao_value.parse::<f64>().unwrap()
     );
+}
+
+#[test]
+fn world_fields_are_typed_and_numbers_follow_the_world() {
+    let start = World::empty("blank");
+    let registry = crate::installed_registry().authoring;
+    let mut h = Harness::new(start.clone());
+    h.editor.run_command("window.world").unwrap();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let enter = || Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    h.click("world:id");
+    h.frame(vec![Event::Text("x".into())]);
+    let id = h.editor.world_panel.id.clone();
+    assert!(id.len() == 6 && id.contains('x'), "{id}");
+    let actions = h.frame(vec![enter()]);
+    let edits = h.commit(actions);
+    assert_eq!(json(&edits), json(&ops::set_world_id(&start, &id).unwrap()));
+    h.frame(vec![]);
+    // The same again: nothing to apply.
+    assert!(h.click("world:apply_id").is_empty());
+    // Typed and not applied: it outlives other revisions.
+    h.click("world:title");
+    h.frame(vec![Event::Text("kept".into())]);
+    let clicked = h.click("world:post:hdr");
+    h.commit(clicked);
+    h.frame(vec![]);
+    let before = h.editor.world.clone();
+    h.click("world:number:exposure");
+    h.frame(vec![Event::Text("2.5".into())]);
+    let actions = h.frame(vec![enter()]);
+    // The new value stays until its write arrives.
+    assert!(h.frame(vec![]).is_empty());
+    assert_eq!(h.editor.world_panel.draft[0], 2.5);
+    let edits = h.commit(actions);
+    assert_eq!(
+        json(&edits),
+        json(&ops::set_post(&before, &registry, "exposure", "2.5").unwrap())
+    );
+    h.frame(vec![]);
+    assert_eq!(h.editor.world_panel.draft[0], 2.5);
+    assert!(h.editor.world_panel.title.contains("kept"));
+    // Someone else's change shows.
+    let edits = ops::set_post(&h.editor.world, &registry, "exposure", "1.5").unwrap();
+    h.store
+        .execute(Request::Apply {
+            expected_rev: None,
+            edits,
+        })
+        .unwrap();
+    let (rev, world) = h.store.current().unwrap();
+    h.editor.update(rev, world, true);
+    h.frame(vec![]);
+    assert_eq!(h.editor.world_panel.draft[0], 1.5);
+    // A drag that is broken off leaves the world's value and writes nothing.
+    let from = h.rect("world:post:exposure").left_center() + vec2(12.0, 0.0);
+    let press = Event::PointerButton {
+        pos: from,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    };
+    h.frame(vec![Event::PointerMoved(from), press]);
+    h.frame(vec![Event::PointerMoved(from + vec2(60.0, 0.0))]);
+    assert_ne!(h.editor.world_panel.draft[0], 1.5);
+    assert!(h.frame(vec![Event::PointerGone]).is_empty());
+    assert!(h.frame(vec![]).is_empty());
+    assert_eq!(h.editor.world_panel.draft[0], 1.5);
 }
