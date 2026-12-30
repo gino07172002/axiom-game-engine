@@ -19,6 +19,11 @@ pub struct Texel {
 
 const STEPS: [u8; 4] = [1, 2, 4, 8];
 const MAX_STEP: u8 = STEPS[3];
+/// Share of each of the two neighbors in a pass.
+const TAP: f32 = 0.25;
+/// Standard deviations by which neighbors may differ and still be mixed. Measured on three scenes
+/// at 16, 64 and 256 rays (docs/plans/lightmap-bake/PLAN.md, section 6).
+const NOISE: f32 = 2.0;
 
 #[derive(Clone, Copy, Default)]
 struct Sample {
@@ -67,13 +72,12 @@ pub fn denoise(
     light_links(&samples, &mut reach, width, threads)?;
     extend_reach(&mut reach, width);
 
-    let mut light: Vec<_> = samples.into_iter().map(|sample| sample.light).collect();
-    let mut scratch = vec![Vec3::ZERO; light.len()];
+    let mut scratch = vec![Sample::default(); samples.len()];
     for step in STEPS {
-        filter_axis(&light, &mut scratch, &reach, width, step, false, threads)?;
-        filter_axis(&scratch, &mut light, &reach, width, step, true, threads)?;
+        filter_axis(&samples, &mut scratch, &reach, width, step, false, threads)?;
+        filter_axis(&scratch, &mut samples, &reach, width, step, true, threads)?;
     }
-    Ok(light)
+    Ok(samples.into_iter().map(|sample| sample.light).collect())
 }
 
 fn validate_texels(texels: &[Option<Texel>], width: usize) -> Result<()> {
@@ -271,8 +275,8 @@ fn extend_reach(reach: &mut [Reach], width: usize) {
 }
 
 fn filter_axis(
-    input: &[Vec3],
-    output: &mut [Vec3],
+    input: &[Sample],
+    output: &mut [Sample],
     reach: &[Reach],
     width: usize,
     step: u8,
@@ -284,9 +288,9 @@ fn filter_axis(
         for (x, value) in row.iter_mut().enumerate() {
             let i = y * width + x;
             let center = input[i];
+            *value = center;
             let links = reach[i];
             if !links.noisy.any() {
-                *value = center;
                 continue;
             }
             let (before, after) = if vertical {
@@ -294,15 +298,28 @@ fn filter_axis(
             } else {
                 (links.left, links.right)
             };
+            let taps = [
+                (before >= step).then(|| input[i - offset]),
+                (after >= step).then(|| input[i + offset]),
+            ];
             // Missing taps keep their weight at the center, so noisy pairs exchange equally.
-            let mut change = Vec3::ZERO;
-            if before >= step {
-                change += (input[i - offset] - center) * 0.25;
+            let (mut change, mut kept, mut variance) = (Vec3::ZERO, 1.0, Vec3::ZERO);
+            for tap in taps.into_iter().flatten() {
+                let difference = tap.light - center.light;
+                let noise = tap.variance + center.variance;
+                // More than the noise that is left is light: soft shadows stay.
+                if (difference * difference)
+                    .cmple(noise * (NOISE * NOISE))
+                    .all()
+                {
+                    change += difference * TAP;
+                    kept -= TAP;
+                    variance += tap.variance * (TAP * TAP);
+                }
             }
-            if after >= step {
-                change += (input[i + offset] - center) * 0.25;
-            }
-            *value = Vec3::select(links.noisy, center + change, center);
+            variance += center.variance * (kept * kept);
+            value.light = Vec3::select(links.noisy, center.light + change, center.light);
+            value.variance = Vec3::select(links.noisy, variance, center.variance);
         }
     })
 }

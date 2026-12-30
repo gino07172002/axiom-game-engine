@@ -770,27 +770,40 @@ fn a_bake_can_be_ended() {
 /// Against many more rays: less noise, and the shadows around the feet of things still there.
 #[test]
 fn a_denoised_bake_is_closer_to_the_truth() {
-    let lab = Lab::new(0.3, furnished(2.0, 0.5));
-    let layers = json!([{"map": "light", "environment": true, "lights": ["lamp"]}]);
-    let bake = |samples: u32, denoise: bool, out: &str| {
-        let job = json!({"layers": layers, "samples": samples, "denoise": denoise,
-            "texels_per_meter": 12});
-        lab.try_bake(job, out, 6).unwrap();
-        lab.image_of(out).pixels
-    };
-    let truth = bake(6000, false, "truth");
-    let error = |pixels: Vec<Vec3>| {
-        let sum: f32 = (pixels.iter().zip(&truth))
-            .map(|(a, b)| (*a - *b).length_squared())
-            .sum();
-        (sum / truth.len() as f32).sqrt()
-    };
-    let (raw, smooth) = (
-        error(bake(64, false, "raw")),
-        error(bake(64, true, "smooth")),
-    );
-    println!("{raw} {smooth}");
-    assert!(smooth < raw * 0.7, "{raw} {smooth}");
+    // Dark but for what comes in by a door.
+    let room = vec![
+        floor(),
+        cube("box", [0.7, 0.5, 0.0], [0.5, 1.0, 0.5]),
+        cube("north", [0.0, 1.5, -2.1], [4.4, 3.0, 0.2]),
+        cube("south", [-1.6, 1.5, 2.1], [2.0, 3.0, 0.2]),
+        cube("west", [-2.1, 1.5, 0.0], [0.2, 3.0, 4.4]),
+        cube("east", [2.1, 1.5, 0.0], [0.2, 3.0, 4.4]),
+        cube("top", [0.0, 3.1, 0.0], [4.4, 0.2, 4.4]),
+    ];
+    let sky = json!([{"map": "light", "environment": true}]);
+    let lamp = json!([{"map": "light", "environment": true, "lights": ["lamp"]}]);
+    for (name, entities, layers) in [("open", furnished(2.0, 0.5), lamp), ("room", room, sky)] {
+        let lab = Lab::new(0.3, entities);
+        let bake = |samples: u32, denoise: bool| {
+            let out = format!("{samples}-{denoise}");
+            let job = json!({"layers": layers, "samples": samples, "denoise": denoise,
+                "texels_per_meter": 6});
+            lab.try_bake(job, &out, 6).unwrap();
+            lab.image_of(&out).pixels
+        };
+        let truth = bake(4000, false);
+        let error = |samples: u32, denoise: bool| {
+            let sum: f32 = (bake(samples, denoise).iter().zip(&truth))
+                .map(|(a, b)| (*a - *b).length_squared())
+                .sum();
+            (sum / truth.len() as f32).sqrt()
+        };
+        // Also where little noise is left to take away.
+        for (samples, most) in [(64, 0.7), (256, 0.9)] {
+            let (raw, smooth) = (error(samples, false), error(samples, true));
+            assert!(smooth < raw * most, "{name} {samples}: {raw} {smooth}");
+        }
+    }
 }
 
 #[test]

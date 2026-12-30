@@ -593,17 +593,29 @@ mod tests {
 
     /// All that is known about each corner but TEXCOORD_1, with what the morph targets add.
     fn corners(asset: &Asset) -> Vec<String> {
-        let corner = |&i: &u32| {
+        let corner = |i: u32, mapped: bool| {
             let i = i as usize;
             let mut v = asset.vertices[i].clone();
             v.uv1 = Vec2::ZERO;
             // Made by the engine and written down, they are rounded once more when they are read.
             v.tangent = v.tangent.map(|t| (t * 1.0e4).round() + 0.0);
             v.normal = (v.normal * 1.0e4).round() + Vec3::ZERO;
+            // Without coordinates any tangent will do, and another axis system picks another one.
+            if !mapped {
+                v.tangent = Default::default();
+            }
             let own = asset.morphs.offsets[i] as usize..asset.morphs.offsets[i + 1] as usize;
             format!("{v:?} {:?}", &asset.morphs.deltas[own])
         };
-        asset.indices.iter().map(corner).collect()
+        let triangles = asset.indices.as_chunks::<3>().0.iter();
+        triangles
+            .flat_map(|t| {
+                let mapped = t
+                    .iter()
+                    .any(|&i| asset.vertices[i as usize].uv != Vec2::ZERO);
+                t.map(|i| corner(i, mapped))
+            })
+            .collect()
     }
 
     fn uv1(asset: &Asset) -> Layout {
