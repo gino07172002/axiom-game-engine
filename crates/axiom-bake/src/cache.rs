@@ -151,7 +151,7 @@ impl<'a> Cache<'a> {
         // Under its name only when it is whole.
         let partial = file.with_extension(format!("{}.partial", std::process::id()));
         fs::write(&partial, bytes)
-            .and_then(|()| fs::rename(&partial, &file))
+            .and_then(|()| crate::output::rename(&partial, &file))
             .with_context(|| format!("write {}", file.display()))
     }
 }

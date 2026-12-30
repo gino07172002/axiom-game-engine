@@ -15,6 +15,7 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 /// Largest world a package may have.
@@ -28,11 +29,32 @@ pub struct Output {
     world: Value,
 }
 
+/// Gives a new file or folder its name. Programs that look through new files (virus scanners,
+/// indexers) are in the way on Windows for a moment.
+pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if cfg!(windows) && busy(&e) && !to.is_dir() && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            other => return other,
+        }
+    }
+}
+
+fn busy(e: &std::io::Error) -> bool {
+    // Access denied, and in use by another program.
+    matches!(e.raw_os_error(), Some(5 | 32))
+}
+
 /// The folder as long as it is not finished. Gone when dropped.
 struct Partial(PathBuf);
 impl Drop for Partial {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -291,7 +313,7 @@ impl Output {
             "{} is left from a bake that did not end: delete it",
             partial.display()
         );
-        let partial = Partial(partial);
+        let mut partial = Partial(partial);
         copy(&self.pack, &partial.0)?;
         fs::create_dir_all(partial.0.join("lightmaps"))?;
         let mut maps = vec![];
@@ -313,8 +335,14 @@ impl Output {
         if !plan.models.is_empty() {
             WorldRuntime::new(package.world, 1, registry.clone()).context("the models written")?;
         }
-        fs::rename(&partial.0, &self.out)
-            .with_context(|| format!("finish {}", self.out.display()))?;
+        if let Err(e) = rename(&partial.0, &self.out) {
+            // It took long to make.
+            let whole = std::mem::take(&mut partial.0);
+            return Err(e).with_context(|| {
+                let (whole, out) = (whole.display(), self.out.display());
+                format!("the package is complete in {whole}, but cannot be renamed to {out}")
+            });
+        }
         Ok(maps)
     }
 }
@@ -337,4 +365,38 @@ fn lightmap(plan: &Plan, i: usize) -> Value {
         first["layers"] = json!(rest);
     }
     first
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn a_folder_that_is_looked_through_gets_its_name_a_moment_later() {
+        let root = std::env::temp_dir().join(format!("axiom-bake-rename-{}", std::process::id()));
+        let (from, to) = (root.join("from"), root.join("to"));
+        fs::create_dir_all(&from).unwrap();
+        fs::write(from.join("model"), "it").unwrap();
+        let mut options = fs::OpenOptions::new();
+        // As a scanner does: nobody else may move it.
+        let open = (options.read(true).share_mode(1))
+            .open(from.join("model"))
+            .unwrap();
+        assert!(busy(&fs::rename(&from, &to).unwrap_err()));
+        let scanner = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(open);
+        });
+        rename(&from, &to).unwrap();
+        scanner.join().unwrap();
+        assert_eq!(fs::read(to.join("model")).unwrap(), b"it");
+        // What is not in the way for a moment is told at once.
+        let started = Instant::now();
+        assert!(rename(&from, &to).is_err());
+        fs::create_dir(&from).unwrap();
+        assert!(rename(&from, &to).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

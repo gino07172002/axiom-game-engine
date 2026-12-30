@@ -69,36 +69,80 @@ pub struct Run<'a> {
 struct Work {
     target: usize,
     pixel: usize,
-    triangle: usize,
-    /// Where on the triangle `point` is.
-    weights: [f32; 3],
+    triangle: u32,
     point: Point,
 }
 
 /// Places a texel looks for a lamp from, across and down: the edges of shadows are smooth.
 const VIEWS: usize = 4;
 
+/// The triangle each texel of a rectangle shows, or none of them.
+struct Shown(Vec<u32>);
+
+impl Shown {
+    fn of(work: &[Work], places: &Places) -> Vec<Self> {
+        let mut all: Vec<_> = (places.rects.iter())
+            .map(|(_, r)| Self(vec![u32::MAX; (r.width * r.height) as usize]))
+            .collect();
+        for w in work {
+            let (x, y, rect) = w.place(places);
+            all[w.target].0[(y * rect.width + x) as usize] = w.triangle;
+        }
+        all
+    }
+}
+
 impl Work {
-    /// Places all over the texel, but not outside of its triangle, where a wall may begin.
-    fn views(&self, target: &Target, rect: &Rect) -> [Vec3; VIEWS * VIEWS] {
-        let corners = &target.corners[self.triangle];
-        let [a, b, c] = target.uv[self.triangle].map(|uv| rect.texels(uv));
-        let (e1, e2) = (b - a, c - a);
-        let area = e1.perp_dot(e2);
-        let at = |[a, b, c]: [f32; 3]| corners[0] * a + corners[1] * b + corners[2] * c;
-        let middle = at(self.weights);
+    /// Column and row in the rectangle of its target.
+    fn place<'a>(&self, places: &'a Places) -> (u32, u32, &'a Rect) {
+        let (page, rect) = &places.rects[self.target];
+        let (pixel, width) = (self.pixel as u32, places.pages[*page].0);
+        (pixel % width - rect.x, pixel / width - rect.y, rect)
+    }
+
+    /// Places all over the texel. Where it reaches over the edge of the surface, those on the edge:
+    /// a wall may begin there.
+    fn views(&self, target: &Target, places: &Places, shown: &Shown) -> [Vec3; VIEWS * VIEWS] {
+        let (x, y, rect) = self.place(places);
+        let mut near = [self.triangle; 9];
+        for (i, near) in near.iter_mut().enumerate().skip(1) {
+            // The middle one is its own.
+            let i = if i <= 4 { i as u32 - 1 } else { i as u32 };
+            let (x, y) = (x + i % 3, y + i / 3);
+            if (1..=rect.width).contains(&x) && (1..=rect.height).contains(&y) {
+                *near = shown.0[((y - 1) * rect.width + x - 1) as usize];
+            }
+        }
+        let at = |triangle: u32, weights: [f32; 3]| {
+            let (corners, normals) = (
+                &target.corners[triangle as usize],
+                &target.normals[triangle as usize],
+            );
+            let side = normals[0] + normals[1] + normals[2];
+            Point::new(corners, normals, off_the_edge(corners, weights), side).at
+        };
+        let weights = |triangle: u32, at: Vec2| {
+            let [a, b, c] = target.uv[triangle as usize].map(|uv| rect.texels(uv));
+            let (e1, e2, to) = (b - a, c - a, at - a);
+            let area = e1.perp_dot(e2);
+            let (v, w) = (to.perp_dot(e2) / area, e1.perp_dot(to) / area);
+            [1.0 - v - w, v, w]
+        };
         std::array::from_fn(|i| {
-            let part = |i: usize| (i as f32 + 0.5) / VIEWS as f32 - 0.5;
-            let step = Vec2::new(part(i % VIEWS), part(i / VIEWS));
-            let (v, w) = (step.perp_dot(e2) / area, e1.perp_dot(step) / area);
-            let [a, b, c] = self.weights;
-            let inside = [a - v - w, b + v, c + w].map(|w| w.max(0.0));
+            let part = |i: usize| (i as f32 + 0.5) / VIEWS as f32;
+            let to = Vec2::new(x as f32 + part(i % VIEWS), y as f32 + part(i / VIEWS));
+            for &triangle in near.iter().filter(|t| **t != u32::MAX) {
+                let weights = weights(triangle, to);
+                if weights.iter().all(|w| *w >= -1.0e-4) {
+                    return at(triangle, weights);
+                }
+            }
+            let inside = weights(self.triangle, to).map(|w| w.max(0.0));
             let sum: f32 = inside.iter().sum();
             if !sum.is_finite() || sum <= 0.0 {
                 return self.point.at;
             }
-            let weights = off_the_edge(corners, inside.map(|w| w / sum));
-            self.point.at + (at(weights) - middle)
+            at(self.triangle, inside.map(|w| w / sum))
         })
     }
 }
@@ -159,8 +203,7 @@ fn work(targets: &[Target], places: &Places) -> Result<Vec<Work>> {
             work.push(Work {
                 pixel: ((rect.y + texel.y) * width + rect.x + texel.x) as usize,
                 target: i,
-                triangle: t,
-                weights,
+                triangle: texel.triangle,
                 point: Point::new(corners, normals, weights, side),
             });
         }
@@ -186,6 +229,11 @@ pub fn bake(
         bounces: job.bounces,
     };
     let direct = layers.iter().any(|l| l.direct);
+    let shown = if direct {
+        Shown::of(&work, places)
+    } else {
+        vec![]
+    };
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
     // By texel and layer.
     let blank = vec![None; work.len() * layers.len()];
@@ -204,7 +252,7 @@ pub fn bake(
                     let lit: Vec<_> = (portion.iter().zip(from as u64..))
                         .flat_map(|(w, i)| {
                             let views = if direct {
-                                &w.views(&targets[w.target], &places.rects[w.target].1)[..]
+                                &w.views(&targets[w.target], places, &shown[w.target])[..]
                             } else {
                                 &[]
                             };
