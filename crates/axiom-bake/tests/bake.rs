@@ -460,6 +460,19 @@ fn box_model() -> Value {
 /// side has the light of its direction, found through what is written.
 #[test]
 fn a_model_without_a_second_set_of_coordinates_gets_one() {
+    boxes_get_their_light(&Default::default());
+}
+
+/// The importer turns the triangles of such a file round.
+#[test]
+fn a_model_of_a_mirrored_axis_system_gets_one() {
+    boxes_get_their_light(&axiom_animation::import::ImportOptions {
+        coordinates: axiom_animation::coordinates::Coordinates::preset("unity").ok(),
+        ..Default::default()
+    });
+}
+
+fn boxes_get_their_light(options: &axiom_animation::import::ImportOptions) {
     let turned = Quat::from_rotation_y(0.4);
     let boxes = [
         (Vec3::new(0.0, 5.0, 0.0), Quat::IDENTITY, Vec3::ONE),
@@ -481,7 +494,8 @@ fn a_model_without_a_second_set_of_coordinates_gets_one() {
     }
     let lab = Lab::new(0.0, entities);
     let mut world = Lab::world(&lab.pack());
-    world["resources"]["render.mesh_library"] = json!({"meshes": {"box": {"path": "box.gltf"}}});
+    world["resources"]["render.mesh_library"] = json!({"meshes": {"box":
+        {"path": "box.gltf", "options": options}}});
     lab.write(&world);
     let model = box_model().to_string();
     fs::write(lab.pack().join("box.gltf"), &model).unwrap();
@@ -494,7 +508,7 @@ fn a_model_without_a_second_set_of_coordinates_gets_one() {
         model.as_bytes()
     );
     let out = lab.0.join("out");
-    let asset = axiom_animation::import::load(&out.join("box.gltf"), &Default::default()).unwrap();
+    let asset = axiom_animation::import::load(&out.join("box.gltf"), options).unwrap();
     let image = lab.image();
     let height = image.pixels.len() as u32 / image.width;
     let world = Lab::world(&out);
@@ -653,6 +667,14 @@ fn what_does_not_fit_into_one_map_gets_another() {
     assert_eq!((shown(0), shown(1)), (json!("light"), json!("light-2")));
     // The open floor is on the first.
     assert!((lab.image().floor(&report, 0.0, 0.0).x - 0.4).abs() < 0.01);
+    // The one under the roof is on the second, and dark.
+    let maps = lab.0.join("out/lightmaps");
+    fs::copy(maps.join("light-2.hdr"), maps.join("light.hdr")).unwrap();
+    let second = lab.image();
+    let middle = second.floor(&json!({"targets": [report["targets"][1]]}), 0.0, 0.0);
+    assert!(middle.x < 0.35, "{middle}");
+    // Light that sees past the edge of the roof is there all the same.
+    assert!(second.pixels.iter().any(|p| p.x > 0.0));
 }
 
 /// A sheet above the floor that is all hole keeps nothing away.

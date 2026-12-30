@@ -1064,6 +1064,27 @@ mod tests {
         check_raster(&result, texel);
     }
 
+    /// A gentle fold stays together; the light of a sharp one must not run over it.
+    #[test]
+    fn a_fold_parts_the_charts_when_it_is_sharp() {
+        for (degrees, charts) in [(45.0f32, 1), (52.0, 2)] {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let mut vertices = vec![];
+            for z in [0.0, 1.0] {
+                vertices.extend([
+                    Vec3::new(-1.0, 0.0, z),
+                    Vec3::new(0.0, 0.0, z),
+                    Vec3::new(cos, sin, z),
+                ]);
+            }
+            let faces = [[0, 1, 4, 3], [1, 2, 5, 4]];
+            let triangles: Vec<_> = faces.into_iter().flat_map(face_triangles).collect();
+            let result = unwrap(&vertices, &triangles, 0.1).unwrap();
+            let count = result.chart.iter().max().unwrap() + 1;
+            assert_eq!(count, charts, "{degrees} degrees");
+        }
+    }
+
     #[test]
     fn a_large_grid_is_one_chart() {
         let (width, height) = (85, 60);
