@@ -155,3 +155,4 @@ B 組(`encode_to_view`、`prepare`、`hit_test`、`release_gpu_resources`、共�
 | G-134 | 沒有公開的查詢可以知道選單列(`MenuBar`)現在有沒有打開選單,只能讀元件的內部狀態 | 選單的鍵盤操作(`editor/bars.rs` 的 `open_menu`) | 小(要讀內部狀態) | 讀 `open_menu`、`menu_open` 兩個狀態;建議 `UiSession::open_overlay(surface)` 回傳打開的元件 | 已解決(`89a4aff`:`UiSession::open_overlays`);引擎已改用 |
 | G-135 | `NumberInput` 用過一次之後就不再跟隨綁定的值(宿主設定、拒絕、復原的值都看不到);真實視窗裡拖曳不動(移動事件不帶按鍵);編輯時沒有游標與選取;開始編輯再按 Enter 會把值捨入成顯示的位數 | 搬 Inspector 前讀碼並用測試證實 | 大(擋住 Inspector、`form.rs` 與所有有數字欄的面板) | 不繞過,直接補 | 已解決(`89a4aff`) |
 | G-136 | 元件不知道自己失去鍵盤:數字欄打到一半去點別的地方,打的字就沒了 | 同上 | 大(egui 的數字欄離開時會寫入) | 不繞過,直接補 | 已解決(`89a4aff`:`WidgetPaintProvider::on_focus_lost`) |
+| G-137 | `for` 的項目不能綁定自己的狀態:展開時只代換屬性與動作參數,`<->` 不代換,所以一列一個可編輯欄位做不到 | 規劃 Inspector 時讀碼(`pipeline.rs` 的 `subst_loop_node`),沒有另外重現 | 中(數量不固定的表單) | 用虛擬列 `Rows` 加一個編輯欄位(見 PLAN 的「Inspector 與表單」) | 未解決 |
