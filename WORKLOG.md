@@ -1,5 +1,19 @@
 # WORKLOG
 
+## 2026-12-30 — Claude (Opus 5.6) — The Input Map and World tabs are drawn by Axiom UI (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `d7b074b..28987ee`.
+
+**Done:** the first two tabs with number fields (put off before because of G-75). The numbers of HDR, Bloom and SSAO can be typed as well as dragged.
+
+**Two bugs of the panel layer fixed:** Escape in a number field wrote what was typed (egui takes the keyboard before the panel hears of the key), and `Panel::rect` left out the scrolling of a `ScrollView`, so a menu opened from a scrolled control was in the wrong place. World is the first panel with one around its controls.
+
+**Checked:** 1996 tests, clippy, dependency closure, external plugin, m1 smoke; 14 mutants, all caught; four pictures looked at (two widths of the Input Map, World at its top and scrolled to its end). Not tried by hand in the window.
+
+**Learned:** the test that failed to find a scrolled control was right: I first took it for a wheel turned too little. A picture showed what no test asked: the fixed widths pushed the Apply buttons out of the window. Two guards against writing the same value were not needed, the shared operations and the number field do that.
+
+**Next:** the Inspector and its form (`form.rs`, about 1800 lines, also used by Graphs, Animator, Resource and Material): a plan in steps first.
+
 ## 2026-12-30 — Claude (Opus 5.6) — Occlusion culling measured and put off (E-04); sparse cut-outs checked (E-50); documents only
 
 **Measured, before any code:** packages without what a view cannot see (an offline rasterizer decided) stand for a perfect and free occlusion test. Release without LTO, half resolution, GeForce MX150. Library: 2351 to 610 draws, CPU of the process 12.6 to 7.9 ms a frame, GPU 14.5 to 14.7 ms, the same frame rate. Table and limits: `docs/perf-baseline.zh-TW.md`.

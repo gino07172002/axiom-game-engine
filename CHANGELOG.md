@@ -21,6 +21,7 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 行為:編輯器的選單列與下拉選單可以用鍵盤操作(Tab 到選單列,方向鍵、Home、End 移動,Enter 執行,Esc 關閉);比視窗高的選單可以用滾輪捲動;停用的項目把滑鼠停在上面會說明原因。
 - 行為:編輯器面板的文字欄會顯示輸入法組字中的字,候選字視窗在游標旁。
 - `HudFrame::rect` 給的是元件現在在畫面上的位置(算進捲動)。
+- 行為:編輯器的 Input Map 與 World 分頁改用 Axiom UI。World 的 HDR、Bloom、SSAO 數值除了滑桿,也可以直接打字。
 - 修正:編輯器寫入得比預覽快時,剛存好的 Inspector 編輯不再顯示成未存的草稿。
 - 依賴:`axiom-runtime` 現在會編譯 Axiom UI(含 `cosmic-text`;`desktop` feature 關閉,不含 `rfd`、`arboard`)。
 - **破壞性**:移除 `RuntimeSystem::legacy_hud`、模組 `axiom_runtime::legacy_hud`(`LegacyHud`)與 `UiState::numeric_drafts`。遷移:把 egui 的 HUD 改寫成 `Hud`(固定的部分用 AUL 文件,跟著世界移動的部分用 `Hud::paint`),由 `RuntimeSystem::hud` 回傳,並刪掉對 `egui` 的依賴。官方外掛都已改寫,可當範例。
