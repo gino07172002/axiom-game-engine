@@ -476,7 +476,7 @@ fn boxes_get_their_light(options: &axiom_animation::import::ImportOptions) {
     let turned = Quat::from_rotation_y(0.4);
     let boxes = [
         (Vec3::new(0.0, 5.0, 0.0), Quat::IDENTITY, Vec3::ONE),
-        (Vec3::new(9.0, 5.0, 0.0), turned, Vec3::new(3.0, 0.5, 2.0)),
+        (Vec3::new(9.0, 5.0, 0.0), turned, Vec3::new(3.0, 0.15, 2.0)),
     ];
     let sun_turn = Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::new(-0.3, -0.8, -0.4).normalize());
     let mut sun = lamp(
@@ -492,6 +492,10 @@ fn boxes_get_their_light(options: &axiom_animation::import::ImportOptions) {
             "render.static_mesh": {"mesh": "box"}
         }}));
     }
+    // Near the first box: its light is another one at each place.
+    let bulb = Vec3::new(0.9, 6.0, 0.8);
+    let light = json!({"kind": "point", "range": 5, "intensity": 2});
+    entities.push(lamp("bulb", bulb.to_array(), light));
     let lab = Lab::new(0.0, entities);
     let mut world = Lab::world(&lab.pack());
     world["resources"]["render.mesh_library"] = json!({"meshes": {"box":
@@ -500,8 +504,11 @@ fn boxes_get_their_light(options: &axiom_animation::import::ImportOptions) {
     let model = box_model().to_string();
     fs::write(lab.pack().join("box.gltf"), &model).unwrap();
 
-    let job = json!({"targets": ["box-*"], "layers": direct(), "bounces": 0, "samples": 1});
-    let report = lab.bake(job.clone());
+    let layers = json!([{"map": "light", "lights": ["lamp"], "direct": true},
+        {"map": "near", "lights": ["bulb"], "direct": true}]);
+    let job = json!({"targets": ["box-*"], "layers": layers, "bounces": 0, "samples": 1,
+        "texels_per_meter": 12});
+    let report = lab.bake(job);
     assert_eq!(report["models"], json!(["box.gltf"]));
     assert_eq!(
         fs::read(lab.pack().join("box.gltf")).unwrap(),
@@ -510,11 +517,14 @@ fn boxes_get_their_light(options: &axiom_animation::import::ImportOptions) {
     let out = lab.0.join("out");
     let asset = axiom_animation::import::load(&out.join("box.gltf"), options).unwrap();
     let image = lab.image();
+    let maps = out.join("lightmaps");
+    fs::copy(maps.join("near.hdr"), maps.join("light.hdr")).unwrap();
+    let near_image = lab.image();
     let height = image.pixels.len() as u32 / image.width;
     let world = Lab::world(&out);
     let sun = sun_turn * Vec3::Z;
     let mut lit = 0;
-    for (i, (_, rotation, scale)) in boxes.iter().enumerate() {
+    for (i, (position, rotation, scale)) in boxes.iter().enumerate() {
         let at = &world["entities"][i + 1]["components"]["render.lightmap"]["scale_offset"];
         let at = [0, 1, 2, 3].map(|k| at[k].as_f64().unwrap() as f32);
         for t in asset.indices.as_chunks::<3>().0 {
@@ -532,15 +542,28 @@ fn boxes_get_their_light(options: &axiom_animation::import::ImportOptions) {
                 let uv = (0..3).map(|k| v[k].uv1 * weights[k]).sum::<Vec2>();
                 let x = (uv.x * at[0] + at[2]) * image.width as f32 - 0.5;
                 let y = (uv.y * at[1] + at[3]) * height as f32 - 0.5;
-                let near =
-                    |x: f32, y: f32| image.pixels[(y as u32 * image.width + x as u32) as usize].x;
                 let (left, up) = (x.floor(), y.floor());
                 let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
-                let row = |y: f32| mix(near(left, y), near(left + 1.0, y), x - left);
-                let seen = mix(row(up), row(up + 1.0), y - up);
+                let shown = |image: &Image| {
+                    let near = |x: f32, y: f32| {
+                        image.pixels[(y as u32 * image.width + x as u32) as usize].x
+                    };
+                    let row = |y: f32| mix(near(left, y), near(left + 1.0, y), x - left);
+                    mix(row(up), row(up + 1.0), y - up)
+                };
+                let seen = shown(&image);
                 assert!(
                     (seen - expected).abs() < 0.01,
                     "{i} {normal}: {seen} {expected}"
+                );
+                let place = (0..3).map(|k| v[k].position * weights[k]).sum::<Vec3>();
+                let toward = bulb - (*rotation * (place * *scale) + *position);
+                let fall = (1.0 - toward.length() / 5.0).max(0.0).powi(2);
+                let expected = 2.0 * fall * normal.dot(toward.normalize()).max(0.0);
+                let seen = shown(&near_image);
+                assert!(
+                    (seen - expected).abs() < 0.04,
+                    "bulb {i} {normal} {weights:?}: {seen} {expected}"
                 );
             }
         }
