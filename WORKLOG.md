@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2026-12-30 — Claude (Opus 5.6) and Codex (gpt-6.2-sol) — A lightmap baker of the engine's own, M1 to M4 (E-35; branch `lightmap-bake`, pushed to `main`)
+
+**Done:** `axiom --pack PACK lightmap-bake --job bake.json --out NEW_PACK [--cache DIR]` (crate `axiom-bake`, CLI only; docs `docs/lightmaps.zh-TW.md`, plan `docs/plans/lightmap-bake/PLAN.md`). Lamps, reflected and ambient light; layers with weights; models without TEXCOORD_1 get one in the copy; denoising; a cache per layer. Codex wrote `bvh`, `raster`, `hdr`, `unwrap` and the first `denoise`; Claude the rest.
+
+**Checked:** 1991 tests, clippy, dependency closure, external plugin, m1 smoke; 45 of 46 mutants (the one left, `n_texel`, needs a very thin model). Two rooms baked with the release build and looked at, against the lamp in real time. **NOT REVIEWED BY CODEX**, self-reviewed only.
+
+**Found on the way:** the first denoiser made bakes worse (3.8 % off instead of 2.2 %): its wide passes did not know how much noise the narrow ones had already taken away, and smeared soft shadows. Tests with synthetic noise passed; only the comparison with a bake of thousands of rays showed it.
+
+**Next:** M5: shadow edges of baked lamps are stepped (one sample per texel); a second, outdoor scene; error messages. Known limits: emissive surfaces give no light, no equirectangular sky, entities only from the package's own world.json. A cache folder inside of the package would be copied into the new one: put it elsewhere.
+
 ## 2026-12-30 — Claude (Opus 5.6) — Colliders made of a model (E-23; branch `static-colliders`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX** (the user asked to skip it for now); reviewed by myself. Range: `d6d759a..785a254`.
