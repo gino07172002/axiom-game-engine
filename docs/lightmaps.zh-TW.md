@@ -134,7 +134,7 @@ axiom --db new.sqlite --pack NEW_PACK play
 | `map` | `render.lightmaps` 的 ID,也是檔名 |
 | `environment` | 烘環境光(`ambient` 的顏色、漸層或天空),會被物體擋住 |
 | `lights` | 烘哪些 `render.light`(要是開著的) |
-| `direct` | `false`(預設):只烘這些燈的**反彈光**,燈在遊戲裡照樣即時亮。`true`:連直接光和影子一起烘,並在新套件裡關掉這些燈,否則會亮兩次 |
+| `direct` | `false`(預設):只烘這些燈的**反彈光**,燈在遊戲裡照樣即時亮。`true`:連直接光和影子一起烘,並在新套件裡關掉這些燈,否則會亮兩次。**沒有烘的東西(角色、會動的物件、`render.mesh` 方塊)就再也照不到這盞燈**,沒有別的光時會全黑;有這種東西的地方用 `false` |
 
 - **亮度和引擎一致**:燈的衰減、錐角、範圍、`clip` 用和著色器相同的公式;空曠處的環境光等於沒有光照貼圖時的環境光。但烘焙的燈一律有影子,也不受同畫面 32 盞的限制。
 - **誰會擋光**:開著的 `render.static_mesh`、`render.geometry`、`render.mesh`,除了 `exclude`、有 `physics.body` 或 `animation.player` 的、`cast_shadow: false` 的,以及半透明的材質。會被動作或程式移動的東西要自己列在 `exclude`。離燈不到 `source_radius` 的東西不擋那盞燈。

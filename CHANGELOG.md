@@ -92,6 +92,8 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 效能:世界的模型載入快很多。同一張內嵌貼圖只解碼一次(以前每個模型各解一次),檔案只讀一次,`render.mesh_library` 與 `animation.library` 用最多 4 條執行緒載入。不參照外部檔案的 `.glb` 不再因為同資料夾的其他檔案改變而重新載入。299 個 GLB 的量測見 `docs/perf-baseline.zh-TW.md`。
 - **新增**:`axiom_animation::import::{read_asset, load_bytes, signature}`。`Asset::key` 的算法改了(同一個檔案的值和以前不同);它只在行程內有意義。**破壞性**(只影響用欄位建立的程式):`Texture` 多了私有欄位,用 `Texture::new` 建立。
 - **新增**:命令 `axiom --pack PACK lightmap-bake --job bake.json --out NEW_PACK`,在 CPU 上把燈光、反彈光與環境光烘進光照貼圖(`docs/lightmaps.zh-TW.md` 的「用引擎烘焙」)。crate `axiom-bake` 只有 CLI 用,執行期與玩家程式不含它。
+- **新增**:`lightmap-bake` 預設去掉反彈光的雜訊(`denoise`),`--cache DIR` 只重算有改動的層。
+- **新增**:`axiom_animation::import::gltf::{buffers, generate_normals, generate_tangents}` 公開,給寫 glTF 的工具用。
 - **新增**:`lighting::GpuLocalLight::of` 與 `GpuLocalLight::sample`(點光、聚光、面光在一點的亮度,公式與內建著色器相同,不含影子);`WorldRuntime::render_frame_of_all`(不剔除的 `render_frame`)。
 
 ## 未發行(引擎／玩法解耦 M6)
