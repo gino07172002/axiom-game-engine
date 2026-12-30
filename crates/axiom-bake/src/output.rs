@@ -29,13 +29,14 @@ pub struct Output {
     world: Value,
 }
 
-/// Gives a new file or folder its name. Programs that look through new files (virus scanners,
-/// indexers) are in the way on Windows for a moment.
+/// Gives a new file or folder its name. Windows refuses that while a file in it is open: a
+/// [`WorldRuntime`] goes on to decode the images of its world on a thread of its own after it is
+/// gone, and other programs (virus scanners, indexers) look through new files.
 pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
     let until = Instant::now() + Duration::from_secs(10);
     loop {
         match fs::rename(from, to) {
-            Err(e) if cfg!(windows) && busy(&e) && !to.is_dir() && Instant::now() < until => {
+            Err(e) if cfg!(windows) && busy(&e) && Instant::now() < until => {
                 std::thread::sleep(Duration::from_millis(50));
             }
             other => return other,
@@ -373,23 +374,23 @@ mod tests {
     use std::os::windows::fs::OpenOptionsExt;
 
     #[test]
-    fn a_folder_that_is_looked_through_gets_its_name_a_moment_later() {
+    fn a_folder_with_an_open_file_gets_its_name_when_it_is_closed() {
         let root = std::env::temp_dir().join(format!("axiom-bake-rename-{}", std::process::id()));
         let (from, to) = (root.join("from"), root.join("to"));
         fs::create_dir_all(&from).unwrap();
         fs::write(from.join("model"), "it").unwrap();
         let mut options = fs::OpenOptions::new();
-        // As a scanner does: nobody else may move it.
+        // Nobody else may move it.
         let open = (options.read(true).share_mode(1))
             .open(from.join("model"))
             .unwrap();
         assert!(busy(&fs::rename(&from, &to).unwrap_err()));
-        let scanner = std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             drop(open);
         });
         rename(&from, &to).unwrap();
-        scanner.join().unwrap();
+        reader.join().unwrap();
         assert_eq!(fs::read(to.join("model")).unwrap(), b"it");
         // What is not in the way for a moment is told at once.
         let started = Instant::now();
