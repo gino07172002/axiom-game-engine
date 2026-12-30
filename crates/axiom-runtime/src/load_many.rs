@@ -57,6 +57,7 @@ pub(crate) fn in_order<T: Sync, R: Send + Sync>(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
 
     #[test]
     fn results_are_in_order_and_end_with_the_first_failure() {
@@ -66,16 +67,24 @@ mod tests {
         assert_eq!(all, (0..64).map(|i| i * 2).collect::<Vec<_>>());
         assert!(in_order(&[], || false, |_: &usize| Ok(())).is_empty());
         for _ in 0..20 {
-            // 11 fails at once, 9 later.
+            // 11 fails at once, 9 later. Those after 11 wait for it and then take their time:
+            // the thread of 11 can be stopped before its failure is known to the others.
             let loaded = AtomicUsize::new(0);
+            let failing = AtomicBool::new(false);
             let some = in_order(
                 &items,
                 || false,
                 |i| {
                     loaded.fetch_add(1, Ordering::Relaxed);
-                    if *i == 9 {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    if *i > 11 {
+                        while !failing.load(Ordering::Relaxed) {
+                            std::thread::yield_now();
+                        }
                     }
+                    if *i == 9 || *i > 11 {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    failing.fetch_or(*i == 11, Ordering::Relaxed);
                     anyhow::ensure!(*i != 9 && *i != 11, "{i}");
                     Ok(*i)
                 },
