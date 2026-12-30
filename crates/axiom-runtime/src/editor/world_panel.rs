@@ -381,7 +381,7 @@ fn spec(scale: f32) -> Spec {
             back = hex(theme::CONTROL)
         )
     };
-    let mono = format!("Text @r.text h=20 pad=0 font=11.5 font_family=monospace color={text}");
+    let mono = format!("Text @r.text hit fill truncate=true tooltip=@r.text h=20 pad=0 font=11.5 font_family=monospace color={text}");
     add(0, &heading("\"WORLD\""));
     for (id, label, apply) in [("id", "ID", APPLY_ID), ("title", "Title", APPLY_TITLE)] {
         add(0, row);
@@ -392,12 +392,12 @@ fn spec(scale: f32) -> Spec {
         let action = apply.id;
         add(
             1,
-            &format!("Input #{id} w=240 {FIELD} disabled=@off <-> {id} -> {action}"),
+            &format!("Input #{id} fill {FIELD} disabled=@off <-> {id} -> {action}"),
         );
         add(1, &apply.button("\"Apply\"", ""));
     }
     let more = parts::opens(scale);
-    let choose = |c: &Control, value: &str| c.button(value, &format!("w=230 {more}"));
+    let choose = |c: &Control, value: &str| c.button(value, &format!("fill {more}"));
     for (title, list, what, choice, button) in [
         (
             "@capabilities_title",
@@ -434,7 +434,7 @@ fn spec(scale: f32) -> Spec {
         add(2, &remove(what));
         if list == "resources" {
             add(2, &format!("Button @r.id h=20 pad=4 font=11.5 weight=400 bg=#00000000 border=#00000000 color={accent} disabled=@off tooltip=\"Open in the Inspector\" -> resource_open(@r.id)"));
-            add(2, &format!("Text @r.text h=20 pad=0 font=11 color={muted}"));
+            add(2, &format!("Text @r.text hit fill truncate=true tooltip=@r.text h=20 pad=0 font=11 color={muted}"));
         } else {
             add(2, &mono);
         }
@@ -489,7 +489,7 @@ fn spec(scale: f32) -> Spec {
             1,
             &format!("Text \"{label}\" w=110 h=24 pad=0 font=12.5 color={text}"),
         );
-        add(1, &format!("Slider #{id} w=200 h=24 min={min} max={max} step={step} show_value=false disabled=@off <-> {id} -> post_{id}"));
+        add(1, &format!("Slider #{id} fill h=24 min={min} max={max} step={step} show_value=false disabled=@off <-> {id} -> post_{id}"));
         add(1, &format!("NumberInput #{id}_n w=70 {FIELD} min={min} max={max} step={step} speed={speed} precision={decimals} disabled=@off <-> {id} -> post_{id}"));
     }
     doc += &format!(

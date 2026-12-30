@@ -333,6 +333,13 @@ fn world_window_post_row_toggles_and_slider_write_through_the_shared_op() {
         ]);
         h.frame(vec![]);
     }
+    // Nothing is cut off beside: the window is as narrow as it opens.
+    let edge = h.rect("world:scroll").right() - 12.0;
+    for id in ["apply_id", "system_add", "resource_create", "exposure_n"] {
+        let place = h.editor.panels.rect_of("world", id);
+        assert!(place.right() <= edge, "{id}: {place:?} {edge}");
+        assert!(place.width() > 40.0, "{id}: {place:?}");
+    }
     let before = h.editor.world.clone();
     let rect = h.rect("world:post:ssao_intensity");
     let from = rect.left_center() + vec2(rect.height() * 0.5, 0.0);

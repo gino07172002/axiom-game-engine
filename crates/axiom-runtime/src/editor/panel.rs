@@ -594,9 +594,9 @@ impl Panel {
         self.rows.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The place of a control in the window (egui points).
+    /// The place of a control in the window (egui points), also in something scrolled.
     pub(crate) fn rect(&self, id: &str) -> Option<egui::Rect> {
-        let r = self.session.layout_rect(id)?;
+        let r = self.session.screen_rect(id)?;
         let at = self.place.min + egui::vec2(r.x, r.y);
         (r.w > 0.0 && r.h > 0.0).then(|| egui::Rect::from_min_size(at, egui::vec2(r.w, r.h)))
     }
@@ -738,7 +738,7 @@ impl Panel {
     }
 
     fn is_number(&self, id: &str) -> bool {
-        let place = self.session.layout_rect(id);
+        let place = self.session.screen_rect(id);
         let middle = place.map(|r| (r.x + r.w * 0.5, r.y + r.h * 0.5));
         let hit = middle.and_then(|(x, y)| self.session.hit_test(1, x, y));
         hit.is_some_and(|hit| &*hit.kind == "NumberInput")

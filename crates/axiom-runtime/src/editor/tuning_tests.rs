@@ -1099,11 +1099,22 @@ fn the_input_map_and_the_world_tab_are_drawn() {
         ("input_map", &clash, "window.input_map", [1280, 1500]),
         ("input_map_narrow", &clash, "window.input_map", [896, 1500]),
         ("world", &bright, "window.world", [1280, 768]),
-        ("world_tall", &bright, "window.world", [1280, 2400]),
+        ("world_post", &bright, "window.world", [1280, 768]),
     ] {
         let mut h = Harness::sized(world.clone(), tab, vec2(size[0] as f32, size[1] as f32));
         if name == "input_map" {
             h.editor.input_capture_command(Some("orbit-")).unwrap();
+        }
+        if name == "world_post" {
+            let over = h.editor.panels.rect_of("world", "scroll").center();
+            let wheel = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -9999.0),
+                modifiers: Modifiers::NONE,
+            };
+            h.frame(vec![Event::PointerMoved(over), wheel]);
+            h.frame(vec![]);
+            assert!(h.editor.panels.scrolled("world", "scroll") > 100.0);
         }
         let picture = super::panel::testing::picture(&mut h.editor, &h.runtime, name, size);
         assert!(!h.editor.error, "{name}: {}", h.editor.status);
