@@ -1,12 +1,12 @@
 # WORKLOG
 
-## 2026-12-30 — Claude (Opus 5.6) — The form on Axiom UI, first in the Prefab panel (stage I1; branch `lightmap-bake`)
+## 2026-12-30 — Claude (Opus 5.6) — The form on Axiom UI, first in the Prefab panel (stage I1; branch `lightmap-bake`, pushed to `main`)
 
-**NOT REVIEWED BY CODEX**, self-reviewed only. Range: from `90c16a5`.
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `90c16a5..da90235`.
 
 **Done:** `form_lines.rs` (which lines a value has: groups, Advanced, pages; no interface), `form_view.rs` (every kind of field: typing, dragging, switches, menus, finding an object, colours, JSON), `Rows` reports a press that slides. The Prefab panel is its first user. The other forms are still egui's.
 
-**Checked:** CHECKS. Not tried by hand in the window.
+**Checked:** 2015 tests, clippy, dependency closure, external plugin, m1 smoke; 14 mutants, 13 caught; three pictures looked at. Not tried by hand in the window.
 
 **Learned:** the pictures showed two bugs that the tests did not ask about: the colour picker began at another colour (`Hsva` of egui is of a linear colour, the picker's of the one shown), and it wrote its code over the name of the field. Reading the diff found that an object search scrolled out of sight was written as the object's name.
 
