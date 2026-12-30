@@ -362,6 +362,10 @@ fn world_window_post_row_toggles_and_slider_write_through_the_shared_op() {
         post["ssao"]["intensity"].as_f64().unwrap(),
         ssao_value.parse::<f64>().unwrap()
     );
+    // Set to what it is: nothing to write.
+    h.frame(vec![]);
+    assert!(h.frame(vec![button(to, true)]).is_empty());
+    assert!(h.frame(vec![button(to, false)]).is_empty());
 }
 
 #[test]
@@ -389,7 +393,11 @@ fn world_fields_are_typed_and_numbers_follow_the_world() {
     h.frame(vec![]);
     // The same again: nothing to apply.
     assert!(h.click("world:apply_id").is_empty());
+    h.click("world:id");
+    assert!(h.frame(vec![enter()]).is_empty());
     // Typed and not applied: it outlives other revisions.
+    h.frame(vec![Event::Text("z".into())]);
+    assert!(h.editor.world_panel.id.contains('z'));
     h.click("world:title");
     h.frame(vec![Event::Text("kept".into())]);
     let clicked = h.click("world:post:hdr");
@@ -410,6 +418,7 @@ fn world_fields_are_typed_and_numbers_follow_the_world() {
     h.frame(vec![]);
     assert_eq!(h.editor.world_panel.draft[0], 2.5);
     assert!(h.editor.world_panel.title.contains("kept"));
+    assert!(h.editor.world_panel.id.contains('z'));
     // Someone else's change shows.
     let edits = ops::set_post(&h.editor.world, &registry, "exposure", "1.5").unwrap();
     h.store

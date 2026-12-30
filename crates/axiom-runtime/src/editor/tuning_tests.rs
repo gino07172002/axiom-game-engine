@@ -331,6 +331,28 @@ fn input_map_gamepad_cells_and_deadzone_match_acl() {
     );
     h.click("input:cancel");
     assert!(h.editor.tuning.input.capture.is_none());
+    // The name is taken again by the time of the click, in one frame.
+    h.click("input:new_action");
+    h.frame(vec![Event::Text("z".into())]);
+    assert_eq!(h.editor.tuning.input.new_action, "attackz");
+    let at = h.rect("input:add_button").center();
+    h.frame(vec![
+        key(Key::Backspace, Modifiers::NONE),
+        Event::PointerMoved(at),
+        press(at, true),
+        press(at, false),
+    ]);
+    assert_eq!(h.editor.tuning.input.new_action, "attack");
+    assert!(h.editor.tuning.input.capture.is_none());
+    // The key may come after a while.
+    h.click("input:new_action");
+    h.frame(vec![Event::Text("z".into())]);
+    h.click("input:add_button");
+    for _ in 0..5 {
+        assert!(h.frame(vec![]).is_empty());
+    }
+    let actions = h.frame(vec![key(Key::K, Modifiers::NONE)]);
+    assert_eq!(h.commit(actions), acl(&left, "input button attackz KeyK"));
 }
 
 impl Harness {
@@ -1112,9 +1134,13 @@ fn the_input_map_and_the_world_tab_are_drawn() {
                 delta: vec2(0.0, -9999.0),
                 modifiers: Modifiers::NONE,
             };
-            h.frame(vec![Event::PointerMoved(over), wheel]);
+            for _ in 0..3 {
+                h.frame(vec![Event::PointerMoved(over), wheel.clone()]);
+            }
             h.frame(vec![]);
-            assert!(h.editor.panels.scrolled("world", "scroll") > 100.0);
+            // Down to the last one.
+            let place = |id| h.editor.panels.rect_of("world", id);
+            assert!(place("scroll").contains_rect(place("ssao_power_n")));
         }
         let picture = super::panel::testing::picture(&mut h.editor, &h.runtime, name, size);
         assert!(!h.editor.error, "{name}: {}", h.editor.status);
