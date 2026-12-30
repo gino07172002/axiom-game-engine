@@ -493,8 +493,8 @@ fn boxes_get_their_light(options: &axiom_animation::import::ImportOptions) {
         }}));
     }
     // Near the first box: its light is another one at each place.
-    let bulb = Vec3::new(0.9, 6.0, 0.8);
-    let light = json!({"kind": "point", "range": 5, "intensity": 2});
+    let bulb = Vec3::new(1.5, 6.6, 1.3);
+    let light = json!({"kind": "point", "range": 6, "intensity": 2});
     entities.push(lamp("bulb", bulb.to_array(), light));
     let lab = Lab::new(0.0, entities);
     let mut world = Lab::world(&lab.pack());
@@ -558,7 +558,7 @@ fn boxes_get_their_light(options: &axiom_animation::import::ImportOptions) {
                 );
                 let place = (0..3).map(|k| v[k].position * weights[k]).sum::<Vec3>();
                 let toward = bulb - (*rotation * (place * *scale) + *position);
-                let fall = (1.0 - toward.length() / 5.0).max(0.0).powi(2);
+                let fall = (1.0 - toward.length() / 6.0).max(0.0).powi(2);
                 let expected = 2.0 * fall * normal.dot(toward.normalize()).max(0.0);
                 let seen = shown(&near_image);
                 assert!(
