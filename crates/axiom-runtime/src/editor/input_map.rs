@@ -109,7 +109,7 @@ Window #root "":
     Text "This world has no input map." visible=@none h=20 font=12.5 color={muted}
     Row visible=@none:
       {create}    WrapRow #bar gap=6 align=center visible=@some:
-{bar}    Text @clash visible=@has_clash pad=0 wrap=true font=11.5 color={warning}
+{bar}    Text @clash visible=@has_clash wrap=true font=11.5 color={warning}
     WrapRow #capture gap=8 align=center visible=@capturing:
       Text @prompt h=24 font=12.5 color={accent}
       {mouse}      {cancel}    Rows #rows fill visible=@some
@@ -855,7 +855,13 @@ impl InputUi {
                     "prompt",
                     format_args!("New axis {action}: press the positive key…"),
                 ),
-                _ => v.text("prompt", format_args!("{action}: press a key…")),
+                (Slot::Button, _) => v.text("prompt", format_args!("{action}: press a key…")),
+                (Slot::Positive, _) => {
+                    v.text("prompt", format_args!("{action} +: press a key…"));
+                }
+                (Slot::Negative, _) => {
+                    v.text("prompt", format_args!("{action} −: press a key…"));
+                }
             }
         }
         let Some(b) = &m.bindings else { return };

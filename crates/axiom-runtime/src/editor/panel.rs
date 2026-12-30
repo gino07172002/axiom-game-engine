@@ -737,6 +737,13 @@ impl Panel {
         hit.is_some_and(|hit| matches!(&*hit.kind, "Input" | "NumberInput" | "TextArea"))
     }
 
+    fn is_number(&self, id: &str) -> bool {
+        let place = self.session.layout_rect(id);
+        let middle = place.map(|r| (r.x + r.w * 0.5, r.y + r.h * 0.5));
+        let hit = middle.and_then(|(x, y)| self.session.hit_test(1, x, y));
+        hit.is_some_and(|hit| &*hit.kind == "NumberInput")
+    }
+
     /// A click there opens one ([`Rows::fields`]).
     fn opens_a_field(&self, at: Pos2) -> bool {
         self.rows().fields && self.rect("rows").is_some_and(|r| r.contains(at))
@@ -803,6 +810,13 @@ impl Panel {
         let over = response.contains_pointer() && !self.blank;
         let had = self.keys;
         if !response.has_focus() {
+            // Escape: egui took the keyboard before the panel hears of the key. A number that
+            // was typed is not written then, as it is by going elsewhere.
+            let id = self.session.focused_id(1).filter(|_| self.keys);
+            let id = id.filter(|_| ctx.input(|i| i.key_pressed(Key::Escape)));
+            if let Some(id) = id.filter(|id| self.is_number(id)).map(str::to_owned) {
+                self.start_anew(&id);
+            }
             self.leave();
         } else {
             self.keys = true;
@@ -1407,7 +1421,7 @@ pub(super) mod testing {
         let (device, queue, target) = crate::content_hud::test_target(size)?;
         let mut egui = egui_wgpu::Renderer::new(&device, target.format(), None, 1, false);
         let ctx = egui::Context::default();
-        let mut draws = 0;
+        let (mut draws, mut busy) = (0, vec![]);
         for frame in 0..8 {
             let moved = pointer.filter(|_| frame == 2);
             let input = egui::RawInput {
@@ -1420,6 +1434,10 @@ pub(super) mod testing {
                 ..Default::default()
             };
             let out = ctx.run(input, |ctx| draw(editor, ctx));
+            let list = editor.panels.list.iter();
+            busy = (list.filter(|(_, panel)| panel.shown && panel.stale))
+                .map(|(name, _)| *name)
+                .collect();
             draws = editor.panels.render(&device, &queue, &mut egui);
             if let Some(error) = editor.panels.take_failure() {
                 panic!("{name}: {error:#}");
@@ -1431,7 +1449,7 @@ pub(super) mod testing {
             );
             draw_egui((&device, &queue), &mut egui, &ctx, out, &target);
         }
-        assert_eq!(draws, 0, "{name}: nothing new, drawn again");
+        assert_eq!(draws, 0, "{name}: nothing new, drawn again: {busy:?}");
         let pixels = read(&device, &queue, &target);
         if let Ok(path) = std::env::var("AXIOM_PANEL_PNG") {
             write_png(&format!("{path}{name}.png"), size, &pixels);

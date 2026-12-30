@@ -481,7 +481,8 @@ fn spec(scale: f32) -> Spec {
             decimals,
             with,
         } = s;
-        let step = 0.1_f32.powi(*decimals as i32);
+        // As it is written: 0.01 as a 32-bit number is not a hundredth.
+        let step = format!("{:.decimals$}", 0.1_f32.powi(*decimals as i32));
         let speed = (max - min) / 300.0;
         add(0, &format!("Row gap=6 align=center visible=@{with}:"));
         add(
