@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2026-12-30 — Claude (Opus 5.6) — Occlusion culling measured and put off (E-04); sparse cut-outs checked (E-50); documents only
+
+**Measured, before any code:** packages without what a view cannot see (an offline rasterizer decided) stand for a perfect and free occlusion test. Release without LTO, half resolution, GeForce MX150. Library: 2351 to 610 draws, CPU of the process 12.6 to 7.9 ms a frame, GPU 14.5 to 14.7 ms, the same frame rate. Table and limits: `docs/perf-baseline.zh-TW.md`.
+
+**Decided:** not built now. The GPU is the limit there and gains nothing: the depth prepass already hides those pixels. It would pay where the CPU time of draw calls is the limit. 330,000 triangles less made 0.4 ms of difference, so levels of detail (E-05) would not help that view either.
+
+**E-50 needs no code:** a cut-out that covers 20 % keeps 19.8 to 20.6 % from 1.5 to 48 texels per pixel (looked at in pictures of `4db183c` and of a build of `c070bcf`); `c9957b7` of 2026-12-27 did it. No automatic test guards it yet: add one with the next change of the renderer.
+
+**Learned:** the time of `render_present` differed by half between equal runs while a browser was busy; the CPU time of the process divided by its frames repeated within about 1 ms.
+
+**Next:** the rest of the move to Axiom UI. E-15 (streaming by grid) waits: the content that asked for it reports no effect at its size.
+
 ## 2026-12-30 — Claude (Opus 5.6) — Lightmap baker M5, and a fix of M1 to M4 (E-35 complete; branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `e490cb6..4b79f5c`.
