@@ -1,14 +1,14 @@
 # WORKLOG
 
-## 2026-12-31 — Claude (Opus 5.6) — Arrays in the form, and the Resource panel on Axiom UI (stage I2; branch `lightmap-bake`)
+## 2026-12-31 — Claude (Opus 5.6) — Arrays in the form, and the Resource panel on Axiom UI (stage I2; branch `lightmap-bake`, pushed to `main`)
 
-**NOT REVIEWED BY CODEX**, self-reviewed only. Range: from `358f3ca`.
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `358f3ca..78e9342`.
 
 **Done:** items of an array are added, copied, moved and removed (a menu at the end of each); the Resource panel with its filter, JSON and live writes; what is open and typed stays when the world changes under it.
 
 **Fixed, also in `358f3ca`:** after Enter or Escape in a field of the form the keyboard stayed with the hidden field, so no shortcut of the editor worked until the next click. The panel layer now gives the keyboard back when the field it is in is hidden or scrolled out of sight, for all panels.
 
-**Checked:** CHECKS. Not tried by hand in the window.
+**Checked:** 2022 tests, clippy, dependency closure, external plugin, m1 smoke; 12 mutants: 7 caught, 3 pointed at code that was not needed (deleted), 2 live (below); two pictures looked at. Not tried by hand in the window.
 
 **Measured** (debug build, 600 fields, one frame of the whole editor, GeForce MX150): idle p50 0.75 ms, scrolling 1.7 ms, dragging a number 3.4 ms (p95 8.2 ms). `resource_panel_cost` repeats it.
 
