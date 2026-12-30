@@ -477,6 +477,8 @@ fn boxes_get_their_light(options: &axiom_animation::import::ImportOptions) {
     let boxes = [
         (Vec3::new(0.0, 5.0, 0.0), Quat::IDENTITY, Vec3::ONE),
         (Vec3::new(9.0, 5.0, 0.0), turned, Vec3::new(3.0, 0.15, 2.0)),
+        // Few texels for all of it, and still none of them for two sides.
+        (Vec3::new(-9.0, 5.0, 0.0), turned, Vec3::new(0.3, 0.2, 0.25)),
     ];
     let sun_turn = Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::new(-0.3, -0.8, -0.4).normalize());
     let mut sun = lamp(
@@ -568,7 +570,7 @@ fn boxes_get_their_light(options: &axiom_animation::import::ImportOptions) {
             }
         }
     }
-    assert_eq!(lit, 12);
+    assert_eq!(lit, 18);
 
     // What was written can be baked again as it is.
     let again = Lab(lab.0.with_extension("again"));
