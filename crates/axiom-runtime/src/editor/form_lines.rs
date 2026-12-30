@@ -26,6 +26,8 @@ pub(super) enum What {
         to: usize,
         of: usize,
     },
+    /// Adds an item to an array.
+    Add,
     Field(Kind),
 }
 
@@ -90,6 +92,8 @@ pub(super) struct Form<'a> {
     pub filter: &'a str,
     /// Pointers a prefab instance overrides.
     pub marked: &'a dyn Fn(&str) -> bool,
+    /// The items of an array can be added and moved.
+    pub arrays: bool,
 }
 
 impl Form<'_> {
@@ -210,6 +214,14 @@ impl Form<'_> {
             let pointer = format!("{pointer}/{at}");
             self.value(spec, "", Some(at), item, pointer, depth + 1, folds, out);
         }
+        if self.arrays {
+            out.push(Line {
+                depth: depth + 1,
+                name: "+ Add item".into(),
+                item: None,
+                ..line(What::Add)
+            });
+        }
     }
 }
 
@@ -252,6 +264,7 @@ mod tests {
                     ["+", "-"][usize::from(*open)]
                 }
                 What::Page { .. } => "#",
+                What::Add => "",
                 What::Field(_) => "",
             };
             format!("{}{mark}{}", " ".repeat(l.depth), l.name)
@@ -272,6 +285,7 @@ mod tests {
             mixed: none,
             filter,
             marked: &|_| false,
+            arrays: false,
         }
     }
 
@@ -316,6 +330,29 @@ mod tests {
             ..form
         };
         assert_eq!(shown(&form, &folds)[1..], [" #32–32 of 33", " 32"]);
+    }
+
+    #[test]
+    fn an_open_array_ends_with_a_line_that_adds() {
+        let (spec, none) = (Spec::auto(), HashSet::new());
+        let value = json!({"none": [], "parts": [{"k": 1}]});
+        let form = Form {
+            arrays: true,
+            ..form(&spec, &value, "", &none)
+        };
+        let mut folds = Folds::default();
+        let lines = shown(&form, &folds);
+        let want = [
+            "-none",
+            " + Add item",
+            "-parts",
+            " -0",
+            "  k",
+            " + Add item",
+        ];
+        assert_eq!(lines, want);
+        folds.turn("/parts");
+        assert_eq!(shown(&form, &folds)[2..], ["+parts"]);
     }
 
     #[test]

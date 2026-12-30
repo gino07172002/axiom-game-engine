@@ -12,12 +12,13 @@ use super::parts;
 use super::rows::{Cell, Click, Drop, Row, Slide, Text, GAP, TOOL};
 use super::theme::{ACCENT, ERROR, FIELD, MUTED, PREFAB, TEXT, WARNING};
 use super::Editor;
-use axiom_core::World;
+use axiom_core::{ops::ArrayEdit, World};
 use axiom_ui::{PointerButton, TypedValue};
 use egui::{Color32, DragAndDrop, Event, Key, Ui};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::LazyLock;
 
 /// The part of a panel's document a form is. Of the colour picker only what it opens is to be
 /// seen: a narrow one writes beside itself.
@@ -38,6 +39,11 @@ const START: f32 = 6.0 + LABEL + GAP;
 const SWATCH: f32 = 14.0;
 /// The menu entry that asks for a name not in it.
 const NEW: &str = "\u{0}new";
+/// Those of the menu of an item of an array.
+const UP: &str = "\u{0}up";
+const DOWN: &str = "\u{0}down";
+const INSERT: &str = "\u{0}insert";
+const REMOVE: &str = "\u{0}remove";
 
 /// What a form is about besides its value.
 pub(super) struct About<'a> {
@@ -49,12 +55,38 @@ pub(super) struct About<'a> {
     pub filter: &'a str,
     pub marked: &'a dyn Fn(&str) -> bool,
     pub editable: bool,
+    /// Whether the items of an array can be added and moved now; `None`: never here.
+    pub arrays: Option<bool>,
+}
+
+/// A form without a selection: nothing is mixed or overridden.
+pub(super) fn plain<'a>(
+    world: &'a World,
+    world_version: u64,
+    spec: &'a Spec,
+    base: &'a Value,
+    editable: bool,
+) -> About<'a> {
+    static NONE: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
+    About {
+        world,
+        world_version,
+        spec,
+        base,
+        mixed: &NONE,
+        filter: "",
+        marked: &|_| false,
+        editable,
+        arrays: None,
+    }
 }
 
 /// What the input came to.
 #[derive(Default)]
 pub(super) struct Heard {
     pub changed: bool,
+    /// What to do with the array at a pointer.
+    pub array: Option<(String, ArrayEdit)>,
     /// For [`Editor::open_form_menu`].
     pub menu: Option<Menu>,
 }
@@ -63,6 +95,8 @@ pub(super) struct Menu {
     at: egui::Pos2,
     choices: Vec<(String, String)>,
     now: String,
+    /// The values that cannot be picked now.
+    off: Vec<&'static str>,
 }
 
 /// A value that is typed.
@@ -159,6 +193,7 @@ enum Part {
     Value(usize),
     Copy,
     Reveal,
+    More,
 }
 
 /// Where the parts of a line are.
@@ -166,10 +201,12 @@ struct Place {
     first: f32,
     width: f32,
     count: usize,
+    /// What comes after the values.
+    tools: Vec<Part>,
 }
 
 impl Place {
-    fn of(kind: &Kind, value: &Value, tools: bool, width: f32) -> Self {
+    fn of(kind: &Kind, value: &Value, tools: Vec<Part>, width: f32) -> Self {
         let count = match kind {
             Kind::Euler => 3,
             Kind::Vec3 | Kind::Rect | Kind::Numbers | Kind::Color => {
@@ -183,7 +220,7 @@ impl Place {
             } else {
                 0.0
             };
-        let after = if tools { 2.0 * (TOOL + GAP) } else { 0.0 };
+        let after = tools.len() as f32 * (TOOL + GAP);
         let room = width - first - 6.0 - after - GAP * (count - 1) as f32;
         let width = match kind {
             Kind::Bool => 44.0,
@@ -193,6 +230,7 @@ impl Place {
             first,
             width,
             count,
+            tools,
         }
     }
 
@@ -209,8 +247,10 @@ impl Place {
         }
         match ((x - self.first + GAP * 0.5) / (self.width + GAP)) as usize {
             at if at < self.count => Part::Value(at),
-            _ if x < self.x(self.count) + TOOL + GAP * 0.5 => Part::Copy,
-            _ => Part::Reveal,
+            at => {
+                let tool = ((x - self.x(self.count) + GAP * 0.5) / (TOOL + GAP)) as usize;
+                self.tools.get(tool).copied().unwrap_or(Part::Value(at))
+            }
         }
     }
 }
@@ -283,7 +323,53 @@ fn asset(world: &World, kind: &Kind, value: &Value) -> Option<String> {
     known.then(|| format!("{}:{now}", asset.name()))
 }
 
+/// The array an item is of.
+fn array_of(item: &str) -> &str {
+    item.rsplit_once('/').map_or("", |(array, _)| array)
+}
+
 impl About<'_> {
+    fn place(&self, line: &Line, kind: &Kind, now: &Value, width: f32) -> Place {
+        let mut tools = vec![];
+        if asset(self.world, kind, now).is_some() {
+            tools.extend([Part::Copy, Part::Reveal]);
+        }
+        if self.arrays.is_some() && line.item.is_some() {
+            tools.push(Part::More);
+        }
+        Place::of(kind, now, tools, width)
+    }
+
+    /// The array at `pointer` can have no more items.
+    fn full(&self, pointer: &str, items: &[Value]) -> bool {
+        let most = self.spec.at(pointer).and_then(|spec| spec.max_items);
+        most.is_some_and(|most| items.len() >= most)
+    }
+
+    /// What is added to the array at `pointer` before the item `at`.
+    fn new_item(&self, pointer: &str, items: &[Value], at: usize) -> Option<Value> {
+        let auto = Spec::auto();
+        let spec = self.spec.at(pointer).unwrap_or(&auto);
+        form::new_item(spec, items, at).filter(|_| !self.full(pointer, items))
+    }
+
+    /// What the menu of an item asks for.
+    fn array_edit(&self, line: &Line, value: &Value, what: &str) -> Option<(String, ArrayEdit)> {
+        let array = array_of(&line.pointer);
+        let items = value.pointer(array)?.as_array()?;
+        let at = line
+            .item
+            .filter(|&at| self.arrays == Some(true) && at < items.len())?;
+        let edit = match what {
+            UP => ArrayEdit::Move(at, at.checked_sub(1)?),
+            DOWN if at + 1 < items.len() => ArrayEdit::Move(at, at + 1),
+            INSERT => ArrayEdit::Insert(at, self.new_item(array, items, at)?),
+            REMOVE => ArrayEdit::Remove(at),
+            _ => return None,
+        };
+        Some((array.to_owned(), edit))
+    }
+
     fn spec_of(&self, line: &Line) -> Spec {
         self.spec
             .at(&line.pointer)
@@ -466,7 +552,7 @@ impl FormView {
             let count = field.map_or(0, |line| match &line.what {
                 What::Field(kind) if numeric(kind) => {
                     let now = value.pointer(&line.pointer).unwrap_or(&Value::Null);
-                    Place::of(kind, now, false, 0.0).count
+                    Place::of(kind, now, vec![], 0.0).count
                 }
                 What::Field(Kind::Text | Kind::Auto) => 1,
                 _ => 0,
@@ -516,6 +602,9 @@ impl FormView {
         if let Some(name) = picked {
             match self.menu.take() {
                 Some(line) if name == NEW => self.open(about, &line, 0, value),
+                Some(line) if [UP, DOWN, INSERT, REMOVE].contains(&name.as_str()) => {
+                    heard.array = about.array_edit(&line, value, &name);
+                }
                 Some(line) if about.editable => {
                     heard.changed |= self.set(&line, value, json!(name));
                 }
@@ -657,7 +746,7 @@ impl FormView {
             let (What::Field(kind), Some(now)) = (&line.what, value.pointer(&line.pointer)) else {
                 return false;
             };
-            let place = Place::of(kind, now, false, width - 12.0);
+            let place = about.place(&line, kind, now, width - 12.0);
             let (true, Part::Value(part)) = (numeric(kind), place.part(slide.from)) else {
                 return false;
             };
@@ -748,7 +837,19 @@ impl FormView {
         if click.button != PointerButton::Left {
             return;
         }
+        let right = Some(true) == click.part(|x, _| x > width - 12.0 - 6.0 - TOOL - GAP * 0.5);
         let kind = match &line.what {
+            What::Group { .. } if about.arrays.is_some() && line.item.is_some() && right => {
+                heard.menu = self.item_menu(panel, about, value, click.id, line);
+                return;
+            }
+            What::Add => {
+                let items = value.pointer(&line.pointer).and_then(Value::as_array);
+                let items = items.filter(|_| about.arrays == Some(true));
+                let item = items.and_then(|i| about.new_item(&line.pointer, i, i.len()));
+                heard.array = item.map(|item| (line.pointer, ArrayEdit::Append(item)));
+                return;
+            }
             What::Group { .. } | What::Advanced { .. } => return self.folds.turn(&line.pointer),
             What::Page { of, .. } => {
                 // "<" and ">" before the text.
@@ -764,17 +865,21 @@ impl FormView {
             return;
         };
         let reference = asset(about.world, &kind, &now);
-        let place = Place::of(&kind, &now, reference.is_some(), width - 12.0);
+        let place = about.place(&line, &kind, &now, width - 12.0);
         let part = match (click.part(|x, _| place.part(x)), reference) {
             (Some(Part::Copy), Some(reference)) => return ui.ctx().copy_text(reference),
             (Some(Part::Reveal), Some(reference)) => {
                 return super::asset_browser::request_reveal(ui.ctx(), reference);
             }
+            (Some(Part::More), _) => {
+                heard.menu = self.item_menu(panel, about, value, click.id, line);
+                return;
+            }
             (Some(Part::Swatch), _) if about.editable => {
                 self.colour = Some((line, String::new(), false));
                 return;
             }
-            (Some(Part::Value(part)), _) if about.editable => part,
+            (Some(Part::Value(part)), _) if about.editable && part < place.count => part,
             _ => return,
         };
         let mixed = about.is_mixed(&line, &kind, part, value);
@@ -815,19 +920,56 @@ impl FormView {
                     choices.insert(0, ("(none)".into(), String::new()));
                     choices.push(("New event…".into(), NEW.into()));
                 }
-                let at = self.shown.iter().position(|s| id_of(s) == click.id);
-                let row = at.and_then(|at| {
-                    let size = panel.size("rows");
-                    let all = axiom_ui::Rect::new(0.0, 0.0, size.x, size.y);
-                    let row = panel.rows().place(all, at)?;
-                    Some(panel.rect("rows")?.min + egui::vec2(place.x(0), row.bottom() + 2.0))
-                });
+                let at = self.under(panel, click.id, place.x(0));
                 let now = now.as_str().filter(|_| !mixed).unwrap_or(NEW).to_owned();
-                heard.menu = row.map(|at| Menu { at, choices, now });
+                let off = vec![];
+                heard.menu = at.map(|at| Menu {
+                    at,
+                    choices,
+                    now,
+                    off,
+                });
                 self.menu = Some(line);
             }
             _ => self.open(about, &line, part, value),
         }
+    }
+
+    /// The place in the window `x` along and below the row `id`.
+    fn under(&self, panel: &Panel, id: u64, x: f32) -> Option<egui::Pos2> {
+        let at = self.shown.iter().position(|s| id_of(s) == id)?;
+        let size = panel.size("rows");
+        let all = axiom_ui::Rect::new(0.0, 0.0, size.x, size.y);
+        let row = panel.rows().place(all, at)?;
+        Some(panel.rect("rows")?.min + egui::vec2(x, row.bottom() + 2.0))
+    }
+
+    /// Opens the menu of an item of an array.
+    fn item_menu(
+        &mut self,
+        panel: &Panel,
+        about: &About,
+        value: &Value,
+        id: u64,
+        line: Line,
+    ) -> Option<Menu> {
+        let at = self.under(panel, id, panel.size("rows").x - 150.0)?;
+        let all = [
+            ("Move Up", UP),
+            ("Move Down", DOWN),
+            ("Insert a Copy Before", INSERT),
+            ("Remove", REMOVE),
+        ];
+        let off = all.map(|(_, what)| what).into_iter();
+        let off = off.filter(|what| about.array_edit(&line, value, what).is_none());
+        let menu = Menu {
+            at,
+            off: off.collect(),
+            choices: all.map(|(says, what)| (says.into(), what.into())).to_vec(),
+            now: String::new(),
+        };
+        self.menu = Some(line);
+        Some(menu)
     }
 
     /// An object of the Hierarchy or an asset let go over a reference that takes it.
@@ -880,6 +1022,7 @@ impl FormView {
             about.world_version,
             about.filter,
             about.editable,
+            about.arrays,
         ));
         let key = key.finish();
         if self.built != Some(key) {
@@ -914,8 +1057,7 @@ impl FormView {
                 return None;
             };
             let now = value.pointer(&line.pointer)?;
-            let tools = asset(about.world, kind, now).is_some();
-            let place = Place::of(kind, now, tools, width);
+            let place = about.place(line, kind, now, width);
             let middle = row.y + row.h * 0.5;
             (0.0..size.y)
                 .contains(&middle)
@@ -1005,7 +1147,7 @@ impl FormView {
         &self,
         panel: &Panel,
         value: Option<&Value>,
-        world: &World,
+        about: &About,
         rects: &mut std::collections::HashMap<String, egui::Rect>,
     ) {
         rects.retain(|key, _| !key.starts_with("form:"));
@@ -1020,17 +1162,21 @@ impl FormView {
             let line = match shown {
                 Shown::Line(line) => line,
                 Shown::Choice(at) => {
-                    let id = at.map_or("", |at| &world.entities[at].id);
+                    let id = at.map_or("", |at| &about.world.entities[at].id);
                     rects.insert(format!("form:pick:{id}"), row);
                     continue;
                 }
             };
             let pointer = &line.pointer;
+            if line.item.is_some() && about.arrays.is_some() {
+                let more = part(width - 6.0 - TOOL, TOOL);
+                rects.insert(format!("form:more:{pointer}"), more);
+            }
             let What::Field(kind) = &line.what else {
-                let what = if matches!(line.what, What::Page { .. }) {
-                    "page:"
-                } else {
-                    ""
+                let what = match line.what {
+                    What::Page { .. } => "page:",
+                    What::Add => "add:",
+                    _ => "",
                 };
                 rects.insert(format!("form:{what}{pointer}"), row);
                 continue;
@@ -1038,7 +1184,7 @@ impl FormView {
             let now = value
                 .and_then(|v| v.pointer(pointer))
                 .unwrap_or(&Value::Null);
-            let place = Place::of(kind, now, asset(world, kind, now).is_some(), width);
+            let place = about.place(line, kind, now, width);
             for at in 0..place.count {
                 let name = if place.count > 1 {
                     format!("{pointer}/{at}")
@@ -1059,6 +1205,7 @@ impl FormView {
             mixed: about.mixed,
             filter: about.filter,
             marked: about.marked,
+            arrays: about.arrays.is_some(),
         };
         self.shown = form
             .lines(&self.folds)
@@ -1107,6 +1254,21 @@ impl FormView {
                 if !short.is_empty() {
                     row.add(cut(short, MUTED.gamma_multiply(0.75)));
                 }
+                if let (Some(on), Some(_)) = (about.arrays, line.item) {
+                    row.add(Cell::Space).add(more(on));
+                }
+                return;
+            }
+            What::Add => {
+                let items = value.pointer(&line.pointer).and_then(Value::as_array);
+                let can =
+                    items.is_some_and(|i| about.new_item(&line.pointer, i, i.len()).is_some());
+                let on = can && about.arrays == Some(true);
+                let ink = if on { TEXT } else { MUTED.gamma_multiply(0.6) };
+                row.add(text(&line.name, ink, 0.0));
+                if !can {
+                    row.tip("Nothing says what an item looks like, or there is no room for more");
+                }
                 return;
             }
             What::Advanced { open, names } => {
@@ -1129,8 +1291,7 @@ impl FormView {
         row.add(text(&line.name, ink, LABEL - indent));
         let null = Value::Null;
         let now = value.pointer(&line.pointer).unwrap_or(&null);
-        let reference = asset(about.world, kind, now);
-        let place = Place::of(kind, now, reference.is_some(), width);
+        let place = about.place(line, kind, now, width);
         if *kind == Kind::Color {
             row.add(Cell::Swatch(colour_of(now).unwrap_or(Color32::TRANSPARENT)));
         }
@@ -1143,9 +1304,12 @@ impl FormView {
             }
             row.add(field(&says, ink, place.width));
         }
-        if reference.is_some() {
-            row.add(Cell::Tool(Icon::Copy, Some(MUTED)));
-            row.add(Cell::Tool(Icon::Search, Some(MUTED)));
+        for tool in &place.tools {
+            row.add(match tool {
+                Part::Copy => Cell::Tool(Icon::Copy, Some(MUTED)),
+                Part::Reveal => Cell::Tool(Icon::Search, Some(MUTED)),
+                _ => more(about.arrays == Some(true)),
+            });
         }
         if let Some(why) = trouble(about.world, kind, now) {
             row.tip("\n").tip(&why);
@@ -1270,6 +1434,12 @@ fn field(says: &str, ink: Color32, width: f32) -> Cell {
     }
 }
 
+/// What opens the menu of an item.
+fn more(on: bool) -> Cell {
+    let ink = if on { MUTED } else { MUTED.gamma_multiply(0.5) };
+    Cell::Tool(Icon::More, Some(ink))
+}
+
 fn choice(row: &mut Row, at: Option<usize>, world: &World) {
     row.add(text("", MUTED, LABEL));
     let Some(e) = at.map(|at| &world.entities[at]) else {
@@ -1285,12 +1455,24 @@ fn choice(row: &mut Row, at: Option<usize>, world: &World) {
 impl Editor {
     /// Opens the menu a form of the panel `panel` asked for.
     pub(super) fn open_form_menu(&mut self, ui: &Ui, panel: &'static str, menu: Menu) {
-        let Menu { at, choices, now } = menu;
+        let Menu {
+            at,
+            choices,
+            now,
+            off,
+        } = menu;
+        let items = move |_: &Editor| {
+            let mut items = parts::choices(MENU, &choices, |value| value == now);
+            for (item, (_, value)) in items.iter_mut().zip(&choices) {
+                item.disabled |= off.contains(&&**value);
+            }
+            items
+        };
         self.panel_menu = Some(PanelMenu {
             panel,
             id: MENU,
             at,
-            items: Box::new(move |_| parts::choices(MENU, &choices, |value| value == now)),
+            items: Box::new(items),
         });
         ui.ctx().request_repaint();
     }

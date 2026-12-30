@@ -125,6 +125,21 @@ impl Harness {
         self.press(at, false);
         self.frame();
     }
+    /// A click on what is drawn as `key`, and all that came of it.
+    pub(super) fn click_all(&mut self, key: &str) -> Vec<Action> {
+        let at = self.at(key);
+        let press = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut actions = self.run(vec![Event::PointerMoved(at)]);
+        actions.extend(self.run(vec![press(true)]));
+        actions.extend(self.run(vec![press(false)]));
+        actions.extend(self.run(vec![]));
+        actions
+    }
     /// Delete in the text field `field`, with the object `selected`, edits the text only.
     /// Outside the field the same key is the editor's.
     pub(super) fn delete_in_a_field_is_no_shortcut(&mut self, field: &str, selected: &str) {

@@ -626,7 +626,7 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
 | 段 | 範圍 | 驗收 |
 |---|---|---|
 | I1 | 攤平、全部欄位種類(Prefab 的元件什麼都有,少一種就是少功能);Prefab 面板用它 | 打開 prefab,拖一個數字、打一個字、選一個列舉,Apply 後寫入的和 ACL 相同。**完成(2026-12-30)**:`form_lines.rs`(哪些行)、`form_view.rs`(操作與畫面) |
-| I2 | 陣列的增刪移、篩選、即時寫入;Resource 面板 | `ui.document` 捲到底每幀在預算內;陣列加、移、刪和 ACL 相同;Escape 還原 |
+| I2 | 陣列的增刪移、篩選、即時寫入;Resource 面板 | `ui.document` 捲到底每幀在預算內;陣列加、移、刪和 ACL 相同;Escape 還原。**完成(2026-12-31)**:600 個欄位捲動一幀 p50 1.7 ms、拖曳 3.4 ms(debug) |
 | I3 | Material、Graphs/Animator 右欄、UI Editor 的欄位 | 各自現有的測試在新面板上通過 |
 | I4 | Inspector 的 Transform 與元件卡:多選「—」、prefab 覆寫標記、從 Hierarchy 拖入 | 上面 demo 的 Inspector 部分 |
 | I5 | Inspector 其餘:標籤、父物件與場景、音訊、路徑、相機預覽、時間軸的位置;刪掉 `form.rs` 的 egui 部分 | `form.rs` 不再引用 egui 元件 |

@@ -2,7 +2,7 @@
 //! parameters), prefab definitions (schema forms), and read-only behavior/narrative graphs.
 use super::bars::{hex, Values};
 use super::canvas::Key as Hash;
-use super::form_view::{self, About, FormView, FORM};
+use super::form_view::{self, FormView, FORM};
 use super::panel::{Panel, Spec};
 use super::parts::{self, control, Control};
 use super::{form, theme, Action, Editor};
@@ -10,8 +10,6 @@ use axiom_core::{local::Target, CoreEdit, Edit, Request, World};
 use axiom_ui::TypedValue;
 use egui::{Color32, RichText, ScrollArea, Ui};
 use serde_json::{json, Value};
-use std::collections::HashSet;
-use std::sync::LazyLock;
 
 const MUTED: Color32 = Color32::from_rgb(138, 154, 172);
 const WARNING: Color32 = Color32::from_rgb(242, 176, 92);
@@ -126,26 +124,6 @@ Window #root "":
     }
 }
 
-/// A form without a selection: nothing is mixed or overridden.
-fn plain<'a>(
-    world: &'a World,
-    world_version: u64,
-    spec: &'a form::Spec,
-    base: &'a Value,
-    editable: bool,
-) -> About<'a> {
-    static NONE: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
-    About {
-        world,
-        world_version,
-        spec,
-        base,
-        mixed: &NONE,
-        filter: "",
-        marked: &|_| false,
-        editable,
-    }
-}
 impl PrefabDraft {
     pub fn open(id: &str, rev: i64) -> Self {
         Self {
@@ -449,7 +427,7 @@ impl Editor {
         // What is typed first: a click on Apply ends it.
         if let Some(value) = &mut draft.value {
             let spec = self.specs.get(&self.registry, &world, &draft.component);
-            let about = plain(&world, self.world_version, &spec, &draft.base, editable);
+            let about = form_view::plain(&world, self.world_version, &spec, &draft.base, editable);
             menu = draft.view.input(ui, panel, &about, value, picked).menu;
         }
         for action in given {
@@ -500,7 +478,7 @@ impl Editor {
         let mut view = std::mem::take(&mut draft.view);
         // Its press on Apply is what writes what is typed.
         let clean = clean && !view.typing();
-        let about = plain(&world, version, &spec, &draft.base, editable);
+        let about = form_view::plain(&world, version, &spec, &draft.base, editable);
         let result = panel.end(ui, Some("rows"), |panel| {
             draft.write(
                 &mut panel.values(),
@@ -519,7 +497,7 @@ impl Editor {
             }
         }
         #[cfg(test)]
-        view.mark(panel, value.as_ref(), &world, &mut self.rects);
+        view.mark(panel, value.as_ref(), &about, &mut self.rects);
         (draft.value, draft.view) = (value, view);
         if let Some(menu) = menu {
             self.open_form_menu(ui, "prefab", menu);

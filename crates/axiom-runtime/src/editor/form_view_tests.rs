@@ -154,6 +154,24 @@ fn what_is_typed_is_written_once_it_is_left() {
 }
 
 #[test]
+fn the_keyboard_is_the_editors_again_after_enter_and_escape() {
+    let mut h = opened();
+    for (at, end) in [
+        ("/speed", Key::Enter),
+        ("/speed", Key::Escape),
+        ("/target", Key::Enter),
+    ] {
+        field(&mut h, at);
+        assert!(super::panel::typing(&h.ctx), "{at}");
+        h.key(end, Modifiers::NONE);
+        for _ in 0..3 {
+            h.frame();
+        }
+        assert!(!super::panel::typing(&h.ctx) && !h.keyboard, "{at} {end:?}");
+    }
+}
+
+#[test]
 fn a_field_opened_and_left_keeps_every_digit() {
     let mut h = opened();
     for at in ["/ink/0", "/turn/1", "/at/2", "/speed", "/any"] {

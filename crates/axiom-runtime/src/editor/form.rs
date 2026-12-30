@@ -699,7 +699,7 @@ pub(super) fn small_numbers(v: &Value) -> bool {
 /// The value a new array item starts with: a copy of a neighbour, else the schema default,
 /// else an empty value of the item kind; `None` when nothing says what an item looks like
 /// (an empty array without an item schema: + Add item is disabled, use JSON).
-fn new_item(spec: &Spec, items: &[Value], at: usize) -> Option<Value> {
+pub(super) fn new_item(spec: &Spec, items: &[Value], at: usize) -> Option<Value> {
     if let Some(v) = items.get(at.min(items.len().saturating_sub(1))) {
         return Some(v.clone());
     }

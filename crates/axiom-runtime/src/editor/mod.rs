@@ -2944,13 +2944,11 @@ impl Editor {
             self.open_material(&id);
         } else if let Some(id) = self.prefab.as_ref().map(|d| d.id.clone()) {
             self.open_prefab(&id);
-        } else if let Some(resource) = &self.resource {
-            let id = resource.id.clone();
-            let field = resource.field.clone();
-            self.open_resource(&id);
+        } else if let Some(resource) = self.resource.take() {
+            self.open_resource(&resource.id);
             if let Some(draft) = &mut self.resource {
-                draft.field_input = field;
-                let _ = draft.load(&self.world);
+                draft.field_input.clone_from(&resource.field);
+                draft.reload(&self.world, Some(resource));
             }
         } else {
             self.select(self.selected.clone());

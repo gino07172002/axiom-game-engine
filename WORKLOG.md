@@ -1,5 +1,23 @@
 # WORKLOG
 
+## 2026-12-31 — Claude (Opus 5.6) — Arrays in the form, and the Resource panel on Axiom UI (stage I2; branch `lightmap-bake`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: from `358f3ca`.
+
+**Done:** items of an array are added, copied, moved and removed (a menu at the end of each); the Resource panel with its filter, JSON and live writes; what is open and typed stays when the world changes under it.
+
+**Fixed, also in `358f3ca`:** after Enter or Escape in a field of the form the keyboard stayed with the hidden field, so no shortcut of the editor worked until the next click. The panel layer now gives the keyboard back when the field it is in is hidden or scrolled out of sight, for all panels.
+
+**Checked:** CHECKS. Not tried by hand in the window.
+
+**Measured** (debug build, 600 fields, one frame of the whole editor, GeForce MX150): idle p50 0.75 ms, scrolling 1.7 ms, dragging a number 3.4 ms (p95 8.2 ms). `resource_panel_cost` repeats it.
+
+**Learned:** the test that waited for a live write found the lost keyboard; the Prefab panel has no live writes, so nothing there asked. A hidden control of Axiom UI still has a `screen_rect`; `visible_rect` is the one that says whether it is seen.
+
+**Known:** two mutants live, guards that repeat what a disabled button ensures (switching to JSON, adding an item, both while there are edits). The Inspector still has the buttons of the old form for arrays (I4).
+
+**Next:** I3, Material, the right column of Graphs and Animator, the fields of the UI Editor.
+
 ## 2026-12-30 — Claude (Opus 5.6) — The form on Axiom UI, first in the Prefab panel (stage I1; branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `90c16a5..da90235`.

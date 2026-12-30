@@ -1112,6 +1112,13 @@ impl Panel {
             }
         }
         self.blank = false;
+        // A field that went away, or was scrolled out of sight, takes no more keys: they are the
+        // editor's again.
+        let typed = self.session.focused_id(1).filter(|_| self.keys);
+        if typed.is_some_and(|id| self.session.engine.visible_rect(id).is_none()) {
+            ui.memory_mut(|m| m.surrender_focus(self.id));
+            self.leave();
+        }
         if self.session.needs_redraw() {
             // An animation, or a tooltip about to show.
             self.stale = true;
