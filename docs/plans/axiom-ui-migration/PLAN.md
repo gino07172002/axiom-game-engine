@@ -631,6 +631,14 @@ M5–M9 的批次大小在 S3 之後校正;任何一批超過一個工作 sessio
 | I4 | Inspector 的 Transform 與元件卡:多選「—」、prefab 覆寫標記、從 Hierarchy 拖入 | 上面 demo 的 Inspector 部分 |
 | I5 | Inspector 其餘:標籤、父物件與場景、音訊、路徑、相機預覽、時間軸的位置;刪掉 `form.rs` 的 egui 部分 | `form.rs` 不再引用 egui 元件 |
 
+**補記(2026-12-31):I3 拆成三段**。原計畫把 Material、圖的右欄、UI Editor 當成同一種工作;讀碼後發現不是。
+
+| 段 | 範圍 | 為什麼分開 |
+|---|---|---|
+| I3a | Material 整個面板,含下面的 Shader source 卡 | 顏色的彈出框比一條「bar」高,會被切掉,所以不能只換上半部。程式碼欄要的 `TextArea` 功能(G-122、G-126)已經有了,一起換掉。shader 的參數有自己的範圍(顏色到 16),要先組成一份暫時的 `Spec` |
+| I3b | 表單加「依 `kind` 換欄位」的行(換種類時從樣板開始;條件可以巢狀),然後是 State/Transition、Rules、Animator 的右欄 | `graph.rs` 的 `variant`、`kind_fields` 不是一般的表單:換種類會整個取代那個值,新表單的行模型還沒有這個 |
+| I3c | UI Editor 的 widget 欄位 | 只是接上現有的表單;寫入規則(離開欄位才寫)和 Resource 面板一樣 |
+
 **最可能怎麼失敗**
 1. 拖曳到一半列被重寫,拖曳斷掉或寫到別的欄位 → 拖曳記住的是指標和起始值,不是列號;換了物件或值被別人改就取消。測試在拖曳途中換資料。
 2. 每個面板各自接一遍,行為慢慢不同 → 共用層在 I1 就有兩個呼叫端(Prefab 與測試用的 plain 表單),後面的面板不准繞過。
