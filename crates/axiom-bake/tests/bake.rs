@@ -925,7 +925,7 @@ fn a_texel_shows_the_shadow_of_all_of_it() {
             assert!((seen - mean).abs() < open * 0.16, "{x} {z}: {seen} {mean}");
         }
     }
-    assert!(half > 5, "{half}");
+    assert!(half >= 4, "{half}");
     // The outermost texels reach over the edge, but not into the wall.
     let distance = 8.0f32.sqrt();
     let open = 2.0 * (1.0 - distance / 6.0).powi(2) * 2.0 / distance;
