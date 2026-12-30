@@ -319,15 +319,20 @@ fn world_window_post_row_toggles_and_slider_write_through_the_shared_op() {
     // Scroll the World panel down so the SSAO sliders below the HDR/Bloom sliders are inside the
     // ScrollArea clip rect before dragging.
     let anchor = h.rect("world:post:ssao").center();
-    h.frame(vec![
-        Event::PointerMoved(anchor),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: vec2(0.0, -240.0),
-            modifiers: Modifiers::NONE,
-        },
-    ]);
-    h.frame(vec![]);
+    for _ in 0..8 {
+        if h.editor.rects.contains_key("world:post:ssao_intensity") {
+            break;
+        }
+        h.frame(vec![
+            Event::PointerMoved(anchor),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -120.0),
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        h.frame(vec![]);
+    }
     let before = h.editor.world.clone();
     let rect = h.rect("world:post:ssao_intensity");
     let from = rect.left_center() + vec2(rect.height() * 0.5, 0.0);

@@ -1421,7 +1421,7 @@ pub(super) mod testing {
         let (device, queue, target) = crate::content_hud::test_target(size)?;
         let mut egui = egui_wgpu::Renderer::new(&device, target.format(), None, 1, false);
         let ctx = egui::Context::default();
-        let (mut draws, mut busy) = (0, vec![]);
+        let mut draws = 0;
         for frame in 0..8 {
             let moved = pointer.filter(|_| frame == 2);
             let input = egui::RawInput {
@@ -1434,10 +1434,6 @@ pub(super) mod testing {
                 ..Default::default()
             };
             let out = ctx.run(input, |ctx| draw(editor, ctx));
-            let list = editor.panels.list.iter();
-            busy = (list.filter(|(_, panel)| panel.shown && panel.stale))
-                .map(|(name, _)| *name)
-                .collect();
             draws = editor.panels.render(&device, &queue, &mut egui);
             if let Some(error) = editor.panels.take_failure() {
                 panic!("{name}: {error:#}");
@@ -1449,7 +1445,7 @@ pub(super) mod testing {
             );
             draw_egui((&device, &queue), &mut egui, &ctx, out, &target);
         }
-        assert_eq!(draws, 0, "{name}: nothing new, drawn again: {busy:?}");
+        assert_eq!(draws, 0, "{name}: nothing new, drawn again");
         let pixels = read(&device, &queue, &target);
         if let Ok(path) = std::env::var("AXIOM_PANEL_PNG") {
             write_png(&format!("{path}{name}.png"), size, &pixels);

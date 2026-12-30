@@ -1097,7 +1097,7 @@ fn the_input_map_and_the_world_tab_are_drawn() {
     let bright = acl(&town, "post bloom on\npost ssao on");
     for (name, world, tab, size) in [
         ("input_map", &clash, "window.input_map", [1280, 1500]),
-        ("input_map_narrow", &clash, "window.input_map", [900, 1500]),
+        ("input_map_narrow", &clash, "window.input_map", [896, 1500]),
         ("world", &bright, "window.world", [1280, 768]),
         ("world_tall", &bright, "window.world", [1280, 2400]),
     ] {
