@@ -19,13 +19,14 @@ use axiom_core::{
     lightmap::{MAX_LIGHTMAP_LAYERS, MAX_LIGHTMAP_TEXELS},
     ContentPackage,
 };
-use axiom_runtime::{world::RuntimeRegistry, WorldRuntime};
-use glam::Vec3;
+use axiom_runtime::{presentation::RenderFrame, world::RuntimeRegistry, WorldRuntime};
+use glam::{Vec2, Vec3};
 use job::Job;
 use light::{Point, Tracer};
 use scene::{Light, Scene, Target};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeSet,
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -68,7 +69,38 @@ pub struct Run<'a> {
 struct Work {
     target: usize,
     pixel: usize,
+    triangle: usize,
+    /// Where on the triangle `point` is.
+    weights: [f32; 3],
     point: Point,
+}
+
+/// Places a texel looks for a lamp from, across and down: the edges of shadows are smooth.
+const VIEWS: usize = 4;
+
+impl Work {
+    /// Places all over the texel, but not outside of its triangle, where a wall may begin.
+    fn views(&self, target: &Target, rect: &Rect) -> [Vec3; VIEWS * VIEWS] {
+        let corners = &target.corners[self.triangle];
+        let [a, b, c] = target.uv[self.triangle].map(|uv| rect.texels(uv));
+        let (e1, e2) = (b - a, c - a);
+        let area = e1.perp_dot(e2);
+        let at = |[a, b, c]: [f32; 3]| corners[0] * a + corners[1] * b + corners[2] * c;
+        let middle = at(self.weights);
+        std::array::from_fn(|i| {
+            let part = |i: usize| (i as f32 + 0.5) / VIEWS as f32 - 0.5;
+            let step = Vec2::new(part(i % VIEWS), part(i / VIEWS));
+            let (v, w) = (step.perp_dot(e2) / area, e1.perp_dot(step) / area);
+            let [a, b, c] = self.weights;
+            let inside = [a - v - w, b + v, c + w].map(|w| w.max(0.0));
+            let sum: f32 = inside.iter().sum();
+            if !sum.is_finite() || sum <= 0.0 {
+                return self.point.at;
+            }
+            let weights = off_the_edge(corners, inside.map(|w| w / sum));
+            self.point.at + (at(weights) - middle)
+        })
+    }
 }
 
 /// Finds a place for all targets.
@@ -127,6 +159,8 @@ fn work(targets: &[Target], places: &Places) -> Result<Vec<Work>> {
             work.push(Work {
                 pixel: ((rect.y + texel.y) * width + rect.x + texel.x) as usize,
                 target: i,
+                triangle: t,
+                weights,
                 point: Point::new(corners, normals, weights, side),
             });
         }
@@ -151,6 +185,7 @@ pub fn bake(
         samples: job.samples,
         bounces: job.bounces,
     };
+    let direct = layers.iter().any(|l| l.direct);
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
     // By texel and layer.
     let blank = vec![None; work.len() * layers.len()];
@@ -168,7 +203,12 @@ pub fn bake(
                     let mut rays = 0;
                     let lit: Vec<_> = (portion.iter().zip(from as u64..))
                         .flat_map(|(w, i)| {
-                            let lits = tracer.at(&w.point, i, &mut rays);
+                            let views = if direct {
+                                &w.views(&targets[w.target], &places.rects[w.target].1)[..]
+                            } else {
+                                &[]
+                            };
+                            let lits = tracer.at(&w.point, views, i, &mut rays);
                             (0..layers.len()).map(move |layer| lits.map(|l| l[layer]))
                         })
                         .collect();
@@ -256,6 +296,23 @@ fn spread(pixels: &mut [Vec3], valid: &mut [bool], width: u32, rect: &Rect) -> R
     Ok(())
 }
 
+/// What is seen but gets no light from the maps: lamps that are baked are off for it.
+fn shown_without_light(
+    runtime: &WorldRuntime,
+    frame: &RenderFrame,
+    targets: &[Target],
+) -> Vec<String> {
+    let compiled = &runtime.state().compiled;
+    let baked: BTreeSet<&String> = (targets.iter())
+        .flat_map(|t| std::iter::once(&t.id).chain(&t.shared))
+        .collect();
+    let cubes = (compiled.entities.iter().zip(&compiled.enabled))
+        .filter(|(e, on)| **on && e.mesh.as_ref().is_some_and(|m| !m.parts.is_empty()))
+        .map(|(e, _)| &e.id);
+    let seen: BTreeSet<&String> = frame.meshes.iter().map(|m| &m.id).chain(cubes).collect();
+    seen.difference(&baked).map(|id| id.to_string()).collect()
+}
+
 /// How many threads to use when none is asked for: all but one.
 pub fn default_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).max(1))
@@ -271,6 +328,13 @@ pub fn bake_package(
     run: &Run,
 ) -> Result<Value> {
     let started = Instant::now();
+    if let Some(cache) = run.cache {
+        let whole = |p: &Path| std::path::absolute(p).with_context(|| p.display().to_string());
+        ensure!(
+            !whole(cache)?.starts_with(whole(pack)?) && !whole(cache)?.starts_with(whole(out)?),
+            "the cache must not be inside of a package, or it becomes a part of it"
+        );
+    }
     let output = output::Output::prepare(pack, out)?;
     let package = ContentPackage::load(pack, &registry.authoring)?;
     let runtime = WorldRuntime::new(package.world, 1, registry.clone())?;
@@ -293,6 +357,10 @@ pub fn bake_package(
     };
     output.check(&plan)?;
     let read = started.elapsed();
+    let mut dark = vec![];
+    if job.layers.iter().any(|l| l.direct) {
+        dark = shown_without_light(&runtime, &frame, &targets);
+    }
 
     let cache = (run.cache)
         .map(|folder| cache::Cache::new(folder, &scene, &targets, &places, job))
@@ -341,6 +409,7 @@ pub fn bake_package(
         "targets": shown,
         "models": models.iter().map(|m| output.inside(m)).collect::<Result<Vec<_>>>()?,
         "layers": lights,
+        "without_light": {"count": dark.len(), "first": dark.iter().take(16).collect::<Vec<_>>()},
         "triangles": scene.corners.len(),
         "cached": cached,
         "rays": rays,

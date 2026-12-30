@@ -103,36 +103,46 @@ pub struct Tracer<'a> {
 }
 
 impl Tracer<'_> {
-    /// What comes straight from the lamps of a layer.
-    fn lamps(&self, light: &Light, p: &Point, rays: &mut u64) -> Vec3 {
+    /// What comes straight from the lamps of a layer: as at `p`, by the share of the `views` that
+    /// see the lamp.
+    fn lamps(&self, light: &Light, p: &Point, views: &[Vec3], rays: &mut u64) -> Vec3 {
         let mut sum = Vec3::ZERO;
         for lamp in &light.lamps {
-            let (toward, part, until) = match lamp {
-                Lamp::Sun(toward, color) => (*toward, *color * p.normal.dot(*toward).max(0.0), FAR),
+            let (toward, part, size) = match lamp {
+                Lamp::Sun(toward, color) => {
+                    (*toward, *color * p.normal.dot(*toward).max(0.0), None)
+                }
                 Lamp::Local(lamp) => {
                     let (toward, amount) = lamp.sample(p.at, p.normal);
                     let [r, g, b, strength] = lamp.color_intensity;
                     // What is as close to the lamp as it is large is the lamp itself.
                     let size = lamp.axis[3].max(1.0e-3);
-                    let until = 1.0 - size / toward.length().max(size);
-                    (toward, Vec3::new(r, g, b) * (strength * amount), until)
+                    (toward, Vec3::new(r, g, b) * (strength * amount), Some(size))
                 }
             };
             if part == Vec3::ZERO {
                 continue;
             }
-            *rays += 1;
-            let blocks = |hit: &_| self.scene.solid(hit);
-            if !self.scene.bvh.any(p.at, toward, 0.0, until, blocks) {
-                sum += part;
-            }
+            *rays += views.len() as u64;
+            let sees = |from: &&Vec3| {
+                let (toward, until) = match size {
+                    None => (toward, FAR),
+                    Some(size) => {
+                        let toward = p.at + toward - **from;
+                        (toward, 1.0 - size / toward.length().max(size))
+                    }
+                };
+                let blocks = |hit: &_| self.scene.solid(hit);
+                !self.scene.bvh.any(**from, toward, 0.0, until, blocks)
+            };
+            sum += part * (views.iter().filter(sees).count() as f32 / views.len() as f32);
         }
         sum
     }
 
     /// The light at `p`, the `texel`th place asked for, or `None` when it is inside of something:
     /// most of what is around it shows its back.
-    pub fn at(&self, p: &Point, texel: u64, rays: &mut u64) -> Option<Lits> {
+    pub fn at(&self, p: &Point, views: &[Vec3], texel: u64, rays: &mut u64) -> Option<Lits> {
         let mut inside = 0;
         // Of the rays and of their squares.
         let mut sums = [[Vec3::ZERO; 2]; MAX_LIGHTMAP_LAYERS];
@@ -179,7 +189,7 @@ impl Tracer<'_> {
                     break;
                 }
                 for (sum, light) in found.iter_mut().zip(self.layers) {
-                    *sum += left * self.lamps(light, &from, rays);
+                    *sum += left * self.lamps(light, &from, &[from.at], rays);
                 }
                 uv = random.pair();
             }
@@ -198,7 +208,7 @@ impl Tracer<'_> {
             let spread = (squares / count - lit.around * lit.around).max(Vec3::ZERO);
             lit.variance = spread / (count - 1.0).max(1.0);
             if light.direct {
-                lit.straight = self.lamps(light, p, rays);
+                lit.straight = self.lamps(light, p, views, rays);
             }
         }
         Some(lits)

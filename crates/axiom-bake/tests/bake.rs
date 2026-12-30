@@ -171,6 +171,11 @@ fn direct_light_is_that_of_the_engine_with_shadows() {
         vec![floor(), lamp("lamp", [0.0, 2.0, 0.0], light), shade],
     );
     let report = lab.bake(json!({"layers": direct(), "bounces": 0}));
+    // The lamp is off for it now.
+    assert_eq!(
+        report["without_light"],
+        json!({"count": 1, "first": ["shade"]})
+    );
     let image = lab.image();
     for (x, z) in [(0.0f32, 0.0f32), (1.0, 0.5), (2.0, 2.0), (1.5, -1.0)] {
         let distance = Vec3::new(x, 2.0, z).length();
@@ -811,7 +816,17 @@ fn a_bake_can_be_ended() {
     };
     let error = lab.run(json!({"layers": sky()}), "out", &run).unwrap_err();
     assert!(error.contains("ended"), "{error}");
+    for folder in [lab.pack().join("cache"), lab.0.join("out/cache")] {
+        let run = Run {
+            cache: Some(&folder),
+            progress: &|_, _| true,
+            ..run
+        };
+        let error = lab.run(json!({"layers": sky()}), "out", &run).unwrap_err();
+        assert!(error.contains("the cache must not"), "{error}");
+    }
     assert_eq!(fs::read_dir(&lab.0).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(lab.pack()).unwrap().count(), 2);
 }
 
 /// Against many more rays: less noise, and the shadows around the feet of things still there.
@@ -874,4 +889,46 @@ fn light_straight_from_a_lamp_is_not_smoothed() {
             "{all} {straight} {around}"
         );
     }
+}
+
+#[test]
+fn a_texel_shows_the_shadow_of_all_of_it() {
+    let light = json!({"kind": "point", "range": 6, "intensity": 2});
+    let entities = vec![
+        floor(),
+        lamp("lamp", [0.0, 2.0, 0.0], light),
+        cube("shade", [-0.6, 1.0, 0.1], [0.6, 0.1, 0.5]),
+        // Beside the floor: its shadow is not on it.
+        cube("wall", [2.25, 0.5, 0.0], [0.5, 1.0, 4.0]),
+    ];
+    let lab = Lab::new(0.0, entities);
+    let bake = |density: u32| {
+        let out = format!("{density}");
+        let job = json!({"layers": direct(), "bounces": 0, "texels_per_meter": density});
+        let report = lab.try_bake(job, &out, 6).unwrap();
+        (lab.image_of(&out), report)
+    };
+    let ((coarse, report), (fine, fine_report)) = (bake(4), bake(64));
+    let (mut half, step) = (0, 4.0 / 16.0);
+    for z in -7..=7 {
+        for x in -7..=7 {
+            let (x, z) = (x as f32 * step, z as f32 * step);
+            let seen = coarse.floor(&report, x, z).x;
+            let mut mean = 0.0;
+            for i in 0..64 {
+                let part = |i: i32| ((i as f32 + 0.5) / 8.0 - 0.5) * step;
+                mean += fine.floor(&fine_report, x + part(i % 8), z + part(i / 8)).x / 64.0;
+            }
+            let open = 2.0 * (1.0 - Vec3::new(x, 2.0, z).length() / 6.0).powi(2) * 2.0
+                / Vec3::new(x, 2.0, z).length();
+            half += usize::from(mean > open * 0.3 && mean < open * 0.7);
+            assert!((seen - mean).abs() < open * 0.16, "{x} {z}: {seen} {mean}");
+        }
+    }
+    assert!(half > 5, "{half}");
+    // The outermost texels reach over the edge, but not into the wall.
+    let distance = 8.0f32.sqrt();
+    let open = 2.0 * (1.0 - distance / 6.0).powi(2) * 2.0 / distance;
+    let edge = coarse.floor(&report, 2.0, 0.0).x;
+    assert!((edge - open).abs() < 0.01, "{edge} {open}");
 }
