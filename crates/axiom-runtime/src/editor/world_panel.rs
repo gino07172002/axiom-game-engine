@@ -1056,13 +1056,10 @@ impl WorldPanel {
                     let value = if rows.effect(&effect) { "off" } else { "on" };
                     return Some(WorldRequest::Post(effect, value.into()));
                 }
-                // One with more digits than are shown is not rounded by looking at it.
                 let id = name.strip_prefix("post_")?;
                 let at = SETTINGS.iter().position(|s| s.id == id)?;
-                let (now, value) = (authored(&rows.post)[at], self.draft[at]);
-                let new = format!("{value:.*}", SETTINGS[at].decimals);
-                let same = value == now || new.parse() == Ok(now);
-                return (!same).then(|| WorldRequest::Post(id.into(), new));
+                let value = format!("{:.*}", SETTINGS[at].decimals, self.draft[at]);
+                return Some(WorldRequest::Post(id.into(), value));
             }
         })
     }
