@@ -1,5 +1,19 @@
 # WORKLOG
 
+## 2026-12-30 — Claude (Opus 5.6) — The form on Axiom UI, first in the Prefab panel (stage I1; branch `lightmap-bake`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: from `90c16a5`.
+
+**Done:** `form_lines.rs` (which lines a value has: groups, Advanced, pages; no interface), `form_view.rs` (every kind of field: typing, dragging, switches, menus, finding an object, colours, JSON), `Rows` reports a press that slides. The Prefab panel is its first user. The other forms are still egui's.
+
+**Checked:** CHECKS. Not tried by hand in the window.
+
+**Learned:** the pictures showed two bugs that the tests did not ask about: the colour picker began at another colour (`Hsva` of egui is of a linear colour, the picker's of the one shown), and it wrote its code over the name of the field. Reading the diff found that an object search scrolled out of sight was written as the object's name.
+
+**Known:** no array items can be added or moved yet, nothing filters, changes are not shown in the scene before Apply (I2). One mutant lives: a component is not changed while there are edits, which the locked buttons ensure already.
+
+**Next:** I2, arrays, the filter, live writes, and the Resource panel.
+
 ## 2026-12-30 — Claude (Opus 5.6) — The Input Map and World tabs are drawn by Axiom UI (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `d7b074b..28987ee`.

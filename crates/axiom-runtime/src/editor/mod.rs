@@ -8,6 +8,8 @@ pub(crate) mod debug;
 mod dialogs;
 mod dock_lists;
 mod form;
+mod form_lines;
+mod form_view;
 pub(crate) mod game;
 mod graph;
 mod hierarchy_panel;
@@ -74,6 +76,8 @@ mod dock_lists_tests;
 mod dock_tests;
 #[cfg(test)]
 mod followup_tests;
+#[cfg(test)]
+mod form_view_tests;
 #[cfg(test)]
 mod game_tests;
 #[cfg(test)]

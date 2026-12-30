@@ -18,7 +18,7 @@ pub(super) const MIXED: &str = "—";
 /// Array items drawn per page; longer arrays page so a frame never lays out thousands.
 pub(super) const PAGE: usize = 32;
 
-fn escape(key: &str) -> String {
+pub(super) fn escape(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }
 
@@ -75,7 +75,7 @@ pub(super) struct Spec {
 }
 
 impl Spec {
-    fn auto() -> Self {
+    pub(super) fn auto() -> Self {
         Spec {
             kind: Kind::Auto,
             min: None,
@@ -154,8 +154,25 @@ impl Spec {
         spec
     }
 
-    fn child(&self, key: &str) -> Option<&Spec> {
+    pub(super) fn child(&self, key: &str) -> Option<&Spec> {
         self.fields.get(key).or(self.any.as_deref())
+    }
+
+    pub(super) fn range(&self) -> (f64, f64) {
+        (
+            self.min.unwrap_or(f64::NEG_INFINITY),
+            self.max.unwrap_or(f64::INFINITY),
+        )
+    }
+
+    /// How far a number that is `x` goes with a point of a drag.
+    pub(super) fn speed(&self, x: f64) -> f64 {
+        let (lo, hi) = self.range();
+        if lo.is_finite() && hi.is_finite() && hi > lo {
+            ((hi - lo) / 400.0).clamp(0.001, 10.0)
+        } else {
+            (x.abs() * 0.01).max(0.01)
+        }
     }
 
     /// The spec of the value at JSON `pointer` under this one (a resource projection).
@@ -173,7 +190,7 @@ impl Spec {
     }
 
     /// The kind to draw `v` with: the schema's when it fits the value, else from the shape.
-    fn kind_for(&self, key: &str, v: &Value) -> Kind {
+    pub(super) fn kind_for(&self, key: &str, v: &Value) -> Kind {
         let numbers = |n: usize| {
             v.as_array()
                 .is_some_and(|a| a.len() == n && a.iter().all(Value::is_number))
@@ -224,6 +241,13 @@ pub(super) struct SpecCache {
 impl SpecCache {
     pub fn clear(&mut self) {
         self.map.clear();
+    }
+
+    /// Gives `id`, which no registry knows, the schema `node`.
+    #[cfg(test)]
+    pub fn put(&mut self, id: &str, node: &Value) {
+        let spec = Arc::new(Spec::compile(node));
+        self.map.insert(id.to_owned(), (None, spec));
     }
 
     pub fn get(&mut self, registry: &axiom_core::Registry, world: &World, id: &str) -> Arc<Spec> {
@@ -355,7 +379,7 @@ pub(super) fn show(ui: &mut Ui, ctx: &mut Ctx, spec: &Spec, value: &mut Value, i
 }
 
 /// Whether the field at `pointer` (or something under it) matches the filter.
-fn matches_filter(filter: &str, pointer: &str, v: &Value) -> bool {
+pub(super) fn matches_filter(filter: &str, pointer: &str, v: &Value) -> bool {
     if filter.is_empty() || pointer.to_lowercase().contains(filter) {
         return true;
     }
@@ -388,7 +412,13 @@ fn object_fields(
     // Schema order is not meaningful (alphabetical); the value's own order is kept.
     let keys: Vec<String> = map.keys().cloned().collect();
     let advanced = if depth == 0 && ctx.filter.is_empty() {
-        advanced_keys(ctx, spec, &keys)
+        advanced_keys(
+            ctx.base,
+            ctx.mixed,
+            |pointer| ctx.marked(pointer),
+            spec,
+            &keys,
+        )
     } else {
         vec![]
     };
@@ -451,7 +481,13 @@ fn object_fields(
 /// Top-level fields drawn under "Advanced": still equal (committed) to the component's default,
 /// not mixed across the selection, not a prefab override, not the header's `enabled`. Only
 /// when that leaves at least two fields above and hides at least two.
-fn advanced_keys(ctx: &Ctx, spec: &Spec, keys: &[String]) -> Vec<String> {
+pub(super) fn advanced_keys(
+    base: &Value,
+    mixed: &HashSet<String>,
+    marked: impl Fn(&str) -> bool,
+    spec: &Spec,
+    keys: &[String],
+) -> Vec<String> {
     let Some(Value::Object(default)) = &spec.value_default else {
         return vec![];
     };
@@ -461,12 +497,11 @@ fn advanced_keys(ctx: &Ctx, spec: &Spec, keys: &[String]) -> Vec<String> {
             let pointer = format!("/{}", escape(key));
             key.as_str() != "enabled"
                 && default.get(key.as_str()).is_some()
-                && ctx.base.get(key.as_str()) == default.get(key.as_str())
-                && !ctx
-                    .mixed
+                && base.get(key.as_str()) == default.get(key.as_str())
+                && !mixed
                     .iter()
                     .any(|m| m == &pointer || m.starts_with(&format!("{pointer}/")))
-                && !ctx.marked(&pointer)
+                && !marked(&pointer)
         })
         .cloned()
         .collect();
@@ -479,7 +514,7 @@ fn advanced_keys(ctx: &Ctx, spec: &Spec, keys: &[String]) -> Vec<String> {
 
 /// Up to `limit` characters of `v` as compact text (… when cut), without serializing the
 /// whole value: closed object headers draw this every frame.
-fn summarize(v: &Value, out: &mut String, limit: usize) {
+pub(super) fn summarize(v: &Value, out: &mut String, limit: usize) {
     if out.chars().count() >= limit {
         return;
     }
@@ -656,7 +691,7 @@ fn picker_below(ui: &mut Ui, ctx: &mut Ctx, kind: &Kind, v: &mut Value, pointer:
     true
 }
 
-fn small_numbers(v: &Value) -> bool {
+pub(super) fn small_numbers(v: &Value) -> bool {
     v.as_array()
         .is_some_and(|a| (1..=4).contains(&a.len()) && a.iter().all(Value::is_number))
 }
@@ -850,15 +885,8 @@ fn array(
 }
 
 fn drag_f64(ui: &mut Ui, x: &mut f64, spec: &Spec, mixed: bool, prefix: &str) -> egui::Response {
-    let (lo, hi) = (
-        spec.min.unwrap_or(f64::NEG_INFINITY),
-        spec.max.unwrap_or(f64::INFINITY),
-    );
-    let speed = if lo.is_finite() && hi.is_finite() && hi > lo {
-        ((hi - lo) / 400.0).clamp(0.001, 10.0)
-    } else {
-        (x.abs() * 0.01).max(0.01)
-    };
+    let (lo, hi) = spec.range();
+    let speed = spec.speed(*x);
     let mut drag = egui::DragValue::new(x)
         .speed(speed)
         .range(lo..=hi)
@@ -876,7 +904,7 @@ fn drag_f64(ui: &mut Ui, x: &mut f64, spec: &Spec, mixed: bool, prefix: &str) ->
 
 /// Writes `x`; a value that was an integer stays an integer while `x` is whole (integer
 /// fields typed only as numbers would refuse `33.0`).
-fn set_f64(v: &mut Value, x: f64) {
+pub(super) fn set_f64(v: &mut Value, x: f64) {
     if !x.is_finite() {
         return;
     }
@@ -1149,7 +1177,7 @@ fn entity(
     (changed, r.rect)
 }
 
-fn has_component(world: &World, e: &axiom_core::Entity, component: &str) -> bool {
+pub(super) fn has_component(world: &World, e: &axiom_core::Entity, component: &str) -> bool {
     e.components.contains_key(component)
         || e.prefab
             .as_ref()
@@ -1574,31 +1602,6 @@ pub(super) fn hints_for(
         return serde_json::to_value(schema).ok();
     }
     registry.get(component).cloned()
-}
-
-/// A form over `value` without selection context (prefab defaults, resource projections).
-pub(super) fn edit_plain(
-    ui: &mut Ui,
-    world: &World,
-    spec: &Spec,
-    id: &str,
-    value: &mut Value,
-    picker: &mut Option<Picker>,
-) -> Out {
-    let base = value.clone();
-    let mixed = HashSet::new();
-    let mut ctx = Ctx {
-        world,
-        world_version: 0,
-        base: &base,
-        mixed: &mixed,
-        filter: "",
-        structural: false,
-        picker,
-        rects: None,
-        overrides: None,
-    };
-    show(ui, &mut ctx, spec, value, id)
 }
 
 #[cfg(test)]

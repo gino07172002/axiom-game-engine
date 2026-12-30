@@ -15,7 +15,7 @@ use super::{theme, Editor};
 use anyhow::{Context, Result};
 use axiom_ui::{
     wgpu, ActionRef, App, AxiomWgpuRenderer, Color, FontSystem, KeyModifiers, PointerButton,
-    ResourceHandle, UiKeyEvent, UiSession, WidgetPaintProvider,
+    ResourceHandle, TypedValue, UiKeyEvent, UiSession, WidgetPaintProvider,
 };
 use egui::{Color32, Event, ImeEvent, Key, Pos2, TextureId, Ui};
 use std::cell::RefCell;
@@ -771,6 +771,27 @@ impl Panel {
         self.session.reset_edit_state(1, id);
     }
 
+    /// Marks all of the text in the field `id`, which has just started anew.
+    pub(crate) fn select_all(&mut self, id: &str) {
+        self.set_widget(id, "sel_anchor", TypedValue::Int(0));
+    }
+
+    /// A value the widget `id` keeps to itself: whether it is open.
+    pub(crate) fn widget(&self, id: &str, key: &str) -> Option<&TypedValue> {
+        let engine = &self.session.engine;
+        let id = engine.instance_id_by_author(id)?;
+        engine.instances.state(&id)?.get(key)
+    }
+
+    pub(crate) fn set_widget(&mut self, id: &str, key: &str, value: TypedValue) {
+        let engine = &mut self.session.engine;
+        let state = engine.instance_id_by_author(id);
+        if let Some(state) = state.and_then(|id| engine.instances.state_mut(&id)) {
+            state.insert(key.to_owned(), value);
+            engine.mark_dirty_paint();
+        }
+    }
+
     /// A key went down for the panel, also one typed before the field it is for was open.
     pub(crate) fn pressed(&self, ui: &Ui, key: Key) -> bool {
         self.replayed.contains(&key) || ui.input(|i| i.key_pressed(key))
@@ -1311,6 +1332,16 @@ impl Panels {
     }
     pub(super) fn rect(&self, name: &str, id: &str) -> Option<egui::Rect> {
         self.get(name).rect(id)
+    }
+    /// The flag `name` of the document.
+    pub(super) fn flag(&mut self, name: &str, flag: &str) -> Option<bool> {
+        let panel = self.list.iter_mut().find(|(n, _)| *n == name);
+        panel.expect("no panel").1.session().state_bool(flag)
+    }
+    /// Where the panel shows the text `label`.
+    pub(super) fn places(&mut self, name: &str, label: &str) -> Vec<egui::Rect> {
+        let panel = self.list.iter_mut().find(|(n, _)| *n == name);
+        panel.expect("no panel").1.text_places(label).unwrap()
     }
     /// The panel shows the text `label`.
     pub(super) fn says(&mut self, name: &str, label: &str) -> bool {

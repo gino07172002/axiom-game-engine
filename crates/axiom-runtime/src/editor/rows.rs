@@ -51,6 +51,9 @@ pub(crate) const TOOL: f32 = 15.0;
 /// How far the pointer moves with a row or a tile held before it drags it.
 const DRAG: f32 = 6.0;
 
+/// How far it moves before a press is a [`Slide`]: as a number field of Axiom UI.
+const SLIDE: f32 = 3.0;
+
 /// Where on a row something dragged would land.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Drop {
@@ -107,6 +110,18 @@ pub(crate) struct Drag {
     pub to: Option<[f32; 2]>,
 }
 
+/// The left button held on a row and moved to the side, as on a number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Slide {
+    pub id: u64,
+    /// Where it went down, from the left end of the row.
+    pub from: f32,
+    /// How far it is to the right of that now.
+    pub by: f32,
+    /// It was let go.
+    pub done: bool,
+}
+
 /// The rows of a list and where it is scrolled to.
 #[derive(Default)]
 pub(crate) struct Rows {
@@ -137,6 +152,12 @@ pub(crate) struct Rows {
     pressed_at: [(f32, f32, bool, u64); 3],
     /// Rows can be dragged, also out of the list.
     pub draggable: bool,
+    /// A row reports [`Slide`]s; not together with `draggable`.
+    pub slidable: bool,
+    /// The one going on, and whether the pointer left the reach of a click.
+    slide: Option<(Slide, bool)>,
+    /// The last of each one since they were asked for.
+    slides: Vec<Slide>,
     /// What the parts of a row are, where that can change: a press counts only on the same ones.
     pub shape: u64,
     /// A click can open a text field over a row: what is typed after it is not for shortcuts.
@@ -284,6 +305,17 @@ impl Rows {
         self.drags.drain(..)
     }
 
+    /// How far the presses since this was last asked slid. One that is over without a release
+    /// ([`Rows::release`]) says no more.
+    pub(crate) fn slides(&mut self) -> std::vec::Drain<'_, Slide> {
+        self.slides.drain(..)
+    }
+
+    /// The left button is held and slid.
+    pub(crate) fn sliding(&self) -> bool {
+        self.slide.is_some_and(|(_, moved)| moved)
+    }
+
     /// The row at `y` below the top of the list as it was last painted, and how far down in the
     /// row that is (0 to 1).
     pub(crate) fn under(&self, y: f32) -> Option<(u64, f32)> {
@@ -305,6 +337,8 @@ impl Rows {
         self.drag = None;
         self.pressed = [None; 3];
         self.drags.retain(|drag| drag.to.is_some());
+        self.slide = None;
+        self.slides.retain(|slide| slide.done);
     }
 
     /// As the wheel does. `true`: it has to be drawn anew.
@@ -729,6 +763,16 @@ impl WidgetPaintProvider for RowsWidget {
                     rows.grab = Some((id, [x, y]));
                     // It may be dragged out of the panel.
                     ctx.request_capture = Some(true);
+                } else if let Some(id) = id.filter(|_| left && rows.slidable) {
+                    let from = x - ctx.rect.x;
+                    let slide = Slide {
+                        id,
+                        from,
+                        by: 0.0,
+                        done: false,
+                    };
+                    rows.slide = Some((slide, false));
+                    ctx.request_capture = Some(true);
                 }
                 true
             }
@@ -737,6 +781,16 @@ impl WidgetPaintProvider for RowsWidget {
                 if let Some((id, _)) = rows.grab.take_if(far) {
                     rows.drags.push(Drag { id, to: None });
                     rows.pressed[0] = None;
+                }
+                if let Some((mut slide, moved)) = rows.slide {
+                    slide.by = x - ctx.rect.x - slide.from;
+                    if moved || slide.by.abs() > SLIDE {
+                        rows.slide = Some((slide, true));
+                        rows.pressed[0] = None;
+                        rows.slides.retain(|s| s.done);
+                        rows.slides.push(slide);
+                    }
+                    return true;
                 }
                 if let (Some(on), Some(thumb)) = (rows.drag, rows.thumb(ctx.rect)) {
                     let room = (ctx.rect.h - thumb.h).max(1.0);
@@ -759,6 +813,18 @@ impl WidgetPaintProvider for RowsWidget {
                     }
                     rows.grab = None;
                     ctx.request_capture = Some(false);
+                }
+                if let Some((slide, moved)) = rows.slide.take_if(|_| left) {
+                    ctx.request_capture = Some(false);
+                    if moved {
+                        rows.slides.retain(|s| s.done);
+                        rows.slides.push(Slide {
+                            by: x - ctx.rect.x - slide.from,
+                            done: true,
+                            ..slide
+                        });
+                        return true;
+                    }
                 }
                 if left && rows.drag.take().is_some() {
                     ctx.request_capture = Some(false);
@@ -800,6 +866,61 @@ impl WidgetPaintProvider for RowsWidget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list of three rows of 20 points in a session of its own.
+    fn session() -> (axiom_ui::UiSession, Arc<Mutex<Rows>>) {
+        let shared = Arc::new(Mutex::new(Rows::new(1.0)));
+        let mut session = axiom_ui::App::new()
+            .register_widget("Rows", Arc::new(RowsWidget(shared.clone())))
+            .load_aul("use Studio\nWindow #root \"\":\n  Rows #rows fill\n")
+            .into_session()
+            .unwrap();
+        session.resolve_display_list_ref(200.0, 100.0, 0.0).unwrap();
+        let mut rows = shared.lock().unwrap();
+        (rows.height, rows.slidable) = (20.0, true);
+        rows.fill(100.0, 3, 1, |at, row| {
+            row.id(at as u64 + 10);
+        });
+        drop(rows);
+        (session, shared)
+    }
+
+    #[test]
+    fn a_press_that_moves_to_the_side_slides_and_does_not_click() {
+        let (mut session, rows) = session();
+        let mut point = |kind: &str, x: f32, y: f32| {
+            session
+                .pointer_event(1, kind, PointerButton::Left, x, y)
+                .unwrap();
+            let mut rows = rows.lock().unwrap();
+            let slides: Vec<_> = rows
+                .slides()
+                .map(|s| (s.id, s.from, s.by, s.done))
+                .collect();
+            (slides, rows.clicks().count())
+        };
+        // Within the reach of a click it is one.
+        assert_eq!(point("pointerdown", 50.0, 30.0), (vec![], 0));
+        assert_eq!(point("pointermove", 52.0, 30.0), (vec![], 0));
+        assert_eq!(point("pointerup", 52.0, 30.0), (vec![], 1));
+        // Beyond it, it slides: also over other rows, outside the list and back at the start.
+        point("pointerdown", 50.0, 30.0);
+        for (x, y) in [(60.0, 30.0), (90.0, 55.0), (-40.0, 300.0), (50.0, 30.0)] {
+            let slid = vec![(11, 50.0, x - 50.0, false)];
+            assert_eq!(point("pointermove", x, y), (slid, 0));
+        }
+        assert_eq!(
+            point("pointerup", 70.0, 30.0),
+            (vec![(11, 50.0, 20.0, true)], 0)
+        );
+        assert_eq!(point("pointermove", 90.0, 30.0), (vec![], 0));
+        // Broken off, it says nothing more.
+        point("pointerdown", 50.0, 30.0);
+        point("pointermove", 60.0, 30.0);
+        rows.lock().unwrap().release();
+        assert_eq!(point("pointermove", 80.0, 30.0), (vec![], 0));
+        assert_eq!(point("pointerup", 80.0, 30.0), (vec![], 0));
+    }
 
     #[test]
     fn a_scrolled_list_writes_only_the_rows_that_come_in() {

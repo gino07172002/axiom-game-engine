@@ -430,7 +430,7 @@ fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
     }
 }
 
-fn key(key: Key, pressed: bool) -> Event {
+pub(super) fn key(key: Key, pressed: bool) -> Event {
     Event::Key {
         key,
         physical_key: None,

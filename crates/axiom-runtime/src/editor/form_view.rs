@@ -1,0 +1,1297 @@
+//! A form in a panel: its lines ([`super::form_lines`]) in `Rows`, a real field over the value that
+//! is typed, and the colour picker over the colour that is picked. A panel has [`FORM`] in its
+//! document, gives [`FormView::input`] the value after `Panel::begin`, and calls
+//! [`FormView::write`] in `Panel::end` and [`FormView::after`] after it.
+use super::asset_browser::AssetDrag;
+use super::canvas::Key as Hash;
+use super::form::{self, Kind, Spec, MIXED};
+use super::form_lines::{dragged, Folds, Form, Line, What};
+use super::icons::Icon;
+use super::panel::{Panel, PanelMenu};
+use super::parts;
+use super::rows::{Cell, Click, Drop, Row, Slide, Text, GAP, TOOL};
+use super::theme::{ACCENT, ERROR, FIELD, MUTED, PREFAB, TEXT, WARNING};
+use super::Editor;
+use axiom_core::World;
+use axiom_ui::{PointerButton, TypedValue};
+use egui::{Color32, DragAndDrop, Event, Key, Ui};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The part of a panel's document a form is. Of the colour picker only what it opens is to be
+/// seen: a narrow one writes beside itself.
+pub(super) const FORM: &str = "    Overlay #grid fill clip=true visible=@form:
+      Rows #rows fill
+      Overlay #shade x=@colour_x y=@cell_y w=1 h=22 clip=true visible=@colouring:
+        ColorPicker #colour w=1 h=22 show_alpha=@see_through <-> colour
+      Input #cell x=@cell_x y=@cell_y w=@cell_w h=24 font=12.5 visible=@editing <-> cell
+";
+/// Its menus: what is picked comes to [`Editor::take_pick`].
+pub(super) const MENU: &str = "form";
+
+const HEIGHT: f32 = 25.0;
+const INDENT: f32 = 12.0;
+/// The names, and where the values begin.
+const LABEL: f32 = 96.0;
+const START: f32 = 6.0 + LABEL + GAP;
+const SWATCH: f32 = 14.0;
+/// The menu entry that asks for a name not in it.
+const NEW: &str = "\u{0}new";
+
+/// What a form is about besides its value.
+pub(super) struct About<'a> {
+    pub world: &'a World,
+    pub world_version: u64,
+    pub spec: &'a Spec,
+    pub base: &'a Value,
+    pub mixed: &'a HashSet<String>,
+    pub filter: &'a str,
+    pub marked: &'a dyn Fn(&str) -> bool,
+    pub editable: bool,
+}
+
+/// What the input came to.
+#[derive(Default)]
+pub(super) struct Heard {
+    pub changed: bool,
+    /// For [`Editor::open_form_menu`].
+    pub menu: Option<Menu>,
+}
+
+pub(super) struct Menu {
+    at: egui::Pos2,
+    choices: Vec<(String, String)>,
+    now: String,
+}
+
+/// A value that is typed.
+struct Edit {
+    line: Line,
+    part: usize,
+    text: String,
+    was: String,
+    /// The field has the keyboard.
+    open: bool,
+}
+
+/// A number that is dragged.
+struct Held {
+    line: Line,
+    part: usize,
+    from: f64,
+    /// Those of a rotation when it began: the other two stay.
+    angles: [f32; 3],
+    before: Value,
+    /// How far, with what the keys held made of each step.
+    way: f64,
+    by: f32,
+}
+
+/// The objects a reference can be to, under its line.
+struct Pick {
+    pointer: String,
+    has: Option<String>,
+    query: String,
+    found: Vec<usize>,
+    /// The world and the query that were searched.
+    of: Option<(u64, String)>,
+}
+
+enum Shown {
+    Line(Line),
+    /// An object of the world; none.
+    Choice(Option<usize>),
+}
+
+pub(super) struct FormView {
+    folds: Folds,
+    shown: Vec<Shown>,
+    /// Another one whenever something shown changed; none is used twice.
+    stamp: u64,
+    built: Option<u64>,
+    edit: Option<Edit>,
+    held: Option<Held>,
+    pick: Option<Pick>,
+    /// The line whose menu is open.
+    menu: Option<Line>,
+    /// The colour that is picked, and what the picker was last given or gave.
+    colour: Option<(Line, String, bool)>,
+    /// The angles last given to a rotation: one that is dragged leaves the others alone.
+    angles: Option<(String, [f32; 3], [f32; 4])>,
+}
+
+impl Default for FormView {
+    fn default() -> Self {
+        Self {
+            folds: Folds::default(),
+            shown: vec![],
+            stamp: stamp(),
+            built: None,
+            edit: None,
+            held: None,
+            pick: None,
+            menu: None,
+            colour: None,
+            angles: None,
+        }
+    }
+}
+
+fn stamp() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+fn id_of(shown: &Shown) -> u64 {
+    let mut key = Hash::default();
+    match shown {
+        Shown::Choice(at) => key.add(at),
+        Shown::Line(line) => key.add((&line.pointer, std::mem::discriminant(&line.what))),
+    };
+    key.finish()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Part {
+    Name,
+    Swatch,
+    Value(usize),
+    Copy,
+    Reveal,
+}
+
+/// Where the parts of a line are.
+struct Place {
+    first: f32,
+    width: f32,
+    count: usize,
+}
+
+impl Place {
+    fn of(kind: &Kind, value: &Value, tools: bool, width: f32) -> Self {
+        let count = match kind {
+            Kind::Euler => 3,
+            Kind::Vec3 | Kind::Rect | Kind::Numbers | Kind::Color => {
+                value.as_array().map_or(1, Vec::len)
+            }
+            _ => 1,
+        };
+        let first = START
+            + if *kind == Kind::Color {
+                SWATCH + GAP
+            } else {
+                0.0
+            };
+        let after = if tools { 2.0 * (TOOL + GAP) } else { 0.0 };
+        let room = width - first - 6.0 - after - GAP * (count - 1) as f32;
+        let width = match kind {
+            Kind::Bool => 44.0,
+            _ => (room / count as f32).max(24.0),
+        };
+        Self {
+            first,
+            width,
+            count,
+        }
+    }
+
+    fn x(&self, part: usize) -> f32 {
+        self.first + part as f32 * (self.width + GAP)
+    }
+
+    fn part(&self, x: f32) -> Part {
+        if x < START - GAP * 0.5 {
+            return Part::Name;
+        }
+        if x < self.first - GAP * 0.5 {
+            return Part::Swatch;
+        }
+        match ((x - self.first + GAP * 0.5) / (self.width + GAP)) as usize {
+            at if at < self.count => Part::Value(at),
+            _ if x < self.x(self.count) + TOOL + GAP * 0.5 => Part::Copy,
+            _ => Part::Reveal,
+        }
+    }
+}
+
+fn quaternion(value: &Value) -> Option<[f32; 4]> {
+    let q: Vec<f32> = (value.as_array()?.iter())
+        .filter_map(|x| x.as_f64().map(|x| x as f32))
+        .collect();
+    q.try_into().ok()
+}
+
+fn numeric(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Int
+            | Kind::Number
+            | Kind::Euler
+            | Kind::Vec3
+            | Kind::Rect
+            | Kind::Numbers
+            | Kind::Color
+    )
+}
+
+fn short(x: f64) -> String {
+    let text = format!("{x:.4}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" { "0" } else { text }.to_owned()
+}
+
+fn colour_of(value: &Value) -> Option<Color32> {
+    let c: Vec<f32> = (value.as_array()?.iter())
+        .map(|x| x.as_f64().unwrap_or(0.0) as f32)
+        .collect();
+    let [r, g, b] = [0, 1, 2].map(|at| {
+        let x = c.get(at).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        egui::ecolor::gamma_u8_from_linear_f32(x)
+    });
+    let a = c.get(3).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+    Some(Color32::from_rgba_unmultiplied(
+        r,
+        g,
+        b,
+        (a * 255.0).round() as u8,
+    ))
+}
+
+/// The names a reference can have: the keys of a map of a resource.
+fn names<'a>(world: &'a World, kind: &Kind) -> Option<Vec<&'a String>> {
+    let (resource, at) = location(kind)?;
+    let map = world.resources.get(resource).and_then(|r| r.pointer(at));
+    let map = map.and_then(Value::as_object);
+    Some(map.map(|o| o.keys().collect()).unwrap_or_default())
+}
+
+fn location(kind: &Kind) -> Option<(&str, &str)> {
+    match kind {
+        Kind::Event => Some(("behavior.program", "/events")),
+        Kind::Key { resource, pointer } => Some((resource, pointer)),
+        _ => None,
+    }
+}
+
+/// `kind:id` of the asset a reference is to, if that is there.
+fn asset(world: &World, kind: &Kind, value: &Value) -> Option<String> {
+    let (at, now) = (location(kind)?, value.as_str()?);
+    let mut kinds = axiom_core::assets::AssetKind::ALL.into_iter();
+    let asset = kinds.find(|k| k.location() == Some(at))?;
+    let known = names(world, kind)?.iter().any(|name| *name == now);
+    known.then(|| format!("{}:{now}", asset.name()))
+}
+
+impl About<'_> {
+    fn spec_of(&self, line: &Line) -> Spec {
+        self.spec
+            .at(&line.pointer)
+            .cloned()
+            .unwrap_or_else(Spec::auto)
+    }
+
+    /// What a number of `kind` keeps to.
+    fn number(&self, line: &Line, kind: &Kind) -> Spec {
+        let mut spec = self.spec_of(line);
+        match kind {
+            Kind::Euler => (spec.min, spec.max) = (Some(-36000.0), Some(36000.0)),
+            Kind::Color => {
+                (spec.min, spec.max) = (spec.min.or(Some(0.0)), spec.max.or(Some(1.0)));
+            }
+            _ => {}
+        }
+        spec
+    }
+
+    /// The part differs across the selection, and was not edited since.
+    fn is_mixed(&self, line: &Line, kind: &Kind, part: usize, value: &Value) -> bool {
+        let same = |at: &str| self.base.pointer(at) == value.pointer(at);
+        let whole = &line.pointer;
+        if self.mixed.is_empty() {
+            return false;
+        }
+        match kind {
+            Kind::Euler => self.mixed.contains(&format!("{whole}/euler{part}")) && same(whole),
+            Kind::Vec3 | Kind::Rect | Kind::Numbers | Kind::Color => {
+                let at = format!("{whole}/{part}");
+                self.mixed.contains(&at) && same(&at)
+            }
+            _ => self.mixed.contains(whole) && same(whole),
+        }
+    }
+}
+
+impl FormView {
+    fn changed(&mut self) {
+        self.stamp = stamp();
+    }
+
+    /// The field typed in, the menu and what else is open belong to another value now.
+    pub(super) fn close(&mut self) {
+        (self.edit, self.held, self.pick) = (None, None, None);
+        (self.menu, self.colour, self.angles) = (None, None, None);
+        self.changed();
+    }
+
+    /// Something was typed that is not in the value yet.
+    pub(super) fn typing(&self) -> bool {
+        self.pick.is_none() && self.edit.as_ref().is_some_and(|edit| edit.text != edit.was)
+    }
+
+    fn angles(&self, pointer: &str, value: &Value) -> [f32; 3] {
+        let Some(rotation) = quaternion(value) else {
+            return [0.0; 3];
+        };
+        match &self.angles {
+            Some((of, angles, q)) if of == pointer && *q == rotation => *angles,
+            _ => super::viewport::degrees(&axiom_core::Transform {
+                rotation,
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn number(&self, line: &Line, kind: &Kind, part: usize, value: &Value) -> f64 {
+        match kind {
+            Kind::Euler => f64::from(self.angles(&line.pointer, value)[part.min(2)]),
+            Kind::Int | Kind::Number => value.as_f64().unwrap_or(0.0),
+            _ => value[part].as_f64().unwrap_or(0.0),
+        }
+    }
+
+    fn set_number(&mut self, line: &Line, kind: &Kind, part: usize, value: &mut Value, x: f64) {
+        match kind {
+            Kind::Int => *value = json!(x.round() as i64),
+            Kind::Number => form::set_f64(value, x),
+            Kind::Euler => {
+                let mut angles = self.angles(&line.pointer, value);
+                angles[part.min(2)] = x as f32;
+                let q = super::viewport::rotation(angles);
+                *value = json!(q);
+                self.angles = Some((line.pointer.clone(), angles, q));
+            }
+            _ => {
+                if let Some(item) = value.get_mut(part) {
+                    form::set_f64(item, x);
+                }
+            }
+        }
+    }
+
+    /// What the field starts with.
+    fn text(&self, line: &Line, kind: &Kind, part: usize, value: &Value) -> String {
+        match kind {
+            Kind::Euler => short(self.number(line, kind, part, value)),
+            Kind::Object | Kind::Array | Kind::Auto => value.to_string(),
+            _ if numeric(kind) => {
+                let x = self.number(line, kind, part, value);
+                let small = x as f32;
+                // One that came from an `f32` has digits nobody wrote.
+                if f64::from(small) == x {
+                    small.to_string()
+                } else {
+                    x.to_string()
+                }
+            }
+            _ => value.as_str().unwrap_or_default().to_owned(),
+        }
+    }
+
+    fn open(&mut self, about: &About, line: &Line, part: usize, value: &Value) {
+        let What::Field(kind) = &line.what else {
+            return;
+        };
+        let Some(now) = value.pointer(&line.pointer) else {
+            return;
+        };
+        let text = if about.is_mixed(line, kind, part, value) {
+            String::new()
+        } else {
+            self.text(line, kind, part, now)
+        };
+        self.edit = Some(Edit {
+            line: line.clone(),
+            part,
+            was: text.clone(),
+            text,
+            open: false,
+        });
+        self.changed();
+    }
+
+    /// Writes what was typed. `false`: nothing new, or nothing the value can be.
+    fn commit(&mut self, about: &About, edit: &Edit, value: &mut Value) -> bool {
+        let What::Field(kind) = &edit.line.what else {
+            return false;
+        };
+        self.changed();
+        if edit.text == edit.was {
+            return false;
+        }
+        let spec = about.number(&edit.line, kind);
+        let Some(now) = value.pointer_mut(&edit.line.pointer) else {
+            return false;
+        };
+        let before = now.clone();
+        match kind {
+            Kind::Object | Kind::Array | Kind::Auto => {
+                if let Ok(next) = serde_json::from_str(&edit.text) {
+                    *now = next;
+                }
+            }
+            _ if numeric(kind) => {
+                let text = edit.text.trim();
+                let text = spec.unit.as_deref().map_or(text, |unit| {
+                    text.strip_suffix(unit).unwrap_or(text).trim_end()
+                });
+                let typed = text.parse::<f64>().ok().filter(|x| x.is_finite());
+                let (lo, hi) = spec.range();
+                if let Some(x) = typed.filter(|_| lo <= hi) {
+                    self.set_number(&edit.line, kind, edit.part, now, x.clamp(lo, hi));
+                }
+            }
+            _ => *now = json!(edit.text),
+        }
+        *now != before
+    }
+
+    /// The next number or text after (`by` 1) or before (-1) the one that was typed.
+    fn step(&self, from: &Edit, by: isize, value: &Value) -> Option<(Line, usize)> {
+        let fields = self.shown.iter().flat_map(|shown| {
+            let field = match shown {
+                Shown::Line(line) => Some(line),
+                Shown::Choice(_) => None,
+            };
+            let count = field.map_or(0, |line| match &line.what {
+                What::Field(kind) if numeric(kind) => {
+                    let now = value.pointer(&line.pointer).unwrap_or(&Value::Null);
+                    Place::of(kind, now, false, 0.0).count
+                }
+                What::Field(Kind::Text | Kind::Auto) => 1,
+                _ => 0,
+            });
+            (0..count).filter_map(move |part| Some((field?, part)))
+        });
+        let fields: Vec<_> = fields.collect();
+        let is =
+            |(line, part): &(&Line, usize)| line.pointer == from.line.pointer && *part == from.part;
+        let to = fields.iter().position(is)?.checked_add_signed(by)?;
+        fields.get(to).map(|(line, part)| ((*line).clone(), *part))
+    }
+
+    fn line(&self, id: u64) -> Option<&Shown> {
+        self.shown.iter().find(|shown| id_of(shown) == id)
+    }
+
+    /// Runs the input of the frame on `value`. `picked`: what came from the form's menu.
+    pub(super) fn input(
+        &mut self,
+        ui: &Ui,
+        panel: &mut Panel,
+        about: &About,
+        value: &mut Value,
+        picked: Option<String>,
+    ) -> Heard {
+        let mut heard = Heard::default();
+        let width = panel.size("rows").x;
+        let mut rows = panel.rows();
+        if !panel.holds() {
+            rows.release();
+        }
+        let clicks: Vec<Click> = rows.clicks().collect();
+        let slides: Vec<Slide> = rows.slides().collect();
+        let sliding = rows.sliding();
+        drop(rows);
+        if !about.editable {
+            if let Some(held) = self.held.take() {
+                heard.changed |= self.put_back(held, value);
+            }
+            if self.edit.is_some() || self.pick.is_some() || self.colour.is_some() {
+                self.close();
+            }
+        }
+        heard.changed |= self.typed(ui, panel, about, value);
+        heard.changed |= self.coloured(panel, value);
+        if let Some(name) = picked {
+            match self.menu.take() {
+                Some(line) if name == NEW => self.open(about, &line, 0, value),
+                Some(line) if about.editable => {
+                    heard.changed |= self.set(&line, value, json!(name));
+                }
+                _ => {}
+            }
+        }
+        for slide in slides {
+            heard.changed |= self.slid(ui, about, slide, width, value);
+        }
+        let escape = panel.pressed(ui, Key::Escape) || ui.input(|i| i.key_pressed(Key::Escape));
+        if let Some(held) = self.held.take_if(|_| escape || !sliding) {
+            // Broken off: a release would have ended it.
+            panel.rows().release();
+            heard.changed |= self.put_back(held, value);
+        }
+        if escape && self.edit.is_none() && self.pick.take().is_some() {
+            self.changed();
+        }
+        if escape && self.colour.take().is_some() {
+            panel.session().close_overlays(1);
+        }
+        for click in clicks {
+            self.clicked(ui, panel, about, value, (click, width), &mut heard);
+        }
+        heard.changed |= self.dropped(ui, panel, about, value);
+        heard
+    }
+
+    fn put_back(&mut self, held: Held, value: &mut Value) -> bool {
+        self.changed();
+        self.set(&held.line, value, held.before)
+    }
+
+    fn set(&mut self, line: &Line, value: &mut Value, to: Value) -> bool {
+        let Some(now) = value.pointer_mut(&line.pointer).filter(|now| **now != to) else {
+            return false;
+        };
+        *now = to;
+        self.changed();
+        true
+    }
+
+    /// The field: Enter, Tab and a click elsewhere write it, Escape does not.
+    fn typed(&mut self, ui: &Ui, panel: &mut Panel, about: &About, value: &mut Value) -> bool {
+        let Some(edit) = self.edit.as_mut().filter(|edit| edit.open) else {
+            return false;
+        };
+        if let Some(typed) = panel
+            .session()
+            .state_str("cell")
+            .filter(|t| *t != edit.text)
+        {
+            typed.clone_into(&mut edit.text);
+            if let Some(pick) = &mut self.pick {
+                pick.query.clone_from(&edit.text);
+                self.stamp = stamp();
+            }
+        }
+        let [escape, enter, tab] =
+            [Key::Escape, Key::Enter, Key::Tab].map(|k| panel.pressed(ui, k));
+        if escape {
+            self.edit = None;
+            self.pick = None;
+            self.changed();
+            return false;
+        }
+        if panel.has_focus("cell") && !enter && !tab {
+            return false;
+        }
+        let edit = self.edit.take().expect("matched above");
+        self.changed();
+        if let Some(pick) = &mut self.pick {
+            // What it was typed for is picked; a click on one is still to come.
+            pick.search(about);
+            let first = pick
+                .found
+                .first()
+                .filter(|_| enter && !pick.query.is_empty());
+            let first = first.map(|&at| json!(about.world.entities[at].id));
+            if enter || tab {
+                self.pick = None;
+            }
+            return first.is_some_and(|id| self.set(&edit.line, value, id));
+        }
+        let changed = self.commit(about, &edit, value);
+        if tab {
+            let back = |event: &Event| matches!(event, Event::Key { key: Key::Tab, pressed: true, modifiers, .. } if modifiers.shift);
+            let back = ui.input(|i| i.events.iter().any(back));
+            let by = if back { -1 } else { 1 };
+            if let Some((line, part)) = self.step(&edit, by, value) {
+                self.open(about, &line, part, value);
+            }
+        }
+        changed
+    }
+
+    fn coloured(&mut self, panel: &mut Panel, value: &mut Value) -> bool {
+        let Some((line, last, true)) = &mut self.colour else {
+            return false;
+        };
+        let now = panel
+            .session()
+            .state_str("colour")
+            .filter(|now| now != last);
+        let picked = now.and_then(|now| {
+            now.clone_into(last);
+            axiom_ui::Color::parse(now).ok()
+        });
+        let line = line.clone();
+        let open = panel.widget("colour", "open").and_then(|v| v.as_bool());
+        if open != Some(true) {
+            self.colour = None;
+            self.changed();
+        }
+        let Some(c) = picked else {
+            return false;
+        };
+        let round = |x: f32| (f64::from(x) * 10000.0).round() / 10000.0;
+        let [r, g, b] = [c.r, c.g, c.b].map(|x| round(egui::ecolor::linear_f32_from_gamma_u8(x)));
+        let all = [r, g, b, round(f32::from(c.a) / 255.0)];
+        let count = value.pointer(&line.pointer).and_then(Value::as_array);
+        let count = count.map_or(3, Vec::len).min(4);
+        self.set(&line, value, json!(all[..count]))
+    }
+
+    fn slid(
+        &mut self,
+        ui: &Ui,
+        about: &About,
+        slide: Slide,
+        width: f32,
+        value: &mut Value,
+    ) -> bool {
+        if self.held.is_none() {
+            let line = match self.line(slide.id) {
+                Some(Shown::Line(line)) if about.editable => line.clone(),
+                _ => return false,
+            };
+            let (What::Field(kind), Some(now)) = (&line.what, value.pointer(&line.pointer)) else {
+                return false;
+            };
+            let place = Place::of(kind, now, false, width - 12.0);
+            let (true, Part::Value(part)) = (numeric(kind), place.part(slide.from)) else {
+                return false;
+            };
+            self.held = Some(Held {
+                part,
+                from: self.number(&line, kind, part, now),
+                angles: match kind {
+                    Kind::Euler => self.angles(&line.pointer, now),
+                    _ => [0.0; 3],
+                },
+                before: now.clone(),
+                way: 0.0,
+                by: 0.0,
+                line,
+            });
+            self.edit = None;
+        }
+        let mut held = self.held.take().expect("set above");
+        let step = ui.input(|i| match () {
+            () if i.modifiers.shift => 0.1,
+            () if i.modifiers.ctrl => 10.0,
+            () => 1.0,
+        });
+        held.way += f64::from(slide.by - held.by) * step;
+        held.by = slide.by;
+        let What::Field(kind) = held.line.what.clone() else {
+            return false;
+        };
+        let to = dragged(
+            &about.number(&held.line, &kind),
+            kind == Kind::Int,
+            held.from,
+            held.way,
+        );
+        // From the value it began with: nothing adds up on the way, and back is back.
+        let mut next = held.before.clone();
+        if let Some(q) = quaternion(&next) {
+            self.angles = Some((held.line.pointer.clone(), held.angles, q));
+        }
+        if to != held.from {
+            self.set_number(&held.line, &kind, held.part, &mut next, to);
+        }
+        let changed = self.set(&held.line, value, next);
+        if !slide.done {
+            self.held = Some(held);
+        }
+        changed
+    }
+
+    fn clicked(
+        &mut self,
+        ui: &Ui,
+        panel: &mut Panel,
+        about: &About,
+        value: &mut Value,
+        (click, width): (Click, f32),
+        heard: &mut Heard,
+    ) {
+        let line = match self.line(click.id) {
+            Some(Shown::Line(line)) => line.clone(),
+            Some(Shown::Choice(at)) => {
+                // The world can be another one than the list is of.
+                let id = match at.map(|at| about.world.entities.get(at)) {
+                    None => "",
+                    Some(Some(e)) => &e.id,
+                    Some(None) => return,
+                };
+                if let Some(pick) = self.pick.take().filter(|_| about.editable) {
+                    self.edit = None;
+                    self.changed();
+                    if let Some(now) = value.pointer_mut(&pick.pointer) {
+                        heard.changed |= now.as_str() != Some(id);
+                        *now = json!(id);
+                    }
+                }
+                return;
+            }
+            None => return,
+        };
+        let again = self
+            .pick
+            .take()
+            .is_some_and(|pick| pick.pointer == line.pointer);
+        if again {
+            self.edit = None;
+        }
+        self.changed();
+        if click.button != PointerButton::Left {
+            return;
+        }
+        let kind = match &line.what {
+            What::Group { .. } | What::Advanced { .. } => return self.folds.turn(&line.pointer),
+            What::Page { of, .. } => {
+                // "<" and ">" before the text.
+                let by = click.part(|x, _| ((x - 6.0) / (24.0 + GAP)) as isize);
+                if let Some(by @ (0 | 1)) = by {
+                    self.folds.page(&line.pointer, by * 2 - 1, *of);
+                }
+                return;
+            }
+            What::Field(kind) => kind.clone(),
+        };
+        let Some(now) = value.pointer(&line.pointer).cloned() else {
+            return;
+        };
+        let reference = asset(about.world, &kind, &now);
+        let place = Place::of(&kind, &now, reference.is_some(), width - 12.0);
+        let part = match (click.part(|x, _| place.part(x)), reference) {
+            (Some(Part::Copy), Some(reference)) => return ui.ctx().copy_text(reference),
+            (Some(Part::Reveal), Some(reference)) => {
+                return super::asset_browser::request_reveal(ui.ctx(), reference);
+            }
+            (Some(Part::Swatch), _) if about.editable => {
+                self.colour = Some((line, String::new(), false));
+                return;
+            }
+            (Some(Part::Value(part)), _) if about.editable => part,
+            _ => return,
+        };
+        let mixed = about.is_mixed(&line, &kind, part, value);
+        match &kind {
+            Kind::Bool => {
+                // The first click turns all of a mixed selection on.
+                let on = mixed || !now.as_bool().unwrap_or(false);
+                heard.changed |= self.set(&line, value, json!(on));
+            }
+            Kind::Entity { has } => {
+                if !again {
+                    self.pick = Some(Pick {
+                        pointer: line.pointer.clone(),
+                        has: has.clone(),
+                        query: String::new(),
+                        found: vec![],
+                        of: None,
+                    });
+                    self.edit = Some(Edit {
+                        line,
+                        part: 0,
+                        text: String::new(),
+                        was: String::new(),
+                        open: false,
+                    });
+                }
+            }
+            Kind::Enum(_) | Kind::Event | Kind::Key { .. } => {
+                let mut choices: Vec<(String, String)> = match (&kind, names(about.world, &kind)) {
+                    (Kind::Enum(options), _) => {
+                        options.iter().map(|o| (o.clone(), o.clone())).collect()
+                    }
+                    (_, names) => (names.into_iter().flatten())
+                        .map(|name| (name.clone(), name.clone()))
+                        .collect(),
+                };
+                if kind == Kind::Event {
+                    choices.insert(0, ("(none)".into(), String::new()));
+                    choices.push(("New event…".into(), NEW.into()));
+                }
+                let at = self.shown.iter().position(|s| id_of(s) == click.id);
+                let row = at.and_then(|at| {
+                    let size = panel.size("rows");
+                    let all = axiom_ui::Rect::new(0.0, 0.0, size.x, size.y);
+                    let row = panel.rows().place(all, at)?;
+                    Some(panel.rect("rows")?.min + egui::vec2(place.x(0), row.bottom() + 2.0))
+                });
+                let now = now.as_str().filter(|_| !mixed).unwrap_or(NEW).to_owned();
+                heard.menu = row.map(|at| Menu { at, choices, now });
+                self.menu = Some(line);
+            }
+            _ => self.open(about, &line, part, value),
+        }
+    }
+
+    /// An object of the Hierarchy or an asset let go over a reference that takes it.
+    fn dropped(&mut self, ui: &Ui, panel: &mut Panel, about: &About, value: &mut Value) -> bool {
+        let ctx = ui.ctx();
+        let mut to = None;
+        if about.editable && DragAndDrop::has_any_payload(ctx) {
+            let at = ctx.input(|i| i.pointer.interact_pos());
+            let at = at.filter(|&at| panel.owns(ctx, at)).zip(panel.rect("rows"));
+            let under = at.and_then(|(at, list)| panel.rows().under(at.y - list.min.y));
+            let line = under.and_then(|(id, _)| match self.line(id)? {
+                Shown::Line(line) => Some((id, line.clone())),
+                Shown::Choice(_) => None,
+            });
+            to = line.and_then(|(id, line)| {
+                let What::Field(kind) = &line.what else {
+                    return None;
+                };
+                let name = if matches!(kind, Kind::Entity { .. }) {
+                    let id = DragAndDrop::payload::<String>(ctx)?;
+                    about.world.entity(&id)?;
+                    id.to_string()
+                } else {
+                    let asset = DragAndDrop::payload::<AssetDrag>(ctx)?;
+                    (asset.kind.location() == Some(location(kind)?)).then(|| asset.id.clone())?
+                };
+                Some((id, line, name))
+            });
+        }
+        let released = to.is_some() && ctx.input(|i| i.pointer.any_released());
+        let mark = to
+            .as_ref()
+            .filter(|_| !released)
+            .map(|(id, ..)| (*id, Drop::Into));
+        if panel.rows().mark(mark) {
+            panel.redraw();
+        }
+        let Some((_, line, name)) = to.filter(|_| released) else {
+            return false;
+        };
+        DragAndDrop::clear_payload(ctx);
+        self.set(&line, value, json!(name))
+    }
+
+    /// Writes the rows and the place of the field; in `Panel::end`.
+    pub(super) fn write(&mut self, panel: &mut Panel, about: &About, value: &Value) {
+        let mut key = Hash::default();
+        key.add((
+            self.stamp,
+            about.world_version,
+            about.filter,
+            about.editable,
+        ));
+        let key = key.finish();
+        if self.built != Some(key) {
+            self.built = Some(key);
+            self.build(about, value);
+        }
+        let size = panel.size("rows");
+        let width = size.x - 12.0;
+        let mut key = Hash::default();
+        key.add(self.built).nums([width]);
+        let key = key.finish();
+        let mut rows = panel.rows();
+        (rows.height, rows.fields, rows.slidable) = (HEIGHT, true, true);
+        rows.shape = key;
+        let changed = rows.fill(size.y, self.shown.len(), key, |at, row| {
+            row.id(id_of(&self.shown[at]));
+            match &self.shown[at] {
+                Shown::Line(line) => self.row(row, line, about, value, width),
+                Shown::Choice(at) => choice(row, *at, about.world),
+            }
+        });
+        drop(rows);
+        if changed {
+            panel.redraw();
+        }
+        let place = |view: &Self, panel: &Panel, line: &Line, part: usize| {
+            let is = |s: &Shown| matches!(s, Shown::Line(l) if l.pointer == line.pointer && l.what == line.what);
+            let row = view.shown.iter().position(is)?;
+            let all = axiom_ui::Rect::new(0.0, 0.0, size.x, size.y);
+            let row = panel.rows().place(all, row)?;
+            let What::Field(kind) = &line.what else {
+                return None;
+            };
+            let now = value.pointer(&line.pointer)?;
+            let tools = asset(about.world, kind, now).is_some();
+            let place = Place::of(kind, now, tools, width);
+            let middle = row.y + row.h * 0.5;
+            (0.0..size.y)
+                .contains(&middle)
+                .then_some([place.x(part), row.y, place.width])
+        };
+        let cell = self
+            .edit
+            .as_ref()
+            .and_then(|e| place(self, panel, &e.line, e.part));
+        let colour = self
+            .colour
+            .as_ref()
+            .and_then(|(line, ..)| place(self, panel, line, 0));
+        let mut v = panel.values();
+        v.flag("form", true);
+        v.flag("editing", cell.is_some());
+        v.flag("colouring", colour.is_some());
+        if let (Some([x, y, w]), Some(edit)) = (cell, &self.edit) {
+            v.length("cell_x", x);
+            v.length("cell_y", y);
+            v.length("cell_w", w);
+            v.text("cell", &edit.text);
+        } else if let Some([_, y, _]) = colour {
+            v.length("colour_x", START);
+            v.length("cell_y", y);
+        }
+        if let Some((line, ..)) = self.colour.as_ref().filter(|_| colour.is_some()) {
+            let now = value.pointer(&line.pointer).and_then(Value::as_array);
+            v.flag("see_through", now.is_some_and(|now| now.len() > 3));
+        } else {
+            self.colour = None;
+        }
+    }
+
+    /// Gives a field that was just opened the keyboard; after `Panel::end`. `true`: the value
+    /// changed, because the field went out of sight.
+    pub(super) fn after(
+        &mut self,
+        ui: &Ui,
+        panel: &mut Panel,
+        about: &About,
+        value: &mut Value,
+    ) -> bool {
+        let shows = panel.session().state("editing").and_then(|v| v.as_bool()) == Some(true);
+        if let Some((line, last, open @ false)) = &mut self.colour {
+            *open = true;
+            let now = value.pointer(&line.pointer).and_then(colour_of);
+            let now = now.unwrap_or(Color32::WHITE);
+            // The picker's are of the colour as shown; those of `Hsva` are of a linear one.
+            let [r, g, b, a] = now.to_srgba_unmultiplied().map(|x| f32::from(x) / 255.0);
+            let (h, s, v) = egui::ecolor::hsv_from_rgb([r, g, b]);
+            *last = super::rows::color(now).to_hex();
+            panel.session().set_state("colour", last.as_str());
+            panel.set_widget("colour", "value", TypedValue::String(last.clone()));
+            for (name, x) in [("__h", h * 360.0), ("__s", s), ("__v", v), ("__a", a)] {
+                panel.set_widget("colour", name, TypedValue::Float(f64::from(x)));
+            }
+            panel.set_widget("colour", "open", TypedValue::Bool(true));
+            ui.ctx().request_repaint();
+        }
+        match &mut self.edit {
+            Some(edit) if shows && !edit.open => {
+                edit.open = true;
+                panel.focus(ui.ctx(), "cell");
+                panel.select_all("cell");
+                ui.ctx().request_repaint();
+                false
+            }
+            Some(edit) if !shows && edit.open => {
+                // Scrolled or folded away: as clicking elsewhere.
+                let edit = self.edit.take().expect("matched above");
+                ui.ctx().request_repaint();
+                if self.pick.take().is_some() {
+                    // What was searched is no name.
+                    self.changed();
+                    return false;
+                }
+                self.commit(about, &edit, value)
+            }
+            _ => false,
+        }
+    }
+
+    /// The places of the lines on screen, as `form:POINTER` and, for a part, `form:POINTER/2`.
+    #[cfg(test)]
+    pub(super) fn mark(
+        &self,
+        panel: &Panel,
+        value: Option<&Value>,
+        world: &World,
+        rects: &mut std::collections::HashMap<String, egui::Rect>,
+    ) {
+        rects.retain(|key, _| !key.starts_with("form:"));
+        let width = panel.size("rows").x - 12.0;
+        for (at, shown) in self.shown.iter().enumerate() {
+            let Some(row) = panel.row_rect("rows", at).filter(|_| value.is_some()) else {
+                continue;
+            };
+            let part = |x: f32, w: f32| {
+                egui::Rect::from_min_size(row.min + egui::vec2(x, 0.0), egui::vec2(w, row.height()))
+            };
+            let line = match shown {
+                Shown::Line(line) => line,
+                Shown::Choice(at) => {
+                    let id = at.map_or("", |at| &world.entities[at].id);
+                    rects.insert(format!("form:pick:{id}"), row);
+                    continue;
+                }
+            };
+            let pointer = &line.pointer;
+            let What::Field(kind) = &line.what else {
+                let what = if matches!(line.what, What::Page { .. }) {
+                    "page:"
+                } else {
+                    ""
+                };
+                rects.insert(format!("form:{what}{pointer}"), row);
+                continue;
+            };
+            let now = value
+                .and_then(|v| v.pointer(pointer))
+                .unwrap_or(&Value::Null);
+            let place = Place::of(kind, now, asset(world, kind, now).is_some(), width);
+            for at in 0..place.count {
+                let name = if place.count > 1 {
+                    format!("{pointer}/{at}")
+                } else {
+                    pointer.clone()
+                };
+                rects.insert(format!("form:{name}"), part(place.x(at), place.width));
+            }
+            rects.insert(format!("form:swatch:{pointer}"), part(START, SWATCH));
+        }
+    }
+
+    fn build(&mut self, about: &About, value: &Value) {
+        let form = Form {
+            spec: about.spec,
+            value,
+            base: about.base,
+            mixed: about.mixed,
+            filter: about.filter,
+            marked: about.marked,
+        };
+        self.shown = form
+            .lines(&self.folds)
+            .into_iter()
+            .map(Shown::Line)
+            .collect();
+        let Some(pick) = &mut self.pick else {
+            return;
+        };
+        pick.search(about);
+        let is = |s: &Shown| matches!(s, Shown::Line(line) if line.pointer == pick.pointer);
+        let Some(at) = self.shown.iter().position(is) else {
+            self.pick = None;
+            return;
+        };
+        let found = pick.found.iter().map(|&at| Shown::Choice(Some(at)));
+        let all: Vec<_> = [Shown::Choice(None)].into_iter().chain(found).collect();
+        self.shown.splice(at + 1..at + 1, all);
+    }
+
+    fn row(&self, row: &mut Row, line: &Line, about: &About, value: &Value, width: f32) {
+        let spec = about.spec.at(&line.pointer);
+        let marked = (about.marked)(&line.pointer);
+        let indent = (line.depth as f32 * INDENT).min(LABEL - 40.0);
+        if indent > 0.0 {
+            row.add(text("", MUTED, indent - GAP));
+        }
+        let ink = if marked { TEXT } else { MUTED };
+        if let Some(desc) = spec.and_then(|spec| spec.desc.as_deref()) {
+            row.tip(desc);
+        }
+        let turned = |open: bool| Cell::Icon {
+            icon: if open {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            },
+            size: 12.0,
+            tint: MUTED,
+        };
+        let kind = match &line.what {
+            What::Group { items, open, short } => {
+                let count = items.map_or(String::new(), |count| format!("  [{count}]"));
+                row.add(turned(*open))
+                    .add(text(&format!("{}{count}", line.name), ink, 0.0));
+                if !short.is_empty() {
+                    row.add(cut(short, MUTED.gamma_multiply(0.75)));
+                }
+                return;
+            }
+            What::Advanced { open, names } => {
+                row.add(turned(*open)).add(text(&line.name, MUTED, 0.0));
+                if !open {
+                    row.add(cut(&names.join(", "), MUTED.gamma_multiply(0.75)));
+                }
+                row.tip("Fields still at the component's default value. They move up once a committed value differs.");
+                return;
+            }
+            What::Page { from, to, of } => {
+                for (label, on) in [("<", *from > 0), (">", to < of)] {
+                    row.add(field(label, if on { TEXT } else { MUTED }, 24.0));
+                }
+                row.add(text(&line.name, MUTED, 0.0));
+                return;
+            }
+            What::Field(kind) => kind,
+        };
+        row.add(text(&line.name, ink, LABEL - indent));
+        let null = Value::Null;
+        let now = value.pointer(&line.pointer).unwrap_or(&null);
+        let reference = asset(about.world, kind, now);
+        let place = Place::of(kind, now, reference.is_some(), width);
+        if *kind == Kind::Color {
+            row.add(Cell::Swatch(colour_of(now).unwrap_or(Color32::TRANSPARENT)));
+        }
+        for part in 0..place.count {
+            let (mut says, mut ink) = self.says(line, kind, part, now, about);
+            if about.is_mixed(line, kind, part, value) {
+                (says, ink) = (MIXED.to_owned(), WARNING);
+            } else if !about.editable && ink == TEXT {
+                ink = MUTED;
+            }
+            row.add(field(&says, ink, place.width));
+        }
+        if reference.is_some() {
+            row.add(Cell::Tool(Icon::Copy, Some(MUTED)));
+            row.add(Cell::Tool(Icon::Search, Some(MUTED)));
+        }
+        if let Some(why) = trouble(about.world, kind, now) {
+            row.tip("\n").tip(&why);
+        } else if matches!(kind, Kind::Object | Kind::Array | Kind::Auto) {
+            row.tip("\nNo form widget for this value; edit it as JSON");
+        }
+    }
+
+    fn says(
+        &self,
+        line: &Line,
+        kind: &Kind,
+        part: usize,
+        now: &Value,
+        about: &About,
+    ) -> (String, Color32) {
+        if numeric(kind) {
+            let axis = match kind {
+                Kind::Vec3 | Kind::Euler => ["X ", "Y ", "Z "].get(part),
+                Kind::Rect => ["x ", "y ", "w ", "h "].get(part),
+                _ => None,
+            };
+            let unit = about
+                .spec
+                .at(&line.pointer)
+                .and_then(|spec| spec.unit.clone());
+            let unit = match kind {
+                Kind::Euler => "°".into(),
+                _ => unit.map_or(String::new(), |unit| format!(" {unit}")),
+            };
+            let x = short(self.number(line, kind, part, now));
+            return (format!("{}{x}{unit}", axis.unwrap_or(&"")), TEXT);
+        }
+        let name = now.as_str().unwrap_or_default();
+        let ink = match trouble(about.world, kind, now) {
+            Some(why) if why.starts_with("No object") => ERROR,
+            Some(_) => WARNING,
+            None if matches!(kind, Kind::Entity { .. }) => PREFAB,
+            None => TEXT,
+        };
+        match kind {
+            Kind::Bool if now.as_bool() == Some(true) => ("On".into(), ACCENT),
+            Kind::Bool => ("Off".into(), MUTED),
+            Kind::Object | Kind::Array | Kind::Auto => (now.to_string(), WARNING),
+            Kind::Text => (name.to_owned(), TEXT),
+            _ if name.is_empty() => ("(none)".into(), MUTED),
+            _ => (name.to_owned(), ink),
+        }
+    }
+}
+
+/// What is wrong with a reference.
+fn trouble(world: &World, kind: &Kind, now: &Value) -> Option<String> {
+    let name = now.as_str().filter(|name| !name.is_empty())?;
+    match kind {
+        Kind::Entity { has } => match (world.entity(name), has) {
+            (None, _) => Some(format!(
+                "No object '{name}'. Pick one or drag a Hierarchy row here."
+            )),
+            (Some(e), Some(c)) if !form::has_component(world, e, c) => {
+                Some(format!("'{name}' has no {c}"))
+            }
+            _ => None,
+        },
+        _ => {
+            let known = names(world, kind)?.iter().any(|known| *known == name);
+            (!known).then(|| format!("no {name} in {}", location(kind).unwrap_or_default().0))
+        }
+    }
+}
+
+impl Pick {
+    /// Brings what is found up to the world and what is typed.
+    fn search(&mut self, about: &About) {
+        let query = self.query.trim().to_lowercase();
+        let of = Some((about.world_version, query));
+        if self.of == of {
+            return;
+        }
+        let query = &of.as_ref().expect("made above").1;
+        let fits = |text: &str| query.is_empty() || text.to_lowercase().contains(query);
+        let has = |e: &axiom_core::Entity| match &self.has {
+            Some(c) => form::has_component(about.world, e, c),
+            None => true,
+        };
+        self.found = (about.world.entities.iter().enumerate())
+            .filter(|(_, e)| has(e) && (fits(&e.id) || e.label.as_deref().is_some_and(fits)))
+            .map(|(at, _)| at)
+            .collect();
+        self.of = of;
+    }
+}
+
+fn text(says: &str, color: Color32, width: f32) -> Cell {
+    Cell::Text(Text {
+        text: says.to_owned(),
+        color,
+        size: 12.0,
+        mono: false,
+        width,
+        cut: false,
+    })
+}
+
+fn cut(says: &str, color: Color32) -> Cell {
+    Cell::Text(Text {
+        text: says.to_owned(),
+        color,
+        size: 11.0,
+        mono: false,
+        width: 0.0,
+        cut: true,
+    })
+}
+
+fn field(says: &str, ink: Color32, width: f32) -> Cell {
+    Cell::Field {
+        text: says.to_owned(),
+        ink,
+        back: FIELD,
+        width,
+    }
+}
+
+fn choice(row: &mut Row, at: Option<usize>, world: &World) {
+    row.add(text("", MUTED, LABEL));
+    let Some(e) = at.map(|at| &world.entities[at]) else {
+        row.add(cut("(none)", MUTED));
+        return;
+    };
+    row.add(text(&e.id, TEXT, 0.0));
+    if let Some(label) = &e.label {
+        row.add(cut(label, MUTED));
+    }
+}
+
+impl Editor {
+    /// Opens the menu a form of the panel `panel` asked for.
+    pub(super) fn open_form_menu(&mut self, ui: &Ui, panel: &'static str, menu: Menu) {
+        let Menu { at, choices, now } = menu;
+        self.panel_menu = Some(PanelMenu {
+            panel,
+            id: MENU,
+            at,
+            items: Box::new(move |_| parts::choices(MENU, &choices, |value| value == now)),
+        });
+        ui.ctx().request_repaint();
+    }
+}

@@ -1,0 +1,372 @@
+//! What a form shows, line by line, and what a drag makes of a number: no interface in here.
+//! A form is a list of lines, of which a panel draws those on screen (plan "Inspector 與表單").
+use super::form::{self, Kind, Spec, PAGE};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+
+/// Deeper values are edited as JSON.
+const DEEPEST: usize = 8;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum What {
+    /// An object, or an array of so many items. Closed, it says in short what is in it.
+    Group {
+        items: Option<usize>,
+        open: bool,
+        short: String,
+    },
+    /// The fields that are as the component's default has them.
+    Advanced {
+        open: bool,
+        names: Vec<String>,
+    },
+    /// The items `from..to` of an array are the ones shown.
+    Page {
+        from: usize,
+        to: usize,
+        of: usize,
+    },
+    Field(Kind),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Line {
+    /// Of the value, from the form's own; that of the [`What::Advanced`] is `ADVANCED`.
+    pub pointer: String,
+    pub name: String,
+    pub depth: usize,
+    /// Its number, if it is an item of an array.
+    pub item: Option<usize>,
+    pub what: What,
+}
+
+/// No field has it: a pointer starts with a slash.
+pub(super) const ADVANCED: &str = "advanced";
+
+/// What of a form was opened, closed and paged by hand.
+#[derive(Default)]
+pub(super) struct Folds {
+    /// Groups that are not as they start: open at the top, closed below.
+    turned: HashSet<String>,
+    pages: HashMap<String, usize>,
+}
+
+impl Folds {
+    fn open(&self, pointer: &str, depth: usize) -> bool {
+        (depth == 0 && pointer != ADVANCED) != self.turned.contains(pointer)
+    }
+
+    pub(super) fn turn(&mut self, pointer: &str) {
+        if !self.turned.remove(pointer) {
+            self.turned.insert(pointer.to_owned());
+        }
+    }
+
+    /// Goes on by `by` pages in the array `pointer`, which has `len` items.
+    pub(super) fn page(&mut self, pointer: &str, by: isize, len: usize) {
+        let to = self.first(pointer, len) / PAGE;
+        let to = to
+            .saturating_add_signed(by)
+            .min(len.div_ceil(PAGE).max(1) - 1);
+        self.pages.insert(pointer.to_owned(), to);
+    }
+
+    /// The first item shown of an array of `len`, which can have become shorter.
+    fn first(&self, pointer: &str, len: usize) -> usize {
+        let last = len.div_ceil(PAGE).max(1) - 1;
+        self.pages.get(pointer).map_or(0, |&page| page.min(last)) * PAGE
+    }
+}
+
+/// A value and what decides which of its fields are shown.
+pub(super) struct Form<'a> {
+    pub spec: &'a Spec,
+    pub value: &'a Value,
+    /// The committed value.
+    pub base: &'a Value,
+    /// Pointers of what differs across the selection.
+    pub mixed: &'a HashSet<String>,
+    /// Lower case; with one, everything it finds is open.
+    pub filter: &'a str,
+    /// Pointers a prefab instance overrides.
+    pub marked: &'a dyn Fn(&str) -> bool,
+}
+
+impl Form<'_> {
+    pub(super) fn lines(&self, folds: &Folds) -> Vec<Line> {
+        let mut out = vec![];
+        self.fields(self.spec, self.value, "", 0, folds, &mut out);
+        out
+    }
+
+    fn fields(
+        &self,
+        spec: &Spec,
+        value: &Value,
+        prefix: &str,
+        depth: usize,
+        folds: &Folds,
+        out: &mut Vec<Line>,
+    ) {
+        let Value::Object(map) = value else {
+            return;
+        };
+        let auto = Spec::auto();
+        let mut advanced = vec![];
+        if prefix.is_empty() && self.filter.is_empty() {
+            let keys: Vec<String> = map.keys().cloned().collect();
+            advanced = form::advanced_keys(self.base, self.mixed, self.marked, spec, &keys);
+        }
+        let add = |key: &str, child: &Value, out: &mut Vec<Line>| {
+            let pointer = format!("{prefix}/{}", form::escape(key));
+            if form::matches_filter(self.filter, &pointer, child) {
+                let spec = spec.child(key).unwrap_or(&auto);
+                self.value(spec, key, None, child, pointer, depth, folds, out);
+            }
+        };
+        // The value's own order: the schema's is the alphabet.
+        for (key, child) in map.iter().filter(|(key, _)| !advanced.contains(key)) {
+            add(key, child, out);
+        }
+        if advanced.is_empty() {
+            return;
+        }
+        let open = folds.open(ADVANCED, 0);
+        out.push(Line {
+            pointer: ADVANCED.into(),
+            name: format!("Advanced ({})", advanced.len()),
+            depth,
+            item: None,
+            what: What::Advanced {
+                open,
+                names: advanced.clone(),
+            },
+        });
+        for key in advanced.iter().filter(|_| open) {
+            add(key, &map[key], out);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn value(
+        &self,
+        spec: &Spec,
+        key: &str,
+        item: Option<usize>,
+        value: &Value,
+        pointer: String,
+        depth: usize,
+        folds: &Folds,
+        out: &mut Vec<Line>,
+    ) {
+        let kind = spec.kind_for(key, value);
+        let group = match (&kind, value) {
+            _ if depth >= DEEPEST => None,
+            (Kind::Object, _) => Some(None),
+            (Kind::Array, Value::Array(items)) if !form::small_numbers(value) => Some(Some(items)),
+            _ => None,
+        };
+        let line = |what| Line {
+            pointer: pointer.clone(),
+            name: item.map_or_else(|| key.to_owned(), |item| item.to_string()),
+            depth,
+            item,
+            what,
+        };
+        let Some(items) = group else {
+            out.push(line(What::Field(kind)));
+            return;
+        };
+        // The items of an array are seen when it is opened.
+        let open = !self.filter.is_empty() || item.is_some() != folds.open(&pointer, depth);
+        let mut short = String::new();
+        if !open && items.is_none() {
+            form::summarize(value, &mut short, 36);
+        }
+        out.push(line(What::Group {
+            items: items.map(Vec::len),
+            open,
+            short,
+        }));
+        if !open {
+            return;
+        }
+        let Some(items) = items else {
+            return self.fields(spec, value, &pointer, depth + 1, folds, out);
+        };
+        let (from, of) = (folds.first(&pointer, items.len()), items.len());
+        let to = (from + PAGE).min(of);
+        if of > PAGE {
+            out.push(Line {
+                depth: depth + 1,
+                name: format!("{from}–{} of {of}", to - 1),
+                item: None,
+                ..line(What::Page { from, to, of })
+            });
+        }
+        let auto = Spec::auto();
+        let spec = spec.items.as_deref().unwrap_or(&auto);
+        for (at, item) in items.iter().enumerate().take(to).skip(from) {
+            let pointer = format!("{pointer}/{at}");
+            self.value(spec, "", Some(at), item, pointer, depth + 1, folds, out);
+        }
+    }
+}
+
+/// What a number that was `from` is after a drag of `by` points: in range, and rounded to what a
+/// point stands for.
+pub(super) fn dragged(spec: &Spec, whole: bool, from: f64, by: f64) -> f64 {
+    let (lo, hi) = spec.range();
+    let speed = if whole {
+        spec.speed(from).max(0.1)
+    } else {
+        spec.speed(from)
+    };
+    let digits = if whole {
+        0
+    } else {
+        (-speed.log10()).ceil().clamp(0.0, 4.0) as i32
+    };
+    let unit = 10f64.powi(digits);
+    let to = ((from + by * speed) * unit).round() / unit;
+    if lo > hi {
+        return from;
+    }
+    // One that was out of range is not pulled in by a drag that did not move it.
+    if by == 0.0 {
+        from
+    } else {
+        to.clamp(lo, hi)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn shown(form: &Form, folds: &Folds) -> Vec<String> {
+        let line = |l: Line| {
+            let mark = match &l.what {
+                What::Group { open, .. } | What::Advanced { open, .. } => {
+                    ["+", "-"][usize::from(*open)]
+                }
+                What::Page { .. } => "#",
+                What::Field(_) => "",
+            };
+            format!("{}{mark}{}", " ".repeat(l.depth), l.name)
+        };
+        form.lines(folds).into_iter().map(line).collect()
+    }
+
+    fn form<'a>(
+        spec: &'a Spec,
+        value: &'a Value,
+        filter: &'a str,
+        none: &'a HashSet<String>,
+    ) -> Form<'a> {
+        Form {
+            spec,
+            value,
+            base: value,
+            mixed: none,
+            filter,
+            marked: &|_| false,
+        }
+    }
+
+    #[test]
+    fn groups_open_close_and_page() {
+        let (spec, none) = (Spec::auto(), HashSet::new());
+        let long: Vec<Value> = (0..70).map(|i| json!(format!("t{i}"))).collect();
+        let value = json!({"speed": 1.0, "at": [1, 2, 3], "box": {"in": {"a": true}}, "list": long,
+            "parts": [{"k": 1}, {"k": 2}]});
+        let form = form(&spec, &value, "", &none);
+        let mut folds = Folds::default();
+        let lines = shown(&form, &folds);
+        // Vectors are one line; what is in an object of the top is seen, what is in that is not.
+        assert_eq!(
+            lines[..5],
+            ["at", "-box", " +in", "-list", " #0–31 of 70"],
+            "{lines:?}"
+        );
+        assert_eq!(lines.len(), 5 + 32 + 1 + 4 + 1, "{lines:?}");
+        assert!(lines.ends_with(&["-parts", " -0", "  k", " -1", "  k", "speed"].map(String::from)));
+        folds.page("/list", 5, 70);
+        let lines = shown(&form, &folds);
+        assert_eq!(lines[4], " #64–69 of 70");
+        assert_eq!(lines[5], " 64");
+        folds.page("/list", -1, 70);
+        assert_eq!(shown(&form, &folds)[4], " #32–63 of 70");
+        for pointer in ["/list", "/box/in", "/parts/0"] {
+            folds.turn(pointer);
+        }
+        let lines = shown(&form, &folds);
+        let want = [
+            "at", "-box", " -in", "  a", "+list", "-parts", " +0", " -1", "  k", "speed",
+        ];
+        assert_eq!(lines, want);
+        folds.turn("/list");
+        assert_eq!(shown(&form, &folds)[5], " #32–63 of 70", "the page is kept");
+        // A list that became shorter has a last page all the same.
+        let short = json!({"list": (0..33).map(|i| json!(format!("t{i}"))).collect::<Vec<_>>()});
+        folds.page("/list", 9, 70);
+        let form = Form {
+            value: &short,
+            ..form
+        };
+        assert_eq!(shown(&form, &folds)[1..], [" #32–32 of 33", " 32"]);
+    }
+
+    #[test]
+    fn a_filter_opens_what_it_finds_and_deep_values_are_json() {
+        let (spec, none) = (Spec::auto(), HashSet::new());
+        let value = json!({"a": {"b": {"needle": 1, "other": 2}}, "c": 3});
+        assert_eq!(
+            shown(&form(&spec, &value, "needle", &none), &Folds::default()),
+            ["-a", " -b", "  needle"]
+        );
+        let mut deep = json!({"end": 1});
+        for _ in 0..12 {
+            deep = json!({"d": deep});
+        }
+        let form = form(&spec, &deep, "d", &none);
+        let last = form.lines(&Folds::default()).pop().unwrap();
+        assert_eq!(
+            (last.depth, last.what),
+            (DEEPEST, What::Field(Kind::Object))
+        );
+    }
+
+    #[test]
+    fn defaults_are_under_advanced_until_they_differ() {
+        let mut spec = Spec::auto();
+        spec.value_default = Some(json!({"a": 1, "b": 2, "c": 3, "d": 4}));
+        let none = HashSet::new();
+        let value = json!({"a": 1, "b": 2, "c": 30, "d": 40});
+        let mut folds = Folds::default();
+        let all = form(&spec, &value, "", &none);
+        assert_eq!(shown(&all, &folds), ["c", "d", "+Advanced (2)"]);
+        folds.turn(ADVANCED);
+        assert_eq!(shown(&all, &folds), ["c", "d", "-Advanced (2)", "a", "b"]);
+        let marked = Form {
+            marked: &|pointer| pointer == "/a",
+            ..all
+        };
+        assert_eq!(shown(&marked, &folds), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn a_drag_keeps_to_the_range_and_to_round_numbers() {
+        let free = Spec::auto();
+        assert_eq!(dragged(&free, false, 1.0, 10.0), 1.1);
+        assert_eq!(dragged(&free, false, 0.123456, 0.0), 0.123456);
+        assert_eq!(dragged(&free, true, 5.0, 10.0), 6.0);
+        let mut some = Spec::auto();
+        (some.min, some.max) = (Some(0.0), Some(1.0));
+        assert_eq!(dragged(&some, false, 0.5, 40.0), 0.6);
+        assert_eq!(dragged(&some, false, 0.5, 4000.0), 1.0);
+        assert_eq!(dragged(&some, false, 7.0, 0.0), 7.0);
+        assert_eq!(dragged(&some, false, 7.0, -1.0), 1.0);
+    }
+}
