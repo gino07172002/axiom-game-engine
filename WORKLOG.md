@@ -1,5 +1,19 @@
 # WORKLOG
 
+## 2026-12-30 — Claude (Opus 5.6) — Lightmap baker M5, and a fix of M1 to M4 (E-35 complete; branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `e490cb6..4b79f5c`.
+
+**Fixed:** `e490cb6` was red on CI and must not be used: a bake with models that get a TEXCOORD_1 could end with "access denied" and lose its result. The world opened to check the models goes on to decode the new maps on a detached thread (`ibl::prewarm_world_images_async`), and Windows does not rename a folder with an open file in it. The rename waits up to 10 s now; if it still fails the finished folder stays. Under load 17 of 120 bakes met it before (0 of 120 without the check of the models); after the fix 0 of 120 failed.
+
+**Done:** smooth edges of baked shadows (16 places per texel, also across triangles); `without_light` in the report; a cache inside of a package is refused; an unrelated outdoor scene baked with the same program and looked at.
+
+**Checked:** 1993 tests, clippy, dependency closure, external plugin, m1 smoke; mutants of the new code all caught.
+
+**Learned:** the first guess (a virus scanner) was wrong and the retry alone would have hidden that. Probing which file was held, with and without the suspected step, settled it in a minute. Failures that depend on timing do not show in an idle gate.
+
+**Next:** E-04 (occlusion), E-15 (streaming by grid). Codex reviews: see the pending list.
+
 ## 2026-12-30 — Claude (Opus 5.6) and Codex (gpt-6.2-sol) — A lightmap baker of the engine's own, M1 to M4 (E-35; branch `lightmap-bake`, pushed to `main`)
 
 **Done:** `axiom --pack PACK lightmap-bake --job bake.json --out NEW_PACK [--cache DIR]` (crate `axiom-bake`, CLI only; docs `docs/lightmaps.zh-TW.md`, plan `docs/plans/lightmap-bake/PLAN.md`). Lamps, reflected and ambient light; layers with weights; models without TEXCOORD_1 get one in the copy; denoising; a cache per layer. Codex wrote `bvh`, `raster`, `hdr`, `unwrap` and the first `denoise`; Claude the rest.
