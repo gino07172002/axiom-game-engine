@@ -1,6 +1,5 @@
 //! The controls above the Scene view and above the Game view, drawn by Axiom UI. The increments
-//! of the snapping stay a small egui window: Axiom UI has no number field that follows its value
-//! (GAPS.md G-75).
+//! of the snapping are in `steps.rs`.
 use super::bars::{hex, BarRun, Values};
 use super::game::Aspect;
 use super::icons::Icon;
@@ -240,17 +239,7 @@ impl Editor {
             return;
         };
         let under = ui.interact(place, id.with("under"), egui::Sense::hover());
-        theme::dropdown(ui, id, &under, |ui| {
-            use egui::{DragValue, RichText};
-            let prefs = &mut self.prefs;
-            ui.label(RichText::new("SNAP INCREMENTS").small().color(theme::MUTED));
-            let by = DragValue::new(&mut prefs.snap_move).speed(0.01);
-            ui.add(by.range(0.001..=100.0).prefix("Move ").suffix(" m"));
-            let turn = DragValue::new(&mut prefs.snap_rotate_degrees).speed(0.5);
-            ui.add(turn.range(0.1..=180.0).prefix("Rotate ").suffix("°"));
-            let scale = DragValue::new(&mut prefs.snap_scale).speed(0.01);
-            ui.add(scale.range(0.001..=10.0).prefix("Scale "));
-        });
+        theme::dropdown(ui, id, &under, |ui| self.snap_fields(ui));
     }
 
     fn view_menu(

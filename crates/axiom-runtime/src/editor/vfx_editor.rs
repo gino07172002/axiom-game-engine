@@ -4,17 +4,16 @@
 //!
 //! The curve and the gradient bar show every key. Drag a key (vertically for its size;
 //! interior keys also along life), double-click an empty spot to add one (up to 8), select one
-//! and press "Remove" to drop it; the same for gradient stops. Handles, sliders and the
-//! picker edit a draft that commits once when the pointer is released with no popup or text
-//! field open, so a drag is one revision. A two-point emitter whose keys stay at life 0 and 1
+//! and press "Remove" to drop it; the same for gradient stops. Handles and the form of the
+//! selected key and stop edit a draft that commits once when the pointer is released and
+//! nothing is typed, so a drag is one revision. A two-point emitter whose keys stay at life 0 and 1
 //! keeps writing `size` / `end_size` (`ACL: vfx ID size A B` / `vfx ID color RGBA RGBA`);
 //! anything else writes the whole list (`vfx ID size_curve T:S ..` / `vfx ID gradient
 //! T:RGBA ..`). "Two-point" removes the list again (`.. none`).
 use super::canvas::CanvasCell;
-use super::tuning::mark;
-use super::{theme, Action, Dock, Editor};
+use super::{Action, Dock, Editor};
 use axiom_core::ops::{self, VfxEdit, MAX_VFX_CURVE_KEYS};
-use egui::{Color32, RichText, Ui};
+use egui::{Color32, Ui};
 use serde_json::{json, Value};
 
 #[path = "vfx_panel.rs"]
@@ -53,6 +52,8 @@ pub(crate) struct VfxUi {
     pub stop_drag: Option<usize>,
     /// The curve and the gradient.
     canvases: [CanvasCell; 2],
+    /// The selected key and stop.
+    form: super::form_sheet::Shown,
     cache: Option<Model>,
     /// Times the emitter list was rebuilt (tests: not per frame).
     pub builds: usize,
@@ -155,6 +156,7 @@ impl VfxUi {
         self.stop_drag = None;
         self.key = 0;
         self.stop = 0;
+        self.form.close();
     }
 }
 
@@ -254,7 +256,7 @@ impl Editor {
         }
         let model = self.tuning.vfx.cache.take().expect("built above");
         if model.emitters.is_empty() {
-            ui.label(RichText::new("This world has no vfx.library emitters.").color(theme::MUTED));
+            self.vfx_list(ui, &model, actions);
             self.tuning.vfx.cache = Some(model);
             return;
         }
@@ -273,161 +275,14 @@ impl Editor {
             .resizable(false)
             .exact_width(210.0)
             .frame(egui::Frame::new())
-            .show_inside(ui, |ui| self.vfx_list(ui, &model));
+            .show_inside(ui, |ui| self.vfx_list(ui, &model, actions));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(egui::Margin {
                 left: 10,
                 ..Default::default()
             }))
-            .show_inside(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("vfx_details")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.vfx_details(ui, &model, actions));
-            });
+            .show_inside(ui, |ui| self.vfx_details(ui, &model, actions));
         self.tuning.vfx.cache = Some(model);
-    }
-
-    fn vfx_details(&mut self, ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
-        let id = self
-            .tuning
-            .vfx
-            .selected
-            .clone()
-            .expect("chosen by the caller");
-        let e = model
-            .emitters
-            .iter()
-            .find(|e| e.id == id)
-            .expect("chosen from the model");
-        let authored = &e.values;
-        let mut work = match &self.tuning.vfx.draft {
-            Some((d, v)) if *d == id => v.clone(),
-            _ => authored.clone(),
-        };
-        let editable = !self.previewing;
-        // Side by side when the tab is wide enough, else stacked.
-        let wide = ui.available_width() >= 2.0 * 300.0 + 24.0;
-        let width = if wide {
-            ((ui.available_width() - 26.0) / 2.0).floor().min(640.0)
-        } else {
-            ui.available_width().clamp(220.0, 640.0)
-        };
-        let layout = if wide {
-            egui::Layout::left_to_right(egui::Align::Min)
-        } else {
-            egui::Layout::top_down(egui::Align::Min)
-        };
-        let vfx = &mut self.tuning.vfx;
-        vfx.key = vfx.key.min(work.size.len() - 1);
-        vfx.stop = vfx.stop.min(work.color.len() - 1);
-        let mut shown = panel::Shown {
-            name: &e.id,
-            summary: &e.summary,
-            authored,
-            work: &mut work,
-        };
-        self.vfx_head(ui, &shown);
-        // A whole-list removal ("Two-point") is written at once, outside the draft.
-        let mut reset = None;
-        ui.with_layout(layout, |ui| {
-            ui.vertical(|ui| {
-                ui.set_width(width);
-                if self.vfx_board(ui, panel::Board::Size, &mut shown) {
-                    reset = Some(VfxEdit::SizeCurve { keys: vec![] });
-                }
-                let (vfx, work, rects) = (&self.tuning.vfx, &mut *shown.work, &mut self.rects);
-                ui.add_enabled_ui(editable, |ui| {
-                    ui.horizontal(|ui| {
-                        let k = vfx.key;
-                        let times: Vec<f64> = work.size.iter().map(|k| k[0]).collect();
-                        if let Some((a, b)) = t_range(&times, k) {
-                            let r = ui.add(
-                                egui::DragValue::new(&mut work.size[k][0])
-                                    .range(a..=b)
-                                    .speed(0.005)
-                                    .max_decimals(3)
-                                    .prefix("life "),
-                            );
-                            mark!(rects, "vfx:key_t".into(), r.rect);
-                        }
-                        let lo = work.least(k);
-                        let r = ui.add(
-                            egui::DragValue::new(&mut work.size[k][1])
-                                .range(lo..=4.0)
-                                .speed(0.005)
-                                .max_decimals(3)
-                                .suffix(" m"),
-                        );
-                        mark!(rects, format!("vfx:size:{k}"), r.rect);
-                    });
-                });
-            });
-            ui.add_space(if wide { 24.0 } else { 8.0 });
-            ui.vertical(|ui| {
-                ui.set_width(width);
-                if self.vfx_board(ui, panel::Board::Color, &mut shown) {
-                    reset = Some(VfxEdit::ColorGradient { stops: vec![] });
-                }
-                let (vfx, work, rects) = (&self.tuning.vfx, &mut *shown.work, &mut self.rects);
-                ui.add_enabled_ui(editable, |ui| {
-                    let s = vfx.stop;
-                    ui.horizontal(|ui| {
-                        let mut c = work.color[s].1.map(|x| x as f32);
-                        if ui.color_edit_button_rgba_unmultiplied(&mut c).changed() {
-                            work.color[s].1 = c.map(|x| round3(f64::from(x)));
-                        }
-                        let times: Vec<f64> = work.color.iter().map(|s| s.0).collect();
-                        if let Some((a, b)) = t_range(&times, s) {
-                            let r = ui.add(
-                                egui::DragValue::new(&mut work.color[s].0)
-                                    .range(a..=b)
-                                    .speed(0.005)
-                                    .max_decimals(3)
-                                    .prefix("life "),
-                            );
-                            mark!(rects, "vfx:stop_t".into(), r.rect);
-                        }
-                    });
-                    for (ch, name) in ["R", "G", "B", "A"].into_iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(name).monospace().color(theme::MUTED));
-                            let r = ui.add(
-                                egui::Slider::new(&mut work.color[s].1[ch], 0.0..=1.0)
-                                    .max_decimals(3)
-                                    .show_value(true),
-                            );
-                            mark!(rects, format!("vfx:channel:{ch}"), r.rect);
-                        });
-                    }
-                });
-            });
-        });
-        if let Some(edit) = reset {
-            self.tuning.vfx.draft = None;
-            self.tuning.vfx.key = 0;
-            self.tuning.vfx.stop = 0;
-            actions.extend(self.vfx_edit(&id, &edit));
-            return;
-        }
-        // Draft bookkeeping and the single commit once the interaction is over.
-        self.tuning.vfx.draft = (&work != authored).then(|| (id.clone(), work));
-        let released = ui.input(|i| !i.pointer.any_down())
-            && !ui.memory(|m| m.any_popup_open())
-            && !super::panel::typing(ui.ctx());
-        let idle = self.tuning.vfx.drag.is_none() && self.tuning.vfx.stop_drag.is_none();
-        if released && idle {
-            if let Some((id, v)) = self.tuning.vfx.draft.take() {
-                // Both writes of this frame share `expected_rev`; the host's `coalesce` merges
-                // them into one revision (= `vfx ID size ..; vfx ID gradient ..` in one script).
-                if v.size != authored.size {
-                    actions.extend(self.vfx_edit(&id, &size_edit(&v)));
-                }
-                if v.color != authored.color {
-                    actions.extend(self.vfx_edit(&id, &color_edit(&v)));
-                }
-            }
-        }
     }
 }
 

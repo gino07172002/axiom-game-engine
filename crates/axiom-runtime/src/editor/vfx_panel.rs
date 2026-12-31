@@ -1,22 +1,32 @@
-//! The emitter list, the curve and the gradient of the VFX tab, drawn by Axiom UI. The number
-//! fields, the colour picker and the sliders below them are still egui's (GAPS.md G-75).
+//! The emitter list of the VFX tab, and beside it the curve and the gradient of an emitter with
+//! the values of the key and the stop that are chosen as a form.
 use super::super::bars::{hex, Values};
 use super::super::canvas::{Canvas, CanvasCell, Gesture, Key, Painter};
+use super::super::form_sheet::{settled, wait, Place};
+use super::super::form_view::FORM;
 use super::super::icons::Icon;
 use super::super::panel::{icon, Panel, Spec};
 use super::super::parts::{control, Control};
 use super::super::rows::{Cell, Text};
-use super::super::{theme, Editor};
+use super::super::{theme, Action, Editor};
 use super::{
-    color32, color_at, round3, size_at, t_range, widest_gap, Model, OverLife, VfxUi, BAR_H,
-    CURVE_H, HANDLE, MAX_VFX_CURVE_KEYS, MIN_GAP,
+    color32, color_at, color_edit, round3, size_at, size_edit, t_range, widest_gap, Model,
+    OverLife, VfxEdit, VfxUi, BAR_H, CURVE_H, HANDLE, MAX_VFX_CURVE_KEYS, MIN_GAP,
 };
 use axiom_ui::PointerButton;
 use egui::{pos2, vec2, Align2, Color32, Pos2, Rect, Ui, Vec2};
+use serde_json::{json, Value};
 
 const LEFT: PointerButton = PointerButton::Left;
 /// Height of a row of the emitter list.
 const ROW: f32 = 28.0;
+/// Width of the form (the four numbers of a colour are read in it), and what is between it, the boards and their scroll bar.
+const FORM_WIDTH: f32 = 370.0;
+const GAP: f32 = 16.0;
+/// The boards are side by side where each can be at least so wide, and never wider than the most.
+const BOARD: [f32; 2] = [300.0, 640.0];
+/// Height of the canvas of the gradient: the stops hang below the bar.
+const STOPS_H: f32 = BAR_H + 12.0;
 
 const KEY_ADD: Control = control!("key_add");
 const KEY_REMOVE: Control = control!("key_remove");
@@ -28,20 +38,13 @@ const COLOR_RESET: Control = control!("color_reset");
 fn list_spec(_: f32) -> Spec {
     let document = format!(
         "use Studio\n\nWindow #root \"\":\n  Column fill gap=4:\n    \
-         Text @count h=24 pad=0 font=13 color={}\n    Rows #rows fill\n",
+         Text @count pad=0 wrap=true font=13 color={}\n    Rows #rows fill\n",
         hex(theme::TEXT)
     );
     Spec {
         document,
         widgets: vec![],
     }
-}
-
-/// One of the two boards of an emitter.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Board {
-    Size,
-    Color,
 }
 
 fn chip(value: &str, color: Color32, more: &str) -> String {
@@ -61,85 +64,99 @@ fn add(document: &mut String, depth: usize, lines: &str) {
     }
 }
 
-fn head_spec(_: f32) -> Spec {
-    let mut document = String::from(
-        "use Studio\n\nWindow #root \"\":\n  Column #bar:\n    WrapRow gap=8 align=center:\n",
-    );
-    let name = format!("Text @name h=22 pad=0 font=14 color={}", hex(theme::TEXT));
-    add(&mut document, 3, &name);
-    add(&mut document, 3, &chip("summary", theme::MUTED, ""));
-    let changed = chip("editing", theme::WARNING, "visible=@changed");
-    add(&mut document, 3, &changed);
-    Spec {
-        document,
-        widgets: vec![],
+/// The heading, the canvas and the buttons of one board, `depth` steps in.
+fn board(
+    document: &mut String,
+    depth: usize,
+    [title, id, kind]: [&str; 3],
+    height: f32,
+    tools: &[String],
+) {
+    let muted = hex(theme::MUTED);
+    add(document, depth, "Column w=@col gap=4:");
+    add(document, depth + 1, "Row h=24 gap=8 align=center:");
+    let title = format!("Text \"{title}\" pad=0 font=11 color={muted}");
+    add(document, depth + 2, &title);
+    add(document, depth + 2, &chip(kind, theme::MUTED, ""));
+    add(document, depth + 1, &format!("{id} h={height}"));
+    add(document, depth + 1, "Row h=24 gap=8 align=center:");
+    for tool in tools {
+        add(document, depth + 2, tool);
     }
 }
 
-fn board_spec(scale: f32, board: Board, canvas: &CanvasCell) -> Spec {
+fn spec(scale: f32, [curve, gradient]: &[CanvasCell; 2]) -> Spec {
     let tool = |control: Control, shape, says: &str| {
         let icon = icon(shape, 16.0, scale);
         control.button("\"\"", &format!("w=30 {icon} tooltip=\"{says}\""))
     };
-    let (title, height, buttons) = match board {
-        Board::Size => (
-            "SIZE OVER LIFE",
-            CURVE_H,
-            [
-                tool(
-                    KEY_ADD,
-                    Icon::Add,
-                    "Add a key in the widest gap (or double-click the curve)",
-                ),
-                tool(
-                    KEY_REMOVE,
-                    Icon::Delete,
-                    "Remove the selected key (at least two stay)",
-                ),
-                SIZE_RESET.button(
-                    "\"Two-point\"",
-                    "visible=@is_list tooltip=\"Remove size_curve: back to size -> end_size (ACL: vfx ID size_curve none)\"",
-                ),
-            ],
-        ),
-        Board::Color => (
-            "COLOUR OVER LIFE",
-            BAR_H + 12.0,
-            [
-                tool(
-                    STOP_ADD,
-                    Icon::Add,
-                    "Add a stop in the widest gap (or double-click the bar)",
-                ),
-                tool(
-                    STOP_REMOVE,
-                    Icon::Delete,
-                    "Remove the selected stop (at least two stay)",
-                ),
-                COLOR_RESET.button(
-                    "\"Two-stop\"",
-                    "visible=@is_list tooltip=\"Remove color_gradient: back to color -> end_color (ACL: vfx ID gradient none)\"",
-                ),
-            ],
-        ),
-    };
-    let muted = hex(theme::MUTED);
-    let mut document = format!(
-        "use Studio\n\nWindow #root \"\":\n  Column #bar gap=4:\n    Row h=24 gap=8 align=center:\n      \
-         Text \"{title}\" pad=0 font=11 color={muted}\n"
+    let name = format!("Text @name h=22 pad=0 font=14 color={}", hex(theme::TEXT));
+    let mut document = String::from(
+        "use Studio\n\nWindow #root \"\":\n  Column fill gap=8:\n    WrapRow gap=8 align=center:\n",
     );
-    add(&mut document, 3, &chip("kind", theme::MUTED, ""));
-    add(&mut document, 2, &format!("Board #board h={height}"));
-    add(&mut document, 2, "Row h=24 gap=8 align=center:");
-    let chosen = format!("Text @chosen pad=0 font=12.5 color={muted}");
-    add(&mut document, 3, &chosen);
-    for button in buttons {
-        add(&mut document, 3, &button);
-    }
+    add(&mut document, 3, &name);
+    add(&mut document, 3, &chip("summary", theme::MUTED, ""));
+    let changed = chip("draft", theme::WARNING, "visible=@changed");
+    add(&mut document, 3, &changed);
+    add(&mut document, 2, &format!("Row #below fill gap={GAP}:"));
+    add(
+        &mut document,
+        3,
+        "ScrollView #scroll w=@boards h=100% pad=0:",
+    );
+    add(&mut document, 4, &format!("WrapRow w=@in gap={GAP}:"));
+    let tools = [
+        tool(
+            KEY_ADD,
+            Icon::Add,
+            "Add a key in the widest gap (or double-click the curve)",
+        ),
+        tool(
+            KEY_REMOVE,
+            Icon::Delete,
+            "Remove the selected key (at least two stay)",
+        ),
+        SIZE_RESET.button(
+            "\"Two-point\"",
+            "visible=@size_list tooltip=\"Remove size_curve: back to size -> end_size (ACL: vfx ID size_curve none)\"",
+        ),
+    ];
+    let names = ["SIZE OVER LIFE", "Curve #curve", "size_kind"];
+    board(&mut document, 5, names, CURVE_H, &tools);
+    let tools = [
+        tool(
+            STOP_ADD,
+            Icon::Add,
+            "Add a stop in the widest gap (or double-click the bar)",
+        ),
+        tool(
+            STOP_REMOVE,
+            Icon::Delete,
+            "Remove the selected stop (at least two stay)",
+        ),
+        COLOR_RESET.button(
+            "\"Two-stop\"",
+            "visible=@color_list tooltip=\"Remove color_gradient: back to color -> end_color (ACL: vfx ID gradient none)\"",
+        ),
+    ];
+    let names = ["COLOUR OVER LIFE", "Gradient #gradient", "color_kind"];
+    board(&mut document, 5, names, STOPS_H, &tools);
+    // One step in from where it is written.
+    add(&mut document, 1, FORM);
     Spec {
         document,
-        widgets: vec![("Board", canvas.widget())],
+        widgets: vec![("Curve", curve.widget()), ("Gradient", gradient.widget())],
     }
+}
+
+/// How wide the part with the boards is in a panel of `width`, and one of them.
+fn widths(width: f32) -> [f32; 2] {
+    let boards = (width - FORM_WIDTH - GAP).max(120.0);
+    // Beside the scroll bar.
+    let room = boards - 12.0;
+    let two = ((room - GAP) / 2.0).floor();
+    let one = if two >= BOARD[0] { two } else { room };
+    [boards, one.min(BOARD[1])]
 }
 
 /// The curve's plot: life along it, sizes up to `top` metres.
@@ -430,31 +447,92 @@ impl OverLife {
 }
 
 /// The emitter the details show: its values as edited, and as authored.
-pub(super) struct Shown<'a> {
-    pub name: &'a str,
-    pub summary: &'a str,
-    pub authored: &'a OverLife,
-    pub work: &'a mut OverLife,
+struct Shown<'a> {
+    id: &'a str,
+    summary: &'a str,
+    authored: &'a OverLife,
+    work: &'a mut OverLife,
+}
+
+/// The chosen key and stop as the form has them. The ends of a list stay where they are in life.
+fn chosen(vfx: &VfxUi, v: &OverLife) -> Value {
+    let (t, size) = (v.size[vfx.key][0], v.size[vfx.key][1]);
+    let mut key = json!({"size":size});
+    let times: Vec<f64> = v.size.iter().map(|k| k[0]).collect();
+    if t_range(&times, vfx.key).is_some() {
+        key["life"] = json!(t);
+    }
+    let (t, color) = v.color[vfx.stop];
+    let mut stop = json!({"color":color});
+    let times: Vec<f64> = v.color.iter().map(|s| s.0).collect();
+    if t_range(&times, vfx.stop).is_some() {
+        stop["life"] = json!(t);
+    }
+    json!({"key":key,"stop":stop})
+}
+
+/// What the form of [`chosen`] may be.
+fn schema(vfx: &VfxUi, v: &OverLife) -> Value {
+    let life = |times: Vec<f64>, i: usize| {
+        let (from, to) = t_range(&times, i).unwrap_or((0.0, 1.0));
+        json!({"type":"number","minimum":from,"maximum":to,"x-step":0.005,
+            "description":"When in the life of a particle: 0 its birth, 1 its end"})
+    };
+    let key = life(v.size.iter().map(|k| k[0]).collect(), vfx.key);
+    let stop = life(v.color.iter().map(|s| s.0).collect(), vfx.stop);
+    json!({"type":"object","x-order":["key","stop"],
+        "x-titles":{"key":format!("Key {}", vfx.key + 1),"stop":format!("Stop {}", vfx.stop + 1)},
+        "properties":{
+            "key":{"type":"object","x-open":true,"x-order":["life","size"],"properties":{
+                "life":key,
+                "size":{"type":"number","minimum":v.least(vfx.key),"maximum":4.0,"x-step":0.005,"x-unit":"m"}}},
+            "stop":{"type":"object","x-open":true,"x-order":["life","color"],"properties":{
+                "life":stop,
+                "color":{"type":"array","x-widget":"color","minimum":0.0,"maximum":1.0}}}}})
+}
+
+/// Takes what was edited in the form: the rest keeps all its decimals.
+fn edited(vfx: &VfxUi, base: &Value, value: &Value, v: &mut OverLife) {
+    let number = |at: &str| {
+        let now = value
+            .pointer(at)
+            .filter(|now| base.pointer(at) != Some(now))?;
+        now.as_f64().map(round3)
+    };
+    let least = v.least(vfx.key);
+    let key = &mut v.size[vfx.key];
+    key[0] = number("/key/life").unwrap_or(key[0]);
+    key[1] = number("/key/size").map_or(key[1], |size| size.clamp(least, 4.0));
+    let (life, color) = &mut v.color[vfx.stop];
+    *life = number("/stop/life").unwrap_or(*life);
+    for (at, part) in color.iter_mut().enumerate() {
+        *part = number(&format!("/stop/color/{at}")).map_or(*part, |x| x.clamp(0.0, 1.0));
+    }
 }
 
 impl Editor {
-    pub(super) fn vfx_list(&mut self, ui: &mut Ui, model: &Model) {
+    pub(super) fn vfx_list(&mut self, ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
         self.show_panel(ui, "vfx_list", list_spec, |e, ui, panel| {
             panel.begin(ui)?;
             let clicked = panel.rows().clicks().rfind(|c| c.button == LEFT);
             let id_of = |id: &str| Key::default().add(id).finish();
             let mut emitters = model.emitters.iter();
             let picked = clicked.and_then(|c| emitters.find(|e| id_of(&e.id) == c.id));
-            let vfx = &mut e.tuning.vfx;
-            if let Some(emitter) = picked.filter(|e| vfx.selected.as_ref() != Some(&e.id)) {
-                vfx.choose(&emitter.id);
+            let selected = e.tuning.vfx.selected.as_ref();
+            if let Some(emitter) = picked.filter(|e| selected != Some(&e.id)) {
+                e.vfx_leave(model, actions);
+                e.tuning.vfx.choose(&emitter.id);
             }
+            let vfx = &mut e.tuning.vfx;
             panel.take();
             panel.end(ui, Some("rows"), |panel| {
                 let count = model.emitters.len();
-                panel
-                    .values()
-                    .text("count", format_args!("{count} emitters"));
+                let v = &mut panel.values();
+                if count == 0 {
+                    v.text("count", "This world has no vfx.library emitters.");
+                } else {
+                    v.text("count", format_args!("{count} emitters"));
+                }
                 let mut key = Key::default();
                 key.add((vfx.builds, &vfx.selected));
                 let height = panel.height("rows");
@@ -489,70 +567,93 @@ impl Editor {
         });
     }
 
-    /// Name and facts of the emitter.
-    pub(super) fn vfx_head(&mut self, ui: &mut Ui, shown: &Shown) {
-        self.show_bar(ui, "vfx", head_spec, |_, ui, panel| {
-            panel.begin(ui)?;
-            panel.take();
-            panel.end(ui, None, |panel| {
-                let v = &mut panel.values();
-                v.text("name", shown.name);
-                v.text("summary", shown.summary);
-                v.text("editing", "editing…");
-                v.flag("changed", shown.work != shown.authored);
-            })
+    /// The selected emitter.
+    pub(super) fn vfx_details(&mut self, ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
+        let canvases = self.tuning.vfx.canvases.clone();
+        let spec = |scale| spec(scale, &canvases);
+        self.show_panel(ui, "vfx", spec, |e, ui, panel| {
+            let selected = e.tuning.vfx.selected.clone();
+            let mut emitters = model.emitters.iter();
+            let Some(emitter) = emitters.find(|e| Some(&e.id) == selected.as_ref()) else {
+                return Ok(());
+            };
+            let mut work = match &e.tuning.vfx.draft {
+                Some((of, v)) if *of == emitter.id => v.clone(),
+                _ => emitter.values.clone(),
+            };
+            let mut form = std::mem::take(&mut e.tuning.vfx.form);
+            let mut shown = Shown {
+                id: &emitter.id,
+                summary: &emitter.summary,
+                authored: &emitter.values,
+                work: &mut work,
+            };
+            let mut reset = None;
+            let result = e.vfx_frame(ui, panel, &canvases, &mut form, &mut shown, &mut reset);
+            e.tuning.vfx.form = form;
+            e.vfx_commit(ui, emitter, work, reset, actions);
+            result
         });
-    }
-
-    /// The curve or the gradient with its buttons. True: its whole list is to be removed.
-    pub(super) fn vfx_board(&mut self, ui: &mut Ui, board: Board, shown: &mut Shown) -> bool {
-        let mut reset = false;
-        let canvas = self.tuning.vfx.canvases[board as usize].clone();
-        let name = match board {
-            Board::Size => "vfx_size",
-            Board::Color => "vfx_color",
-        };
-        let spec = |scale| board_spec(scale, board, &canvas);
-        self.show_bar(ui, name, spec, |e, ui, panel| {
-            e.vfx_frame(ui, panel, (board, &canvas), shown, &mut reset)
-        });
-        reset
     }
 
     fn vfx_frame(
         &mut self,
         ui: &mut Ui,
         panel: &mut Panel,
-        (board, cell): (Board, &CanvasCell),
+        canvases: &[CanvasCell; 2],
+        form: &mut super::super::form_sheet::Shown,
         shown: &mut Shown,
-        reset: &mut bool,
+        reset: &mut Option<VfxEdit>,
     ) -> anyhow::Result<()> {
         let subject = |vfx: &VfxUi, shown: &Shown| {
             let mut key = vfx.key(Vec2::ZERO, shown.authored);
-            key.add(shown.name).finish()
+            key.add(shown.id).finish()
         };
         panel.about(subject(&self.tuning.vfx, shown));
         panel.begin(ui)?;
         let playing = (self.previewing).then_some(super::super::commands::PLAY_BLOCKED);
-        let (vfx, work) = (&mut self.tuning.vfx, &mut *shown.work);
-        let (now, holds) = (ui.input(|i| i.time), panel.holds());
-        let gestures = {
-            let mut canvas = cell.get();
-            canvas.inert = playing.is_some();
-            canvas.take(now, holds)
+        let world = self.world.clone();
+        let place = Place {
+            world: &world,
+            version: self.world_version,
+            editable: playing.is_none(),
+            lists: &[],
         };
-        let size = panel.size("board");
-        for gesture in gestures {
-            if gesture == Gesture::Cancel {
-                (vfx.drag, vfx.stop_drag) = (None, None);
-                work.clone_from(shown.authored);
-            } else if board == Board::Size {
-                vfx.curve_gesture(gesture, size, work);
-            } else {
-                vfx.gradient_gesture(gesture, size, work);
+        let vfx = &mut self.tuning.vfx;
+        vfx.settle(shown.work);
+        // What is typed first: a click on a canvas or a button ends it, and can choose another
+        // key.
+        let base = chosen(vfx, shown.work);
+        let of = vfx.of(shown.id, shown.work);
+        form.sheet(of, |_| schema(vfx, shown.work), &base, &base);
+        form.follow(&base);
+        let mut value = base.clone();
+        form.input(ui, panel, &place, None, &base, &mut value);
+        if value != base {
+            edited(vfx, &base, &value, shown.work);
+        }
+        let (now, holds) = (ui.input(|i| i.time), panel.holds());
+        let [boards, col] = widths(panel.width());
+        for (at, cell) in canvases.iter().enumerate() {
+            let gestures = {
+                let mut canvas = cell.get();
+                canvas.inert = playing.is_some();
+                canvas.take(now, holds)
+            };
+            for gesture in gestures {
+                if gesture == Gesture::Cancel {
+                    if vfx.drag.take().is_some() | vfx.stop_drag.take().is_some() {
+                        shown.work.clone_from(shown.authored);
+                    }
+                } else if at == 0 {
+                    vfx.curve_gesture(gesture, vec2(col, CURVE_H), shown.work);
+                } else {
+                    vfx.gradient_gesture(gesture, vec2(col, STOPS_H), shown.work);
+                }
             }
         }
-        for action in panel.take() {
+        for action in panel.take().into_iter().filter(|_| playing.is_none()) {
+            let work = &mut *shown.work;
             match action.name.as_str() {
                 "key_add" => {
                     if let Some(t) = widest_gap(work.size.iter().map(|k| k[0])) {
@@ -570,31 +671,46 @@ impl Editor {
                 "stop_remove" if work.color.len() > 2 => {
                     work.color.remove(vfx.stop);
                 }
-                "size_reset" | "color_reset" => *reset = true,
+                "size_reset" => *reset = Some(VfxEdit::SizeCurve { keys: vec![] }),
+                "color_reset" => *reset = Some(VfxEdit::ColorGradient { stops: vec![] }),
                 _ => {}
             }
-            vfx.key = vfx.key.min(work.size.len() - 1);
-            vfx.stop = vfx.stop.min(work.color.len() - 1);
+            vfx.settle(work);
         }
+        let of = vfx.of(shown.id, shown.work);
+        let now = chosen(vfx, shown.work);
+        form.sheet(of, |_| schema(vfx, shown.work), &now, &now);
+        form.follow(&now);
         let vfx = &*vfx;
         let after = subject(vfx, shown);
         let work = &*shown.work;
-        panel.end(ui, Some("board"), |panel| {
-            vfx.write(&mut panel.values(), board, work, shown.authored, playing);
-            let size = panel.size("board");
-            let (canvas, key) = (&mut cell.get(), vfx.key(size, work));
-            let drawn = match board {
-                Board::Size => vfx.paint_curve(canvas, size, work, key),
-                Board::Color => vfx.paint_gradient(canvas, size, work, key),
-            };
-            if drawn {
-                panel.redraw();
+        let size = vec2(col, CURVE_H);
+        let curve = vfx.paint_curve(&mut canvases[0].get(), size, work, vfx.key(size, work));
+        let size = vec2(col, STOPS_H);
+        let bar = vfx.paint_gradient(&mut canvases[1].get(), size, work, vfx.key(size, work));
+        if curve || bar {
+            panel.redraw();
+        }
+        let (result, left) = form.end(ui, panel, &place, |v| {
+            v.length("boards", boards);
+            v.length("in", (boards - 12.0).max(1.0));
+            v.length("col", col);
+            vfx.write(v, shown, playing);
+        });
+        if left {
+            // What was typed in a field that went out of sight.
+            let base = chosen(vfx, shown.work);
+            let mut value = base.clone();
+            if form.take(&base, &mut value) {
+                edited(vfx, &base, &value, shown.work);
             }
-        })?;
-        panel.drew(after);
+        }
         #[cfg(test)]
         {
-            cell.get().mark(panel.rect("board"), &mut self.rects);
+            form.mark(panel, &place, &mut self.rects);
+            for (cell, id) in canvases.iter().zip(["curve", "gradient"]) {
+                cell.get().mark(panel.rect(id), &mut self.rects);
+            }
             for control in [
                 KEY_ADD,
                 KEY_REMOVE,
@@ -608,51 +724,125 @@ impl Editor {
                     .extend(rect.map(|r| (format!("vfx:{}", control.id), r)));
             }
         }
-        Ok(())
+        panel.drew(after);
+        result
+    }
+
+    /// Writes the draft once nothing is held or typed any more: one revision for each of them.
+    fn vfx_commit(
+        &mut self,
+        ui: &Ui,
+        emitter: &super::Emitter,
+        work: OverLife,
+        reset: Option<VfxEdit>,
+        actions: &mut Vec<Action>,
+    ) {
+        let (id, authored) = (&emitter.id, &emitter.values);
+        let vfx = &mut self.tuning.vfx;
+        if let Some(edit) = reset {
+            // The whole list goes, and what was not written of it.
+            (vfx.draft, vfx.key, vfx.stop) = (None, 0, 0);
+            actions.extend(self.vfx_edit(id, &edit));
+            return;
+        }
+        if work == *authored {
+            vfx.draft = None;
+            return;
+        }
+        if vfx.drag.is_some() || vfx.stop_drag.is_some() || !settled(ui, self.saving) {
+            vfx.draft = Some((id.clone(), work));
+            return wait(ui);
+        }
+        vfx.draft = None;
+        self.vfx_write(emitter, &work, actions);
+    }
+
+    /// Another emitter is chosen: what was edited of this one and is not written yet is, also
+    /// what is still typed.
+    fn vfx_leave(&mut self, model: &Model, actions: &mut Vec<Action>) {
+        let vfx = &mut self.tuning.vfx;
+        let selected = vfx.selected.as_ref();
+        let Some(emitter) = model.emitters.iter().find(|e| Some(&e.id) == selected) else {
+            return;
+        };
+        let mut work = match vfx.draft.take() {
+            Some((of, work)) if of == emitter.id => work,
+            _ => emitter.values.clone(),
+        };
+        vfx.settle(&work);
+        let base = chosen(vfx, &work);
+        let mut value = base.clone();
+        if vfx.form.finish(&self.world, &base, &mut value) {
+            edited(vfx, &base, &value, &mut work);
+        }
+        self.vfx_write(emitter, &work, actions);
+    }
+
+    fn vfx_write(&mut self, emitter: &super::Emitter, work: &OverLife, actions: &mut Vec<Action>) {
+        let (id, authored) = (&emitter.id, &emitter.values);
+        // Both writes of this frame have the same revision to build on: the host merges them
+        // into one (as two ACL lines of one script are).
+        if work.size != authored.size {
+            actions.extend(self.vfx_edit(id, &size_edit(work)));
+        }
+        if work.color != authored.color {
+            actions.extend(self.vfx_edit(id, &color_edit(work)));
+        }
     }
 }
 
 impl VfxUi {
-    fn write(
-        &self,
-        v: &mut Values,
-        board: Board,
-        work: &OverLife,
-        authored: &OverLife,
-        playing: Option<&'static str>,
-    ) {
+    /// The key and the stop that are chosen are there.
+    fn settle(&mut self, v: &OverLife) {
+        self.key = self.key.min(v.size.len() - 1);
+        self.stop = self.stop.min(v.color.len() - 1);
+    }
+
+    /// What the form is about, and may be.
+    fn of(&self, id: &str, v: &OverLife) -> u64 {
+        let mut key = Key::default();
+        key.add((id, self.key, self.stop, v.size_curve));
+        for (i, times) in [
+            (self.key, v.size.iter().map(|k| k[0]).collect::<Vec<_>>()),
+            (self.stop, v.color.iter().map(|s| s.0).collect()),
+        ] {
+            let range = t_range(&times, i);
+            key.nums(range.into_iter().flat_map(|(a, b)| [a as f32, b as f32]));
+            key.add(times.len());
+        }
+        key.finish()
+    }
+
+    fn write(&self, v: &mut Values, shown: &Shown, playing: Option<&'static str>) {
+        let (work, authored) = (&*shown.work, shown.authored);
+        v.text("name", shown.id);
+        v.text("summary", shown.summary);
+        v.text("draft", "editing…");
+        v.flag("changed", work != authored);
         let full = |count: usize, gap: Option<f64>| {
             let full = gap.is_none() || count >= MAX_VFX_CURVE_KEYS;
             playing.or(full.then_some("There is no room for another one"))
         };
         let few = |count: usize| playing.or((count <= 2).then_some("At least two stay"));
-        match board {
-            Board::Size => {
-                let keys = work.size.len();
-                if work.size_curve {
-                    v.text("kind", format_args!("curve · {keys} keys"));
-                } else {
-                    v.text("kind", "two-point");
-                }
-                v.text("chosen", format_args!("key {}", self.key + 1));
-                KEY_ADD.blocked(v, full(keys, widest_gap(work.size.iter().map(|k| k[0]))));
-                KEY_REMOVE.blocked(v, few(keys));
-                SIZE_RESET.blocked(v, playing);
-                v.flag("is_list", authored.size_curve);
-            }
-            Board::Color => {
-                let stops = work.color.len();
-                if work.color_curve {
-                    v.text("kind", format_args!("gradient · {stops} stops"));
-                } else {
-                    v.text("kind", "two-stop");
-                }
-                v.text("chosen", format_args!("stop {}", self.stop + 1));
-                STOP_ADD.blocked(v, full(stops, widest_gap(work.color.iter().map(|s| s.0))));
-                STOP_REMOVE.blocked(v, few(stops));
-                COLOR_RESET.blocked(v, playing);
-                v.flag("is_list", authored.color_curve);
-            }
+        let keys = work.size.len();
+        if work.size_curve {
+            v.text("size_kind", format_args!("curve · {keys} keys"));
+        } else {
+            v.text("size_kind", "two-point");
         }
+        KEY_ADD.blocked(v, full(keys, widest_gap(work.size.iter().map(|k| k[0]))));
+        KEY_REMOVE.blocked(v, few(keys));
+        SIZE_RESET.blocked(v, playing);
+        v.flag("size_list", authored.size_curve);
+        let stops = work.color.len();
+        if work.color_curve {
+            v.text("color_kind", format_args!("gradient · {stops} stops"));
+        } else {
+            v.text("color_kind", "two-stop");
+        }
+        STOP_ADD.blocked(v, full(stops, widest_gap(work.color.iter().map(|s| s.0))));
+        STOP_REMOVE.blocked(v, few(stops));
+        COLOR_RESET.blocked(v, playing);
+        v.flag("color_list", authored.color_curve);
     }
 }

@@ -28,6 +28,7 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 行為:編輯器 UI Editor 分頁右欄(選取的面板、widget、特效)改用 Axiom UI。按鈕的指令可以在表單裡整個編輯(原本只能換事件、語系與頁面,其他要寫 JSON);還沒填完的指令先留著並說明缺什麼,不會寫入。特效可以加條件。
 - **新增**:ACL `ui widget WIDGET JSON` 與 `ops::put_ui_widget`,整個取代一個 widget(可以拿掉欄位)。
 - 行為:沒有改過的欄位不會寫進內容;改回「不寫也一樣」的值時,那個欄位會從內容拿掉(狀態、轉移、圖層、參數、widget、特效)。
+- 行為:編輯器的 Preferences、吸附間距視窗與 VFX 分頁的數值改用 Axiom UI。VFX 選中的 key 與色標在右邊的表單編輯;顏色的四條滑桿改成四個可拖曳的數字。
 - 行為:面板很窄時,表單的名稱欄會縮短,放不下的數字滑過去看得到完整值。
 - 行為:編輯器的 Prefab 面板改用 Axiom UI。欄位是一行一個的清單,數字按住左右拖曳(Shift 慢、Ctrl 快),Esc 取消;Tab 與 Shift+Tab 換欄;物件欄直接在清單裡搜尋,也可以從 Hierarchy 拖進來。
 - 修正:GPU 閒置十幾秒後(例如視窗縮到最小再還原),新出現的面板或貼圖可能一直是空白(在 NVIDIA MX150、Vulkan 上重現)。

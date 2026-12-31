@@ -30,6 +30,7 @@ pub(crate) mod record;
 mod resource;
 mod rig;
 mod rows;
+mod steps;
 mod theme;
 mod thumbs;
 mod timeline;

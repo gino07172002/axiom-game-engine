@@ -635,15 +635,11 @@ fn vfx_curve_and_gradient_drags_write_once_like_acl() {
     let (s1, e1) = size(&grown);
     assert!(s1 > s0 && e1 == e0, "{s0} -> {s1}");
     assert_eq!(grown, acl(&start, &format!("vfx fx/01-cpu size {s1} {e1}")));
-    // Gradient: select the end stop, drag its R slider to the left end.
+    // Gradient: select the end stop, drag its R down to nothing.
     h.click("vfx:stop:1");
     assert_eq!(h.editor.tuning.vfx.stop, 1);
-    let slider = h.rect("vfx:channel:0");
-    let actions = h.drag(
-        slider.center(),
-        Pos2::new(slider.left() - 20.0, slider.center().y),
-        5,
-    );
+    let red = h.rect("form:/stop/color/0").center();
+    let actions = h.drag(red, red - vec2(600.0, 0.0), 5);
     let red = h.commit(actions);
     let e = &red.resources["vfx.library"]["emitters"]["fx/01-cpu"];
     assert_eq!(e["end_color"][0], 0.0);
@@ -786,6 +782,158 @@ fn vfx_keys_and_stops_are_added_dragged_and_removed_one_revision_each_like_acl()
 }
 
 #[test]
+fn the_numbers_of_a_vfx_key_and_stop_are_typed_like_acl() {
+    let mut start = package("effects-tour");
+    // More decimals than the form writes: what is not edited keeps them.
+    start.resources.get_mut("vfx.library").unwrap()["emitters"]["fx/01-cpu"]["color"] =
+        serde_json::json!([0.123456, 0.5, 0.25, 1.0]);
+    let start = start;
+    let mut h = Harness::sized(start.clone(), "window.vfx", vec2(1700.0, 2000.0));
+    h.editor
+        .run_command_with("vfx.select", Some("fx/01-cpu"))
+        .unwrap();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let typed = |h: &mut Harness, at: &str, text: &str| {
+        assert!(h.click(at).is_empty());
+        assert!(h.frame(vec![Event::Text(text.into())]).is_empty());
+        let mut actions = h.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+        for _ in 0..3 {
+            actions.extend(h.frame(vec![]));
+        }
+        actions
+    };
+    // The first key stays at the birth: only its size is there.
+    assert!(!h.editor.rects.contains_key("form:/key/life"));
+    let actions = typed(&mut h, "form:/key/size", "0.4");
+    let world = h.commit(actions);
+    let emitter = |w: &World| w.resources["vfx.library"]["emitters"]["fx/01-cpu"].clone();
+    let end = emitter(&start)["end_size"].clone();
+    assert_eq!(world, acl(&start, &format!("vfx fx/01-cpu size 0.4 {end}")));
+    let actions = typed(&mut h, "form:/key/size", "0");
+    let world = h.commit(actions);
+    assert_eq!(emitter(&world)["size"], 0.005);
+    // One in the middle has a place in life, between its neighbours.
+    let actions = h.click("vfx:key_add");
+    h.commit(actions);
+    h.frame(vec![]);
+    let actions = typed(&mut h, "form:/key/life", "0.25");
+    let world = h.commit(actions);
+    assert_eq!(emitter(&world)["size_curve"][1]["t"], 0.25);
+    let actions = typed(&mut h, "form:/key/life", "7");
+    let world = h.commit(actions);
+    assert_eq!(emitter(&world)["size_curve"][1]["t"], 0.99);
+    // Typed, then a click on a stop: written, and the stop is chosen.
+    h.click("form:/key/size");
+    h.frame(vec![Event::Text("0.3".into())]);
+    let mut actions = h.click("vfx:stop:1");
+    for _ in 0..3 {
+        actions.extend(h.frame(vec![]));
+    }
+    let world = h.commit(actions);
+    assert_eq!(emitter(&world)["size_curve"][1]["size"], 0.3);
+    assert_eq!(h.editor.tuning.vfx.stop, 1);
+    // Typed, then a click on another emitter: written to the one it was typed for.
+    h.click("form:/key/size");
+    h.frame(vec![Event::Text("0.6".into())]);
+    let other = h
+        .editor
+        .rects
+        .keys()
+        .filter_map(|k| k.strip_prefix("vfx:emitter:"));
+    let other = other
+        .filter(|id| *id != "fx/01-cpu")
+        .min()
+        .unwrap()
+        .to_owned();
+    let mut actions = h.click(&format!("vfx:emitter:{other}"));
+    for _ in 0..3 {
+        actions.extend(h.frame(vec![]));
+    }
+    let world = h.commit(actions);
+    assert_eq!(emitter(&world)["size_curve"][1]["size"], 0.6);
+    let library = |w: &World| w.resources["vfx.library"]["emitters"][&other].clone();
+    assert_eq!(library(&world), library(&start));
+    assert_eq!(h.editor.tuning.vfx.selected, Some(other));
+    h.frame(vec![]);
+    // Play only shows them.
+    h.editor.previewing = true;
+    h.frame(vec![]);
+    h.click("form:/key/size");
+    h.frame(vec![Event::Text("1".into())]);
+    assert!(h.frame(vec![key(Key::Enter, Modifiers::NONE)]).is_empty());
+    assert!(h.editor.tuning.vfx.draft.is_none());
+}
+
+#[test]
+fn preferences_and_the_snap_window_have_the_same_numbers() {
+    let mut h = Harness::new(package("editor-lab"), "window.vfx");
+    h.editor.run_command("edit.preferences").unwrap();
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    let typed = |h: &mut Harness, at: &str, text: &str| {
+        h.click(at);
+        h.frame(vec![Event::Text(text.into())]);
+        h.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+        h.frame(vec![]);
+    };
+    typed(&mut h, "prefs:move", "0.5");
+    assert_eq!(h.editor.prefs.snap_move, 0.5);
+    typed(&mut h, "prefs:rotate", "1000");
+    assert_eq!(h.editor.prefs.snap_rotate_degrees, 180.0);
+    // Changed elsewhere: the field follows, and does not put its own back.
+    h.editor.prefs.snap_move = 2.0;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!(h.editor.prefs.snap_move, 2.0);
+    let before = h.editor.prefs.clone();
+    for id in ["snap", "live", "grid"] {
+        h.click(&format!("prefs:{id}"));
+        h.frame(vec![]);
+    }
+    let prefs = &h.editor.prefs;
+    assert!(prefs.snap != before.snap && prefs.grid != before.grid);
+    assert_ne!(prefs.live_inspector, before.live_inspector);
+    h.editor
+        .prefs
+        .shortcuts
+        .insert("edit.duplicate".into(), "Ctrl+J".into());
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.click("prefs:reset");
+    h.frame(vec![]);
+    assert!(h.editor.prefs.shortcuts.is_empty());
+    h.editor.show_prefs = false;
+    h.frame(vec![]);
+    // The window under the button, by dragging, and by typing and a click beside it.
+    h.click("scene:snap_steps");
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    let at = h.rect("snap:move").center();
+    h.drag(at, at + vec2(50.0, 0.0), 5);
+    h.frame(vec![]);
+    let now = h.editor.prefs.snap_move;
+    assert!(now > 2.2 && now < 3.0, "{now}");
+    assert!(h.ctx.memory(|m| m.any_popup_open()));
+    h.click("snap:scale");
+    h.frame(vec![Event::Text("0.75".into())]);
+    let away = h.rect("snap:scale").left_bottom() + vec2(-300.0, 200.0);
+    h.click_at(away);
+    h.frame(vec![]);
+    assert_eq!(h.editor.prefs.snap_scale, 0.75);
+}
+
+/// Writes `preferences.png` to `AXIOM_PANEL_PNG`.
+#[test]
+fn the_preferences_are_drawn() {
+    let mut h = Harness::new(package("editor-lab"), "window.vfx");
+    h.editor.run_command("edit.preferences").unwrap();
+    super::panel::testing::picture(&mut h.editor, &h.runtime, "preferences", [1408, 896]);
+}
+
+#[test]
 fn the_vfx_tab_picks_adds_and_lets_go() {
     let start = package("effects-tour");
     let mut h = Harness::sized(start.clone(), "window.vfx", vec2(1700.0, 2000.0));
@@ -874,7 +1022,7 @@ fn the_vfx_tab_picks_adds_and_lets_go() {
     for _ in 0..30 {
         assert!(h.frame(vec![]).is_empty());
     }
-    assert!(["vfx", "vfx_list", "vfx_size", "vfx_color"]
+    assert!(["vfx", "vfx_list"]
         .iter()
         .all(|name| !h.editor.panels.stale(name)));
 }

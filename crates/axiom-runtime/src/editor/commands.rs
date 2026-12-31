@@ -3,7 +3,7 @@
 //! the same operations through the same validators.
 use super::viewport::{Bookmark, Orbit, ViewMode, FLY_MAX, FLY_MIN};
 use super::{layout, Action, Dock, Editor, Tool};
-use egui::{Key, RichText};
+use egui::Key;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1175,6 +1175,11 @@ impl Default for Prefs {
         }
     }
 }
+/// What the increments of the snapping can be: metres, degrees, a factor.
+pub(super) const SNAP_MOVE: [f32; 2] = [0.001, 100.0];
+pub(super) const SNAP_ROTATE: [f32; 2] = [0.1, 180.0];
+pub(super) const SNAP_SCALE: [f32; 2] = [0.001, 10.0];
+
 impl Prefs {
     fn sanitized(mut self) -> Self {
         let clamp = |v: f32, lo: f32, hi: f32, default: f32| {
@@ -1184,9 +1189,10 @@ impl Prefs {
                 default
             }
         };
-        self.snap_move = clamp(self.snap_move, 0.001, 100.0, 0.25);
-        self.snap_rotate_degrees = clamp(self.snap_rotate_degrees, 0.1, 180.0, 15.0);
-        self.snap_scale = clamp(self.snap_scale, 0.001, 10.0, 0.1);
+        self.snap_move = clamp(self.snap_move, SNAP_MOVE[0], SNAP_MOVE[1], 0.25);
+        let [least, most] = SNAP_ROTATE;
+        self.snap_rotate_degrees = clamp(self.snap_rotate_degrees, least, most, 15.0);
+        self.snap_scale = clamp(self.snap_scale, SNAP_SCALE[0], SNAP_SCALE[1], 0.1);
         self.fly_speed = clamp(self.fly_speed, FLY_MIN, FLY_MAX, 6.0);
         if super::game::Aspect::from_name(&self.game_aspect).is_none() {
             self.game_aspect = "free".into();
@@ -1861,60 +1867,7 @@ impl Editor {
         self.palette_window(ctx, actions);
         self.save_layout_window(ctx);
         self.shortcuts_window(ctx);
-        if self.show_prefs {
-            let mut open = true;
-            egui::Window::new("Preferences")
-                .open(&mut open)
-                .default_width(360.0)
-                .show(ctx, |ui| {
-                    egui::Grid::new("prefs_grid").num_columns(2).show(ui, |ui| {
-                        ui.label("Snap move");
-                        ui.add(
-                            egui::DragValue::new(&mut self.prefs.snap_move)
-                                .speed(0.01)
-                                .range(0.001..=100.0)
-                                .suffix(" m"),
-                        );
-                        ui.end_row();
-                        ui.label("Snap rotate");
-                        ui.add(
-                            egui::DragValue::new(&mut self.prefs.snap_rotate_degrees)
-                                .speed(0.5)
-                                .range(0.1..=180.0)
-                                .suffix("°"),
-                        );
-                        ui.end_row();
-                        ui.label("Snap scale");
-                        ui.add(
-                            egui::DragValue::new(&mut self.prefs.snap_scale)
-                                .speed(0.01)
-                                .range(0.001..=10.0),
-                        );
-                        ui.end_row();
-                        ui.label("Snap enabled");
-                        ui.checkbox(&mut self.prefs.snap, "");
-                        ui.end_row();
-                        ui.label("Live Inspector")
-                            .on_hover_text("Commit Inspector edits on release / Enter (one revision each). Off: edit a draft, then Apply.");
-                        ui.checkbox(&mut self.prefs.live_inspector, "");
-                        ui.end_row();
-                        ui.label("Always show grid");
-                        ui.checkbox(&mut self.prefs.grid, "");
-                        ui.end_row();
-                    });
-                    if ui.button("Reset shortcuts to defaults").clicked() {
-                        self.prefs.shortcuts.clear();
-                    }
-                    ui.label(
-                        RichText::new(match &self.prefs_path {
-                            Some(path) => format!("Saved to {}", path.display()),
-                            None => "Not persisted in this session.".into(),
-                        })
-                        .small(),
-                    );
-                });
-            self.show_prefs = open;
-        }
+        self.preferences_window(ctx);
     }
 
     pub(crate) fn snap_steps(&self) -> [f32; 3] {

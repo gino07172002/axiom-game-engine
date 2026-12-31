@@ -841,8 +841,12 @@ fn a_panel_with_no_room_for_a_part_comes_back() {
         if super::commands::command(&command).is_none() {
             panic!("no {command}");
         }
-        let lab = include_str!("../../../../content/editor-lab/world.json");
-        let mut h = Harness::with(serde_json::from_str(lab).unwrap(), &command);
+        let world = match tab {
+            // The one with emitters.
+            "vfx" => super::canvas_tests::package("effects-tour"),
+            _ => super::canvas_tests::package("editor-lab"),
+        };
+        let mut h = Harness::with(world, &command);
         h.alone(tab);
         for size in (50..260).step_by(3) {
             for (x, y) in [(1280.0, size as f32), (size as f32, 768.0), (1280.0, 768.0)] {

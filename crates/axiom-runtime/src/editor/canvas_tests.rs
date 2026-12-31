@@ -6,7 +6,7 @@ use axiom_core::World;
 
 const SIZE: [u32; 2] = [1600, 900];
 
-fn package(name: &str) -> World {
+pub(super) fn package(name: &str) -> World {
     axiom_core::ContentPackage::load(
         format!("{}/../../content/{name}", env!("CARGO_MANIFEST_DIR")),
         &crate::installed_registry().authoring,
@@ -95,6 +95,9 @@ fn the_vfx_curve_and_gradient_are_drawn() {
     assert_ne!(at(x, y), at(x, y + 12.0));
     let start = at(bar.left() + 10.0, y);
     assert!(start[2] > 180 && start[0] < 60, "{start:?}");
+    // A short tab, and one where the boards are side by side.
+    picture(&mut e, &r, "vfx-short", [1408, 220]);
+    picture(&mut e, &r, "vfx-wide", [2048, 448]);
 }
 
 /// A material and the source of its shader with an error in it.

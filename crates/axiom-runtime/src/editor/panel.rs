@@ -1182,6 +1182,11 @@ impl Panel {
         Ok(())
     }
 
+    /// How wide it is.
+    pub(crate) fn width(&self) -> f32 {
+        self.place.width()
+    }
+
     /// The size it is laid out in.
     fn room(&self) -> [f32; 2] {
         [self.place.width(), self.place.height() + self.slack]
@@ -1499,8 +1504,9 @@ pub(crate) mod testing {
             }
             assert!(
                 editor.panels.broken.is_empty(),
-                "{:?}",
-                editor.panels.broken
+                "{:?}: {}",
+                editor.panels.broken,
+                editor.status
             );
             draw_egui((&device, &queue), &mut egui, &ctx, out, &target);
         }

@@ -24,17 +24,6 @@ pub(crate) struct Tuning {
     pub shader: super::shader_editor::ShaderUi,
 }
 
-/// Test-only widget rectangles (`Editor::rects`); nothing is built in other builds.
-macro_rules! mark {
-    ($rects:expr, $key:expr, $rect:expr) => {
-        #[cfg(test)]
-        $rects.insert($key, $rect);
-        #[cfg(not(test))]
-        let _ = (&$rects, &$rect);
-    };
-}
-pub(super) use mark;
-
 impl Tuning {
     /// Start of an editor frame: tabs mark themselves visible again when drawn.
     pub fn begin_frame(&mut self) {
