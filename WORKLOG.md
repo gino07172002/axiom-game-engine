@@ -1,5 +1,21 @@
 # WORKLOG
 
+## 2026-12-31 — Claude (Opus 5.6) — The forms of graphs, rules and the animator on Axiom UI (stage I3b; branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `9d2b62e..625ec71`.
+
+**Done:** the whole right column of the Graphs tab. A value of one of several kinds is a line with a menu of kinds and the fields of its kind below it, also inside one another (conditions, operands, actions, motions). Fields a value leaves out are shown and written only when they say something (`form_absent.rs`). Entries of a map are added by name. The parameters and layers of a controller are one form above what is selected; in Play it is the live values of the entity. Layers can be renamed and moved, their mask, speed and weight parameter no longer need JSON. With nothing selected the problems of the graph are listed.
+
+**Fixed on the way:** "Rename…" in the menu of the canvas did not give the name field the keyboard any more; an edit was lost when the view was switched to Rules before it was written; a transition without conditions got a null the store refuses; the form of the controller was made anew whenever something was selected, so that the next click missed.
+
+**Checked:** full gate (debug) 2047 passed / 0 failed / 11 ignored, fmt, clippy, B1–B3, external plugin fixture; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261231-112823-202`); 36 mutants caught, nine of the first 37 were alive at first: eight led to stricter tests, one to removing a needless guard; pictures of all six forms looked at. Not tried by hand in the window.
+
+**Learned:** indexing a `serde_json::Value` mutably inserts a null where there is nothing: use `get_mut`. A draft that is dropped takes the height and the folds of its form with it.
+
+**Known:** pictures of tests now and then miss a texture when several test processes use the GPU at once (`the_thumbnails_are_drawn` 1 of 10 runs, `the_dialog_is_drawn` once); seen in tests this change does not touch, cause not found. The unit test program of the runtime ended once with an access violation (0xC0000005) in the first full gate, after all tests of the editor had passed; 72 tests had not finished, among them GPU tests. Windows kept no record, so the module is unknown. Four more runs of the same program passed (937 each). An access violation in `vulkan-1.dll` was seen on 2026-12-24; whether this is the same is not known. The gate script printed `tests 0` for it: it now fails when a test program does not end well.
+
+**Next:** I3c, the right column of the UI Editor.
+
 ## 2026-12-31 — Claude (Opus 5.6) — The Material panel on Axiom UI, with the code of its shader (stage I3a; branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `9a03b4c`.
