@@ -1,5 +1,19 @@
 # WORKLOG
 
+## 2026-12-31 — Claude (Opus 5.6) — The Inspector on Axiom UI (stages I4 and I5; branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `7f15e1a..8ab4662`. The commit before it, `7f15e1a` (tests without a graphics card use a device each, after CI failed with 0x87D), was not reviewed by Codex either.
+
+**Done:** the whole Inspector is one list of rows and fields: name, tags, tween timeline, transform, component cards, parent and scenes, audio, path, camera preview. The code is in `editor/inspector.rs` (draft, writes, menus) and `editor/inspector_rows.rs` (which rows). The egui part of `form.rs` is gone. What differs from before is in PLAN.md; new gap G-139.
+
+**Fixed on the way, before it was pushed:** (1) in the shared form, so also in the panels moved earlier: a press elsewhere wrote what was typed, and the click itself was then lost. A press now counts if its own row is still the same. (2) The Apply row appeared while typing in Live mode and pushed the list down. (3) The box of a component that is enabled on some of the selected objects did nothing if the first one had it on; it turns all on.
+
+**Checked:** full gate (debug) 2069 passed / 0 failed / 12 ignored, fmt, clippy, B1–B3, external plugin fixture; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261231-182437-649`); 21 of 22 mutants caught, 11 of them only after tests were added. The one left: that presses over the timeline are not the list's; no action was found where that can be seen. The pictures of the Inspector (form, JSON, camera, two objects) looked at. Not tried by hand in the window.
+
+**Known:** an angle with many decimals is cut short ("X -18.334…").
+
+**Next:** Preferences, the snap steps, the number fields of VFX and Shader.
+
 ## 2026-12-31 — Claude (Opus 5.6) — The right column of the UI Editor on Axiom UI (stage I3c); the first texture after an idle time (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `6ee06b3..8611758`.
