@@ -1,6 +1,7 @@
 //! UI Editor driven by real egui input on Axiom Town: canvas drag between regions, the
 //! element panel's dropdowns and effects, locale preview and effect preview. Every write is
 //! compared with the ACL `ui ...` line an agent would send.
+use super::bars::drive::Driver;
 use super::{Action, Editor};
 use crate::world::WorldRuntime;
 use axiom_core::{Edit, Request, Store, World};
@@ -149,11 +150,58 @@ impl Harness {
         actions.extend(self.frame(vec![press(at, false)]));
         actions
     }
-    /// Opens a dropdown and picks an item (both drawn by name in `rects`).
-    fn pick(&mut self, combo: &str, item: &str) -> Vec<Action> {
-        assert!(self.click(combo).is_empty());
+    /// Picks `label` in the menu the control or field `at` opens, and lets the edit settle.
+    fn pick(&mut self, at: &str, label: &str) -> Vec<Action> {
+        assert!(self.click(at).is_empty(), "{at}");
         self.frame(vec![]);
-        self.click(item)
+        // As large as the window: a menu near its lower end is moved up.
+        let mut bars = Driver::sized(&self.editor, [1700, 1100], 1.0);
+        assert!(bars.open_panel_menu(&mut self.editor), "{at}: no menu");
+        let mut actions = bars.pick_open(&mut self.editor, label);
+        actions.extend(self.rest());
+        actions
+    }
+    fn rest(&mut self) -> Vec<Action> {
+        (0..4).flat_map(|_| self.frame(vec![])).collect()
+    }
+    /// Types `text` over the value of the field `at`.
+    fn type_into(&mut self, at: &str, text: &str) -> Vec<Action> {
+        let mut actions = self.click(at);
+        actions.extend(self.frame(vec![]));
+        actions.extend(self.frame(vec![Event::Text(text.into())]));
+        actions
+    }
+    fn enter(&mut self) -> Vec<Action> {
+        let mut actions = self.frame(vec![Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        actions.extend(self.rest());
+        actions
+    }
+    fn select(&mut self, widget: &str) {
+        let known = self.editor.run_command_with("ui.select", Some(widget));
+        assert!(known.unwrap().is_empty() && !self.editor.error);
+        self.rest();
+    }
+    /// The menu the field `at` opens: what it offers.
+    fn offers(&mut self, at: &str) -> Vec<String> {
+        assert!(self.click(at).is_empty(), "{at}");
+        self.frame(vec![]);
+        let menu = self.editor.panel_menu.take().expect("a menu");
+        let items = (menu.items)(&self.editor);
+        items
+            .into_iter()
+            .map(|item| item.label.to_string())
+            .collect()
+    }
+    fn widget(&self, id: &str) -> serde_json::Value {
+        let doc = &self.world().resources["ui.document"];
+        let all = doc["widgets"].as_array().unwrap();
+        all.iter().find(|w| w["id"] == id).unwrap().clone()
     }
     fn commit(&mut self, actions: Vec<Action>) -> Vec<Edit> {
         let [Action::Write {
@@ -218,7 +266,7 @@ fn demo_step_six_drag_style_effects_and_locales_match_acl() {
         .contains(h.rect("ui_canvas:affection").center()));
     // Select it, then the Style dropdown.
     assert!(h.click("ui_canvas:affection").is_empty());
-    let styled = h.pick("ui_editor:style", "ui_style:value");
+    let styled = h.pick("ui_editor:style", "value");
     h.commit(styled);
     let valued = acl(&moved, "ui style affection value");
     assert_eq!(h.world(), valued);
@@ -230,9 +278,7 @@ fn demo_step_six_drag_style_effects_and_locales_match_acl() {
     let faded = acl(&valued, "ui effect add affection.fade_in affection fade_in");
     assert_eq!(h.world(), faded);
     assert!(faded.systems.iter().any(|s| s == "ui.effects"));
-    assert!(h
-        .pick("ui_editor:new_kind", "ui_new_kind:number_roll")
-        .is_empty());
+    assert!(h.pick("ui_editor:new_kind", "number_roll").is_empty());
     let added = h.click("ui_editor:add_effect");
     h.commit(added);
     let rolled = acl(
@@ -288,9 +334,9 @@ fn effect_form_button_command_and_removal_match_acl() {
     let mut h = Harness::new(start.clone());
     assert!(h.click("ui_canvas:coins").is_empty());
     assert!(h.click("ui_effect:coins.pulse").is_empty());
-    h.frame(vec![]);
+    h.rest();
     // Trigger dropdown: on event (the first declared event is chosen).
-    let on = h.pick("ui_editor:effect_on", "ui_effect_on:event");
+    let on = h.pick("effect:/on", "event");
     h.commit(on);
     let first = start.resources["behavior.program"]["events"]
         .as_object()
@@ -310,7 +356,7 @@ fn effect_form_button_command_and_removal_match_acl() {
     assert_eq!(h.world(), acl(&expected, "ui effect remove coins.pulse"));
     // Button command picker on an emote button.
     assert!(h.click("ui_canvas:emote_wave").is_empty());
-    let picked = h.pick("ui_editor:command", "ui_command:emit emote_bow");
+    let picked = h.pick("form:/command/event", "emote_bow");
     let edits = h.commit(picked);
     assert_eq!(edits.len(), 1);
     assert_eq!(
@@ -560,7 +606,7 @@ fn a_revision_from_elsewhere_keeps_an_unrelated_ui_editor_draft() {
     let mut h = Harness::new(start.clone());
     assert!(h.click("ui_canvas:coins").is_empty());
     assert!(h.click("ui_effect:coins.pulse").is_empty());
-    h.frame(vec![]);
+    h.rest();
     let agent = |h: &mut Harness, edit: &str| {
         h.store
             .execute(Request::Acl {
@@ -574,11 +620,9 @@ fn a_revision_from_elsewhere_keeps_an_unrelated_ui_editor_draft() {
         h.editor.update(rev, world, false);
     };
     // Typed, not committed yet (the form commits when nothing is held or focused).
-    h.editor
-        .ui_effect_draft_for_test()
-        .as_mut()
-        .expect("effect form open")
-        .ticks = Some(90);
+    assert!(h.type_into("effect:/ticks", "90").is_empty());
+    let unsaved = h.editor.ui_unsaved();
+    assert_eq!(unsaved.as_deref(), Some("UI Editor effect coins.pulse"));
     h.store
         .apply(
             None,
@@ -587,7 +631,8 @@ fn a_revision_from_elsewhere_keeps_an_unrelated_ui_editor_draft() {
         .unwrap();
     let (rev, world) = h.store.current().unwrap();
     h.editor.update(rev, world, false);
-    let kept = h.frame(vec![]);
+    assert!(h.frame(vec![]).is_empty());
+    let kept = h.enter();
     h.commit(kept);
     assert_eq!(
         h.world().resources["ui.document"]["effects"]
@@ -600,14 +645,13 @@ fn a_revision_from_elsewhere_keeps_an_unrelated_ui_editor_draft() {
     );
     assert_eq!(h.world().title, "AI title");
     // The same effect changed elsewhere: the draft is not written over it.
-    h.frame(vec![]);
-    h.editor
-        .ui_effect_draft_for_test()
-        .as_mut()
-        .expect("effect form open")
-        .ticks = Some(240);
+    h.rest();
+    h.editor.saving = 1;
+    assert!(h.type_into("effect:/ticks", "240").is_empty());
+    assert!(h.enter().is_empty(), "a write is on its way");
+    h.editor.saving = 0;
     agent(&mut h, "ui effect set coins.pulse ticks=60");
-    assert!(h.frame(vec![]).is_empty());
+    assert!(h.rest().is_empty());
     assert!(
         h.editor.error && h.editor.status.contains("coins.pulse"),
         "{}",
@@ -740,6 +784,13 @@ fn panel_style_steps_and_nine_slice_guides_match_acl() {
     assert!(h.frame(vec![press(at, false)]).is_empty());
     h.frame(vec![]);
     assert_eq!(h.editor.ui_editor.selected_panel.as_deref(), Some("dialog"));
+    // With a widget selected too its form has the room, until the frame is asked for.
+    assert!(h.editor.rects.contains_key("ui_slice:box"));
+    h.select("line");
+    assert!(h.editor.rects.contains_key("form:/binding"));
+    assert!(!h.editor.rects.contains_key("ui_slice:box"));
+    assert!(h.click("ui_slice:shown").is_empty());
+    h.rest();
     // Left guide 32 -> 40 source pixels (the guides are only grabbed where the panel shows
     // them: a press outside the visible part of the scrolling panel is ignored).
     h.frame(vec![]);
@@ -756,8 +807,9 @@ fn panel_style_steps_and_nine_slice_guides_match_acl() {
             "no write while held"
         );
     }
+    h.frame(vec![]);
     assert!(
-        h.shows("slice 40 32 32 32"),
+        h.editor.panels.says("ui_panel", "slice 40 32 32 32 px"),
         "the guide follows the pointer"
     );
     let released = h.frame(vec![press(to, false)]);
@@ -771,4 +823,230 @@ fn panel_style_steps_and_nine_slice_guides_match_acl() {
         h.world(),
         acl(&step1, "ui panelstyle dialog padding=28 frame=dialog")
     );
+}
+
+/// What a button does is picked by kind; one that is not filled in yet is kept, not written.
+#[test]
+fn a_command_is_filled_in_field_by_field() {
+    let start = town();
+    let mut h = Harness::new(start.clone());
+    h.select("emote_wave");
+    let opened = h.pick("form:/command", "open");
+    h.commit(opened);
+    // The first page there is.
+    let page = acl(&start, "ui button emote_wave open pause");
+    assert_eq!(h.world(), page);
+    let closed = h.pick("form:/command", "close");
+    h.commit(closed);
+    let close = acl(&page, "ui button emote_wave close");
+    assert_eq!(h.world(), close);
+    assert_eq!(
+        h.offers("form:/command/page"),
+        ["(the top one)", "pause", "settings"]
+    );
+    let settings = h.pick("form:/command/page", "settings");
+    h.commit(settings);
+    let close = acl(&close, "ui button emote_wave close settings");
+    assert_eq!(h.world(), close);
+    // Nothing can be chosen before it says what.
+    assert!(h.pick("form:/command", "choose").is_empty());
+    assert!(h.editor.rects.contains_key("ui_editor:refused"));
+    assert!(h.editor.ui_unsaved().is_some() && !h.editor.error);
+    assert!(h.rest().is_empty(), "asked once");
+    assert_eq!(h.world(), close);
+    // Another edit is tried again.
+    let setting = h.pick("form:/command", "setting");
+    h.commit(setting);
+    assert!(!h.editor.rects.contains_key("ui_editor:refused"));
+    assert_eq!(h.widget("emote_wave")["command"]["value"], 1.0);
+    let vsync = h.pick("form:/command/key", "display.vsync");
+    h.commit(vsync);
+    let want = serde_json::json!({"kind":"setting","key":"display.vsync","value":true});
+    assert_eq!(h.widget("emote_wave")["command"], want);
+    // Left unfinished, it is said to be lost.
+    assert!(h.pick("form:/command", "choose").is_empty());
+    assert!(h.click("ui_editor:deselect").is_empty());
+    assert!(h.editor.error && h.editor.status.contains("emote_wave"));
+    assert!(h.editor.ui_unsaved().is_none());
+}
+
+/// Fields a widget leaves out are shown, and leave again: the widget is as it was.
+#[test]
+fn a_widget_shows_what_it_leaves_out() {
+    let start = town();
+    let mut h = Harness::new(start.clone());
+    h.select("affection");
+    let was = h.widget("affection");
+    assert!(was.get("label").is_none() && was.get("vertical").is_none());
+    let labelled = h.pick("form:/label", "affection_label");
+    h.commit(labelled);
+    let labels = acl(
+        &start,
+        r#"set widgets[id=affection] /label "affection_label""#,
+    );
+    assert_eq!(h.world(), labels);
+    let bare = h.pick("form:/label", "(none)");
+    h.commit(bare);
+    let whole = format!("ui widget affection {was}");
+    assert_eq!(h.world(), acl(&labels, &whole));
+    assert_eq!(h.widget("affection"), was);
+    // The lines across it increase.
+    for want in [serde_json::json!([0.5]), serde_json::json!([0.5, 0.75])] {
+        let mut added = h.click("form:add:/marks");
+        added.extend(h.rest());
+        h.commit(added);
+        assert_eq!(h.widget("affection")["marks"], want);
+    }
+    // Its id is not a field.
+    assert!(!h.editor.rects.contains_key("form:/id"));
+}
+
+/// Another kind of effect starts with its own amounts; what is typed is not lost when
+/// something else is opened.
+#[test]
+fn an_effect_has_the_fields_of_its_kind() {
+    let start = acl(
+        &town(),
+        "ui effect add coins.slide coins slide_in ticks=9 amount=20\nui effect add coins.pulse coins pulse",
+    );
+    let mut h = Harness::new(start.clone());
+    h.select("coins");
+    assert!(h.click("ui_effect:coins.slide").is_empty());
+    h.rest();
+    assert!(h.editor.rects.contains_key("effect:/direction"));
+    assert!(
+        !h.offers("effect:/on").contains(&"when".into()),
+        "it has no condition"
+    );
+    let kind = h.pick("effect:/kind", "scale_in");
+    h.commit(kind);
+    let mut want = acl(
+        &start,
+        "ui effect remove coins.slide\nui effect remove coins.pulse",
+    );
+    want = acl(
+        &want,
+        "ui effect add coins.slide coins scale_in\nui effect add coins.pulse coins pulse",
+    );
+    assert_eq!(h.world().resources, want.resources);
+    assert!(!h.editor.rects.contains_key("effect:/direction"));
+    // Typed, then another effect is opened: written first.
+    let mut actions = h.type_into("effect:/amount", "2");
+    actions.extend(h.click("ui_effect:coins.pulse"));
+    actions.extend(h.rest());
+    h.commit(actions);
+    let want = acl(&want, "ui effect set coins.slide amount=2");
+    assert_eq!(h.world(), want);
+    assert_eq!(h.editor.ui_editor.effect.as_deref(), Some("coins.pulse"));
+    // The same while a write is on its way.
+    h.editor.saving = 1;
+    let mut actions = h.type_into("effect:/amount", "0.5");
+    actions.extend(h.click("ui_effect:coins.slide"));
+    h.editor.saving = 0;
+    actions.extend(h.rest());
+    h.commit(actions);
+    let want = acl(&want, "ui effect set coins.pulse amount=0.5");
+    assert_eq!(h.world(), want);
+    assert!(h.click("ui_effect:coins.pulse").is_empty() && h.rest().is_empty());
+    // The other way round: a command, not a click.
+    let mut actions = h.type_into("effect:/ticks", "48");
+    actions.extend(h.click("ui_canvas:quest"));
+    actions.extend(h.rest());
+    h.commit(actions);
+    assert_eq!(h.world(), acl(&want, "ui effect set coins.pulse ticks=48"));
+}
+
+/// Both are edited while a write is on its way, then something else is selected: neither edit
+/// is written over the other.
+#[test]
+fn two_edits_that_wait_are_both_written() {
+    let start = acl(
+        &town(),
+        "ui effect add emote_wave.fade_in emote_wave fade_in",
+    );
+    let mut h = Harness::new(start.clone());
+    h.select("emote_wave");
+    assert!(h.click("ui_effect:emote_wave.fade_in").is_empty());
+    h.rest();
+    h.editor.saving = 1;
+    assert!(h.pick("form:/command/event", "emote_bow").is_empty());
+    assert!(h.type_into("effect:/ticks", "48").is_empty());
+    assert!(h.enter().is_empty());
+    let actions = h.click("ui_editor:deselect");
+    h.editor.saving = 0;
+    h.commit(super::coalesce(actions));
+    let want = acl(
+        &start,
+        "ui button emote_wave emit emote_bow\nui effect set emote_wave.fade_in ticks=48",
+    );
+    assert_eq!(h.world(), want);
+}
+
+/// The list without a selection, the region, and Play, where nothing is edited.
+#[test]
+fn the_widgets_are_listed_and_only_shown_in_play() {
+    let start = town();
+    let mut h = Harness::new(start.clone());
+    assert!(h.click("ui_widget:title").is_empty());
+    h.rest();
+    assert_eq!(h.editor.ui_editor.selected.as_deref(), Some("title"));
+    let placed = h.pick("ui_editor:region", "(bottom panel)");
+    h.commit(placed);
+    let none = acl(&start, "ui place title none");
+    assert_eq!(h.world(), none);
+    let placed = h.pick("ui_editor:region", "top_right");
+    h.commit(placed);
+    assert_eq!(h.world(), acl(&none, "ui place title top_right"));
+    assert!(
+        h.pick("ui_editor:region", "top_right").is_empty(),
+        "it is there"
+    );
+    h.editor.previewing = true;
+    h.rest();
+    for at in [
+        "ui_editor:region",
+        "ui_editor:style",
+        "form:/binding",
+        "ui_editor:add_effect",
+    ] {
+        assert!(h.click(at).is_empty(), "{at}");
+        assert!(h.editor.panel_menu.is_none(), "{at}");
+    }
+    assert!(h.click("ui_editor:deselect").is_empty());
+    assert!(h.editor.ui_editor.selected.is_none());
+    h.editor.ui_editor.selected_panel = Some("dialog".into());
+    h.rest();
+    assert!(h.click("ui_style:padding:+").is_empty() && h.rest().is_empty());
+    let from = h.rect("ui_slice:left").center();
+    let to = from + vec2(30.0, 0.0);
+    h.frame(vec![Event::PointerMoved(from), press(from, true)]);
+    h.frame(vec![Event::PointerMoved(to)]);
+    assert!(h.frame(vec![press(to, false)]).is_empty() && h.rest().is_empty());
+}
+
+/// Writes `ui_side_*.png` to `AXIOM_PANEL_PNG`.
+#[test]
+fn the_column_of_the_ui_editor_is_drawn() {
+    use super::panel::testing::picture;
+    let start = acl(&town(), "ui effect add coins.pulse coins pulse");
+    let mut h = Harness::new(start);
+    let shoot = |h: &mut Harness, name: &str| {
+        let pixels = picture(&mut h.editor, &h.runtime, name, [1920, 960]);
+        assert!(!h.editor.error, "{name}: {}", h.editor.status);
+        if let Some(pixels) = pixels {
+            assert!(pixels.chunks(4).any(|p| p[..3] != pixels[..3]), "{name}");
+        }
+        h.rest();
+    };
+    shoot(&mut h, "ui_side_list");
+    h.select("coins");
+    h.click("ui_effect:coins.pulse");
+    shoot(&mut h, "ui_side_effect");
+    h.select("emote_wave");
+    shoot(&mut h, "ui_side_button");
+    h.pick("form:/command", "choose");
+    shoot(&mut h, "ui_side_refused");
+    h.editor.ui_editor.selected_panel = Some("dialog".into());
+    h.rest();
+    shoot(&mut h, "ui_side_panel");
 }

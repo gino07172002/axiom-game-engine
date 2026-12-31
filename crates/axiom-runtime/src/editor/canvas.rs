@@ -7,8 +7,8 @@
 use super::rows::{color, family, wide};
 use axiom_ui::{
     indexmap::IndexMap, Affine2D, DisplayCmd, FillRule, MeshVertex, PaintFill, PointerButton, Rect,
-    Shape, StrokeStyle, TextAlign, TextMeasurer, TypedValue, WidgetEventCtx, WidgetPaintCtx,
-    WidgetPaintProvider,
+    ResourceHandle, Shape, StrokeStyle, TextAlign, TextMeasurer, TypedValue, WidgetEventCtx,
+    WidgetPaintCtx, WidgetPaintProvider,
 };
 use egui::{pos2, vec2, Align, Align2, Color32, Pos2, Vec2};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -335,6 +335,17 @@ impl Painter<'_> {
         let r = rect.shrink(edge.map_or(0.0, |(width, _)| width * 0.5));
         let shape = Shape::rounded_rect(r.left(), r.top(), r.width(), r.height(), radius);
         self.shape(shape, fill, edge);
+    }
+
+    /// A picture of `size` texels.
+    pub(crate) fn picture(&mut self, rect: egui::Rect, texture: ResourceHandle, size: [f32; 2]) {
+        self.marks.push(Mark::Draw(DisplayCmd::DrawImage {
+            texture,
+            src_rect: Rect::new(0.0, 0.0, size[0], size[1]),
+            dst_rect: Rect::new(rect.left(), rect.top(), rect.width(), rect.height()),
+            tint: color(Color32::WHITE),
+            nine_slice: None,
+        }));
     }
 
     pub(crate) fn line(&mut self, a: Pos2, b: Pos2, width: f32, ink: Color32) {

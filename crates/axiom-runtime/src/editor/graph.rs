@@ -16,6 +16,7 @@ mod canvas_panel;
 #[path = "graph_form.rs"]
 mod side;
 use super::canvas::{CanvasCell, View as Look};
+use super::form_sheet::Shown;
 use super::{Action, Dock, Editor};
 use crate::world::WorldRuntime;
 #[cfg(test)]
@@ -178,7 +179,7 @@ struct Draft {
     base: Value,
     value: Value,
     dirty: bool,
-    form: side::Shown,
+    form: Shown,
 }
 
 struct RuleDraft {
@@ -188,7 +189,7 @@ struct RuleDraft {
     base: Value,
     value: Value,
     dirty: bool,
-    form: side::Shown,
+    form: Shown,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -407,13 +408,6 @@ pub(super) fn parse_zoom(number: &str, min: f32, max: f32) -> Option<f32> {
 /// Size of the "Any state" pseudo node in canvas units.
 const ANY_SIZE: Vec2 = vec2(110.0, 30.0);
 
-/// Live commit point: nothing held, nothing being typed, no write in flight.
-fn settled(ui: &Ui, saving: usize) -> bool {
-    let held = ui.input(|i| i.pointer.any_down());
-    let typing = super::panel::typing(ui.ctx());
-    !held && !typing && saving == 0 && !ui.ctx().memory(|m| m.any_popup_open())
-}
-
 /// `state`, `state_2`, ... not used by the machine yet.
 fn free_state(model: &Model) -> String {
     if model.node("state").is_none() {
@@ -572,7 +566,7 @@ impl Editor {
     /// The Graphs tab's unsaved element / rule draft, named (remote commands that would
     /// commit it are refused: it is the person's edit, not the agent's).
     pub(super) fn graph_unsaved(&self) -> Option<String> {
-        let unsaved = |dirty: bool, form: &side::Shown| dirty || form.typing();
+        let unsaved = |dirty: bool, form: &Shown| dirty || form.typing();
         let element = self.graph.element.as_ref();
         if let Some(d) = element.filter(|d| unsaved(d.dirty, &d.form)) {
             let machine = self.graph.machine.as_deref().unwrap_or("?");

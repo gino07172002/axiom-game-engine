@@ -3,16 +3,16 @@
 //! as a form. What is the animator's own is in `anim_graph.rs`.
 use super::super::bars::{hex, Values};
 use super::super::canvas::Key;
-use super::super::form_view::{self, About, FormView, Menu, Names, FORM};
+use super::super::form_sheet::{settled, title, wait, Place, Shown};
+use super::super::form_view::FORM;
 use super::super::icons::Icon;
 use super::super::panel::{Panel, Spec};
 use super::super::parts::{self, control, Control, FIELD};
 use super::super::rows::{Cell, Row, Text, GAP, TOOL};
-use super::super::{commands::PLAY_BLOCKED, form, theme, Action, Editor};
-use super::{anim, settled, Draft, RuleDraft, Sel};
+use super::super::{commands::PLAY_BLOCKED, theme, Action, Editor};
+use super::{anim, Draft, RuleDraft, Sel};
 use anyhow::Result;
 use axiom_core::ops::{self, ArrayEdit, FsmEdit, GraphDoc};
-use axiom_core::World;
 use axiom_ui::PointerButton;
 use egui::{Color32, Ui};
 use serde_json::{json, Value};
@@ -31,32 +31,6 @@ const HINT: &str =
     state, right-click for more.";
 const NO_PROGRAM: &str =
     "No behavior.program. Declare an event (World › Declare Event…) to create one.";
-
-/// A part of a graph as its form shows it: also the fields it leaves out.
-struct Sheet {
-    /// The world it was made in.
-    of: u64,
-    /// The value was edited since: it can have other fields.
-    stale: bool,
-    spec: form::Spec,
-    base: Value,
-    value: Value,
-}
-
-/// The form of a draft.
-#[derive(Default)]
-pub(super) struct Shown {
-    sheet: Option<Sheet>,
-    view: FormView,
-}
-
-/// Where a form is shown.
-pub(super) struct Place<'a> {
-    pub world: &'a World,
-    pub version: u64,
-    pub editable: bool,
-    pub lists: &'a [Names],
-}
 
 /// The state of a state machine.
 fn state_schema() -> Value {
@@ -103,177 +77,6 @@ fn rule_schema(_: &Value) -> Value {
         "when": {"x-kinds": "rule.condition"},
         "actions": {"type": "array", "maxItems": 64, "items": {"x-kinds": "rule.action"}},
     }})
-}
-
-impl Shown {
-    pub(super) fn typing(&self) -> bool {
-        self.view.typing()
-    }
-
-    /// The form of a draft that is loaded anew: what is open and typed stays.
-    pub(super) fn again(self) -> Self {
-        Self {
-            sheet: None,
-            ..self
-        }
-    }
-
-    /// Makes the sheet if there is none of this world, with the schema `value` has.
-    pub(super) fn sheet(
-        &mut self,
-        of: u64,
-        schema: impl FnOnce(&Value) -> Value,
-        base: &Value,
-        value: &Value,
-    ) {
-        let made = self.sheet.as_ref();
-        if made.is_none_or(|sheet| sheet.of != of || sheet.stale) {
-            let spec = form::Spec::compile(&schema(value));
-            self.sheet = Some(Sheet {
-                of,
-                stale: false,
-                base: spec.filled(base),
-                value: spec.filled(value),
-                spec,
-            });
-            self.view.renew();
-        }
-    }
-
-    /// It shows `value` now, which nobody edited.
-    pub(super) fn follow(&mut self, value: &Value) {
-        if let Some(sheet) = self.sheet.as_mut().filter(|sheet| sheet.value != *value) {
-            sheet.base.clone_from(value);
-            sheet.value.clone_from(value);
-            self.view.renew();
-        }
-    }
-
-    /// The value was changed by something else than the form.
-    pub(super) fn renew(&mut self) {
-        if let Some(sheet) = &mut self.sheet {
-            sheet.stale = true;
-        }
-    }
-
-    /// Nothing is typed, dragged or picked from any more.
-    pub(super) fn close(&mut self) {
-        self.view.close();
-    }
-
-    /// How high the lines are.
-    pub(super) fn height(&self) -> f32 {
-        self.view.height()
-    }
-
-    /// What was edited goes into `value`. `true`: that changed.
-    pub(super) fn take(&mut self, base: &Value, value: &mut Value) -> bool {
-        let Some(sheet) = &mut self.sheet else {
-            return false;
-        };
-        let next = sheet.spec.sparse(&sheet.value, &sheet.base, base);
-        let changed = next != *value;
-        *value = next;
-        sheet.value = sheet.spec.filled(value);
-        sheet.stale = true;
-        self.view.renew();
-        changed
-    }
-
-    /// Writes what is still typed into `value`, outside the panel. `true`: that changed.
-    pub(super) fn finish(&mut self, world: &World, base: &Value, value: &mut Value) -> bool {
-        let Some(sheet) = &mut self.sheet else {
-            return false;
-        };
-        let about = form_view::plain(world, 0, &sheet.spec, &sheet.base, true);
-        self.view.finish(&about, &mut sheet.value) && self.take(base, value)
-    }
-
-    /// Runs the input of the frame on `value`; after `Panel::begin`.
-    pub(super) fn input(
-        &mut self,
-        ui: &Ui,
-        panel: &mut Panel,
-        place: &Place,
-        picked: Option<String>,
-        base: &Value,
-        value: &mut Value,
-    ) -> Option<Menu> {
-        let sheet = self.sheet.as_mut()?;
-        let about = about(place, &sheet.spec, &sheet.base);
-        let mut heard = (self.view).input(ui, panel, &about, &mut sheet.value, picked);
-        if let Some((at, edit)) = heard.array.take() {
-            let items = sheet.value.pointer_mut(&at).and_then(Value::as_array_mut);
-            heard.changed |= items.is_some_and(|items| edit.apply(items));
-        }
-        if heard.changed {
-            self.take(base, value);
-        }
-        heard.menu
-    }
-
-    /// Lays the panel out, with `head` for what is not the form. `true`: what was typed is to be
-    /// taken, because its field went out of sight.
-    pub(super) fn end(
-        &mut self,
-        ui: &mut Ui,
-        panel: &mut Panel,
-        place: &Place,
-        mut head: impl FnMut(&mut Values),
-    ) -> (Result<()>, bool) {
-        let Some(sheet) = &mut self.sheet else {
-            return (
-                panel.end(ui, None, |panel| head(&mut panel.values())),
-                false,
-            );
-        };
-        let about = about(place, &sheet.spec, &sheet.base);
-        let view = &mut self.view;
-        let value = &sheet.value;
-        let result = panel.end(ui, Some("rows"), |panel| {
-            head(&mut panel.values());
-            view.write(panel, &about, value);
-        });
-        let left = view.after(ui, panel, &about, &mut sheet.value);
-        if left {
-            ui.ctx().request_repaint();
-        }
-        (result, left)
-    }
-
-    #[cfg(test)]
-    pub(super) fn mark(
-        &self,
-        panel: &Panel,
-        place: &Place,
-        rects: &mut std::collections::HashMap<String, egui::Rect>,
-    ) {
-        if let Some(sheet) = &self.sheet {
-            let about = about(place, &sheet.spec, &sheet.base);
-            self.view.mark(panel, Some(&sheet.value), &about, rects);
-        }
-    }
-}
-
-fn about<'a>(place: &Place<'a>, spec: &'a form::Spec, base: &'a Value) -> About<'a> {
-    let Place {
-        world,
-        version,
-        editable,
-        lists,
-    } = *place;
-    About {
-        arrays: Some(editable),
-        lists,
-        ..form_view::plain(world, version, spec, base, editable)
-    }
-}
-
-pub(super) fn title(id: &str) -> String {
-    format!(
-        "Text @{id} pad=0 h=20 font=12.5 weight=600 font_family=monospace color={}",
-        hex(theme::ACCENT)
-    )
 }
 
 fn element_spec(_: f32) -> Spec {
@@ -871,10 +674,4 @@ enum Asked {
     Select(usize),
     Add,
     Edit(ArrayEdit),
-}
-
-/// An edit that is not over: the field that was typed in still has the keyboard for a frame.
-pub(super) fn wait(ui: &Ui) {
-    let soon = std::time::Duration::from_millis(50);
-    ui.ctx().request_repaint_after(soon);
 }

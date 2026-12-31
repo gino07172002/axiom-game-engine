@@ -154,6 +154,7 @@ EDIT (any number, atomic):
   ui buttonclass CLASS [size=N] [font=ID] [padding=N] [STATE.frame=ID] [STATE.fill=..] [STATE.text=..] | none
                                   STATE: normal|hover|pressed|disabled (unset fields use normal)
   ui flash WIDGET JSON|none
+  ui widget WIDGET JSON
   ui progressclass CLASS [fill=RRGGBB[AA]] [track=..] [frame=ID] [height=N] [length=N] [mark=..] [corner=N] [value=on|off] | none
                                   progress bar look (assign with ui class PROGRESS_WIDGET CLASS)
   ui fade JSON|none               fullscreen fade bound to a gameplay variable
@@ -848,6 +849,7 @@ enum UiStatement {
     ProgressClass(String, Option<crate::ui_theme::ProgressClass>),
     Fade(Option<crate::gameplay::ScreenFade>),
     Flash(String, Option<crate::gameplay::ProgressFlash>),
+    Widget(String, serde_json::Value),
     Prompt(Option<crate::ui_theme::PromptTheme>),
     ButtonClass(String, Option<crate::ui_theme::ButtonClass>),
     Class(String, Option<String>),
@@ -990,6 +992,10 @@ fn ui_statement(tokens: &[String]) -> Result<UiStatement> {
                     )?)?),
                 )
             }
+        }
+        "widget" => {
+            ensure!(tokens.len() == 4, "use: ui widget WIDGET JSON");
+            UiStatement::Widget(tokens[2].clone(), serde_json::from_str(&tokens[3])?)
         }
         "flash" => {
             ensure!(tokens.len() == 4, "use: ui flash WIDGET JSON|none");
@@ -1269,6 +1275,7 @@ fn ui_edits(w: &World, r: &Registry, stmt: &UiStatement) -> Result<Vec<Edit>> {
             crate::ops::set_ui_progress_class(w, class, progress.clone())
         }
         UiStatement::Fade(fade) => crate::ops::set_ui_fade(w, fade.clone()),
+        UiStatement::Widget(widget, value) => crate::ops::put_ui_widget(w, widget, value),
         UiStatement::Flash(widget, flash) => crate::ops::set_ui_progress_flash(w, widget, *flash),
         UiStatement::Prompt(p) => crate::ops::set_ui_prompt(w, p.clone()),
         UiStatement::ButtonClass(class, button) => {

@@ -1,5 +1,5 @@
 //! The controls above the canvas of the UI Editor, drawn by Axiom UI. The canvas is the game's
-//! own HUD code on egui, and the forms beside it are still egui's (GAPS.md G-123).
+//! own HUD code on egui (GAPS.md G-123); the column beside it is `ui_side.rs`.
 use super::super::bars::hex;
 use super::super::canvas::Key;
 use super::super::panel::{Panel, Spec};

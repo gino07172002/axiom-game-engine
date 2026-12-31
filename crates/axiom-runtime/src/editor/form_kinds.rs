@@ -42,6 +42,8 @@ static ACTIONS: List = LazyLock::new(|| list(actions()));
 static OPERANDS: List = LazyLock::new(|| list(operands()));
 static MOTIONS: List = LazyLock::new(|| list(motions()));
 static PARAMETERS: List = LazyLock::new(|| list(parameters()));
+static BINDINGS: List = LazyLock::new(|| list(bindings()));
+static COMMANDS: List = LazyLock::new(|| list(commands()));
 
 impl Tag {
     pub(super) fn named(name: &str) -> Option<Self> {
@@ -53,6 +55,8 @@ impl Tag {
             "operand" => &OPERANDS,
             "anim.motion" => &MOTIONS,
             "anim.parameter" => &PARAMETERS,
+            "ui.binding" => &BINDINGS,
+            "ui.command" => &COMMANDS,
             _ => return None,
         }))
     }
@@ -81,6 +85,8 @@ pub(super) enum Next {
     Compass,
     /// Things with a `name` of their own.
     Name,
+    /// Numbers between 0 and 1, which increase.
+    Fraction,
 }
 
 impl Next {
@@ -89,6 +95,7 @@ impl Next {
             "after" => Some(Self::After),
             "compass" => Some(Self::Compass),
             "name" => Some(Self::Name),
+            "fraction" => Some(Self::Fraction),
             _ => None,
         }
     }
@@ -96,6 +103,14 @@ impl Next {
     /// The item to put before `at` of `items`, which are some.
     pub(super) fn item(self, items: &[Value], at: usize) -> Value {
         let at = at.min(items.len());
+        if self == Self::Fraction {
+            let side = |at: Option<usize>, none: f64| {
+                let item = at.and_then(|at| items.get(at));
+                item.and_then(Value::as_f64).unwrap_or(none)
+            };
+            let half = (side(at.checked_sub(1), 0.0) + side(Some(at), 1.0)) / 2.0;
+            return json!(half);
+        }
         let mut item = items[at.min(items.len() - 1)].clone();
         let place = |at: usize| items[at]["at"].as_f64().unwrap_or(0.0);
         let place = match self {
@@ -103,6 +118,7 @@ impl Next {
                 item["name"] = json!(free_name(items, item["name"].as_str().unwrap_or_default()));
                 return item;
             }
+            Self::Fraction => unreachable!("made above"),
             Self::Compass => json!(next_direction(items)),
             Self::After if at == items.len() => json!(place(at - 1) + 1.0),
             Self::After if at == 0 => json!(place(0) - 1.0),
@@ -267,6 +283,127 @@ fn text(description: &str) -> Value {
     json!({"type": "string", "description": description})
 }
 
+/// What a text of a `ui.document` shows.
+fn bindings() -> Vec<(&'static str, Value, Value)> {
+    let variable = || json!({"type": "string", "x-ref": "key:behavior.program/variables"});
+    let of = |id: Value| object(&[], json!({ "id": id }));
+    let bare = |kind: &'static str, title: &str| {
+        let schema = json!({"type": "object", "x-title": title});
+        (kind, json!({ "kind": kind }), schema)
+    };
+    vec![
+        (
+            "key",
+            json!({"kind": "key", "id": ""}),
+            of(json!({"type": "string", "x-ref": "list:keys",
+                "description": "Key of the text in the catalogs"})),
+        ),
+        (
+            "variable",
+            json!({"kind": "variable", "id": ""}),
+            of(variable()),
+        ),
+        (
+            "localized_variable",
+            json!({"kind": "localized_variable", "id": ""}),
+            of(
+                json!({"type": "string", "x-ref": "key:behavior.program/variables",
+                "description": "A text variable that holds a key of the catalogs"}),
+            ),
+        ),
+        bare("speaker", "Speaker of the story"),
+        bare("line", "Line of the story"),
+        bare("ending", "Ending reached"),
+        bare("prompt", "Interaction prompt"),
+    ]
+}
+
+/// What a button of a `ui.document` does.
+fn commands() -> Vec<(&'static str, Value, Value)> {
+    vec![
+        (
+            "emit",
+            json!({"kind": "emit", "event": "", "fields": {}}),
+            object(
+                &["event"],
+                json!({"event": {"type": "string", "x-ref": "event"},
+                    "fields": {"type": "object", "x-keyed": true,
+                        "additionalProperties": {"default": 0},
+                        "description": "A value for each field the event has"}}),
+            ),
+        ),
+        (
+            "open",
+            json!({"kind": "open", "page": ""}),
+            object(
+                &[],
+                json!({"page": {"type": "string", "x-ref": "list:pages"}}),
+            ),
+        ),
+        (
+            "close",
+            json!({"kind": "close"}),
+            json!({"type": "object", "x-absent": {"page": ""}, "properties": {
+                "page": {"type": "string", "x-ref": "list:open",
+                    "x-titles": {"": "(the top one)"}}}}),
+        ),
+        (
+            "locale",
+            json!({"kind": "locale", "locale": ""}),
+            object(
+                &[],
+                json!({"locale": {"type": "string", "x-ref": "list:locales"}}),
+            ),
+        ),
+        (
+            "setting",
+            json!({"kind": "setting", "key": "", "value": true}),
+            object(
+                &["key"],
+                json!({"key": {"type": "string", "x-ref": "list:settings"},
+                    "value": {"description": "What the setting is set to"}}),
+            ),
+        ),
+        (
+            "choose",
+            json!({"kind": "choose", "node": "", "choice": ""}),
+            object(
+                &["node"],
+                json!({"node": text("narrative.graph node"), "choice": text("a choice of it")}),
+            ),
+        ),
+        (
+            "slide",
+            json!({"kind": "slide", "widget": "", "value": 0.0}),
+            object(
+                &["widget"],
+                json!({"widget": {"type": "string", "x-ref": "list:sliders"},
+                    "value": {"type": "number"}}),
+            ),
+        ),
+        (
+            "call",
+            json!({"kind": "call", "capability": "", "action": "", "args": {}}),
+            object(
+                &["capability", "action"],
+                json!({"capability": text("capability (e.g. animation)"),
+                    "action": text("action (e.g. stage, play, param)"),
+                    "args": {"type": "object", "description": "action arguments"}}),
+            ),
+        ),
+        (
+            "batch",
+            json!({"kind": "batch", "commands": []}),
+            object(
+                &[],
+                json!({"commands": {"type": "array", "maxItems": 16, "x-open": true,
+                    "items": {"x-kinds": "ui.command"},
+                    "description": "Done in order in the same step"}}),
+            ),
+        ),
+    ]
+}
+
 fn conditions() -> Vec<(&'static str, Value, Value)> {
     let nested = || json!({"x-kinds": "rule.condition"});
     let sides = || json!({"left": {"x-kinds": "operand"}, "right": {"x-kinds": "operand"}});
@@ -422,5 +559,8 @@ mod tests {
         let round = json!([{"at": [0.0, 0.0]}, {"at": [0.0, 1.0]}]);
         let new = Next::Compass.item(round.as_array().unwrap(), 1);
         assert_eq!(new["at"], json!([1.0, 0.0]));
+        let marks = [json!(0.25), json!(0.5)];
+        let mark = |at| Next::Fraction.item(&marks, at);
+        assert_eq!([0, 1, 2, usize::MAX].map(mark), [0.125, 0.375, 0.75, 0.75]);
     }
 }

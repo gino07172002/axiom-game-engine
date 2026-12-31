@@ -89,6 +89,7 @@ impl FrameStats {
 }
 
 pub struct Renderer {
+    idle: crate::gpu_idle::Idle,
     pub surface: wgpu::Surface<'static>,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -584,6 +585,7 @@ impl Renderer {
         let world = crate::world_scale::WorldScale::new(&device, format);
         let ssao = crate::ssao::SsaoGpu::new(&device, format);
         Ok(Self {
+            idle: crate::gpu_idle::Idle::new(),
             surface,
             vfx,
             post,
@@ -805,6 +807,7 @@ impl Renderer {
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
+        self.idle.end(&self.device, std::time::Instant::now());
         if size.width == 0 || size.height == 0 {
             return;
         }
@@ -1156,6 +1159,7 @@ impl Renderer {
         screenshot: Option<&Path>,
     ) -> Result<bool> {
         let render_started = std::time::Instant::now();
+        self.idle.end(&self.device, render_started);
         let has_ibl_sources = snapshot.draw_world
             && (!snapshot.probes.is_empty()
                 || matches!(
@@ -2700,6 +2704,7 @@ impl Renderer {
         self.queue
             .submit(extra.into_iter().chain(std::iter::once(encoder.finish())));
         self.timer.submitted();
+        self.idle.worked(std::time::Instant::now());
         frame.present();
         self.stats = stats;
         if let Some((buffer, row)) = capture {

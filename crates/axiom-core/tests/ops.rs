@@ -80,6 +80,32 @@ fn gauge_and_fade_ops_match_acl_and_reject_invalid_edits_atomically() {
         )
         .unwrap();
     acl(&mut via_acl, r#"ui flash bar {"at":0.8}"#).unwrap();
+    // A widget as a whole: without the fields it had.
+    let at = via_ops.current().unwrap().1;
+    let mut bar = at.resources["ui.document"]["widgets"].as_array().unwrap()[0].clone();
+    assert_eq!(bar["id"], "bar");
+    let whole = bar.clone();
+    bar.as_object_mut()
+        .unwrap()
+        .remove("flash")
+        .expect("it has one");
+    let edits = ops::put_ui_widget(&at, "bar", &bar).unwrap();
+    via_ops.apply(None, edits).unwrap();
+    acl(&mut via_acl, &format!("ui widget bar {bar}")).unwrap();
+    assert_eq!(via_ops.current().unwrap().1, via_acl.current().unwrap().1);
+    let without = via_ops.current().unwrap().1;
+    assert_eq!(without.resources["ui.document"]["widgets"][0], bar);
+    assert!(ops::put_ui_widget(&without, "bar", &bar)
+        .unwrap()
+        .is_empty());
+    bar["id"] = json!("other");
+    assert!(ops::put_ui_widget(&without, "bar", &bar).is_err());
+    assert!(
+        ops::put_ui_widget(&without, "bar", &json!({"kind": "progress", "id": "bar"})).is_err()
+    );
+    for store in [&mut via_ops, &mut via_acl] {
+        acl(store, &format!("ui widget bar {whole}")).unwrap();
+    }
     let committed = via_acl.current().unwrap();
     assert_eq!(via_ops.current().unwrap().1, committed.1);
     for (line, path) in [

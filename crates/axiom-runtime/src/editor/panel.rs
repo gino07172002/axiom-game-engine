@@ -378,6 +378,20 @@ impl Panels {
         })
     }
 
+    /// Another device has other textures, and another egui renderer their names.
+    pub(super) fn forget_gpu(&mut self) {
+        // Without one, what was added waits for it.
+        if self.gpu.take().is_none() {
+            return;
+        }
+        self.images = Images::default();
+        for (_, panel) in &mut self.list {
+            (panel.image, panel.texture) = (None, None);
+            // What was written this frame names pictures of the old device: from the next one on.
+            (panel.stale, panel.shown) = (true, false);
+        }
+    }
+
     fn try_render(
         &mut self,
         device: &wgpu::Device,
@@ -385,15 +399,7 @@ impl Panels {
         egui: &mut egui_wgpu::Renderer,
     ) -> Result<u32> {
         if self.gpu.as_ref().is_some_and(|gpu| &gpu.device != device) {
-            // Another device has other textures, and another egui renderer their names.
-            self.gpu = None;
-            self.images = Images::default();
-            for (_, panel) in &mut self.list {
-                (panel.image, panel.texture) = (None, None);
-                // What was written this frame names pictures of the old device: from the next
-                // one on.
-                (panel.stale, panel.shown) = (true, false);
-            }
+            self.forget_gpu();
         }
         if self.gpu.is_none() && self.list.iter().any(|(_, panel)| panel.shown) {
             self.gpu = Some(Gpu::new(device, queue)?);
@@ -1396,11 +1402,11 @@ impl Panels {
 
 /// Pictures for the tests of panels and bars.
 #[cfg(test)]
-pub(super) mod testing {
+pub(crate) mod testing {
     use super::*;
 
     /// The bytes of a target whose width is a multiple of 64.
-    pub(in crate::editor) fn read(
+    pub(crate) fn read(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         target: &wgpu::Texture,
@@ -1458,6 +1464,7 @@ pub(super) mod testing {
     ) -> Option<Vec<u8>> {
         let (device, queue, target) = crate::content_hud::test_target(size)?;
         let mut egui = egui_wgpu::Renderer::new(&device, target.format(), None, 1, false);
+        editor.panels.forget_gpu();
         let ctx = egui::Context::default();
         let mut draws = 0;
         for frame in 0..8 {

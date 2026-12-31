@@ -6,10 +6,10 @@
 //! (`graph_edit` / `graph_set_node` / `anim_param` / `anim_layer` / `anim_create` /
 //! `anim_attach`), one revision per interaction, as in the forms of a state machine. Live
 //! parameters set in Play are runtime commands (`animation.param`), never revisions.
-use super::settled;
-use super::side::{ends, title, wait, Place, Shown};
+use super::side::ends;
 use crate::editor::bars::{hex, Values};
 use crate::editor::canvas::Key;
+use crate::editor::form_sheet::{settled, title, wait, Place, Shown};
 use crate::editor::form_view::{Names, FORM};
 use crate::editor::panel::{Panel, Spec};
 use crate::editor::{theme, Action, Editor};

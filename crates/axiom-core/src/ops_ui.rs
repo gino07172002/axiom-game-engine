@@ -339,6 +339,29 @@ pub fn set_ui_widget_fields(
         .collect())
 }
 
+/// UI Editor ▸ element form, when a field is taken out / ACL `ui widget WIDGET JSON`: the
+/// widget as a whole.
+pub fn put_ui_widget(world: &World, widget: &str, value: &Value) -> Result<Vec<Edit>> {
+    let (raw, doc) = document(world)?;
+    let (at, _) = find_widget(&doc, widget)?;
+    let path = widget_path(widget);
+    let typed: Widget =
+        serde_json::from_value(value.clone()).map_err(|e| invalid(&path, e.to_string()))?;
+    if typed.id() != widget {
+        return Err(invalid(path, "a widget keeps its id"));
+    }
+    if raw["widgets"][at] == *value {
+        return Ok(vec![]);
+    }
+    let target = Target::Widget {
+        id: widget.to_owned(),
+    };
+    Ok(vec![Edit::Core(CoreEdit::PutObject {
+        target,
+        value: value.clone(),
+    })])
+}
+
 /// Sets the presentation pulse on an authored progress widget.
 pub fn set_ui_progress_flash(
     world: &World,

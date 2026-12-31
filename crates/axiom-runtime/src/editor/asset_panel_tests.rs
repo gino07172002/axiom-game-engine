@@ -546,7 +546,7 @@ fn the_thumbnails_come_back_on_another_device() {
     }
     let first = picture(&mut h, "assets-device-1").unwrap().0;
     let size = [1280, 768];
-    let (device, queue, target) = crate::content_hud::test_target(size).unwrap();
+    let (device, queue, target) = crate::content_hud::other_target(size).unwrap();
     let mut egui = egui_wgpu::Renderer::new(&device, target.format(), None, 1, false);
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut frames = 0;

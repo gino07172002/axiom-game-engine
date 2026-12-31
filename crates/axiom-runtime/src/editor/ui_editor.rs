@@ -4,12 +4,12 @@
 //! (region, style, button command, typed fields, effects). Dragging a widget to another of
 //! the nine screen regions commits one revision on release. Every content change goes through
 //! `axiom_core::ops` (the ACL `ui ...` verbs compile to the same functions).
-use super::{form, Action, Dock, Editor};
+use super::{Action, Dock, Editor};
 use crate::gameplay::Gameplay;
 use crate::ui_effects::{contribution, EffectVisuals, Visual};
 use axiom_core::gameplay::{
-    BoundWidget, CompiledGameplay, Condition, EffectTrigger, Region, RuntimeCommand, Scalar,
-    SlideDirection, TextStyle, UiDocument, UiEffect, UiEffectKind, UiTrigger, Widget,
+    BoundWidget, CompiledGameplay, Region, RuntimeCommand, Scalar, TextStyle, UiDocument, UiEffect,
+    UiEffectKind, Widget,
 };
 use axiom_core::ops;
 use egui::{Color32, Pos2, Rect, RichText, Stroke, Ui, Vec2};
@@ -18,6 +18,8 @@ use std::collections::BTreeMap;
 
 #[path = "ui_editor_panel.rs"]
 mod panel;
+#[path = "ui_side.rs"]
+mod side;
 
 const MUTED: Color32 = Color32::from_rgb(138, 154, 172);
 const WARNING: Color32 = Color32::from_rgb(255, 178, 111);
@@ -78,10 +80,10 @@ pub(crate) struct UiEditorState {
     playing: Option<f64>,
     /// Kind offered by Add effect.
     new_kind: Option<UiEffectKind>,
-    /// Edited copy of the selected effect / widget (committed when nothing is held or typed).
-    effect_draft: Option<UiEffect>,
-    /// Widget draft: (widget ID, its value when the form loaded, the edited value).
-    widget_draft: Option<(String, Value, Value)>,
+    /// The selected effect / widget in its form (written once nothing is held or typed).
+    effect_draft: Option<side::Draft>,
+    widget_draft: Option<side::Draft>,
+    side: side::Side,
     canvas: crate::ui::UiState,
     /// Selected root panel (plan M7), and a panel move / resize in progress.
     pub selected_panel: Option<String>,
@@ -90,8 +92,6 @@ pub(crate) struct UiEditorState {
     pub(super) images: BTreeMap<String, std::sync::Arc<crate::bound_ui::PreparedImage>>,
     /// The runtime's checked content fonts, shared with the preview the same way.
     pub(super) fonts: BTreeMap<String, std::sync::Arc<crate::bound_ui::PreparedFont>>,
-    /// Nine-slice margins being dragged in the frame editor: (frame ID, edge 0..4, margins).
-    slice_drag: Option<(String, usize, [u16; 4])>,
     /// Times the preview was rebuilt (tests: not per frame).
     pub builds: usize,
 }
@@ -491,78 +491,32 @@ impl Editor {
         Ok(())
     }
 
-    /// Commits the open effect form and field drafts (before the selection moves on).
-    fn ui_flush(&mut self, st: &mut UiEditorState, doc: &UiDocument, actions: &mut Vec<Action>) {
-        if let Some(draft) = st.effect_draft.take() {
-            if doc.effects.iter().any(|e| e.id == draft.id && *e != draft) {
-                actions.extend(self.ui_set_effect(&draft));
-            }
-        }
-        if let Some((id, _, draft)) = st.widget_draft.take() {
-            let mut changed = vec![];
-            if let Some(i) = doc.widgets.iter().position(|w| w.id() == id) {
-                form::changes(
-                    &self.world.resources[ops::UI_DOCUMENT]["widgets"][i],
-                    &draft,
-                    "",
-                    &mut changed,
-                );
-            }
-            if !changed.is_empty() {
-                actions.extend(self.ui_widget_fields(&id, &changed));
-            }
-        }
-    }
-
     /// The UI Editor's unsaved effect / widget draft, named (remote commands that would
     /// drop it are refused).
     pub(super) fn ui_unsaved(&self) -> Option<String> {
+        let unsaved = |draft: &&side::Draft| draft.unsaved();
         let st = &self.ui_editor;
-        if let Some((id, base, draft)) = &st.widget_draft {
-            if draft != base {
-                return Some(format!("UI Editor widget {id}"));
-            }
-        }
-        let draft = st.effect_draft.as_ref()?;
-        let doc = st.cache.as_ref()?.doc.as_ref()?;
-        doc.effects
-            .iter()
-            .any(|e| e.id == draft.id && e != draft)
-            .then(|| format!("UI Editor effect {}", draft.id))
+        let widget = st.widget_draft.as_ref().filter(unsaved);
+        let effect = st.effect_draft.as_ref().filter(unsaved);
+        let widget = widget.map(|draft| format!("UI Editor widget {}", draft.id));
+        widget.or_else(|| Some(format!("UI Editor effect {}", effect?.id)))
     }
 
     /// A new world (any revision, e.g. an agent's unrelated edit) keeps the effect / widget
     /// draft whose target did not change; a draft whose target changed is dropped, with its
     /// unsaved content in the error so it can be recovered.
-    fn ui_keep_drafts(&mut self, st: &mut UiEditorState, old: Option<&UiDocument>) {
-        let new = st.cache.as_ref().and_then(|p| p.doc.as_ref());
-        let mut dropped = vec![];
-        if let Some(draft) = st.effect_draft.take() {
-            let find = |doc: Option<&UiDocument>| {
-                doc.and_then(|d| d.effects.iter().find(|e| e.id == draft.id))
-                    .cloned()
-            };
-            let (was, now) = (find(old), find(new));
-            if was.is_some() && was == now {
-                st.effect_draft = Some(draft);
-            } else if was.is_some_and(|was| was != draft) {
-                dropped.push(format!(
-                    "effect {}: {}",
-                    draft.id,
-                    serde_json::to_string(&draft).unwrap_or_default()
-                ));
-            }
-        }
-        if let Some((id, base, draft)) = st.widget_draft.take() {
-            let now = new
-                .and_then(|d| d.widgets.iter().position(|w| w.id() == id))
-                .and_then(|i| self.world.resources.get(ops::UI_DOCUMENT)?["widgets"].get(i));
-            if now == Some(&base) {
-                st.widget_draft = Some((id, base, draft));
-            } else if draft != base {
-                dropped.push(format!("widget {id}: {draft}"));
-            }
-        }
+    fn ui_keep_drafts(&mut self, st: &mut UiEditorState) {
+        let doc = self.world.resources.get(ops::UI_DOCUMENT);
+        let changed = |draft: &mut side::Draft, list: &str| {
+            let all = doc.and_then(|doc| doc[list].as_array());
+            let now = all.and_then(|all| all.iter().find(|one| one["id"] == *draft.id));
+            draft.dirty && now != Some(&draft.base)
+        };
+        let widget = st.widget_draft.take_if(|draft| changed(draft, "widgets"));
+        let effect = st.effect_draft.take_if(|draft| changed(draft, "effects"));
+        let widget = widget.map(|d| format!("widget {}: {}", d.id, d.value));
+        let effect = effect.map(|d| format!("effect {}: {}", d.id, d.value));
+        let dropped: Vec<_> = widget.into_iter().chain(effect).collect();
         if !dropped.is_empty() {
             self.set_error(format!(
                 "UI Editor: changed in revision {} while you edited it; your unsaved edit was not applied ({})",
@@ -577,9 +531,9 @@ impl Editor {
         let mut st = std::mem::take(&mut self.ui_editor);
         let key = (self.rev, self.world_version);
         if st.cache.as_ref().is_none_or(|c| c.key != key) {
-            let old = st.cache.replace(Preview::build(key, &self.world));
+            st.cache = Some(Preview::build(key, &self.world));
             st.builds += 1;
-            self.ui_keep_drafts(&mut st, old.as_ref().and_then(|p| p.doc.as_ref()));
+            self.ui_keep_drafts(&mut st);
         }
         let mut preview = st.cache.take().unwrap();
         self.ui_editor_body(ui, &mut st, &mut preview, actions);
@@ -962,7 +916,7 @@ impl Editor {
                     if let Some(w) = widget_in_panel {
                         let id = doc.widgets[w].id().to_owned();
                         if st.selected.as_deref() != Some(&id) {
-                            self.ui_flush(st, doc, actions);
+                            self.ui_flush(st, actions);
                             st.effect = None;
                         }
                         st.selected = Some(id);
@@ -1088,7 +1042,7 @@ impl Editor {
             });
             if let Some((id, _)) = st.press.clone() {
                 if st.selected.as_deref() != Some(&id) {
-                    self.ui_flush(st, doc, actions);
+                    self.ui_flush(st, actions);
                     st.effect = None;
                 }
                 st.selected = Some(id);
@@ -1162,815 +1116,10 @@ impl Editor {
         if let Some((id, to)) = place {
             actions.extend(self.ui_place(&id, Some(to)));
         }
-        // Element panel. The selected panel's section (plan M7) is pinned above the scrolling
-        // widget section, so its guides and steps stay where they were after each revision.
         let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel));
-        if st.selected_panel.is_some() {
-            self.ui_panel_section(&mut panel_ui, st, doc, g, actions);
-            panel_ui.separator();
-        }
-        egui::ScrollArea::vertical()
-            .id_salt("ui_editor_panel")
-            .auto_shrink([false, false])
-            .show(&mut panel_ui, |ui| {
-                self.ui_element_panel(ui, st, doc, g, actions);
-            });
+        self.ui_side(&mut panel_ui, st, (doc, g), actions);
         ui.advance_cursor_after_rect(area);
     }
-
-    /// The selected panel (plan M7): where it is, its style's padding and corner (one
-    /// revision per click), and the nine-slice margins of the style's frame, dragged on the
-    /// frame image (one revision per release). All through the same ops as ACL.
-    fn ui_panel_section(
-        &mut self,
-        ui: &mut Ui,
-        st: &mut UiEditorState,
-        doc: &UiDocument,
-        g: &Gameplay,
-        actions: &mut Vec<Action>,
-    ) {
-        let Some(panel) = st
-            .selected_panel
-            .as_ref()
-            .and_then(|id| doc.panels.iter().find(|p| &p.id == id))
-            .cloned()
-        else {
-            st.selected_panel = None;
-            return;
-        };
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("Panel {}", panel.id))
-                    .strong()
-                    .color(ACCENT),
-            );
-            caption(
-                ui,
-                format!(
-                    "{} at={:.0},{:.0}{}",
-                    ops::region_name(panel.anchor),
-                    panel.offset[0],
-                    panel.offset[1],
-                    panel.width.map_or(String::new(), |w| format!(
-                        " width={}",
-                        serde_json::json!(w)
-                    ))
-                ),
-            );
-            if ui.small_button("Deselect").clicked() {
-                st.selected_panel = None;
-            }
-        });
-        caption(
-            ui,
-            format!("Drag on the canvas to move, the edge handle to resize ({SNAP:.0} px snap)."),
-        );
-        let theme = doc.theme.as_ref();
-        let Some((class, style)) = panel.style.as_ref().and_then(|c| {
-            theme
-                .and_then(|t| t.panel.get(c))
-                .map(|s| (c.clone(), s.clone()))
-        }) else {
-            caption(
-                ui,
-                "No panel style (ACL ui panelstyle, then ui panel .. style=CLASS).",
-            );
-            return;
-        };
-        ui.label(RichText::new(format!("Style {class}")).strong());
-        let mut changed = None;
-        for (field, value, step, max) in [
-            ("padding", style.padding.unwrap_or(10.0), 2.0, 128.0),
-            ("corner", style.corner.unwrap_or(0.0), 1.0, 64.0),
-        ] {
-            ui.horizontal(|ui| {
-                ui.label(format!("{field} {value:.0}"));
-                for (sign, label) in [(-1.0, "-"), (1.0, "+")] {
-                    let r = ui.small_button(label);
-                    self.rects
-                        .insert(format!("ui_style:{field}:{label}"), r.rect);
-                    if r.clicked() {
-                        let v = (value + sign * step).clamp(0.0, max);
-                        let mut s = style.clone();
-                        match field {
-                            "padding" => s.padding = Some(v),
-                            _ => s.corner = Some(v),
-                        }
-                        changed = Some(s);
-                    }
-                }
-            });
-        }
-        if let Some(s) = changed {
-            actions
-                .extend(self.op_write(ops::set_ui_panel_style(&self.world, &class, Some(s)), None));
-        }
-        // Nine-slice margins of the style's frame, dragged on the frame image.
-        let Some((fid, frame)) = style.frame.as_ref().and_then(|f| {
-            theme
-                .and_then(|t| t.frames.get(f))
-                .map(|fr| (f.clone(), fr.clone()))
-        }) else {
-            return;
-        };
-        let Some(image) = g.images.get(&frame.image) else {
-            caption(
-                ui,
-                format!("Frame {fid}: image {} is not loaded", frame.image),
-            );
-            return;
-        };
-        ui.label(
-            RichText::new(format!(
-                "Frame {fid} (drag the guides: left, top, right, bottom)"
-            ))
-            .strong(),
-        );
-        let texture = st
-            .canvas
-            .textures
-            .entry(image.key.clone())
-            .or_insert_with(|| {
-                ui.ctx().load_texture(
-                    &image.key,
-                    image.image.clone(),
-                    egui::TextureOptions::NEAREST,
-                )
-            })
-            .id();
-        let [w, h] = image.image.size.map(|v| v.max(1) as f32);
-        let zoom = (200.0 / w).min(200.0 / h).max(0.25);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h) * zoom, egui::Sense::hover());
-        self.rects.insert("ui_slice:box".into(), rect);
-        let painter = ui.painter_at(rect.expand(4.0));
-        painter.image(
-            texture,
-            rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
-        let held = st.slice_drag.as_ref().filter(|(f, ..)| f == &fid);
-        let mut slice = held.map_or(frame.slice, |(_, _, s)| *s);
-        // Guide k: 0 left, 1 top, 2 right, 3 bottom (pixels from that edge of the image).
-        let guide = |k: usize, s: [u16; 4]| -> Rect {
-            let v = s[k] as f32 * zoom;
-            match k {
-                0 => Rect::from_x_y_ranges(
-                    rect.left() + v - 3.0..=rect.left() + v + 3.0,
-                    rect.y_range(),
-                ),
-                1 => Rect::from_x_y_ranges(
-                    rect.x_range(),
-                    rect.top() + v - 3.0..=rect.top() + v + 3.0,
-                ),
-                2 => Rect::from_x_y_ranges(
-                    rect.right() - v - 3.0..=rect.right() - v + 3.0,
-                    rect.y_range(),
-                ),
-                _ => Rect::from_x_y_ranges(
-                    rect.x_range(),
-                    rect.bottom() - v - 3.0..=rect.bottom() - v + 3.0,
-                ),
-            }
-        };
-        // Raw pointer (like the canvas): a press on a guide grabs it, the held pointer moves
-        // it, the release writes one revision. Widgets in the scrolling panel never see it.
-        let (pressed, released, down, pos) = ui.input(|i| {
-            (
-                i.pointer.primary_pressed(),
-                i.pointer.primary_released(),
-                i.pointer.primary_down(),
-                i.pointer.interact_pos(),
-            )
-        });
-        let visible = ui.clip_rect();
-        if pressed {
-            if let Some(p) = pos.filter(|p| visible.contains(*p)) {
-                if let Some(k) = (0..4).find(|&k| guide(k, slice).expand(2.0).contains(p)) {
-                    st.slice_drag = Some((fid.clone(), k, slice));
-                }
-            }
-        }
-        let mut release = None;
-        if let (Some((f, k, s)), Some(p)) = (st.slice_drag.as_mut(), pos) {
-            if *f == fid && (down || released) {
-                let pixels = match *k {
-                    0 => (p.x - rect.left()) / zoom,
-                    1 => (p.y - rect.top()) / zoom,
-                    2 => (rect.right() - p.x) / zoom,
-                    _ => (rect.bottom() - p.y) / zoom,
-                };
-                let limit = if *k % 2 == 0 { w } else { h };
-                s[*k] = pixels.round().clamp(0.0, limit) as u16;
-                slice = *s;
-                if released {
-                    release = Some(slice);
-                }
-            }
-        }
-        if !down && !released {
-            st.slice_drag = None;
-        }
-        for (k, name) in ["left", "top", "right", "bottom"].into_iter().enumerate() {
-            self.rects
-                .insert(format!("ui_slice:{name}"), guide(k, slice));
-            let line = guide(k, slice).center();
-            let stroke = Stroke::new(1.5_f32, ACCENT);
-            if k % 2 == 0 {
-                painter.vline(line.x, rect.y_range(), stroke);
-            } else {
-                painter.hline(rect.x_range(), line.y, stroke);
-            }
-        }
-        caption(
-            ui,
-            format!(
-                "slice {} {} {} {} px",
-                slice[0], slice[1], slice[2], slice[3]
-            ),
-        );
-        if let Some(s) = release {
-            st.slice_drag = None;
-            if s != frame.slice {
-                let edited = axiom_core::ui_theme::UiFrame {
-                    slice: s,
-                    ..frame.clone()
-                };
-                actions.extend(
-                    self.op_write(ops::set_ui_frame(&self.world, &fid, Some(edited)), None),
-                );
-            }
-        }
-    }
-
-    fn ui_element_panel(
-        &mut self,
-        ui: &mut Ui,
-        st: &mut UiEditorState,
-        doc: &UiDocument,
-        g: &Gameplay,
-        actions: &mut Vec<Action>,
-    ) {
-        let Some(widget) = st
-            .selected
-            .as_ref()
-            .and_then(|s| doc.widgets.iter().find(|w| w.id() == s))
-            .cloned()
-        else {
-            caption(ui, "Click a widget on the canvas to edit it; drag it to another screen region to move it.");
-            ui.add_space(6.0);
-            ui.label(RichText::new("Widgets").strong());
-            for w in &doc.widgets {
-                let place = match doc.regions.get(w.id()) {
-                    Some(r) => ops::region_name(*r),
-                    None => doc
-                        .panels
-                        .iter()
-                        .find(|p| p.children.iter().any(|c| c == w.id()))
-                        .map_or("(bottom panel)".to_owned(), |p| format!("panel {}", p.id)),
-                };
-                let r = ui.selectable_label(false, format!("{}  {}  {place}", w.id(), kind_of(w)));
-                self.rects.insert(format!("ui_widget:{}", w.id()), r.rect);
-                if r.clicked() {
-                    self.ui_flush(st, doc, actions);
-                    st.effect = None;
-                    st.selected = Some(w.id().to_owned());
-                }
-            }
-            return;
-        };
-        let id = widget.id().to_owned();
-        let mut deselect = false;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&id).strong().color(ACCENT));
-            caption(ui, kind_of(&widget));
-            if ui.small_button("Deselect").clicked() {
-                deselect = true;
-            }
-        });
-        if deselect {
-            self.ui_flush(st, doc, actions);
-            st.selected = None;
-            st.effect = None;
-            return;
-        }
-        // Region.
-        let current = doc.regions.get(&id).copied();
-        let mut region = current;
-        ui.horizontal(|ui| {
-            ui.label("Region");
-            let r = egui::ComboBox::from_id_salt("ui_editor_region")
-                .selected_text(region.map_or("(bottom panel)".to_owned(), ops::region_name))
-                .show_ui(ui, |ui| {
-                    let r = ui.selectable_value(&mut region, None, "(bottom panel)");
-                    self.rects.insert("ui_region:none".into(), r.rect);
-                    for r in GRID {
-                        let name = ops::region_name(r);
-                        let item = ui.selectable_value(&mut region, Some(r), &name);
-                        self.rects.insert(format!("ui_region:{name}"), item.rect);
-                    }
-                });
-            self.rects
-                .insert("ui_editor:region".into(), r.response.rect);
-        });
-        if region != current {
-            actions.extend(self.ui_place(&id, region));
-        }
-        // Style (text and progress).
-        if matches!(widget, Widget::Text { .. } | Widget::Progress { .. }) {
-            let current = doc.styles.get(&id).copied();
-            let mut style = current;
-            ui.horizontal(|ui| {
-                ui.label("Style");
-                let r = egui::ComboBox::from_id_salt("ui_editor_style")
-                    .selected_text(style.map_or("(default)".to_owned(), ops::style_name))
-                    .show_ui(ui, |ui| {
-                        let r = ui.selectable_value(&mut style, None, "(default)");
-                        self.rects.insert("ui_style:none".into(), r.rect);
-                        for name in ops::STYLE_NAMES {
-                            let s: TextStyle = serde_json::from_value(Value::from(name)).unwrap();
-                            let item = ui.selectable_value(&mut style, Some(s), name);
-                            self.rects.insert(format!("ui_style:{name}"), item.rect);
-                        }
-                    });
-                self.rects.insert("ui_editor:style".into(), r.response.rect);
-            });
-            if style != current {
-                actions.extend(self.ui_style(&id, style));
-            }
-        }
-        // Button command (typed gameplay commands).
-        if let Widget::Button { command, .. } = &widget {
-            self.ui_command_picker(ui, &id, command, g, doc, actions);
-        }
-        // All fields, typed form.
-        ui.collapsing("Fields", |ui| {
-            self.ui_widget_form(ui, st, doc, &id, actions);
-        });
-        ui.separator();
-        self.ui_effects_panel(ui, st, doc, g, &id, actions);
-    }
-
-    fn ui_command_picker(
-        &mut self,
-        ui: &mut Ui,
-        id: &str,
-        command: &RuntimeCommand,
-        g: &Gameplay,
-        doc: &UiDocument,
-        actions: &mut Vec<Action>,
-    ) {
-        let kind = match command {
-            RuntimeCommand::Emit { .. } => "emit",
-            RuntimeCommand::Locale { .. } => "locale",
-            RuntimeCommand::Choose { .. } => "choose",
-            RuntimeCommand::Call { .. } => "call",
-            RuntimeCommand::Batch { .. } => "batch",
-            RuntimeCommand::Slide { .. } => "slide",
-            RuntimeCommand::Open { .. } => "open",
-            RuntimeCommand::Close { .. } => "close",
-            RuntimeCommand::Setting { .. } => "setting",
-        };
-        let mut picked: Option<RuntimeCommand> = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Command");
-            caption(ui, kind);
-            match command {
-                RuntimeCommand::Emit { .. }
-                | RuntimeCommand::Locale { .. }
-                | RuntimeCommand::Open { .. }
-                | RuntimeCommand::Close { .. } => {
-                    let event: &str = match command {
-                        RuntimeCommand::Emit { event, .. } => event,
-                        RuntimeCommand::Locale { locale } => locale,
-                        RuntimeCommand::Open { page } => page,
-                        RuntimeCommand::Close { page } => page.as_deref().unwrap_or("top page"),
-                        _ => "",
-                    };
-                    let r = egui::ComboBox::from_id_salt("ui_editor_command")
-                        .selected_text(event)
-                        .show_ui(ui, |ui| {
-                            // Field-less events (a button sends no payload) and the locales.
-                            for (e, schema) in &g.compiled.program.events {
-                                if schema.fields.is_empty() {
-                                    let item = ui.selectable_label(
-                                        event == e && kind == "emit",
-                                        format!("emit {e}"),
-                                    );
-                                    self.rects.insert(format!("ui_command:emit {e}"), item.rect);
-                                    if item.clicked() {
-                                        picked = Some(RuntimeCommand::Emit {
-                                            event: e.clone(),
-                                            fields: Default::default(),
-                                        });
-                                    }
-                                }
-                            }
-                            for l in doc.catalogs.keys() {
-                                let item = ui.selectable_label(
-                                    event == l && kind == "locale",
-                                    format!("locale {l}"),
-                                );
-                                self.rects
-                                    .insert(format!("ui_command:locale {l}"), item.rect);
-                                if item.clicked() {
-                                    picked = Some(RuntimeCommand::Locale { locale: l.clone() });
-                                }
-                            }
-                            // Pages (plan M6): open or close each one.
-                            for p in doc.pages.keys() {
-                                for (label, choice) in [
-                                    (
-                                        format!("open {p}"),
-                                        RuntimeCommand::Open { page: p.clone() },
-                                    ),
-                                    (
-                                        format!("close {p}"),
-                                        RuntimeCommand::Close {
-                                            page: Some(p.clone()),
-                                        },
-                                    ),
-                                ] {
-                                    let item = ui.selectable_label(command == &choice, &label);
-                                    self.rects.insert(format!("ui_command:{label}"), item.rect);
-                                    if item.clicked() {
-                                        picked = Some(choice);
-                                    }
-                                }
-                            }
-                        });
-                    self.rects
-                        .insert("ui_editor:command".into(), r.response.rect);
-                }
-                RuntimeCommand::Choose { node, choice } => {
-                    caption(ui, format!("{node} / {choice} (Fields to change)"));
-                }
-                RuntimeCommand::Setting { key, value } => {
-                    caption(ui, format!("{key} = {value} (Fields to change)"));
-                }
-                RuntimeCommand::Call {
-                    capability, action, ..
-                } => {
-                    caption(ui, format!("{capability}.{action} (Fields to change)"));
-                }
-                RuntimeCommand::Batch { commands } => {
-                    caption(
-                        ui,
-                        format!(
-                            "{} commands in one tick (Fields to change; ACL ui button {id} batch [..])",
-                            commands.len()
-                        ),
-                    );
-                }
-                RuntimeCommand::Slide { widget, .. } => {
-                    caption(ui, format!("slide {widget} (Fields to change)"));
-                }
-            }
-        });
-        if let Some(c) = picked.filter(|c| c != command) {
-            actions.extend(self.ui_button_command(id, &c));
-        }
-    }
-
-    /// The widget's fields with the Inspector's typed form; changed leaves commit once nothing
-    /// is held or typed.
-    fn ui_widget_form(
-        &mut self,
-        ui: &mut Ui,
-        st: &mut UiEditorState,
-        doc: &UiDocument,
-        id: &str,
-        actions: &mut Vec<Action>,
-    ) {
-        let Some(index) = doc.widgets.iter().position(|w| w.id() == id) else {
-            return;
-        };
-        let base = self.world.resources[ops::UI_DOCUMENT]["widgets"][index].clone();
-        if st.widget_draft.as_ref().is_none_or(|(w, ..)| w != id) {
-            st.widget_draft = Some((id.to_owned(), base.clone(), base.clone()));
-        }
-        let spec = self
-            .specs
-            .get(&self.registry, &self.world, ops::UI_DOCUMENT);
-        let spec = spec
-            .at(&format!("/widgets/{index}"))
-            .cloned()
-            .unwrap_or_else(|| form::Spec::compile(&Value::Null));
-        let mixed = Default::default();
-        let (_, _, draft) = st.widget_draft.as_mut().unwrap();
-        let out = {
-            let mut ctx = form::Ctx {
-                world: &self.world,
-                world_version: self.world_version,
-                base: &base,
-                mixed: &mixed,
-                filter: "",
-                structural: false,
-                picker: &mut self.picker,
-                rects: Some(&mut self.rects),
-                overrides: None,
-            };
-            form::show(ui, &mut ctx, &spec, draft, &format!("ui_widget:{id}"))
-        };
-        let _ = out;
-        let idle =
-            !ui.input(|i| i.pointer.any_down()) && ui.ctx().memory(|m| m.focused().is_none());
-        if idle && *draft != base {
-            let mut changed = vec![];
-            form::changes(&base, draft, "", &mut changed);
-            if !changed.is_empty() {
-                actions.extend(self.ui_widget_fields(id, &changed));
-            }
-            st.widget_draft = None;
-        }
-    }
-
-    fn ui_effects_panel(
-        &mut self,
-        ui: &mut Ui,
-        st: &mut UiEditorState,
-        doc: &UiDocument,
-        g: &Gameplay,
-        widget: &str,
-        actions: &mut Vec<Action>,
-    ) {
-        ui.label(RichText::new("Effects").strong());
-        let mine: Vec<&UiEffect> = doc.effects.iter().filter(|e| e.widget == widget).collect();
-        if mine.is_empty() {
-            caption(ui, "No effects on this widget.");
-        }
-        let mut remove = None;
-        let mut open = None;
-        for e in &mine {
-            ui.horizontal(|ui| {
-                let x = ui.small_button("x").on_hover_text("Remove effect");
-                self.rects
-                    .insert(format!("ui_effect_remove:{}", e.id), x.rect);
-                if x.clicked() {
-                    remove = Some(e.id.clone());
-                }
-                let label = format!(
-                    "{} · on {}{}",
-                    e.kind.name(),
-                    e.trigger().name(),
-                    e.ticks.map_or(String::new(), |t| format!(" · {t}"))
-                );
-                let r = ui
-                    .selectable_label(st.effect.as_deref() == Some(&e.id), label)
-                    .on_hover_text(&e.id);
-                self.rects.insert(format!("ui_effect:{}", e.id), r.rect);
-                if r.clicked() && st.effect.as_deref() != Some(&e.id) {
-                    open = Some(e.id.clone());
-                }
-            });
-        }
-        if let Some(id) = open {
-            self.ui_flush(st, doc, actions);
-            st.effect = Some(id);
-        }
-        if let Some(id) = remove {
-            let action = self.ui_remove_effect(&id);
-            if action.is_some() && st.effect.as_deref() == Some(id.as_str()) {
-                st.effect = None;
-                st.effect_draft = None;
-            }
-            actions.extend(action);
-        }
-        // Add effect: kind + Add (defaults; edit below).
-        ui.horizontal(|ui| {
-            let mut kind = st.new_kind.unwrap_or(UiEffectKind::FadeIn);
-            let r = egui::ComboBox::from_id_salt("ui_editor_new_effect")
-                .selected_text(kind.name())
-                .show_ui(ui, |ui| {
-                    for k in UiEffectKind::ALL {
-                        let item = ui.selectable_value(&mut kind, k, k.name());
-                        self.rects
-                            .insert(format!("ui_new_kind:{}", k.name()), item.rect);
-                    }
-                });
-            self.rects
-                .insert("ui_editor:new_kind".into(), r.response.rect);
-            st.new_kind = Some(kind);
-            let add = ui.button("Add effect");
-            self.rects.insert("ui_editor:add_effect".into(), add.rect);
-            if add.clicked() {
-                let effect = UiEffect::new(
-                    ops::free_ui_effect_id(&self.world, widget, kind),
-                    widget,
-                    kind,
-                );
-                let action = self.ui_add_effect(&effect);
-                if action.is_some() {
-                    st.effect = Some(effect.id.clone());
-                    st.effect_draft = None;
-                }
-                actions.extend(action);
-            }
-            if !mine.is_empty() {
-                let play = ui.button("▶ Preview");
-                self.rects.insert("ui_editor:preview".into(), play.rect);
-                if play.clicked() {
-                    st.playing = Some(f64::NAN);
-                }
-            }
-        });
-        // Form of the selected effect.
-        let Some(selected) = st
-            .effect
-            .as_ref()
-            .and_then(|id| doc.effects.iter().find(|e| &e.id == id))
-        else {
-            return;
-        };
-        if st.effect_draft.as_ref().is_none_or(|d| d.id != selected.id) {
-            st.effect_draft = Some(selected.clone());
-        }
-        let program_events: Vec<String> = self
-            .world
-            .resources
-            .get("behavior.program")
-            .and_then(|p| p.get("events"))
-            .and_then(Value::as_object)
-            .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default();
-        let draft = st.effect_draft.as_mut().unwrap();
-        egui::Grid::new("ui_effect_form")
-            .num_columns(2)
-            .show(ui, |ui| {
-                ui.label("Kind");
-                let before = draft.kind;
-                egui::ComboBox::from_id_salt("ui_effect_kind")
-                    .selected_text(draft.kind.name())
-                    .show_ui(ui, |ui| {
-                        for k in UiEffectKind::ALL {
-                            ui.selectable_value(&mut draft.kind, k, k.name());
-                        }
-                    });
-                if draft.kind != before {
-                    // Amounts mean different things per kind; start from the new kind's defaults.
-                    draft.amount = None;
-                    draft.direction = None;
-                    draft.from = None;
-                    draft.ticks = None;
-                    draft.ease = None;
-                }
-                ui.end_row();
-                ui.label("Trigger");
-                let mut on = draft.on;
-                let r = egui::ComboBox::from_id_salt("ui_effect_on")
-                    .selected_text(
-                        on.map_or(format!("default ({})", draft.trigger().name()), |t| {
-                            t.name().to_owned()
-                        }),
-                    )
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut on, None, "default");
-                        // when needs a condition (ACL ui effect set ID when={..}).
-                        let conditional = !matches!(draft.when, Condition::Always {});
-                        for t in UiTrigger::ALL
-                            .into_iter()
-                            .filter(|t| *t != UiTrigger::When || conditional)
-                        {
-                            let item = ui.selectable_value(&mut on, Some(t), t.name());
-                            self.rects
-                                .insert(format!("ui_effect_on:{}", t.name()), item.rect);
-                        }
-                    });
-                self.rects
-                    .insert("ui_editor:effect_on".into(), r.response.rect);
-                if on != draft.on {
-                    draft.on = on;
-                    if on != Some(UiTrigger::Event) {
-                        draft.event = None;
-                    } else if draft.event.is_none() {
-                        draft.event = program_events.first().cloned();
-                    }
-                }
-                ui.end_row();
-                if draft.on == Some(UiTrigger::Event) {
-                    ui.label("Event");
-                    let current = draft.event.clone().unwrap_or_default();
-                    egui::ComboBox::from_id_salt("ui_effect_event")
-                        .selected_text(&current)
-                        .show_ui(ui, |ui| {
-                            for e in &program_events {
-                                if ui.selectable_label(&current == e, e).clicked() {
-                                    draft.event = Some(e.clone());
-                                }
-                            }
-                        });
-                    ui.end_row();
-                }
-                ui.label("Steps");
-                let mut ticks = draft
-                    .ticks
-                    .unwrap_or(if draft.kind == UiEffectKind::NumberRoll {
-                        60
-                    } else {
-                        30
-                    });
-                let r = ui.add(
-                    egui::DragValue::new(&mut ticks)
-                        .range(1..=axiom_core::gameplay::MAX_UI_EFFECT_TICKS)
-                        .suffix(" (120/s)"),
-                );
-                self.rects.insert("ui_editor:effect_ticks".into(), r.rect);
-                if r.changed() {
-                    draft.ticks = Some(ticks);
-                }
-                ui.end_row();
-                ui.label("Ease");
-                let mut ease = draft.ease;
-                egui::ComboBox::from_id_salt("ui_effect_ease")
-                    .selected_text(ease.map_or("default".to_owned(), |e| {
-                        serde_json::to_value(e)
-                            .ok()
-                            .and_then(|v| v.as_str().map(str::to_owned))
-                            .unwrap_or_default()
-                    }))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut ease, None, "default");
-                        for name in ["linear", "step", "ease_in", "ease_out", "ease_in_out"] {
-                            let e = axiom_core::tween::Ease::parse(name).unwrap();
-                            ui.selectable_value(&mut ease, Some(e), name);
-                        }
-                    });
-                draft.ease = ease;
-                ui.end_row();
-                if matches!(draft.kind, UiEffectKind::SlideIn | UiEffectKind::SlideOut) {
-                    ui.label("Direction");
-                    let mut d = draft.direction.unwrap_or_default();
-                    egui::ComboBox::from_id_salt("ui_effect_direction")
-                        .selected_text(format!("{d:?}").to_lowercase())
-                        .show_ui(ui, |ui| {
-                            for (v, name) in [
-                                (SlideDirection::Left, "left"),
-                                (SlideDirection::Right, "right"),
-                                (SlideDirection::Up, "up"),
-                                (SlideDirection::Down, "down"),
-                            ] {
-                                ui.selectable_value(&mut d, v, name);
-                            }
-                        });
-                    if Some(d) != draft.direction
-                        && (draft.direction.is_some() || d != SlideDirection::Left)
-                    {
-                        draft.direction = Some(d);
-                    }
-                    ui.end_row();
-                } else {
-                    draft.direction = None;
-                }
-                if let Some((default, lo, hi)) = draft.kind.amount_range() {
-                    ui.label("Amount");
-                    let mut a = draft.amount.unwrap_or(default);
-                    if ui
-                        .add(egui::DragValue::new(&mut a).range(lo..=hi).speed(0.05))
-                        .changed()
-                    {
-                        draft.amount = Some(a);
-                    }
-                    ui.end_row();
-                } else {
-                    draft.amount = None;
-                }
-                if draft.kind != UiEffectKind::NumberRoll {
-                    draft.from = None;
-                }
-            });
-        caption(
-            ui,
-            "Changes commit when the mouse is released; ACL: ui effect set ID key=value",
-        );
-        let idle =
-            !ui.input(|i| i.pointer.any_down()) && ui.ctx().memory(|m| m.focused().is_none());
-        if idle && draft != selected {
-            let effect = draft.clone();
-            actions.extend(self.ui_set_effect(&effect));
-            st.effect_draft = None;
-        }
-        // The trigger the runtime will use, for the person reading the form.
-        if let Some(e) = effect_summary(g, &selected.id) {
-            caption(ui, e);
-        }
-    }
-}
-
-/// How the compiled effect runs, in words (defaults resolved).
-fn effect_summary(g: &Gameplay, id: &str) -> Option<String> {
-    let e = g.compiled.effects.iter().find(|e| e.id == id)?;
-    Some(format!(
-        "runs {} steps ({:.2} s), {}",
-        e.ticks,
-        e.ticks as f32 / 120.0,
-        match e.trigger {
-            EffectTrigger::Show => "when the widget appears (and at session start)".to_owned(),
-            EffectTrigger::Hide => "when the widget disappears".to_owned(),
-            EffectTrigger::Change => "when its variable changes".to_owned(),
-            EffectTrigger::Event(i) => format!("when event {} fires", g.compiled.event_ids[i]),
-            EffectTrigger::When => "when its condition turns true".to_owned(),
-        }
-    ))
 }
 
 fn caption_at(painter: &egui::Painter, at: Pos2, text: &str) {
@@ -1981,12 +1130,4 @@ fn caption_at(painter: &egui::Painter, at: Pos2, text: &str) {
         egui::FontId::proportional(12.0),
         Color32::from_rgb(220, 230, 235),
     );
-}
-
-#[cfg(test)]
-impl Editor {
-    /// The effect form's draft (tests type into it without egui focus).
-    pub(super) fn ui_effect_draft_for_test(&mut self) -> &mut Option<UiEffect> {
-        &mut self.ui_editor.effect_draft
-    }
 }

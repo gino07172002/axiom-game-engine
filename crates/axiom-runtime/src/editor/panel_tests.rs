@@ -405,6 +405,7 @@ pub(super) fn picture(h: &mut Harness, name: &str) -> Option<(Vec<u8>, Vec<u32>)
     let size = [1280.0 * h.scale, 768.0 * h.scale].map(|v| v as u32);
     let (device, queue, target) = crate::content_hud::test_target(size)?;
     let mut egui = egui_wgpu::Renderer::new(&device, target.format(), None, 1, false);
+    h.editor.panels.forget_gpu();
     let mut draws = vec![];
     for _ in 0..4 {
         let (_, mut out) = h.output(vec![]);

@@ -195,7 +195,12 @@ impl Form<'_> {
                 None
             }
             (Kind::Object, _) => Some(None),
-            (Kind::Array, Value::Array(items)) if !form::small_numbers(value) => Some(Some(items)),
+            // A few numbers are one line, unless the schema says how the list goes on.
+            (Kind::Array, Value::Array(items))
+                if spec.next.is_some() || !form::small_numbers(value) =>
+            {
+                Some(Some(items))
+            }
             _ => None,
         };
         let line = |what| Line {

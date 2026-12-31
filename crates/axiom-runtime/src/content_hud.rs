@@ -1407,8 +1407,29 @@ impl Default for ContentHud {
 }
 
 /// A device and a target of `size` a HUD can be drawn on; none on a machine without a GPU.
+///
+/// The tests share one device, as the window has one: with many made and dropped at a time, some
+/// textures are dead ones, as after an idle time (`gpu_idle`).
 #[cfg(test)]
 pub(crate) fn test_target(size: [u32; 2]) -> Option<(wgpu::Device, wgpu::Queue, wgpu::Texture)> {
+    static SHARED: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> =
+        std::sync::OnceLock::new();
+    let (device, queue) = SHARED.get_or_init(test_device).clone()?;
+    crate::gpu_idle::take_dead_texture(&device);
+    let target = test_texture(&device, size);
+    Some((device, queue, target))
+}
+
+/// The same on a device of its own.
+#[cfg(test)]
+pub(crate) fn other_target(size: [u32; 2]) -> Option<(wgpu::Device, wgpu::Queue, wgpu::Texture)> {
+    let (device, queue) = test_device()?;
+    let target = test_texture(&device, size);
+    Some((device, queue, target))
+}
+
+#[cfg(test)]
+fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     // Kept for the process: with the last instance the driver is unloaded, and tests in other
     // threads crash in it now and then.
     static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
@@ -1419,9 +1440,12 @@ pub(crate) fn test_target(size: [u32; 2]) -> Option<(wgpu::Device, wgpu::Queue, 
         eprintln!("no GPU adapter: skipped");
         return None;
     };
-    let (device, queue) =
-        pollster::block_on(gpu.request_device(&Default::default(), None)).unwrap();
-    let target = device.create_texture(&wgpu::TextureDescriptor {
+    Some(pollster::block_on(gpu.request_device(&Default::default(), None)).unwrap())
+}
+
+#[cfg(test)]
+pub(crate) fn test_texture(device: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
         label: Some("HUD target"),
         size: wgpu::Extent3d {
             width: size[0],
@@ -1434,8 +1458,7 @@ pub(crate) fn test_target(size: [u32; 2]) -> Option<(wgpu::Device, wgpu::Queue, 
         format: wgpu::TextureFormat::Bgra8UnormSrgb,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
-    });
-    Some((device, queue, target))
+    })
 }
 
 #[cfg(test)]

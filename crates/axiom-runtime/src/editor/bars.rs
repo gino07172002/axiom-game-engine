@@ -1321,9 +1321,13 @@ pub(super) mod drive {
             editor: &mut Editor,
             label: &str,
         ) -> Vec<Action> {
-            let at = (self.entry(label)).unwrap_or_else(|| panic!("no entry {label}"));
+            // A high menu reaches over the toolbar and the menu row; it is drawn last.
+            let texts = self.texts(label).into_iter();
+            let mut texts = texts.map(|[x, y]| [x + 2.0, y]);
+            let at = texts.rfind(|[x, y]| self.bars.route(*x, *y) != Route::Pass);
+            let at = at.unwrap_or_else(|| panic!("no entry {label}"));
             let (route, runs) = self.click_at(editor, at);
-            assert_eq!(route, Route::Take, "{label}");
+            assert_ne!(route, Route::Pass, "{label}");
             self.run(editor, runs)
         }
         /// Clicks an entry of the menu that is open, as the window does between two frames of the

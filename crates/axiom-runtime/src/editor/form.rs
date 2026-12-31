@@ -1597,6 +1597,19 @@ fn short_number(x: f64) -> String {
     }
 }
 
+/// Whether `next` leaves out a field of `base`, which [`changes`] cannot say.
+pub(super) fn loses(base: &Value, next: &Value) -> bool {
+    match (base, next) {
+        (Value::Object(a), Value::Object(b)) => a
+            .iter()
+            .any(|(key, old)| b.get(key).is_none_or(|new| loses(old, new))),
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            a.iter().zip(b).any(|(old, new)| loses(old, new))
+        }
+        _ => false,
+    }
+}
+
 /// Changed leaves between two versions of the same shape, as (JSON pointer, new value).
 /// Shape changes (different types or array lengths) replace the whole subtree.
 pub(super) fn changes(base: &Value, next: &Value, prefix: &str, out: &mut Vec<(String, Value)>) {
