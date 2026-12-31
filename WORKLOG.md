@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2027-01-01 — Claude (Opus 5.6) — The developer console, the dragged name and the snap window on Axiom UI (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `d916cac..c8dd86c`.
+
+**Done:** `editor/play_console.rs` is a panel window, the same with and without the editor (`panel.rs`: trait `Host`; `window.rs`: `show_window` is generic over it). The name that follows the pointer is a sketch panel (`Editor::drag_ghost`), the snap increments are a window; `theme::dropdown` is gone. What behaves differently is in PLAN.md.
+
+**Checked:** full gate (debug) 2103 passed / 0 failed / 14 ignored, fmt, clippy, doc, B1–B3, external plugin fixture; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20270101-072437-175`); 8 of 8 mutants caught; pictures of the console and the snap window looked at (the first picture showed a content ground darker than the frame; fixed, and a test now compares the two).
+
+**Not checked:** typing in the console while playing in the Game tab has no automatic test (it runs inside `App::frame`), and nothing was tried by hand in a window. No timing was measured.
+
+**Next:** write the plan of M10 (remove egui): the input, clock and compositing of the panels, the layers of `egui::Area`, the ground round the camera preview of the Inspector, the fallbacks `bound_ui.rs` and `ui.rs`.
+
 ## 2027-01-01 — Claude (Opus 5.6) — The behavior overlay of Play and the canvas of the UI Editor on Axiom UI (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `ea89bd8..268470b`.
