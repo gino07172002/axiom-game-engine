@@ -89,6 +89,8 @@ mod inspector_tests;
 #[cfg(test)]
 mod localization_tests;
 #[cfg(test)]
+mod material_tests;
+#[cfg(test)]
 mod panel_tests;
 #[cfg(test)]
 mod parity;
@@ -2940,8 +2942,9 @@ impl Editor {
         if self.merge.source == Some(merge::MergeSource::Draft) && self.merge.write.is_none() {
             self.close_merge();
         }
-        if let Some(id) = self.material.as_ref().map(|d| d.id.clone()) {
-            self.open_material(&id);
+        if let Some(material) = self.material.take() {
+            self.select(None);
+            self.material = material.again(&self.world, self.rev);
         } else if let Some(id) = self.prefab.as_ref().map(|d| d.id.clone()) {
             self.open_prefab(&id);
         } else if let Some(resource) = self.resource.take() {

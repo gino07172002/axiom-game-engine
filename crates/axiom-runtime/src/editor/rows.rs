@@ -622,8 +622,9 @@ fn lay_out(
             Cell::Field {
                 text, ink, back, ..
             } => {
-                let (text, _) = cut(m, text, 12.5, false, width - 14.0);
-                run(text, x + 7.0, 12.5, false, *ink);
+                let pad = if width < 48.0 { 3.0 } else { 7.0 };
+                let (text, _) = cut(m, text, 12.5, false, width - 2.0 * pad);
+                run(text, x + pad, 12.5, false, *ink);
                 let text = out.pop();
                 let place = Rect::new(x, row.y + 1.0, width, row.h - 2.0);
                 out.push(block(place, 4.0, *back));

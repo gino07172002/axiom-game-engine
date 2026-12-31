@@ -98,7 +98,7 @@ fn the_vfx_curve_and_gradient_are_drawn() {
     assert!(start[2] > 180 && start[0] < 60, "{start:?}");
 }
 
-/// The head of the Shader source card with an error in it.
+/// A material and the source of its shader with an error in it.
 #[test]
 fn the_shader_card_is_drawn() {
     let (mut e, r) = editor("shader-lab", ["inspector", "problems"]);

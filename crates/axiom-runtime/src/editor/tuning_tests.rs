@@ -936,7 +936,7 @@ fn shader_check_runs_in_the_background_and_marks_the_error_line() {
         "{}",
         issue.message
     );
-    assert!(h.editor.rects.contains_key("shader:error_line"));
+    assert!(h.editor.rects.contains_key("shader:issue"));
     // Apply the broken source: the commit is refused with the same line.
     let actions = h.click("shader:apply");
     let actions = super::coalesce(actions);

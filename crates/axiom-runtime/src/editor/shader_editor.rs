@@ -1,23 +1,21 @@
-//! Material inspector ▸ Shader source: the custom shader's WGSL surface code with a line
-//! gutter. Check validates the draft the way the engine does (`shader::validate_hook`, naga
+//! Material inspector ▸ Shader source: the custom shader's WGSL surface code with line
+//! numbers. Check validates the draft the way the engine does (`shader::validate_hook`, naga
 //! parse + validate) on a background job (explicit, one at a time, cancellable, 10 s
-//! watchdog, joined with a timeout when the editor goes away) and marks the reported
-//! `line N, column M` in the gutter. Apply writes the source (`ACL: shader ID source ".."`);
+//! watchdog, joined with a timeout when the editor goes away) and underlines the
+//! line of a `line N, column M`. Apply writes the source (`ACL: shader ID source ".."`);
 //! the world validator compiles it again on commit and refuses an invalid hook.
-use super::tuning::mark;
-use super::{theme, Action, Editor};
+use super::{Action, Editor};
 use crate::jobs::{Job, Outcome};
-use axiom_core::ops;
-use egui::{pos2, vec2, FontId, Rect, RichText, Ui};
+use axiom_core::{ops, World};
 use serde_json::{json, Value};
 use std::time::Duration;
 
 #[path = "shader_panel.rs"]
 mod panel;
+pub(super) use panel::document;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const JOIN_LIMIT: Duration = Duration::from_millis(500);
-const CODE_SIZE: f32 = 12.5;
 
 /// One validation message; `line` / `column` are 1-based in the hook (no location when the
 /// error is not tied to a line, e.g. a missing `surface` function).
@@ -48,8 +46,6 @@ pub(crate) struct ShaderUi {
     pub remote: Option<String>,
     pub job: Option<Job<(String, Vec<Issue>, f64)>>,
     pub checked: Option<Checked>,
-    /// Line-number gutter text, rebuilt when the line count changes.
-    gutter: (usize, String),
 }
 
 impl Drop for ShaderUi {
@@ -74,6 +70,14 @@ impl ShaderUi {
             })),
         })
     }
+}
+
+/// The source of the shader `id` as it is in `world`.
+fn authored<'a>(world: &'a World, id: &str) -> &'a str {
+    let library = world.resources.get(ops::SHADER_LIBRARY);
+    let at = format!("/shaders/{}/wgsl", axiom_core::local::escape(id));
+    let source = library.and_then(|l| l.pointer(&at));
+    source.and_then(Value::as_str).unwrap_or_default()
 }
 
 /// `validate_hook`'s verdict on `source` as issues (none = valid).
@@ -236,13 +240,7 @@ impl Editor {
     /// Loads `id`'s authored source into the draft when another shader is open, or when the
     /// authored source changed and the draft had no edits.
     fn sync_shader_draft(&mut self, id: &str) {
-        let authored = self
-            .world
-            .resources
-            .get(ops::SHADER_LIBRARY)
-            .and_then(|l| l.pointer(&format!("/shaders/{}/wgsl", axiom_core::local::escape(id))))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let authored = authored(&self.world, id);
         let s = &mut self.tuning.shader;
         if s.shader.as_deref() != Some(id) {
             s.shader = Some(id.to_owned());
@@ -256,131 +254,5 @@ impl Editor {
             // Our Apply landed.
             s.base = authored.to_owned();
         }
-    }
-
-    /// The Shader source card under the material's parameters.
-    pub(super) fn shader_section(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let Some(id) = self.shader_under_edit() else {
-            if let Some(shader) = self
-                .material
-                .as_ref()
-                .and_then(|m| m.value["shader"].as_str())
-            {
-                ui.label(
-                    RichText::new(format!("Shader {shader} is built in (no editable source)."))
-                        .small()
-                        .color(theme::MUTED),
-                );
-            }
-            return;
-        };
-        self.sync_shader_draft(&id);
-        let editable = !self.previewing;
-        let authored_changed = {
-            let s = &self.tuning.shader;
-            s.draft != s.base
-                && self
-                    .world
-                    .resources
-                    .get(ops::SHADER_LIBRARY)
-                    .and_then(|l| {
-                        l.pointer(&format!("/shaders/{}/wgsl", axiom_core::local::escape(&id)))
-                    })
-                    .and_then(Value::as_str)
-                    != Some(s.base.as_str())
-        };
-        ui.add_space(6.0);
-        let card = theme::card().show(ui, |ui| {
-            // Rows wrap or scroll inside the Inspector's width instead of widening the card
-            // past the panel edge (badges, error text and long source lines). A wide row
-            // elsewhere in the Inspector can make `available_width` exceed what is visible:
-            // the card stops at the visible edge (minus its right margin and border).
-            let width = ui
-                .available_width()
-                .min(ui.clip_rect().max.x - ui.cursor().min.x - 13.0)
-                .max(120.0);
-            ui.set_min_width(width);
-            ui.set_max_width(width);
-            self.shader_head(ui, &id, authored_changed, actions);
-            let issues = panel::issues(&self.tuning.shader).iter();
-            let wrong: Vec<u32> = issues.filter_map(|i| i.line).collect();
-            // Code with a line gutter; error lines are marked in the gutter. Only the source
-            // scrolls (both ways, its scroll bars always at the card's edge); the gutter stays
-            // at the left and follows the vertical offset, so every number is beside its line
-            // and the card keeps the Inspector's width.
-            let font = FontId::monospace(CODE_SIZE);
-            let row = ui.fonts(|f| f.row_height(&font));
-            let lines = self.tuning.shader.draft.lines().count().max(1)
-                + usize::from(self.tuning.shader.draft.ends_with('\n'));
-            if self.tuning.shader.gutter.0 != lines {
-                self.tuning.shader.gutter = (
-                    lines,
-                    (1..=lines)
-                        .map(|n| n.to_string())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                );
-            }
-            ui.horizontal_top(|ui| {
-                let numbers = ui.fonts(|f| {
-                    f.layout_no_wrap(
-                        self.tuning.shader.gutter.1.clone(),
-                        font.clone(),
-                        theme::MUTED,
-                    )
-                });
-                let (gutter, _) =
-                    ui.allocate_exact_size(vec2(numbers.size().x, 0.0), egui::Sense::hover());
-                let source_width = ui.available_width();
-                let source = egui::ScrollArea::both()
-                    .id_salt("shader_code")
-                    .max_height(320.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        // No wrapping: one source line per gutter row.
-                        let mut layouter = |ui: &Ui, text: &str, _wrap: f32| {
-                            let job = egui::text::LayoutJob::simple(
-                                text.to_owned(),
-                                font.clone(),
-                                theme::TEXT,
-                                f32::INFINITY,
-                            );
-                            ui.fonts(|f| f.layout_job(job))
-                        };
-                        let edit = ui.add_enabled(
-                            editable,
-                            egui::TextEdit::multiline(&mut self.tuning.shader.draft)
-                                .layouter(&mut layouter)
-                                .id_salt("shader_source")
-                                .font(font.clone())
-                                .code_editor()
-                                .desired_width(source_width)
-                                .margin(egui::Margin::ZERO)
-                                .frame(false),
-                        );
-                        mark!(self.rects, "shader:source".into(), edit.rect);
-                    });
-                mark!(self.rects, "shader:source_view".into(), source.inner_rect);
-                // The gutter column beside the source view, scrolled with it.
-                let top = source.inner_rect.top() - source.state.offset.y;
-                let column = Rect::from_x_y_ranges(
-                    gutter.left() - 2.0..=gutter.right() + 2.0,
-                    source.inner_rect.y_range(),
-                );
-                let painter = ui
-                    .painter()
-                    .with_clip_rect(column.intersect(ui.clip_rect()));
-                for line in wrong {
-                    let r = Rect::from_min_size(
-                        pos2(gutter.left() - 2.0, top + (line - 1) as f32 * row),
-                        vec2(gutter.width() + 4.0, row),
-                    );
-                    painter.rect_filled(r, 2.0, theme::ERROR.gamma_multiply(0.45));
-                    mark!(self.rects, "shader:error_line".into(), r);
-                }
-                painter.galley(pos2(gutter.left(), top), numbers, theme::MUTED);
-            });
-        });
-        mark!(self.rects, "shader:card".into(), card.response.rect);
     }
 }

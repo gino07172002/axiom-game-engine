@@ -202,31 +202,24 @@ fn shader_card_fits_the_inspector_at_1366x768() {
         h.frame(vec![]);
     }
     let panel_right = h.rect("panel:more:inspector").right() + 12.0;
-    let card = h.rect("shader:card");
-    assert!(
-        card.right() <= panel_right,
-        "card {card:?} ends past the Inspector ({panel_right})"
-    );
+    let mut below = 0.0;
     for key in [
-        "shader:issue",
-        "shader:source_view",
-        "shader:errors",
+        "form:/tint/0",
         "shader:check",
+        "shader:issue",
+        "shader:source",
     ] {
         let r = h.rect(key);
         assert!(
-            r.right() <= card.right() + 0.5 && r.left() >= card.left() - 0.5,
-            "{key} {r:?} outside the card {card:?}"
+            r.right() <= panel_right && r.bottom() <= 768.0,
+            "{key} {r:?} outside the Inspector ({panel_right})"
         );
+        assert!(r.top() >= below, "{key} {r:?} is over what is above it");
+        below = r.bottom();
     }
-    // The error wraps onto several lines; the long source line scrolls inside the card.
+    // The error wraps onto several lines, and there is still room for the code.
     assert!(h.rect("shader:issue").height() > 20.0);
-    assert!(h.rect("shader:source").width() > h.rect("shader:source_view").width());
-    // The marked error line sits on the gutter row of line 3 (gutter and source share rows).
-    let line = h.rect("shader:error_line");
-    let source = h.rect("shader:source");
-    let row = line.height();
-    assert!((line.top() - (source.top() + 2.0 * row)).abs() < 1.0);
+    assert!(h.rect("shader:source").height() > 120.0);
 }
 
 #[test]
@@ -516,8 +509,7 @@ fn material_tint_and_form_colour_rows_fit_the_inspector_at_1366x768() {
     h.editor.open_material("plinth");
     h.frame(vec![]);
     let out = h.frame_out(vec![]).1;
-    // The tint reads as short numbers (the stored value went through f32).
-    assert!(drawn(&out, "0.12, 0.17, 0.2, 1"), "compact tint text");
+    assert!(h.editor.rects.contains_key("form:/tint/3"));
     assert_eq!(inspector_overflow(&h, &out), vec![]);
     // Component forms: colour rows inside array items, vectors, numbers.
     let mut h = Harness::new(package("axiom-town"), vec2(1366.0, 768.0));

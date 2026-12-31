@@ -28,14 +28,25 @@ pub(super) const FORM: &str = "    Overlay #grid fill clip=true visible=@form:
         ColorPicker #colour w=1 h=22 show_alpha=@see_through <-> colour
       Input #cell x=@cell_x y=@cell_y w=@cell_w h=24 font=12.5 visible=@editing <-> cell
 ";
+/// [`FORM`] as high as the value `@form_h`: other things come below it.
+pub(super) fn form_of_a_height() -> String {
+    FORM.replacen("#grid fill", "#grid h=@form_h", 1)
+}
 /// Its menus: what is picked comes to [`Editor::take_pick`].
 pub(super) const MENU: &str = "form";
 
 const HEIGHT: f32 = 25.0;
 const INDENT: f32 = 12.0;
-/// The names, and where the values begin.
-const LABEL: f32 = 96.0;
-const START: f32 = 6.0 + LABEL + GAP;
+/// The narrowest a value is typed in.
+const TYPED: f32 = 64.0;
+/// How wide the names are in rows of `width`: in narrow ones less, for the four numbers of a colour.
+fn names_width(width: f32) -> f32 {
+    (width - 162.0).clamp(48.0, 96.0)
+}
+/// Where the values begin.
+fn start(width: f32) -> f32 {
+    6.0 + names_width(width) + GAP
+}
 const SWATCH: f32 = 14.0;
 /// The menu entry that asks for a name not in it.
 const NEW: &str = "\u{0}new";
@@ -198,6 +209,7 @@ enum Part {
 
 /// Where the parts of a line are.
 struct Place {
+    start: f32,
     first: f32,
     width: f32,
     count: usize,
@@ -214,7 +226,8 @@ impl Place {
             }
             _ => 1,
         };
-        let first = START
+        let start = start(width);
+        let first = start
             + if *kind == Kind::Color {
                 SWATCH + GAP
             } else {
@@ -224,9 +237,10 @@ impl Place {
         let room = width - first - 6.0 - after - GAP * (count - 1) as f32;
         let width = match kind {
             Kind::Bool => 44.0,
-            _ => (room / count as f32).max(24.0),
+            _ => (room / count as f32).max(16.0),
         };
         Self {
+            start,
             first,
             width,
             count,
@@ -239,7 +253,7 @@ impl Place {
     }
 
     fn part(&self, x: f32) -> Part {
-        if x < START - GAP * 0.5 {
+        if x < self.start - GAP * 0.5 {
             return Part::Name;
         }
         if x < self.first - GAP * 0.5 {
@@ -418,6 +432,11 @@ impl FormView {
         (self.edit, self.held, self.pick) = (None, None, None);
         (self.menu, self.colour, self.angles) = (None, None, None);
         self.changed();
+    }
+
+    /// How high all that was last written is.
+    pub(super) fn height(&self) -> f32 {
+        self.shown.len() as f32 * HEIGHT
     }
 
     /// Something was typed that is not in the value yet.
@@ -1041,7 +1060,7 @@ impl FormView {
             row.id(id_of(&self.shown[at]));
             match &self.shown[at] {
                 Shown::Line(line) => self.row(row, line, about, value, width),
-                Shown::Choice(at) => choice(row, *at, about.world),
+                Shown::Choice(at) => choice(row, *at, about.world, width),
             }
         });
         drop(rows);
@@ -1076,12 +1095,15 @@ impl FormView {
         v.flag("editing", cell.is_some());
         v.flag("colouring", colour.is_some());
         if let (Some([x, y, w]), Some(edit)) = (cell, &self.edit) {
+            // Over its neighbours, where it is too narrow to type in.
+            let w = w.max(TYPED);
+            let x = x.min(width - 6.0 - w);
             v.length("cell_x", x);
             v.length("cell_y", y);
             v.length("cell_w", w);
             v.text("cell", &edit.text);
         } else if let Some([_, y, _]) = colour {
-            v.length("colour_x", START);
+            v.length("colour_x", start(width));
             v.length("cell_y", y);
         }
         if let Some((line, ..)) = self.colour.as_ref().filter(|_| colour.is_some()) {
@@ -1193,7 +1215,7 @@ impl FormView {
                 };
                 rects.insert(format!("form:{name}"), part(place.x(at), place.width));
             }
-            rects.insert(format!("form:swatch:{pointer}"), part(START, SWATCH));
+            rects.insert(format!("form:swatch:{pointer}"), part(place.start, SWATCH));
         }
     }
 
@@ -1229,7 +1251,8 @@ impl FormView {
     fn row(&self, row: &mut Row, line: &Line, about: &About, value: &Value, width: f32) {
         let spec = about.spec.at(&line.pointer);
         let marked = (about.marked)(&line.pointer);
-        let indent = (line.depth as f32 * INDENT).min(LABEL - 40.0);
+        let names = names_width(width);
+        let indent = (line.depth as f32 * INDENT).min(names - 40.0);
         if indent > 0.0 {
             row.add(text("", MUTED, indent - GAP));
         }
@@ -1288,19 +1311,23 @@ impl FormView {
             }
             What::Field(kind) => kind,
         };
-        row.add(text(&line.name, ink, LABEL - indent));
+        row.add(text(&line.name, ink, names - indent));
         let null = Value::Null;
         let now = value.pointer(&line.pointer).unwrap_or(&null);
         let place = about.place(line, kind, now, width);
         if *kind == Kind::Color {
             row.add(Cell::Swatch(colour_of(now).unwrap_or(Color32::TRANSPARENT)));
         }
+        let narrow = place.count > 1 && place.width < 48.0;
         for part in 0..place.count {
             let (mut says, mut ink) = self.says(line, kind, part, now, about);
             if about.is_mixed(line, kind, part, value) {
                 (says, ink) = (MIXED.to_owned(), WARNING);
             } else if !about.editable && ink == TEXT {
                 ink = MUTED;
+            }
+            if narrow {
+                row.tip("\n").tip(&says);
             }
             row.add(field(&says, ink, place.width));
         }
@@ -1440,8 +1467,8 @@ fn more(on: bool) -> Cell {
     Cell::Tool(Icon::More, Some(ink))
 }
 
-fn choice(row: &mut Row, at: Option<usize>, world: &World) {
-    row.add(text("", MUTED, LABEL));
+fn choice(row: &mut Row, at: Option<usize>, world: &World, width: f32) {
+    row.add(text("", MUTED, names_width(width)));
     let Some(e) = at.map(|at| &world.entities[at]) else {
         row.add(cut("(none)", MUTED));
         return;

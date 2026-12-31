@@ -1,159 +1,189 @@
-//! The head of the Shader source card, drawn by Axiom UI: state, buttons and errors. The code
-//! below it is still egui's (GAPS.md G-122).
-use super::super::bars::hex;
+//! The Shader source part of the Material panel: state, buttons, errors and the code.
+use super::super::bars::{hex, Values};
 use super::super::canvas::Key;
 use super::super::commands::PLAY_BLOCKED;
-use super::super::panel::{Panel, Spec};
-use super::super::parts::{control, list, record, text, Control};
+use super::super::panel::Panel;
+use super::super::parts::{self, control, list, record, text, Control};
 use super::super::{theme, Action, Editor};
 use super::Issue;
-use egui::Ui;
+use axiom_ui::TypedValue;
 
 const CHECK: Control = control!("check");
 const CANCEL: Control = control!("cancel");
-const APPLY: Control = control!("apply");
+const APPLY: Control = control!("apply_source");
 const REVERT: Control = control!("revert");
+const SOURCE: [&str; 2] = ["source", "source_shown"];
 
-fn spec(_: f32) -> Spec {
+/// Its lines in the document of the panel, inside a column that fills it.
+pub(in crate::editor) fn document() -> String {
     let (muted, warning, error) = (hex(theme::MUTED), hex(theme::WARNING), hex(theme::ERROR));
     let chip = |id: &str, says: &str, color: &str| {
         format!(
-            "Row #{id} h=20 pad=3 radius=9 align=center bg={} visible=@is_{id}:\n        \
+            "          Row #{id} h=20 pad=3 radius=9 align=center bg={} visible=@is_{id}:\n            \
              Text {says} font=11.5 color={color}\n",
             hex(theme::CONTROL)
         )
     };
-    let mut document = format!(
-        "use Studio\n\nWindow #root \"\":\n  Column #bar gap=6:\n    \
-         Text @title pad=0 wrap=true font=14 color={}\n    \
-         WrapRow #badges gap=6 visible=@badges:\n",
-        hex(theme::TEXT)
-    );
-    let mut add = |line: &str| {
-        document += "      ";
-        document += line;
-    };
-    add(&chip("valid", "@valid", &hex(theme::SUCCESS)));
-    add(&chip("errors", "@errors", &error));
-    add(&chip("stale", "\"not checked since edit\"", &muted));
-    add(&chip("edited", "\"edited\"", &warning));
-    document += &format!(
-        "    Text #other visible=@is_other pad=0 wrap=true font=11 color={warning} \"The shader changed in \
-         another revision; Apply would replace it, Revert loads it.\"\n    WrapRow #buttons gap=6:\n"
-    );
-    let mut add = |line: &str| {
-        document += "      ";
-        document += line;
-    };
     let hint = "tooltip=\"Validate the source as the engine does (naga), in the background\"";
-    add(&CHECK.button("\"Check\"", hint));
-    add(&format!(
-        "Progress #progress w=60 h=24 visible=@running value=@done max=1 color={}\n",
-        hex(theme::ACCENT)
-    ));
-    add(&CANCEL.button("\"Cancel\"", "visible=@running"));
-    add(&APPLY.button("\"Apply source\"", ""));
-    add(&REVERT.button("\"Revert\"", ""));
-    document += &format!(
-        "    Column #issue gap=4 visible=@is_errors:\n      for i in @issues key=i.at:\n        \
-         Text @i.message pad=0 wrap=true font=11.5 font_family=mono color={error}\n"
-    );
-    Spec {
-        document,
-        widgets: vec![],
-    }
+    format!(
+        r#"    Column #code fill gap=6 visible=@has_source:
+      Column #head gap=6:
+        Text @code_title pad=0 wrap=true font=14 color={ink}
+        WrapRow #badges gap=6 visible=@badges:
+{valid}{errors}{stale}{edited}        Text #other visible=@is_other pad=0 wrap=true font=11 color={warning} "The shader changed in another revision; Apply would replace it, Revert loads it."
+        WrapRow #buttons gap=6:
+          {check}          Progress #progress w=60 h=24 visible=@running value=@done max=1 color={accent}
+          {cancel}          {apply}          {revert}        Column #issue gap=4 visible=@is_errors:
+          for i in @issues key=i.at:
+            Text @i.message pad=0 wrap=true font=11.5 font_family=mono color={error}
+      TextArea #source fill syntax="wgsl" font=12.5 font_family=monospace diagnostics=@lines disabled=@source_off <-> source
+"#,
+        ink = hex(theme::TEXT),
+        accent = hex(theme::ACCENT),
+        valid = chip("valid", "@valid", &hex(theme::SUCCESS)),
+        errors = chip("errors", "@errors", &error),
+        stale = chip("stale", "\"not checked since edit\"", &muted),
+        edited = chip("edited", "\"edited\"", &warning),
+        check = CHECK.button("\"Check\"", hint),
+        cancel = CANCEL.button("\"Cancel\"", "visible=@running"),
+        apply = APPLY.button("\"Apply source\"", ""),
+        revert = REVERT.button("\"Revert\"", ""),
+    )
 }
 
 /// The issues of the last check, if it was of `draft`.
-pub(super) fn issues(ui: &super::ShaderUi) -> &[Issue] {
+fn issues(ui: &super::ShaderUi) -> &[Issue] {
     let checked = ui.checked.as_ref().filter(|c| c.source == ui.draft);
     checked.map_or(&[], |c| &c.issues)
 }
 
+/// The whole line of an issue, for the code to underline.
+fn line(issue: &Issue) -> Option<TypedValue> {
+    let line = i64::from(issue.line?.checked_sub(1)?);
+    Some(record([
+        ("line", TypedValue::Int(line)),
+        ("col", TypedValue::Int(0)),
+        ("end_col", TypedValue::Int(i64::from(u32::MAX))),
+        ("message", text(&issue.message)),
+    ]))
+}
+
 impl Editor {
-    /// `other`: the source changed in another revision.
-    pub(super) fn shader_head(
-        &mut self,
-        ui: &mut Ui,
-        id: &str,
-        other: bool,
-        actions: &mut Vec<Action>,
-    ) {
-        self.show_bar(ui, "shader", spec, |e, ui, panel| {
-            e.shader_head_frame(ui, panel, id, other, actions)
-        });
+    /// Takes what was typed in the code of the shader `id`, and brings the draft up to the world.
+    pub(in crate::editor) fn shader_typed(&mut self, panel: &mut Panel, id: &str) {
+        let same = self.tuning.shader.shader.as_deref() == Some(id);
+        if same && !self.previewing {
+            if let Some(typed) = parts::typed(panel, SOURCE) {
+                typed.clone_into(&mut self.tuning.shader.draft);
+            }
+        }
+        self.sync_shader_draft(id);
+        if !same {
+            panel.start_anew("source");
+        }
     }
 
-    fn shader_head_frame(
+    /// Runs a button of the code of the shader `id`.
+    pub(in crate::editor) fn shader_action(
         &mut self,
-        ui: &mut Ui,
-        panel: &mut Panel,
+        name: &str,
         id: &str,
-        other: bool,
         actions: &mut Vec<Action>,
-    ) -> anyhow::Result<()> {
-        panel.about(Key::default().add(id).finish());
-        panel.begin(ui)?;
-        for action in panel.take() {
-            match action.name.as_str() {
-                "check" => self.run_into("shader.check", actions),
-                "cancel" => self.run_into("shader.cancel_check", actions),
-                "apply" => {
-                    let draft = self.tuning.shader.draft.clone();
-                    actions.extend(self.apply_shader_source(id, &draft));
-                }
-                "revert" => {
-                    self.tuning.shader.shader = None;
-                    self.sync_shader_draft(id);
-                }
-                _ => {}
+    ) {
+        match name {
+            "check" => self.run_into("shader.check", actions),
+            "cancel" => self.run_into("shader.cancel_check", actions),
+            "apply_source" => {
+                let draft = self.tuning.shader.draft.clone();
+                actions.extend(self.apply_shader_source(id, &draft));
             }
+            "revert" => {
+                self.tuning.shader.shader = None;
+                self.sync_shader_draft(id);
+            }
+            _ => {}
         }
+    }
+
+    /// `id`: the shader with code to edit; `shader`: the one the material has.
+    pub(in crate::editor) fn write_shader(
+        &self,
+        v: &mut Values,
+        id: Option<&str>,
+        shader: Option<&str>,
+    ) {
+        v.flag("has_source", id.is_some());
+        v.flag("no_source", id.is_none() && shader.is_some());
+        let Some(id) = id else {
+            let shader = shader.unwrap_or_default();
+            let says = format_args!("Shader {shader} is built in (no editable source).");
+            return v.text("built_in", says);
+        };
         let playing = self.previewing.then_some(PLAY_BLOCKED);
         let s = &self.tuning.shader;
-        panel.end(ui, None, |panel| {
-            let v = &mut panel.values();
-            let (dirty, issues) = (s.draft != s.base, issues(s));
-            let current = |c: &&super::Checked| c.state == "finished" && c.source == s.draft;
-            let valid = s.checked.as_ref().filter(current).map(|c| c.elapsed_ms);
-            v.text("title", format_args!("Shader source · {id}"));
-            v.flag("badges", s.checked.is_some() || dirty);
-            v.flag("is_valid", valid.is_some() && issues.is_empty());
-            v.text(
-                "valid",
-                format_args!("valid · {:.1} ms", valid.unwrap_or_default()),
-            );
-            v.flag("is_errors", !issues.is_empty());
-            v.text("errors", format_args!("{} error", issues.len()));
-            v.flag("is_stale", s.checked.is_some() && valid.is_none());
-            v.flag("is_edited", dirty);
-            v.flag("is_other", other);
-            let progress = s.job.as_ref().map(|job| job.progress());
-            v.flag("running", progress.is_some());
-            let (done, total) = progress.unwrap_or_default();
-            v.number("done", done as f64 / total.max(1) as f64);
-            CHECK.blocked(v, progress.map(|_| "A check is running"));
-            CANCEL.blocked(v, None);
-            let clean = (!dirty).then_some("The source is as saved");
-            APPLY.blocked(v, playing.or(clean));
-            REVERT.blocked(v, clean.filter(|_| !other));
+        let (dirty, issues) = (s.draft != s.base, issues(s));
+        let current = |c: &&super::Checked| c.state == "finished" && c.source == s.draft;
+        let valid = s.checked.as_ref().filter(current).map(|c| c.elapsed_ms);
+        v.text("code_title", format_args!("Shader source · {id}"));
+        v.flag("badges", s.checked.is_some() || dirty);
+        v.flag("is_valid", valid.is_some() && issues.is_empty());
+        v.text(
+            "valid",
+            format_args!("valid · {:.1} ms", valid.unwrap_or_default()),
+        );
+        v.flag("is_errors", !issues.is_empty());
+        v.text("errors", format_args!("{} error", issues.len()));
+        v.flag("is_stale", s.checked.is_some() && valid.is_none());
+        v.flag("is_edited", dirty);
+        let other = dirty && super::authored(&self.world, id) != s.base;
+        v.flag("is_other", other);
+        let progress = s.job.as_ref().map(|job| job.progress());
+        v.flag("running", progress.is_some());
+        let (done, total) = progress.unwrap_or_default();
+        v.number("done", done as f64 / total.max(1) as f64);
+        CHECK.blocked(v, progress.map(|_| "A check is running"));
+        CANCEL.blocked(v, None);
+        let clean = (!dirty).then_some("The source is as saved");
+        APPLY.blocked(v, playing.or(clean));
+        REVERT.blocked(v, clean);
+        let key = || {
             let mut key = Key::default();
             for issue in issues {
-                key.add(&issue.message);
+                key.add((issue.line, &issue.message));
             }
-            list(v, ["issues", "issues_key"], key, || {
-                let item = |(at, issue): (usize, &Issue)| {
-                    record([("at", text(at)), ("message", text(&issue.message))])
-                };
-                issues.iter().enumerate().map(item).collect()
-            });
-        })?;
-        panel.drew(Key::default().add(id).finish());
-        #[cfg(test)]
-        for id in ["check", "cancel", "apply", "revert", "errors", "issue"] {
-            let rect = panel.rect(id);
-            self.rects.extend(rect.map(|r| (format!("shader:{id}"), r)));
+            key
+        };
+        list(v, ["issues", "issues_key"], key(), || {
+            let item = |(at, issue): (usize, &Issue)| {
+                record([("at", text(at)), ("message", text(&issue.message))])
+            };
+            issues.iter().enumerate().map(item).collect()
+        });
+        list(v, ["lines", "lines_key"], key(), || {
+            issues.iter().filter_map(line).collect()
+        });
+        for name in SOURCE {
+            v.text(name, &s.draft);
         }
-        Ok(())
+        v.flag("source_off", self.previewing);
+    }
+
+    /// The places of the controls, as `shader:NAME`.
+    #[cfg(test)]
+    pub(in crate::editor) fn mark_shader(&mut self, panel: &Panel, shown: bool) {
+        for (name, id) in [
+            ("check", "check"),
+            ("cancel", "cancel"),
+            ("apply", "apply_source"),
+            ("revert", "revert"),
+            ("errors", "errors"),
+            ("issue", "issue"),
+            ("source", "source"),
+        ] {
+            self.rects.remove(&format!("shader:{name}"));
+            let rect = panel.rect(id).filter(|_| shown);
+            self.rects
+                .extend(rect.map(|r| (format!("shader:{name}"), r)));
+        }
     }
 }

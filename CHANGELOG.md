@@ -23,6 +23,8 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - `HudFrame::rect` 給的是元件現在在畫面上的位置(算進捲動)。
 - 行為:編輯器的 Input Map 與 World 分頁改用 Axiom UI。World 的 HDR、Bloom、SSAO 數值除了滑桿,也可以直接打字。
 - 行為:編輯器的 Resource 面板改用 Axiom UI。陣列每一項右端有選單(上移、下移、在前面插入複本、刪除);用 Tab 連續改幾格只算一次寫入。
+- 行為:編輯器的 Material 面板(含 shader 原始碼)改用 Axiom UI。數值可以直接打字或拖曳;shader 的顏色參數有色塊可以挑色(挑色只有 0 到 1,更亮的值用打字,上限 16);改回原值的參數不再寫進材質;原始碼有語法顏色,錯誤的那一行畫底線。
+- 行為:面板很窄時,表單的名稱欄會縮短,放不下的數字滑過去看得到完整值。
 - 行為:編輯器的 Prefab 面板改用 Axiom UI。欄位是一行一個的清單,數字按住左右拖曳(Shift 慢、Ctrl 快),Esc 取消;Tab 與 Shift+Tab 換欄;物件欄直接在清單裡搜尋,也可以從 Hierarchy 拖進來。
 - 修正:在編輯器面板的欄位按 Enter 或 Esc 之後,快捷鍵不用先點別處就能用。
 - 修正:編輯器寫入得比預覽快時,剛存好的 Inspector 編輯不再顯示成未存的草稿。
