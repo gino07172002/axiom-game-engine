@@ -3,6 +3,7 @@
 //! it. The lines are made when what they say changed, not per frame.
 use super::bars::{hex, Values};
 use super::canvas::Key;
+use super::icons::Icon;
 use super::panel::{Panel, Spec};
 use super::parts::{control, Control};
 use super::rows::{Cell, Row, Rows, RowsWidget, Text};
@@ -13,6 +14,9 @@ use axiom_ui::PointerButton;
 use egui::{Color32, Ui};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+#[path = "overview.rs"]
+mod overview;
 
 const ROW: f32 = 22.0;
 
@@ -40,6 +44,8 @@ enum Run {
     Declare(String),
     /// Opens the graph of a problem: its path, machine and state.
     Graph(String, String, Option<String>),
+    /// Opens or closes a heading of the overview.
+    Fold(String),
 }
 
 #[derive(Default)]
@@ -71,6 +77,20 @@ impl Line {
             cut: false,
         }));
         self
+    }
+
+    /// A click opens or closes what is below it.
+    fn heading(title: &str, open: bool) -> Self {
+        let icon = if open {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        };
+        let (size, tint) = (14.0, MUTED);
+        let mut line = Self::new(title);
+        line.cells.push(Cell::Icon { icon, size, tint });
+        line.click = Some(Run::Fold(title.to_owned()));
+        line.text(title, TEXT, 12.5, true).wide(None)
     }
 
     /// The last text keeps to `width`; without one it is cut short where the row ends.
@@ -204,6 +224,8 @@ pub(super) struct Lists {
     scenarios: View,
     problems: View,
     agent: View,
+    overview: View,
+    folds: overview::Folds,
     /// Times lines were made (tests: not per frame).
     #[cfg(test)]
     pub builds: usize,
@@ -316,6 +338,12 @@ impl Editor {
                 // The Scene view shows what this revision moved.
                 self.run_arg("ghost.show", &format!("rev:{rev}"), actions);
             }
+            Run::Fold(title) => {
+                let folds = &mut self.lists.folds;
+                if !folds.remove(&title) {
+                    folds.insert(title);
+                }
+            }
             Run::Restore(rev) => actions.push(Action::RestoreTo { rev }),
             Run::Scenario(path) => actions.push(Action::RunScenario { path }),
             Run::Declare(name) => actions.extend(self.declare_event(&name)),
@@ -399,6 +427,36 @@ impl Editor {
                 })
             },
         );
+    }
+
+    /// What the world has of machines, story and rules, to read.
+    pub(super) fn graph_overview(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let mut view = std::mem::take(&mut self.lists.overview);
+        let mut runs = vec![];
+        self.show_panel(
+            ui,
+            "graph_overview",
+            |scale| spec(scale, "", None),
+            |e, ui, panel| {
+                Self::begin_list(ui, panel, &view)?;
+                // The clicks were on the lines as they still are.
+                view.clicked(panel, &mut runs);
+                for run in runs.drain(..) {
+                    e.run_line(run, actions);
+                }
+                let mut key = Key::default();
+                key.add((e.world_version, &e.lists.folds));
+                let made = (view.main).refresh(&key, |lines| {
+                    overview::lines(&e.world.resources, &e.lists.folds, lines);
+                });
+                e.count_lists(made);
+                let empty = view.main.lines.is_empty();
+                e.end_list(ui, panel, &view, false, |_, v| {
+                    note(v, empty.then_some(overview::EMPTY));
+                })
+            },
+        );
+        self.lists.overview = view;
     }
 
     fn count_lists(&mut self, made: bool) {
@@ -969,6 +1027,7 @@ impl Editor {
                 graphs += 1;
                 format!("problem:graph:{}", graphs - 1)
             }
+            Run::Fold(title) => format!("overview:{title}"),
         };
         for (at, line) in view.main.lines.iter().enumerate() {
             let click = line.click.as_ref().map(&mut name);
@@ -1008,6 +1067,7 @@ impl Lists {
             "proposals" => &self.proposals,
             "history" => &self.history,
             "scenarios" => &self.scenarios,
+            "overview" => &self.overview,
             "problems" => &self.problems,
             _ => &self.agent,
         };

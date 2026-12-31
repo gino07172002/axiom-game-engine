@@ -1,5 +1,5 @@
 //! Asset-level inspectors: shader materials (range sliders from the shader's declared
-//! parameters), prefab definitions (schema forms), and read-only behavior/narrative graphs.
+//! parameters) and prefab definitions (schema forms).
 use super::bars::{hex, Values};
 use super::canvas::Key as Hash;
 use super::form_view::{self, FormView, FORM};
@@ -8,10 +8,8 @@ use super::parts::{self, control, Control};
 use super::{form, shader_editor, theme, Action, Editor};
 use axiom_core::{local::Target, CoreEdit, Edit, Request, World};
 use axiom_ui::TypedValue;
-use egui::{Color32, RichText, Ui};
+use egui::Ui;
 use serde_json::{json, Map, Value};
-
-const MUTED: Color32 = Color32::from_rgb(138, 154, 172);
 
 fn escape(s: &str) -> String {
     s.replace('~', "~0").replace('/', "~1")
@@ -652,145 +650,5 @@ impl Editor {
         }
         panel.drew(draft.subject());
         result
-    }
-
-    /// Read-only overview of behavior and narrative graphs authored in this world.
-    pub(super) fn graphs(&self, ui: &mut Ui) {
-        let r = &self.world.resources;
-        let mut any = false;
-        if let Some(machines) = r
-            .get("fsm.machines")
-            .and_then(|m| m["machines"].as_object())
-        {
-            any = true;
-            for (id, m) in machines {
-                egui::CollapsingHeader::new(RichText::new(format!("fsm · {id}")).monospace())
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        for (state, def) in m["states"].as_object().into_iter().flatten() {
-                            let initial = m["initial"] == state.as_str();
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}{state}  [{}]",
-                                    if initial { "▶ " } else { "  " },
-                                    def["action"]["kind"].as_str().unwrap_or("stop")
-                                ))
-                                .monospace()
-                                .small(),
-                            );
-                            for t in m["transitions"].as_array().into_iter().flatten() {
-                                if t["from"] == state.as_str()
-                                    || (t["from"] == "*" && t["to"] != state.as_str())
-                                {
-                                    let when = &t["when"];
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "      ──{}──▶ {}",
-                                            compact_condition(when),
-                                            t["to"].as_str().unwrap_or("?")
-                                        ))
-                                        .monospace()
-                                        .small()
-                                        .color(MUTED),
-                                    );
-                                }
-                            }
-                        }
-                    });
-            }
-        }
-        if let Some(graph) = r.get("narrative.graph") {
-            any = true;
-            egui::CollapsingHeader::new(RichText::new("narrative.graph").monospace())
-                .default_open(true)
-                .show(ui, |ui| {
-                    let start = graph["start"].as_str().unwrap_or("");
-                    for node in graph["nodes"].as_array().into_iter().flatten() {
-                        let id = node["id"].as_str().unwrap_or("?");
-                        let text: String = node["text"]
-                            .as_str()
-                            .unwrap_or("")
-                            .chars()
-                            .take(48)
-                            .collect();
-                        let ending = node["ending"]
-                            .as_str()
-                            .map(|e| format!("  end: {e}"))
-                            .unwrap_or_default();
-                        ui.label(
-                            RichText::new(format!(
-                                "{}{id}  {}: {text}{ending}",
-                                if id == start { "▶ " } else { "  " },
-                                node["speaker"].as_str().unwrap_or("")
-                            ))
-                            .monospace()
-                            .small(),
-                        );
-                        for c in node["choices"].as_array().into_iter().flatten() {
-                            ui.label(
-                                RichText::new(format!(
-                                    "      ── {} ──▶ {}",
-                                    c["id"].as_str().unwrap_or("?"),
-                                    c["next"].as_str().unwrap_or("?")
-                                ))
-                                .monospace()
-                                .small()
-                                .color(MUTED),
-                            );
-                        }
-                    }
-                });
-        }
-        if let Some(rules) = r
-            .get("behavior.program")
-            .and_then(|p| p["rules"].as_array())
-        {
-            any = true;
-            egui::CollapsingHeader::new(RichText::new("behavior.program rules").monospace()).show(
-                ui,
-                |ui| {
-                    for rule in rules {
-                        ui.label(
-                            RichText::new(format!(
-                                "{}  on {}",
-                                rule["id"].as_str().unwrap_or("?"),
-                                rule["event"].as_str().unwrap_or("tick")
-                            ))
-                            .monospace()
-                            .small(),
-                        );
-                    }
-                },
-            );
-        }
-        if !any {
-            ui.label(
-                RichText::new(
-                    "No fsm.machines, narrative.graph or behavior.program in this world.",
-                )
-                .small()
-                .color(MUTED),
-            );
-        }
-    }
-}
-
-fn compact_condition(when: &Value) -> String {
-    let kind = when["kind"].as_str().unwrap_or("?");
-    match kind {
-        "near" => format!(
-            "near({})<={}",
-            when["tag"].as_str().unwrap_or("?"),
-            when["within"]
-        ),
-        "far" => format!(
-            "far({})>{}",
-            when["tag"].as_str().unwrap_or("?"),
-            when["beyond"]
-        ),
-        "health_below" => format!("health<{}", when["value"]),
-        "in_state_ticks" => format!("ticks>={}", when["ticks"]),
-        "chance" => format!("chance {}", when["per_tick"]),
-        other => other.to_owned(),
     }
 }

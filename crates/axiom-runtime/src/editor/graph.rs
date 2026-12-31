@@ -1060,12 +1060,7 @@ impl Editor {
         self.graph_refresh();
         self.graph_bar(ui, actions);
         match self.graph.view {
-            View::Overview => {
-                egui::ScrollArea::vertical()
-                    .id_salt("graph_overview")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.graphs(ui));
-            }
+            View::Overview => self.graph_overview(ui, actions),
             View::Rules => self.rules_view(ui, actions),
             View::Machine | View::Animator => self.machine_view(ui, runtime, actions),
         }

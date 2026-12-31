@@ -2,7 +2,7 @@
 use super::bars::{hex, BarRun, Values};
 use super::canvas::Key;
 use super::icons::Icon;
-use super::panel::{self, Panel, PanelItem, PanelMenu};
+use super::panel::{self, Panel, PanelItem, PanelMenu, Spec};
 use super::{theme, Editor};
 use axiom_ui::TypedValue;
 use egui::{Color32, Ui};
@@ -161,6 +161,25 @@ pub(super) fn choices(
 }
 
 impl Editor {
+    /// Shows only `text` in a tab: why there is nothing to edit.
+    pub(super) fn show_note(&mut self, ui: &mut Ui, says: &str, color: Color32) {
+        let spec = |_| Spec {
+            document: "use Studio\n\nWindow #root \"\":\n  Text #says @says pad=0 wrap=true \
+                       font=12 color=@says_ink\n"
+                .into(),
+            widgets: vec![],
+        };
+        self.show_panel(ui, "note", spec, |_, ui, panel| {
+            panel.begin(ui)?;
+            panel.take();
+            panel.end(ui, None, |panel| {
+                let v = &mut panel.values();
+                v.text("says", says);
+                v.ink("says_ink", color);
+            })
+        });
+    }
+
     /// Opens the menu `menu` under the control `under` of the panel `name`. `choices`: what an
     /// entry says and what it stands for, which comes to [`Editor::take_pick`] when picked;
     /// `now`: whether it is the one now.

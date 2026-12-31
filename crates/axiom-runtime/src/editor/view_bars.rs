@@ -44,6 +44,8 @@ const STEPS: Control = control!("steps");
 const GLOBAL: Control = control!("global");
 const LOCAL: Control = control!("local");
 const SCREENSHOT: Control = control!("screenshot");
+const FRAME: Control = control!("frame");
+const FULLSCREEN: Control = control!("fullscreen");
 const DISPLAY: Control = control!("display");
 const VIEW: Control = control!("view");
 
@@ -92,6 +94,13 @@ fn scene_spec(scale: f32) -> Spec {
     let picture = icon(Icon::Screenshot, 18.0, scale);
     let tip = "tooltip=\"Screenshot of the Scene view → artifacts/captures/scene-….png (view.screenshot)\"";
     lines.push(SCREENSHOT.button("\"\"", &format!("w=28 {picture} {tip}")));
+    for (of, shape, tip) in [
+        (&FRAME, Icon::Frame, "frame_tip"),
+        (&FULLSCREEN, Icon::Fullscreen, "fullscreen_tip"),
+    ] {
+        let picture = icon(shape, 18.0, scale);
+        lines.push(of.button("\"\"", &format!("w=28 {picture} tooltip=@{tip}")));
+    }
     lines.push(DISPLAY.button("@display", &format!("{chevron} tooltip=@display_tip")));
     let tip = "tooltip=\"Perspective / orthographic axis views and camera bookmarks\"";
     lines.push(VIEW.button("@view", &format!("{chevron} {tip}")));
@@ -164,6 +173,8 @@ impl Editor {
                 }
                 "global" | "local" => "view.space",
                 "screenshot" => "view.screenshot",
+                "frame" => "edit.frame",
+                "fullscreen" => "view.fullscreen",
                 name => match switches.find(|s| s.of.id == name) {
                     Some(switch) => switch.command,
                     None => continue,
@@ -188,6 +199,8 @@ impl Editor {
                 ("global", "scene:view.space"),
                 ("local", "scene:view.space"),
                 ("screenshot", "scene:view.screenshot"),
+                ("frame", "scene:edit.frame"),
+                ("fullscreen", "scene:view.fullscreen"),
                 ("display", "scene:view.display_mode"),
                 ("view", "scene:view_mode"),
             ] {
@@ -231,6 +244,14 @@ impl Editor {
             ready.blocked(v, None);
         }
         SCREENSHOT.blocked(v, self.command_blocked("view.screenshot"));
+        for (of, tip, command) in [
+            (&FRAME, "frame_tip", "edit.frame"),
+            (&FULLSCREEN, "fullscreen_tip", "view.fullscreen"),
+        ] {
+            of.blocked(v, self.command_blocked(command));
+            let title = super::commands::command(command).map_or(command, |c| c.title);
+            v.text(tip, format_args!("{title}  {}", self.shortcut(command)));
+        }
     }
 
     /// The window under the snap button.

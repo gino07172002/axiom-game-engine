@@ -12,7 +12,7 @@ use axiom_core::gameplay::{
     UiEffectKind, Widget,
 };
 use axiom_core::ops;
-use egui::{Color32, Pos2, Rect, RichText, Stroke, Ui, Vec2};
+use egui::{Color32, Pos2, Rect, Stroke, Ui, Vec2};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -310,10 +310,6 @@ fn kind_of(w: &Widget) -> &'static str {
     }
 }
 
-fn caption(ui: &mut Ui, text: impl Into<String>) {
-    ui.label(RichText::new(text.into()).size(11.0).color(MUTED));
-}
-
 impl Editor {
     // Content edits of the UI Editor: each is one `axiom_core::ops` call (= an ACL `ui` verb).
 
@@ -549,16 +545,18 @@ impl Editor {
         actions: &mut Vec<Action>,
     ) {
         let Some(doc) = &preview.doc else {
-            caption(
+            self.show_note(
                 ui,
                 "This world has no ui.document. World › Create Resource… ui.document (it needs behavior.program).",
+                MUTED,
             );
             return;
         };
         let g = match &mut preview.gameplay {
             Ok(g) => g,
             Err(e) => {
-                ui.colored_label(WARNING, format!("The UI document does not compile: {e}"));
+                let text = format!("The UI document does not compile: {e}");
+                self.show_note(ui, &text, WARNING);
                 return;
             }
         };

@@ -291,12 +291,11 @@ impl Editor {
             .inner_margin(Margin::symmetric(8, 6))
             .show(ui, |ui| self.scene_bar(ui, actions));
         self.scene_view(ui, runtime, actions);
-        self.viewport_overlay(ui, actions);
+        self.viewport_overlay(ui);
     }
 
-    /// Over the scene view: FPS chip (top left; the hint line is bottom left), Frame and
-    /// Fullscreen (bottom right).
-    fn viewport_overlay(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    /// Over the scene view: its rounded frame, and the FPS chip left of the hint line.
+    fn viewport_overlay(&self, ui: &Ui) {
         let rect = self.viewport;
         if !rect.is_positive() || rect.height() < 80.0 {
             return;
@@ -328,37 +327,6 @@ impl Editor {
         );
         painter.rect_filled(chip, 8.0, Color32::from_black_alpha(170));
         painter.galley(chip.min + egui::vec2(10.0, 6.0), galley, theme::TEXT);
-        let icons = self.icons;
-        let mut run = None;
-        for (i, (icon, cmd)) in [
-            (Icon::Fullscreen, "view.fullscreen"),
-            (Icon::Frame, "edit.frame"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let at = egui::Rect::from_min_size(
-                egui::pos2(rect.right() - 40.0 - i as f32 * 36.0, rect.bottom() - 40.0),
-                egui::vec2(30.0, 30.0),
-            );
-            painter.rect_filled(at, 6.0, Color32::from_black_alpha(150));
-            let blocked = self.command_blocked(cmd);
-            let title = super::commands::command(cmd).map_or(cmd, |c| c.title);
-            let tip = format!("{title}  {}", self.shortcut_text(cmd));
-            let r = ui.put(at, |ui: &mut Ui| {
-                ui.add_enabled_ui(blocked.is_none(), |ui| {
-                    theme::icon_button_sized(ui, icons, icon, &tip, false, 30.0)
-                })
-                .inner
-            });
-            self.rects.insert(format!("scene:{cmd}"), r.rect);
-            if r.clicked() {
-                run = Some(cmd);
-            }
-        }
-        if let Some(cmd) = run {
-            self.run_into(cmd, actions);
-        }
     }
 
     /// Undo / redo. While writes are saving, the step they will push may not exist yet; the

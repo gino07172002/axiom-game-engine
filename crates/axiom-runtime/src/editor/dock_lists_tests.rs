@@ -63,6 +63,88 @@ fn proposal(id: i64, base: i64) -> Value {
             "before": "a", "after": "b"}]}})
 }
 
+/// Machines and the story are open at first, the rules are not; a click on a heading folds it.
+#[test]
+fn the_overview_of_the_graphs_folds() {
+    let mut world = lab();
+    let mut put = |name: &str, value: Value| world.resources.insert(name.into(), value);
+    put(
+        "fsm.machines",
+        json!({"machines": {"guard": {"initial": "idle",
+            "states": {"idle": {}, "run": {"action": {"kind": "patrol"}}},
+            "transitions": [{"from": "*", "to": "run", "when": {"kind": "chance", "per_tick": 0.5}}]}}}),
+    );
+    put(
+        "narrative.graph",
+        json!({"start": "a", "nodes": [{"id": "a", "speaker": "Ann", "text": "Hi", "ending": "good",
+            "choices": [{"id": "go", "next": "b"}]}]}),
+    );
+    put(
+        "behavior.program",
+        json!({"rules": [{"id": "r1", "event": "hit"}]}),
+    );
+    let mut h = open("graphs");
+    h.editor.world = std::sync::Arc::new(world);
+    h.editor.world_version += 1;
+    h.frame();
+    click(&mut h, "graph:view:Overview");
+    h.frame();
+    h.frame();
+    let says = |h: &Harness| h.editor.lists.lines("overview").join("\n");
+    let all = says(&h);
+    for part in [
+        "fsm · guard",
+        "▶ idle  [stop]",
+        "──chance 0.5──▶ run",
+        "  run  [patrol]",
+        "▶ a  Ann: Hi  end: good",
+        "── go ──▶ b",
+        "behavior.program rules",
+    ] {
+        assert!(all.contains(part), "{part} in {all}");
+    }
+    // The state a transition from anywhere leads to has none to itself.
+    assert_eq!(all.matches("chance").count(), 1);
+    assert!(!all.contains("r1"));
+    click(&mut h, "overview:behavior.program rules");
+    assert!(says(&h).contains("r1  on hit"));
+    click(&mut h, "overview:fsm · guard");
+    assert!(says(&h).contains("fsm · guard") && !says(&h).contains("idle"));
+    click(&mut h, "overview:fsm · guard");
+    assert!(says(&h).contains("idle"));
+    idle(&mut h, "graph_overview");
+    super::panel::testing::picture(&mut h.editor, &h.runtime, "graph_overview", [1408, 896]);
+}
+
+/// A world without any says so, there and in the UI Editor.
+#[test]
+fn a_tab_with_nothing_to_show_says_why() {
+    let mut h = open("graphs");
+    let world = std::sync::Arc::make_mut(&mut h.editor.world);
+    for name in [
+        "fsm.machines",
+        "narrative.graph",
+        "behavior.program",
+        "ui.document",
+    ] {
+        world.resources.remove(name);
+    }
+    h.editor.world_version += 1;
+    h.frame();
+    click(&mut h, "graph:view:Overview");
+    h.frame();
+    h.frame();
+    assert!(h.editor.lists.lines("overview").is_empty());
+    let none = "No fsm.machines, narrative.graph or behavior.program in this world.";
+    assert!(h.editor.panels.says("graph_overview", none));
+    h.editor.run_command("window.ui_editor").unwrap();
+    h.alone("ui_editor");
+    h.frame();
+    h.frame();
+    let none = "This world has no ui.document. World › Create Resource… ui.document (it needs behavior.program).";
+    assert!(h.editor.panels.says("note", none));
+}
+
 #[test]
 fn a_problem_selects_its_object_and_declares_its_event() {
     let mut h = open("problems");

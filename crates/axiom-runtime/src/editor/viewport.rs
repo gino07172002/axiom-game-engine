@@ -815,8 +815,7 @@ impl CubeLabel {
     }
 }
 
-/// Center of the axis view cube: the top-right corner of the view (the bottom-right one holds
-/// the Frame / Fullscreen buttons).
+/// Center of the axis view cube: the top-right corner of the view.
 fn cube_origin(rect: Rect) -> Pos2 {
     rect.right_top() + vec2(-37.0, 60.0)
 }
