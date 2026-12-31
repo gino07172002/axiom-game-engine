@@ -463,7 +463,7 @@ impl Editor {
         let version = self.world_version;
         let stale = draft.rev != self.rev;
         let editable = !stale && !self.previewing;
-        let picked = self.take_pick(form_view::MENU);
+        let picked = self.take_pick("material");
         let given = panel.take();
         // What is typed first: a click on a button ends it.
         if let Some(id) = source {
@@ -569,7 +569,7 @@ impl Editor {
         let world = self.world.clone();
         let editable =
             draft.rev == self.rev && world.prefabs.contains_key(&draft.id) && !self.previewing;
-        let picked = self.take_pick(form_view::MENU);
+        let picked = self.take_pick("prefab");
         let given = panel.take();
         let mut menu = None;
         // What is typed first: a click on Apply ends it.

@@ -26,7 +26,7 @@ pub(super) enum What {
         to: usize,
         of: usize,
     },
-    /// Adds an item to an array.
+    /// Adds an item to an array, or an entry to a map.
     Add,
     Field(Kind),
 }
@@ -39,6 +39,8 @@ pub(super) struct Line {
     pub depth: usize,
     /// Its number, if it is an item of an array.
     pub item: Option<usize>,
+    /// It is an entry of a map that can have any.
+    pub entry: bool,
     pub what: What,
 }
 
@@ -51,6 +53,13 @@ pub(super) struct Folds {
     /// Groups that are not as they start: open at the top, closed below.
     turned: HashSet<String>,
     pages: HashMap<String, usize>,
+}
+
+impl Line {
+    /// There can be more like it, and fewer.
+    pub(super) fn listed(&self) -> bool {
+        self.item.is_some() || self.entry
+    }
 }
 
 impl Folds {
@@ -124,12 +133,21 @@ impl Form<'_> {
         let add = |key: &str, child: &Value, out: &mut Vec<Line>| {
             let pointer = format!("{prefix}/{}", form::escape(key));
             if form::matches_filter(self.filter, &pointer, child) {
-                let spec = spec.child(key).unwrap_or(&auto);
-                self.value(spec, key, None, child, pointer, depth, folds, out);
+                let of = spec.child(key).unwrap_or(&auto);
+                let at = out.len();
+                self.value(of, key, None, child, pointer, depth, folds, out);
+                out[at].entry = spec.keyed;
             }
         };
         // The value's own order: the schema's is the alphabet.
-        for (key, child) in map.iter().filter(|(key, _)| !advanced.contains(key)) {
+        let shown =
+            |(key, _): &(&String, &Value)| !(advanced.contains(key) || spec.hidden.contains(key));
+        let mut all: Vec<_> = map.iter().filter(shown).collect();
+        if !spec.order.is_empty() {
+            let place = |key: &String| spec.order.iter().position(|first| first == key);
+            all.sort_by_key(|(key, _)| place(key).unwrap_or(usize::MAX));
+        }
+        for (key, child) in all {
             add(key, child, out);
         }
         if advanced.is_empty() {
@@ -141,6 +159,7 @@ impl Form<'_> {
             name: format!("Advanced ({})", advanced.len()),
             depth,
             item: None,
+            entry: false,
             what: What::Advanced {
                 open,
                 names: advanced.clone(),
@@ -163,9 +182,18 @@ impl Form<'_> {
         folds: &Folds,
         out: &mut Vec<Line>,
     ) {
-        let kind = spec.kind_for(key, value);
+        let mut kind = spec.kind_for(key, value);
+        if depth >= DEEPEST && matches!(kind, Kind::Tagged(_)) {
+            kind = Kind::Object;
+        }
         let group = match (&kind, value) {
             _ if depth >= DEEPEST => None,
+            // An empty one that can have any fields: nothing but JSON puts one there.
+            (Kind::Object, Value::Object(map))
+                if depth > 0 && map.is_empty() && spec.fields.is_empty() && !spec.keyed =>
+            {
+                None
+            }
             (Kind::Object, _) => Some(None),
             (Kind::Array, Value::Array(items)) if !form::small_numbers(value) => Some(Some(items)),
             _ => None,
@@ -175,14 +203,23 @@ impl Form<'_> {
             name: item.map_or_else(|| key.to_owned(), |item| item.to_string()),
             depth,
             item,
+            entry: false,
             what,
         };
         let Some(items) = group else {
+            let fields = match &kind {
+                Kind::Tagged(tag) => tag.of(value),
+                _ => None,
+            };
             out.push(line(What::Field(kind)));
+            if let Some(of) = fields {
+                self.fields(&of.spec, value, &pointer, depth + 1, folds, out);
+            }
             return;
         };
         // The items of an array are seen when it is opened.
-        let open = !self.filter.is_empty() || item.is_some() != folds.open(&pointer, depth);
+        let start = item.is_some() || spec.open && depth > 0;
+        let open = !self.filter.is_empty() || start != folds.open(&pointer, depth);
         let mut short = String::new();
         if !open && items.is_none() {
             form::summarize(value, &mut short, 36);
@@ -195,8 +232,18 @@ impl Form<'_> {
         if !open {
             return;
         }
+        let add = |name: &str| Line {
+            depth: depth + 1,
+            name: name.into(),
+            item: None,
+            ..line(What::Add)
+        };
         let Some(items) = items else {
-            return self.fields(spec, value, &pointer, depth + 1, folds, out);
+            self.fields(spec, value, &pointer, depth + 1, folds, out);
+            if self.arrays && spec.keyed {
+                out.push(add("+ Add by name"));
+            }
+            return;
         };
         let (from, of) = (folds.first(&pointer, items.len()), items.len());
         let to = (from + PAGE).min(of);
@@ -209,18 +256,14 @@ impl Form<'_> {
             });
         }
         let auto = Spec::auto();
-        let spec = spec.items.as_deref().unwrap_or(&auto);
         for (at, item) in items.iter().enumerate().take(to).skip(from) {
             let pointer = format!("{pointer}/{at}");
+            let spec = spec.item(at).unwrap_or(&auto);
             self.value(spec, "", Some(at), item, pointer, depth + 1, folds, out);
         }
-        if self.arrays {
-            out.push(Line {
-                depth: depth + 1,
-                name: "+ Add item".into(),
-                item: None,
-                ..line(What::Add)
-            });
+        let fixed = spec.max_items == Some(spec.min_items);
+        if self.arrays && !fixed {
+            out.push(add("+ Add item"));
         }
     }
 }
@@ -391,6 +434,53 @@ mod tests {
             ..all
         };
         assert_eq!(shown(&marked, &folds), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn a_kind_has_its_own_fields_in_their_order() {
+        let spec = Spec::compile(&json!({"type": "object", "x-order": ["when", "do"],
+            "properties": {"when": {"x-kinds": "rule.condition"},
+                "do": {"type": "array", "items": {"x-kinds": "rule.action"}}}}));
+        let none = HashSet::new();
+        let add = json!({"kind": "add", "variable": "n", "value": {"kind": "variable", "id": "m"}});
+        let mut deep = json!({"kind": "always"});
+        for _ in 0..12 {
+            deep = json!({"kind": "not", "condition": deep});
+        }
+        let emit = json!({"kind": "emit", "event": "e", "fields": {}});
+        let call = json!({"kind": "call", "capability": "c", "action": "a", "args": {}});
+        let value = json!({"do": [add, {"kind": "odd", "x": 1}, emit, call], "when": deep});
+        let all = form(&spec, &value, "", &none);
+        let lines = shown(&all, &Folds::default());
+        let mut want: Vec<String> = vec!["when".into()];
+        want.extend((1..=DEEPEST).map(|depth| format!("{}condition", " ".repeat(depth))));
+        // One of no known kind has no fields.
+        let rest = [
+            "-do",
+            " 0",
+            "  variable",
+            "  value",
+            "   id",
+            " 1",
+            " 2",
+            "  event",
+            // Its entries are added by name; an object that says nothing of them is JSON.
+            "  -fields",
+            " 3",
+            "  capability",
+            "  action",
+            "  args",
+        ];
+        want.extend(rest.map(String::from));
+        assert_eq!(lines, want);
+        let last = &all.lines(&Folds::default())[DEEPEST];
+        assert_eq!(last.what, What::Field(Kind::Object), "deeper is JSON");
+        // What a field is depends on the kinds on the way to it.
+        let kind = |at: &str| spec.find(at, &value).map(|spec| spec.kind.clone());
+        assert!(matches!(kind("/do/0/value/id"), Some(Kind::Key { .. })));
+        assert!(matches!(kind("/when/condition"), Some(Kind::Tagged(_))));
+        assert_eq!(kind("/do/1/x"), None);
+        assert_eq!(kind("/do/0/value/nothing"), None);
     }
 
     #[test]

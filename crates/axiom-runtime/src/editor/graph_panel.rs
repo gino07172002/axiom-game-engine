@@ -547,6 +547,8 @@ impl Editor {
                 }
                 name => {
                     if let Some((_, _, view)) = VIEWS.iter().find(|(c, ..)| c.id == name) {
+                        // What is edited in the one before is out of sight now.
+                        self.graph_flush();
                         self.graph.view = *view;
                         self.graph.naming = false;
                         match view {
@@ -768,8 +770,7 @@ impl Editor {
             Some(Menu::Rename(s)) => {
                 self.graph_select(Some(Sel::State(s.clone())));
                 self.graph.name = s;
-                let field = egui::Id::new("graph_rename");
-                ui.ctx().memory_mut(|m| m.request_focus(field));
+                self.graph.rename = true;
             }
             Some(Menu::Delete(sel)) => actions.extend(self.graph_delete(sel)),
             Some(Menu::Raise(i)) if i > 0 => {

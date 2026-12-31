@@ -2660,7 +2660,7 @@ fn blend2d_states_match_animctl() {
     // "+ Point" fills the compass directions in order, then the center.
     let mut points = vec![];
     for clip in ["walk", "run", "walk", "run", "idle"] {
-        let at = super::graph::next_direction(&points);
+        let at = super::form_kinds::next_direction(&points);
         points.push(serde_json::json!({"at": at, "clip": clip}));
     }
     assert_eq!(points[1]["at"], serde_json::json!([1.0, 0.0]));

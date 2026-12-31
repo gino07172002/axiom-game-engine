@@ -117,9 +117,32 @@ impl Harness {
     }
     /// Clicks `label` in the menu a panel asked for.
     fn pick(&mut self, label: &str) -> Vec<Action> {
-        let mut bars = Driver::new(&self.editor);
+        // As large as the window: a menu near its lower end is moved up.
+        let mut bars = Driver::sized(&self.editor, [2000, 1300], 1.0);
         assert!(bars.open_panel_menu(&mut self.editor), "no menu");
         bars.pick_open(&mut self.editor, label)
+    }
+    /// Picks `label` in the menu the field `at` opens, and lets the edit settle.
+    fn choose(&mut self, at: &str, label: &str) -> Vec<Action> {
+        assert!(self.click(at).is_empty(), "{at}");
+        let mut actions = self.pick(label);
+        for _ in 0..3 {
+            actions.extend(self.frame(vec![]));
+        }
+        actions
+    }
+    /// Types `text` over the value of the field `at`.
+    fn type_into(&mut self, at: &str, text: &str) -> Vec<Action> {
+        let mut actions = self.click(at);
+        actions.extend(self.frame(vec![Event::Text(text.into())]));
+        actions
+    }
+    fn enter(&mut self) -> Vec<Action> {
+        let mut actions = self.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+        for _ in 0..3 {
+            actions.extend(self.frame(vec![]));
+        }
+        actions
     }
     fn lumi_open(world: World) -> Self {
         let mut h = Self::new(world);
@@ -229,14 +252,13 @@ fn graph_edits_through_egui_match_the_fsm_acl_verbs() {
     assert_eq!(h.editor.graph.selected, Some(Sel::Transition(6)));
     // Condition kind via the typed form: in_state_ticks -> near (template values).
     h.frame(vec![]);
-    h.click("graph:kind:when");
-    let actions = h.click("graph:kind:when:near");
+    let actions = h.choose("form:/when", "near");
     h.commit(
         actions,
         r#"fsm lumi transition set 6 {"from":"stroll","to":"state","when":{"kind":"near","tag":"player","within":2.0}}"#,
     );
     // Drag the `within` field: one revision on release.
-    let field = h.rect("form:/within").center();
+    let field = h.rect("form:/when/within").center();
     let released = h.drag(field, field + vec2(30.0, 0.0), 6);
     let within = {
         let mut store = Store::memory_with(
@@ -270,10 +292,10 @@ fn graph_edits_through_egui_match_the_fsm_acl_verbs() {
     );
     // Rename the state from the side panel (initial, transitions and position follow).
     h.click("graph:node:state");
-    h.click("graph:name");
+    h.click("element:name");
     h.frame(vec![key(Key::A, Modifiers::COMMAND)]);
     h.frame(vec![Event::Text("rest".into())]);
-    let actions = h.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+    let actions = h.enter();
     h.commit(actions, "fsm lumi state rename state rest");
     assert_eq!(h.lumi()["transitions"][6]["to"], "rest");
     // Right-click a node: Set as initial state.
@@ -327,8 +349,7 @@ fn state_action_form_and_double_click_add_match_acl() {
     assert_eq!(edits.len(), 2);
     // Its action kind: stop -> wander (template), via the typed form.
     h.click("graph:node:state");
-    h.click("graph:kind:action");
-    let actions = h.click("graph:kind:action:wander");
+    let actions = h.choose("form:/action", "wander");
     h.commit(
         actions,
         r#"fsm lumi state set state {"action":{"kind":"wander","radius":3.0,"speed":1.0}}"#,
@@ -421,19 +442,17 @@ fn rule_table_edits_match_array_and_set_acl() {
     );
     assert_eq!(h.editor.graph.rule_index, Some(8));
     // Event dropdown.
-    h.click("graph:rule:event");
-    let actions = h.click("graph:rule:event:eat");
+    h.frame(vec![]);
+    let actions = h.choose("form:/event", "eat");
     h.commit(actions, r#"set rules[id=rule] event "eat""#);
     // + Action ▸ add (variable defaults to the first declared one).
-    h.click("graph:rule:add_action");
-    let actions = h.click("graph:rule:action:add");
+    let actions = h.choose("form:add:/actions", "add");
     h.commit(
         actions,
         r#"set rules[id=rule] actions [{"kind":"add","variable":"affection","value":{"kind":"literal","value":1}}]"#,
     );
     // Condition kind: always -> not (nested condition edited by its own dropdown).
-    h.click("graph:kind:rule/when");
-    let actions = h.click("graph:kind:rule/when:not");
+    let actions = h.choose("form:/when", "not");
     h.commit(
         actions,
         r#"set rules[id=rule] when {"kind":"not","condition":{"kind":"always"}}"#,
@@ -443,6 +462,315 @@ fn rule_table_edits_match_array_and_set_acl() {
     h.commit(actions, "reorder resources[id=behavior.program] rules 8 7");
     let actions = h.click("graph:rule:remove:7");
     h.commit(actions, "remove resources[id=behavior.program] rules 7");
+}
+
+#[test]
+fn a_rule_is_made_of_kinds_in_kinds() {
+    let mut h = Harness::new(town());
+    h.editor.remote_open("rules:").unwrap();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let actions = h.click("graph:rule:add");
+    let rule = r#"{"id":"rule","event":"dance_together","actions":[]}"#;
+    h.commit(
+        actions,
+        &format!("append resources[id=behavior.program] rules {rule}"),
+    );
+    h.frame(vec![]);
+    // Three actions, picked by kind; the menu of an item copies, moves and removes it.
+    let add = |variable: &str| json!({"kind":"add","variable":variable,"value":{"kind":"literal","value":1}});
+    let set = |h: &mut Harness, actions: Vec<Action>, all: serde_json::Value| {
+        h.commit(actions, &format!("set rules[id=rule] actions {all}"));
+        h.frame(vec![]);
+    };
+    let actions = h.choose("form:add:/actions", "add");
+    set(&mut h, actions, json!([add("affection")]));
+    let actions = h.choose("form:more:/actions/0", "Insert a Copy Before");
+    set(&mut h, actions, json!([add("affection"), add("affection")]));
+    // A number in an operand in an item.
+    let mut actions = h.type_into("form:/actions/1/value/value", "5");
+    actions.extend(h.enter());
+    let mut five = add("affection");
+    five["value"]["value"] = json!(5);
+    set(&mut h, actions, json!([add("affection"), five]));
+    let actions = h.choose("form:more:/actions/1", "Move Up");
+    set(&mut h, actions, json!([five, add("affection")]));
+    let actions = h.choose("form:more:/actions/1", "Remove");
+    set(&mut h, actions, json!([five]));
+    // The operand of another kind takes the place of the one before.
+    h.click("form:/actions/0/value");
+    let mut actions = h.pick("event");
+    actions.extend(h.frame(vec![]));
+    five["value"] = json!({"kind":"event","field":""});
+    assert!(h.editor.rects.contains_key("form:/actions/0/value/field"));
+    assert!(!h.editor.rects.contains_key("form:/actions/0/value/value"));
+    actions.extend(h.frame(vec![]));
+    // The world refuses a field no event has: the write is checked here only.
+    let Some(Action::Write { request, .. }) = actions.first() else {
+        panic!("not written");
+    };
+    let Request::Apply { edits, .. } = request else {
+        panic!("not applied");
+    };
+    assert_eq!(json!(edits)[0]["value"], json!([five]));
+}
+
+#[test]
+fn conditions_hold_conditions() {
+    let mut h = Harness::new(town());
+    let id = h.editor.world.resources["behavior.program"]["rules"][0]["id"].clone();
+    let id = id.as_str().unwrap().to_owned();
+    h.editor.remote_open(&format!("rules:{id}")).unwrap();
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    let set = |h: &mut Harness, actions: Vec<Action>, when: serde_json::Value| {
+        h.commit(actions, &format!("set rules[id={id}] when {when}"));
+        h.frame(vec![]);
+    };
+    let actions = h.choose("form:/when", "all");
+    set(&mut h, actions, json!({"kind":"all","conditions":[]}));
+    let actions = h.choose("form:/when", "not");
+    set(
+        &mut h,
+        actions,
+        json!({"kind":"not","condition":{"kind":"always"}}),
+    );
+    let actions = h.choose("form:/when/condition", "all");
+    set(
+        &mut h,
+        actions,
+        json!({"kind":"not","condition":{"kind":"all","conditions":[]}}),
+    );
+    // The group of what an `all` has is closed below the top.
+    h.click("form:/when/condition/conditions");
+    let actions = h.choose("form:add:/when/condition/conditions", "always");
+    set(
+        &mut h,
+        actions,
+        json!({"kind":"not","condition":{"kind":"all","conditions":[{"kind":"always"}]}}),
+    );
+    // Picking the kind it has changes nothing.
+    assert!(h.choose("form:/when", "not").is_empty());
+}
+
+#[test]
+fn a_state_writes_only_the_fields_that_say_something() {
+    let mut world = town();
+    let machines = world.resources.get_mut("fsm.machines").unwrap();
+    let state = machines["machines"]["lumi"]["states"]["idle"].as_object_mut();
+    state.unwrap().remove("clip");
+    let mut h = Harness::lumi_open(world);
+    let idle = |h: &Harness| h.lumi()["states"]["idle"].clone();
+    let base = idle(&h);
+    assert!(
+        base.get("clip").is_none() && base.get("clip_loop").is_none(),
+        "{base}"
+    );
+    h.click("graph:node:idle");
+    assert!(!h.editor.rects.contains_key("form:/clip_loop"));
+    let state = |h: &mut Harness, actions: Vec<Action>, state: &serde_json::Value| {
+        h.commit(actions, &format!("fsm lumi state set idle {state}"));
+        h.frame(vec![]);
+    };
+    let mut want = base.clone();
+    let mut actions = h.type_into("form:/clip", " wave ");
+    actions.extend(h.enter());
+    want["clip"] = json!("wave");
+    state(&mut h, actions, &want);
+    let actions = h.click("form:/clip_loop");
+    want["clip_loop"] = json!(false);
+    state(&mut h, actions, &want);
+    let actions = h.click("form:/clip_loop");
+    want.as_object_mut().unwrap().remove("clip_loop");
+    state(&mut h, actions, &want);
+    let actions = h.click("form:/clip_loop");
+    want["clip_loop"] = json!(false);
+    state(&mut h, actions, &want);
+    // Without the clip there is nothing to say about it.
+    h.click("form:/clip");
+    let mut actions = h.frame(vec![key(Key::Delete, Modifiers::NONE)]);
+    actions.extend(h.enter());
+    state(&mut h, actions, &base);
+    assert!(!h.editor.rects.contains_key("form:/clip_loop"));
+    let actions = h.choose("form:/emit", "left_lumi");
+    want = base.clone();
+    want["emit"] = json!("left_lumi");
+    state(&mut h, actions, &want);
+    let actions = h.choose("form:/emit", "(none)");
+    state(&mut h, actions, &base);
+}
+
+#[test]
+fn what_is_typed_in_a_state_is_written_when_something_else_is_selected() {
+    let writes = |actions: &[Action]| -> Vec<serde_json::Value> {
+        let write = |a: &Action| match a {
+            Action::Write { request, .. } => Some(json!(request)["edits"].clone()),
+            _ => None,
+        };
+        actions.iter().filter_map(write).collect()
+    };
+    for to in [
+        "graph:node:stroll",
+        "graph:graph.add_state",
+        "graph:view:Rules",
+    ] {
+        let mut h = Harness::lumi_open(town());
+        h.click("graph:node:idle");
+        let typed = h.type_into("form:/clip", "wave");
+        assert!(typed.is_empty(), "still typing");
+        // It is the person's: no agent's command writes it.
+        assert!(h.editor.graph_unsaved().is_some());
+        assert!(h.editor.remote_command("graph.add_state", None).is_err());
+        let mut actions = h.click(to);
+        for _ in 0..3 {
+            actions.extend(h.frame(vec![]));
+        }
+        let written = writes(&actions);
+        // The press writes it, the release adds the state: on top of it.
+        let count = if to.ends_with("add_state") { 2 } else { 1 };
+        assert_eq!(written.len(), count, "{to}: {written:?}");
+        let has = |write: &serde_json::Value| write.to_string().contains(r#""clip":"wave""#);
+        assert!(written.iter().all(has), "{to}: {written:?}");
+    }
+    // Nor is it lost when a command, not a click, goes elsewhere.
+    let mut h = Harness::lumi_open(town());
+    h.click("graph:node:idle");
+    h.type_into("form:/clip", "wave");
+    let mut actions = (h.editor.run_command_with("graph.open", Some("stroller"))).unwrap();
+    for _ in 0..3 {
+        actions.extend(h.frame(vec![]));
+    }
+    let written = writes(&actions);
+    assert_eq!(written.len(), 1, "{written:?}");
+    assert!(written[0].to_string().contains(r#""clip":"wave""#));
+}
+
+#[test]
+fn what_is_typed_in_a_rule_is_written_when_another_is_selected() {
+    let mut world = town();
+    let rules = &mut world.resources.get_mut("behavior.program").unwrap()["rules"];
+    let action = json!({"kind":"add","variable":"affection","value":{"kind":"literal","value":1}});
+    rules[0]["actions"] = json!([action]);
+    let id = rules[0]["id"].as_str().unwrap().to_owned();
+    let mut h = Harness::new(world);
+    h.editor.remote_open(&format!("rules:{id}")).unwrap();
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert!(h.type_into("form:/actions/0/value/value", "7").is_empty());
+    assert!(h.editor.graph_unsaved().is_some());
+    let mut actions = h.click("graph:rule:1");
+    actions.extend(h.frame(vec![]));
+    let mut action = action;
+    action["value"]["value"] = json!(7);
+    h.commit(actions, &format!("set rules[id={id}] actions [{action}]"));
+    assert_eq!(h.editor.graph.rule_index, Some(1));
+    // One rule alone can be removed, and not moved.
+    h.frame(vec![]);
+    let len = h.editor.world.resources["behavior.program"]["rules"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert!(h.click("graph:rule:up:0").is_empty());
+    assert!(h.click(&format!("graph:rule:down:{}", len - 1)).is_empty());
+    let actions = h.click("graph:rule:down:0");
+    h.commit(actions, "reorder resources[id=behavior.program] rules 0 1");
+    assert_eq!(h.editor.graph.rule_index, Some(1));
+}
+
+#[test]
+fn a_transition_moves_and_its_ends_are_picked() {
+    let mut h = Harness::lumi_open(town());
+    h.click("graph:edge:1");
+    assert_eq!(h.editor.graph.selected, Some(Sel::Transition(1)));
+    let actions = h.click("element:up");
+    h.commit(actions, "fsm lumi transition move 1 0");
+    assert_eq!(h.editor.graph.selected, Some(Sel::Transition(0)));
+    h.frame(vec![]);
+    assert!(h.click("element:up").is_empty(), "it is the first");
+    let mut want = h.lumi()["transitions"][0].clone();
+    let actions = h.choose("form:/from", "Any state");
+    want["from"] = json!("*");
+    h.commit(actions, &format!("fsm lumi transition set 0 {want}"));
+    h.frame(vec![]);
+    assert!(h
+        .editor
+        .panels
+        .says("element", "TRANSITION  #0  (priority 1)"));
+    // Nothing can be edited while playing.
+    h.editor.previewing = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.click("form:/from");
+    assert!(h.editor.panel_menu.is_none());
+    for id in ["down", "delete"] {
+        assert!(h.click(&format!("element:{id}")).is_empty());
+    }
+    h.editor.previewing = false;
+    h.frame(vec![]);
+    let actions = h.click("element:delete");
+    h.commit(actions, "fsm lumi transition remove 0");
+    // A state that is new since it was selected is one to go to.
+    let actions = h.editor.run_command_with("graph.add_state", None).unwrap();
+    h.commit(actions, "fsm lumi state add state");
+    h.editor.graph_select(Some(Sel::Transition(0)));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let external = acl(&h.store.current().unwrap().1, "fsm lumi state add later");
+    h.editor.update(h.editor.rev + 1, external, false);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.click("form:/to");
+    let menu = h.editor.panel_menu.take().expect("a menu");
+    let states = h.lumi()["states"].as_object().unwrap().len();
+    assert_eq!((menu.items)(&h.editor).len(), states + 1);
+}
+
+#[test]
+fn a_problem_of_the_machine_selects_what_it_is_about() {
+    let mut world = town();
+    let machine = &mut world.resources.get_mut("fsm.machines").unwrap()["machines"]["lumi"];
+    machine["states"]["lonely"] = json!({"action":{"kind":"stop"}});
+    let mut h = Harness::lumi_open(world);
+    let row = h.editor.panels.rect_of("graph_checks", "rows");
+    h.click_at(row.min + vec2(40.0, 10.0), PointerButton::Primary);
+    assert_eq!(h.editor.graph.selected, Some(Sel::State("lonely".into())));
+}
+
+/// Writes `graph_*.png` to `AXIOM_PANEL_PNG`.
+#[test]
+fn the_forms_of_a_graph_are_drawn() {
+    use super::panel::testing::picture;
+    let mut h = Harness::lumi_open(town());
+    let shoot = |h: &mut Harness, name: &str, size: [u32; 2]| {
+        let picture = picture(&mut h.editor, &h.runtime, name, size);
+        assert!(!h.editor.error, "{name}: {}", h.editor.status);
+        if let Some(pixels) = picture {
+            assert!(pixels.chunks(4).any(|p| p[..3] != pixels[..3]), "{name}");
+        }
+        // Another window: the places are those of this one again.
+        h.frame(vec![]);
+        h.frame(vec![]);
+    };
+    shoot(&mut h, "graph_checks", [1280, 768]);
+    h.click("graph:node:greet");
+    assert!(h.editor.graph.selected.is_some());
+    shoot(&mut h, "graph_state", [1280, 768]);
+    h.click("graph:edge:1");
+    assert_eq!(h.editor.graph.selected, Some(Sel::Transition(1)));
+    shoot(&mut h, "graph_transition", [1280, 768]);
+    let rules = h.editor.world.resources["behavior.program"]["rules"].clone();
+    let rules = rules.as_array().unwrap();
+    let most = |rule: &&serde_json::Value| rule.to_string().len();
+    let long = rules.iter().max_by_key(most).unwrap()["id"]
+        .as_str()
+        .unwrap();
+    h.editor.remote_open(&format!("rules:{long}")).unwrap();
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    shoot(&mut h, "graph_rules", [1280, 768]);
 }
 
 #[test]
@@ -726,6 +1054,298 @@ fn animator_graph_edits_through_egui_match_animctl_and_play_highlights_live_stat
     let _ = h.ctx.run(egui::RawInput::default(), |ctx| {
         editor.play_graph_overlay(ctx, runtime)
     });
+}
+
+fn locomotion() -> Harness {
+    let mut h = Harness::new(animator_lab());
+    let opened = h
+        .editor
+        .run_command_with("graph.open_controller", Some("locomotion"));
+    opened.unwrap();
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    h
+}
+
+#[test]
+fn the_parameters_and_layers_of_a_controller_are_a_form() {
+    let mut h = locomotion();
+    let write = |h: &mut Harness, actions: Vec<Action>, script: &str| {
+        h.commit(actions, &format!("animctl locomotion {script}"));
+        h.frame(vec![]);
+    };
+    // Added by name, then of another kind; what it is without a default is not written.
+    let mut actions = h.type_into("controller:add:/parameters", " crouch ");
+    assert!(h.editor.graph_unsaved().is_some());
+    actions.extend(h.enter());
+    write(&mut h, actions, r#"param set crouch {"kind":"float"}"#);
+    let mut actions = h.type_into("controller:/parameters/crouch/default", "0.5");
+    actions.extend(h.enter());
+    write(
+        &mut h,
+        actions,
+        r#"param set crouch {"kind":"float","default":0.5}"#,
+    );
+    let actions = h.choose("controller:/parameters/crouch/source", "Planar speed");
+    let both = r#"param set crouch {"kind":"float","default":0.5,"source":"speed"}"#;
+    write(&mut h, actions, both);
+    let actions = h.choose("controller:/parameters/crouch", "bool");
+    write(&mut h, actions, r#"param set crouch {"kind":"bool"}"#);
+    let mut actions = h.click("controller:/parameters/crouch/default");
+    actions.extend(h.frame(vec![]));
+    let on = r#"param set crouch {"kind":"bool","default":true}"#;
+    write(&mut h, actions, on);
+    let mut actions = h.click("controller:/parameters/crouch/default");
+    actions.extend(h.frame(vec![]));
+    write(&mut h, actions, r#"param set crouch {"kind":"bool"}"#);
+    // A name it has already, and none: nothing.
+    for name in ["speed", " "] {
+        let mut actions = h.type_into("controller:add:/parameters", name);
+        actions.extend(h.enter());
+        assert!(actions.is_empty(), "{name}: {}", actions.len());
+        assert!(!h.editor.error, "{name}: {}", h.editor.status);
+    }
+    // One a condition is about stays.
+    let actions = h.choose("controller:more:/parameters/speed", "Remove");
+    assert!(actions.is_empty(), "{}", actions.len());
+    assert!(h.editor.status.contains("used by"), "{}", h.editor.status);
+    let actions = h.choose("controller:more:/parameters/crouch", "Remove");
+    write(&mut h, actions, "param remove crouch");
+
+    // What is folded away stays so when something is selected.
+    // Layers: each with a name of its own, in an order.
+    h.click("controller:/parameters");
+    h.click("graph:node:move");
+    h.click("graph:node:idle");
+    assert!(!h.editor.rects.contains_key("controller:/parameters/speed"));
+    let mut actions = h.click("controller:add:/layers");
+    actions.extend(h.frame(vec![]));
+    write(&mut h, actions, r#"layer set layer {"clip":"bow"}"#);
+    let actions = h.choose("controller:/layers/0/mode", "additive");
+    let additive = r#"layer set layer {"clip":"bow","mode":"additive"}"#;
+    write(&mut h, actions, additive);
+    let mut actions = h.click("controller:add:/layers");
+    actions.extend(h.frame(vec![]));
+    let second = r#"layer set layer_2 {"clip":"bow","mode":"additive"}"#;
+    write(&mut h, actions, second);
+    let actions = h.choose("controller:more:/layers/1", "Move Up");
+    let of = |name: &str| json!({"name":name,"clip":"bow","mode":"additive"});
+    let set = |all: serde_json::Value| {
+        format!("set resources[id=animation.controllers] /controllers/locomotion/layers {all}")
+    };
+    h.commit(actions, &set(json!([of("layer_2"), of("layer")])));
+    h.frame(vec![]);
+    // Another name in the same place.
+    let mut actions = h.type_into("controller:/layers/0/name", "arms");
+    actions.extend(h.enter());
+    h.commit(actions, &set(json!([of("arms"), of("layer")])));
+    h.frame(vec![]);
+    let actions = h.choose("controller:more:/layers/0", "Remove");
+    write(&mut h, actions, "layer remove arms");
+    // The bones of its mask are typed.
+    h.click("controller:/layers/0/mask");
+    h.click("controller:/layers/0/mask/bones");
+    let mut actions = h.type_into("controller:add:/layers/0/mask/bones", "Head");
+    actions.extend(h.enter());
+    let masked = r#"layer set layer {"clip":"bow","mode":"additive","mask":{"bones":["Head"]}}"#;
+    write(&mut h, actions, masked);
+    let actions = h.choose("controller:more:/layers/0", "Remove");
+    write(&mut h, actions, "layer remove layer");
+    assert!(h.editor.graph_unsaved().is_none());
+}
+
+#[test]
+fn a_motion_is_a_clip_or_a_tree_of_them() {
+    let mut h = locomotion();
+    h.click("graph:node:idle");
+    let write = |h: &mut Harness, actions: Vec<Action>, state: serde_json::Value| {
+        h.commit(
+            actions,
+            &format!("animctl locomotion state set idle {state}"),
+        );
+        h.frame(vec![]);
+    };
+    let clip = json!({"kind":"clip","clip":"idle"});
+    let mut twice = clip.clone();
+    twice["speed"] = json!(2.0);
+    for (typed, motion) in [("2", &twice), ("1", &clip)] {
+        let mut actions = h.type_into("form:/motion/speed", typed);
+        actions.extend(h.enter());
+        write(&mut h, actions, json!({ "motion": motion }));
+    }
+    let actions = h.choose("form:/motion", "1D blend tree");
+    let mut tree = json!({"kind":"blend1d","parameter":"speed","points":[{"at":0.0,"clip":"bow"}]});
+    write(&mut h, actions, json!({ "motion": tree }));
+    // It goes by a number: not by the trigger.
+    h.click("form:/motion/parameter");
+    let menu = h.editor.panel_menu.take().expect("a menu");
+    assert_eq!((menu.items)(&h.editor).len(), 1);
+    // The last point stays; new ones come after it.
+    h.click("form:more:/motion/points/0");
+    let menu = h.editor.panel_menu.take().expect("a menu");
+    let off = (menu.items)(&h.editor);
+    let off: Vec<_> = off.iter().map(|item| item.disabled).collect();
+    assert_eq!(off, [true, true, false, true]);
+    let mut actions = h.click("form:add:/motion/points");
+    actions.extend(h.frame(vec![]));
+    tree["points"] = json!([{"at":0.0,"clip":"bow"},{"at":1.0,"clip":"bow"}]);
+    write(&mut h, actions, json!({ "motion": tree }));
+    let actions = h.choose("form:more:/motion/points/1", "Insert a Copy Before");
+    tree["points"] =
+        json!([{"at":0.0,"clip":"bow"},{"at":0.5,"clip":"bow"},{"at":1.0,"clip":"bow"}]);
+    write(&mut h, actions, json!({ "motion": tree }));
+    let actions = h.choose("form:/motion/points/2/clip", "run");
+    tree["points"][2]["clip"] = json!("run");
+    write(&mut h, actions, json!({ "motion": tree }));
+    // How fast it is played by a parameter, and not.
+    let actions = h.choose("form:/speed_parameter", "speed");
+    write(
+        &mut h,
+        actions,
+        json!({"motion": tree, "speed_parameter": "speed"}),
+    );
+    let actions = h.choose("form:/speed_parameter", "(none)");
+    write(&mut h, actions, json!({ "motion": tree }));
+    let actions = h.choose("form:/motion", "Rest pose");
+    write(&mut h, actions, json!({}));
+    // A 2D tree is about two parameters.
+    let mut actions = h.type_into("controller:add:/parameters", "turn");
+    actions.extend(h.enter());
+    h.commit(
+        actions,
+        r#"animctl locomotion param set turn {"kind":"float"}"#,
+    );
+    h.frame(vec![]);
+    let actions = h.choose("form:/motion", "2D blend tree");
+    let mut tree = json!({"kind":"blend2d","parameters":["speed","turn"],
+        "points":[{"at":[0.0,0.0],"clip":"bow"}]});
+    write(&mut h, actions, json!({ "motion": tree }));
+    assert!(!h.editor.rects.contains_key("form:add:/motion/parameters"));
+    let mut actions = h.click("form:add:/motion/points");
+    actions.extend(h.frame(vec![]));
+    tree["points"] = json!([{"at":[0.0,0.0],"clip":"bow"},{"at":[0.0,1.0],"clip":"bow"}]);
+    write(&mut h, actions, json!({ "motion": tree }));
+}
+
+#[test]
+fn a_condition_asks_what_its_parameter_can_say() {
+    let mut h = locomotion();
+    h.click("graph:edge:0");
+    assert_eq!(h.editor.graph.selected, Some(Sel::Transition(0)));
+    let mut t = json!({"from":"idle","to":"move","duration":0.25,
+        "conditions":[{"param":"speed","op":"gt","value":0.2}]});
+    let write = |h: &mut Harness, actions: Vec<Action>, t: &serde_json::Value| {
+        h.commit(actions, &format!("animctl locomotion transition set 0 {t}"));
+        h.frame(vec![]);
+    };
+    // With an exit time and without one.
+    let mut actions = h.type_into("form:/exit_time", "0.5");
+    actions.extend(h.enter());
+    t["exit_time"] = json!(0.5);
+    write(&mut h, actions, &t);
+    h.click("form:/exit_time");
+    let mut actions = h.frame(vec![key(Key::Backspace, Modifiers::NONE)]);
+    actions.extend(h.enter());
+    t.as_object_mut().unwrap().remove("exit_time");
+    write(&mut h, actions, &t);
+    // While a write is on its way, what is picked is seen at once, and written after it.
+    h.editor.saving = 1;
+    assert!(h.choose("form:/conditions/0/param", "wave").is_empty());
+    assert!(!h.editor.rects.contains_key("form:/conditions/0/value"));
+    assert!(h.choose("form:/conditions/0/param", "speed").is_empty());
+    h.editor.saving = 0;
+    let mut actions = h.frame(vec![]);
+    actions.extend(h.frame(vec![]));
+    t["conditions"] = json!([{"param":"speed","op":"gt"}]);
+    write(&mut h, actions, &t);
+    // Of a parameter of another kind: another question, without a number.
+    let actions = h.choose("form:/conditions/0/param", "wave");
+    t["conditions"] = json!([{"param":"wave","op":"trigger"}]);
+    write(&mut h, actions, &t);
+    assert!(!h.editor.rects.contains_key("form:/conditions/0/value"));
+    let actions = h.choose("form:/conditions/0/param", "speed");
+    t["conditions"] = json!([{"param":"speed","op":"gt"}]);
+    write(&mut h, actions, &t);
+    let actions = h.choose("form:/conditions/0/op", "<");
+    t["conditions"][0]["op"] = json!("lt");
+    write(&mut h, actions, &t);
+    let mut actions = h.type_into("form:/conditions/0/value", "3");
+    actions.extend(h.enter());
+    t["conditions"][0]["value"] = json!(3.0);
+    write(&mut h, actions, &t);
+    let actions = h.choose("form:more:/conditions/0", "Remove");
+    t.as_object_mut().unwrap().remove("conditions");
+    // A transition with nothing to wait for would be refused; it is written as asked.
+    let written = json!(actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Write { request, .. } => Some(request),
+            _ => None,
+        })
+        .expect("written"));
+    let of = &written["edits"][0]["value"]["controllers"]["locomotion"]["transitions"][0];
+    assert_eq!(*of, t);
+}
+
+#[test]
+fn in_play_the_parameters_are_those_of_the_entity() {
+    let mut h = locomotion();
+    h.runtime.step(&Default::default());
+    h.editor.previewing = true;
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert!(!h.editor.rects.contains_key("controller:/parameters/speed"));
+    let param = |actions: &[Action]| {
+        let args = |a: &Action| match a {
+            Action::PlayClip { action, args, .. } if action == "param" => Some(args.clone()),
+            _ => None,
+        };
+        actions.iter().filter_map(args).collect::<Vec<_>>()
+    };
+    let actions = h.click("controller:/wave");
+    assert_eq!(
+        param(&actions),
+        [json!({"entity":"walker","name":"wave","value":true})]
+    );
+    assert_eq!(actions.len(), 1);
+    let mut actions = h.type_into("controller:/speed", "1.5");
+    actions.extend(h.enter());
+    assert_eq!(
+        param(&actions),
+        [json!({"entity":"walker","name":"speed","value":1.5})]
+    );
+    // What is selected is shown, not edited.
+    h.click("graph:node:idle");
+    assert!(h.click("form:/motion/looping").is_empty());
+    h.click("graph:edge:0");
+    assert!(h.click("form:add:/conditions").is_empty());
+    assert!(h.frame(vec![]).is_empty() && h.editor.graph_unsaved().is_none());
+    h.editor.previewing = false;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.editor.rects.contains_key("controller:/parameters/speed"));
+    assert!(h.editor.graph_unsaved().is_none());
+}
+
+#[test]
+fn the_forms_of_the_animator_are_drawn() {
+    use super::panel::testing::picture;
+    let mut h = locomotion();
+    let shoot = |h: &mut Harness, name: &str| {
+        picture(&mut h.editor, &h.runtime, name, [1280, 1024]);
+        assert!(!h.editor.error, "{name}: {}", h.editor.status);
+        h.frame(vec![]);
+        h.frame(vec![]);
+    };
+    h.click("graph:node:move");
+    shoot(&mut h, "animator_state");
+    h.click("graph:edge:0");
+    shoot(&mut h, "animator_transition");
+    h.runtime.step(&Default::default());
+    h.editor.previewing = true;
+    shoot(&mut h, "animator_play");
 }
 
 /// R8 F3: an agent opening another graph (`editor_view {command:"graph.open"}` or

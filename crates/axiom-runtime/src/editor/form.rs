@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use super::form_kinds::{Next, Tag};
 use super::theme::{ACCENT, ERROR, MUTED, WARNING};
 /// "—": the selected objects have different values here.
 pub(super) const MIXED: &str = "—";
@@ -49,8 +50,12 @@ pub(super) enum Kind {
         resource: String,
         pointer: String,
     },
+    /// One of the names the panel lists under this one.
+    Named(String),
     Object,
     Array,
+    /// An object that is of one of several kinds, each with fields of its own.
+    Tagged(Tag),
 }
 
 /// Compiled typed schema of one value (cached per type; never rebuilt per frame).
@@ -67,6 +72,27 @@ pub(super) struct Spec {
     pub any: Option<Box<Spec>>,
     pub items: Option<Box<Spec>>,
     pub max_items: Option<usize>,
+    /// The fields that come first, in this order; the others are in the value's own.
+    pub order: Vec<String>,
+    /// What the options of an [`Kind::Enum`] are called, where that is not their name.
+    pub titles: BTreeMap<String, String>,
+    /// Fields the form does not show.
+    pub hidden: Vec<String>,
+    /// What a field that is not there stands for, and whether that is written all the same when
+    /// it was something else (`form_absent.rs`).
+    pub absent: Vec<(String, Value, bool)>,
+    /// Entries of the map can be added by name, and removed. Of an array: what is added to it is
+    /// typed.
+    pub keyed: bool,
+    /// A field and the one it is about: without that it is neither shown nor written.
+    pub needs: Vec<(String, String)>,
+    /// Null, where there is none, is a number too.
+    pub optional: bool,
+    /// Starts open.
+    pub open: bool,
+    pub min_items: usize,
+    /// What a new item is, if not a copy.
+    pub next: Option<Next>,
     /// The type has a valid default value (component Reset is offered).
     pub resettable: bool,
     /// The component's default value (`ops::default_value`): top-level fields still equal
@@ -87,6 +113,16 @@ impl Spec {
             any: None,
             items: None,
             max_items: None,
+            order: vec![],
+            titles: BTreeMap::new(),
+            hidden: vec![],
+            absent: vec![],
+            keyed: false,
+            needs: vec![],
+            optional: false,
+            open: false,
+            min_items: 0,
+            next: None,
             resettable: false,
             value_default: None,
         }
@@ -111,6 +147,34 @@ impl Spec {
                 .map(|(k, v)| (k.clone(), Spec::compile(v)))
                 .collect();
         }
+        let names = |key: &str| -> Vec<String> {
+            let names = node
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten();
+            names.filter_map(Value::as_str).map(str::to_owned).collect()
+        };
+        (spec.order, spec.hidden) = (names("x-order"), names("x-hidden"));
+        let kept = names("x-keep");
+        if let Some(absent) = node.get("x-absent").and_then(Value::as_object) {
+            let field = |(k, v): (&String, &Value)| (k.clone(), v.clone(), kept.contains(k));
+            spec.absent = absent.iter().map(field).collect();
+        }
+        let flag = |key: &str| node.get(key) == Some(&Value::Bool(true));
+        (spec.keyed, spec.optional, spec.open) =
+            (flag("x-keyed"), flag("x-optional"), flag("x-open"));
+        if let Some(needs) = node.get("x-needs").and_then(Value::as_object) {
+            let field = |(k, v): (&String, &Value)| Some((k.clone(), v.as_str()?.to_owned()));
+            spec.needs = needs.iter().filter_map(field).collect();
+        }
+        let least = node.get("minItems").and_then(Value::as_u64);
+        spec.min_items = least.unwrap_or_default() as usize;
+        spec.next = text("x-next").and_then(Next::named);
+        if let Some(titles) = node.get("x-titles").and_then(Value::as_object) {
+            let title = |(k, v): (&String, &Value)| Some((k.clone(), v.as_str()?.to_owned()));
+            spec.titles = titles.iter().filter_map(title).collect();
+        }
         spec.any = node
             .get("additionalProperties")
             .filter(|v| v.is_object())
@@ -125,11 +189,16 @@ impl Spec {
                 .map(str::to_owned)
                 .collect()
         });
+        if let Some(tag) = text("x-kinds").and_then(Tag::named) {
+            spec.kind = Kind::Tagged(tag);
+            return spec;
+        }
         spec.kind = match (text("x-ref"), text("x-widget"), text("type")) {
             (Some("entity"), _, _) => Kind::Entity {
                 has: text("x-has").map(str::to_owned),
             },
             (Some("event"), _, _) => Kind::Event,
+            (Some(r), _, _) if r.starts_with("list:") => Kind::Named(r[5..].to_owned()),
             (Some(r), _, _) if r.starts_with("key:") => {
                 let rest = &r[4..];
                 let (resource, pointer) = rest.split_once('/').unwrap_or((rest, ""));
@@ -158,6 +227,14 @@ impl Spec {
         self.fields.get(key).or(self.any.as_deref())
     }
 
+    /// Of the item `at`: one can have a schema of its own.
+    pub(super) fn item(&self, at: usize) -> Option<&Spec> {
+        if self.fields.is_empty() {
+            return self.items.as_deref();
+        }
+        self.fields.get(&at.to_string()).or(self.items.as_deref())
+    }
+
     pub(super) fn range(&self) -> (f64, f64) {
         (
             self.min.unwrap_or(f64::NEG_INFINITY),
@@ -177,9 +254,21 @@ impl Spec {
 
     /// The spec of the value at JSON `pointer` under this one (a resource projection).
     pub fn at(&self, pointer: &str) -> Option<&Spec> {
-        let mut spec = self;
+        self.find(pointer, &Value::Null)
+    }
+
+    /// The same in `value`, whose kinds decide what the fields of a [`Kind::Tagged`] are.
+    pub(super) fn find(&self, pointer: &str, value: &Value) -> Option<&Spec> {
+        let (mut spec, mut value) = (self, Some(value));
         for segment in pointer.split('/').skip(1) {
             let key = segment.replace("~1", "/").replace("~0", "~");
+            if let Kind::Tagged(tag) = &spec.kind {
+                spec = &tag.of(value?)?.spec;
+            }
+            value = value.and_then(|value| match value {
+                Value::Array(items) => items.get(key.parse::<usize>().ok()?),
+                _ => value.get(&key),
+            });
             spec = match (spec.child(&key), spec.items.as_deref()) {
                 (Some(child), _) => child,
                 (None, Some(items)) if key.parse::<usize>().is_ok() => items,
@@ -198,16 +287,19 @@ impl Spec {
         let fits = match &self.kind {
             Kind::Bool => v.is_boolean(),
             Kind::Int => v.is_i64() || v.is_u64(),
-            Kind::Number => v.is_number(),
-            Kind::Text | Kind::Enum(_) | Kind::Entity { .. } | Kind::Event | Kind::Key { .. } => {
-                v.is_string()
-            }
+            Kind::Number => v.is_number() || self.optional && v.is_null(),
+            Kind::Text
+            | Kind::Enum(_)
+            | Kind::Entity { .. }
+            | Kind::Event
+            | Kind::Key { .. }
+            | Kind::Named(_) => v.is_string(),
             Kind::Color => is_color(key, v) || numbers(3) || numbers(4),
             Kind::Euler => numbers(4),
             Kind::Vec3 => numbers(3),
             Kind::Rect => numbers(4),
             Kind::Numbers => small_numbers(v),
-            Kind::Object => v.is_object(),
+            Kind::Object | Kind::Tagged(_) => v.is_object(),
             Kind::Array => v.is_array(),
             Kind::Auto => false,
         };
@@ -701,7 +793,10 @@ pub(super) fn small_numbers(v: &Value) -> bool {
 /// (an empty array without an item schema: + Add item is disabled, use JSON).
 pub(super) fn new_item(spec: &Spec, items: &[Value], at: usize) -> Option<Value> {
     if let Some(v) = items.get(at.min(items.len().saturating_sub(1))) {
-        return Some(v.clone());
+        return Some(match spec.next {
+            Some(next) => next.item(items, at),
+            None => v.clone(),
+        });
     }
     let item = spec.items.as_deref()?;
     if let Some(d) = item.default.clone() {
@@ -712,9 +807,13 @@ pub(super) fn new_item(spec: &Spec, items: &[Value], at: usize) -> Option<Value>
         Kind::Int => json!(0),
         Kind::Number => json!(0.0),
         Kind::Vec3 => json!([0.0, 0.0, 0.0]),
-        Kind::Text | Kind::Enum(_) | Kind::Entity { .. } | Kind::Event | Kind::Key { .. } => {
-            json!("")
-        }
+        Kind::Text
+        | Kind::Enum(_)
+        | Kind::Entity { .. }
+        | Kind::Event
+        | Kind::Key { .. }
+        | Kind::Named(_) => json!(""),
+        Kind::Tagged(tag) => tag.first(),
         _ => return None,
     })
 }
@@ -1037,7 +1136,9 @@ fn leaf(
         }
         Kind::Entity { has } => entity(ui, ctx, has.as_deref(), v, pointer, mixed),
         Kind::Event | Kind::Key { .. } => reference(ui, ctx, kind, v, pointer, mixed),
-        Kind::Object | Kind::Array | Kind::Auto => json_leaf(ui, key, v, pointer),
+        Kind::Object | Kind::Array | Kind::Auto | Kind::Named(_) | Kind::Tagged(_) => {
+            json_leaf(ui, key, v, pointer)
+        }
     };
     ctx.rect(rect_key, rect);
     changed

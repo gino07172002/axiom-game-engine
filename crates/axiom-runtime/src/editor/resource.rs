@@ -301,7 +301,7 @@ impl Editor {
         let world = self.world.clone();
         let spec = self.specs.get(&self.registry, &world, &draft.id);
         let editable = draft.rev == self.rev && draft.loaded;
-        let picked = self.take_pick(form_view::MENU);
+        let picked = self.take_pick("resource");
         for (names, field) in [
             (["pointer", "pointer_shown"], &mut draft.field_input),
             (["filter", "filter_shown"], &mut self.field_filter),

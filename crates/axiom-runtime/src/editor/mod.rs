@@ -8,6 +8,8 @@ pub(crate) mod debug;
 mod dialogs;
 mod dock_lists;
 mod form;
+mod form_absent;
+mod form_kinds;
 mod form_lines;
 mod form_view;
 pub(crate) mod game;

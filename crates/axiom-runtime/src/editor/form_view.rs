@@ -5,6 +5,7 @@
 use super::asset_browser::AssetDrag;
 use super::canvas::Key as Hash;
 use super::form::{self, Kind, Spec, MIXED};
+use super::form_kinds::{Tag, Variant};
 use super::form_lines::{dragged, Folds, Form, Line, What};
 use super::icons::Icon;
 use super::panel::{Panel, PanelMenu};
@@ -32,8 +33,6 @@ pub(super) const FORM: &str = "    Overlay #grid fill clip=true visible=@form:
 pub(super) fn form_of_a_height() -> String {
     FORM.replacen("#grid fill", "#grid h=@form_h", 1)
 }
-/// Its menus: what is picked comes to [`Editor::take_pick`].
-pub(super) const MENU: &str = "form";
 
 const HEIGHT: f32 = 25.0;
 const INDENT: f32 = 12.0;
@@ -68,6 +67,16 @@ pub(super) struct About<'a> {
     pub editable: bool,
     /// Whether the items of an array can be added and moved now; `None`: never here.
     pub arrays: Option<bool>,
+    /// The names there are for a [`Kind::Named`].
+    pub lists: &'a [Names],
+}
+
+/// Names the panel knows, for the fields whose schema says `list:ID`.
+pub(super) struct Names {
+    pub id: &'static str,
+    pub all: Vec<String>,
+    /// There can be others it does not know.
+    pub more: bool,
 }
 
 /// A form without a selection: nothing is mixed or overridden.
@@ -89,6 +98,7 @@ pub(super) fn plain<'a>(
         marked: &|_| false,
         editable,
         arrays: None,
+        lists: &[],
     }
 }
 
@@ -348,23 +358,134 @@ impl About<'_> {
         if asset(self.world, kind, now).is_some() {
             tools.extend([Part::Copy, Part::Reveal]);
         }
-        if self.arrays.is_some() && line.item.is_some() {
+        if self.arrays.is_some() && line.listed() {
             tools.push(Part::More);
         }
         Place::of(kind, now, tools, width)
     }
 
+    fn list(&self, kind: &Kind) -> Option<&Names> {
+        match kind {
+            Kind::Named(id) => self.lists.iter().find(|names| names.id == *id),
+            _ => None,
+        }
+    }
+
+    /// What is wrong with a value.
+    fn trouble(&self, kind: &Kind, now: &Value) -> Option<String> {
+        let Some(names) = self.list(kind).filter(|names| !names.more) else {
+            return trouble(self.world, kind, now);
+        };
+        let name = now.as_str()?;
+        let known = names.all.iter().any(|known| known == name);
+        (!known).then(|| match name {
+            "" => "Pick one".to_owned(),
+            _ => format!("There is no '{name}' any more, or not for this. Pick another"),
+        })
+    }
+
+    /// A new value of the kind `name`, about the first of what there is for it: the menus of
+    /// its fields offer the others.
+    fn fresh(&self, kinds: Tag, name: &str) -> Option<Value> {
+        let kind = kinds.all().iter().find(|kind| kind.name == name)?;
+        let mut value = kind.template.clone();
+        self.name_first(&kind.spec, &mut value, 0, true);
+        Some(value)
+    }
+
+    /// Fills in the names `value` leaves blank: of several in an array, one after another.
+    /// `world`: also with those of the world.
+    fn name_first(&self, spec: &Spec, value: &mut Value, at: usize, world: bool) {
+        let first = |names: &[&String]| names.get(at).map(|name| json!(name));
+        match value {
+            Value::String(text) if text.is_empty() => {
+                let name = match self.list(&spec.kind) {
+                    Some(names) => first(&names.all.iter().collect::<Vec<_>>()),
+                    None if !world => None,
+                    None => names(self.world, &spec.kind).and_then(|names| first(&names)),
+                };
+                if let Some(name) = name {
+                    *value = name;
+                }
+            }
+            Value::Object(map) => {
+                for (key, value) in map {
+                    if let Some(spec) = spec.child(key) {
+                        self.name_first(spec, value, 0, world);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for (at, value) in items.iter_mut().enumerate() {
+                    if let Some(spec) = spec.item(at) {
+                        self.name_first(spec, value, at, world);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Something can be added where the line is.
+    fn can_add(&self, line: &Line, value: &Value) -> bool {
+        let keyed = |spec: &Spec| spec.keyed;
+        let asks = self.spec.find(&line.pointer, value).is_some_and(keyed);
+        if asks {
+            !self.full(&line.pointer, value)
+        } else {
+            self.new_item(&line.pointer, value, usize::MAX).is_some()
+        }
+    }
+
+    /// The name that is typed for what is added is `name`: what comes of it.
+    fn add_named(&self, line: &Line, name: &str, value: &mut Value) -> bool {
+        let entry = self.spec.find(&line.pointer, value).and_then(|spec| {
+            let entry = spec.any.as_deref()?;
+            Some(match entry.kind {
+                Kind::Tagged(tag) => self.fresh(tag, tag.all()[0].name)?,
+                _ => entry.default.clone()?,
+            })
+        });
+        let can = !name.is_empty() && self.can_add(line, value);
+        match (value.pointer_mut(&line.pointer).filter(|_| can), entry) {
+            (Some(Value::Array(items)), _) => items.push(json!(name)),
+            (Some(Value::Object(map)), Some(entry)) if !map.contains_key(name) => {
+                map.insert(name.to_owned(), entry);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// The array at `pointer` can have no more items.
-    fn full(&self, pointer: &str, items: &[Value]) -> bool {
-        let most = self.spec.at(pointer).and_then(|spec| spec.max_items);
-        most.is_some_and(|most| items.len() >= most)
+    fn full(&self, pointer: &str, value: &Value) -> bool {
+        let most = self
+            .spec
+            .find(pointer, value)
+            .and_then(|spec| spec.max_items);
+        let items = value.pointer(pointer).and_then(Value::as_array);
+        most.zip(items)
+            .is_some_and(|(most, items)| items.len() >= most)
+    }
+
+    /// The kinds the items of the array at `pointer` are of.
+    fn item_kinds(&self, pointer: &str, value: &Value) -> Option<Tag> {
+        match self.spec.find(pointer, value)?.items.as_ref()?.kind {
+            Kind::Tagged(tag) => Some(tag),
+            _ => None,
+        }
     }
 
     /// What is added to the array at `pointer` before the item `at`.
-    fn new_item(&self, pointer: &str, items: &[Value], at: usize) -> Option<Value> {
+    fn new_item(&self, pointer: &str, value: &Value, at: usize) -> Option<Value> {
         let auto = Spec::auto();
-        let spec = self.spec.at(pointer).unwrap_or(&auto);
-        form::new_item(spec, items, at).filter(|_| !self.full(pointer, items))
+        let spec = self.spec.find(pointer, value).unwrap_or(&auto);
+        let items = value.pointer(pointer)?.as_array()?;
+        let mut item = form::new_item(spec, items, at).filter(|_| !self.full(pointer, value))?;
+        if let Some(spec) = spec.item(0).filter(|_| items.is_empty()) {
+            self.name_first(spec, &mut item, 0, false);
+        }
+        Some(item)
     }
 
     /// What the menu of an item asks for.
@@ -377,23 +498,29 @@ impl About<'_> {
         let edit = match what {
             UP => ArrayEdit::Move(at, at.checked_sub(1)?),
             DOWN if at + 1 < items.len() => ArrayEdit::Move(at, at + 1),
-            INSERT => ArrayEdit::Insert(at, self.new_item(array, items, at)?),
-            REMOVE => ArrayEdit::Remove(at),
+            INSERT => ArrayEdit::Insert(at, self.new_item(array, value, at)?),
+            REMOVE => {
+                let least = self
+                    .spec
+                    .find(array, value)
+                    .map_or(0, |spec| spec.min_items);
+                (items.len() > least).then_some(ArrayEdit::Remove(at))?
+            }
             _ => return None,
         };
         Some((array.to_owned(), edit))
     }
 
-    fn spec_of(&self, line: &Line) -> Spec {
+    fn spec_of(&self, line: &Line, value: &Value) -> Spec {
         self.spec
-            .at(&line.pointer)
+            .find(&line.pointer, value)
             .cloned()
             .unwrap_or_else(Spec::auto)
     }
 
     /// What a number of `kind` keeps to.
-    fn number(&self, line: &Line, kind: &Kind) -> Spec {
-        let mut spec = self.spec_of(line);
+    fn number(&self, line: &Line, kind: &Kind, value: &Value) -> Spec {
+        let mut spec = self.spec_of(line, value);
         match kind {
             Kind::Euler => (spec.min, spec.max) = (Some(-36000.0), Some(36000.0)),
             Kind::Color => {
@@ -425,6 +552,18 @@ impl About<'_> {
 impl FormView {
     fn changed(&mut self) {
         self.stamp = stamp();
+    }
+
+    /// The caller changed the value.
+    pub(super) fn renew(&mut self) {
+        self.changed();
+    }
+
+    /// Writes what is still typed: the value is about to be used without the panel. `true`: it
+    /// changed.
+    pub(super) fn finish(&mut self, about: &About, value: &mut Value) -> bool {
+        let edit = self.edit.take().filter(|_| self.pick.is_none());
+        edit.is_some_and(|edit| self.commit(about, &edit, value))
     }
 
     /// The field typed in, the menu and what else is open belong to another value now.
@@ -489,6 +628,7 @@ impl FormView {
         match kind {
             Kind::Euler => short(self.number(line, kind, part, value)),
             Kind::Object | Kind::Array | Kind::Auto => value.to_string(),
+            _ if numeric(kind) && value.is_null() => String::new(),
             _ if numeric(kind) => {
                 let x = self.number(line, kind, part, value);
                 let small = x as f32;
@@ -504,16 +644,15 @@ impl FormView {
     }
 
     fn open(&mut self, about: &About, line: &Line, part: usize, value: &Value) {
-        let What::Field(kind) = &line.what else {
-            return;
-        };
         let Some(now) = value.pointer(&line.pointer) else {
             return;
         };
-        let text = if about.is_mixed(line, kind, part, value) {
-            String::new()
-        } else {
-            self.text(line, kind, part, now)
+        let text = match &line.what {
+            What::Field(kind) if !about.is_mixed(line, kind, part, value) => {
+                self.text(line, kind, part, now)
+            }
+            What::Field(_) | What::Add => String::new(),
+            _ => return,
         };
         self.edit = Some(Edit {
             line: line.clone(),
@@ -527,14 +666,16 @@ impl FormView {
 
     /// Writes what was typed. `false`: nothing new, or nothing the value can be.
     fn commit(&mut self, about: &About, edit: &Edit, value: &mut Value) -> bool {
-        let What::Field(kind) = &edit.line.what else {
-            return false;
-        };
         self.changed();
         if edit.text == edit.was {
             return false;
         }
-        let spec = about.number(&edit.line, kind);
+        let kind = match &edit.line.what {
+            What::Field(kind) => kind,
+            What::Add => return about.add_named(&edit.line, edit.text.trim(), value),
+            _ => return false,
+        };
+        let spec = about.number(&edit.line, kind, value);
         let Some(now) = value.pointer_mut(&edit.line.pointer) else {
             return false;
         };
@@ -554,6 +695,8 @@ impl FormView {
                 let (lo, hi) = spec.range();
                 if let Some(x) = typed.filter(|_| lo <= hi) {
                     self.set_number(&edit.line, kind, edit.part, now, x.clamp(lo, hi));
+                } else if spec.optional && text.is_empty() {
+                    *now = Value::Null;
                 }
             }
             _ => *now = json!(edit.text),
@@ -621,12 +764,14 @@ impl FormView {
         if let Some(name) = picked {
             match self.menu.take() {
                 Some(line) if name == NEW => self.open(about, &line, 0, value),
+                Some(line) if name == REMOVE && line.entry => {
+                    heard.changed |= about.editable && remove_entry(&line, value);
+                    self.changed();
+                }
                 Some(line) if [UP, DOWN, INSERT, REMOVE].contains(&name.as_str()) => {
                     heard.array = about.array_edit(&line, value, &name);
                 }
-                Some(line) if about.editable => {
-                    heard.changed |= self.set(&line, value, json!(name));
-                }
+                Some(line) if about.editable => self.picked(about, line, value, &name, &mut heard),
                 _ => {}
             }
         }
@@ -650,6 +795,33 @@ impl FormView {
         }
         heard.changed |= self.dropped(ui, panel, about, value);
         heard
+    }
+
+    /// `name` was picked in the menu of `line`.
+    fn picked(
+        &mut self,
+        about: &About,
+        line: Line,
+        value: &mut Value,
+        name: &str,
+        heard: &mut Heard,
+    ) {
+        match &line.what {
+            What::Add => {
+                let can = about.arrays == Some(true) && !about.full(&line.pointer, value);
+                let item = about.item_kinds(&line.pointer, value).filter(|_| can);
+                let item = item.and_then(|kinds| about.fresh(kinds, name));
+                heard.array = item.map(|item| (line.pointer, ArrayEdit::Append(item)));
+            }
+            What::Field(Kind::Tagged(kinds)) => {
+                let now = value.pointer(&line.pointer).and_then(|now| kinds.of(now));
+                let other = now.is_none_or(|now| now.name != name);
+                if let Some(fresh) = about.fresh(*kinds, name).filter(|_| other) {
+                    heard.changed |= self.set(&line, value, fresh);
+                }
+            }
+            _ => heard.changed |= self.set(&line, value, json!(name)),
+        }
     }
 
     fn put_back(&mut self, held: Held, value: &mut Value) -> bool {
@@ -795,7 +967,7 @@ impl FormView {
             return false;
         };
         let to = dragged(
-            &about.number(&held.line, &kind),
+            &about.number(&held.line, &kind, value),
             kind == Kind::Int,
             held.from,
             held.way,
@@ -858,14 +1030,25 @@ impl FormView {
         }
         let right = Some(true) == click.part(|x, _| x > width - 12.0 - 6.0 - TOOL - GAP * 0.5);
         let kind = match &line.what {
-            What::Group { .. } if about.arrays.is_some() && line.item.is_some() && right => {
+            What::Group { .. } if about.arrays.is_some() && line.listed() && right => {
                 heard.menu = self.item_menu(panel, about, value, click.id, line);
                 return;
             }
+            What::Add if (about.spec.find(&line.pointer, value)).is_some_and(|spec| spec.keyed) => {
+                if about.arrays == Some(true) && about.can_add(&line, value) {
+                    self.open(about, &line, 0, value);
+                }
+                return;
+            }
             What::Add => {
-                let items = value.pointer(&line.pointer).and_then(Value::as_array);
-                let items = items.filter(|_| about.arrays == Some(true));
-                let item = items.and_then(|i| about.new_item(&line.pointer, i, i.len()));
+                let item = about.new_item(&line.pointer, value, usize::MAX);
+                let item = item.filter(|_| about.arrays == Some(true));
+                if let (Some(_), Some(kinds)) = (&item, about.item_kinds(&line.pointer, value)) {
+                    let at = self.under(panel, click.id, 6.0);
+                    heard.menu = at.map(|at| kinds_menu(at, kinds, ""));
+                    self.menu = Some(line);
+                    return;
+                }
                 heard.array = item.map(|item| (line.pointer, ArrayEdit::Append(item)));
                 return;
             }
@@ -926,11 +1109,26 @@ impl FormView {
                     });
                 }
             }
-            Kind::Enum(_) | Kind::Event | Kind::Key { .. } => {
+            Kind::Tagged(kinds) => {
+                let at = self.under(panel, click.id, place.x(0));
+                let now = kinds.of(&now).map_or("", |now| now.name);
+                heard.menu = at.map(|at| kinds_menu(at, *kinds, now));
+                self.menu = Some(line);
+            }
+            Kind::Enum(_) | Kind::Event | Kind::Key { .. } | Kind::Named(_) => {
+                let spec = about.spec_of(&line, value);
+                let title = |o: &String| match spec.titles.get(o) {
+                    Some(title) => title.clone(),
+                    None if o.is_empty() => "(none)".into(),
+                    None => o.clone(),
+                };
+                let titled = |all: &[String]| -> Vec<(String, String)> {
+                    all.iter().map(|o| (title(o), o.clone())).collect()
+                };
+                let list = about.list(&kind);
                 let mut choices: Vec<(String, String)> = match (&kind, names(about.world, &kind)) {
-                    (Kind::Enum(options), _) => {
-                        options.iter().map(|o| (o.clone(), o.clone())).collect()
-                    }
+                    (Kind::Enum(options), _) => titled(options),
+                    (Kind::Named(_), _) => titled(list.map_or(&[], |names| &names.all)),
                     (_, names) => (names.into_iter().flatten())
                         .map(|name| (name.clone(), name.clone()))
                         .collect(),
@@ -938,6 +1136,9 @@ impl FormView {
                 if kind == Kind::Event {
                     choices.insert(0, ("(none)".into(), String::new()));
                     choices.push(("New event…".into(), NEW.into()));
+                }
+                if list.is_some_and(|names| names.more) {
+                    choices.push(("Another…".into(), NEW.into()));
                 }
                 let at = self.under(panel, click.id, place.x(0));
                 let now = now.as_str().filter(|_| !mixed).unwrap_or(NEW).to_owned();
@@ -979,12 +1180,18 @@ impl FormView {
             ("Insert a Copy Before", INSERT),
             ("Remove", REMOVE),
         ];
-        let off = all.map(|(_, what)| what).into_iter();
-        let off = off.filter(|what| about.array_edit(&line, value, what).is_none());
+        // The entries of a map have no order.
+        let all = if line.entry { &all[3..] } else { &all[..] };
+        let can = |what: &str| match line.entry {
+            true => about.arrays == Some(true),
+            false => about.array_edit(&line, value, what).is_some(),
+        };
+        let off = all.iter().map(|(_, what)| *what);
+        let choice = |(says, what): &(&str, &str)| ((*says).into(), (*what).into());
         let menu = Menu {
             at,
-            off: off.collect(),
-            choices: all.map(|(says, what)| (says.into(), what.into())).to_vec(),
+            off: off.filter(|what| !can(what)).collect(),
+            choices: all.iter().map(choice).collect(),
             now: String::new(),
         };
         self.menu = Some(line);
@@ -1072,11 +1279,13 @@ impl FormView {
             let row = view.shown.iter().position(is)?;
             let all = axiom_ui::Rect::new(0.0, 0.0, size.x, size.y);
             let row = panel.rows().place(all, row)?;
-            let What::Field(kind) = &line.what else {
-                return None;
+            let place = match &line.what {
+                What::Field(kind) => {
+                    let now = value.pointer(&line.pointer)?;
+                    about.place(line, kind, now, width)
+                }
+                _ => Place::of(&Kind::Text, &Value::Null, vec![], width),
             };
-            let now = value.pointer(&line.pointer)?;
-            let place = about.place(line, kind, now, width);
             let middle = row.y + row.h * 0.5;
             (0.0..size.y)
                 .contains(&middle)
@@ -1190,7 +1399,7 @@ impl FormView {
                 }
             };
             let pointer = &line.pointer;
-            if line.item.is_some() && about.arrays.is_some() {
+            if line.listed() && about.arrays.is_some() {
                 let more = part(width - 6.0 - TOOL, TOOL);
                 rects.insert(format!("form:more:{pointer}"), more);
             }
@@ -1249,7 +1458,7 @@ impl FormView {
     }
 
     fn row(&self, row: &mut Row, line: &Line, about: &About, value: &Value, width: f32) {
-        let spec = about.spec.at(&line.pointer);
+        let spec = about.spec.find(&line.pointer, value);
         let marked = (about.marked)(&line.pointer);
         let names = names_width(width);
         let indent = (line.depth as f32 * INDENT).min(names - 40.0);
@@ -1277,15 +1486,13 @@ impl FormView {
                 if !short.is_empty() {
                     row.add(cut(short, MUTED.gamma_multiply(0.75)));
                 }
-                if let (Some(on), Some(_)) = (about.arrays, line.item) {
+                if let Some(on) = about.arrays.filter(|_| line.listed()) {
                     row.add(Cell::Space).add(more(on));
                 }
                 return;
             }
             What::Add => {
-                let items = value.pointer(&line.pointer).and_then(Value::as_array);
-                let can =
-                    items.is_some_and(|i| about.new_item(&line.pointer, i, i.len()).is_some());
+                let can = about.can_add(line, value);
                 let on = can && about.arrays == Some(true);
                 let ink = if on { TEXT } else { MUTED.gamma_multiply(0.6) };
                 row.add(text(&line.name, ink, 0.0));
@@ -1320,7 +1527,7 @@ impl FormView {
         }
         let narrow = place.count > 1 && place.width < 48.0;
         for part in 0..place.count {
-            let (mut says, mut ink) = self.says(line, kind, part, now, about);
+            let (mut says, mut ink) = self.says(line, kind, part, now, spec, about);
             if about.is_mixed(line, kind, part, value) {
                 (says, ink) = (MIXED.to_owned(), WARNING);
             } else if !about.editable && ink == TEXT {
@@ -1338,7 +1545,7 @@ impl FormView {
                 _ => more(about.arrays == Some(true)),
             });
         }
-        if let Some(why) = trouble(about.world, kind, now) {
+        if let Some(why) = about.trouble(kind, now) {
             row.tip("\n").tip(&why);
         } else if matches!(kind, Kind::Object | Kind::Array | Kind::Auto) {
             row.tip("\nNo form widget for this value; edit it as JSON");
@@ -1351,18 +1558,19 @@ impl FormView {
         kind: &Kind,
         part: usize,
         now: &Value,
+        spec: Option<&Spec>,
         about: &About,
     ) -> (String, Color32) {
+        if numeric(kind) && now.is_null() {
+            return ("(none)".into(), MUTED);
+        }
         if numeric(kind) {
             let axis = match kind {
                 Kind::Vec3 | Kind::Euler => ["X ", "Y ", "Z "].get(part),
                 Kind::Rect => ["x ", "y ", "w ", "h "].get(part),
                 _ => None,
             };
-            let unit = about
-                .spec
-                .at(&line.pointer)
-                .and_then(|spec| spec.unit.clone());
+            let unit = spec.and_then(|spec| spec.unit.as_deref());
             let unit = match kind {
                 Kind::Euler => "°".into(),
                 _ => unit.map_or(String::new(), |unit| format!(" {unit}")),
@@ -1371,7 +1579,7 @@ impl FormView {
             return (format!("{}{x}{unit}", axis.unwrap_or(&"")), TEXT);
         }
         let name = now.as_str().unwrap_or_default();
-        let ink = match trouble(about.world, kind, now) {
+        let ink = match about.trouble(kind, now) {
             Some(why) if why.starts_with("No object") => ERROR,
             Some(_) => WARNING,
             None if matches!(kind, Kind::Entity { .. }) => PREFAB,
@@ -1382,14 +1590,36 @@ impl FormView {
             Kind::Bool => ("Off".into(), MUTED),
             Kind::Object | Kind::Array | Kind::Auto => (now.to_string(), WARNING),
             Kind::Text => (name.to_owned(), TEXT),
+            Kind::Tagged(kinds) => {
+                let kind = kinds.of(now).map(|kind| &*kind.title);
+                let kind = kind.or(now["kind"].as_str()).unwrap_or("?");
+                (kind.to_owned(), ink)
+            }
+            Kind::Enum(_) if !name.is_empty() => {
+                let title = spec.and_then(|spec| spec.titles.get(name));
+                (title.map_or(name, String::as_str).to_owned(), ink)
+            }
             _ if name.is_empty() => ("(none)".into(), MUTED),
             _ => (name.to_owned(), ink),
         }
     }
 }
 
+/// Takes an entry out of the map it is in.
+fn remove_entry(line: &Line, value: &mut Value) -> bool {
+    let Some((map, key)) = line.pointer.rsplit_once('/') else {
+        return false;
+    };
+    let key = key.replace("~1", "/").replace("~0", "~");
+    let map = value.pointer_mut(map).and_then(Value::as_object_mut);
+    map.is_some_and(|map| map.remove(&key).is_some())
+}
+
 /// What is wrong with a reference.
 fn trouble(world: &World, kind: &Kind, now: &Value) -> Option<String> {
+    if let Kind::Tagged(kinds) = kind {
+        return (kinds.of(now).is_none()).then(|| "Unknown kind: pick one".to_owned());
+    }
     let name = now.as_str().filter(|name| !name.is_empty())?;
     match kind {
         Kind::Entity { has } => match (world.entity(name), has) {
@@ -1461,6 +1691,16 @@ fn field(says: &str, ink: Color32, width: f32) -> Cell {
     }
 }
 
+fn kinds_menu(at: egui::Pos2, kinds: Tag, now: &str) -> Menu {
+    let choice = |v: &Variant| (v.title.clone(), v.name.to_owned());
+    Menu {
+        at,
+        choices: kinds.all().iter().map(choice).collect(),
+        now: now.to_owned(),
+        off: vec![],
+    }
+}
+
 /// What opens the menu of an item.
 fn more(on: bool) -> Cell {
     let ink = if on { MUTED } else { MUTED.gamma_multiply(0.5) };
@@ -1480,7 +1720,8 @@ fn choice(row: &mut Row, at: Option<usize>, world: &World, width: f32) {
 }
 
 impl Editor {
-    /// Opens the menu a form of the panel `panel` asked for.
+    /// Opens the menu a form of the panel `panel` asked for: what is picked comes to
+    /// [`Editor::take_pick`] under that name.
     pub(super) fn open_form_menu(&mut self, ui: &Ui, panel: &'static str, menu: Menu) {
         let Menu {
             at,
@@ -1489,7 +1730,7 @@ impl Editor {
             off,
         } = menu;
         let items = move |_: &Editor| {
-            let mut items = parts::choices(MENU, &choices, |value| value == now);
+            let mut items = parts::choices(panel, &choices, |value| value == now);
             for (item, (_, value)) in items.iter_mut().zip(&choices) {
                 item.disabled |= off.contains(&&**value);
             }
@@ -1497,7 +1738,7 @@ impl Editor {
         };
         self.panel_menu = Some(PanelMenu {
             panel,
-            id: MENU,
+            id: panel,
             at,
             items: Box::new(items),
         });

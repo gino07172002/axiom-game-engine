@@ -945,6 +945,26 @@ pub enum ArrayEdit {
     Move(usize, usize),
 }
 
+impl ArrayEdit {
+    /// Changes `items`; `false`, and nothing done, if it is about an item past the end.
+    pub fn apply(&self, items: &mut Vec<Value>) -> bool {
+        let len = items.len();
+        match self {
+            Self::Append(v) => items.push(v.clone()),
+            Self::Insert(i, v) if *i <= len => items.insert(*i, v.clone()),
+            Self::Remove(i) if *i < len => {
+                items.remove(*i);
+            }
+            Self::Move(from, to) if *from < len && *to < len => {
+                let item = items.remove(*from);
+                items.insert(*to, item);
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 /// Appends, inserts, removes or moves one element of the array at `field` (a JSON pointer
 /// into each matched object, as for `set`) on every object `select` matches, writing each
 /// whole array back as one field edit. Missing fields, non-arrays and indexes past the end
@@ -986,33 +1006,17 @@ pub fn edit_array(
             })?
             .clone();
         let len = items.len();
-        match edit {
-            ArrayEdit::Append(v) => items.push(v.clone()),
-            ArrayEdit::Insert(i, v) if *i <= len => items.insert(*i, v.clone()),
-            ArrayEdit::Remove(i) if *i < len => {
-                items.remove(*i);
-            }
-            ArrayEdit::Move(from, to) if *from < len && *to < len => {
-                let item = items.remove(*from);
-                items.insert(*to, item);
-            }
-            ArrayEdit::Move(from, to) => {
-                return Err(Diagnostic::error(
-                    "index_out_of_range",
-                    &at,
-                    format!(
-                        "index {} is out of range: {field} has {len} item(s)",
-                        from.max(to)
-                    ),
-                ))
-            }
-            ArrayEdit::Insert(i, _) | ArrayEdit::Remove(i) => {
-                return Err(Diagnostic::error(
-                    "index_out_of_range",
-                    &at,
-                    format!("index {i} is out of range: {field} has {len} item(s)"),
-                ))
-            }
+        if !edit.apply(&mut items) {
+            let i = match edit {
+                ArrayEdit::Append(_) => len,
+                ArrayEdit::Insert(i, _) | ArrayEdit::Remove(i) => *i,
+                ArrayEdit::Move(from, to) => *from.max(to),
+            };
+            return Err(Diagnostic::error(
+                "index_out_of_range",
+                &at,
+                format!("index {i} is out of range: {field} has {len} item(s)"),
+            ));
         }
         edits.push(Edit::Core(CoreEdit::SetField {
             target,

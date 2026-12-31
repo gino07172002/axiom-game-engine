@@ -13,14 +13,16 @@
 mod anim;
 #[path = "graph_panel.rs"]
 mod canvas_panel;
+#[path = "graph_form.rs"]
+mod side;
 use super::canvas::{CanvasCell, View as Look};
-use super::{form, Action, Dock, Editor};
+use super::{Action, Dock, Editor};
 use crate::world::WorldRuntime;
 #[cfg(test)]
-pub(crate) use anim::{next_direction, state_label as anim_state_label};
+pub(crate) use anim::state_label as anim_state_label;
 use axiom_core::ops::{self, FsmEdit, GraphDoc, GraphProblem};
 use axiom_core::World;
-use egui::{pos2, vec2, Color32, Pos2, RichText, Sense, Ui, Vec2};
+use egui::{pos2, vec2, Color32, Pos2, Sense, Ui, Vec2};
 use serde_json::{json, Map, Value};
 
 /// Node size on the canvas (canvas units = points at the default zoom).
@@ -80,10 +82,10 @@ pub(crate) struct GraphUi {
     /// parameter values (parallel to the declared parameters) and the blend-in weight of
     /// its current state while a cross-fade runs.
     anim_live: Option<anim::Live>,
-    /// Animator view: the parameter table being edited.
-    anim_params: Option<anim::ParamsDraft>,
-    /// Animator view: the layer table being edited.
-    anim_layers: Option<anim::ParamsDraft>,
+    /// Animator view: the parameters and layers being edited.
+    controller: Option<anim::Controller>,
+    /// Animator view: what its forms offer to pick, and the world it is of.
+    anim_names: Option<(u64, std::sync::Arc<[super::form_view::Names]>)>,
     pub view: View,
     model: Option<Model>,
     pub selected: Option<Sel>,
@@ -102,6 +104,8 @@ pub(crate) struct GraphUi {
     fit: bool,
     /// State name being typed in the inspector (rename).
     name: String,
+    /// The name of the selected state is to be typed.
+    rename: bool,
     element: Option<Draft>,
     rule: Option<RuleDraft>,
     /// Selected rule (index into `rules`).
@@ -111,7 +115,6 @@ pub(crate) struct GraphUi {
     /// The Problems tab's state machine checks (its own cache: the canvas may show the
     /// animator's), keyed by (world version, queued writes).
     pub(super) rows: Option<((u64, u64), Vec<GraphProblem>)>,
-    kinds: Option<Kinds>,
     /// Agents in each node's state this frame (Play), parallel to the model's nodes.
     live: Vec<u16>,
     /// What the entries of the open context menu do.
@@ -144,7 +147,6 @@ struct Model {
     any: bool,
     transitions: usize,
     machines: Vec<String>,
-    events: Vec<String>,
 }
 
 struct Node {
@@ -176,6 +178,7 @@ struct Draft {
     base: Value,
     value: Value,
     dirty: bool,
+    form: side::Shown,
 }
 
 struct RuleDraft {
@@ -185,6 +188,7 @@ struct RuleDraft {
     base: Value,
     value: Value,
     dirty: bool,
+    form: side::Shown,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -193,148 +197,6 @@ enum Hit {
     Any,
     Edge(usize),
     Empty(Pos2),
-}
-
-/// A `kind`-tagged value: the template a newly picked kind starts with and the typed form
-/// spec of its other fields.
-struct Kind {
-    name: &'static str,
-    template: Value,
-    spec: form::Spec,
-}
-
-/// Compiled once per editor (never per frame).
-struct Kinds {
-    actions: Vec<Kind>,
-    conditions: Vec<Kind>,
-    rule_conditions: Vec<Kind>,
-    rule_actions: Vec<Kind>,
-    operands: Vec<Kind>,
-}
-
-fn kinds(list: Vec<(&'static str, Value, Value)>) -> Vec<Kind> {
-    list.into_iter()
-        .map(|(name, template, schema)| Kind {
-            name,
-            template,
-            spec: form::Spec::compile(&schema),
-        })
-        .collect()
-}
-
-impl Kinds {
-    fn new() -> Self {
-        let object = |p: Value| json!({"type":"object","properties":p});
-        let event = json!({"type":"string","x-ref":"event"});
-        let variable = json!({"type":"string","x-ref":"key:behavior.program/variables"});
-        let text = |d: &str| json!({"type":"string","description":d});
-        let operand = || json!({"kind":"literal","value":true});
-        Kinds {
-            actions: kinds(crate::fsm::editor_kinds(false)),
-            conditions: kinds(crate::fsm::editor_kinds(true)),
-            rule_conditions: kinds(vec![
-                ("always", json!({"kind":"always"}), object(json!({}))),
-                (
-                    "eq",
-                    json!({"kind":"eq","left":{"kind":"event","field":"agent"},"right":{"kind":"literal","value":""}}),
-                    object(json!({})),
-                ),
-                (
-                    "ge",
-                    json!({"kind":"ge","left":{"kind":"variable","id":""},"right":{"kind":"literal","value":0}}),
-                    object(json!({})),
-                ),
-                (
-                    "all",
-                    json!({"kind":"all","conditions":[]}),
-                    object(
-                        json!({"conditions":{"type":"array","description":"every condition must pass (edit as JSON)"}}),
-                    ),
-                ),
-                (
-                    "not",
-                    json!({"kind":"not","condition":{"kind":"always"}}),
-                    object(json!({})),
-                ),
-            ]),
-            rule_actions: kinds(vec![
-                (
-                    "set",
-                    json!({"kind":"set","variable":"","value":operand()}),
-                    object(json!({"variable":variable})),
-                ),
-                (
-                    "add",
-                    json!({"kind":"add","variable":"","value":{"kind":"literal","value":1}}),
-                    object(json!({"variable":variable})),
-                ),
-                (
-                    "emit",
-                    json!({"kind":"emit","event":"","fields":{}}),
-                    object(
-                        json!({"event":event,"fields":{"type":"object","description":"event field -> operand"}}),
-                    ),
-                ),
-                (
-                    "delay",
-                    json!({"kind":"delay","ticks":120,"event":"","fields":{}}),
-                    object(
-                        json!({"ticks":{"type":"integer","minimum":1,"maximum":1000000,"x-unit":"ticks"},"event":event,"fields":{"type":"object"}}),
-                    ),
-                ),
-                (
-                    "go_to",
-                    json!({"kind":"go_to","node":""}),
-                    object(json!({"node":text("narrative.graph node")})),
-                ),
-                (
-                    "scene",
-                    json!({"kind":"scene","scene":""}),
-                    object(json!({"scene":text("scene ID")})),
-                ),
-                (
-                    "end",
-                    json!({"kind":"end","ending":""}),
-                    object(json!({"ending":text("ending ID")})),
-                ),
-                (
-                    "call",
-                    json!({"kind":"call","capability":"","action":"","args":{}}),
-                    object(json!({
-                        "capability":text("capability (e.g. animation)"),
-                        "action":text("action (e.g. stage, play, param)"),
-                        "args":{"type":"object","description":"action arguments (edit as JSON)"}
-                    })),
-                ),
-            ]),
-            operands: kinds(vec![
-                (
-                    "literal",
-                    json!({"kind":"literal","value":0}),
-                    object(json!({"value":{"description":"bool, integer, number or text"}})),
-                ),
-                (
-                    "variable",
-                    json!({"kind":"variable","id":""}),
-                    object(json!({"id":variable})),
-                ),
-                (
-                    "event",
-                    json!({"kind":"event","field":""}),
-                    object(json!({"field":text("field of the triggering event")})),
-                ),
-                (
-                    "animation",
-                    json!({"kind":"animation","entity":"","field":"clip"}),
-                    object(json!({
-                        "entity":{"type":"string","x-ref":"entity","x-has":"animation.player"},
-                        "field":{"type":"string","enum":["clip","time","normalized","speed","playing","finished","state","param"]},
-                        "param":text("controller parameter (field param only)")
-                    })),
-                ),
-            ]),
-        }
-    }
 }
 
 /// Short text of a transition condition (edge labels).
@@ -371,12 +233,6 @@ fn state_label(state: &Value) -> String {
     s
 }
 
-fn names(v: Option<&Value>) -> Vec<String> {
-    v.and_then(Value::as_object)
-        .map(|m| m.keys().cloned().collect())
-        .unwrap_or_default()
-}
-
 impl Model {
     fn build(
         world: &World,
@@ -386,12 +242,6 @@ impl Model {
         problems: &[GraphProblem],
     ) -> Self {
         let machines = doc.ids(world);
-        let events = names(
-            world
-                .resources
-                .get("behavior.program")
-                .and_then(|p| p.get("events")),
-        );
         let m = doc.graph(world, machine);
         let empty = Map::new();
         let states = m.and_then(|m| m["states"].as_object()).unwrap_or(&empty);
@@ -525,7 +375,6 @@ impl Model {
             any,
             transitions: transitions.len(),
             machines,
-            events,
         }
     }
 
@@ -557,145 +406,6 @@ pub(super) fn parse_zoom(number: &str, min: f32, max: f32) -> Option<f32> {
 
 /// Size of the "Any state" pseudo node in canvas units.
 const ANY_SIZE: Vec2 = vec2(110.0, 30.0);
-
-#[cfg(test)]
-thread_local! {
-    /// Screen rects of graph widgets drawn this frame (tests copy them into `Editor::rects`).
-    pub(super) static GRAPH_RECTS: std::cell::RefCell<Vec<(String, egui::Rect)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// The value of `kind`'s fields other than `kind` and the `nested` ones: drawn with the typed
-/// form, then put back.
-fn kind_fields(
-    ui: &mut Ui,
-    ctx: &mut form::Ctx,
-    spec: &form::Spec,
-    value: &mut Value,
-    nested: &[&str],
-    id: &str,
-) -> bool {
-    let Some(map) = value.as_object_mut() else {
-        return false;
-    };
-    let keys: Vec<String> = map
-        .keys()
-        .filter(|k| *k != "kind" && !nested.contains(&k.as_str()))
-        .cloned()
-        .collect();
-    if keys.is_empty() {
-        return false;
-    }
-    let mut rest = Map::new();
-    for k in &keys {
-        if let Some(v) = map.remove(k) {
-            rest.insert(k.clone(), v);
-        }
-    }
-    let mut rest = Value::Object(rest);
-    let changed = form::show(ui, ctx, spec, &mut rest, id).changed;
-    if let Value::Object(rest) = rest {
-        map.extend(rest);
-    }
-    changed
-}
-
-/// A `kind`-tagged value: kind dropdown (a new kind starts from its template), then the
-/// typed form of its fields; operands and nested conditions recurse. Returns whether it
-/// changed.
-#[allow(clippy::too_many_arguments)]
-fn variant(
-    ui: &mut Ui,
-    ctx: &mut form::Ctx,
-    all: &Kinds,
-    list: &[Kind],
-    value: &mut Value,
-    id: &str,
-    defaults: (&str, &str),
-    depth: usize,
-) -> bool {
-    let current = value["kind"].as_str().unwrap_or("").to_owned();
-    let mut changed = false;
-    let mut picked = None;
-    let combo = egui::ComboBox::from_id_salt(("variant", id))
-        .selected_text(if current.is_empty() {
-            "?"
-        } else {
-            current.as_str()
-        })
-        .width(130.0)
-        .show_ui(ui, |ui| {
-            for k in list {
-                let r = ui.selectable_label(k.name == current, k.name);
-                #[cfg(test)]
-                GRAPH_RECTS.with(|g| {
-                    g.borrow_mut()
-                        .push((format!("graph:kind:{id}:{}", k.name), r.rect))
-                });
-                if r.clicked() && k.name != current {
-                    picked = Some(k);
-                }
-            }
-        });
-    if let Some(rects) = ctx.rects.as_deref_mut() {
-        rects.insert(format!("graph:kind:{id}"), combo.response.rect);
-    }
-    if let Some(k) = picked {
-        let mut v = k.template.clone();
-        // Point new values at what the program declares (the form then offers the rest).
-        if v.get("variable").is_some_and(|x| x == "") && !defaults.0.is_empty() {
-            v["variable"] = json!(defaults.0);
-        }
-        if v.get("event").is_some_and(|x| x == "") && !defaults.1.is_empty() {
-            v["event"] = json!(defaults.1);
-        }
-        *value = v;
-        return true;
-    }
-    let Some(kind) = list.iter().find(|k| k.name == current) else {
-        ui.label(
-            RichText::new("unknown kind: pick one")
-                .small()
-                .color(WARNING),
-        );
-        return false;
-    };
-    let nested: &[&str] = match current.as_str() {
-        "eq" | "ge" => &["left", "right"],
-        "set" | "add" => &["value"],
-        "not" => &["condition"],
-        _ => &[],
-    };
-    if depth > 6 {
-        return false;
-    }
-    for field in nested {
-        let Some(child) = value.get_mut(*field) else {
-            continue;
-        };
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(*field).small().color(MUTED));
-            let child_list = if *field == "condition" {
-                &all.rule_conditions
-            } else {
-                &all.operands
-            };
-            ui.vertical(|ui| {
-                changed |= variant(
-                    ui,
-                    ctx,
-                    all,
-                    child_list,
-                    child,
-                    &format!("{id}/{field}"),
-                    defaults,
-                    depth + 1,
-                );
-            });
-        });
-    }
-    changed |= kind_fields(ui, ctx, &kind.spec, value, nested, id);
-    changed
-}
 
 /// Live commit point: nothing held, nothing being typed, no write in flight.
 fn settled(ui: &Ui, saving: usize) -> bool {
@@ -781,9 +491,6 @@ impl Editor {
             model.edits = key.1;
             self.graph.model = Some(model);
             self.graph.builds += 1;
-            if self.graph.kinds.is_none() {
-                self.graph.kinds = Some(Kinds::new());
-            }
             // A selection the new revision no longer has is dropped.
             let model = self.graph.model.as_ref().unwrap();
             let keep = match &self.graph.selected {
@@ -865,22 +572,46 @@ impl Editor {
     /// The Graphs tab's unsaved element / rule draft, named (remote commands that would
     /// commit it are refused: it is the person's edit, not the agent's).
     pub(super) fn graph_unsaved(&self) -> Option<String> {
-        if let Some(d) = self.graph.element.as_ref().filter(|d| d.dirty) {
+        let unsaved = |dirty: bool, form: &side::Shown| dirty || form.typing();
+        let element = self.graph.element.as_ref();
+        if let Some(d) = element.filter(|d| unsaved(d.dirty, &d.form)) {
             let machine = self.graph.machine.as_deref().unwrap_or("?");
             return Some(match &d.sel {
                 Sel::State(s) => format!("Graphs state '{s}' of {machine}"),
                 Sel::Transition(i) => format!("Graphs transition {i} of {machine}"),
             });
         }
+        let controller = self.graph.controller.as_ref();
+        if let Some(d) = controller.filter(|d| unsaved(d.dirty, &d.form)) {
+            return Some(format!("Graphs parameters and layers of {}", d.id));
+        }
         self.graph
             .rule
             .as_ref()
-            .filter(|d| d.dirty)
+            .filter(|d| unsaved(d.dirty, &d.form))
             .map(|d| format!("Graphs rule '{}'", d.id))
     }
 
-    /// Commits a dirty element / rule draft before the selection moves away from it.
+    /// Commits a dirty element / rule draft before the selection moves away from it, with what
+    /// is still typed in its form.
     fn graph_flush(&mut self) {
+        let world = self.graph_world_arc();
+        if let Some(draft) = &mut self.graph.element {
+            draft.dirty |= draft.form.finish(&world, &draft.base, &mut draft.value);
+        }
+        if let Some(draft) = &mut self.graph.rule {
+            draft.dirty |= draft.form.finish(&world, &draft.base, &mut draft.value);
+        }
+        // It stays when something else is selected: with it, what is open in it.
+        if let Some(mut draft) = self.graph.controller.take() {
+            draft.dirty |= draft.form.finish(&world, &draft.base, &mut draft.value);
+            if std::mem::take(&mut draft.dirty) {
+                let written = self.controller_write(&draft);
+                self.graph.queued.extend(written);
+                draft.base = draft.value.clone();
+            }
+            self.graph.controller = Some(draft);
+        }
         if let Some(draft) = self.graph.element.take().filter(|d| d.dirty) {
             if let Some(edit) = self.element_edit(&draft) {
                 let action = self.graph_edit(edit);
@@ -1333,8 +1064,6 @@ impl Editor {
             self.graph.edits += 1;
         }
         self.graph_refresh();
-        #[cfg(test)]
-        GRAPH_RECTS.with(|g| g.borrow_mut().clear());
         self.graph_bar(ui, actions);
         match self.graph.view {
             View::Overview => {
@@ -1346,12 +1075,6 @@ impl Editor {
             View::Rules => self.rules_view(ui, actions),
             View::Machine | View::Animator => self.machine_view(ui, runtime, actions),
         }
-        #[cfg(test)]
-        GRAPH_RECTS.with(|g| {
-            for (k, r) in g.borrow_mut().drain(..) {
-                self.rects.insert(k, r);
-            }
-        });
         actions.append(&mut self.graph.queued);
     }
 
@@ -1406,340 +1129,15 @@ impl Editor {
             let asked = self.graph_canvas(&mut inside);
             ui.vertical(|ui| {
                 ui.set_width(if side { SIDE } else { available.x });
-                egui::ScrollArea::vertical()
-                    .id_salt("graph_side")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.element_panel(ui, actions));
+                if self.graph.doc == GraphDoc::Animator {
+                    self.controller_view(ui, actions);
+                }
+                self.element_view(ui, actions);
             });
             asked
         });
         // After the panel, which may have selected something itself.
         self.graph_asked(ui, asked.inner, actions);
-    }
-
-    /// Inspector of the selected state or transition (typed forms; live commit).
-    fn element_panel(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        if self.graph.doc == GraphDoc::Animator {
-            self.anim_panel(ui, actions);
-            return;
-        }
-        let Some(sel) = self.graph.selected.clone() else {
-            ui.label(RichText::new("Click a state or transition to edit it. Drag a state to move it, drag from its port (right edge) to another state to add a transition, double-click empty space to add a state, right-click for more.").small().color(MUTED));
-            self.graph_problem_list(ui);
-            return;
-        };
-        let Some(committed) = self.graph_element(&sel) else {
-            return;
-        };
-        // Reload the draft when it is clean and differs from the world (new revision, a
-        // refused write, another selection).
-        let reload = match &self.graph.element {
-            Some(d) => d.sel != sel || (!d.dirty && d.value != committed),
-            None => true,
-        };
-        if reload {
-            self.graph.element = Some(Draft {
-                sel: sel.clone(),
-                base: committed.clone(),
-                value: committed,
-                dirty: false,
-            });
-        }
-        let model = self.graph.model.as_ref().expect("set by machine_view");
-        let states: Vec<String> = model.nodes.iter().map(|n| n.name.clone()).collect();
-        let events = model.events.clone();
-        let initial = model.initial.clone();
-        let transitions = model.transitions;
-        let kinds = self.graph.kinds.take().expect("built with the model");
-        let mut draft = self.graph.element.take().expect("set above");
-        let mut request = None;
-        let mut rename = None;
-        let defaults = ("", events.first().map_or("", String::as_str));
-        let mixed = Default::default();
-        {
-            let mut ctx = form::Ctx {
-                world: &self.world,
-                world_version: self.world_version,
-                base: &draft.base,
-                mixed: &mixed,
-                filter: "",
-                structural: false,
-                picker: &mut self.picker,
-                rects: Some(&mut self.rects),
-                overrides: None,
-            };
-            match &sel {
-                Sel::State(name) => {
-                    ui.label(
-                        RichText::new(format!("STATE  {name}"))
-                            .strong()
-                            .color(ACCENT),
-                    );
-                    ui.horizontal(|ui| {
-                        let r = ui.add(
-                            egui::TextEdit::singleline(&mut self.graph.name)
-                                .id(egui::Id::new("graph_rename"))
-                                .desired_width(150.0),
-                        );
-                        if let Some(m) = ctx.rects.as_deref_mut() {
-                            m.insert("graph:name".into(), r.rect);
-                        }
-                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let changed = self.graph.name.trim() != name;
-                        if (ui
-                            .add_enabled(changed, egui::Button::new("Rename"))
-                            .clicked()
-                            || enter)
-                            && changed
-                        {
-                            rename = Some((name.clone(), self.graph.name.clone()));
-                        }
-                    });
-                    if *name == initial {
-                        ui.label(RichText::new("Initial state").small().color(LIVE));
-                    } else if ui.small_button("Make initial").clicked() {
-                        request = Some(FsmEdit::SetInitial(name.clone()));
-                    }
-                    ui.label(RichText::new("Action").small().color(MUTED));
-                    // A state without `action` stops; the field is written only once edited.
-                    match draft.value.get_mut("action") {
-                        Some(action) => {
-                            draft.dirty |= variant(
-                                ui,
-                                &mut ctx,
-                                &kinds,
-                                &kinds.actions,
-                                action,
-                                "action",
-                                defaults,
-                                0,
-                            );
-                        }
-                        None => {
-                            let mut action = json!({"kind":"stop"});
-                            if variant(
-                                ui,
-                                &mut ctx,
-                                &kinds,
-                                &kinds.actions,
-                                &mut action,
-                                "action",
-                                defaults,
-                                0,
-                            ) {
-                                draft.value["action"] = action;
-                                draft.dirty = true;
-                            }
-                        }
-                    }
-                    let state = draft.value.as_object_mut().expect("states are objects");
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Emit on enter").small().color(MUTED));
-                        let current = state
-                            .get("emit")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        egui::ComboBox::from_id_salt("graph_emit")
-                            .selected_text(if current.is_empty() {
-                                "(none)"
-                            } else {
-                                current.as_str()
-                            })
-                            .show_ui(ui, |ui| {
-                                if ui.selectable_label(current.is_empty(), "(none)").clicked()
-                                    && !current.is_empty()
-                                {
-                                    state.remove("emit");
-                                    draft.dirty = true;
-                                }
-                                for e in &events {
-                                    if ui.selectable_label(*e == current, e).clicked()
-                                        && *e != current
-                                    {
-                                        state.insert("emit".into(), json!(e));
-                                        draft.dirty = true;
-                                    }
-                                }
-                            });
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Clip").small().color(MUTED));
-                        let mut clip = state
-                            .get("clip")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut clip)
-                                    .hint_text("(none)")
-                                    .desired_width(100.0),
-                            )
-                            .changed()
-                        {
-                            if clip.trim().is_empty() {
-                                state.remove("clip");
-                            } else {
-                                state.insert("clip".into(), json!(clip.trim()));
-                            }
-                            draft.dirty = true;
-                        }
-                        if state.contains_key("clip") {
-                            let mut looping = state
-                                .get("clip_loop")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(true);
-                            if ui.checkbox(&mut looping, "loop").changed() {
-                                if looping {
-                                    state.remove("clip_loop");
-                                } else {
-                                    state.insert("clip_loop".into(), json!(false));
-                                }
-                                draft.dirty = true;
-                            }
-                        }
-                    });
-                }
-                Sel::Transition(i) => {
-                    ui.label(
-                        RichText::new(format!("TRANSITION  #{i}  (priority {})", i + 1))
-                            .strong()
-                            .color(ACCENT),
-                    );
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(*i > 0, egui::Button::new("Up").small())
-                            .on_hover_text("Checked earlier: the first passing transition wins")
-                            .clicked()
-                        {
-                            request = Some(FsmEdit::MoveTransition(*i, i - 1));
-                        }
-                        if ui
-                            .add_enabled(i + 1 < transitions, egui::Button::new("Down").small())
-                            .clicked()
-                        {
-                            request = Some(FsmEdit::MoveTransition(*i, i + 1));
-                        }
-                    });
-                    for (end, any) in [("from", true), ("to", false)] {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(end).small().color(MUTED));
-                            let current = draft.value[end].as_str().unwrap_or("").to_owned();
-                            egui::ComboBox::from_id_salt(("graph_end", end))
-                                .selected_text(if current == "*" {
-                                    "Any state"
-                                } else {
-                                    current.as_str()
-                                })
-                                .show_ui(ui, |ui| {
-                                    let options = any
-                                        .then_some("*")
-                                        .into_iter()
-                                        .chain(states.iter().map(String::as_str));
-                                    for s in options {
-                                        let title = if s == "*" { "Any state" } else { s };
-                                        if ui.selectable_label(s == current, title).clicked()
-                                            && s != current
-                                        {
-                                            draft.value[end] = json!(s);
-                                            draft.dirty = true;
-                                        }
-                                    }
-                                });
-                        });
-                    }
-                    ui.label(RichText::new("When").small().color(MUTED));
-                    if let Some(when) = draft.value.get_mut("when") {
-                        draft.dirty |= variant(
-                            ui,
-                            &mut ctx,
-                            &kinds,
-                            &kinds.conditions,
-                            when,
-                            "when",
-                            defaults,
-                            0,
-                        );
-                    }
-                }
-            }
-        }
-        ui.add_space(6.0);
-        let delete = ui
-            .button(
-                RichText::new(match &sel {
-                    Sel::State(_) => "Delete state",
-                    Sel::Transition(_) => "Delete transition",
-                })
-                .color(WARNING),
-            )
-            .clicked();
-        // Live: Esc reverts, a settled edit commits as one revision.
-        let mut write = None;
-        if draft.dirty {
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                draft.value = draft.base.clone();
-                draft.dirty = false;
-            } else if settled(ui, self.saving) {
-                write = self.element_edit(&draft);
-                draft.base = draft.value.clone();
-                draft.dirty = false;
-            }
-        }
-        self.graph.element = Some(draft);
-        self.graph.kinds = Some(kinds);
-        // The draft first, then a button pressed in the same frame (built on top of it).
-        if let Some(edit) = write {
-            actions.extend(self.graph_edit(edit));
-        }
-        if let Some(edit) = request {
-            if let FsmEdit::MoveTransition(_, to) = &edit {
-                let to = *to;
-                let action = self.graph_edit(edit);
-                if action.is_some() {
-                    self.graph_select(Some(Sel::Transition(to)));
-                }
-                actions.extend(action);
-            } else {
-                actions.extend(self.graph_edit(edit));
-            }
-        }
-        if let Some((from, to)) = rename {
-            actions.extend(self.graph_rename(&from, &to));
-        }
-        if delete {
-            actions.extend(self.graph_delete(sel));
-        }
-    }
-
-    /// The machine's problems under the inspector when nothing is selected.
-    fn graph_problem_list(&mut self, ui: &mut Ui) {
-        let machine = self.graph.machine.clone().unwrap_or_default();
-        let mut select = None;
-        for p in self
-            .graph
-            .problems
-            .iter()
-            .flat_map(|(_, p)| p)
-            .filter(|p| p.machine == machine)
-            .take(16)
-        {
-            let text = RichText::new(&p.message).small().color(WARNING);
-            if ui
-                .add(egui::Label::new(text).sense(Sense::click()))
-                .clicked()
-            {
-                select = p
-                    .state
-                    .clone()
-                    .map(Sel::State)
-                    .or(p.transition.map(Sel::Transition));
-            }
-        }
-        if select.is_some() {
-            self.graph_select(select);
-        }
     }
 
     /// Brings `GraphUi::rows`, the static state machine checks, up to the world.
@@ -1749,338 +1147,6 @@ impl Editor {
             let problems = ops::fsm_problems(self.graph_world());
             self.graph.rows = Some((key, problems));
         }
-    }
-
-    /// Rule table of `behavior.program`: add / remove / reorder rows, edit the selected rule
-    /// (event, condition, actions) with typed forms.
-    fn rules_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        // An Arc of the world: rows are read in place, not copied each frame.
-        let world = self.graph_world_arc();
-        let Some(program) = world.resources.get("behavior.program") else {
-            ui.label(
-                RichText::new(
-                    "No behavior.program. Declare an event (World › Declare Event…) to create one.",
-                )
-                .small()
-                .color(MUTED),
-            );
-            return;
-        };
-        let rules: &[Value] = program["rules"].as_array().map_or(&[], Vec::as_slice);
-        let events = names(program.get("events"));
-        let variables = names(program.get("variables"));
-        let mut array = None;
-        let mut add = false;
-        let mut row = None;
-        ui.horizontal(|ui| {
-            let r = ui
-                .add_enabled(!events.is_empty() && self.saving == 0, egui::Button::new("+ Rule"))
-                .on_hover_text("ACL: append resources[id=behavior.program] rules {\"id\":..,\"event\":..,\"actions\":[]}");
-            self.rects.insert("graph:rule:add".into(), r.rect);
-            add = r.clicked();
-            ui.label(RichText::new(format!("{} rule(s) · evaluated in order per event", rules.len())).small().color(MUTED));
-        });
-        let len = rules.len();
-        // Rows hold buttons: the row height show_rows virtualizes with must match them.
-        let row_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
-        egui::ScrollArea::vertical()
-            .id_salt("graph_rules")
-            .max_height((ui.available_height() * 0.4).max(100.0))
-            .show_rows(ui, row_height, len, |ui, range| {
-                for i in range {
-                    let rule = &rules[i];
-                    ui.horizontal(|ui| {
-                        let selected = self.graph.rule_index == Some(i);
-                        let text = format!(
-                            "{:>3}  {:<16} on {:<14} when {:<8} {} action(s)",
-                            i,
-                            rule["id"].as_str().unwrap_or("?"),
-                            rule["event"].as_str().unwrap_or("?"),
-                            rule["when"]["kind"].as_str().unwrap_or("always"),
-                            rule["actions"].as_array().map_or(0, Vec::len)
-                        );
-                        let r = ui
-                            .selectable_label(selected, RichText::new(text).monospace().size(11.0));
-                        self.rects.insert(format!("graph:rule:{i}"), r.rect);
-                        if r.clicked() && !selected {
-                            row = Some(i);
-                        }
-                        let clean = self.saving == 0;
-                        let up = ui.add_enabled(clean && i > 0, egui::Button::new("Up").small());
-                        self.rects.insert(format!("graph:rule:up:{i}"), up.rect);
-                        if up.clicked() {
-                            array = Some(axiom_core::ops::ArrayEdit::Move(i, i - 1));
-                        }
-                        if ui
-                            .add_enabled(clean && i + 1 < len, egui::Button::new("Down").small())
-                            .clicked()
-                        {
-                            array = Some(axiom_core::ops::ArrayEdit::Move(i, i + 1));
-                        }
-                        let x = ui.add_enabled(clean, egui::Button::new("x").small());
-                        self.rects.insert(format!("graph:rule:remove:{i}"), x.rect);
-                        if x.clicked() {
-                            array = Some(axiom_core::ops::ArrayEdit::Remove(i));
-                        }
-                    });
-                }
-            });
-        ui.separator();
-        if let Some(i) = row {
-            // The selected rule's unsaved edit is written before another rule opens.
-            self.graph_flush();
-            self.graph.rule_index = Some(i);
-        }
-        if let Some(i) = self.graph.rule_index.filter(|i| *i < len) {
-            egui::ScrollArea::vertical()
-                .id_salt("graph_rule_panel")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    self.rule_panel(ui, i, &rules[i], &events, &variables, actions)
-                });
-        }
-        if add {
-            match ops::new_rule(self.graph_world(), None) {
-                Ok(rule) => {
-                    let edit = axiom_core::ops::ArrayEdit::Append(rule);
-                    let result = ops::edit_array(
-                        self.graph_world(),
-                        &self.registry,
-                        &ops::program_selection(),
-                        "/rules",
-                        &edit,
-                    );
-                    if let Some(action) = self.graph_write(result) {
-                        actions.push(action);
-                        self.graph.rule_index = Some(len);
-                        self.graph.rule = None;
-                    }
-                }
-                Err(e) => self.problem(&e),
-            }
-        }
-        if let Some(edit) = array {
-            self.graph_flush();
-            actions.append(&mut self.graph.queued);
-            let result = ops::edit_array(
-                self.graph_world(),
-                &self.registry,
-                &ops::program_selection(),
-                "/rules",
-                &edit,
-            );
-            if let Some(action) = self.graph_write(result) {
-                actions.push(action);
-                self.graph.rule_index = match edit {
-                    axiom_core::ops::ArrayEdit::Move(_, to) => Some(to),
-                    _ => None,
-                };
-                self.graph.rule = None;
-            }
-        }
-    }
-
-    fn rule_panel(
-        &mut self,
-        ui: &mut Ui,
-        index: usize,
-        committed: &Value,
-        events: &[String],
-        variables: &[String],
-        actions: &mut Vec<Action>,
-    ) {
-        let reload = match &self.graph.rule {
-            Some(d) => d.index != index || (!d.dirty && d.base != *committed),
-            None => true,
-        };
-        if reload {
-            self.graph.rule = Some(RuleDraft {
-                index,
-                id: committed["id"].as_str().unwrap_or("").to_owned(),
-                base: committed.clone(),
-                value: committed.clone(),
-                dirty: false,
-            });
-        }
-        if self.graph.kinds.is_none() {
-            self.graph.kinds = Some(Kinds::new());
-        }
-        let kinds = self.graph.kinds.take().expect("set above");
-        let mut draft = self.graph.rule.take().expect("set above");
-        let defaults = (
-            variables.first().map_or("", String::as_str),
-            events.first().map_or("", String::as_str),
-        );
-        let mixed = Default::default();
-        let id = committed["id"].as_str().unwrap_or("").to_owned();
-        let mut remove_action = None;
-        let mut move_action = None;
-        let mut add_action = None;
-        {
-            let mut ctx = form::Ctx {
-                world: &self.world,
-                world_version: self.world_version,
-                base: &draft.base,
-                mixed: &mixed,
-                filter: "",
-                structural: false,
-                picker: &mut self.picker,
-                rects: Some(&mut self.rects),
-                overrides: None,
-            };
-            ui.label(RichText::new(format!("RULE  {id}")).strong().color(ACCENT));
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("on event").small().color(MUTED));
-                let current = draft.value["event"].as_str().unwrap_or("").to_owned();
-                let r = egui::ComboBox::from_id_salt("graph_rule_event")
-                    .selected_text(current.as_str())
-                    .show_ui(ui, |ui| {
-                        for e in events {
-                            let r = ui.selectable_label(*e == current, e);
-                            #[cfg(test)]
-                            GRAPH_RECTS.with(|g| {
-                                g.borrow_mut()
-                                    .push((format!("graph:rule:event:{e}"), r.rect))
-                            });
-                            if r.clicked() && *e != current {
-                                draft.value["event"] = json!(e);
-                                draft.dirty = true;
-                            }
-                        }
-                    });
-                if let Some(m) = ctx.rects.as_deref_mut() {
-                    m.insert("graph:rule:event".into(), r.response.rect);
-                }
-            });
-            ui.label(RichText::new("when").small().color(MUTED));
-            // A rule without `when` runs always; the field is written only once edited.
-            match draft.value.get_mut("when") {
-                Some(when) => {
-                    draft.dirty |= variant(
-                        ui,
-                        &mut ctx,
-                        &kinds,
-                        &kinds.rule_conditions,
-                        when,
-                        "rule/when",
-                        defaults,
-                        0,
-                    );
-                }
-                None => {
-                    let mut when = json!({"kind":"always"});
-                    if variant(
-                        ui,
-                        &mut ctx,
-                        &kinds,
-                        &kinds.rule_conditions,
-                        &mut when,
-                        "rule/when",
-                        defaults,
-                        0,
-                    ) {
-                        draft.value["when"] = when;
-                        draft.dirty = true;
-                    }
-                }
-            }
-            ui.label(RichText::new("actions").small().color(MUTED));
-            let list = draft.value["actions"].as_array_mut();
-            if let Some(list) = list {
-                let n = list.len();
-                for (k, a) in list.iter_mut().enumerate().take(64) {
-                    ui.push_id(("rule_action", k), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("{k}")).small().monospace());
-                            if ui
-                                .add_enabled(k > 0, egui::Button::new("Up").small())
-                                .clicked()
-                            {
-                                move_action = Some((k, k - 1));
-                            }
-                            if ui
-                                .add_enabled(k + 1 < n, egui::Button::new("Down").small())
-                                .clicked()
-                            {
-                                move_action = Some((k, k + 1));
-                            }
-                            if ui.small_button("x").clicked() {
-                                remove_action = Some(k);
-                            }
-                        });
-                        ui.indent("action", |ui| {
-                            draft.dirty |= variant(
-                                ui,
-                                &mut ctx,
-                                &kinds,
-                                &kinds.rule_actions,
-                                a,
-                                &format!("rule/actions/{k}"),
-                                defaults,
-                                0,
-                            );
-                        });
-                    });
-                }
-            }
-            let menu = ui.menu_button("+ Action", |ui| {
-                for k in &kinds.rule_actions {
-                    let r = ui.button(k.name);
-                    #[cfg(test)]
-                    GRAPH_RECTS.with(|g| {
-                        g.borrow_mut()
-                            .push((format!("graph:rule:action:{}", k.name), r.rect))
-                    });
-                    if r.clicked() {
-                        add_action = Some(k.name);
-                        ui.close_menu();
-                    }
-                }
-            });
-            if let Some(m) = ctx.rects.as_deref_mut() {
-                m.insert("graph:rule:add_action".into(), menu.response.rect);
-            }
-        }
-        if let Some(list) = draft.value["actions"].as_array_mut() {
-            if let Some(k) = remove_action.filter(|k| *k < list.len()) {
-                list.remove(k);
-                draft.dirty = true;
-            }
-            if let Some((from, to)) =
-                move_action.filter(|(f, t)| *f < list.len() && *t < list.len())
-            {
-                let a = list.remove(from);
-                list.insert(to, a);
-                draft.dirty = true;
-            }
-            if let Some(name) = add_action {
-                if let Some(k) = kinds.rule_actions.iter().find(|k| k.name == name) {
-                    let mut v = k.template.clone();
-                    if v.get("variable").is_some_and(|x| x == "") && !defaults.0.is_empty() {
-                        v["variable"] = json!(defaults.0);
-                    }
-                    if v.get("event").is_some_and(|x| x == "") && !defaults.1.is_empty() {
-                        v["event"] = json!(defaults.1);
-                    }
-                    list.push(v);
-                    draft.dirty = true;
-                }
-            }
-        }
-        let mut write = None;
-        if draft.dirty {
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                draft.value = draft.base.clone();
-                draft.dirty = false;
-            } else if settled(ui, self.saving) {
-                write = self.rule_write(&draft);
-                draft.base = draft.value.clone();
-                draft.dirty = false;
-            }
-        }
-        self.graph.rule = Some(draft);
-        self.graph.kinds = Some(kinds);
-        actions.extend(write);
     }
 
     /// One `set rules[id=ID] FIELD VALUE` per field the draft changed, in one revision, if
@@ -2134,6 +1200,7 @@ impl Editor {
             base,
             value,
             dirty: true,
+            form: Default::default(),
         });
     }
 
