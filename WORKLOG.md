@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2027-01-01 — Claude (Opus 5.6) — The behavior overlay of Play and the canvas of the UI Editor on Axiom UI (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `ea89bd8..268470b`.
+
+**Done:** the overlay is painted by `play_bars.rs` (`Hud::paint`). The canvas is `editor/ui_canvas.rs`: the game's `ContentHud` lays the document out once at the reference size, a panel draws it scaled (`canvas.rs`: `Mark::Scene`), a second panel draws outlines and hints. Name tags: `nameplate::draw` for both. What behaves differently is in PLAN.md; G-123 is closed.
+
+**Checked:** full gate (debug) 2100 passed / 0 failed / 14 ignored, fmt, clippy, doc, B1–B3, external plugin fixture; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20270101-055851-668`); 14 of 14 mutants caught (one only after an assertion was added; one showed a needless sort, now removed); pictures at 100 % and 200 % and of the overlay looked at. Not tried by hand in a window. No timing was measured.
+
+**Known:** a document the HUD refuses is tried again when it or the resolution changes. The canvas keeps its pictures on the GPU while its tab is closed.
+
+**Next:** the console of Play (text input that does not come from egui, with IME), the ground round the camera preview of the Inspector, the name that follows the pointer while dragging, the dropdown of the snap window; then plan M10 (remove egui).
+
 ## 2027-01-01 — Claude (Opus 5.6) — The host's bars over a running game on Axiom UI (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `fdc9a9e..95615df`.
