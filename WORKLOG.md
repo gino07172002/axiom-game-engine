@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2026-12-31 — Claude (Opus 5.6) — The overview of graphs, Frame and Fullscreen, the notes of the UI Editor on Axiom UI (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `a7eb397..2381c54`.
+
+**Done:** the Overview of the Graphs tab is one virtual list with headings that fold (`editor/overview.rs`), made anew only when the world or a fold changes. Frame and Fullscreen moved from the lower right corner of the Scene view to its toolbar: the tooltip of a panel only hangs below it, and there is no room below that corner. The two notes of the UI Editor (no document, one that does not compile) are a panel.
+
+**Checked:** full gate (debug) 2074 passed / 0 failed / 12 ignored, fmt, clippy, B1–B3, external plugin fixture; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261231-215203-296`); 4 of 4 mutants caught; pictures of the overview and the toolbar looked at. Not tried by hand in the window.
+
+**Found:** Axiom UI has had floating dock windows, tab titles and icons, and the overflow menu since its M11 (`89a4aff` has them), so G-82 and G-83 no longer hold the dock back. Read in its code, not tried in the engine yet.
+
+**Next:** the dock (plan first): the saved layouts, dragging a tab out and back, the 3D views below, and clicks on windows that overlap.
+
 ## 2026-12-31 — Claude (Opus 5.6) — Preferences, the snap steps and the VFX values on Axiom UI (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `11ac13b..fca8ebe`.
