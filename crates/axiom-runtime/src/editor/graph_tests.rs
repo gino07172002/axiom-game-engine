@@ -426,6 +426,42 @@ fn play_highlights_each_agents_current_state() {
     }
     let shown = h.editor.panels.rect("graph_overlay", "canvas").unwrap();
     assert!(shown.width() >= 260.0 && shown.height() >= 120.0, "{shown}");
+    // Folded only its title is left, at the lower edge; and back.
+    let name = "live_graph.window";
+    let frame = |h: &Harness| h.editor.panels.rect(name, "frame").unwrap();
+    let whole = frame(&h);
+    for folded in [true, false] {
+        let at = h.editor.window_button(name, false).unwrap().center();
+        for events in [
+            vec![Event::PointerMoved(at)],
+            vec![button(at, true)],
+            vec![button(at, false)],
+            vec![],
+            vec![],
+        ] {
+            let (editor, runtime) = (&mut h.editor, &h.runtime);
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = h
+                .ctx
+                .run(input, |ctx| editor.play_graph_overlay(ctx, runtime));
+        }
+        let now = frame(&h);
+        assert_eq!(now.max.y, whole.max.y);
+        assert_eq!(now.height() < 40.0, folded, "{now}");
+        assert_eq!(now == whole, !folded);
+    }
+}
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
 }
 
 #[test]

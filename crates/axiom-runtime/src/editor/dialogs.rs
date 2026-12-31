@@ -7,9 +7,10 @@ use super::commands::{Command, Palette, COMMANDS};
 use super::panel::{Panel, Spec};
 use super::parts::{self, control, Control, FIELD};
 use super::rows::{Cell, Row, Text};
+use super::window::{At, Window};
 use super::{layout, theme, Action, Editor};
 use axiom_ui::PointerButton;
-use egui::{Color32, Ui};
+use egui::{vec2, Color32, Ui};
 
 const ROW: f32 = 24.0;
 const PALETTE_WIDTH: f32 = 460.0;
@@ -113,18 +114,19 @@ impl Editor {
             return;
         };
         let mut run = None;
-        egui::Area::new(egui::Id::new("command_palette"))
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 70.0])
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_width(PALETTE_WIDTH);
-                    self.show_bar(ui, "palette", palette_spec, |e, ui, panel| {
-                        run = e.palette_frame(ui, panel, &mut palette)?;
-                        Ok(())
-                    });
-                });
+        let window = Window {
+            name: "palette.window",
+            size: vec2(PALETTE_WIDTH, self.panels.bar_height("palette")),
+            at: At::Top(70.0),
+            order: egui::Order::Foreground,
+            ..Default::default()
+        };
+        self.show_window(ctx, window, |e, ui| {
+            e.show_bar(ui, "palette", palette_spec, |e, ui, panel| {
+                run = e.palette_frame(ui, panel, &mut palette)?;
+                Ok(())
             });
+        });
         let keep = run.is_none() && !ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if let Some(id) = run {
             self.invoke(id, actions);
@@ -243,19 +245,20 @@ impl Editor {
         let Some(mut name) = self.layout.save_as.take() else {
             return;
         };
-        let (mut open, mut save) = (true, false);
-        egui::Window::new("Save Layout As")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 90.0])
-            .show(ctx, |ui| {
-                ui.set_width(SAVE_WIDTH);
-                self.show_bar(ui, "save_layout", save_spec, |e, ui, panel| {
-                    save = e.save_layout_frame(ui, panel, &mut name)?;
-                    Ok(())
-                });
+        let mut save = false;
+        let window = Window {
+            name: "save_layout.window",
+            title: "Save Layout As",
+            size: vec2(SAVE_WIDTH, self.panels.bar_height("save_layout")),
+            close: true,
+            ..Default::default()
+        };
+        let open = self.show_window(ctx, window, |e, ui| {
+            e.show_bar(ui, "save_layout", save_spec, |e, ui, panel| {
+                save = e.save_layout_frame(ui, panel, &mut name)?;
+                Ok(())
             });
+        });
         if save {
             if let Err(e) = self.run_command_with("layout.save_as", Some(&name)) {
                 self.set_error(format!("{e:#}"));
@@ -302,15 +305,17 @@ impl Editor {
         if !self.show_shortcuts {
             return;
         }
-        let mut open = true;
-        egui::Window::new("Keyboard Shortcuts")
-            .open(&mut open)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.set_width(SHORTCUTS_WIDTH);
-                self.show_bar(ui, "shortcuts", shortcuts_spec, Self::shortcuts_frame);
-            });
-        self.show_shortcuts = open;
+        let window = Window {
+            name: "shortcuts.window",
+            title: "Keyboard Shortcuts",
+            size: vec2(SHORTCUTS_WIDTH, self.panels.bar_height("shortcuts")),
+            at: At::Free,
+            close: true,
+            ..Default::default()
+        };
+        self.show_shortcuts = self.show_window(ctx, window, |e, ui| {
+            e.show_bar(ui, "shortcuts", shortcuts_spec, Self::shortcuts_frame);
+        });
     }
 
     fn shortcuts_frame(&mut self, ui: &mut Ui, panel: &mut Panel) -> anyhow::Result<()> {

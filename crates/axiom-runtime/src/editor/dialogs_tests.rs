@@ -811,3 +811,66 @@ fn a_pick_pressed_on_a_merge_listed_anew_before_it_was_drawn_is_none() {
     h.frame();
     assert!(h.editor.merge.theirs.is_empty());
 }
+
+#[test]
+fn a_window_is_dragged_by_its_title_and_closed_with_its_button() {
+    let mut h = Harness::new();
+    h.editor.show_prefs = true;
+    settle(&mut h);
+    let name = "preferences.window";
+    let frame = |h: &Harness| h.editor.panels.rect(name, "frame").unwrap();
+    let first = frame(&h);
+    assert_eq!(first.center().x, h.screen.x * 0.5);
+    let title = first.min + egui::vec2(60.0, 16.0);
+    let drag = |h: &mut Harness, from: Pos2, to: Pos2| {
+        h.run(vec![Event::PointerMoved(from)]);
+        h.press(from, true);
+        h.run(vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+        h.run(vec![Event::PointerMoved(to)]);
+        h.press(to, false);
+        settle(h);
+    };
+    drag(&mut h, title, title + egui::vec2(-150.0, 40.0));
+    let moved = frame(&h);
+    assert_eq!(moved, first.translate(egui::vec2(-150.0, 40.0)));
+    // What is in it came along, and works there.
+    assert!(moved.contains(h.at("prefs:grid")));
+    let grid = h.editor.prefs.grid;
+    let at = h.at("prefs:grid");
+    click(&mut h, at);
+    assert_ne!(h.editor.prefs.grid, grid);
+    // Not by what is in it, and not out of the window.
+    let inside = moved.max - egui::vec2(20.0, 6.0);
+    drag(&mut h, inside, inside + egui::vec2(50.0, 50.0));
+    assert_eq!(frame(&h), moved);
+    let title = moved.min + egui::vec2(60.0, 16.0);
+    drag(&mut h, title, Pos2::new(1270.0, 760.0));
+    assert_eq!(frame(&h).max, h.screen.to_pos2());
+    // Its button is marked under the pointer, and only a whole click closes it.
+    let close = h.editor.window_button(name, true).unwrap().center();
+    settle(&mut h);
+    h.editor.panels.mark_drawn();
+    h.frame();
+    assert!(!h.editor.panels.stale(name));
+    h.run(vec![Event::PointerMoved(close)]);
+    h.frame();
+    assert!(h.editor.panels.stale(name));
+    drag(&mut h, close, close - egui::vec2(100.0, 0.0));
+    assert!(h.editor.show_prefs);
+    drag(&mut h, close - egui::vec2(100.0, 0.0), close);
+    assert!(h.editor.show_prefs);
+    let close = h.editor.window_button(name, true).unwrap().center();
+    click(&mut h, close);
+    assert!(!h.editor.show_prefs);
+    // One with a place of its own stays there.
+    h.editor.layout.save_as = Some("a".into());
+    settle(&mut h);
+    let name = "save_layout.window";
+    let before = h.editor.panels.rect(name, "frame").unwrap();
+    let title = before.min + egui::vec2(60.0, 16.0);
+    drag(&mut h, title, title + egui::vec2(50.0, 50.0));
+    assert_eq!(h.editor.panels.rect(name, "frame").unwrap(), before);
+    let close = h.editor.window_button(name, true).unwrap().center();
+    click(&mut h, close);
+    assert!(h.editor.layout.save_as.is_none());
+}

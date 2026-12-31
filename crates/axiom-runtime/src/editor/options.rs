@@ -7,6 +7,7 @@ use super::bars::{hex, BarRun};
 use super::canvas::Key as Hash;
 use super::panel::{Panel, PanelMenu, Spec};
 use super::parts::{self, control, opens, Control, FIELD};
+use super::window::Window;
 use super::{theme, Action, Editor};
 use axiom_core::assets::AssetKind;
 use axiom_core::ops::{self, NewAsset};
@@ -862,18 +863,18 @@ impl Editor {
             return;
         };
         let (mut create, mut cancel) = (false, false);
-        egui::Window::new(dialog.title)
-            .id(egui::Id::new("create_options"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 90.0])
-            .show(ctx, |ui| {
-                ui.set_width(WIDTH);
-                self.show_bar(ui, "options", spec, |e, ui, panel| {
-                    (create, cancel) = e.options_frame(ui, panel, &mut dialog)?;
-                    Ok(())
-                });
+        let window = Window {
+            name: "options.window",
+            title: dialog.title,
+            size: egui::vec2(WIDTH, self.panels.bar_height("options")),
+            ..Default::default()
+        };
+        self.show_window(ctx, window, |e, ui| {
+            e.show_bar(ui, "options", spec, |e, ui, panel| {
+                (create, cancel) = e.options_frame(ui, panel, &mut dialog)?;
+                Ok(())
             });
+        });
         cancel |= ctx.input(|i| i.key_pressed(Key::Escape));
         let mut problem = None;
         if create && !cancel {

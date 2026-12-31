@@ -3,6 +3,7 @@
 use super::bars::{hex, Values};
 use super::panel::{Panel, Spec};
 use super::parts::{control, Control, FIELD};
+use super::window::{At, Window};
 use super::{theme, Editor};
 use egui::Ui;
 
@@ -122,15 +123,17 @@ impl Editor {
         if !self.show_prefs {
             return;
         }
-        let mut open = true;
-        egui::Window::new("Preferences")
-            .open(&mut open)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.set_width(WIDTH);
-                self.show_bar(ui, "preferences", prefs_spec, Self::preferences_frame);
-            });
-        self.show_prefs = open;
+        let window = Window {
+            name: "preferences.window",
+            title: "Preferences",
+            size: egui::vec2(WIDTH, self.panels.bar_height("preferences")),
+            at: At::Free,
+            close: true,
+            ..Default::default()
+        };
+        self.show_prefs = self.show_window(ctx, window, |e, ui| {
+            e.show_bar(ui, "preferences", prefs_spec, Self::preferences_frame);
+        });
     }
 
     fn preferences_frame(&mut self, ui: &mut Ui, panel: &mut Panel) -> anyhow::Result<()> {

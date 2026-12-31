@@ -7,6 +7,7 @@ use super::canvas::Key;
 use super::panel::{Panel, Spec};
 use super::parts::{control, Control, BUTTON};
 use super::rows::{Cell, Text, GAP};
+use super::window::{At, Window};
 use super::{theme, Action, Editor};
 use crate::jobs::{Job, Outcome};
 use axiom_core::{ops, Edit, Request, Store, World};
@@ -559,17 +560,19 @@ impl Editor {
             MergeSource::Proposal(id) => format!("Merge proposal #{id}"),
             MergeSource::Draft => "Merge Inspector draft".to_owned(),
         };
-        egui::Window::new(title)
-            .id(egui::Id::new("merge_window"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.set_width(WIDTH.min(ctx.screen_rect().width() - 40.0));
-                self.show_bar(ui, "merge", spec, |e, ui, panel| {
-                    e.merge_frame(ui, panel, source, &mut runs)
-                });
+        let width = WIDTH.min(ctx.screen_rect().width() - 40.0);
+        let window = Window {
+            name: "merge.window",
+            title: &title,
+            size: egui::vec2(width, self.panels.bar_height("merge")),
+            at: At::Centre,
+            ..Default::default()
+        };
+        self.show_window(ctx, window, |e, ui| {
+            e.show_bar(ui, "merge", spec, |e, ui, panel| {
+                e.merge_frame(ui, panel, source, &mut runs)
             });
+        });
         for (id, arg) in runs {
             match self.run_command_with(id, arg.as_deref()) {
                 Ok(more) => actions.extend(more),

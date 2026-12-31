@@ -4,6 +4,7 @@ use super::*;
 use crate::editor::bars::hex;
 use crate::editor::panel::{Panel, Spec};
 use crate::editor::theme::{ACCENT_SOFT, CARD, CONTROL, FIELD, TEXT};
+use crate::editor::window::Window;
 
 const WIDTH: f32 = 440.0;
 
@@ -118,18 +119,18 @@ impl Editor {
             return;
         };
         let mut close = false;
-        egui::Window::new("Build Game")
-            .id(egui::Id::new("build_game"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 90.0])
-            .show(ctx, |ui| {
-                ui.set_width(WIDTH);
-                self.show_bar(ui, "build", spec, |editor, ui, panel| {
-                    close = editor.build_frame(ui, panel, &mut dialog)?;
-                    Ok(())
-                });
+        let window = Window {
+            name: "build.window",
+            title: "Build Game",
+            size: egui::vec2(WIDTH, self.panels.bar_height("build")),
+            ..Default::default()
+        };
+        self.show_window(ctx, window, |e, ui| {
+            e.show_bar(ui, "build", spec, |editor, ui, panel| {
+                close = editor.build_frame(ui, panel, &mut dialog)?;
+                Ok(())
             });
+        });
         if !close {
             self.build.dialog = Some(dialog);
         }

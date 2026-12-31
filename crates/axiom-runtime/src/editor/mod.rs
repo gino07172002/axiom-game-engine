@@ -47,6 +47,7 @@ mod localization;
 mod shader_editor;
 mod tuning;
 mod vfx_editor;
+mod window;
 // AI co-editing (M10): change ghosts in the Scene view, field-wise conflict merge.
 pub(crate) mod ghost;
 pub(crate) mod merge;
@@ -582,6 +583,7 @@ pub(crate) struct Editor {
     lists: dock_lists::Lists,
     /// Dock panels (tabs, splits, floating windows) and their persisted layout.
     layout: layout::Layout,
+    windows: window::Windows,
     /// The Scene tab was drawn this frame (else the editor view is not rendered).
     scene_visible: bool,
     pub(crate) status: String,
@@ -805,6 +807,7 @@ impl Editor {
             hierarchy: Default::default(),
             lists: Default::default(),
             layout: Default::default(),
+            windows: Default::default(),
             scene_visible: true,
             status: "Ready".into(),
             error: false,

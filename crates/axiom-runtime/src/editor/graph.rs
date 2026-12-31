@@ -17,6 +17,7 @@ mod canvas_panel;
 mod side;
 use super::canvas::{CanvasCell, View as Look};
 use super::form_sheet::Shown;
+use super::window::{At, Window};
 use super::{Action, Dock, Editor};
 use crate::world::WorldRuntime;
 #[cfg(test)]
@@ -1236,20 +1237,18 @@ impl Editor {
                 GraphDoc::Fsm => "FSM",
                 GraphDoc::Animator => "Animator",
             };
-            egui::Window::new(format!("{kind} · {} (live)", model.machine))
-                .id(egui::Id::new("play_graph_overlay"))
-                .anchor(egui::Align2::LEFT_BOTTOM, [12.0, -12.0])
-                .resizable(false)
-                .collapsible(true)
-                .show(ctx, |ui| {
-                    let extent = model.nodes.iter().fold(vec2(260.0, 120.0), |e, n| {
-                        e.max(n.at.to_vec2() + NODE + vec2(16.0, 16.0))
-                    });
-                    let size = extent.min(vec2(720.0, 360.0));
-                    let (place, _) = ui.allocate_exact_size(size, Sense::hover());
-                    let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(place));
-                    self.graph_overlay_canvas(&mut inside, &model);
-                });
+            let extent = model.nodes.iter().fold(vec2(260.0, 120.0), |e, n| {
+                e.max(n.at.to_vec2() + NODE + vec2(16.0, 16.0))
+            });
+            let window = Window {
+                name: "live_graph.window",
+                title: &format!("{kind} · {} (live)", model.machine),
+                size: extent.min(vec2(720.0, 360.0)),
+                at: At::LowerLeft,
+                fold: true,
+                ..Default::default()
+            };
+            self.show_window(ctx, window, |e, ui| e.graph_overlay_canvas(ui, &model));
         }
         self.graph.model = Some(model);
     }
