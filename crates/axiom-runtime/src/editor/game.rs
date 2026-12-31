@@ -8,7 +8,7 @@ use super::ui::{ACCENT, MUTED};
 use super::{Action, Editor};
 use crate::presentation::{RenderFrame, RenderView};
 use crate::world::WorldRuntime;
-use egui::{Rect, Ui};
+use egui::{Color32, Rect, Ui};
 use serde_json::{json, Value};
 
 /// Game tab aspect presets (letterboxed inside the tab body).
@@ -569,7 +569,8 @@ impl Editor {
         let body = ui.available_rect_before_wrap();
         let rect = fit(body, self.aspect());
         let response = ui.allocate_rect(body, egui::Sense::click());
-        let painter = ui.painter_at(body);
+        let marks = self.game_marks.clone();
+        let painter = marks.sketch(ui.ctx(), body);
         // Letterbox: everything outside the game area is painted; the area itself stays
         // transparent so the views drawn underneath show.
         for bar in [
@@ -585,7 +586,7 @@ impl Editor {
             ),
         ] {
             if bar.is_positive() {
-                painter.rect_filled(bar, 0.0, super::theme::BACKDROP);
+                painter.rect(bar, 0.0, super::theme::BACKDROP, None);
             }
         }
         self.game.rect = if rect.width() >= MIN_VIEW && rect.height() >= MIN_VIEW {
@@ -606,12 +607,12 @@ impl Editor {
                 .iter()
                 .any(|e| e.camera.as_ref().is_some_and(|c| c.active));
         if !has_view {
-            painter.rect_filled(rect, 0.0, super::theme::FIELD);
+            painter.rect(rect, 0.0, super::theme::FIELD, None);
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 "No active camera · pick one above",
-                egui::FontId::proportional(13.0),
+                13.0,
                 MUTED,
             );
         }
@@ -623,14 +624,11 @@ impl Editor {
                 self.game.capture_request = true;
             }
             if self.game.input {
-                painter.rect_stroke(
-                    rect.shrink(1.0),
-                    0.0,
-                    egui::Stroke::new(2.0_f32, ACCENT),
-                    egui::StrokeKind::Inside,
-                );
+                let edge = egui::Stroke::new(2.0_f32, ACCENT);
+                painter.rect(rect.shrink(1.0), 0.0, Color32::TRANSPARENT, Some(edge));
             }
         }
+        self.show_sketch(ui, "game_marks", &marks, painter);
     }
 
     /// `observe` → `editor.play` / `editor.game`.

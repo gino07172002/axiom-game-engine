@@ -442,3 +442,31 @@ fn the_menu_of_the_cameras_closes_when_the_world_changes() {
     bars.frame(&h.editor);
     assert!(bars.entry("second").is_none());
 }
+
+/// The marks over the Scene are drawn again when one changed, not for the frame rate, and the
+/// pointer goes through them.
+#[test]
+fn the_marks_over_the_scene_are_drawn_again_only_when_they_change() {
+    let mut h = Harness::new();
+    h.frame();
+    h.frame();
+    let texts = h.editor.scene_marks.texts();
+    assert!(texts.iter().any(|t| t == "Perspective"), "{texts:?}");
+    assert!(texts.iter().any(|t| t.starts_with("RMB orbit")));
+    assert_eq!(h.editor.fps_mark.texts(), ["FPS 0  |  0.0 ms"]);
+    h.editor.panels.mark_drawn();
+    h.editor.fps = 50.0;
+    h.frame();
+    assert_eq!(h.editor.fps_mark.texts(), ["FPS 50  |  20.0 ms"]);
+    assert!(h.editor.panels.stale("scene_fps"));
+    assert!(!h.editor.panels.stale("scene_marks"));
+    h.editor.run_command("view.top").unwrap();
+    h.frame();
+    assert!(h.editor.panels.stale("scene_marks"));
+    // Nor is the frame of the Game.
+    h.editor.run_command("window.game").unwrap();
+    h.frame();
+    h.editor.panels.mark_drawn();
+    h.frame();
+    assert!(!h.editor.panels.stale("game_marks"));
+}

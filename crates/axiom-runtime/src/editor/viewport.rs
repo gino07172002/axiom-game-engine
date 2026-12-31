@@ -1,8 +1,9 @@
+use super::canvas::Sketch;
 use super::panel::{PanelItem, PanelMenu};
 use super::{Action, Editor};
 use crate::{presentation::RenderView, world::WorldRuntime};
 use axiom_core::{Camera, Projection, Transform};
-use egui::{pos2, vec2, Color32, PointerButton, Pos2, Rect, Stroke, Vec2};
+use egui::{pos2, vec2, Align2, Color32, PointerButton, Pos2, Rect, Stroke, Vec2};
 use glam::{EulerRot, Mat4, Quat, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
@@ -624,10 +625,10 @@ pub(super) fn mesh_bounds(mesh: &crate::presentation::MeshFrame) -> Option<Mat4>
     })
 }
 
-fn draw_box(painter: &egui::Painter, view: &ProjectionView, matrix: Mat4, color: Color32) {
+fn draw_box(painter: &Sketch, view: &ProjectionView, matrix: Mat4, color: Color32) {
     draw_box_stroke(painter, view, matrix, Stroke::new(1.2_f32, color));
 }
-fn draw_box_stroke(painter: &egui::Painter, view: &ProjectionView, matrix: Mat4, stroke: Stroke) {
+fn draw_box_stroke(painter: &Sketch, view: &ProjectionView, matrix: Mat4, stroke: Stroke) {
     for i in 0..8 {
         let corner = |j: usize| {
             Vec3::new(
@@ -653,7 +654,7 @@ fn draw_box_stroke(painter: &egui::Painter, view: &ProjectionView, matrix: Mat4,
 /// (with a line between), green added, red removed, amber changed in place (colours distinct
 /// from the component gizmos). Returns boxes drawn.
 fn draw_ghosts(
-    painter: &egui::Painter,
+    painter: &Sketch,
     view: &ProjectionView,
     ghosts: &super::ghost::Ghosts,
     label: &str,
@@ -689,20 +690,14 @@ fn draw_ghosts(
         }
     }
     // Caption at the top left (the bottom left holds the FPS readout), on a dark chip.
-    let galley = painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(12.5), goes);
-    let at = view.rect.left_top() + vec2(12.0, 10.0);
-    painter.rect_filled(
-        Rect::from_min_size(at, galley.size()).expand2(vec2(7.0, 4.0)),
-        4.0,
-        Color32::from_black_alpha(170),
-    );
-    painter.galley(at, galley, goes);
+    let (at, align) = (view.rect.left_top() + vec2(5.0, 6.0), Align2::LEFT_TOP);
+    painter.chip(at, align, label.into(), 12.5, (vec2(7.0, 4.0), 4.0), goes);
     ghosts.boxes.len()
 }
 
-fn draw_line(painter: &egui::Painter, view: &ProjectionView, a: Vec3, b: Vec3, stroke: Stroke) {
+fn draw_line(painter: &Sketch, view: &ProjectionView, a: Vec3, b: Vec3, stroke: Stroke) {
     if let (Some(a), Some(b)) = (view.project(a), view.project(b)) {
-        painter.line_segment([a, b], stroke);
+        painter.line([a, b], stroke);
     }
 }
 
@@ -752,8 +747,8 @@ impl Handles {
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
     }
-    fn draw(&self, painter: &egui::Painter, tool: Tool, highlighted: Option<usize>) {
-        painter.circle_filled(self.pivot, 3.5, Color32::WHITE);
+    fn draw(&self, painter: &Sketch, tool: Tool, highlighted: Option<usize>) {
+        painter.circle(self.pivot, 3.5, Color32::WHITE, None);
         for (i, tip) in self.tips.iter().enumerate() {
             let Some(tip) = tip else { continue };
             let stroke = Stroke::new(
@@ -771,22 +766,23 @@ impl Handles {
             if tool == Tool::Move {
                 painter.arrow(self.pivot, vector, stroke);
             } else {
-                painter.line_segment([self.pivot, *tip], stroke);
+                painter.line([self.pivot, *tip], stroke);
                 if tool == Tool::Scale {
-                    painter.rect_filled(
+                    painter.rect(
                         Rect::from_center_size(*tip, Vec2::splat(8.0)),
                         1.5,
                         stroke.color,
+                        None,
                     );
                 } else {
-                    painter.circle_stroke(*tip, 5.0, stroke);
+                    painter.circle(*tip, 5.0, Color32::TRANSPARENT, Some(stroke));
                 }
             }
-            painter.text(
+            painter.mono(
                 *tip + vec2(7.0, -7.0),
-                egui::Align2::LEFT_BOTTOM,
+                Align2::LEFT_BOTTOM,
                 ["X", "Y", "Z"][i],
-                egui::FontId::monospace(11.0),
+                11.0,
                 stroke.color,
             );
         }
@@ -897,15 +893,14 @@ fn marquee_hits(
 
 /// Counts what it draws so tests can check the gizmo toggle.
 struct Pen<'a> {
-    painter: &'a egui::Painter,
+    painter: &'a Sketch,
     view: &'a ProjectionView,
     shapes: usize,
 }
 impl Pen<'_> {
     fn line(&mut self, a: Vec3, b: Vec3, color: Color32) {
         if let (Some(a), Some(b)) = (self.view.project(a), self.view.project(b)) {
-            self.painter
-                .line_segment([a, b], Stroke::new(1.3_f32, color));
+            self.painter.line([a, b], Stroke::new(1.3_f32, color));
             self.shapes += 1;
         }
     }
@@ -921,13 +916,8 @@ impl Pen<'_> {
     }
     fn label(&mut self, at: Vec3, text: &str, color: Color32) {
         if let Some(p) = self.view.project(at) {
-            self.painter.text(
-                p + vec2(7.0, -6.0),
-                egui::Align2::LEFT_BOTTOM,
-                text,
-                egui::FontId::monospace(10.0),
-                color,
-            );
+            self.painter
+                .mono(p + vec2(7.0, -6.0), Align2::LEFT_BOTTOM, text, 10.0, color);
             self.shapes += 1;
         }
     }
@@ -1152,7 +1142,7 @@ fn draw_light_gizmo(
 /// Navigation grid overlay: outlines the cells around `focus` that the agent on `slot` (or a
 /// default 0.3 m agent) cannot enter. Bounded to `NAV_OVERLAY_SHAPES` outlines.
 fn draw_nav_grid(
-    painter: &egui::Painter,
+    painter: &Sketch,
     view: &ProjectionView,
     runtime: &WorldRuntime,
     focus: Vec3,
@@ -1220,7 +1210,7 @@ fn draw_nav_grid(
 /// boxes/capsules/spheres (scaled like `physics.step`, colored by physics role) and
 /// `fsm.agent` body radii. Returns the number of shapes drawn.
 fn draw_component_gizmos(
-    painter: &egui::Painter,
+    painter: &Sketch,
     view: &ProjectionView,
     runtime: &WorldRuntime,
     matrices: &[Mat4],
@@ -1764,7 +1754,8 @@ impl Editor {
         };
         self.viewport = rect;
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-        let painter = ui.painter_at(rect);
+        let marks = self.scene_marks.clone();
+        let painter = marks.sketch(ui.ctx(), rect);
         // While queued writes save, the runtime may already run one of them (newer than the
         // revision the editor adopted); picking and gizmos keep working on it.
         let ready = self.rev == runtime.rev || (self.saving > 0 && runtime.rev > self.rev);
@@ -1918,7 +1909,12 @@ impl Editor {
                     } else {
                         Color32::from_rgb(180, 203, 225)
                     };
-                    painter.circle_stroke(point, 4.0, Stroke::new(1.2_f32, color));
+                    painter.circle(
+                        point,
+                        4.0,
+                        Color32::TRANSPARENT,
+                        Some(Stroke::new(1.2_f32, color)),
+                    );
                     if entity.camera.is_some() {
                         draw_line(
                             &painter,
@@ -2070,7 +2066,7 @@ impl Editor {
                     }
                 }
                 if let Some(p) = view.project(point.at) {
-                    painter.circle_filled(p, 5.0, Color32::from_rgb(255, 214, 92));
+                    painter.circle(p, 5.0, Color32::from_rgb(255, 214, 92), None);
                 }
                 if down {
                     self.scene_input.point_drag = Some(point);
@@ -2096,12 +2092,8 @@ impl Editor {
             .dnd_hover_payload::<super::asset_browser::AssetDrag>()
             .is_some()
         {
-            ui.painter_at(rect).rect_stroke(
-                rect.shrink(1.5),
-                0.0,
-                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(105, 222, 195)),
-                egui::StrokeKind::Inside,
-            );
+            let edge = Stroke::new(2.0_f32, Color32::from_rgb(105, 222, 195));
+            painter.rect(rect.shrink(1.5), 0.0, Color32::TRANSPARENT, Some(edge));
         }
         if let Some(drag) = response.dnd_release_payload::<super::asset_browser::AssetDrag>() {
             if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
@@ -2204,13 +2196,9 @@ impl Editor {
             if escape {
                 self.scene_input.marquee = None;
             } else if down {
-                painter.rect_filled(area, 0.0, Color32::from_rgba_unmultiplied(90, 150, 255, 26));
-                painter.rect_stroke(
-                    area,
-                    0.0,
-                    Stroke::new(1.0_f32, Color32::from_rgb(140, 190, 255)),
-                    egui::StrokeKind::Inside,
-                );
+                let edge = Stroke::new(1.0_f32, Color32::from_rgb(140, 190, 255));
+                let fill = Color32::from_rgba_unmultiplied(90, 150, 255, 26);
+                painter.rect(area, 0.0, fill, Some(edge));
             } else {
                 self.scene_input.marquee = None;
                 let keep = |i: usize, id: &str| visible(i) && !skip(id);
@@ -2245,12 +2233,9 @@ impl Editor {
                 Color32::WHITE
             };
             let size = if chosen { 5.0 } else { 3.5 };
-            painter.rect_stroke(
-                Rect::from_center_size(*at, vec2(size, size) * 2.0),
-                0.0,
-                Stroke::new(1.5_f32, color),
-                egui::StrokeKind::Middle,
-            );
+            let place = Rect::from_center_size(*at, Vec2::splat(size * 2.0 + 1.5));
+            let edge = Stroke::new(1.5_f32, color);
+            painter.rect(place, 0.0, Color32::TRANSPARENT, Some(edge));
         }
         self.scene_input.point_handles = point_handles.iter().map(|(_, s, _)| *s).collect();
         // Secondary selections: thinner, cooler outline.
@@ -2293,9 +2278,9 @@ impl Editor {
         let anchor = rect.left_bottom() + vec2(176.0, -16.0);
         painter.text(
             anchor,
-            egui::Align2::LEFT_BOTTOM,
+            Align2::LEFT_BOTTOM,
             "RMB orbit  RMB+WASD/QE fly  MMB pan  Wheel zoom  F frame  Drag box-select",
-            egui::FontId::proportional(11.5),
+            11.5,
             Color32::from_rgba_unmultiplied(216, 225, 238, 170),
         );
         // Axis view cube: click X/Y/Z for Right/Top/Front (again for the opposite side), the
@@ -2303,25 +2288,25 @@ impl Editor {
         let axes = cube_origin(rect);
         for label in &cube {
             if label.key == "mode" {
-                painter.text(
+                painter.mono(
                     label.at,
-                    egui::Align2::CENTER_CENTER,
-                    format!(
+                    Align2::CENTER_CENTER,
+                    &format!(
                         "{}{}",
                         self.orbit.mode.name(),
                         if self.orbit.ortho() { " (ortho)" } else { "" }
                     ),
-                    egui::FontId::monospace(10.0),
+                    10.0,
                     label.color,
                 );
                 continue;
             }
-            painter.line_segment([axes, label.at], Stroke::new(2.0_f32, label.color));
-            painter.text(
+            painter.line([axes, label.at], Stroke::new(2.0_f32, label.color));
+            painter.mono(
                 label.at,
-                egui::Align2::CENTER_BOTTOM,
+                Align2::CENTER_BOTTOM,
                 label.text,
-                egui::FontId::monospace(10.0),
+                10.0,
                 label.color,
             );
         }
@@ -2329,9 +2314,9 @@ impl Editor {
         if now < self.scene_input.speed_hint_until {
             painter.text(
                 rect.center_bottom() + vec2(0.0, -40.0),
-                egui::Align2::CENTER_BOTTOM,
-                format!("Fly speed {:.1} m/s", self.prefs.fly_speed),
-                egui::FontId::proportional(14.0),
+                Align2::CENTER_BOTTOM,
+                &format!("Fly speed {:.1} m/s", self.prefs.fly_speed),
+                14.0,
                 Color32::from_rgb(255, 222, 140),
             );
             ui.ctx().request_repaint();
@@ -2339,12 +2324,15 @@ impl Editor {
         if !ready {
             painter.text(
                 rect.center_top() + vec2(0.0, 16.0),
-                egui::Align2::CENTER_TOP,
-                format!("Showing last renderable revision {}", runtime.rev),
-                egui::FontId::proportional(13.0),
+                Align2::CENTER_TOP,
+                &format!("Showing last renderable revision {}", runtime.rev),
+                13.0,
                 Color32::from_rgb(255, 188, 106),
             );
         }
+        self.scene_frame(&painter);
+        self.show_sketch(ui, "scene_marks", &marks, painter);
+        self.scene_fps(ui);
     }
 }
 
@@ -3533,7 +3521,7 @@ mod tests {
         for _ in 0..3 {
             frame(&ctx, &mut editor, &runtime, vec![]);
         }
-        let on = frame_with(&ctx, &mut editor, &runtime, vec![], egui::Modifiers::NONE);
+        let on = editor.scene_marks.count();
         let gizmos = editor.scene_input.gizmo_shapes;
         // Camera frustum, 15 nav.blocker rectangles and 6 FSM agents (circle + label) exist;
         // how many project in front of the default orbit depends on the layout.
@@ -3544,11 +3532,11 @@ mod tests {
             .len();
         editor.run_command("view.gizmos").unwrap();
         frame(&ctx, &mut editor, &runtime, vec![]);
-        let off = frame_with(&ctx, &mut editor, &runtime, vec![], egui::Modifiers::NONE);
+        let off = editor.scene_marks.count();
         assert_eq!(editor.scene_input.gizmo_shapes, 0);
-        // Only the gizmos disappear (the toolbar toggle may differ by its highlight).
+        // Only the gizmos disappear; those beside the view were not drawn.
         assert!(
-            on - off >= gizmos && on - off <= gizmos + 1,
+            on - off > 50 && on - off <= gizmos,
             "on {on} off {off} gizmos {gizmos}"
         );
         // Painter-only overlays: the rendered scene is identical, and play never sees them.

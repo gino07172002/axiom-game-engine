@@ -1,3 +1,4 @@
+use super::canvas::Sketch;
 use super::icons::Icon;
 use super::{theme, Action, Dock, Editor};
 use crate::world::WorldRuntime;
@@ -282,42 +283,45 @@ impl Editor {
             .inner_margin(Margin::symmetric(8, 6))
             .show(ui, |ui| self.scene_bar(ui, actions));
         self.scene_view(ui, runtime, actions);
-        self.viewport_overlay(ui);
     }
 
-    /// Over the scene view: its rounded frame, and the FPS chip left of the hint line.
-    fn viewport_overlay(&self, ui: &Ui) {
+    /// The rounded frame of the scene view: the view is composited as a rectangle, the panel
+    /// colour covers its corners.
+    pub(super) fn scene_frame(&self, painter: &Sketch) {
+        let rect = self.viewport;
+        if rect.is_positive() && rect.height() >= 80.0 {
+            painter.round_corners(rect, 10.0, SURFACE);
+            let edge = egui::Stroke::new(1.0_f32, theme::BORDER);
+            painter.rect(rect, 10.0, Color32::TRANSPARENT, Some(edge));
+        }
+    }
+
+    /// The frame rate, left of the hint line of the scene view. It changes all the time: a small
+    /// panel of its own, so that the other marks need not be drawn again.
+    pub(super) fn scene_fps(&mut self, ui: &mut Ui) {
         let rect = self.viewport;
         if !rect.is_positive() || rect.height() < 80.0 {
             return;
         }
-        let painter = ui.painter_at(rect);
-        // Rounded frame: the view is composited as a rectangle; the panel colour masks its
-        // corners and a 1 px border outlines it.
-        theme::round_corners(&painter, rect, 10.0, SURFACE);
-        painter.rect_stroke(
-            rect,
-            10.0,
-            egui::Stroke::new(1.0_f32, theme::BORDER),
-            egui::StrokeKind::Inside,
-        );
         let ms = if self.fps > 0.0 {
             1000.0 / self.fps
         } else {
             0.0
         };
-        let galley = painter.layout_no_wrap(
+        let at = rect.left_bottom() + egui::vec2(12.0, -12.0);
+        let area =
+            egui::Rect::from_min_max(at - egui::vec2(0.0, 32.0), at + egui::vec2(160.0, 0.0));
+        let marks = self.fps_mark.clone();
+        let painter = marks.sketch(ui.ctx(), area.intersect(rect));
+        painter.chip(
+            at,
+            egui::Align2::LEFT_BOTTOM,
             format!("FPS {:.0}  |  {ms:.1} ms", self.fps),
-            egui::FontId::proportional(12.0),
+            12.0,
+            (egui::vec2(10.0, 6.0), 8.0),
             theme::TEXT,
         );
-        let size = galley.size() + egui::vec2(20.0, 12.0);
-        let chip = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + 12.0, rect.bottom() - 12.0 - size.y),
-            size,
-        );
-        painter.rect_filled(chip, 8.0, Color32::from_black_alpha(170));
-        painter.galley(chip.min + egui::vec2(10.0, 6.0), galley, theme::TEXT);
+        self.show_sketch(ui, "scene_fps", &marks, painter);
     }
 
     /// Undo / redo. While writes are saving, the step they will push may not exist yet; the

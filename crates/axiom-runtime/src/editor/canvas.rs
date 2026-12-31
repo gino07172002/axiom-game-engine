@@ -10,7 +10,8 @@ use axiom_ui::{
     ResourceHandle, Shape, StrokeStyle, TextAlign, TextMeasurer, TypedValue, WidgetEventCtx,
     WidgetPaintCtx, WidgetPaintProvider,
 };
-use egui::{pos2, vec2, Align, Align2, Color32, Pos2, Vec2};
+use egui::{pos2, vec2, Align, Align2, Color32, Pos2, Stroke, Vec2};
+use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -142,6 +143,8 @@ pub(crate) struct Canvas {
     /// `marks` with its texts measured, until they change.
     laid: Vec<DisplayCmd>,
     fresh: bool,
+    /// The marks before the last ones, for their memory ([`CanvasCell::sketch`]).
+    spare: Vec<Mark>,
     /// Times it was drawn (tests: not per frame).
     #[cfg(test)]
     pub paints: usize,
@@ -150,17 +153,27 @@ pub(crate) struct Canvas {
     pub places: Vec<(String, egui::Rect)>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 enum Mark {
     Draw(DisplayCmd),
-    /// A text on a background of its own size.
-    Label {
-        at: Pos2,
-        text: String,
-        size: f32,
-        ink: Color32,
-        back: Color32,
-    },
+    Label(Label),
     Clip(egui::Rect, Vec<Mark>),
+}
+
+/// A text on a background of its own size.
+#[derive(Clone, Debug, PartialEq)]
+struct Label {
+    at: Pos2,
+    /// Which point of the background is at `at`.
+    align: Align2,
+    text: String,
+    size: f32,
+    mono: bool,
+    /// Beside the text, above and below it.
+    pad: Vec2,
+    radius: f32,
+    ink: Color32,
+    back: Color32,
 }
 
 impl Canvas {
@@ -444,13 +457,17 @@ impl Painter<'_> {
 
     /// A text with its middle at `at`, on a background that fits it.
     pub(crate) fn label(&mut self, at: Pos2, text: &str, size: f32, [ink, back]: [Color32; 2]) {
-        self.marks.push(Mark::Label {
+        self.marks.push(Mark::Label(Label {
             at,
+            align: Align2::CENTER_CENTER,
             text: text.to_owned(),
             size,
+            mono: false,
+            pad: vec2(4.0, 0.0),
+            radius: 3.0,
             ink,
             back,
-        });
+        }));
     }
 
     /// What `draw` draws shows only inside `rect`.
@@ -477,23 +494,20 @@ fn lay_out(m: &dyn TextMeasurer, marks: &[Mark], out: &mut Vec<DisplayCmd>) {
     for mark in marks {
         match mark {
             Mark::Draw(command) => out.push(command.clone()),
-            Mark::Label {
-                at,
-                text,
-                size,
-                ink,
-                back,
-            } => {
-                let width = wide(m, text, *size, false);
-                let place = egui::Rect::from_center_size(*at, vec2(width + 8.0, size * 1.35));
+            Mark::Label(label) => {
+                let (text, size) = (&label.text, label.size);
+                let width = wide(m, text, size, label.mono);
+                let room = vec2(width, size * 1.35) + label.pad * 2.0;
+                let place = label.align.anchor_size(label.at, room);
                 let mut both = vec![];
                 let mut painter = Painter {
                     marks: &mut both,
                     #[cfg(test)]
                     places: &mut vec![],
                 };
-                painter.rect(place, 3.0, *back, None);
-                painter.text(*at, Align2::CENTER_CENTER, text, *size, *ink);
+                painter.rect(place, label.radius, label.back, None);
+                let middle = Align2::CENTER_CENTER;
+                painter.run(place.center(), middle, text, size, label.ink, label.mono);
                 lay_out(m, &both, out);
             }
             Mark::Clip(rect, marks) => {
@@ -522,9 +536,173 @@ impl CanvasCell {
         // Only this thread uses it; a panic while it was held left at worst half a drawing.
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
+    /// A drawing for this canvas at `area` of the window, made anew each frame.
+    pub(crate) fn sketch(&self, ctx: &egui::Context, area: egui::Rect) -> Sketch {
+        let mut marks = std::mem::take(&mut self.get().spare);
+        marks.clear();
+        Sketch {
+            marks: RefCell::new(marks),
+            area,
+            ctx: ctx.clone(),
+        }
+    }
+
+    /// Shows `sketch` from now on. `true`: it is another picture.
+    pub(crate) fn show(&self, sketch: Sketch) -> bool {
+        let mut canvas = self.get();
+        canvas.spare = sketch.marks.into_inner();
+        let changed = canvas.spare != canvas.marks;
+        if changed {
+            let canvas = &mut *canvas;
+            std::mem::swap(&mut canvas.spare, &mut canvas.marks);
+            canvas.fresh = true;
+        }
+        changed
+    }
+
+    /// How many things are shown.
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.get().marks.len()
+    }
+
+    /// The texts shown, for the tests.
+    #[cfg(test)]
+    pub(crate) fn texts(&self) -> Vec<String> {
+        let canvas = self.get();
+        let text = |mark: &Mark| match mark {
+            Mark::Draw(DisplayCmd::DrawGlyphRun { text, .. }) => Some(text.clone()),
+            Mark::Label(label) => Some(label.text.clone()),
+            _ => None,
+        };
+        canvas.marks.iter().filter_map(text).collect()
+    }
+
     /// For [`super::panel::Spec::widgets`], under the kind the document names.
     pub(crate) fn widget(&self) -> Arc<dyn WidgetPaintProvider> {
         Arc::new(CanvasWidget(self.clone()))
+    }
+}
+
+/// Draws over a view that changes each frame: all places are window points, and what is made is
+/// compared with the last picture instead of a key. It takes no input.
+pub(crate) struct Sketch {
+    marks: RefCell<Vec<Mark>>,
+    area: egui::Rect,
+    ctx: egui::Context,
+}
+
+impl Sketch {
+    pub(crate) fn area(&self) -> egui::Rect {
+        self.area
+    }
+
+    pub(crate) fn ctx(&self) -> &egui::Context {
+        &self.ctx
+    }
+
+    fn on(&self, draw: impl FnOnce(&mut Painter)) {
+        draw(&mut Painter {
+            marks: &mut self.marks.borrow_mut(),
+            #[cfg(test)]
+            places: &mut vec![],
+        });
+    }
+
+    fn to(&self, at: Pos2) -> Pos2 {
+        at - self.area.min.to_vec2()
+    }
+
+    pub(crate) fn line(&self, [a, b]: [Pos2; 2], stroke: Stroke) {
+        // Of a scene most lines can be beside the view.
+        let near = self.area.expand(stroke.width + 1.0);
+        let beside = egui::Rect::from_two_pos(a, b).intersect(near).is_negative();
+        if a.is_finite() && b.is_finite() && !beside {
+            let (a, b) = (self.to(a), self.to(b));
+            self.on(|p| p.line(a, b, stroke.width, stroke.color));
+        }
+    }
+
+    pub(crate) fn arrow(&self, from: Pos2, by: Vec2, stroke: Stroke) {
+        let tip = from + by;
+        self.line([from, tip], stroke);
+        for turn in [-0.1, 0.1] {
+            let back = egui::emath::Rot2::from_angle(turn * std::f32::consts::TAU) * by * 0.25;
+            self.line([tip, tip - back], stroke);
+        }
+    }
+
+    /// `edge` is drawn inside the rectangle.
+    pub(crate) fn rect(&self, rect: egui::Rect, radius: f32, fill: Color32, edge: Option<Stroke>) {
+        if rect.is_finite() && rect.is_positive() {
+            let rect = rect.translate(-self.area.min.to_vec2());
+            self.on(|p| p.rect(rect, radius, fill, edge.map(|e| (e.width, e.color))));
+        }
+    }
+
+    pub(crate) fn circle(&self, at: Pos2, radius: f32, fill: Color32, edge: Option<Stroke>) {
+        if at.is_finite() {
+            let at = self.to(at);
+            self.on(|p| p.circle(at, radius, fill, edge.map(|e| (e.width, e.color))));
+        }
+    }
+
+    pub(crate) fn text(&self, at: Pos2, align: Align2, text: &str, size: f32, ink: Color32) {
+        if at.is_finite() {
+            let at = self.to(at);
+            self.on(|p| p.text(at, align, text, size, ink));
+        }
+    }
+
+    /// A text in the fixed-width font.
+    pub(crate) fn mono(&self, at: Pos2, align: Align2, text: &str, size: f32, ink: Color32) {
+        if at.is_finite() {
+            let at = self.to(at);
+            self.on(|p| p.mono(at, align, text, size, ink));
+        }
+    }
+
+    /// A text on a dark ground of its own size, whose point `align` is at `at`.
+    pub(crate) fn chip(
+        &self,
+        at: Pos2,
+        align: Align2,
+        text: String,
+        size: f32,
+        (pad, radius): (Vec2, f32),
+        ink: Color32,
+    ) {
+        let label = Label {
+            at: self.to(at),
+            align,
+            text,
+            size,
+            mono: false,
+            pad,
+            radius,
+            ink,
+            back: Color32::from_black_alpha(170),
+        };
+        self.marks.borrow_mut().push(Mark::Label(label));
+    }
+
+    /// Covers the corners of `rect` outside a rounded rectangle.
+    pub(crate) fn round_corners(&self, rect: egui::Rect, radius: f32, color: Color32) {
+        const STEPS: usize = 6;
+        for (corner, side, start) in [
+            (rect.left_top(), vec2(1.0, 1.0), 2.0),
+            (rect.right_top(), vec2(-1.0, 1.0), 3.0),
+            (rect.right_bottom(), vec2(-1.0, -1.0), 0.0),
+            (rect.left_bottom(), vec2(1.0, -1.0), 1.0),
+        ] {
+            let middle = corner + side * radius;
+            let mut points = vec![self.to(corner)];
+            points.extend((0..=STEPS).map(|k| {
+                let turn = std::f32::consts::FRAC_PI_2 * (start + k as f32 / STEPS as f32);
+                self.to(middle + radius * vec2(turn.cos(), turn.sin()))
+            }));
+            self.on(|p| p.polygon(&points, color, None));
+        }
     }
 }
 
@@ -605,6 +783,48 @@ mod tests {
 
     fn send(canvas: &mut Canvas, kind: &str, x: f32) {
         canvas.pointer(kind, LEFT, pos2(x, 10.0), (0.0..100.0).contains(&x));
+    }
+
+    #[test]
+    fn a_sketch_is_another_picture_only_when_something_in_it_changed() {
+        let cell = CanvasCell::default();
+        let area = egui::Rect::from_min_size(pos2(100.0, 50.0), vec2(200.0, 100.0));
+        let ctx = egui::Context::default();
+        let stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        let show = |x: f32, text: &str| {
+            let sketch = cell.sketch(&ctx, area);
+            sketch.line([pos2(x, 60.0), pos2(x, 90.0)], stroke);
+            sketch.text(
+                pos2(110.0, 60.0),
+                Align2::LEFT_TOP,
+                text,
+                12.0,
+                Color32::WHITE,
+            );
+            cell.show(sketch)
+        };
+        assert!(show(120.0, "a"));
+        assert!(!show(120.0, "a"));
+        // Another picture is laid out anew after the last one was drawn; the same one is not.
+        cell.get().fresh = false;
+        assert!(!show(120.0, "a") && !cell.get().fresh);
+        assert!(show(121.0, "a") && cell.get().fresh);
+        assert!(show(121.0, "b"));
+        assert!(!show(121.0, "b"));
+        assert_eq!(cell.texts(), ["b"]);
+        // From the corner of the area.
+        let first = cell.get().marks[0].clone();
+        assert!(
+            matches!(first, Mark::Draw(DisplayCmd::DrawLine { x1, y1, .. }) if [x1, y1] == [21.0, 10.0])
+        );
+        // One beside it, or that is nowhere, is left out: it would refuse the whole picture.
+        let sketch = cell.sketch(&ctx, area);
+        sketch.line([pos2(10.0, 60.0), pos2(90.0, 60.0)], stroke);
+        sketch.line([pos2(f32::NAN, 60.0), pos2(120.0, 60.0)], stroke);
+        sketch.circle(pos2(f32::INFINITY, 60.0), 2.0, Color32::WHITE, None);
+        sketch.line([pos2(10.0, 60.0), pos2(900.0, 60.0)], stroke);
+        assert!(cell.show(sketch));
+        assert_eq!(cell.get().marks.len(), 1);
     }
 
     #[test]

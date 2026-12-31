@@ -504,6 +504,33 @@ impl Editor {
     }
 }
 
+impl Editor {
+    /// Shows what was drawn over a view, at its place; the pointer goes through it.
+    pub(super) fn show_sketch(
+        &mut self,
+        ui: &mut Ui,
+        name: &'static str,
+        cell: &super::canvas::CanvasCell,
+        sketch: super::canvas::Sketch,
+    ) {
+        let area = sketch.area();
+        let changed = cell.show(sketch);
+        let spec = |_| Spec {
+            document: "use Studio\n\nWindow #root \"\":\n  Board #canvas fill\n".into(),
+            widgets: vec![("Board", cell.widget())],
+        };
+        self.show_panel(ui, name, spec, |_, ui, panel| {
+            panel.clear = true;
+            panel.look_at(ui, area);
+            panel.take();
+            if changed {
+                panel.redraw();
+            }
+            panel.end(ui, None, |_| {})
+        });
+    }
+}
+
 impl Gpu {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self> {
         let mut renderer = AxiomWgpuRenderer::new(device, queue, FORMAT);
@@ -710,10 +737,9 @@ impl Panel {
         std::mem::take(&mut self.late)
     }
 
-    /// Takes the rest of `ui` for the panel and gives the session its input.
-    pub(crate) fn begin(&mut self, ui: &mut Ui) -> Result<()> {
-        let room = ui.available_rect_before_wrap();
-        let response = ui.allocate_rect(room, egui::Sense::click_and_drag());
+    /// Puts the panel at `room`. Without [`Panel::begin`] it is only looked at: the pointer is
+    /// for what is behind it.
+    pub(crate) fn look_at(&mut self, ui: &Ui, room: egui::Rect) {
         let scale = self.scale;
         // On whole pixels: the image is shown one to one.
         let min = room.min.to_vec2() * scale;
@@ -721,6 +747,13 @@ impl Panel {
         let (min, max) = (min.ceil() / scale, max.floor() / scale);
         self.place = egui::Rect::from_min_max(min.to_pos2(), max.max(min).to_pos2());
         self.seen = self.place.intersect(ui.clip_rect());
+    }
+
+    /// Takes the rest of `ui` for the panel and gives the session its input.
+    pub(crate) fn begin(&mut self, ui: &mut Ui) -> Result<()> {
+        let room = ui.available_rect_before_wrap();
+        let response = ui.allocate_rect(room, egui::Sense::click_and_drag());
+        self.look_at(ui, room);
         let pass = ui.ctx().cumulative_pass_nr();
         if std::mem::replace(&mut self.pass, pass) + 1 < pass {
             // It was hidden: whatever was held or focused then is not any more.
@@ -1645,6 +1678,89 @@ pub(crate) mod testing {
                 eprintln!(
                     "{count} rows, {name}: median {:.3} ms, p95 {:.3} ms",
                     times[100], times[190]
+                );
+            }
+        }
+    }
+
+    /// Lines that move each frame, as over the Scene: egui's painter and a canvas in a panel.
+    /// `cargo test -p axiom-runtime --lib measure_lines -- --ignored --nocapture`
+    #[test]
+    #[ignore = "prints timings"]
+    fn measure_lines_that_move() {
+        use crate::editor::canvas::{CanvasCell, Key};
+        let size = [1408, 896];
+        let Some((device, queue, target)) = crate::content_hud::test_target(size) else {
+            return;
+        };
+        let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1408.0, 896.0));
+        let ends = |k: usize, frame: usize| {
+            let a = Pos2::new((k * 37 % 1400) as f32, (k * 91 % 890) as f32);
+            let by = egui::vec2(((k + frame) % 23) as f32, 9.0);
+            [a, a + by]
+        };
+        let ink = Color32::from_rgb(255, 110, 110);
+        for count in [100, 1000, 5000] {
+            for ours in [false, true] {
+                let mut egui = egui_wgpu::Renderer::new(&device, target.format(), None, 1, false);
+                let ctx = egui::Context::default();
+                let fonts = Arc::new(FontSystem::with_system_defaults());
+                let cell = CanvasCell::default();
+                let spec = Spec {
+                    document: "use Studio\n\nWindow #root \"\":\n  Board #canvas fill\n".into(),
+                    widgets: vec![("Board", cell.widget())],
+                };
+                let mut panel = Panel::new(fonts.clone(), 1.0, spec).unwrap();
+                panel.place = area;
+                panel.clear = true;
+                let mut gpu = Gpu::new(&device, &queue).unwrap();
+                let mut times = vec![];
+                for frame in 0..120 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(area),
+                        ..Default::default()
+                    };
+                    let start = std::time::Instant::now();
+                    let out = ctx.run(input, |ctx| {
+                        egui::Area::new("a".into()).show(ctx, |ui| {
+                            if !ours {
+                                let painter = ui.painter().with_clip_rect(area);
+                                for k in 0..count {
+                                    let stroke = egui::Stroke::new(1.3_f32, ink);
+                                    painter.line_segment(ends(k, frame), stroke);
+                                }
+                                return;
+                            }
+                            let write = |panel: &mut Panel| {
+                                let mut key = Key::default();
+                                key.add(frame);
+                                let changed = cell.get().paint(key, |p| {
+                                    for k in 0..count {
+                                        let [a, b] = ends(k, frame);
+                                        p.line(a, b, 1.3, ink);
+                                    }
+                                });
+                                if changed {
+                                    panel.redraw();
+                                }
+                            };
+                            panel.end(ui, Some("canvas"), write).unwrap();
+                        });
+                    });
+                    if ours {
+                        panel.render(&mut gpu, &queue, &fonts, &mut egui).unwrap();
+                    }
+                    draw_egui((&device, &queue), &mut egui, &ctx, out, &target);
+                    times.push(start.elapsed().as_secs_f64() * 1000.0);
+                    let _ = device.poll(wgpu::Maintain::Wait);
+                }
+                times.drain(..20);
+                times.sort_by(f64::total_cmp);
+                eprintln!(
+                    "{count} lines, {}: median {:.3} ms, p95 {:.3} ms",
+                    if ours { "panel" } else { "egui" },
+                    times[50],
+                    times[95]
                 );
             }
         }
