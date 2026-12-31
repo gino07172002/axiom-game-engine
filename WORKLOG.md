@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2027-01-01 — Claude (Opus 5.6) — The host's bars over a running game on Axiom UI (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `fdc9a9e..95615df`.
+
+**Done:** `play_bars.rs`: developer bar, compact buttons, input contexts, paused note, empty world, stopped events, and Stop/Pause/Step/Behavior overlay of Play Maximized. One more user of `PluginHuds`. What behaves differently is in PLAN.md.
+
+**Checked:** full gate (debug) 2091 passed / 0 failed / 14 ignored, fmt, clippy, doc, B1–B3, external plugin fixture; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20270101-042704-542`), its pictures of the real program show the bar at scale 1.5; 10 of 10 mutants caught (one only after an assertion was added); pictures of the six forms looked at. Not clicked by hand in a window: the tests send window events to `App`.
+
+**Known:** the frame that changes the text of the tick lays the bar out anew: 1.6 ms at worst (release), every 30 ticks. The buttons cannot be reached with the keyboard.
+
+**Next:** the debug overlay of Play with `Hud::paint` of the bars; then the canvas of the UI Editor; then the console (needs text input that does not come from egui).
+
 ## 2027-01-01 — Claude (Opus 5.6) — The marks over the 3D views on Axiom UI (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `2b5d511..0cfe532`.
