@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2026-12-31 — Claude (Opus 5.6) — The Material panel on Axiom UI, with the code of its shader (stage I3a; branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `9a03b4c`.
+
+**Done:** the values of a material as a form (a colour of a shader goes up to 16, numbers keep to the range the shader declares), the shader's code in a real code field below it with the wrong line underlined. What is put back as it was is not written into the material. What is open stays when the world changes. In a narrow panel the names give way, so that the four numbers of a colour fit; one of them is typed in a wider field, and its tooltip has the whole value.
+
+**Checked:** 2031 tests, clippy, dependency closure, external plugin, m1 smoke; 15 mutants, all caught; four pictures looked at (one 256 points wide). Not tried by hand in the window, nor with an input method.
+
+**Learned:** the first run of the tests found that at 1366x768 the last number of a colour was past the edge of the panel: the names had a fixed width. Two mutants lived because the tests asked for too little (that a number is "at least 16 wide"); asking for the width the layout promises caught them.
+
+**Next:** I3b, the forms of states, transitions and rules, then those of the animator.
+
 ## 2026-12-31 — Claude (Opus 5.6) — Arrays in the form, and the Resource panel on Axiom UI (stage I2; branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `358f3ca..78e9342`.
