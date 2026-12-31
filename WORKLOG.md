@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2027-01-01 — Claude (Opus 5.6) — The marks over the 3D views on Axiom UI (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `2b5d511..0cfe532`.
+
+**Done:** gizmos, collider and navigation lines, handles, box selection, axes, hints, the rounded frame and the bars of the Game tab are collected by `canvas::Sketch` and drawn by a clear panel that takes no input (`Editor::show_sketch`). It is drawn again only when a mark changed; the frame rate has a small panel of its own.
+
+**Checked:** full gate (debug) 2084 passed / 0 failed / 13 ignored, fmt, clippy, doc, B1–B3, external plugin fixture; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20270101-025228-518`); 5 of 5 mutants caught (one only after a test was added: marks that change must be laid out anew); pictures of the editor looked at. Not tried by hand in the window.
+
+**Cost (measured, table in PLAN.md):** lines that move each frame take about 3 times the CPU time of egui (release, 1000 lines: 1.39 ms against 0.42 ms). GPU time and texture memory not measured. G-141.
+
+**Next:** the bars of a running game (developer bar, compact bar, paused note, empty world, Stop Preview, console) in `ui_host`; then the canvas of the UI Editor.
+
 ## 2027-01-01 — Claude (Opus 5.6) — The frames of the windows on Axiom UI (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `39cf7f2..c894a35`.
