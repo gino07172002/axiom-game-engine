@@ -1,5 +1,19 @@
 # WORKLOG
 
+## 2026-12-31 — Claude (Opus 5.6) — Preferences, the snap steps and the VFX values on Axiom UI (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `11ac13b..fca8ebe`.
+
+**Done:** Preferences and the window under the snap button share three number fields (`editor/steps.rs`). The VFX tab is one panel: the curve and the gradient (side by side where there is room, else scrolled), and the chosen key and stop as the same form the Inspector uses. The four colour sliders are now numbers that can be dragged. Window frames stay egui (G-82).
+
+**Fixed on the way, before it was pushed:** what was typed was lost when another emitter was clicked (it is written to the one it was typed for); an edit of the size rounded the colours that were not touched and wrote them too; the four numbers of a colour were cut in a form of 270 points.
+
+**Checked:** full gate (debug) 2072 passed / 0 failed / 12 ignored, fmt, clippy, B1–B3, external plugin fixture; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261231-200920-801`); 7 of 8 mutants caught, the other one only shows the numbers of a dragged key a frame later; pictures of Preferences and of the VFX tab (normal, short, wide) looked at. Not tested: a value still typed when its field is scrolled out of sight; no picture of the snap window. Not tried by hand in the window.
+
+**Learned:** `h=fill` is no length in AUL (`h=100%` is). A panel whose document does not compile only says so in Problems; the picture tests print it now.
+
+**Next:** the Frame and Fullscreen buttons and the text over the Scene, then the dock and the frames of the dialogs.
+
 ## 2026-12-31 — Claude (Opus 5.6) — The Inspector on Axiom UI (stages I4 and I5; branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `7f15e1a..8ab4662`. The commit before it, `7f15e1a` (tests without a graphics card use a device each, after CI failed with 0x87D), was not reviewed by Codex either.
