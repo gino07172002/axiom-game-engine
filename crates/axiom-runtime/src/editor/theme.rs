@@ -1,7 +1,7 @@
 //! Editor look: one palette, the egui style built from it, and the shared chrome helpers
 //! (panel headers, cards, icon buttons, chips). Panels take their colours from here instead of
 //! defining their own.
-use egui::{Color32, CornerRadius, Margin, Response, Stroke, Ui, Vec2};
+use egui::{Color32, CornerRadius, Margin, Stroke, Vec2};
 use std::sync::Arc;
 
 /// Window background behind the panels (menu row, gaps between docked panels).
@@ -105,27 +105,4 @@ pub(crate) fn style(base: &egui::Style) -> Arc<egui::Style> {
     }
     style.spacing.menu_margin = Margin::same(6);
     Arc::new(style)
-}
-
-/// A drop-down attached to `button`: a click toggles it, a click outside closes it. Unlike
-/// `menu_button` it also opens in headless egui tests (same popup memory as a ComboBox).
-pub(crate) fn dropdown<R>(
-    ui: &mut Ui,
-    id: egui::Id,
-    button: &Response,
-    add_contents: impl FnOnce(&mut Ui) -> R,
-) -> Option<R> {
-    if button.clicked() {
-        ui.memory_mut(|m| m.toggle_popup(id));
-    }
-    egui::popup_below_widget(
-        ui,
-        id,
-        button,
-        egui::PopupCloseBehavior::CloseOnClickOutside,
-        |ui| {
-            ui.set_min_width(180.0);
-            add_contents(ui)
-        },
-    )
 }

@@ -283,7 +283,8 @@ impl Editor {
         }
         if let Some(id) = egui::DragAndDrop::payload::<String>(ui.ctx()) {
             let label = self.world.entity(&id).and_then(|e| e.label.as_deref());
-            panel::drag_ghost(ui.ctx(), &truncate(label.unwrap_or(&id), 24));
+            let name = truncate(label.unwrap_or(&id), 24);
+            self.drag_ghost(ui.ctx(), &name);
         }
         #[cfg(test)]
         self.mark_hierarchy(panel);

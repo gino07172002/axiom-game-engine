@@ -883,7 +883,7 @@ impl Editor {
             ui.ctx().request_repaint();
         }
         if let Some(drag) = egui::DragAndDrop::payload::<AssetDrag>(ui.ctx()) {
-            panel::drag_ghost(ui.ctx(), &drag.id);
+            self.drag_ghost(ui.ctx(), &drag.id);
         }
         Ok(())
     }

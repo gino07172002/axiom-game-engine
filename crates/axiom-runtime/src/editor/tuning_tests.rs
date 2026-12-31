@@ -916,19 +916,24 @@ fn preferences_and_the_snap_window_have_the_same_numbers() {
     h.frame(vec![]);
     let now = h.editor.prefs.snap_move;
     assert!(now > 2.2 && now < 3.0, "{now}");
-    assert!(h.ctx.memory(|m| m.any_popup_open()));
+    assert!(h.editor.snap_open);
     h.click("snap:scale");
     h.frame(vec![Event::Text("0.75".into())]);
     let away = h.rect("snap:scale").left_bottom() + vec2(-300.0, 200.0);
     h.click_at(away);
     h.frame(vec![]);
     assert_eq!(h.editor.prefs.snap_scale, 0.75);
+    assert!(!h.editor.snap_open);
 }
 
-/// Writes `preferences.png` to `AXIOM_PANEL_PNG`.
+/// Writes `preferences.png` and `snap.png` to `AXIOM_PANEL_PNG`.
 #[test]
 fn the_preferences_are_drawn() {
     let mut h = Harness::new(package("editor-lab"), "window.vfx");
+    h.editor.snap_open = true;
+    super::panel::testing::picture(&mut h.editor, &h.runtime, "snap", [1408, 896]);
+    assert!(h.editor.snap_open);
+    h.editor.snap_open = false;
     h.editor.run_command("edit.preferences").unwrap();
     super::panel::testing::picture(&mut h.editor, &h.runtime, "preferences", [1408, 896]);
 }

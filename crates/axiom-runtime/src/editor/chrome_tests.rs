@@ -338,7 +338,7 @@ fn the_menus_of_the_scene_view_change_what_it_shows() {
     for open in [true, false] {
         h.click("scene:snap_steps");
         h.frame();
-        assert_eq!(h.ctx.memory(|m| m.any_popup_open()), open);
+        assert_eq!(h.editor.snap_open, open);
     }
     // A command that cannot run now is not run.
     let at = h.editor.orbit.mode;

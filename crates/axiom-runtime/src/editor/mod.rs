@@ -26,6 +26,7 @@ mod layout;
 mod options;
 pub(crate) mod panel;
 mod parts;
+pub(crate) mod play_console;
 pub(crate) mod record;
 mod resource;
 mod rig;
@@ -585,6 +586,10 @@ pub(crate) struct Editor {
     /// Dock panels (tabs, splits, floating windows) and their persisted layout.
     layout: layout::Layout,
     windows: window::Windows,
+    /// The fields of the snapping are open under their button.
+    snap_open: bool,
+    /// The name that goes with the pointer in a drag.
+    drag_name: canvas::CanvasCell,
     /// The Scene tab was drawn this frame (else the editor view is not rendered).
     scene_visible: bool,
     pub(crate) status: String,
@@ -813,6 +818,8 @@ impl Editor {
             lists: Default::default(),
             layout: Default::default(),
             windows: Default::default(),
+            snap_open: false,
+            drag_name: Default::default(),
             scene_visible: true,
             status: "Ready".into(),
             error: false,

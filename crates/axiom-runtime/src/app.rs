@@ -282,6 +282,8 @@ struct App {
     activation: Option<Activation>,
     /// Editor Changes-list diff for an external revision, computed off the main thread.
     changes_job: Option<(i64, crate::jobs::Job<serde_json::Value>)>,
+    /// The developer console of a Play window without an editor.
+    console: Option<editor::play_console::Console>,
     /// Bounded background validation for an in-game console `undo` targeting cold HDRI assets so
     /// the frame thread never runs `ContentPackage::load` / SHA-256 hashing synchronously.
     console_undo: Option<(Request, crate::jobs::Job<Result<()>>)>,
@@ -1174,6 +1176,7 @@ impl App {
             background_activation: false,
             activation: None,
             changes_job: None,
+            console: None,
             console_undo: None,
             console_undo_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             asset_reload,
@@ -1658,6 +1661,7 @@ impl App {
         let bars = self.play_bars.take();
         self.hud_release |= bars.is_some_and(|bars| bars.huds.owns_release());
         self.bar_commands.clear();
+        self.console = None;
         self.ui.bars = false;
     }
 
@@ -5065,7 +5069,7 @@ impl App {
         let in_tab = self.play_in_tab();
         // Play in the Game tab: the game's interface gets its own copy of this frame's input.
         let game_raw = in_tab.then(|| raw.clone());
-        if in_tab && self.game_input {
+        if in_tab && self.game_input && !self.ui.console {
             // The game has the keyboard: the editor keeps key presses for the Play shortcuts
             // and Esc, but no text and none of the keys egui uses to move focus to a widget or
             // press it (Tab, Space, Enter, arrows); nothing in the editor keeps focus meanwhile.
@@ -5104,16 +5108,30 @@ impl App {
         } else {
             BehaviorOverlay::default()
         };
+        let console = self.ui.console;
         let output = ctx.run(raw, |ctx| {
             if chrome {
                 let editor = self.editor.as_mut().unwrap();
                 editor.fps = self.ui.fps;
                 editor_actions = editor.draw(ctx, &self.runtime);
+                if in_tab && self.ui.bars {
+                    let ui = &mut self.ui;
+                    editor::play_console::show(editor, ctx, ui, 0.0, &mut actions);
+                }
             } else {
                 if self.editor.is_some() && !Arc::ptr_eq(&ctx.style(), &self.game_style) {
                     ctx.set_style(self.game_style.clone());
                 }
                 actions = self.runtime.draw_ui(ctx, &mut self.ui);
+                if self.ui.bars {
+                    let top = self.ui.hud_top / ctx.pixels_per_point();
+                    let ui = &mut self.ui;
+                    if let Some(editor) = &mut self.editor {
+                        editor::play_console::show(editor, ctx, ui, top, &mut actions);
+                    } else if let Some(console) = &mut self.console {
+                        editor::play_console::show(console, ctx, ui, top, &mut actions);
+                    }
+                }
                 if self.editor.is_some() && !self.ui.bars {
                     egui::Area::new(egui::Id::new("editor_stop"))
                         .anchor(egui::Align2::RIGHT_TOP, [-12.0, 12.0])
@@ -5144,6 +5162,10 @@ impl App {
                 }
             }
         });
+        if console && !self.ui.console {
+            // Its X was clicked: the game goes on with the pointer, as after Tab.
+            self.capture();
+        }
         // Clicking the game area gives it the keyboard; Esc or hiding the tab takes it back.
         if let Some(editor) = &mut self.editor {
             let capture = std::mem::take(&mut editor.game.capture_request);
@@ -5189,7 +5211,7 @@ impl App {
                     BehaviorOverlay::default()
                 };
                 let out = game_ctx.run(input, |game| {
-                    actions = self.runtime.draw_ui(game, &mut self.ui);
+                    actions.extend(self.runtime.draw_ui(game, &mut self.ui));
                     overlay.paint(game);
                 });
                 game_frame = Some((game_ctx, out));
@@ -5618,7 +5640,10 @@ impl App {
             &ctx,
             output,
             game_ctx.as_ref().zip(game_output),
-            self.editor.as_mut().map(|editor| &mut editor.panels),
+            match (&mut self.editor, &mut self.console) {
+                (Some(editor), _) => Some(&mut editor.panels),
+                (None, console) => console.as_mut().map(|console| &mut console.panels),
+            },
             self.play_bars
                 .as_mut()
                 .map(|bars| (&mut bars.huds, hud_scale, f64::from(elapsed) * 1000.0)),
@@ -5656,7 +5681,9 @@ impl App {
             self.drop_content_hud(&error);
             retake |= capturing;
         }
+        let console = self.console.as_mut().and_then(|c| c.take_failure());
         let failure = self.play_bars.as_mut().and_then(|b| b.huds.take_failure());
+        let failure = failure.or(console);
         if let Some(error) = failure {
             self.drop_play_bars(&error);
             retake |= capturing;
@@ -5922,6 +5949,8 @@ impl App {
                 editor.panels = editor::panel::Panels::with_fonts(hud.fonts());
                 let scale = window.scale_factor() as f32;
                 self.bars = Some(editor::bars::Bars::new(hud.fonts(), scale)?);
+            } else {
+                self.console = Some(editor::play_console::Console::new(hud.fonts()));
             }
             self.play_bars = Some(crate::play_bars::PlayBars::new(hud.fonts()));
             self.ui.bars = true;

@@ -1,7 +1,7 @@
 //! The windows over the editor: dialogs, the palette, the live state machine in Play. The frame
 //! (title, buttons, border) is an Axiom UI panel of its own; what is in it is another one.
 use super::icons::Icon;
-use super::panel::{Panel, Spec};
+use super::panel::{show_panel, Host, Panel, Spec};
 use super::rows::{block, color, cut, edge, picture};
 use super::{theme, Editor};
 use axiom_ui::{
@@ -26,6 +26,8 @@ pub(super) enum At {
     Top(f32),
     Centre,
     LowerLeft,
+    /// With its corner there, if it fits.
+    Place(Pos2),
     /// Where its title was dragged to; before that like `Top(90.0)`.
     Free,
 }
@@ -44,6 +46,8 @@ pub(super) struct Window<'a> {
     /// A button folds it to its title.
     pub fold: bool,
     pub order: Order,
+    /// So much at the upper edge of the screen is not for windows.
+    pub top: f32,
 }
 
 impl Default for Window<'_> {
@@ -56,6 +60,7 @@ impl Default for Window<'_> {
             close: false,
             fold: false,
             order: Order::Middle,
+            top: 0.0,
         }
     }
 }
@@ -100,7 +105,7 @@ struct Known {
 
 /// The windows that were open once.
 #[derive(Default)]
-pub(super) struct Windows(Vec<Known>);
+pub(crate) struct Windows(Vec<Known>);
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     // Only this thread uses it; the look is compared again in the next frame.
@@ -167,94 +172,115 @@ fn corner(at: At, moved: Option<Pos2>, size: Vec2, screen: Rect, scale: f32) -> 
         At::Top(y) => top(y),
         At::Centre => screen.center() - size * 0.5,
         At::LowerLeft => screen.left_bottom() + vec2(12.0, -12.0 - size.y),
+        At::Place(at) => at,
         At::Free => moved.unwrap_or(top(90.0)),
     };
     let min = min.clamp(screen.min, (screen.max - size).max(screen.min));
     (min.to_vec2() * scale).round().to_pos2() / scale
 }
 
+/// Shows a window with `content` in it. False: its X was clicked.
+pub(super) fn show_window<H: Host>(
+    host: &mut H,
+    ctx: &egui::Context,
+    window: Window,
+    content: impl FnOnce(&mut H, &mut Ui),
+) -> bool {
+    let scale = ctx.pixels_per_point();
+    let at = host.windows().known(window.name);
+    let known = &mut host.windows().0[at];
+    let folded = window.fold && known.folded;
+    let shared = known.shared.clone();
+    let rect = {
+        let mut shared = lock(&shared);
+        let title = if window.title.is_empty() { 0.0 } else { TITLE };
+        let room = if folded {
+            vec2(window.size.x, 0.0)
+        } else {
+            // Below the title there is less space.
+            let above = if title > 0.0 { 2.0 } else { PAD };
+            window.size + vec2(0.0, above + PAD)
+        };
+        let size = (room + vec2(2.0 * PAD, title)).ceil();
+        let look = &mut shared.look;
+        let fold = window.fold.then_some(folded);
+        if (look.size, look.close, look.fold) != (size, window.close, fold)
+            || look.title != window.title
+        {
+            (look.size, look.close, look.fold) = (size, window.close, fold);
+            window.title.clone_into(&mut look.title);
+            shared.stale = true;
+        }
+        let mut screen = ctx.screen_rect();
+        screen.min.y += window.top;
+        let min = corner(window.at, known.moved, size, screen, scale);
+        Rect::from_min_size(min, size)
+    };
+    let id = Id::new(("window", window.name));
+    let area = egui::Area::new(id).order(window.order);
+    let area = area.fixed_pos(rect.min).constrain(false).fade_in(false);
+    let inside = Rect::from_min_size(
+        pos2(rect.min.x + PAD, rect.max.y - PAD - window.size.y),
+        window.size,
+    );
+    let mut press = None;
+    area.show(ctx, |ui| {
+        ui.set_min_size(rect.size());
+        let place = egui::UiBuilder::new().max_rect(rect);
+        let mut around = ui.new_child(place);
+        let frame = |_: &mut H, ui: &mut Ui, panel: &mut Panel| {
+            panel.clear = true;
+            panel.apart.clear();
+            if !folded {
+                panel.apart.push(inside);
+            }
+            panel.begin(ui)?;
+            panel.take();
+            let (stale, down) = {
+                let mut shared = lock(&shared);
+                (std::mem::take(&mut shared.stale), shared.press.take())
+            };
+            if stale {
+                panel.redraw();
+            }
+            press = down;
+            panel.end(ui, None, |_| {})
+        };
+        show_panel(
+            host,
+            &mut around,
+            window.name,
+            |scale| spec(&shared, scale),
+            frame,
+        );
+        if !folded {
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inside));
+            content(host, &mut ui);
+        }
+    });
+    host.windows()
+        .input(ctx, at, rect, LayerId::new(window.order, id), press)
+}
+
+/// Where the window `name` was in the last frame.
+pub(super) fn place(ctx: &egui::Context, name: &str) -> Option<Rect> {
+    ctx.memory(|m| m.area_rect(Id::new(("window", name))))
+}
+
 impl Editor {
-    /// Shows a window with `content` in it. False: its X was clicked.
     pub(super) fn show_window(
         &mut self,
         ctx: &egui::Context,
         window: Window,
         content: impl FnOnce(&mut Self, &mut Ui),
     ) -> bool {
-        let scale = ctx.pixels_per_point();
-        let at = self.windows.known(window.name);
-        let known = &mut self.windows.0[at];
-        let folded = window.fold && known.folded;
-        let shared = known.shared.clone();
-        let rect = {
-            let mut shared = lock(&shared);
-            let title = if window.title.is_empty() { 0.0 } else { TITLE };
-            let room = if folded {
-                vec2(window.size.x, 0.0)
-            } else {
-                // Below the title there is less space.
-                let above = if title > 0.0 { 2.0 } else { PAD };
-                window.size + vec2(0.0, above + PAD)
-            };
-            let size = (room + vec2(2.0 * PAD, title)).ceil();
-            let look = &mut shared.look;
-            let fold = window.fold.then_some(folded);
-            if (look.size, look.close, look.fold) != (size, window.close, fold)
-                || look.title != window.title
-            {
-                (look.size, look.close, look.fold) = (size, window.close, fold);
-                window.title.clone_into(&mut look.title);
-                shared.stale = true;
-            }
-            let min = corner(window.at, known.moved, size, ctx.screen_rect(), scale);
-            Rect::from_min_size(min, size)
-        };
-        let id = Id::new(("window", window.name));
-        let area = egui::Area::new(id).order(window.order);
-        let area = area.fixed_pos(rect.min).constrain(false).fade_in(false);
-        let inside = Rect::from_min_size(
-            pos2(rect.min.x + PAD, rect.max.y - PAD - window.size.y),
-            window.size,
-        );
-        let mut press = None;
-        area.show(ctx, |ui| {
-            ui.set_min_size(rect.size());
-            let place = egui::UiBuilder::new().max_rect(rect);
-            let mut around = ui.new_child(place);
-            let frame = |_: &mut Self, ui: &mut Ui, panel: &mut Panel| {
-                panel.clear = true;
-                panel.apart.clear();
-                if !folded {
-                    panel.apart.push(inside);
-                }
-                panel.begin(ui)?;
-                panel.take();
-                let (stale, down) = {
-                    let mut shared = lock(&shared);
-                    (std::mem::take(&mut shared.stale), shared.press.take())
-                };
-                if stale {
-                    panel.redraw();
-                }
-                press = down;
-                panel.end(ui, None, |_| {})
-            };
-            self.show_panel(
-                &mut around,
-                window.name,
-                |scale| spec(&shared, scale),
-                frame,
-            );
-            if !folded {
-                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inside));
-                content(self, &mut ui);
-            }
-        });
-        self.window_input(ctx, at, rect, LayerId::new(window.order, id), press)
+        show_window(self, ctx, window, content)
     }
+}
 
+impl Windows {
     /// What the pointer did with the frame of a window. False: close it.
-    fn window_input(
+    fn input(
         &mut self,
         ctx: &egui::Context,
         at: usize,
@@ -262,7 +288,7 @@ impl Editor {
         layer: LayerId,
         press: Option<Vec2>,
     ) -> bool {
-        let known = &mut self.windows.0[at];
+        let known = &mut self.0[at];
         let (pointer, down, up) = ctx.input(|i| {
             let p = &i.pointer;
             (p.latest_pos(), p.primary_down(), p.primary_released())
@@ -313,7 +339,9 @@ impl Editor {
         }
         open
     }
+}
 
+impl Editor {
     /// The place of a button in the title of the window `name`.
     #[cfg(test)]
     pub(super) fn window_button(&self, name: &str, close: bool) -> Option<Rect> {

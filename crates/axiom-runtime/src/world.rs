@@ -4082,7 +4082,7 @@ impl WorldRuntime {
         let mut actions = vec![];
         // Without the HUDs of the systems the generic bar still starts, pauses and quits.
         if ui.bars {
-            crate::ui::draw_console(ctx, ui, &mut actions);
+            // Axiom UI draws them, and the console.
         } else if ui.plugin_hud && self.huds().any(|(_, hud)| hud.menu()) {
             crate::ui::draw_overlays(ctx, &self.state, ui, &mut actions);
         } else {

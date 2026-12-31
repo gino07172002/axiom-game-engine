@@ -28,6 +28,7 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 行為:編輯器 UI Editor 分頁右欄(選取的面板、widget、特效)改用 Axiom UI。按鈕的指令可以在表單裡整個編輯(原本只能換事件、語系與頁面,其他要寫 JSON);還沒填完的指令先留著並說明缺什麼,不會寫入。特效可以加條件。
 - 行為:開發 Play 視窗的開發列、精簡按鈕、輸入情境列、暫停提示與編輯器 Play Maximized 的控制按鈕改用 Axiom UI。`ui::UiState` 多了 `bars`(預設 `false`:`draw_ui` 照舊用 egui 畫這些)。
 - 行為:編輯器 UI Editor 的畫布與名牌列、Play 的除錯疊層改用 Axiom UI。畫布和遊戲用同一份排版;除錯疊層現在在遊戲的 HUD 下面。
+- 行為:Play 的開發者主控台改用 Axiom UI:有關閉鈕,執行結果最新的在上面;在編輯器的 Game 分頁裡玩時也能打字。
 - **破壞性**:移除 `bound_ui::draw_canvas` 與 `nameplate` 的 `Look`、`look`、`measure`、`paint`(只有編輯器用過)。要在畫面上畫名牌,加 `ui.nameplate` 元件即可。
 - **新增**:ACL `ui widget WIDGET JSON` 與 `ops::put_ui_widget`,整個取代一個 widget(可以拿掉欄位)。
 - 行為:沒有改過的欄位不會寫進內容;改回「不寫也一樣」的值時,那個欄位會從內容拿掉(狀態、轉移、圖層、參數、widget、特效)。

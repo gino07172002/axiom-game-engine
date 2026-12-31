@@ -34,6 +34,9 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// the next frame, and its tooltips have room below it.
 const SLACK: f32 = 400.0;
 
+/// The room of the name that goes with the pointer.
+const GHOST: egui::Vec2 = egui::vec2(260.0, 22.0);
+
 /// What a panel is made of.
 pub(crate) struct Spec {
     pub document: String,
@@ -440,9 +443,55 @@ impl Panels {
     }
 }
 
+/// What has panels and windows: the editor, or a Play window without one.
+pub(crate) trait Host: Sized {
+    fn panels(&mut self) -> &mut Panels;
+    fn windows(&mut self) -> &mut super::window::Windows;
+    /// A panel cannot be shown, and will not be tried again.
+    fn failed(&mut self, error: anyhow::Error);
+}
+
+impl Host for Editor {
+    fn panels(&mut self) -> &mut Panels {
+        &mut self.panels
+    }
+
+    fn windows(&mut self) -> &mut super::window::Windows {
+        &mut self.windows
+    }
+
+    fn failed(&mut self, error: anyhow::Error) {
+        self.problem(&error);
+    }
+}
+
+/// Shows the panel `name` in the rest of `ui`: `frame` runs it. One that fails is reported
+/// once and stays empty.
+pub(super) fn show_panel<H: Host>(
+    host: &mut H,
+    ui: &mut Ui,
+    name: &'static str,
+    spec: impl FnOnce(f32) -> Spec,
+    frame: impl FnOnce(&mut H, &mut Ui, &mut Panel) -> Result<()>,
+) {
+    if host.panels().broken.contains(&name) {
+        return;
+    }
+    let result = (host.panels())
+        .open(name, ui.ctx(), spec)
+        .and_then(|mut panel| {
+            let result = frame(host, ui, &mut panel);
+            host.panels().list.push((name, panel));
+            result
+        });
+    if let Err(error) = result {
+        host.panels().broken.push(name);
+        host.failed(error);
+    }
+}
+
 impl Editor {
-    /// Shows the panel `name` in the rest of `ui`: `frame` runs it. One that fails is reported
-    /// once and stays empty.
+    /// [`show_panel`] in the rest of `ui`.
     pub(super) fn show_panel(
         &mut self,
         ui: &mut Ui,
@@ -450,21 +499,7 @@ impl Editor {
         spec: impl FnOnce(f32) -> Spec,
         frame: impl FnOnce(&mut Self, &mut Ui, &mut Panel) -> Result<()>,
     ) {
-        if self.panels.broken.contains(&name) {
-            return;
-        }
-        let result = self
-            .panels
-            .open(name, ui.ctx(), spec)
-            .and_then(|mut panel| {
-                let result = frame(self, ui, &mut panel);
-                self.panels.list.push((name, panel));
-                result
-            });
-        if let Err(error) = result {
-            self.panels.broken.push(name);
-            self.problem(&error);
-        }
+        show_panel(self, ui, name, spec, frame);
     }
 
     /// What was picked in the menu `menu` of a panel.
@@ -1310,19 +1345,24 @@ impl Panel {
     }
 }
 
-/// Something was taken along out of a panel: `name` beside the pointer. It is egui's until the
-/// Scene and the Inspector, which can take it, are not.
-pub(super) fn drag_ghost(ctx: &egui::Context, name: &str) {
-    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-    if let Some(at) = ctx.pointer_latest_pos() {
-        let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("panel_drag_ghost"));
-        ctx.layer_painter(layer).text(
-            at + egui::vec2(14.0, 0.0),
-            egui::Align2::LEFT_CENTER,
-            name,
-            egui::FontId::proportional(13.0),
-            theme::ACCENT,
-        );
+impl Editor {
+    /// Something was taken along out of a panel: `name` beside the pointer.
+    pub(super) fn drag_ghost(&mut self, ctx: &egui::Context, name: &str) {
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        let Some(at) = ctx.pointer_latest_pos() else {
+            return;
+        };
+        let place = egui::Rect::from_min_size(at + egui::vec2(14.0, -11.0), GHOST);
+        let area = egui::Area::new(egui::Id::new("panel_drag_ghost")).order(egui::Order::Tooltip);
+        let area = area.fixed_pos(place.min).constrain(false).fade_in(false);
+        area.interactable(false).show(ctx, |ui| {
+            ui.set_min_size(GHOST);
+            let cell = self.drag_name.clone();
+            let sketch = cell.sketch(ctx, place);
+            let middle = place.left_center() + egui::vec2(2.0, 0.0);
+            sketch.text(middle, egui::Align2::LEFT_CENTER, name, 13.0, theme::ACCENT);
+            self.show_sketch(ui, "drag_ghost", &cell, sketch);
+        });
     }
 }
 
@@ -1424,6 +1464,10 @@ impl Panels {
     pub(super) fn says(&mut self, name: &str, label: &str) -> bool {
         let mut panels = self.list.iter_mut().filter(|(n, _)| *n == name);
         panels.any(|(_, panel)| !panel.text_places(label).unwrap().is_empty())
+    }
+    pub(super) fn text_place(&mut self, name: &str, label: &str) -> egui::Rect {
+        let panel = self.list.iter_mut().find(|(n, _)| *n == name);
+        panel.unwrap().1.text_places(label).unwrap()[0]
     }
     pub(super) fn rect_of(&self, name: &str, id: &str) -> egui::Rect {
         self.get(name).rect(id).unwrap()

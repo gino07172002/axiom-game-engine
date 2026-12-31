@@ -8,7 +8,7 @@ use super::{theme, Editor};
 use egui::Ui;
 
 const WIDTH: f32 = 340.0;
-const SNAP_WIDTH: f32 = 190.0;
+pub(super) const SNAP_WIDTH: f32 = 190.0;
 
 const RESET: Control = control!("reset");
 
@@ -107,7 +107,6 @@ fn prefs_spec(_scale: f32) -> Spec {
 impl Editor {
     /// The fields of the window under the snap button.
     pub(super) fn snap_fields(&mut self, ui: &mut Ui) {
-        ui.set_width(SNAP_WIDTH);
         self.show_bar(ui, "snap_steps", snap_spec, |e, ui, panel| {
             panel.begin(ui)?;
             panel.take();

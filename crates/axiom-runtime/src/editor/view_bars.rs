@@ -6,7 +6,9 @@ use super::icons::Icon;
 use super::look::DisplayMode;
 use super::panel::{icon, Panel, PanelItem, PanelMenu, Spec};
 use super::parts::{control, opens, Control};
+use super::steps::SNAP_WIDTH;
 use super::viewport::ViewMode;
+use super::window::{At, Window};
 use super::{theme, Action, Editor, Tool};
 use crate::world::WorldRuntime;
 use egui::Ui;
@@ -154,13 +156,13 @@ impl Editor {
         actions: &mut Vec<Action>,
     ) -> anyhow::Result<()> {
         panel.begin(ui)?;
-        let steps = ui.id().with("scene_snap_steps");
         for action in panel.take() {
             let tools = TOOLS.iter().map(|(_, s)| s);
             let mut switches = tools.chain([&SNAP, &GRID, &GIZMOS]);
             let command = match action.name.as_str() {
                 "steps" => {
-                    ui.memory_mut(|m| m.toggle_popup(steps));
+                    self.snap_open = !self.snap_open;
+                    ui.ctx().request_repaint();
                     continue;
                 }
                 "display" => {
@@ -184,7 +186,7 @@ impl Editor {
                 self.run_into(command, actions);
             }
         }
-        self.snap_window(ui, panel, steps);
+        self.snap_window(ui.ctx(), panel);
         panel.end(ui, None, |panel| self.scene_bar_values(&mut panel.values()))?;
         #[cfg(test)]
         {
@@ -255,12 +257,28 @@ impl Editor {
     }
 
     /// The window under the snap button.
-    fn snap_window(&mut self, ui: &mut Ui, panel: &Panel, id: egui::Id) {
-        let Some(place) = panel.rect(STEPS.id) else {
+    fn snap_window(&mut self, ctx: &egui::Context, panel: &Panel) {
+        let button = panel.rect(STEPS.id).filter(|_| self.snap_open);
+        let Some(button) = button else {
+            self.snap_open = false;
             return;
         };
-        let under = ui.interact(place, id.with("under"), egui::Sense::hover());
-        theme::dropdown(ui, id, &under, |ui| self.snap_fields(ui));
+        let window = Window {
+            name: "snap.window",
+            size: egui::vec2(SNAP_WIDTH, self.panels.bar_height("snap_steps")),
+            at: At::Place(button.left_bottom() + egui::vec2(0.0, 2.0)),
+            order: egui::Order::Foreground,
+            ..Default::default()
+        };
+        let place = super::window::place(ctx, window.name);
+        self.show_window(ctx, window, |e, ui| e.snap_fields(ui));
+        // A press elsewhere closes it; one on the button is the button's.
+        let beside =
+            |at: egui::Pos2| !button.contains(at) && !place.is_some_and(|p| p.contains(at));
+        self.snap_open = !ctx.input(|i| {
+            let pressed = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(beside);
+            pressed || i.key_pressed(egui::Key::Escape)
+        });
     }
 
     fn view_menu(

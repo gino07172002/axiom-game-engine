@@ -337,28 +337,6 @@ fn the_behavior_overlay_is_drawn_under_the_bars() {
     assert!(marks(&mut app).is_empty());
 }
 
-/// egui's console stays clear of the bars, which are drawn over it.
-#[test]
-fn the_console_opens_below_the_bars() {
-    let mut app = app("two-cameras", false);
-    app.ui.console = true;
-    let ctx = egui::Context::default();
-    for _ in 0..3 {
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
-        let input = egui::RawInput {
-            screen_rect: Some(screen),
-            ..Default::default()
-        };
-        let _ = ctx.run(input, |ctx| {
-            app.runtime.draw_ui(ctx, &mut app.ui);
-        });
-    }
-    let window = egui::Id::new("WORLD CONSOLE / v2");
-    let at = ctx.memory(|m| m.area_rect(window)).unwrap();
-    assert!(at.top() >= 34.0, "{at:?}");
-    assert_eq!(app.ui.hud_top, 34.0, "egui does not measure it");
-}
-
 /// The bars as they are drawn. Written to `AXIOM_PANEL_PNG` + name + `.png`.
 #[test]
 fn the_bars_are_drawn() {

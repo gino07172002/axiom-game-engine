@@ -45,7 +45,7 @@ pub struct UiState {
     /// The systems' HUDs (`plugin_hud::Hud`) are drawn, so one with a menu of its own replaces
     /// the generic bar.
     pub plugin_hud: bool,
-    /// The host's bars (`play_bars`) are drawn by Axiom UI: egui draws only the console.
+    /// The host's bars (`play_bars`) and the console are drawn by Axiom UI.
     pub bars: bool,
     /// Window pixels egui's chrome took at the top of the window in the last frame drawn with
     /// `content_hud` (the Axiom UI HUD is laid out below them). Not egui points: egui's zoom
@@ -298,20 +298,15 @@ fn draw_world_overlays(
     draw_console(ctx, ui, actions);
 }
 
-/// The developer console, below the bars at the top.
-pub(crate) fn draw_console(ctx: &egui::Context, ui: &mut UiState, actions: &mut Vec<Action>) {
+/// The developer console, below the bar.
+fn draw_console(ctx: &egui::Context, ui: &mut UiState, actions: &mut Vec<Action>) {
     if ui.player {
         ui.console = false;
     }
     if ui.console {
-        let mut room = ctx.available_rect();
-        if ui.bars {
-            // Drawn over egui's windows: this one stays clear of them.
-            room.min.y = ctx.screen_rect().min.y + ui.hud_top / ctx.pixels_per_point();
-        }
         egui::Window::new("WORLD CONSOLE / v2")
             .default_width(500.0)
-            .constrain_to(room)
+            .constrain_to(ctx.available_rect())
             .show(ctx, |p| {
                 p.label("schema / query / preview / apply / verify / observe / undo");
                 p.add(

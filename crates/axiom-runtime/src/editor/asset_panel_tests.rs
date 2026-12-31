@@ -212,6 +212,7 @@ fn a_dragged_asset_is_dropped_only_where_it_can_be() {
     }
     let held = egui::DragAndDrop::payload::<super::asset_browser::AssetDrag>(&h.ctx);
     assert_eq!(held.unwrap().id, "axiom-short");
+    assert!(h.editor.panels.says("drag_ghost", "axiom-short"));
     let actions = {
         // The empty Inspector.
         let to = pos2(1150.0, 400.0);
