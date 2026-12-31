@@ -163,6 +163,14 @@ impl HudPlace {
     }
 }
 
+/// The editor's controls over Play Maximized that were clicked.
+#[derive(Default)]
+struct EditorAsks {
+    stop: bool,
+    toggle: bool,
+    step: bool,
+}
+
 struct App {
     cursor: [f32; 2],
     pointer_px: Option<[f64; 2]>,
@@ -171,6 +179,10 @@ struct App {
     ui_host: Option<crate::ui_host::UiHost>,
     /// The `ui.document` HUD drawn by Axiom UI (plan M2).
     content_hud: Option<crate::content_hud::ContentHud>,
+    /// The host's bars over a running game, under the HUDs, and what clicks on them asked since
+    /// the last frame.
+    play_bars: Option<crate::play_bars::PlayBars>,
+    bar_commands: Vec<crate::play_bars::BarCommand>,
     /// The release of a press the content HUD took is still to come though egui draws it now.
     hud_release: bool,
     /// Where the two HUDs were last laid out; none while nothing plays or the Game tab is hidden.
@@ -1128,6 +1140,8 @@ impl App {
             pointer_px: None,
             ui_host: None,
             content_hud: None,
+            play_bars: None,
+            bar_commands: Vec::new(),
             hud_place: None,
             hud_click: false,
             bars: None,
@@ -1368,7 +1382,11 @@ impl App {
                 return true;
             }
         }
-        if self.ui_host.is_none() && self.content_hud.is_none() && self.plugin_huds.is_none() {
+        if self.ui_host.is_none()
+            && self.content_hud.is_none()
+            && self.plugin_huds.is_none()
+            && self.play_bars.is_none()
+        {
             return false;
         }
         let kind = match event {
@@ -1405,7 +1423,8 @@ impl App {
                             hud.cancel();
                         }
                     }
-                    if let Some(huds) = &mut self.plugin_huds {
+                    let bars = self.play_bars.as_mut().map(|bars| &mut bars.huds);
+                    for huds in self.plugin_huds.as_mut().into_iter().chain(bars) {
                         if pressed {
                             huds.yield_press();
                         } else {
@@ -1415,6 +1434,14 @@ impl App {
                     if pressed {
                         return false;
                     }
+                }
+                // The bars are drawn over egui's windows: what is seen there is what is pressed.
+                let kind = match state {
+                    ElementState::Pressed => Pointer::Down,
+                    ElementState::Released => Pointer::Up,
+                };
+                if self.play_bars_pointer(kind) {
+                    return true;
                 }
                 // egui windows (the developer console) can be dragged over the Axiom UI
                 // surfaces: a press on one is egui's, with its release.
@@ -1440,6 +1467,9 @@ impl App {
             }
             _ => return false,
         };
+        if kind == Pointer::Move {
+            self.play_bars_pointer(kind);
+        }
         let [x, y] = self.ui_host_cursor;
         // The readout is drawn over the content HUD, so it is asked first; a press it takes is
         // not the HUD's, and the release of that press neither.
@@ -1500,6 +1530,121 @@ impl App {
             _ => {}
         }
         taken
+    }
+
+    /// One event of the left button for the host's bars. `true`: they took it, and nothing else
+    /// may see it.
+    fn play_bars_pointer(&mut self, kind: crate::ui_host::Pointer) -> bool {
+        use crate::ui_host::Pointer;
+        let on = self.ui_host_cursor;
+        let beside = !self.hud_place.is_some_and(|p| p.holds(on)) || self.under_editor();
+        // Beside the Game tab's game area, or under a window of the editor, they are not hit, but
+        // a release is still theirs.
+        let at = self.hud_place.filter(|_| !beside).map(|p| p.at(on));
+        let [x, y] = at.unwrap_or([-1.0; 2]);
+        let playing = self.ui.playing;
+        let Some(bars) = &mut self.play_bars else {
+            return false;
+        };
+        let owned = bars.huds.owns_release();
+        let taken = match bars.pointer(kind, x, y, playing) {
+            Ok((taken, command)) => {
+                self.bar_commands.extend(command);
+                taken
+            }
+            Err(error) => {
+                self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+                kind == Pointer::Up && owned
+            }
+        };
+        if taken && kind == Pointer::Down {
+            self.yield_press_to_huds();
+            self.hud_click = true;
+        }
+        // As with the HUDs: a click on the bars is one on the game area.
+        if taken && kind == Pointer::Up && std::mem::take(&mut self.hud_click) && !beside {
+            self.set_game_input(true);
+        }
+        taken
+    }
+
+    /// A window or menu of the editor is over the Game tab at the pointer.
+    fn under_editor(&self) -> bool {
+        let [x, y] = self.ui_host_cursor;
+        let at = egui::pos2(x, y) / self.ctx.pixels_per_point();
+        let layer = self.ctx.layer_id_at(at).filter(|_| self.play_in_tab());
+        layer.is_some_and(|layer| layer.order != egui::Order::Background)
+    }
+
+    /// The host's bars are under the pointer.
+    fn over_play_bars(&self) -> bool {
+        let on = self.ui_host_cursor;
+        let place = self.hud_place.filter(|p| p.holds(on));
+        let Some(place) = place.filter(|_| !self.under_editor()) else {
+            return false;
+        };
+        let [x, y] = place.at(on);
+        !self.captured && (self.play_bars.as_ref()).is_some_and(|bars| bars.claims(x, y))
+    }
+
+    /// Lays the host's bars out over the game, for the HUDs below them.
+    fn prepare_play_bars(&mut self, width: u32, height: u32, scale: f32) -> Result<()> {
+        self.hud_place = self.hud_place_in([width, height], scale);
+        let Some(bars) = &mut self.play_bars else {
+            return Ok(());
+        };
+        let Some(HudPlace { area, size, scale }) = self.hud_place else {
+            bars.huds.hide();
+            self.bar_commands.clear();
+            return Ok(());
+        };
+        let tab = area.is_some();
+        bars.huds.area = area;
+        let gameplay = self.runtime.state().gameplay.as_ref();
+        let facts = crate::play_bars::Facts {
+            ui: Some(&self.ui),
+            menu: self.ui.plugin_hud && self.runtime.huds().any(|(_, hud)| hud.menu()),
+            covered: self.ui.content_hud && gameplay.is_some_and(crate::bound_ui::modal_open),
+            readout: self.ui_host.is_some(),
+            editor: self.editor.as_ref().filter(|_| !tab).map(|e| e.overlay),
+            next_key: self.runtime.next_context_key(),
+        };
+        self.ui.hud_top = bars.prepare(&self.runtime, facts, size, scale)?;
+        Ok(())
+    }
+
+    /// What clicks on the bars asked since the last frame: the game's go to `actions`, the
+    /// editor's are returned.
+    fn take_bar_commands(&mut self, actions: &mut Vec<Action>) -> EditorAsks {
+        use crate::play_bars::BarCommand;
+        let mut asked = EditorAsks::default();
+        for command in std::mem::take(&mut self.bar_commands) {
+            match command {
+                BarCommand::Act(action) => actions.push(action),
+                BarCommand::Console => {
+                    self.ui.console = !self.ui.console;
+                    self.capture();
+                }
+                BarCommand::Stop => asked.stop = true,
+                BarCommand::Toggle => asked.toggle = !asked.toggle,
+                BarCommand::Step => asked.step = true,
+                BarCommand::Overlay => {
+                    if let Some(editor) = &mut self.editor {
+                        editor.overlay = !editor.overlay;
+                    }
+                }
+            }
+        }
+        asked
+    }
+
+    /// The bars cannot be drawn: egui draws them from now on.
+    fn drop_play_bars(&mut self, error: &anyhow::Error) {
+        eprintln!("Axiom UI bars disabled, egui draws them: {error:#}");
+        let bars = self.play_bars.take();
+        self.hud_release |= bars.is_some_and(|bars| bars.huds.owns_release());
+        self.bar_commands.clear();
+        self.ui.bars = false;
     }
 
     /// Where the game's interface goes in a window of `size` physical pixels at `scale`: all of
@@ -1564,6 +1709,7 @@ impl App {
         let covered = self.captured
             || !self.hud_place.is_some_and(|p| p.holds(on))
             || self.content_hud.as_ref().is_some_and(covered)
+            || self.over_play_bars()
             || self.egui_under_pointer();
         let Some(huds) = &mut self.plugin_huds else {
             return false;
@@ -1730,7 +1876,10 @@ impl App {
     fn hud_cursor(&self) -> Option<[f32; 2]> {
         let on = self.ui_host_cursor;
         let place = self.hud_place.filter(|p| p.holds(on))?;
-        let points = !self.captured && on.iter().all(|v| *v >= 0.0) && !self.egui_under_pointer();
+        let points = !self.captured
+            && on.iter().all(|v| *v >= 0.0)
+            && !self.over_play_bars()
+            && !self.egui_under_pointer();
         points.then(|| place.at(on))
     }
 
@@ -1855,6 +2004,9 @@ impl App {
             winit::event::MouseScrollDelta::LineDelta(_, y) => y * crate::content_hud::WHEEL,
             winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / scale,
         };
+        if self.over_play_bars() {
+            return true;
+        }
         let Some([x, y]) = self.hud_cursor() else {
             return false;
         };
@@ -1930,10 +2082,11 @@ impl App {
         };
         let [x, y] = place.at(on);
         !self.captured
-            && (self
-                .content_hud
-                .as_ref()
-                .is_some_and(|hud| hud.claims(x, y))
+            && (self.over_play_bars()
+                || self
+                    .content_hud
+                    .as_ref()
+                    .is_some_and(|hud| hud.claims(x, y))
                 || self
                     .plugin_huds
                     .as_ref()
@@ -1952,8 +2105,16 @@ impl App {
         self.ui.content_hud = false;
     }
 
-    /// A press went to egui: neither Axiom UI surface owns its release.
+    /// A press went to egui or the editor's bars: no surface of the game owns its release.
     fn yield_press_to_others(&mut self) {
+        if let Some(bars) = &mut self.play_bars {
+            bars.huds.yield_press();
+        }
+        self.yield_press_to_huds();
+    }
+
+    /// A press went to something over the readout and the HUDs: none of them owns its release.
+    fn yield_press_to_huds(&mut self) {
         if let Some(host) = &mut self.ui_host {
             if let Err(error) = host.yield_press() {
                 self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
@@ -1997,7 +2158,8 @@ impl App {
                 hud.cancel();
             }
         }
-        if let Some(huds) = &mut self.plugin_huds {
+        let bars = self.play_bars.as_mut().map(|bars| &mut bars.huds);
+        for huds in self.plugin_huds.as_mut().into_iter().chain(bars) {
             let result = match event {
                 WindowEvent::Focused(false) => {
                     huds.cancel();
@@ -2023,6 +2185,9 @@ impl App {
             _ => None,
         };
         if let Some((size, scale)) = resized {
+            if let Err(error) = self.prepare_play_bars(size.width, size.height, scale) {
+                self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
+            }
             if let Err(error) = self.prepare_content_hud(size.width, size.height, scale) {
                 self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
             }
@@ -3727,7 +3892,8 @@ impl App {
         if let Some(hud) = &mut self.content_hud {
             hud.cancel();
         }
-        if let Some(huds) = &mut self.plugin_huds {
+        let bars = self.play_bars.as_mut().map(|bars| &mut bars.huds);
+        for huds in self.plugin_huds.as_mut().into_iter().chain(bars) {
             huds.cancel();
             if let Err(error) = huds.leave() {
                 self.ui.output.push(format!("ERROR  Axiom UI: {error:#}"));
@@ -4933,7 +5099,7 @@ impl App {
                     ctx.set_style(self.game_style.clone());
                 }
                 actions = self.runtime.draw_ui(ctx, &mut self.ui);
-                if self.editor.is_some() {
+                if self.editor.is_some() && !self.ui.bars {
                     egui::Area::new(egui::Id::new("editor_stop"))
                         .anchor(egui::Align2::RIGHT_TOP, [-12.0, 12.0])
                         .order(egui::Order::Foreground)
@@ -4953,6 +5119,8 @@ impl App {
                                 ui.checkbox(&mut editor.overlay, "Behavior overlay");
                             }
                         });
+                }
+                if self.editor.is_some() {
                     // The open state machine with each agent's live state (Graphs tab).
                     if let Some(editor) = self.editor.as_mut() {
                         editor.play_graph_overlay(ctx, &self.runtime);
@@ -5032,6 +5200,10 @@ impl App {
                 .unwrap()
                 .set_history(&rows["revisions"]);
         }
+        let asked = self.take_bar_commands(&mut actions);
+        stop |= asked.stop;
+        toggle ^= asked.toggle;
+        step |= asked.step;
         if toggle {
             self.ui.playing = !self.ui.playing;
             self.capture();
@@ -5393,14 +5565,24 @@ impl App {
         // are in it.
         let mut retake = false;
         let mut held_grab = false;
+        if self.play_bars.is_some() {
+            let config = &self.renderer.as_ref().unwrap().config;
+            let (width, height) = (config.width, config.height);
+            let scale = window.scale_factor() as f32;
+            if let Err(error) = self.prepare_play_bars(width, height, scale) {
+                self.drop_play_bars(&error);
+                retake = capture_path.take().is_some();
+                held_grab = std::mem::take(&mut self.renderer.as_mut().unwrap().grab);
+            }
+        }
         if self.content_hud.is_some() {
             let config = &self.renderer.as_ref().unwrap().config;
             let (width, height) = (config.width, config.height);
             let scale = window.scale_factor() as f32;
             if let Err(error) = self.prepare_content_hud(width, height, scale) {
                 self.drop_content_hud(&error);
-                retake = capture_path.take().is_some();
-                held_grab = std::mem::take(&mut self.renderer.as_mut().unwrap().grab);
+                retake |= capture_path.take().is_some();
+                held_grab |= std::mem::take(&mut self.renderer.as_mut().unwrap().grab);
             }
         }
         if self.plugin_huds.is_some() {
@@ -5422,6 +5604,9 @@ impl App {
             output,
             game_ctx.as_ref().zip(game_output),
             self.editor.as_mut().map(|editor| &mut editor.panels),
+            self.play_bars
+                .as_mut()
+                .map(|bars| (&mut bars.huds, hud_scale, f64::from(elapsed) * 1000.0)),
             self.plugin_huds
                 .as_mut()
                 .map(|huds| (huds, hud_scale, f64::from(elapsed) * 1000.0)),
@@ -5454,6 +5639,11 @@ impl App {
         }
         if let Some(error) = self.content_hud.as_mut().and_then(|hud| hud.take_failure()) {
             self.drop_content_hud(&error);
+            retake |= capturing;
+        }
+        let failure = self.play_bars.as_mut().and_then(|b| b.huds.take_failure());
+        if let Some(error) = failure {
+            self.drop_play_bars(&error);
             retake |= capturing;
         }
         if let Some(error) = self.plugin_huds.as_mut().and_then(|h| h.take_failure()) {
@@ -5718,6 +5908,8 @@ impl App {
                 let scale = window.scale_factor() as f32;
                 self.bars = Some(editor::bars::Bars::new(hud.fonts(), scale)?);
             }
+            self.play_bars = Some(crate::play_bars::PlayBars::new(hud.fonts()));
+            self.ui.bars = true;
             self.content_hud = Some(hud);
             self.ui.content_hud = true;
             self.ui.plugin_hud = true;
@@ -6092,6 +6284,9 @@ fn fullscreen_for(
 }
 
 #[cfg(test)]
+mod play_bars_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axiom_core::Edit;
@@ -6371,7 +6566,7 @@ mod tests {
     }
 
     /// Runs a registered editor command the way the menu / shortcut / bridge does.
-    fn command(app: &mut App, id: &str, arg: Option<&str>) -> Result<()> {
+    pub(super) fn command(app: &mut App, id: &str, arg: Option<&str>) -> Result<()> {
         let actions = app.editor.as_mut().unwrap().run_command_with(id, arg)?;
         for action in editor::coalesce(actions) {
             app.editor_action(action)?;

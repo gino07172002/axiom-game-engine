@@ -491,7 +491,20 @@ impl PluginHuds {
         height: u32,
         scale: f32,
     ) -> Result<()> {
-        self.bring_up(runtime, view, [width, height], scale, true)
+        self.bring_up(runtime, runtime.huds(), view, [width, height], scale, true)
+    }
+
+    /// [`Self::prepare`] for one HUD that is not a system's (the host's own bars).
+    pub(crate) fn prepare_one(
+        &mut self,
+        runtime: &WorldRuntime,
+        (id, hud): (&str, &dyn Hud),
+        view: HudView,
+        size: [u32; 2],
+        scale: f32,
+    ) -> Result<()> {
+        let one = std::iter::once((id, hud));
+        self.bring_up(runtime, one, view, size, scale, true)
     }
 
     /// [`Self::prepare`] without the marks: enough for [`Self::frame`] to see the HUDs as this
@@ -503,12 +516,13 @@ impl PluginHuds {
         size: [u32; 2],
         scale: f32,
     ) -> Result<()> {
-        self.bring_up(runtime, view, size, scale, false)
+        self.bring_up(runtime, runtime.huds(), view, size, scale, false)
     }
 
-    fn bring_up(
+    fn bring_up<'a>(
         &mut self,
         runtime: &WorldRuntime,
+        huds: impl Iterator<Item = (&'a str, &'a dyn Hud)>,
         view: HudView,
         [width, height]: [u32; 2],
         scale: f32,
@@ -546,7 +560,7 @@ impl PluginHuds {
             self.marks.begin(state.gameplay.as_ref(), [w, h]);
         }
         let [px, py] = self.last;
-        for (system, hud) in runtime.huds() {
+        for (system, hud) in huds {
             let fonts = self
                 .fonts
                 .get_or_insert_with(|| Arc::new(FontSystem::with_system_defaults()));
@@ -1232,6 +1246,13 @@ impl PluginHuds {
     pub(crate) fn take_inputs(&mut self) -> Vec<AreaInput> {
         let events = std::mem::take(&mut self.area_events);
         events.into_iter().map(|(_, event)| event.input).collect()
+    }
+
+    /// Tests: the text at a path of `system`'s HUD.
+    #[cfg(test)]
+    pub(crate) fn text(&self, system: &str, path: &str) -> Option<String> {
+        let entry = self.entries.iter().find(|e| e.system == system)?;
+        entry.session.state_str(path).map(str::to_owned)
     }
 
     /// Where a widget of `system`'s HUD is, `[x, y, w, h]` in window pixels (tests and tools).

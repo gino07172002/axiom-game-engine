@@ -1558,7 +1558,7 @@ pub(crate) mod testing {
     }
 
     /// Writes the bytes of a BGRA target.
-    pub(in crate::editor) fn write_png(path: &str, size: [u32; 2], pixels: &[u8]) {
+    pub(crate) fn write_png(path: &str, size: [u32; 2], pixels: &[u8]) {
         let mut rgba = pixels.to_vec();
         for p in rgba.as_chunks_mut::<4>().0 {
             p.swap(0, 2);

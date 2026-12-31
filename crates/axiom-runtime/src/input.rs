@@ -130,6 +130,11 @@ impl Contexts {
     pub fn camera(&self, id: &str) -> bool {
         self.config.contexts[&self.active].cameras.contains(id)
     }
+    /// The contexts: ID, label, and whether it is the active one.
+    pub(crate) fn choices(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+        let contexts = self.config.contexts.iter();
+        contexts.map(|(id, c)| (id.as_str(), c.label.as_str(), *id == self.active))
+    }
     pub fn capture(&self) -> bool {
         self.config.contexts[&self.active].capture_pointer
     }

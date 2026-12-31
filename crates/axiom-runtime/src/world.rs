@@ -4072,25 +4072,26 @@ impl WorldRuntime {
         })
     }
 
+    /// The key that goes to the next input context.
+    pub(crate) fn next_context_key(&self) -> Option<&str> {
+        let key = self.bindings.buttons.get("context.next");
+        key.map(String::as_str)
+    }
+
     pub fn draw_ui(&self, ctx: &egui::Context, ui: &mut UiState) -> Vec<Action> {
         let mut actions = vec![];
         // Without the HUDs of the systems the generic bar still starts, pauses and quits.
-        if ui.plugin_hud && self.huds().any(|(_, hud)| hud.menu()) {
+        if ui.bars {
+            crate::ui::draw_console(ctx, ui, &mut actions);
+        } else if ui.plugin_hud && self.huds().any(|(_, hud)| hud.menu()) {
             crate::ui::draw_overlays(ctx, &self.state, ui, &mut actions);
         } else {
             actions = crate::ui::draw_generic(ctx, &self.state, ui);
         }
-        if let Some(contexts) = &self.state.contexts {
-            contexts.draw(
-                ctx,
-                &mut actions,
-                self.bindings
-                    .buttons
-                    .get("context.next")
-                    .map(String::as_str),
-            );
+        if let Some(contexts) = self.state.contexts.as_ref().filter(|_| !ui.bars) {
+            contexts.draw(ctx, &mut actions, self.next_context_key());
         }
-        if ui.content_hud {
+        if ui.content_hud && !ui.bars {
             let points = ctx.available_rect().top() - ctx.screen_rect().top();
             ui.hud_top = points.max(0.0) * ctx.pixels_per_point();
         }
@@ -4100,7 +4101,7 @@ impl WorldRuntime {
                 .map(|s| s as &dyn crate::ui_effects::EffectVisuals);
             actions.extend(crate::bound_ui::draw(ctx, g, ui, fx));
         }
-        if let Some(error) = &self.state.events.fault {
+        if let Some(error) = self.state.events.fault.as_ref().filter(|_| !ui.bars) {
             egui::Window::new("Event delivery stopped")
                 .collapsible(false)
                 .show(ctx, |p| {
