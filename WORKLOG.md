@@ -1,5 +1,15 @@
 # WORKLOG
 
+## 2027-01-01 — Claude (Opus 5.6) — The frames of the windows on Axiom UI (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `39cf7f2..c894a35`.
+
+**Done:** the palette, Save Layout As, Keyboard Shortcuts, Preferences, Build Game, the merge window, the options of the create commands and the live state machine in Play share one frame (`editor/window.rs`): title, X, fold, border. What is in them did not change. What behaves differently is in PLAN.md (moved by the title only, Preferences and Shortcuts do not fold, no shadow).
+
+**Checked:** full gate (debug) 2082 passed / 0 failed / 12 ignored, fmt, clippy, B1–B3, external plugin fixture; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20270101-011756-883`); 6 of 7 mutants caught, the other one (the frame leaves out the place of the content) changes nothing the tests can see, as egui gives a click to the panel on top; pictures of Preferences, Shortcuts, palette, merge, options and the live graph looked at. Not tried by hand in the window. CI of the dock (`39cf7f2`) passed.
+
+**Next:** what is drawn over the 3D view (some 60 places in `viewport.rs`, and in the Game tab, the UI Editor and the debug overlay of Play): one pen that collects lines and text for a clear panel. Measure the cost with a large navigation grid first.
+
 ## 2027-01-01 — Claude (Opus 5.6) — The dock on Axiom UI, `egui_dock` removed (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `333d88f..ba8944a`.
