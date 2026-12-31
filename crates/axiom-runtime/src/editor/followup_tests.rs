@@ -40,13 +40,6 @@ fn press(at: Pos2, button: PointerButton, pressed: bool) -> Event {
     }
 }
 
-fn drawn(out: &egui::FullOutput, needle: &str) -> bool {
-    out.shapes.iter().any(|c| match &c.shape {
-        Shape::Text(t) => t.galley.text().contains(needle),
-        _ => false,
-    })
-}
-
 struct Harness {
     ctx: egui::Context,
     editor: Editor,
@@ -109,6 +102,15 @@ impl Harness {
     }
     fn click(&mut self, key: &str) -> Vec<Action> {
         self.click_with(key, PointerButton::Primary)
+    }
+    /// Picks `label` in the menu a panel opened.
+    fn pick(&mut self, label: &str) -> Vec<Action> {
+        let size = [self.screen.x as u32, self.screen.y as u32];
+        let mut bars = super::bars::drive::Driver::sized(&self.editor, size, 1.0);
+        assert!(bars.open_panel_menu(&mut self.editor), "no menu");
+        let mut actions = bars.pick_open(&mut self.editor, label);
+        actions.extend(self.frame(vec![]));
+        actions
     }
     /// Commits the single write in `actions` like the host; returns the new world.
     #[track_caller]
@@ -228,19 +230,20 @@ fn tags_summary_row_opens_the_chip_editor() {
     let mut h = Harness::new(start.clone(), vec2(1366.0, 768.0));
     h.editor.select(Some("stage/crate".into()));
     h.frame(vec![]);
-    let out = h.frame_out(vec![]).1;
-    assert!(drawn(&out, "Tags (2)"));
-    assert!(drawn(&out, "cargo, heavy"));
-    assert!(!h.editor.rects.contains_key("tag:input"), "collapsed");
-    h.click("tag:summary");
+    h.frame(vec![]);
+    assert!(h.editor.panels.says("inspector", "Tags (2)"));
+    assert!(h.editor.panels.says("inspector", "cargo, heavy"));
+    let input = "form:/tags/add";
+    assert!(!h.editor.rects.contains_key(input), "collapsed");
+    h.click("form:own:tags");
     assert!(h.editor.tag_ui.expanded);
     let remove = h.click("tag:remove:heavy");
     let after = h.commit(remove);
     assert_eq!(after, acl(&start, "tag stage/crate -heavy"));
-    let out = h.frame_out(vec![]).1;
-    assert!(drawn(&out, "Tags (1)"));
+    h.frame(vec![]);
+    assert!(h.editor.panels.says("inspector", "Tags (1)"));
     // Collapses again; `object.tag` without a tag opens it.
-    h.click("tag:summary");
+    h.click("form:own:tags");
     assert!(!h.editor.tag_ui.expanded);
     h.editor.run_command("object.tag").unwrap();
     assert!(h.editor.tag_ui.expanded);
@@ -281,7 +284,7 @@ fn prefab_override_markers_revert_and_apply_like_acl() {
     assert!(h.editor.rects.contains_key("override:/half"));
     // Right-click ▸ Apply to Prefab = ACL prefab apply.
     h.click_with("override:/half", PointerButton::Secondary);
-    let actions = h.click("override:apply");
+    let actions = h.pick("Apply to Prefab");
     let after = h.commit(actions);
     let expected = acl(&start, "prefab apply plaza/lamp-1 nav.blocker/half");
     assert_eq!(after, expected);
@@ -295,7 +298,7 @@ fn prefab_override_markers_revert_and_apply_like_acl() {
     );
     // Transform position ▸ Revert to Prefab = ACL prefab revert.
     h.click_with("override:/position", PointerButton::Secondary);
-    let actions = h.click("override:revert");
+    let actions = h.pick("Revert to Prefab");
     let after = h.commit(actions);
     assert_eq!(
         after,
@@ -542,7 +545,7 @@ fn material_tint_and_form_colour_rows_fit_the_inspector_at_1366x768() {
             assert!(!shown.is_empty(), "{id} {component}: the form is on screen");
             if *component == "render.mesh" {
                 assert!(
-                    shown.iter().any(|(k, _)| *k == "form:/parts/0/color"),
+                    shown.iter().any(|(k, _)| *k == "form:/parts/0/color/0"),
                     "{id}: a colour row inside the parts array is checked"
                 );
             }
@@ -592,8 +595,7 @@ fn override_markers_inside_arrays_revert_and_apply_one_value_like_acl() {
     }
     // Revert this value: the array equals the prefab's again, so the override goes.
     h.click_with("override:/parts/1/color", PointerButton::Secondary);
-    assert!(h.editor.rects.contains_key("override:revert_array"));
-    let actions = h.click("override:revert");
+    let actions = h.pick("Revert to Prefab");
     let after = h.commit(actions);
     assert_eq!(
         after,
@@ -611,7 +613,7 @@ fn override_markers_inside_arrays_revert_and_apply_one_value_like_acl() {
     // Apply this value: the prefab's part 1 turns blue for every lamp.
     let mut h = open_lamp_mesh(&start);
     h.click_with("override:/parts/1/color", PointerButton::Secondary);
-    let actions = h.click("override:apply");
+    let actions = h.pick("Apply to Prefab");
     let after = h.commit(actions);
     assert_eq!(
         after,
@@ -627,7 +629,7 @@ fn override_markers_inside_arrays_revert_and_apply_one_value_like_acl() {
     // Whole array from an item's menu = ACL on the array.
     let mut h = open_lamp_mesh(&start);
     h.click_with("override:/parts/1", PointerButton::Secondary);
-    let actions = h.click("override:revert_array");
+    let actions = h.pick("Revert Whole Array");
     assert_eq!(
         h.commit(actions),
         acl(&start, "prefab revert plaza/lamp-1 render.mesh/parts")
@@ -644,33 +646,15 @@ fn json_mode_marks_overridden_keys_and_reverts_like_acl() {
     h.editor.draft.as_mut().unwrap().json_mode = true;
     h.frame(vec![]);
     h.frame(vec![]);
-    let text = h.rect("form:json");
-    let bar = h.rect("override:/parts/1/color");
-    assert!(bar.right() <= text.left(), "the gutter is left of the text");
-    assert!(text.y_range().contains(bar.center().y));
-    // The gutter row is the `"color": [` line of item 1.
-    let set = h.editor.overrides.get("render.mesh").unwrap();
-    let line = set
-        .json_lines
-        .iter()
-        .find(|(_, p)| p == "/parts/1/color")
-        .unwrap()
-        .0;
-    let json = &h.editor.draft.as_ref().unwrap().json;
-    assert!(json.lines().nth(line).unwrap().contains("\"color\": ["));
-    // The bar spans that line's row of the text box (one row per line at this width; the
-    // text starts below the box's 2 pt top margin).
-    let row = bar.height();
-    let expected = text.top() + 2.0 + line as f32 * row;
-    assert!(
-        (bar.top() - expected).abs() < row / 2.0,
-        "bar {bar:?} not on line {line} (row {row}, expected top {expected})"
-    );
+    // The overridden keys are listed above the text.
+    let text = h.rect("inspector:json");
+    let row = h.rect("override:/parts/1/color");
+    assert!(row.bottom() <= text.top());
     assert!(h.editor.rects.contains_key("override:/parts"));
     assert!(!h.editor.rects.contains_key("override:/parts/0"));
     // Right-click ▸ Revert to Prefab = the ACL verb.
     h.click_with("override:/parts/1/color", PointerButton::Secondary);
-    let actions = h.click("override:revert");
+    let actions = h.pick("Revert to Prefab");
     assert_eq!(
         h.commit(actions),
         acl(

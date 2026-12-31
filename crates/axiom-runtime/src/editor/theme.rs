@@ -2,7 +2,7 @@
 //! (panel headers, cards, icon buttons, chips). Panels take their colours from here instead of
 //! defining their own.
 use super::icons::{Icon, Icons};
-use egui::{Color32, CornerRadius, Frame, Margin, Response, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, CornerRadius, Margin, Response, Sense, Stroke, Ui, Vec2};
 use std::sync::Arc;
 
 /// Window background behind the panels (menu row, gaps between docked panels).
@@ -32,12 +32,6 @@ pub(crate) const PREFAB: Color32 = Color32::from_rgb(122, 170, 255);
 pub(crate) const WARNING: Color32 = Color32::from_rgb(255, 178, 111);
 pub(crate) const SUCCESS: Color32 = Color32::from_rgb(88, 214, 141);
 pub(crate) const ERROR: Color32 = Color32::from_rgb(240, 96, 96);
-/// Axis letters of vector fields, in the viewport gizmo colours.
-pub(crate) const AXES: [(&str, Color32); 3] = [
-    ("X", Color32::from_rgb(255, 106, 103)),
-    ("Y", Color32::from_rgb(130, 224, 134)),
-    ("Z", Color32::from_rgb(117, 173, 255)),
-];
 /// Corner radius of cards, buttons and fields.
 pub(crate) const RADIUS: u8 = 5;
 
@@ -114,15 +108,6 @@ pub(crate) fn style(base: &egui::Style) -> Arc<egui::Style> {
     Arc::new(style)
 }
 
-/// A rounded card (component sections, toolbars inside a panel).
-pub(crate) fn card() -> Frame {
-    Frame::new()
-        .fill(CARD)
-        .corner_radius(CornerRadius::same(8))
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .inner_margin(Margin::symmetric(12, 8))
-}
-
 /// A square icon button (`selected` = toggled on). The tooltip names the action.
 pub(crate) fn icon_button_sized(
     ui: &mut Ui,
@@ -166,23 +151,6 @@ pub(crate) fn icon_button_sized(
     response.on_hover_text(tooltip)
 }
 
-/// A text button with a leading icon. `fill` = solid background (e.g. the accent Run button).
-pub(crate) fn icon_text_button(
-    ui: &mut Ui,
-    icons: Icons,
-    icon: Icon,
-    text: &str,
-    fill: Option<Color32>,
-    tint: Color32,
-) -> Response {
-    let image = icons.image(ui.ctx(), icon, 16.0, tint);
-    let mut button = egui::Button::image_and_text(image, RichText::new(text).color(tint));
-    if let Some(fill) = fill {
-        button = button.fill(fill);
-    }
-    ui.add(button)
-}
-
 /// A drop-down attached to `button`: a click toggles it, a click outside closes it. Unlike
 /// `menu_button` it also opens in headless egui tests (same popup memory as a ComboBox).
 pub(crate) fn dropdown<R>(
@@ -213,60 +181,6 @@ pub(crate) fn close_dropdown(ui: &Ui, id: egui::Id) {
             m.close_popup();
         }
     });
-}
-
-/// A collapsible card with an icon + title header (Inspector sections).
-pub(crate) fn section(
-    ui: &mut Ui,
-    icons: Icons,
-    icon: Icon,
-    title: &str,
-    default_open: bool,
-    add: impl FnOnce(&mut Ui),
-) {
-    card().show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        let id = ui.make_persistent_id(("section", title));
-        egui::collapsing_header::CollapsingState::load_with_default_open(
-            ui.ctx(),
-            id,
-            default_open,
-        )
-        .show_header(ui, |ui| {
-            icons.show(ui, icon, 16.0, ACCENT);
-            ui.label(RichText::new(title).strong().color(TEXT));
-        })
-        .body(add);
-    });
-    ui.add_space(8.0);
-}
-
-/// `section` with header actions on the right (drawn right to left, e.g. Revert and "…").
-pub(crate) fn section_with_actions(
-    ui: &mut Ui,
-    icons: Icons,
-    icon: Icon,
-    title: &str,
-    default_open: bool,
-    actions: impl FnOnce(&mut Ui),
-    add: impl FnOnce(&mut Ui),
-) {
-    card().show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        let id = ui.make_persistent_id(("section", title));
-        egui::collapsing_header::CollapsingState::load_with_default_open(
-            ui.ctx(),
-            id,
-            default_open,
-        )
-        .show_header(ui, |ui| {
-            icons.show(ui, icon, 16.0, ACCENT);
-            ui.label(RichText::new(title).strong().color(TEXT));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), actions);
-        })
-        .body(add);
-    });
-    ui.add_space(8.0);
 }
 
 /// Paints `color` over the four corners of `rect` outside a rounded rectangle of `radius`
@@ -311,41 +225,4 @@ pub(crate) fn round_corners(
         }
         painter.add(egui::Shape::mesh(mesh));
     }
-}
-
-/// The component "enabled" box: accent filled with a check when on (`changed()` reports a
-/// toggle). `mixed` draws a dash (differs across the selection).
-pub(crate) fn accent_check(ui: &mut Ui, icons: Icons, on: &mut bool, mixed: bool) -> Response {
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-    if response.clicked() {
-        *on = !*on;
-        response.mark_changed();
-    }
-    let enabled = ui.is_enabled();
-    let fill = if (*on || mixed) && enabled {
-        ACCENT
-    } else if *on || mixed {
-        ACCENT_EDGE
-    } else {
-        FIELD
-    };
-    ui.painter().rect_filled(rect, 4.0, fill);
-    if !*on && !mixed {
-        ui.painter().rect_stroke(
-            rect,
-            4.0,
-            Stroke::new(1.0_f32, BORDER),
-            egui::StrokeKind::Inside,
-        );
-    }
-    if mixed {
-        ui.painter().hline(
-            rect.x_range().shrink(5.0),
-            rect.center().y,
-            Stroke::new(2.0_f32, Color32::WHITE),
-        );
-    } else if *on {
-        icons.paint(ui.painter(), rect.shrink(2.0), Icon::Check, Color32::WHITE);
-    }
-    response
 }

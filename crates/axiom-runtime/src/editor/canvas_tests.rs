@@ -3,7 +3,6 @@ use super::panel::testing::{picture, picture_of};
 use super::Editor;
 use crate::world::WorldRuntime;
 use axiom_core::World;
-use egui::pos2;
 
 const SIZE: [u32; 2] = [1600, 900];
 
@@ -164,7 +163,17 @@ fn the_timelines_are_drawn() {
         .unwrap();
     let (mut e, r) = editor_of(store.current().unwrap().1, ["inspector", "problems"]);
     e.select(Some("door".into()));
-    let pixels = picture_of(&mut e, "tween", SIZE, Some(pos2(80.0, 420.0)), |e, ctx| {
+    let ctx = egui::Context::default();
+    for _ in 0..3 {
+        let size = egui::vec2(SIZE[0] as f32, SIZE[1] as f32);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| _ = e.draw(ctx, &r));
+    }
+    let record = e.rects["tween:record_key"].center();
+    let pixels = picture_of(&mut e, "tween", SIZE, Some(record), |e, ctx| {
         e.draw(ctx, &r);
     })
     .unwrap();

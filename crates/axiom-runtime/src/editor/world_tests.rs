@@ -115,11 +115,11 @@ fn tag_chips_add_suggest_and_remove_on_every_selected_object() {
     let both = ["stage/crate".to_owned(), "stage/rack".to_owned()];
     h.frame(vec![]);
     // The summary row opens the chip editor.
-    h.click("tag:summary");
+    h.click("form:own:tags");
     assert!(h.editor.tag_ui.expanded);
     h.frame(vec![]);
     // Type a new tag (CJK works) and press Enter: one write for both objects.
-    h.click("tag:input");
+    h.click("form:/tags/add");
     h.frame(vec![Event::Text("貨物".into())]);
     assert_eq!(h.editor.tag_ui.input, "貨物");
     let actions = h.frame(vec![Event::Key {
@@ -138,7 +138,7 @@ fn tag_chips_add_suggest_and_remove_on_every_selected_object() {
     // The world-wide suggestion `player` (from the trigger filter) adds with one click.
     h.frame(vec![]);
     let after_first = h.editor.world.clone();
-    let clicked = h.click("tag:suggest:player");
+    let clicked = h.click("form:own:suggest:player");
     let edits = h.commit(clicked);
     assert_eq!(
         json(&edits),

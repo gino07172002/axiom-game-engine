@@ -197,6 +197,10 @@ pub(crate) struct Panel {
     place: egui::Rect,
     /// [`SLACK`] of a bar, 0 of a panel that fills its tab.
     slack: f32,
+    /// Another panel is there, over this one: what happens in it is not for this one.
+    pub(super) apart: egui::Rect,
+    /// Its ground is whatever it lies on.
+    pub(super) clear: bool,
     /// What of it can be seen of its place.
     seen: egui::Rect,
     /// What its controls act on: now, in the last picture, and in the one the held button went
@@ -563,6 +567,8 @@ impl Panel {
             place: egui::Rect::NOTHING,
             slack: 0.0,
             seen: egui::Rect::NOTHING,
+            apart: egui::Rect::NOTHING,
+            clear: false,
             subject: 0,
             drawn: 0,
             aimed: 0,
@@ -731,6 +737,11 @@ impl Panel {
 
     /// Whether what happens at `at` is for the panel: it is there, and nothing over it.
     pub(super) fn owns(&self, ctx: &egui::Context, at: Pos2) -> bool {
+        !self.apart.contains(at) && self.clear(ctx, at)
+    }
+
+    /// Nothing but [`Self::apart`] is over the panel at `at`.
+    fn clear(&self, ctx: &egui::Context, at: Pos2) -> bool {
         let top = ctx.layer_id_at(at);
         let background = self.layer.order == egui::Order::Background;
         !self.blank && self.seen.contains(at) && top.map_or(background, |top| top == self.layer)
@@ -834,7 +845,9 @@ impl Panel {
 
     fn input(&mut self, ui: &Ui, response: &egui::Response) -> Result<()> {
         let ctx = ui.ctx();
-        let over = response.contains_pointer() && !self.blank;
+        let at = ctx.input(|i| i.pointer.latest_pos());
+        let apart = at.is_some_and(|at| self.apart.contains(at));
+        let over = response.contains_pointer() && !self.blank && !apart;
         let had = self.keys;
         if !response.has_focus() {
             // Escape: egui took the keyboard before the panel hears of the key. A number that
@@ -1001,7 +1014,8 @@ impl Panel {
                     self.keys = field;
                 } else if self.held[slot] && self.place.contains(*pos) && {
                     let still = ctx.input(|i| i.pointer.latest_pos()) == Some(*pos);
-                    !self.owns(ctx, *pos) || (still && !over)
+                    let apart = self.apart.contains(*pos);
+                    !self.clear(ctx, *pos) || (still && !over && !apart)
                 } {
                     // Something came over the panel meanwhile.
                     self.release();
@@ -1207,7 +1221,7 @@ impl Panel {
             label: Some("editor panel"),
         });
         // A bar is part of what egui draws around it.
-        let ground = if self.slack > 0.0 {
+        let ground = if self.slack > 0.0 || self.clear {
             Color::rgba(0, 0, 0, 0)
         } else {
             rows::color(theme::SURFACE)

@@ -790,8 +790,9 @@ fn behavior_menu_dialogs_write_what_their_acl_line_says() {
         .collect();
     h.commit(actions, "remove npc/lumi fsm.agent");
     h.frame(vec![]);
-    h.click("behavior:menu");
-    h.click("behavior:behavior.fsm_agent");
+    h.click("component:add");
+    h.pick("FSM Agent…");
+    h.frame(vec![]);
     h.frame(vec![]);
     let dialog = h.editor.options.as_ref().expect("FSM Agent dialog");
     assert_eq!(dialog.acl(&h.editor), "fsm npc/lumi agent lumi");

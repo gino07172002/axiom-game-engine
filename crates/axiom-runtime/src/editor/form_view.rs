@@ -34,12 +34,13 @@ pub(super) fn form_of_a_height() -> String {
     FORM.replacen("#grid fill", "#grid h=@form_h", 1)
 }
 
-const HEIGHT: f32 = 25.0;
+/// How high a line is.
+pub(super) const HEIGHT: f32 = 25.0;
 const INDENT: f32 = 12.0;
 /// The narrowest a value is typed in.
 const TYPED: f32 = 64.0;
 /// How wide the names are in rows of `width`: in narrow ones less, for the four numbers of a colour.
-fn names_width(width: f32) -> f32 {
+pub(super) fn names_width(width: f32) -> f32 {
     (width - 162.0).clamp(48.0, 96.0)
 }
 /// Where the values begin.
@@ -69,6 +70,26 @@ pub(super) struct About<'a> {
     pub arrays: Option<bool>,
     /// The names there are for a [`Kind::Named`].
     pub lists: &'a [Names],
+    /// What else the list has.
+    pub around: Option<&'a dyn Around>,
+}
+
+/// One thing after another in a list that has more than one form.
+pub(super) enum Piece {
+    /// A row of the caller's, by the name it has for it.
+    Own(String),
+    /// The fields of what is at a pointer, and whether the filter is for them.
+    Form(&'static str, bool),
+}
+
+/// What is around the forms of a list, and on their lines.
+pub(super) trait Around {
+    /// Another one when [`Self::pieces`] or a row would be.
+    fn key(&self) -> u64;
+    fn pieces(&self) -> Vec<Piece>;
+    fn row(&self, name: &str, row: &mut Row);
+    /// More about the line at `pointer`.
+    fn line(&self, pointer: &str, row: &mut Row);
 }
 
 /// Names the panel knows, for the fields whose schema says `list:ID`.
@@ -99,6 +120,7 @@ pub(super) fn plain<'a>(
         editable,
         arrays: None,
         lists: &[],
+        around: None,
     }
 }
 
@@ -110,6 +132,12 @@ pub(super) struct Heard {
     pub array: Option<(String, ArrayEdit)>,
     /// For [`Editor::open_form_menu`].
     pub menu: Option<Menu>,
+    /// Where something was typed and ended with Enter.
+    pub entered: Option<String>,
+    /// Clicks on the rows of [`Around`].
+    pub own: Vec<(String, Click)>,
+    /// The line at a pointer was clicked with the right button, and where a menu goes.
+    pub right: Option<(String, egui::Pos2)>,
 }
 
 pub(super) struct Menu {
@@ -157,6 +185,8 @@ enum Shown {
     Line(Line),
     /// An object of the world; none.
     Choice(Option<usize>),
+    /// A row of [`Around`].
+    Own(String),
 }
 
 pub(super) struct FormView {
@@ -193,7 +223,7 @@ impl Default for FormView {
     }
 }
 
-fn stamp() -> u64 {
+pub(super) fn stamp() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
@@ -202,6 +232,7 @@ fn id_of(shown: &Shown) -> u64 {
     let mut key = Hash::default();
     match shown {
         Shown::Choice(at) => key.add(at),
+        Shown::Own(name) => key.add(name),
         Shown::Line(line) => key.add((&line.pointer, std::mem::discriminant(&line.what))),
     };
     key.finish()
@@ -522,7 +553,10 @@ impl About<'_> {
     fn number(&self, line: &Line, kind: &Kind, value: &Value) -> Spec {
         let mut spec = self.spec_of(line, value);
         match kind {
-            Kind::Euler => (spec.min, spec.max) = (Some(-36000.0), Some(36000.0)),
+            Kind::Euler => {
+                (spec.min, spec.max) = (Some(-36000.0), Some(36000.0));
+                spec.step = Some(0.5);
+            }
             Kind::Color => {
                 (spec.min, spec.max) = (spec.min.or(Some(0.0)), spec.max.or(Some(1.0)));
             }
@@ -583,7 +617,26 @@ impl FormView {
         self.pick.is_none() && self.edit.as_ref().is_some_and(|edit| edit.text != edit.was)
     }
 
-    fn angles(&self, pointer: &str, value: &Value) -> [f32; 3] {
+    /// Something is typed, or held and moved: there is more to come of it.
+    pub(super) fn busy(&self, ui: &Ui) -> bool {
+        let moved = self.held.is_some() || self.colour.is_some();
+        self.edit.is_some() || moved && ui.input(|i| i.pointer.any_down())
+    }
+
+    /// What is typed for the value at `pointer`.
+    pub(super) fn typed_at(&self, pointer: &str) -> Option<&str> {
+        let edit = self.edit.as_ref()?;
+        (edit.line.pointer == pointer).then_some(&edit.text)
+    }
+
+    /// The row the caller calls `name`.
+    pub(super) fn own(&self, name: &str) -> Option<usize> {
+        let is = |shown: &Shown| matches!(shown, Shown::Own(own) if own == name);
+        self.shown.iter().position(is)
+    }
+
+    /// The angles of the rotation at `pointer` as they are shown.
+    pub(super) fn angles(&self, pointer: &str, value: &Value) -> [f32; 3] {
         let Some(rotation) = quaternion(value) else {
             return [0.0; 3];
         };
@@ -709,7 +762,7 @@ impl FormView {
         let fields = self.shown.iter().flat_map(|shown| {
             let field = match shown {
                 Shown::Line(line) => Some(line),
-                Shown::Choice(_) => None,
+                _ => None,
             };
             let count = field.map_or(0, |line| match &line.what {
                 What::Field(kind) if numeric(kind) => {
@@ -759,7 +812,7 @@ impl FormView {
                 self.close();
             }
         }
-        heard.changed |= self.typed(ui, panel, about, value);
+        heard.changed |= self.typed(ui, panel, about, value, &mut heard.entered);
         heard.changed |= self.coloured(panel, value);
         if let Some(name) = picked {
             match self.menu.take() {
@@ -839,7 +892,14 @@ impl FormView {
     }
 
     /// The field: Enter, Tab and a click elsewhere write it, Escape does not.
-    fn typed(&mut self, ui: &Ui, panel: &mut Panel, about: &About, value: &mut Value) -> bool {
+    fn typed(
+        &mut self,
+        ui: &Ui,
+        panel: &mut Panel,
+        about: &About,
+        value: &mut Value,
+        entered: &mut Option<String>,
+    ) -> bool {
         let Some(edit) = self.edit.as_mut().filter(|edit| edit.open) else {
             return false;
         };
@@ -866,6 +926,7 @@ impl FormView {
             return false;
         }
         let edit = self.edit.take().expect("matched above");
+        *entered = enter.then(|| edit.line.pointer.clone());
         self.changed();
         if let Some(pick) = &mut self.pick {
             // What it was typed for is picked; a click on one is still to come.
@@ -1015,8 +1076,13 @@ impl FormView {
                 }
                 return;
             }
+            Some(Shown::Own(name)) => return heard.own.push((name.clone(), click)),
             None => return,
         };
+        if click.button == PointerButton::Right {
+            let at = self.under(panel, click.id, 6.0);
+            heard.right = at.map(|at| (line.pointer.clone(), at));
+        }
         let again = self
             .pick
             .take()
@@ -1155,6 +1221,12 @@ impl FormView {
         }
     }
 
+    /// The same for the row the caller calls `name`.
+    pub(super) fn below(&self, panel: &Panel, name: &str, x: f32) -> Option<egui::Pos2> {
+        let x = x.min(panel.size("rows").x - 150.0).max(6.0);
+        self.under(panel, id_of(self.shown.get(self.own(name)?)?), x)
+    }
+
     /// The place in the window `x` along and below the row `id`.
     fn under(&self, panel: &Panel, id: u64, x: f32) -> Option<egui::Pos2> {
         let at = self.shown.iter().position(|s| id_of(s) == id)?;
@@ -1208,7 +1280,7 @@ impl FormView {
             let under = at.and_then(|(at, list)| panel.rows().under(at.y - list.min.y));
             let line = under.and_then(|(id, _)| match self.line(id)? {
                 Shown::Line(line) => Some((id, line.clone())),
-                Shown::Choice(_) => None,
+                _ => None,
             });
             to = line.and_then(|(id, line)| {
                 let What::Field(kind) = &line.what else {
@@ -1249,6 +1321,7 @@ impl FormView {
             about.filter,
             about.editable,
             about.arrays,
+            about.around.map(|around| around.key()),
         ));
         let key = key.finish();
         if self.built != Some(key) {
@@ -1260,14 +1333,28 @@ impl FormView {
         let mut key = Hash::default();
         key.add(self.built).nums([width]);
         let key = key.finish();
+        // The objects to choose from are counted: they have to be the same ones.
+        let mut shape = Hash::default();
+        let choices = self.pick.as_ref().and(self.built);
+        let shape = shape.add(choices).nums([width]).finish();
         let mut rows = panel.rows();
         (rows.height, rows.fields, rows.slidable) = (HEIGHT, true, true);
-        rows.shape = key;
+        (rows.shape, rows.by_row) = (shape, true);
         let changed = rows.fill(size.y, self.shown.len(), key, |at, row| {
             row.id(id_of(&self.shown[at]));
             match &self.shown[at] {
-                Shown::Line(line) => self.row(row, line, about, value, width),
+                Shown::Line(line) => {
+                    self.row(row, line, about, value, width);
+                    if let Some(around) = about.around {
+                        around.line(&line.pointer, row);
+                    }
+                }
                 Shown::Choice(at) => choice(row, *at, about.world, width),
+                Shown::Own(name) => {
+                    if let Some(around) = about.around {
+                        around.row(name, row);
+                    }
+                }
             }
         });
         drop(rows);
@@ -1397,8 +1484,13 @@ impl FormView {
                     rects.insert(format!("form:pick:{id}"), row);
                     continue;
                 }
+                Shown::Own(name) => {
+                    rects.insert(format!("form:own:{name}"), row);
+                    continue;
+                }
             };
             let pointer = &line.pointer;
+            rects.insert(format!("form:line:{pointer}"), row);
             if line.listed() && about.arrays.is_some() {
                 let more = part(width - 6.0 - TOOL, TOOL);
                 rects.insert(format!("form:more:{pointer}"), more);
@@ -1430,6 +1522,7 @@ impl FormView {
 
     fn build(&mut self, about: &About, value: &Value) {
         let form = Form {
+            root: "",
             spec: about.spec,
             value,
             base: about.base,
@@ -1438,11 +1531,35 @@ impl FormView {
             marked: about.marked,
             arrays: about.arrays.is_some(),
         };
-        self.shown = form
-            .lines(&self.folds)
-            .into_iter()
-            .map(Shown::Line)
-            .collect();
+        let lines = |form: &Form| form.lines(&self.folds).into_iter().map(Shown::Line);
+        self.shown = match about.around {
+            None => lines(&form).collect(),
+            Some(around) => {
+                let mut shown = vec![];
+                for piece in around.pieces() {
+                    let (root, filtered) = match piece {
+                        Piece::Form(root, filtered) => (root, filtered),
+                        Piece::Own(name) => {
+                            shown.push(Shown::Own(name));
+                            continue;
+                        }
+                    };
+                    let spec = about.spec.at(root);
+                    let (Some(spec), Some(value)) = (spec, value.pointer(root)) else {
+                        continue;
+                    };
+                    shown.extend(lines(&Form {
+                        root,
+                        spec,
+                        value,
+                        base: about.base.pointer(root).unwrap_or(&Value::Null),
+                        filter: if filtered { about.filter } else { "" },
+                        ..form
+                    }));
+                }
+                shown
+            }
+        };
         let Some(pick) = &mut self.pick else {
             return;
         };
@@ -1660,7 +1777,7 @@ impl Pick {
     }
 }
 
-fn text(says: &str, color: Color32, width: f32) -> Cell {
+pub(super) fn text(says: &str, color: Color32, width: f32) -> Cell {
     Cell::Text(Text {
         text: says.to_owned(),
         color,
@@ -1671,7 +1788,7 @@ fn text(says: &str, color: Color32, width: f32) -> Cell {
     })
 }
 
-fn cut(says: &str, color: Color32) -> Cell {
+pub(super) fn cut(says: &str, color: Color32) -> Cell {
     Cell::Text(Text {
         text: says.to_owned(),
         color,
@@ -1702,7 +1819,7 @@ fn kinds_menu(at: egui::Pos2, kinds: Tag, now: &str) -> Menu {
 }
 
 /// What opens the menu of an item.
-fn more(on: bool) -> Cell {
+pub(super) fn more(on: bool) -> Cell {
     let ink = if on { MUTED } else { MUTED.gamma_multiply(0.5) };
     Cell::Tool(Icon::More, Some(ink))
 }

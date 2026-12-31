@@ -30,6 +30,8 @@ pub(crate) enum Cell {
     Chip(String, Color32),
     /// A patch of a colour.
     Swatch(Color32),
+    /// A box that is on or off, or both ways across what it is about.
+    Check(Option<bool>),
     /// The room left: what comes after it stands at the right end.
     Space,
     /// An icon of [`TOOL`] to click; without a tint it shows while the pointer is on the row.
@@ -160,6 +162,8 @@ pub(crate) struct Rows {
     slides: Vec<Slide>,
     /// What the parts of a row are, where that can change: a press counts only on the same ones.
     pub shape: u64,
+    /// So does what each row has in it: a change of the others leaves a press as it is.
+    pub by_row: bool,
     /// A click can open a text field over a row: what is typed after it is not for shortcuts.
     pub fields: bool,
     /// The row the left button holds and where it went down, until it is dragged.
@@ -181,6 +185,12 @@ pub(crate) struct Row {
     selected: bool,
     /// The one of the selected rows that commands are about first.
     current: bool,
+    /// Its own background.
+    back: Option<Color32>,
+    /// A mark at its left edge.
+    edge: Option<Color32>,
+    /// Something else is seen in its place: nothing shows that the pointer is on it.
+    still: bool,
     tip: String,
     /// Of `laid`, what shows only under the pointer.
     over: Vec<DisplayCmd>,
@@ -214,6 +224,18 @@ impl Row {
     }
     pub(crate) fn current(&mut self, on: bool) -> &mut Self {
         self.current = on;
+        self
+    }
+    pub(crate) fn back(&mut self, fill: Color32) -> &mut Self {
+        self.back = Some(fill);
+        self
+    }
+    pub(crate) fn edge(&mut self, ink: Color32) -> &mut Self {
+        self.edge = Some(ink);
+        self
+    }
+    pub(crate) fn still(&mut self) -> &mut Self {
+        self.still = true;
         self
     }
 }
@@ -278,7 +300,8 @@ impl Rows {
             }
             row.cells.clear();
             row.tip.clear();
-            (row.selected, row.current) = (false, false);
+            (row.selected, row.current, row.still) = (false, false, false);
+            (row.back, row.edge) = (None, None);
             row.laid_for = [0.0; 2];
             row.id = at as u64;
             write(at, row);
@@ -354,6 +377,16 @@ impl Rows {
         self.scroll_to(self.scroll.clamp(least, top));
     }
 
+    /// Scrolls so that `row` is the first on screen, as far as there are rows below it.
+    pub(crate) fn begin_at(&mut self, row: usize) {
+        self.scroll_to(row as f32 * self.height);
+    }
+
+    /// How far below the top of the list `row` begins, also off screen.
+    pub(crate) fn top(&self, row: usize) -> f32 {
+        row as f32 * self.height - self.scroll
+    }
+
     fn scroll_to(&mut self, to: f32) -> bool {
         let to = to.clamp(0.0, self.end());
         self.away = to < self.end() - 1.0;
@@ -397,6 +430,27 @@ impl Rows {
         let inside = rect.contains(x, y) && x < rect.x + self.width(rect);
         let row = ((y - rect.y + self.painted) / self.height.max(1.0)) as usize;
         (inside && row < self.count).then_some(row)
+    }
+
+    /// What the parts of the row `over` are.
+    fn parts(&self, over: Option<usize>) -> u64 {
+        let mut key = super::canvas::Key::default();
+        key.add(self.shape);
+        let row = over.and_then(|row| self.line(row));
+        for cell in row
+            .filter(|_| self.by_row)
+            .iter()
+            .flat_map(|row| &row.cells)
+        {
+            key.add(std::mem::discriminant(cell));
+            match cell {
+                Cell::Tool(icon, _) => key.add(*icon as usize),
+                Cell::Field { width, .. } => key.nums([*width]),
+                Cell::Text(text) => key.nums([text.width]),
+                _ => &mut key,
+            };
+        }
+        key.finish()
     }
 
     /// Whether `x` is on the button of the row `over`.
@@ -519,7 +573,7 @@ fn cell_width(m: &dyn TextMeasurer, cell: &Cell) -> f32 {
         Cell::Text(t) if t.width > 0.0 => t.width,
         Cell::Text(t) => wide(m, &t.text, t.size, t.mono),
         Cell::Chip(text, _) => wide(m, text, 11.0, false) + 12.0,
-        Cell::Swatch(_) => 14.0,
+        Cell::Swatch(_) | Cell::Check(_) => 14.0,
         Cell::Tool(..) => TOOL,
         Cell::Field { width, .. } => *width,
         Cell::Button(text, _) => wide(m, text, 11.5, false) + 14.0,
@@ -638,6 +692,28 @@ fn lay_out(
                 out.extend(text);
                 button = Some([x, x + width]);
             }
+            Cell::Check(on) => {
+                use super::theme::{ACCENT, BORDER, FIELD, TEXT};
+                let place = Rect::new(x, middle - 7.0, 14.0, 14.0);
+                let [edge, fill] = match on {
+                    Some(true) => [ACCENT, ACCENT],
+                    _ => [BORDER, FIELD],
+                };
+                out.push(block(place, 3.0, edge));
+                let inside = Rect::new(x + 1.0, middle - 6.0, 12.0, 12.0);
+                out.push(block(inside, 2.0, fill));
+                match on {
+                    Some(true) => {
+                        let at = [x + 1.0, middle - 6.0];
+                        out.push(picture(Icon::Check, 12.0, TEXT, at, scale));
+                    }
+                    Some(false) => {}
+                    None => {
+                        let dash = Rect::new(x + 4.0, middle - 1.0, 6.0, 2.0);
+                        out.push(block(dash, 0.0, TEXT));
+                    }
+                }
+            }
             Cell::Swatch(fill) => {
                 out.push(block(Rect::new(x, middle - 7.0, 14.0, 14.0), 3.0, *fill));
             }
@@ -689,7 +765,7 @@ impl WidgetPaintProvider for RowsWidget {
         for (at, row) in (rows.first..).zip(&mut rows.lines) {
             let y = ctx.rect.y + at as f32 * rows.height - rows.scroll;
             let place = Rect::new(ctx.rect.x, y, width, rows.height);
-            let hovered = ctx.hovered && rows.hovered == Some(at);
+            let hovered = ctx.hovered && rows.hovered == Some(at) && !row.still;
             if row.selected {
                 children.push(block(place, 4.0, super::theme::ACCENT_SOFT));
                 if row.current {
@@ -697,6 +773,12 @@ impl WidgetPaintProvider for RowsWidget {
                 }
             } else if hovered {
                 children.push(block(place, 4.0, super::theme::CONTROL));
+            } else if let Some(back) = row.back {
+                children.push(block(place, 4.0, back));
+            }
+            if let Some(ink) = row.edge {
+                let edge = Rect::new(place.x + 1.0, y + 3.0, 3.0, place.h - 6.0);
+                children.push(block(edge, 1.0, ink));
             }
             if row.laid_for != [place.x, width] {
                 row.laid_for = [place.x, width];
@@ -751,7 +833,8 @@ impl WidgetPaintProvider for RowsWidget {
             "pointerdown" => {
                 rows.pressed[slot] = id;
                 let on = rows.on_button(over, x);
-                rows.pressed_at[slot] = (x - ctx.rect.x, rows.width(ctx.rect), on, rows.shape);
+                rows.pressed_at[slot] =
+                    (x - ctx.rect.x, rows.width(ctx.rect), on, rows.parts(over));
                 if let Some(thumb) = rows.thumb(ctx.rect).filter(|t| left && x >= t.x - 2.0) {
                     // Beside the thumb, its middle comes to the pointer.
                     let inside = (thumb.y..thumb.bottom()).contains(&y);
@@ -841,7 +924,7 @@ impl WidgetPaintProvider for RowsWidget {
                             x: [from, x - ctx.rect.x],
                             width: [width, rows.width(ctx.rect)],
                             on_button: (down == up).then_some(up),
-                            same: shape == rows.shape,
+                            same: shape == rows.parts(over),
                         };
                         rows.clicks.push(click);
                     }

@@ -10,7 +10,7 @@ use super::{theme, Action, Editor};
 use axiom_core::post;
 use axiom_core::{ops, World};
 use axiom_ui::TypedValue;
-use egui::{RichText, Ui};
+use egui::Ui;
 use serde_json::Value;
 
 const MUTED: egui::Color32 = egui::Color32::from_rgb(155, 174, 194);
@@ -537,14 +537,41 @@ struct TagCache {
     primary: String,
     extra: Vec<String>,
     /// Union of the selection's tags (primary's first): (tag, chip text, on every object).
-    chips: Vec<(String, String, bool)>,
-    objects: usize,
-    caption: String,
+    chips: Vec<Chip>,
     /// Summary row: "Tags (N)" and the tags joined with ", " (cut to the row by the label).
     count: String,
     summary: String,
     /// Every tag the world uses, for suggestions.
     known: Vec<String>,
+}
+
+/// A tag of the selection: its name, what its chip says, and whether every object has it.
+pub(super) type Chip = (String, String, bool);
+
+impl TagUi {
+    /// The tags of the selection, and up to six that the world already uses (filters of triggers
+    /// and interactions included), not every object has, and begin as what is typed.
+    pub(super) fn shown(&self) -> (std::slice::Iter<'_, Chip>, Vec<&String>) {
+        let Some(cache) = &self.cache else {
+            return ([].iter(), vec![]);
+        };
+        let typed = self.input.trim();
+        let begins = |tag: &&String| {
+            let start = tag.get(..typed.len());
+            start.is_some_and(|start| start.eq_ignore_ascii_case(typed))
+        };
+        let on_all = |tag: &String| cache.chips.iter().any(|(t, _, all)| t == tag && *all);
+        let known = cache.known.iter().filter(begins);
+        let known = known.filter(|tag| !on_all(tag)).take(6);
+        (cache.chips.iter(), known.collect())
+    }
+
+    /// "Tags (N)", the tags in one line, and whether there are none.
+    pub(super) fn summary(&self) -> (&str, &str, bool) {
+        self.cache.as_ref().map_or(("Tags", "", true), |cache| {
+            (&cache.count, &cache.summary, cache.chips.is_empty())
+        })
+    }
 }
 
 /// What the tag chips asked for this frame.
@@ -613,12 +640,6 @@ impl Editor {
             count,
             summary,
             chips,
-            objects: ids.len(),
-            caption: if ids.len() > 1 {
-                format!("TAGS · {} OBJECTS", ids.len())
-            } else {
-                "TAGS".into()
-            },
             known: ops::known_tags(&self.world).into_iter().collect(),
         });
     }
@@ -1199,171 +1220,4 @@ fn mark(st: &WorldPanel, panel: &Panel, rects: &mut std::collections::HashMap<St
             &format!("{}_n", setting.id),
         );
     }
-}
-
-/// The Inspector's "Tags (N)  a, b, … ›" row; a click opens / closes the chip editor below
-/// it. Returns whether the editor is open.
-pub(super) fn tag_summary(
-    ui: &mut Ui,
-    tags: &mut TagUi,
-    icons: super::icons::Icons,
-    rects: &mut std::collections::HashMap<String, egui::Rect>,
-) -> bool {
-    let Some(cache) = tags.cache.as_ref() else {
-        return false;
-    };
-    let expanded = tags.expanded;
-    let row = ui
-        .scope(|ui| {
-            // The row takes the click, not its labels.
-            ui.style_mut().interaction.selectable_labels = false;
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [62.0, 20.0],
-                    egui::Label::new(RichText::new(&cache.count).color(MUTED)),
-                );
-                let chevron = if expanded {
-                    super::icons::Icon::ChevronDown
-                } else {
-                    super::icons::Icon::ChevronRight
-                };
-                // Tags left-aligned and cut with "…" before the chevron at the right edge.
-                let width = (ui.available_width() - 22.0).max(0.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(width, 20.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.set_min_width(width);
-                        let color = if cache.chips.is_empty() {
-                            MUTED
-                        } else {
-                            super::theme::TEXT
-                        };
-                        ui.add(
-                            egui::Label::new(RichText::new(&cache.summary).color(color)).truncate(),
-                        );
-                    },
-                );
-                icons.show(ui, chevron, 14.0, MUTED);
-            })
-            .response
-        })
-        .inner
-        .interact(egui::Sense::click())
-        .on_hover_text(if expanded {
-            "Hide the tag editor"
-        } else {
-            "Edit tags (add, remove, suggestions)"
-        });
-    rects.insert("tag:summary".into(), row.rect);
-    if row.clicked() {
-        tags.expanded = !expanded;
-    }
-    tags.expanded
-}
-
-/// Draws the tag chips of the selection (Inspector). Removing a chip or adding a typed or
-/// suggested tag returns a request; it applies to every selected object.
-pub(super) fn tag_chips(
-    ui: &mut Ui,
-    tags: &mut TagUi,
-    enabled: bool,
-    #[allow(unused_variables)] rects: &mut std::collections::HashMap<String, egui::Rect>,
-) -> Option<TagRequest> {
-    let cache = tags.cache.as_ref()?;
-    let mut request = None;
-    // One object: the summary row above already says "Tags".
-    if cache.objects > 1 {
-        ui.label(RichText::new(&cache.caption).size(11.0).color(MUTED));
-    }
-    ui.add_enabled_ui(enabled, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for (tag, text, all) in &cache.chips {
-                let chip = egui::Button::new(RichText::new(text).small().color(if *all {
-                    ACCENT
-                } else {
-                    MUTED
-                }))
-                .small()
-                .selected(*all);
-                ui.add(chip).on_hover_text(if *all {
-                    "On every selected object"
-                } else {
-                    "On some of the selected objects; x removes it from all"
-                });
-                let remove = ui.small_button("x").on_hover_text("Remove this tag");
-                #[cfg(test)]
-                rects.insert(format!("tag:remove:{tag}"), remove.rect);
-                if remove.clicked() {
-                    request = Some(TagRequest {
-                        add: vec![],
-                        remove: vec![tag.clone()],
-                    });
-                }
-            }
-            if cache.chips.is_empty() {
-                ui.label(RichText::new("no tags").small().weak());
-            }
-        });
-        ui.horizontal(|ui| {
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut tags.input)
-                    .hint_text("add tag…")
-                    .desired_width(120.0),
-            );
-            #[cfg(test)]
-            rects.insert("tag:input".into(), edit.rect);
-            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let add = ui.add_enabled(
-                !tags.input.trim().is_empty(),
-                egui::Button::new("Add").small(),
-            );
-            #[cfg(test)]
-            rects.insert("tag:add".into(), add.rect);
-            if (entered || add.clicked()) && !tags.input.trim().is_empty() {
-                request = Some(TagRequest {
-                    add: vec![tags.input.trim().to_owned()],
-                    remove: vec![],
-                });
-            }
-        });
-        // Suggestions: tags the world already uses (trigger/interact filters included) that
-        // not every selected object has, filtered by what is typed.
-        let typed = tags.input.trim();
-        let mut shown = 0;
-        ui.horizontal_wrapped(|ui| {
-            for tag in &cache.known {
-                if shown == 6 {
-                    break;
-                }
-                let prefix = tag
-                    .get(..typed.len())
-                    .is_some_and(|p| p.eq_ignore_ascii_case(typed));
-                let on_all = cache.chips.iter().any(|(t, _, all)| t == tag && *all);
-                if !prefix || on_all {
-                    continue;
-                }
-                shown += 1;
-                let suggest = ui
-                    .small_button(RichText::new(tag).small())
-                    .on_hover_text("Add this tag (used elsewhere in the world)");
-                #[cfg(test)]
-                rects.insert(format!("tag:suggest:{tag}"), suggest.rect);
-                if suggest.clicked() {
-                    request = Some(TagRequest {
-                        add: vec![tag.clone()],
-                        remove: vec![],
-                    });
-                }
-            }
-        });
-        if cache.objects > 1 {
-            ui.label(
-                RichText::new("Tag edits apply to every selected object")
-                    .small()
-                    .weak(),
-            );
-        }
-    });
-    request
 }

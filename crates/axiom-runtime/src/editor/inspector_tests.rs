@@ -32,6 +32,7 @@ struct Harness {
     editor: Editor,
     runtime: WorldRuntime,
     store: Store,
+    screen: egui::Vec2,
 }
 
 impl Harness {
@@ -49,14 +50,16 @@ impl Harness {
             editor,
             runtime,
             store: Store::memory_with(registry.authoring, world).unwrap(),
+            screen: vec2(1400.0, 1300.0),
         }
     }
     fn frame(&mut self, events: Vec<Event>) -> Vec<Action> {
         let mut actions = vec![];
+        let screen = self.screen;
         let (editor, runtime) = (&mut self.editor, &self.runtime);
         let _ = self.ctx.run(
             egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 1300.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
                 events,
                 ..Default::default()
             },
@@ -87,12 +90,10 @@ impl Harness {
         actions.extend(self.frame(vec![press(at, false)]));
         actions
     }
-    /// Opens the open component card's "…" menu, lets the popup settle (its first frame is
-    /// laid out before it is kept on screen), then clicks `item` in it.
+    /// Picks `item` in the menu of the component that is open.
     fn menu(&mut self, item: &str) -> Vec<Action> {
         self.click("component:menu");
-        self.frame(vec![]);
-        self.click(item)
+        self.pick(item)
     }
     fn key(&mut self, key: Key) -> Vec<Action> {
         self.frame(vec![Event::Key {
@@ -165,8 +166,11 @@ impl Harness {
     fn open(&mut self, id: &str, component: &str) {
         self.editor.select(Some(id.into()));
         self.frame(vec![]);
-        self.click(&format!("component:{component}"));
         self.frame(vec![]);
+        if self.editor.draft.as_ref().unwrap().component != component {
+            self.click(&format!("component:{component}"));
+            self.frame(vec![]);
+        }
         assert_eq!(self.editor.draft.as_ref().unwrap().component, component);
     }
 }
@@ -313,7 +317,7 @@ fn array_items_add_insert_reorder_and_remove_like_acl() {
     let parts = h.value("stage/rack", "render.mesh", "/parts");
     let n = parts.as_array().unwrap().len();
     // + Add item: a copy of the last item at the end.
-    let clicked = h.click("form:/parts:add");
+    let clicked = h.click("form:add:/parts");
     h.commit(clicked);
     let last = parts[n - 1].to_string();
     assert_same(
@@ -321,21 +325,24 @@ fn array_items_add_insert_reorder_and_remove_like_acl() {
         &start,
         &format!("append stage/rack render.mesh/parts {last}"),
     );
-    // + before item 0: a copy of item 0 inserted there.
+    // A copy of item 0 inserted before it.
     h.frame(vec![]);
-    let clicked = h.click("form:/parts:ins:0");
+    h.click("form:more:/parts/0");
+    let clicked = h.pick("Insert a Copy Before");
     h.commit(clicked);
     let script = format!(
         "append stage/rack render.mesh/parts {last}\ninsert stage/rack render.mesh/parts 0 {}",
         parts[0]
     );
     assert_same(&h, &start, &script);
-    // ▼ on item 0, then ✕ on item 1.
+    // Item 0 down, then item 1 away.
     h.frame(vec![]);
-    let clicked = h.click("form:/parts:down:0");
+    h.click("form:more:/parts/0");
+    let clicked = h.pick("Move Down");
     h.commit(clicked);
     h.frame(vec![]);
-    let clicked = h.click("form:/parts:del:1");
+    h.click("form:more:/parts/1");
+    let clicked = h.pick("Remove");
     h.commit(clicked);
     assert_same(
         &h,
@@ -358,8 +365,8 @@ fn long_arrays_page_instead_of_drawing_every_item() {
     );
     let mut h = Harness::new(start);
     h.open("big", "render.mesh");
-    let drawn = h.keys("form:/parts:del:").len();
-    assert_eq!(drawn, super::form::PAGE, "one page of items, not 300");
+    assert!(h.editor.rects.contains_key("form:page:/parts"));
+    assert!(h.editor.panels.says("inspector", "0–31 of 300"));
 }
 
 #[test]
@@ -409,10 +416,10 @@ fn entity_picker_search_and_hierarchy_drop_set_a_reference() {
     h.click("form:/path");
     h.frame(vec![Event::Text("loo".into())]);
     h.frame(vec![]);
-    assert!(h.editor.rects.contains_key("form:pick:/path:loop"));
-    assert!(!h.editor.rects.contains_key("form:pick:/path:route"));
-    assert!(!h.editor.rects.contains_key("form:pick:/path:walker"));
-    let picked = h.click("form:pick:/path:loop");
+    assert!(h.editor.rects.contains_key("form:pick:loop"));
+    assert!(!h.editor.rects.contains_key("form:pick:route"));
+    assert!(!h.editor.rects.contains_key("form:pick:walker"));
+    let picked = h.click("form:pick:loop");
     h.commit(picked);
     assert_same(&h, &start, "set walker path.follow/path \"loop\"");
     // Drag the Hierarchy row of `route` onto the field.
@@ -444,11 +451,11 @@ fn component_header_reset_copy_paste_enable_and_main_camera_match_acl() {
     let mut h = Harness::new(start.clone());
     h.open("lamp", "render.light");
     // Copy lamp's values, paste them on lamp2.
-    h.menu("component:copy");
+    h.menu("Copy values");
     assert!(h.editor.component_clipboard.is_some());
     let copied = h.value("lamp", "render.light", "");
     h.open("lamp2", "render.light");
-    let pasted = h.menu("component:paste");
+    let pasted = h.menu("Paste values");
     h.commit(pasted);
     assert_same(
         &h,
@@ -457,7 +464,7 @@ fn component_header_reset_copy_paste_enable_and_main_camera_match_acl() {
     );
     // Enabled toggle: a live form edit.
     h.frame(vec![]);
-    let toggled = h.click("component:enabled");
+    let toggled = h.click("component:enabled:render.light");
     h.commit(toggled);
     let script = format!(
         "set lamp2 /components/render.light {copied}\nset lamp2 render.light/enabled false"
@@ -472,7 +479,7 @@ fn component_header_reset_copy_paste_enable_and_main_camera_match_acl() {
     let cams = acl(&lab(), "create camera id=cam2");
     let mut h = Harness::new(cams.clone());
     h.open("cam2", "render.camera");
-    let main = h.menu("component:main_camera");
+    let main = h.menu("Make Main Camera");
     h.commit(main);
     assert_same(&h, &cams, "camera main cam2");
 }
@@ -482,11 +489,11 @@ fn render_mesh_blocks_follow_cameras_checkbox_matches_acl() {
     let start = acl(&lab(), "create cube id=wall");
     let mut h = Harness::new(start.clone());
     h.open("wall", "render.mesh");
-    let on = h.click("form:camera_blocker");
+    let on = h.click("form:own:blocker");
     h.commit(on);
     assert_same(&h, &start, "camera wall blocker on");
     h.open("wall", "render.mesh");
-    let off = h.click("form:camera_blocker");
+    let off = h.click("form:own:blocker");
     h.commit(off);
     assert_same(
         &h,
@@ -798,7 +805,7 @@ fn closed_cards_toggle_enabled_and_the_transform_card_reverts_like_acl() {
     // Transform card: Revert = reset SEL core.transform.
     h.editor.select(Some("box".into()));
     h.frame(vec![]);
-    let reverted = h.click("transform:revert");
+    let reverted = h.click("component:reset@core.transform");
     h.commit(reverted);
     assert_same(
         &h,
@@ -816,13 +823,10 @@ fn add_component_lives_in_the_components_header_and_writes_like_acl() {
     h.editor.select(Some("box".into()));
     h.frame(vec![]);
     let add = h.rect("component:add");
-    let header = h.rect("component:add");
     // On the Components header row, right of the title, above the Transform card.
-    assert!(add.top() < h.rect("transform:revert").top());
-    assert_eq!(header, h.rect("behavior:menu"));
+    assert!(add.top() < h.rect("component:core.transform").top());
     h.click("component:add");
-    h.frame(vec![]);
-    let added = h.click("behavior:behavior.patrol");
+    let added = h.pick("Patrol…");
     h.frame(vec![]);
     assert!(added.is_empty(), "the template opens its options dialog");
     assert!(h.editor.options.is_some());
@@ -858,7 +862,7 @@ fn fields_still_at_their_default_fold_under_an_advanced_row() {
     {
         let row = h.rect("form:advanced");
         // The hidden fields are not drawn until the row is opened.
-        let first = format!("form:/{}", hidden[0]);
+        let first = format!("form:line:/{}", hidden[0]);
         h.editor.rects.clear();
         h.frame(vec![]);
         assert!(h.editor.rects.contains_key("form:advanced"));
@@ -1075,5 +1079,419 @@ fn the_events_beside_a_clip_are_its_own_right_after_it_is_shown() {
             assert!(h.editor.panels.says("tween", event), "{stop} {clip}");
             assert!(!h.editor.panels.says("tween", other), "{stop} {clip}");
         }
+    }
+}
+
+/// `box` at 1, 2, 3, selected.
+fn a_box(more: &str) -> (World, Harness) {
+    let start = acl(&lab(), &format!("create cube id=box at=1,2,3\n{more}"));
+    let mut h = Harness::new(start.clone());
+    h.editor.select(Some("box".into()));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    (start, h)
+}
+
+#[test]
+fn numbers_typed_one_after_another_are_one_revision_and_escape_brings_them_back() {
+    let (start, mut h) = a_box("");
+    // X, Tab, Y, Enter.
+    assert!(h.click("form:/transform/position/0").is_empty());
+    assert!(h.frame(vec![Event::Text("4".into())]).is_empty());
+    let mut actions = h.key(Key::Tab);
+    actions.extend(h.frame(vec![Event::Text("5".into())]));
+    assert!(actions.is_empty(), "written while something is typed");
+    let actions = h.key(Key::Enter);
+    h.commit(actions);
+    assert_same(&h, &start, "set box core.transform/position [4.0,5.0,3.0]");
+    // Escape: what was typed is gone, nothing is written.
+    h.frame(vec![]);
+    let now = h.world();
+    h.click("form:/transform/position/2");
+    h.frame(vec![Event::Text("9".into())]);
+    let mut actions = h.key(Key::Escape);
+    actions.extend(h.frame(vec![]));
+    assert!(actions.is_empty() && !h.editor.dirty());
+    assert_eq!(h.world(), now);
+    // An angle, by the degrees it is shown in.
+    h.click("form:/transform/rotation/1");
+    h.frame(vec![Event::Text("90".into())]);
+    let actions = h.key(Key::Enter);
+    h.commit(actions);
+    assert_same(
+        &h,
+        &start,
+        "set box core.transform/position [4.0,5.0,3.0]\nrotate box 0,90,0",
+    );
+}
+
+#[test]
+fn a_click_elsewhere_writes_what_was_typed_and_still_counts() {
+    let (start, mut h) = a_box("");
+    let place = h.rect("component:render.mesh");
+    h.click("form:/transform/position/0");
+    h.frame(vec![Event::Text("4".into())]);
+    // What is written by itself brings no buttons, which would push the list down.
+    assert!(!h.editor.panels.says("inspector", "Preview"));
+    h.frame(vec![]);
+    assert_eq!(h.rect("component:render.mesh"), place, "the list moved");
+    // On the card of a component: it opens.
+    let actions = h.click("component:render.mesh");
+    h.commit(actions);
+    assert_same(&h, &start, "set box core.transform/position [4.0,2.0,3.0]");
+    let draft = h.editor.draft.as_ref().unwrap();
+    assert_eq!(draft.component, "render.mesh");
+    // On Apply, without Live.
+    h.editor.prefs.live_inspector = false;
+    h.frame(vec![]);
+    h.click("form:/transform/position/0");
+    h.frame(vec![Event::Text("6".into())]);
+    h.frame(vec![]);
+    let actions = h.click("inspector:apply");
+    h.commit(actions);
+    assert_same(&h, &start, "set box core.transform/position [6.0,2.0,3.0]");
+}
+
+#[test]
+fn what_is_typed_is_not_replaced_from_outside() {
+    let (start, mut h) = a_box("");
+    assert!(h.editor.remote_draft_guard().is_ok());
+    h.click("form:/transform/position/0");
+    h.frame(vec![Event::Text("4".into())]);
+    assert!(h.editor.remote_draft_guard().is_err());
+    assert!(h.editor.remote_open("entity:stage/crate").is_err());
+    // Another revision: what is typed stays, and is of the new one.
+    let other = acl(&start, "set box core.transform/position [1.0,7.0,3.0]");
+    h.editor.update(2, other.clone(), false);
+    h.store = Store::memory_with(crate::installed_registry().authoring, other.clone()).unwrap();
+    h.frame(vec![]);
+    let actions = h.key(Key::Enter);
+    h.commit(actions);
+    assert_same(&h, &other, "set box core.transform/position [4.0,7.0,3.0]");
+}
+
+#[test]
+fn the_name_the_parent_and_the_scenes_write_like_acl() {
+    let (start, mut h) = a_box("");
+    h.click("form:/object/name");
+    h.frame(vec![Event::Text("木箱".into())]);
+    let actions = h.key(Key::Enter);
+    h.commit(actions);
+    let mut script = "rename box 木箱".to_owned();
+    assert_same(&h, &start, &script);
+    // Kept in its place in the world, and among the ones of the new parent.
+    for (keep, line) in [(true, "world"), (false, "local")] {
+        h.frame(vec![]);
+        let draft = h.editor.draft.as_ref().unwrap();
+        if draft.keep_world != keep {
+            assert!(h.click("form:/parent/keep_world").is_empty());
+        }
+        let parent = if keep { "stage/rack" } else { "stage/crate" };
+        h.click("form:/parent/parent");
+        h.frame(vec![Event::Text(parent.into())]);
+        h.frame(vec![]);
+        let actions = h.click(&format!("form:pick:{parent}"));
+        h.commit(actions);
+        script += &format!("\nreparent box {parent} keep={line}");
+        assert_same(&h, &start, &script);
+    }
+    h.frame(vec![]);
+    let actions = h.click("form:/scenes/staging");
+    h.commit(actions);
+    script += "\nscene member staging box on";
+    assert_same(&h, &start, &script);
+    h.frame(vec![]);
+    let actions = h.click("form:/scenes/staging");
+    h.commit(actions);
+    script += "\nscene member staging box off";
+    assert_same(&h, &start, &script);
+}
+
+#[test]
+fn the_rows_around_the_forms_do_what_they_say() {
+    let (start, mut h) = a_box("create path id=route\ncreate empty id=plain");
+    // A section folds, and unfolds.
+    assert!(h.editor.rects.contains_key("form:/parent/parent"));
+    h.click("form:own:relations");
+    h.frame(vec![]);
+    assert!(!h.editor.rects.contains_key("form:/parent/parent"));
+    // It stays folded for another object.
+    h.editor.select(Some("route".into()));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(!h.editor.rects.contains_key("form:/parent/parent"));
+    // A point of the path is selected, and one is added after it.
+    h.click("form:own:point:0");
+    assert_eq!(h.editor.scene_input.path_point, Some(0));
+    let actions = h.click("inspector:path_add");
+    h.commit(actions);
+    let points = |h: &Harness| h.value("route", "path.spline", "/points");
+    let before = start.entity("route").unwrap().components["path.spline"]["points"].clone();
+    let count = before.as_array().unwrap().len();
+    assert_eq!(points(&h).as_array().unwrap().len(), count + 1);
+    // Delete asks first.
+    h.frame(vec![]);
+    assert!(h.click("inspector:delete").is_empty());
+    let actions = h.pick("Delete object");
+    h.commit(actions);
+    assert!(h.world().entity("route").is_none());
+    // One without a transform is given one; a second copy of it.
+    let bare = acl(&start, "remove plain core.transform");
+    let mut h = Harness::new(bare.clone());
+    h.editor.select(Some("plain".into()));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let row = h.rect("form:own:add_pose");
+    let at = pos2(row.left() + 20.0, row.center().y);
+    let mut actions = h.frame(vec![Event::PointerMoved(at), press(at, true)]);
+    actions.extend(h.frame(vec![press(at, false)]));
+    h.commit(actions);
+    assert_eq!(
+        h.value("plain", "core.transform", "/scale"),
+        json!([1.0, 1.0, 1.0])
+    );
+    h.frame(vec![]);
+    let count = h.world().entities.len();
+    let actions = h.click("inspector:duplicate");
+    h.commit(actions);
+    assert_eq!(h.world().entities.len(), count + 1);
+}
+
+#[test]
+fn a_component_by_its_id_is_staged_as_json() {
+    let (start, mut h) = a_box("");
+    h.click("form:own:load");
+    h.frame(vec![]);
+    h.click("form:/load/component");
+    h.frame(vec![Event::Text("render.light".into())]);
+    assert!(h.key(Key::Enter).is_empty());
+    h.frame(vec![]);
+    let draft = h.editor.draft.as_mut().unwrap();
+    assert!(draft.component == "render.light" && draft.json_mode);
+    // Typed over all of the text there is.
+    h.editor.prefs.live_inspector = false;
+    h.click("inspector:json");
+    h.frame(vec![Event::Key {
+        key: Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    }]);
+    let json = r#"{"kind":"point","color":[1,1,1],"intensity":2,"range":5}"#;
+    h.frame(vec![Event::Paste(json.into())]);
+    h.frame(vec![]);
+    assert_eq!(h.editor.draft.as_ref().unwrap().json, json);
+    let actions = h.click("inspector:apply");
+    h.commit(actions);
+    assert_same(
+        &h,
+        &start,
+        &format!("set box /components/render.light {json}"),
+    );
+}
+
+#[test]
+fn the_menu_of_a_component_is_for_the_one_it_was_opened_on() {
+    let (_, mut h) = a_box("create cube id=other");
+    h.click("component:menu@render.mesh");
+    let mut bars = Driver::sized(&h.editor, [1400, 1300], 1.0);
+    assert!(bars.open_panel_menu(&mut h.editor));
+    let mut actions = bars.pick_open(&mut h.editor, "Copy values");
+    actions.extend(h.frame(vec![]));
+    assert!(actions.is_empty());
+    let copied = h.editor.component_clipboard.as_ref().unwrap();
+    assert_eq!(copied.0, "render.mesh");
+    // Of a prefab's field there is one only where it is overridden.
+    let at = h.rect("form:/transform/position/0").center();
+    for pressed in [true, false] {
+        h.frame(vec![
+            Event::PointerMoved(at),
+            Event::PointerButton {
+                pos: at,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    assert!(h.editor.panel_menu.is_none());
+}
+
+#[test]
+fn the_wheel_over_the_timeline_scrolls_the_list_under_it() {
+    let start = acl(&lab(), "create cube id=door\ntween door clip open");
+    let mut h = Harness::new(start);
+    h.editor.select(Some("door".into()));
+    // Everything the object has, open, is more than fits.
+    h.editor.open_component_after = Some("render.mesh".into());
+    h.editor.select(Some("door".into()));
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    h.screen = vec2(1400.0, 700.0);
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    let strip = h.rect("tween:strip");
+    let name = h.rect("form:/object/name").top();
+    h.frame(vec![Event::PointerMoved(strip.center())]);
+    h.frame(vec![Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -30.0),
+        modifiers: Modifiers::NONE,
+    }]);
+    h.frame(vec![]);
+    let moved = strip.top() - h.rect("tween:strip").top();
+    assert!((moved - 30.0).abs() < 2.0, "{moved}");
+    let row = h.editor.rects.get("form:/object/name");
+    assert!(row.is_none_or(|row| row.top() < name));
+}
+
+#[test]
+fn an_idle_inspector_is_not_drawn_again() {
+    let start = acl(
+        &lab(),
+        "create cube id=door\ntween door clip open\ncreate light point id=lamp",
+    );
+    let mut h = Harness::new(start);
+    for (id, component) in [
+        ("door", "render.mesh"),
+        ("lamp", "render.light"),
+        ("stage/camera", "render.camera"),
+    ] {
+        h.open(id, component);
+        h.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        h.editor.panels.mark_drawn();
+        for _ in 0..20 {
+            assert!(h.frame(vec![]).is_empty());
+        }
+        assert!(!h.editor.panels.stale("inspector"), "{id}");
+    }
+}
+
+#[test]
+fn escape_drops_an_edit_that_waits_for_an_earlier_one() {
+    let start = acl(&lab(), "create light point id=lamp");
+    let mut h = Harness::new(start.clone());
+    h.open("lamp", "render.light");
+    h.editor.saving = 1;
+    assert!(h.drag("form:/intensity", 40.0, 4).is_empty());
+    assert!(h.editor.dirty());
+    h.key(Key::Escape);
+    assert!(!h.editor.dirty());
+    h.editor.saving = 0;
+    assert!(h.frame(vec![]).is_empty());
+}
+
+#[test]
+fn a_flag_two_objects_differ_in_is_turned_on_and_play_only_reads() {
+    let script =
+        "create light point id=a\ncreate light point id=b\nset a render.light/enabled true\n\
+                  set b render.light/enabled false";
+    let start = acl(&lab(), script);
+    let mut h = Harness::new(start.clone());
+    h.open("a", "render.light");
+    // It is in the header, not among the fields.
+    assert!(!h.editor.rects.contains_key("form:/component/enabled"));
+    h.editor.extra.insert("b".into());
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.editor.previewing = true;
+    h.frame(vec![]);
+    assert!(h.click("component:enabled:render.light").is_empty());
+    assert!(!h.editor.dirty());
+    h.editor.previewing = false;
+    h.frame(vec![]);
+    let actions = h.click("component:enabled:render.light");
+    h.commit(actions);
+    assert_same(&h, &start, "set b render.light/enabled true");
+}
+
+#[test]
+fn the_list_follows_the_scene_the_filter_and_the_selection() {
+    let (_, mut h) = a_box("create cube id=other at=0,0,0");
+    // Moved in the Scene.
+    let draft = h.editor.draft.as_mut().unwrap();
+    draft.transform.as_mut().unwrap().position[0] = 42.0;
+    h.editor.saving = 1;
+    h.frame(vec![]);
+    assert!(h.editor.panels.says("inspector", "X 42"));
+    h.key(Key::Escape);
+    h.editor.saving = 0;
+    h.frame(vec![]);
+    // The filter is for the component, by the names of its own fields.
+    h.open("box", "render.mesh");
+    h.editor.field_filter = "component".into();
+    h.frame(vec![]);
+    assert!(h.editor.rects.contains_key("form:/transform/position/0"));
+    assert!(!h.editor.rects.contains_key("form:line:/parts"));
+    h.editor.field_filter = "parts".into();
+    h.frame(vec![]);
+    assert!(h.editor.rects.contains_key("form:line:/parts"));
+    h.editor.field_filter.clear();
+    h.frame(vec![]);
+    // What was folded stays so for the next object, also after none was selected.
+    h.click("form:own:relations");
+    h.frame(vec![]);
+    assert!(!h.editor.rects.contains_key("form:/parent/parent"));
+    h.editor.select(None);
+    h.frame(vec![]);
+    h.editor.select(Some("other".into()));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(!h.editor.rects.contains_key("form:/parent/parent"));
+    // Another object is shown from its top.
+    h.screen = vec2(1400.0, 320.0);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let name = h.rect("form:/object/name");
+    h.frame(vec![Event::PointerMoved(name.center())]);
+    h.frame(vec![Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -60.0),
+        modifiers: Modifiers::NONE,
+    }]);
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert!(
+        !h.editor.rects.contains_key("form:/object/name"),
+        "scrolled"
+    );
+    h.editor.select(Some("box".into()));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!(h.rect("form:/object/name").top(), name.top());
+}
+
+/// Writes `inspector-*.png` to `AXIOM_PANEL_PNG`.
+#[test]
+fn the_inspector_is_drawn() {
+    let script = "create cube id=door at=1,2,3\ntween door clip open\ntag door +wood +heavy\n\
+                  create light point id=lamp\ncreate light point id=lamp2 at=2,0,0";
+    let mut h = Harness::new(acl(&lab(), script));
+    for (id, component, json) in [
+        ("door", "render.mesh", false),
+        ("door", "render.mesh", true),
+        ("stage/camera", "render.camera", false),
+        ("lamp", "render.light", false),
+    ] {
+        h.open(id, component);
+        h.editor.draft.as_mut().unwrap().json_mode = json;
+        h.editor.tag_ui.expanded = id == "door";
+        if id == "lamp" {
+            h.editor.extra.insert("lamp2".into());
+        }
+        h.frame(vec![]);
+        let name = format!(
+            "inspector-{}{}",
+            id.replace('/', "-"),
+            ["", "-json"][usize::from(json)]
+        );
+        super::panel::testing::picture(&mut h.editor, &h.runtime, &name, [1408, 1280]);
     }
 }

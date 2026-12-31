@@ -17,6 +17,8 @@ pub(crate) mod game;
 mod graph;
 mod hierarchy_panel;
 mod icons;
+mod inspector;
+mod inspector_rows;
 pub use commands::register_topics;
 pub use thumbs::validate_thumbnails_gpu;
 mod layout;
@@ -263,7 +265,6 @@ struct Draft {
     parent: String,
     keep_world: bool,
     component: String,
-    component_input: String,
     json: String,
     label_dirty: bool,
     transform_dirty: bool,
@@ -274,6 +275,8 @@ struct Draft {
     form_base: Value,
     form_dirty: bool,
     json_mode: bool,
+    /// Another one when all of it can be: loaded, or another component opened.
+    stamp: u64,
 }
 
 impl Draft {
@@ -289,7 +292,6 @@ impl Draft {
     /// authored override only (so raw JSON edits never flatten prefab inheritance).
     fn open_component(&mut self, world: &World, entity: &axiom_core::Entity, component: &str) {
         self.component = component.to_owned();
-        self.component_input = component.to_owned();
         self.json =
             serde_json::to_string_pretty(entity.components.get(component).unwrap_or(&json!({})))
                 .unwrap();
@@ -299,6 +301,7 @@ impl Draft {
         self.json_mode = self.form.is_none();
         self.form_dirty = false;
         self.component_dirty = false;
+        self.stamp = form_view::stamp();
     }
 
     /// Live Inspector: the draft's values were just sent as a write; they become its baseline
@@ -698,8 +701,7 @@ pub(crate) struct Editor {
     world_version: u64,
     /// Typed form specs per component / resource type (cleared with the registry).
     specs: form::SpecCache,
-    /// The open entity picker of an Inspector field.
-    picker: Option<form::Picker>,
+    inspector: inspector::View,
     /// Inspector field filter (component form and resource form).
     field_filter: String,
     /// Fields that differ across the selection, per (world version, selection, component).
@@ -710,8 +712,6 @@ pub(crate) struct Editor {
     options: Option<options::OptionsDialog>,
     /// Scroll the Inspector to the open component on the next frame (`open: component:ID`).
     scroll_component: bool,
-    /// The object the Inspector showed last frame (a new one scrolls to the top).
-    inspector_shown: Option<String>,
     /// Timeline Play on rows per (world version, object, clip).
     bindings_cache: Option<((u64, String, String), timeline::Bindings)>,
     /// Game tab: composed area, view-only camera choice, input routing flags.
@@ -771,6 +771,8 @@ pub(crate) struct MixedCache {
     key: Option<(u64, Vec<String>, String)>,
     /// Component field pointers (`form::mixed_leaves`).
     pub fields: std::collections::HashSet<String>,
+    /// These and the transform's in the one value the Inspector edits.
+    all: std::collections::HashSet<String>,
     /// Transform axes that differ: position, rotation (Euler degrees), scale.
     pub transform: [[bool; 3]; 3],
     /// Times recomputed (tests: not per frame).
@@ -878,13 +880,12 @@ impl Editor {
             open_component_after: None,
             world_version: 0,
             specs: Default::default(),
-            picker: None,
+            inspector: Default::default(),
             field_filter: String::new(),
             mixed: Default::default(),
             component_clipboard: None,
             options: None,
             scroll_component: false,
-            inspector_shown: None,
             bindings_cache: None,
             game: Default::default(),
             play: Default::default(),
@@ -1232,6 +1233,7 @@ impl Editor {
             draft = now;
         }
         let rev = draft.rev;
+        draft.stamp = form_view::stamp();
         self.select(Some(id.clone()));
         self.draft = Some(draft);
         // A newer revision won: the draft is stale and merges onto it field by field.
@@ -1496,6 +1498,14 @@ impl Editor {
                 }
             }
         }
+        let fields = self.mixed.fields.iter();
+        let fields = fields.map(|field| format!("/component{field}"));
+        let rows = ["position/", "rotation/euler", "scale/"].into_iter();
+        let axes = rows.zip(self.mixed.transform).flat_map(|(row, axes)| {
+            let axes = (0..3).filter(move |&k| axes[k]);
+            axes.map(move |k| format!("/transform/{row}{k}"))
+        });
+        self.mixed.all = fields.chain(axes).collect();
         self.mixed.key = Some(key);
     }
 
@@ -2384,7 +2394,7 @@ impl Editor {
         if self.drag.is_some() || self.scene_input.point_drag.is_some() {
             return Err(unsaved_draft("Scene view drag in progress"));
         }
-        if self.dirty() {
+        if self.dirty() || self.inspector.typing() {
             return Err(unsaved_draft(&self.inspector_draft_name()));
         }
         if let Some(draft) = self.shader_unsaved() {
@@ -2978,7 +2988,6 @@ impl Editor {
         if selected != self.selected {
             self.scene_input.path_point = None;
             self.tween_ui = Default::default();
-            self.picker = None;
         }
         self.selected = selected;
         self.drag = None;
@@ -3007,7 +3016,6 @@ impl Editor {
                 parent: parent.map(|r| r.target.clone()).unwrap_or_default(),
                 keep_world: true,
                 component: String::new(),
-                component_input: String::new(),
                 json: "{}".into(),
                 label_dirty: false,
                 transform_dirty: false,
@@ -3017,6 +3025,7 @@ impl Editor {
                 form_base: Value::Null,
                 form_dirty: false,
                 json_mode: false,
+                stamp: form_view::stamp(),
             }
         });
         let resolves =

@@ -4,11 +4,11 @@
 //! (`camera.viewport`, decision 5 of the editor plan): the tab body (or the Inspector preview
 //! hole) stays transparent and the world drawn underneath shows through. Nothing here renders
 //! offscreen or allocates per-view targets.
-use super::ui::{caption, ACCENT, MUTED};
+use super::ui::{ACCENT, MUTED};
 use super::{Action, Editor};
 use crate::presentation::{RenderFrame, RenderView};
 use crate::world::WorldRuntime;
-use egui::{Color32, Rect, RichText, Ui};
+use egui::{Rect, Ui};
 use serde_json::{json, Value};
 
 /// Game tab aspect presets (letterboxed inside the tab body).
@@ -318,6 +318,42 @@ impl Editor {
         due.then(|| id.to_owned())
     }
 
+    /// The runtime state of the object `id` during Play, line by line.
+    pub(super) fn live_lines(&self, runtime: &WorldRuntime, id: &str) -> Vec<String> {
+        let state = &runtime.state;
+        let Some(&slot) = state.compiled.indices.get(id) else {
+            return vec!["Not in the running game (removed or not spawned).".into()];
+        };
+        let seen = state.compiled.enabled.get(slot) == Some(&true);
+        let seen = if seen {
+            "visible"
+        } else {
+            "hidden / inactive scene"
+        };
+        let mut lines = vec![format!("tick {} · {seen}", state.tick)];
+        if let Some(t) = state.transforms.get(slot).and_then(Option::as_ref) {
+            for (name, [x, y, z]) in [
+                ("Position ", t.position),
+                ("Rotation°", super::viewport::degrees(t)),
+                ("Scale    ", t.scale),
+            ] {
+                lines.push(format!("{name}  {x:.3}  {y:.3}  {z:.3}"));
+            }
+        }
+        let health = state.extension::<axiom_core::health::HealthColumn>(axiom_core::health::KEY);
+        if let Some(health) = health.and_then(|column| column.get(slot)) {
+            lines.push(format!("Health  {:.1}", health.value));
+        }
+        if self.live.id == id {
+            let said = |(action, value): &(String, String)| format!("{action}  {value}");
+            lines.extend(self.live.results.iter().map(said));
+            if self.live.results.is_empty() {
+                lines.push("No runtime system reports this object (inspect actions).".into());
+            }
+        }
+        lines
+    }
+
     pub(crate) fn set_live(&mut self, id: String, tick: u64, results: Vec<(String, Value)>) {
         self.live = LiveInspect {
             shown: self.live.shown,
@@ -619,138 +655,4 @@ impl Editor {
         });
         (play, game)
     }
-}
-
-/// Live (read-only) runtime state of the selected object during Play.
-pub(super) fn live_panel(ui: &mut Ui, live: &LiveInspect, runtime: &WorldRuntime, id: &str) {
-    {
-        egui::CollapsingHeader::new(RichText::new("Live (read-only)").color(ACCENT))
-            .id_salt("live_inspector")
-            .default_open(true)
-            .show(ui, |ui| {
-                let Some(&slot) = runtime.state.compiled.indices.get(id) else {
-                    caption(ui, "Not in the running game (removed or not spawned).");
-                    return;
-                };
-                caption(
-                    ui,
-                    format!(
-                        "tick {} · {}",
-                        runtime.state.tick,
-                        if runtime
-                            .state
-                            .compiled
-                            .enabled
-                            .get(slot)
-                            .copied()
-                            .unwrap_or(false)
-                        {
-                            "visible"
-                        } else {
-                            "hidden / inactive scene"
-                        }
-                    ),
-                );
-                if let Some(t) = runtime.state.transforms.get(slot).and_then(Option::as_ref) {
-                    let angles = super::viewport::degrees(t);
-                    egui::Grid::new("live_transform")
-                        .num_columns(2)
-                        .show(ui, |ui| {
-                            for (name, v) in [
-                                ("Position", t.position),
-                                ("Rotation°", angles),
-                                ("Scale", t.scale),
-                            ] {
-                                ui.label(RichText::new(name).small());
-                                ui.label(
-                                    RichText::new(format!("{:.3}  {:.3}  {:.3}", v[0], v[1], v[2]))
-                                        .monospace()
-                                        .small(),
-                                );
-                                ui.end_row();
-                            }
-                        });
-                }
-                if let Some(h) = runtime
-                    .state
-                    .extension::<axiom_core::health::HealthColumn>(axiom_core::health::KEY)
-                    .and_then(|c| c.get(slot))
-                {
-                    ui.label(
-                        RichText::new(format!("Health  {:.1}", h.value))
-                            .monospace()
-                            .small(),
-                    );
-                }
-                if live.id == id {
-                    for (action, value) in &live.results {
-                        ui.label(RichText::new(action.as_str()).small().color(MUTED));
-                        ui.label(RichText::new(value.as_str()).monospace().small());
-                    }
-                    if live.results.is_empty() {
-                        caption(
-                            ui,
-                            "No runtime system reports this object (inspect actions).",
-                        );
-                    }
-                }
-                caption(
-                    ui,
-                    "Authored values below are read-only while playing; stop Play to edit.",
-                );
-            });
-    }
-}
-
-/// Inspector camera preview of `id` (an object with `render.camera`): reserves the hole the
-/// renderer composes the camera into. Only in a docked (not floating) Inspector. Returns
-/// whether the preview toggle was clicked (the caller runs `view.camera_preview`).
-pub(super) fn camera_preview_hole(
-    ui: &mut Ui,
-    enabled: bool,
-    preview: &mut CameraPreview,
-    rects: &mut std::collections::HashMap<String, Rect>,
-    id: &str,
-    floating: bool,
-) -> bool {
-    let mut toggle = false;
-    ui.horizontal(|ui| {
-        caption(ui, "CAMERA PREVIEW");
-        let mut on = enabled;
-        let response = ui
-            .checkbox(&mut on, "")
-            .on_hover_text("view.camera_preview: one extra view, only while visible");
-        rects.insert("camera.preview.toggle".into(), response.rect);
-        toggle = response.changed();
-    });
-    if !enabled {
-        return toggle;
-    }
-    if floating {
-        caption(ui, "Dock the Inspector to see the preview.");
-        return toggle;
-    }
-    // The Inspector's content can be wider than the tab (long rows): fit the visible width.
-    let width = ui
-        .available_width()
-        .min(ui.clip_rect().max.x - ui.cursor().min.x - 1.0)
-        .max(1.0);
-    let height = (width * 9.0 / 16.0).clamp(60.0, 200.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    // Only while wholly visible: the renderer takes the projection aspect from the composed
-    // rectangle, so a part scrolled out of the Inspector would squash the image, not crop it.
-    preview.rect = if ui.clip_rect().contains_rect(rect) {
-        rect
-    } else {
-        Rect::NOTHING
-    };
-    preview.camera = Some(id.to_owned());
-    rects.insert("camera.preview".into(), rect);
-    ui.painter().rect_stroke(
-        rect,
-        0.0,
-        egui::Stroke::new(1.0_f32, Color32::from_rgb(70, 86, 104)),
-        egui::StrokeKind::Outside,
-    );
-    toggle
 }

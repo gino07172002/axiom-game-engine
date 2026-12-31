@@ -91,6 +91,8 @@ impl Folds {
 
 /// A value and what decides which of its fields are shown.
 pub(super) struct Form<'a> {
+    /// Where the value is in the one the panel edits: all its pointers start with it.
+    pub root: &'a str,
     pub spec: &'a Spec,
     pub value: &'a Value,
     /// The committed value.
@@ -108,7 +110,7 @@ pub(super) struct Form<'a> {
 impl Form<'_> {
     pub(super) fn lines(&self, folds: &Folds) -> Vec<Line> {
         let mut out = vec![];
-        self.fields(self.spec, self.value, "", 0, folds, &mut out);
+        self.fields(self.spec, self.value, self.root, 0, folds, &mut out);
         out
     }
 
@@ -126,17 +128,24 @@ impl Form<'_> {
         };
         let auto = Spec::auto();
         let mut advanced = vec![];
-        if prefix.is_empty() && self.filter.is_empty() {
-            let keys: Vec<String> = map.keys().cloned().collect();
-            advanced = form::advanced_keys(self.base, self.mixed, self.marked, spec, &keys);
+        if prefix == self.root && self.filter.is_empty() {
+            // The flag of a component is seen too, in its header.
+            let seen = |key: &&String| *key == "enabled" || !spec.hidden.contains(key);
+            let keys = map.keys().filter(seen);
+            let keys: Vec<String> = keys.cloned().collect();
+            let of = (self.root, self.mixed);
+            advanced = form::advanced_keys(self.base, of, self.marked, spec, &keys);
         }
         let add = |key: &str, child: &Value, out: &mut Vec<Line>| {
             let pointer = format!("{prefix}/{}", form::escape(key));
-            if form::matches_filter(self.filter, &pointer, child) {
+            if form::matches_filter(self.filter, &pointer[self.root.len()..], child) {
                 let of = spec.child(key).unwrap_or(&auto);
                 let at = out.len();
                 self.value(of, key, None, child, pointer, depth, folds, out);
                 out[at].entry = spec.keyed;
+                if let Some(title) = spec.titles.get(key) {
+                    out[at].name.clone_from(title);
+                }
             }
         };
         // The value's own order: the schema's is the alphabet.
@@ -327,6 +336,7 @@ mod tests {
         none: &'a HashSet<String>,
     ) -> Form<'a> {
         Form {
+            root: "",
             spec,
             value,
             base: value,

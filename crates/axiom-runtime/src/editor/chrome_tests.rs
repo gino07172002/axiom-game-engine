@@ -274,7 +274,7 @@ fn narrow_panels_keep_the_hierarchy_toolbar_and_transform_fields_on_screen() {
             assert!(r.max.x < more.min.x, "{cmd} {r:?} overlaps … {more:?}");
         }
     }
-    for key in ["inspector:position.z", "inspector:scale.z"] {
+    for key in ["form:/transform/position/2", "form:/transform/scale/2"] {
         let z = rects[key];
         assert!(z.is_positive() && z.max.x <= 1366.0 - 4.0, "{key} {z:?}");
     }
@@ -297,7 +297,7 @@ fn narrow_panels_keep_the_hierarchy_toolbar_and_transform_fields_on_screen() {
     let row = rects["row:stage/crate"];
     assert!(rects["hierarchy:more"].max.x <= row.max.x + 1.0);
     assert!(rects["hierarchy:add"].max.x <= row.max.x);
-    let z = rects["inspector:position.z"];
+    let z = rects["form:/transform/position/2"];
     assert!(z.max.x <= 1024.0, "{z:?}");
 }
 

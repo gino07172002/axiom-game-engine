@@ -4,14 +4,13 @@
 //! Apply to Prefab (`ACL: prefab apply ID C/F`, one object). Inherited fields look normal.
 //! Arrays override as a whole (they never merge); inside one, the items / fields that read
 //! differently from the prefab's array (`ops::prefab_array_differences`) are marked too and
-//! revert / apply one value at a time, or the whole array. The component's JSON mode shows
-//! the same marks in a gutter beside the overridden keys' lines.
+//! revert / apply one value at a time, or the whole array. The component's JSON mode lists the
+//! overridden keys above the text.
 //! The sets are computed once per revision and selected object, never per frame.
 use super::{theme, Action, Editor};
 use axiom_core::ops;
-use egui::{pos2, Rect, Response, Ui};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 /// What a marker's context menu asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,10 +56,8 @@ pub(crate) struct OverrideSet {
     /// Overridden fields whose value is an array (overrides as a whole).
     own_arrays: HashSet<String>,
     /// JSON mode: (line of the authored override's pretty JSON, pointer) of every marked
-    /// key / item, in line order, and the length of that text (the box shows it only while
-    /// the draft's text is the same).
+    /// key / item, in line order.
     pub json_lines: Vec<(usize, String)>,
-    pub json_len: usize,
 }
 
 /// Inserts the objects / arrays above `field` into `within`, up to (not including) `stop`.
@@ -123,7 +120,6 @@ impl OverrideSet {
                 .filter(|f| own.pointer(f).is_some_and(Value::is_array))
                 .cloned()
                 .collect();
-            set.json_len = serde_json::to_string_pretty(own).map_or(0, |t| t.len());
             json_layout(own, "", 0, &mut |line, pointer| {
                 if set.marked(pointer).is_some() {
                     set.json_lines.push((line, pointer.to_owned()));
@@ -204,213 +200,84 @@ impl OverrideCache {
     }
 }
 
-/// Bar + context menu on `response` (a field label or an object / array header) when
-/// `pointer` is overridden or holds overrides. `apply` enables Apply to Prefab. Returns the
-/// pointer to act on (this field, or for a value inside an overridden array, possibly the
-/// whole array) and the action.
-pub(super) fn marker(
-    ui: &Ui,
-    response: &Response,
-    set: Option<&OverrideSet>,
-    pointer: &str,
-    apply: bool,
-    rects: Option<&mut HashMap<String, Rect>>,
-) -> Option<(String, PrefabAction)> {
-    let r = response.rect;
-    let bar = Rect::from_min_max(
-        pos2(r.left() - 6.0, r.top() + 2.0),
-        pos2(r.left() - 3.0, r.bottom() - 2.0),
-    );
-    marker_with_bar(ui, response, bar, set, pointer, apply, rects)
+/// An entry of the menu of a marked field: what it does, to which pointer, and why it cannot.
+pub(super) struct Entry {
+    pub label: &'static str,
+    pub action: PrefabAction,
+    pub pointer: String,
+    pub why: &'static str,
 }
 
-fn marker_with_bar(
-    ui: &Ui,
-    response: &Response,
-    bar: Rect,
-    set: Option<&OverrideSet>,
-    pointer: &str,
-    apply: bool,
-    rects: Option<&mut HashMap<String, Rect>>,
-) -> Option<(String, PrefabAction)> {
-    let set = set?;
-    let mark = set.marked(pointer)?;
-    let color = if mark.strong() {
-        theme::PREFAB
-    } else {
-        theme::PREFAB.gamma_multiply(0.45)
-    };
-    ui.painter().rect_filled(bar, 1.0, color);
-    // Values inside an overridden array also offer the whole array.
-    let array = matches!(mark, Mark::Differs | Mark::HoldsDiffering)
-        .then(|| set.array_of(pointer))
-        .flatten();
-    // An item the prefab's array lacks has no single-value Revert / Apply.
-    let single = !set.whole_only.contains(pointer);
-    let response = if response.hovered() {
-        let hover = match mark {
-            Mark::Own if set.own_arrays.contains(pointer) => "Overrides the prefab's array as a whole (arrays never merge: every item is this object's own) · right-click: Revert to Prefab / Apply to Prefab".to_owned(),
+impl OverrideSet {
+    /// The colour of the mark of a field.
+    pub(super) fn ink(mark: Mark) -> egui::Color32 {
+        if mark.strong() {
+            theme::PREFAB
+        } else {
+            theme::PREFAB.gamma_multiply(0.45)
+        }
+    }
+
+    /// The array a value is in that is not what the prefab has there.
+    fn whole(&self, pointer: &str, mark: Mark) -> Option<&str> {
+        matches!(mark, Mark::Differs | Mark::HoldsDiffering)
+            .then(|| self.array_of(pointer))
+            .flatten()
+    }
+
+    /// What the mark of the field at `pointer` means.
+    pub(super) fn says(&self, pointer: &str, mark: Mark) -> String {
+        let array = self.whole(pointer, mark).unwrap_or("the array");
+        match mark {
+            Mark::Own if self.own_arrays.contains(pointer) => "Overrides the prefab's array as a whole (arrays never merge: every item is this object's own) · right-click: Revert to Prefab / Apply to Prefab".to_owned(),
             Mark::Own => "Overrides the prefab's value · right-click: Revert to Prefab / Apply to Prefab".to_owned(),
             Mark::Holds => "Holds fields that override the prefab · right-click: Revert to Prefab / Apply to Prefab".to_owned(),
-            Mark::Differs if !single => format!(
-                "The prefab's {} has no item here (the array overrides as a whole) · right-click: Revert / Apply the whole array",
-                array.unwrap_or("array")
+            Mark::Differs if self.whole_only.contains(pointer) => format!(
+                "The prefab's {array} has no item here (the array overrides as a whole) · right-click: Revert / Apply the whole array"
             ),
             Mark::Differs => format!(
-                "Differs from the prefab's value at the same place in {} (the array overrides as a whole) · right-click: Revert / Apply this value or the whole array",
-                array.unwrap_or("the array")
+                "Differs from the prefab's value at the same place in {array} (the array overrides as a whole) · right-click: Revert / Apply this value or the whole array"
             ),
             Mark::HoldsDiffering => format!(
-                "Holds values that differ from the prefab's in {} (the array overrides as a whole) · right-click: Revert / Apply this item or the whole array",
-                array.unwrap_or("the array")
+                "Holds values that differ from the prefab's in {array} (the array overrides as a whole) · right-click: Revert / Apply this item or the whole array"
             ),
-        };
-        response.clone().on_hover_text(hover)
-    } else {
-        response.clone()
-    };
-    let mut picked = None;
-    let mut menu_rects = vec![];
-    response.context_menu(|ui| {
-        let one = "Select one object to apply its value to the prefab";
-        let whole = "The prefab's array has no item here: use the whole array";
-        let mut entry = |ui: &mut Ui, key: &str, title: &str, hint: &str, why_not: Option<&str>, target: &str, action| {
-            let r = ui
-                .add_enabled(why_not.is_none(), egui::Button::new(title))
-                .on_hover_text(hint)
-                .on_disabled_hover_text(why_not.unwrap_or_default());
-            menu_rects.push((format!("override:{key}"), r.rect));
-            if r.clicked() {
-                picked = Some((target.to_owned(), action));
-                ui.close_menu();
-            }
-        };
-        entry(
-            ui,
-            "revert",
-            "Revert to Prefab",
-            "Stop overriding: the prefab's value shows again (ACL: prefab revert SEL COMPONENT/FIELD)",
-            (!single).then_some(whole),
-            pointer,
-            PrefabAction::Revert,
-        );
-        entry(
-            ui,
-            "apply",
-            "Apply to Prefab",
-            "This value becomes the prefab's, for every instance (ACL: prefab apply ID COMPONENT/FIELD)",
-            if !single { Some(whole) } else { (!apply).then_some(one) },
-            pointer,
-            PrefabAction::Apply,
-        );
-        if let Some(array) = array {
-            ui.separator();
-            entry(
-                ui,
-                "revert_array",
-                "Revert Whole Array",
-                "The whole array shows the prefab's again (ACL: prefab revert SEL COMPONENT/ARRAY)",
-                None,
-                array,
-                PrefabAction::Revert,
-            );
-            entry(
-                ui,
-                "apply_array",
-                "Apply Whole Array",
-                "This object's whole array becomes the prefab's (ACL: prefab apply ID COMPONENT/ARRAY)",
-                (!apply).then_some(one),
-                array,
-                PrefabAction::Apply,
-            );
-        }
-    });
-    if let Some(rects) = rects {
-        rects.insert(format!("override:{pointer}"), response.rect);
-        rects.extend(menu_rects);
-    }
-    picked
-}
-
-/// Marker for a row drawn without a clickable label (the Transform vectors): the label
-/// (`width` wide, one line from `top`) takes the right click. One line only: a narrow
-/// Inspector stacks the label above the X / Y / Z fields, which must keep their clicks.
-pub(super) fn row_marker(
-    ui: &Ui,
-    top: f32,
-    width: f32,
-    set: Option<&OverrideSet>,
-    pointer: &str,
-    apply: bool,
-    rects: &mut HashMap<String, Rect>,
-) -> Option<PrefabAction> {
-    set?.marked(pointer)?;
-    let left = ui.min_rect().left();
-    let bottom = (ui.cursor().top() - ui.spacing().item_spacing.y)
-        .min(top + ui.spacing().interact_size.y)
-        .max(top + 1.0);
-    let area = Rect::from_min_max(pos2(left, top), pos2(left + width, bottom));
-    let response = ui.interact(
-        area,
-        ui.id().with(("prefab_override", pointer)),
-        egui::Sense::click(),
-    );
-    marker(ui, &response, set, pointer, apply, Some(rects)).map(|(_, action)| action)
-}
-
-/// Width of the JSON mode's marker gutter (left of the text box).
-pub(super) const GUTTER: f32 = 10.0;
-
-/// JSON mode: a bar in the gutter left of every marked key's line of the text box `text`
-/// (which shows the authored override exactly as `json_lines` was laid out), with the same
-/// hover and context menu as the form's markers.
-pub(super) fn json_gutter(
-    ui: &Ui,
-    text: &egui::text_edit::TextEditOutput,
-    set: &OverrideSet,
-    apply: bool,
-    rects: &mut HashMap<String, Rect>,
-) -> Option<(String, PrefabAction)> {
-    let mut picked = None;
-    let left = text.response.rect.left();
-    let clip = text.text_clip_rect.intersect(ui.clip_rect());
-    let mut marks = set.json_lines.iter().peekable();
-    let mut line = 0;
-    let mut starts = true;
-    for row in &text.galley.rows {
-        let Some((at, pointer)) = marks.peek() else {
-            break;
-        };
-        if starts && *at == line {
-            let r = row.rect.translate(text.galley_pos.to_vec2());
-            if r.bottom() > clip.top() && r.top() < clip.bottom() {
-                let area = Rect::from_min_max(
-                    pos2(left - GUTTER, r.top().max(clip.top())),
-                    pos2(left - 1.0, r.bottom().min(clip.bottom())),
-                );
-                let response = ui.interact(
-                    area,
-                    ui.id().with(("prefab_json", pointer.as_str())),
-                    egui::Sense::click(),
-                );
-                let bar = Rect::from_min_max(
-                    pos2(left - GUTTER + 3.0, area.top() + 1.0),
-                    pos2(left - GUTTER + 6.0, area.bottom() - 1.0),
-                );
-                if let Some(p) =
-                    marker_with_bar(ui, &response, bar, Some(set), pointer, apply, Some(rects))
-                {
-                    picked = Some(p);
-                }
-            }
-            marks.next();
-        }
-        starts = row.ends_with_newline;
-        if row.ends_with_newline {
-            line += 1;
         }
     }
-    picked
+
+    /// The menu of the field at `pointer`; none where nothing is overridden. `apply`: one object
+    /// is selected.
+    pub(super) fn menu(&self, pointer: &str, apply: bool) -> Vec<Entry> {
+        let Some(mark) = self.marked(pointer) else {
+            return vec![];
+        };
+        let entry = |label, action, pointer: &str, why| Entry {
+            label,
+            action,
+            pointer: pointer.to_owned(),
+            why,
+        };
+        let one = if apply {
+            ""
+        } else {
+            "Select one object to apply its value to the prefab"
+        };
+        // An item the prefab's array lacks has no value of its own to go back to.
+        let whole = if self.whole_only.contains(pointer) {
+            "The prefab's array has no item here: use the whole array"
+        } else {
+            ""
+        };
+        let first = if whole.is_empty() { one } else { whole };
+        let mut all = vec![
+            entry("Revert to Prefab", PrefabAction::Revert, pointer, whole),
+            entry("Apply to Prefab", PrefabAction::Apply, pointer, first),
+        ];
+        if let Some(array) = self.whole(pointer, mark) {
+            all.push(entry("Revert Whole Array", PrefabAction::Revert, array, ""));
+            all.push(entry("Apply Whole Array", PrefabAction::Apply, array, one));
+        }
+        all
+    }
 }
 
 impl Editor {
@@ -593,7 +460,6 @@ mod tests {
         assert!(marked.windows(2).all(|w| w[0].0 < w[1].0));
         assert!(marked.iter().all(|(l, _)| *l < lines.len()));
         assert!(!marked.iter().any(|(_, p)| p.starts_with("/parts/0/color")));
-        assert_eq!(set.json_len, text.len());
         // Layout of empty containers and the line count of the whole value.
         let mut seen = vec![];
         let value = json!({"a":[],"b":{},"c":[1,{"d":2}]});

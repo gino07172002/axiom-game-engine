@@ -470,8 +470,8 @@ fn inspector_is_read_only_during_play_and_content_commands_say_why() {
     h.editor.set_playing(true);
     h.editor.remote_view(&[], false, Some("inspector")).unwrap();
     h.settle();
-    let out = h.frame(vec![]).1;
-    assert!(drawn(&out, "Live (read-only)") && drawn(&out, "Playing · read-only"));
+    let says = |h: &mut Harness, text: &str| h.editor.panels.says("inspector", text);
+    assert!(says(&mut h, "Playing · read-only (stop Play to edit)"));
     // Dragging an authored field or clicking a header button writes nothing.
     let key = h
         .editor
@@ -520,20 +520,15 @@ fn inspector_is_read_only_during_play_and_content_commands_say_why() {
         vec![("tween.inspect".into(), json!({"clip":"open","time":0.5}))],
     );
     // (Opening the component scrolled the Inspector; a newly shown object starts at the top.)
-    h.editor.inspector_shown = None;
-    let out = h.frame(vec![]).1;
-    let texts: Vec<String> = out
-        .shapes
-        .iter()
-        .filter_map(|c| match &c.shape {
-            Shape::Text(t) => Some(t.galley.text().to_owned()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        drawn(&out, "tween.inspect") && drawn(&out, "\"clip\":\"open\""),
-        "{texts:?}"
-    );
+    h.editor.select(Some("stage/rack".into()));
+    h.settle();
+    h.editor.select(Some("stage/crate".into()));
+    h.settle();
+    assert!(says(&mut h, "Live (read-only)"));
+    let lines = h.editor.live_lines(&h.runtime, "stage/crate");
+    let line = "tween.inspect  {\"clip\":\"open\",\"time\":0.5}";
+    assert!(lines.iter().any(|l| l == line), "{lines:?}");
+    assert!(says(&mut h, line));
     // Stop: editable again.
     h.editor.set_playing(false);
     assert!(h.editor.command_blocked("object.cube").is_none());
@@ -589,7 +584,7 @@ fn camera_preview_composes_one_view_only_while_shown() {
     h.settle();
     assert!(h.editor.camera_preview.rect.is_positive());
     // Toggle off (command and the Inspector checkbox share view.camera_preview).
-    let toggle = h.editor.rects["camera.preview.toggle"].center();
+    let toggle = h.editor.rects["form:own:preview"].center();
     h.click(toggle);
     assert!(!h.editor.prefs.camera_preview);
     h.settle();
