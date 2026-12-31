@@ -51,6 +51,17 @@ jobs:
             Select-String -Path test.log -Pattern '^test .* FAILED$', 'panicked at', '\(exit code' -Context 0, 2 |
               Select-Object -First 9 |
               ForEach-Object { "::error::$((@($_.Line) + $_.Context.PostContext) -join ' | ')" }
+            # A program that ends badly does not say which tests it was in.
+            if (Select-String -Path test.log -Pattern '\(exit code' -Quiet) {
+              $done = @{}
+              Select-String -Path test.log -Pattern '^test (\S+)( - should panic)? \.\.\. ' |
+                ForEach-Object { $done[$_.Matches[0].Groups[1].Value] = 1 }
+              $left = cargo test --workspace --lib --bins --tests -- --list 2>$null |
+                Select-String -Pattern '^(\S+): test$' |
+                ForEach-Object { $_.Matches[0].Groups[1].Value } |
+                Where-Object { -not $done.ContainsKey($_) }
+              "::error::$(@($left).Count) tests did not finish: $((@($left) | Select-Object -First 60) -join ' ')"
+            }
             exit $code
           }
 

@@ -1409,12 +1409,17 @@ impl Default for ContentHud {
 /// A device and a target of `size` a HUD can be drawn on; none on a machine without a GPU.
 ///
 /// The tests share one device, as the window has one: with many made and dropped at a time, some
-/// textures are dead ones, as after an idle time (`gpu_idle`).
+/// textures are dead ones, as after an idle time (`gpu_idle`). Without a graphics card each has
+/// its own: with one for all the unit tests ended with the exit code 0x87D on such a machine
+/// (once, cause not found).
 #[cfg(test)]
 pub(crate) fn test_target(size: [u32; 2]) -> Option<(wgpu::Device, wgpu::Queue, wgpu::Texture)> {
-    static SHARED: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> =
+    static SHARED: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue, bool)>> =
         std::sync::OnceLock::new();
-    let (device, queue) = SHARED.get_or_init(test_device).clone()?;
+    let (mut device, mut queue, software) = SHARED.get_or_init(test_device).clone()?;
+    if software {
+        (device, queue, _) = test_device()?;
+    }
     crate::gpu_idle::take_dead_texture(&device);
     let target = test_texture(&device, size);
     Some((device, queue, target))
@@ -1423,13 +1428,14 @@ pub(crate) fn test_target(size: [u32; 2]) -> Option<(wgpu::Device, wgpu::Queue, 
 /// The same on a device of its own.
 #[cfg(test)]
 pub(crate) fn other_target(size: [u32; 2]) -> Option<(wgpu::Device, wgpu::Queue, wgpu::Texture)> {
-    let (device, queue) = test_device()?;
+    let (device, queue, _) = test_device()?;
     let target = test_texture(&device, size);
     Some((device, queue, target))
 }
 
+/// `true`: it draws without a graphics card.
 #[cfg(test)]
-fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+fn test_device() -> Option<(wgpu::Device, wgpu::Queue, bool)> {
     // Kept for the process: with the last instance the driver is unloaded, and tests in other
     // threads crash in it now and then.
     static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
@@ -1440,7 +1446,10 @@ fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         eprintln!("no GPU adapter: skipped");
         return None;
     };
-    Some(pollster::block_on(gpu.request_device(&Default::default(), None)).unwrap())
+    let software = gpu.get_info().device_type == wgpu::DeviceType::Cpu;
+    let (device, queue) =
+        pollster::block_on(gpu.request_device(&Default::default(), None)).unwrap();
+    Some((device, queue, software))
 }
 
 #[cfg(test)]
