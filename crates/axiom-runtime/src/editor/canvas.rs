@@ -5,6 +5,7 @@
 //! [`Canvas::paint`], which runs only when its key changed. All places are canvas points: logical
 //! pixels from the canvas' top left corner. [`View`] maps them to a content that pans and zooms.
 use super::rows::{color, family, wide};
+use super::ui_canvas::Scene;
 use axiom_ui::{
     indexmap::IndexMap, Affine2D, DisplayCmd, FillRule, MeshVertex, PaintFill, PointerButton, Rect,
     ResourceHandle, Shape, StrokeStyle, TextAlign, TextMeasurer, TypedValue, WidgetEventCtx,
@@ -158,6 +159,8 @@ enum Mark {
     Draw(DisplayCmd),
     Label(Label),
     Clip(egui::Rect, Vec<Mark>),
+    /// Drawn elsewhere: its corner, how much larger it is shown, and the part that shows.
+    Scene(Scene, Pos2, f32, egui::Rect),
 }
 
 /// A text on a background of its own size.
@@ -515,6 +518,15 @@ fn lay_out(m: &dyn TextMeasurer, marks: &[Mark], out: &mut Vec<DisplayCmd>) {
                 lay_out(m, marks, &mut children);
                 out.push(clip(*rect, children));
             }
+            Mark::Scene(scene, at, scale, shown) => {
+                let place =
+                    Affine2D::translate(at.x, at.y).compose(Affine2D::scale(*scale, *scale));
+                let all = DisplayCmd::Group {
+                    matrix: place,
+                    children: scene.0.to_vec(),
+                };
+                out.push(clip(*shown, vec![all]));
+            }
         }
     }
 }
@@ -569,13 +581,27 @@ impl CanvasCell {
     /// The texts shown, for the tests.
     #[cfg(test)]
     pub(crate) fn texts(&self) -> Vec<String> {
-        let canvas = self.get();
-        let text = |mark: &Mark| match mark {
-            Mark::Draw(DisplayCmd::DrawGlyphRun { text, .. }) => Some(text.clone()),
-            Mark::Label(label) => Some(label.text.clone()),
-            _ => None,
-        };
-        canvas.marks.iter().filter_map(text).collect()
+        fn of(commands: &[DisplayCmd], out: &mut Vec<String>) {
+            for command in commands {
+                match command {
+                    DisplayCmd::DrawGlyphRun { text, .. } => out.push(text.clone()),
+                    DisplayCmd::Group { children, .. }
+                    | DisplayCmd::Clip { children, .. }
+                    | DisplayCmd::Layer { children, .. } => of(children, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = vec![];
+        for mark in &self.get().marks {
+            match mark {
+                Mark::Draw(command) => of(std::slice::from_ref(command), &mut out),
+                Mark::Label(label) => out.push(label.text.clone()),
+                Mark::Scene(scene, ..) => of(&scene.0, &mut out),
+                Mark::Clip(..) => {}
+            }
+        }
+        out
     }
 
     /// For [`super::panel::Spec::widgets`], under the kind the document names.
@@ -659,6 +685,16 @@ impl Sketch {
         if at.is_finite() {
             let at = self.to(at);
             self.on(|p| p.mono(at, align, text, size, ink));
+        }
+    }
+
+    /// `scene` with its corner at `at`, `scale` times as large; what is outside `shown` is not.
+    pub(super) fn scene(&self, scene: &Scene, at: Pos2, scale: f32, shown: egui::Rect) {
+        let shown = shown.intersect(self.area);
+        if shown.is_positive() && !scene.0.is_empty() {
+            let shown = shown.translate(-self.area.min.to_vec2());
+            let mark = Mark::Scene(scene.clone(), self.to(at), scale, shown);
+            self.marks.borrow_mut().push(mark);
         }
     }
 
@@ -946,6 +982,40 @@ mod tests {
         assert_eq!(view.to_content(pos2(130.0, 80.0)), content + vec2(5.0, 0.0));
         view.zoom_around(at, 9.0, 0.25..=2.0);
         assert_eq!(view.zoom, 2.0);
+    }
+
+    #[test]
+    fn a_scene_is_drawn_scaled_at_its_place_and_cut_to_what_shows() {
+        let line = DisplayCmd::DrawLine {
+            x1: 10.0,
+            y1: 20.0,
+            x2: 30.0,
+            y2: 20.0,
+            stroke: line_style((1.0, Color32::WHITE)),
+        };
+        let scene = Scene(std::sync::Arc::new(vec![line]));
+        let cell = CanvasCell::default();
+        let area = egui::Rect::from_min_size(pos2(100.0, 50.0), vec2(200.0, 100.0));
+        let sketch = cell.sketch(&egui::Context::default(), area);
+        let shown = egui::Rect::from_min_max(pos2(90.0, 60.0), pos2(180.0, 400.0));
+        sketch.scene(&scene, pos2(110.0, 40.0), 2.0, shown);
+        assert!(cell.show(sketch));
+        let canvas = cell.get();
+        let fonts = super::super::panel::Panels::default().fonts();
+        let mut out = vec![];
+        lay_out(&*fonts, &canvas.marks, &mut out);
+        let [DisplayCmd::Clip {
+            shape, children, ..
+        }] = out.as_slice()
+        else {
+            panic!("{out:?}");
+        };
+        assert_eq!(*shape, Shape::rect(0.0, 10.0, 80.0, 90.0));
+        let [DisplayCmd::Group { matrix, children }] = children.as_slice() else {
+            panic!("{children:?}");
+        };
+        assert_eq!(matrix.transform_point([10.0, 20.0]), [30.0, 30.0]);
+        assert_eq!(children.len(), 1);
     }
 
     #[test]

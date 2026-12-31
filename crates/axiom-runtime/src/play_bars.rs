@@ -7,6 +7,8 @@
 //! the game, so a modal page covers its buttons; the editor's controls stay usable.
 
 use crate::{
+    app::BehaviorOverlay,
+    marks::{Painter, TextStyle},
     plugin_hud::{Hud, HudCommand, HudValues, HudView, PluginHuds},
     ui::{Action, UiState},
     ui_host::Pointer,
@@ -34,7 +36,7 @@ pub(crate) enum BarCommand {
 }
 
 /// What the bars show besides the game's own state.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) struct Facts<'a> {
     pub ui: Option<&'a UiState>,
     /// A HUD of the game has a menu of its own: no bar.
@@ -47,6 +49,8 @@ pub(crate) struct Facts<'a> {
     pub editor: Option<bool>,
     /// The key that goes to the next input context.
     pub next_key: Option<&'a str>,
+    /// What the behavior overlay shows, in logical pixels from the corner of the game.
+    pub overlay: BehaviorOverlay,
 }
 
 #[derive(Default)]
@@ -61,6 +65,7 @@ struct Bars {
     readout: bool,
     editor: Option<bool>,
     next_key: String,
+    overlay: BehaviorOverlay,
     /// The tick the bar says.
     tick: Cell<u64>,
     /// The input context shown as the active one.
@@ -129,6 +134,39 @@ Window #root "" pointer_events=none:
 impl Hud for Bars {
     fn document(&self) -> Cow<'_, str> {
         Cow::Borrowed(&self.document)
+    }
+
+    /// The behavior overlay, under the bars.
+    fn paint(&self, _: &RuntimeState, _: &HudView, painter: &mut Painter) {
+        let BehaviorOverlay {
+            zones,
+            routes,
+            focus,
+            labels,
+        } = &self.overlay;
+        for (from, to, occupied) in zones {
+            let (width, color) = match occupied {
+                true => (2.0, [255, 92, 140, 255]),
+                false => (1.0, [120, 230, 210, 255]),
+            };
+            painter.line(*from, *to, width, color);
+        }
+        for (from, to) in routes {
+            painter.line(*from, *to, 2.0, [170, 240, 120, 255]);
+        }
+        for (from, to) in focus {
+            painter.line(*from, *to, 2.0, [255, 205, 90, 255]);
+        }
+        let style = TextStyle {
+            size: 12.0,
+            ..Default::default()
+        };
+        for ([x, y], text) in labels {
+            let [w, h] = painter.text_size(text, &style);
+            let ground = [x - w * 0.5 - 4.0, y - h * 0.5 - 2.0, w + 8.0, h + 4.0];
+            painter.rect(ground, 3.0, [0, 0, 0, 170]);
+            painter.text([*x, *y], [0.5, 0.5], text, &style);
+        }
     }
 
     fn update(&self, state: &RuntimeState, view: &HudView, values: &mut HudValues) -> bool {
@@ -223,6 +261,7 @@ impl PlayBars {
         bars.paused = chrome && ui.player && !ui.playing;
         (bars.covered, bars.readout) = (facts.covered, facts.readout);
         bars.editor = facts.editor;
+        bars.overlay = facts.overlay;
         let key = facts.next_key.unwrap_or("");
         let key = key.strip_prefix("Key").unwrap_or(key);
         if bars.next_key != key {

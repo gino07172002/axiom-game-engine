@@ -129,6 +129,11 @@ impl Harness {
             |ctx| actions = editor.draw(ctx, runtime),
         );
         self.shown = texts(&out.shapes);
+        if let Some(hud) = &self.editor.ui_editor.hud {
+            for part in [&hud.document, &hud.over, &hud.row] {
+                self.shown.extend(part.texts());
+            }
+        }
         self.time += 1.0 / 60.0;
         actions
     }
@@ -1022,6 +1027,161 @@ fn the_widgets_are_listed_and_only_shown_in_play() {
     h.frame(vec![Event::PointerMoved(from), press(from, true)]);
     h.frame(vec![Event::PointerMoved(to)]);
     assert!(h.frame(vec![press(to, false)]).is_empty() && h.rest().is_empty());
+}
+
+/// The canvas has the pictures the document draws, as the runtime has them now, and is drawn
+/// anew only when the document looks different.
+#[test]
+fn the_canvas_follows_the_pictures_and_is_drawn_only_when_it_changes() {
+    let mut h = Harness::new(raw_town());
+    let scene = |h: &Harness| h.editor.ui_editor.hud.as_ref().unwrap().scene.clone();
+    let kept = |h: &Harness| h.editor.ui_editor.hud.as_ref().unwrap().kept();
+    let waiting = |h: &Harness| h.editor.panels.images().waiting().0;
+    h.rest();
+    let all = h.editor.ui_editor.images.len();
+    let count = kept(&h);
+    // The frames of a button under the pointer or held are not drawn here.
+    assert!(count > 0 && count < all, "{count} of {all}");
+    let others = waiting(&h) - count;
+    let before = scene(&h);
+    h.rest();
+    assert!(scene(&h) == before && kept(&h) == count);
+    // Another picture under the same name.
+    let g = h.runtime.state.gameplay.as_mut().unwrap();
+    for image in g.images.values_mut() {
+        let mut other = (**image).clone();
+        other.key.push_str("#2");
+        *image = std::sync::Arc::new(other);
+    }
+    h.rest();
+    assert!(scene(&h) != before);
+    assert_eq!((kept(&h), waiting(&h)), (count, others + count));
+    // The pointer over a widget changes only the marks over the document.
+    h.editor.panels.mark_drawn();
+    let at = h.rect("ui_canvas:affection").center();
+    h.frame(vec![Event::PointerMoved(at)]);
+    assert!(h.editor.panels.stale("ui_canvas_marks"));
+    assert!(!h.editor.panels.stale("ui_canvas") && !h.editor.panels.stale("ui_nameplates"));
+}
+
+/// What is drawn on top is what a press takes, whatever the order in the document.
+#[test]
+fn a_press_on_the_canvas_takes_what_is_drawn_on_top() {
+    for (over, under) in [("coins", "affection"), ("affection", "coins")] {
+        let mut world = town();
+        let doc = world.resources.get_mut("ui.document").unwrap();
+        doc["regions"].as_object_mut().unwrap().remove("affection");
+        doc["regions"].as_object_mut().unwrap().remove("coins");
+        for (z, id) in [(9, over), (8, under)] {
+            doc["panels"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "id": format!("box_{id}"), "anchor": "center", "z": z, "children": [id],
+                }));
+        }
+        let mut h = Harness::new(world);
+        let (a, b) = (h.rect("ui_canvas:coins"), h.rect("ui_canvas:affection"));
+        let both = a.intersect(b);
+        assert!(both.width() > 4.0 && both.height() > 4.0, "{a:?} {b:?}");
+        let at = both.center();
+        h.frame(vec![Event::PointerMoved(at), press(at, true)]);
+        h.frame(vec![press(at, false)]);
+        assert_eq!(h.editor.ui_editor.selected.as_deref(), Some(over));
+        assert_eq!(
+            h.editor.ui_editor.selected_panel,
+            Some(format!("box_{over}"))
+        );
+    }
+}
+
+/// A document the game's HUD refuses says why, is not tried every frame, and can be mended.
+#[test]
+fn the_canvas_says_why_a_document_cannot_be_drawn() {
+    let good = town();
+    let mut h = Harness::new(good.clone());
+    h.rect("ui_canvas:coins");
+    let mut bad = good.clone();
+    let all = &mut bad.resources.get_mut("ui.document").unwrap()["widgets"];
+    let mut text = all[0].clone();
+    text["id"] = "axiom.session.save".into();
+    all.as_array_mut().unwrap().push(text);
+    let rev = h.editor.rev;
+    h.editor.update(rev + 1, bad, true);
+    h.rest();
+    let tries = |h: &Harness| h.editor.ui_editor.hud.as_ref().unwrap().tries;
+    let before = tries(&h);
+    h.rest();
+    assert_eq!(tries(&h), before);
+    assert!(h.shows("cannot draw this document") && !h.shows("中央廣場"));
+    assert!(!h.editor.rects.contains_key("ui_canvas:coins"));
+    h.editor.update(rev + 2, good, true);
+    h.rest();
+    h.rect("ui_canvas:coins");
+    assert!(h.shows("中央廣場") && !h.shows("cannot draw this document"));
+}
+
+/// A panel in a panel is placed by the one around it: only that one can be moved.
+#[test]
+fn a_panel_in_a_panel_is_no_target_on_the_canvas() {
+    let mut world = town();
+    let doc = world.resources.get_mut("ui.document").unwrap();
+    doc["regions"].as_object_mut().unwrap().remove("coins");
+    for (id, child) in [("outer_box", "inner_box"), ("inner_box", "coins")] {
+        let panel = serde_json::json!({"id": id, "anchor": "center", "children": [child]});
+        doc["panels"].as_array_mut().unwrap().push(panel);
+    }
+    let h = Harness::new(world);
+    let outer = h.rect("ui_panel:outer_box");
+    assert!(outer.contains_rect(h.rect("ui_canvas:coins")));
+    assert!(!h.editor.rects.contains_key("ui_panel:inner_box"));
+}
+
+/// Only what pulses keeps the editor drawing.
+#[test]
+fn a_flashing_bar_flashes_on_the_canvas() {
+    let mut world = town();
+    let widgets = &mut world.resources.get_mut("ui.document").unwrap()["widgets"];
+    let all = widgets.as_array_mut().unwrap();
+    let bar = all.iter_mut().find(|w| w["id"] == "affection").unwrap();
+    bar["flash"] = serde_json::json!({"at": 0.0, "hz": 1.0});
+    let mut scenes = vec![];
+    for world in [town(), world] {
+        let mut h = Harness::new(world);
+        h.rest();
+        let before = h.editor.ui_editor.hud.as_ref().unwrap().scene.clone();
+        for _ in 0..15 {
+            h.frame(vec![]);
+        }
+        let hud = h.editor.ui_editor.hud.as_ref().unwrap();
+        scenes.push((hud.pulses(), hud.scene != before));
+        let causes = h.ctx.repaint_causes();
+        let here = causes.iter().any(|c| c.file.ends_with("ui_editor.rs"));
+        assert_eq!(here, hud.pulses(), "{causes:?}");
+    }
+    assert_eq!(scenes, [(false, false), (true, true)]);
+}
+
+/// Writes `ui_canvas_*.png` to `AXIOM_PANEL_PNG`.
+#[test]
+fn the_canvas_is_drawn() {
+    use super::panel::testing::picture;
+    let mut h = Harness::new(raw_town());
+    h.rest();
+    h.select("affection");
+    let shoot = |h: &mut Harness, name: &str| {
+        let pixels = picture(&mut h.editor, &h.runtime, name, [1920, 960]);
+        assert!(!h.editor.error, "{name}: {}", h.editor.status);
+        if let Some(pixels) = pixels {
+            assert!(pixels.chunks(4).any(|p| p[..3] != pixels[..3]), "{name}");
+        }
+        h.rest();
+    };
+    shoot(&mut h, "ui_canvas_fit");
+    h.editor.ui_editor.selected_panel = Some("dialog".into());
+    (h.editor.run_command_with("ui.zoom", Some("200%"))).unwrap();
+    h.rest();
+    shoot(&mut h, "ui_canvas_zoomed");
 }
 
 /// Writes `ui_side_*.png` to `AXIOM_PANEL_PNG`.

@@ -230,7 +230,7 @@ fn stroke(width: f32, color: [u8; 4]) -> StrokeStyle {
 pub(crate) struct Marks {
     pub(crate) list: DisplayList,
     /// The content's images drawn so far; a handle never names another image.
-    images: Vec<(ResourceHandle, Arc<PreparedImage>)>,
+    pub(crate) images: Vec<(ResourceHandle, Arc<PreparedImage>)>,
     last_image: u32,
     gpu: Option<Gpu>,
 }
@@ -247,6 +247,14 @@ impl Default for Marks {
 }
 
 impl Marks {
+    /// Marks whose images are numbered from `first` on.
+    pub(crate) fn numbered(first: u32) -> Self {
+        Self {
+            last_image: first,
+            ..Self::default()
+        }
+    }
+
     /// Starts a frame for a window of this logical size.
     pub(crate) fn begin(&mut self, gameplay: Option<&Gameplay>, [w, h]: [f32; 2]) {
         self.list.commands.clear();
@@ -264,6 +272,16 @@ impl Marks {
         let handle = ResourceHandle::new(self.last_image, 1);
         self.images.push((handle, image.clone()));
         handle
+    }
+
+    /// Where the lines begin (tests).
+    #[cfg(test)]
+    pub(crate) fn lines(&self) -> Vec<[f32; 2]> {
+        let start = |command: &DisplayCmd| match command {
+            DisplayCmd::DrawLine { x1, y1, .. } => Some([*x1, *y1]),
+            _ => None,
+        };
+        self.list.commands.iter().filter_map(start).collect()
     }
 
     pub(crate) fn is_empty(&self) -> bool {

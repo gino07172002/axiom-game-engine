@@ -35,6 +35,7 @@ mod theme;
 mod thumbs;
 mod timeline;
 mod ui;
+mod ui_canvas;
 mod ui_editor;
 mod ui_forms;
 mod view_bars;

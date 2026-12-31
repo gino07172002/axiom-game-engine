@@ -384,15 +384,15 @@ impl WorldWatch {
 
 /// Play-in-editor debug overlay, projected through the first active game view.
 #[derive(Default)]
-struct BehaviorOverlay {
+pub(crate) struct BehaviorOverlay {
     /// Trigger zone edges, pink while something is inside.
-    zones: Vec<([f32; 2], [f32; 2], bool)>,
+    pub(crate) zones: Vec<([f32; 2], [f32; 2], bool)>,
     /// Navigation agents' remaining routes.
-    routes: Vec<([f32; 2], [f32; 2])>,
+    pub(crate) routes: Vec<([f32; 2], [f32; 2])>,
     /// Interactors to their focused interactables.
-    focus: Vec<([f32; 2], [f32; 2])>,
+    pub(crate) focus: Vec<([f32; 2], [f32; 2])>,
     /// Live FSM state above each agent.
-    labels: Vec<([f32; 2], String)>,
+    pub(crate) labels: Vec<([f32; 2], String)>,
 }
 
 impl BehaviorOverlay {
@@ -1590,6 +1590,19 @@ impl App {
     /// Lays the host's bars out over the game, for the HUDs below them.
     fn prepare_play_bars(&mut self, width: u32, height: u32, scale: f32) -> Result<()> {
         self.hud_place = self.hud_place_in([width, height], scale);
+        // In the Game tab one of the editor's own cameras can be shown instead of the game's.
+        let place = self.hud_place.filter(|_| self.play_bars.is_some());
+        let overlaid = |p: &HudPlace| {
+            let own = |e: &editor::Editor| p.area.is_some() && e.game.camera.is_some();
+            (self.editor.as_ref()).is_some_and(|e| e.overlay && !own(e))
+        };
+        let overlay = match place.filter(overlaid) {
+            Some(p) => {
+                let [w, h] = p.size.map(|v| v as f32 / p.scale);
+                self.behavior_overlay([0.0, 0.0, w, h])
+            }
+            None => BehaviorOverlay::default(),
+        };
         let Some(bars) = &mut self.play_bars else {
             return Ok(());
         };
@@ -1608,6 +1621,7 @@ impl App {
             readout: self.ui_host.is_some(),
             editor: self.editor.as_ref().filter(|_| !tab).map(|e| e.overlay),
             next_key: self.runtime.next_context_key(),
+            overlay,
         };
         self.ui.hud_top = bars.prepare(&self.runtime, facts, size, scale)?;
         Ok(())
@@ -5083,7 +5097,8 @@ impl App {
         let mut toggle = false;
         let mut step = false;
         // Play Maximized: the debug overlay over the whole window.
-        let overlay = if !chrome && self.editor.as_ref().is_some_and(|e| e.overlay) {
+        let overlay = if !chrome && !self.ui.bars && self.editor.as_ref().is_some_and(|e| e.overlay)
+        {
             let screen = self.screen();
             self.behavior_overlay([screen.min.x, screen.min.y, screen.width(), screen.height()])
         } else {
@@ -5144,7 +5159,7 @@ impl App {
         if let (Some(game_raw), Some(editor)) = (game_raw, self.editor.as_ref()) {
             let (rect, hovered, visible) =
                 (editor.game.rect, editor.game.hovered, editor.game.visible);
-            let overlay_on = editor.overlay && editor.game.camera.is_none();
+            let overlay_on = editor.overlay && editor.game.camera.is_none() && !self.ui.bars;
             if visible {
                 let game_ctx = self
                     .game_ctx

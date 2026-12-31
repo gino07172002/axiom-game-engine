@@ -1,9 +1,11 @@
 //! UI Editor tab: a WYSIWYG canvas of the world's `ui.document`, drawn by the game's own HUD
-//! code (`bound_ui::draw_canvas`) in a reference resolution scaled into the tab, with a live
+//! code (`ui_canvas::HudCanvas`) in a reference resolution scaled into the tab, with a live
 //! locale switch and missing-string warnings, `ui.nameplate` previews and an element panel
 //! (region, style, button command, typed fields, effects). Dragging a widget to another of
 //! the nine screen regions commits one revision on release. Every content change goes through
 //! `axiom_core::ops` (the ACL `ui ...` verbs compile to the same functions).
+use super::canvas::Sketch;
+use super::ui_canvas::{self, HudCanvas};
 use super::{Action, Dock, Editor};
 use crate::gameplay::Gameplay;
 use crate::ui_effects::{contribution, EffectVisuals, Visual};
@@ -12,7 +14,7 @@ use axiom_core::gameplay::{
     UiEffectKind, Widget,
 };
 use axiom_core::ops;
-use egui::{Color32, Pos2, Rect, Stroke, Ui, Vec2};
+use egui::{Align2, Color32, Pos2, Rect, Stroke, Ui, Vec2};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -36,7 +38,7 @@ const CHROME: f32 = 30.0;
 const PANEL: f32 = 270.0;
 /// Height the element panel needs when it sits below the canvas.
 const PANEL_BELOW: f32 = 240.0;
-const NAMEPLATES: f32 = 28.0;
+const NAMEPLATES: f32 = 36.0;
 /// Regions in grid order (row by row), the drop cells of the canvas.
 const GRID: [Region; 9] = [
     Region::TopLeft,
@@ -84,7 +86,7 @@ pub(crate) struct UiEditorState {
     effect_draft: Option<side::Draft>,
     widget_draft: Option<side::Draft>,
     side: side::Side,
-    canvas: crate::ui::UiState,
+    pub(super) hud: Option<Box<HudCanvas>>,
     /// Selected root panel (plan M7), and a panel move / resize in progress.
     pub selected_panel: Option<String>,
     panel_drag: Option<PanelDrag>,
@@ -142,7 +144,10 @@ struct Preview {
     missing: BTreeMap<String, Vec<String>>,
     /// Per locale: keys with the same text as the default locale.
     untranslated: BTreeMap<String, usize>,
-    nameplates: Vec<(String, crate::nameplate::Nameplate)>,
+    nameplates: Vec<crate::nameplate::Nameplate>,
+    /// The authored widgets by ID. What a template makes (plan M5) is drawn too, but edited
+    /// through its template or use.
+    widgets: BTreeMap<String, usize>,
 }
 
 impl Preview {
@@ -180,10 +185,12 @@ impl Preview {
             .iter()
             .filter_map(|e| {
                 let v = e.components.get("ui.nameplate")?;
-                Some((e.id.clone(), serde_json::from_value(v.clone()).ok()?))
+                serde_json::from_value(v.clone()).ok()
             })
             .take(16)
             .collect();
+        let widgets = doc.iter().flat_map(|d| d.widgets.iter().enumerate());
+        let widgets = widgets.map(|(i, w)| (w.id().to_owned(), i)).collect();
         Self {
             key,
             gameplay: Gameplay::new(world).map_err(|e| format!("{e:#}")),
@@ -191,6 +198,7 @@ impl Preview {
             missing,
             untranslated,
             nameplates,
+            widgets,
         }
     }
 }
@@ -560,11 +568,12 @@ impl Editor {
                 return;
             }
         };
+        let mut changed = false;
         // Content fonts the document names that the runtime has read (same path).
         for (id, font) in doc.theme.iter().flat_map(|t| &t.fonts) {
             if let Some(f) = st.fonts.get(id).filter(|f| f.path == font.path) {
                 if g.fonts.get(id).is_none_or(|have| have.family != f.family) {
-                    g.fonts.insert(id.clone(), f.clone());
+                    changed |= g.fonts.insert(id.clone(), f.clone()).is_some();
                 }
             }
         }
@@ -576,7 +585,7 @@ impl Editor {
                 .filter(|p| p.key.starts_with(path.as_str()))
             {
                 if g.images.get(id).is_none_or(|have| have.key != image.key) {
-                    g.images.insert(id.clone(), image.clone());
+                    changed |= g.images.insert(id.clone(), image.clone()).is_some();
                 }
             }
         }
@@ -586,6 +595,10 @@ impl Editor {
             .is_some_and(|s| !doc.widgets.iter().any(|w| w.id() == s))
         {
             st.selected = None;
+        }
+        let mut hud = st.hud.take().unwrap_or_default();
+        if changed {
+            hud.reload();
         }
         if st
             .effect
@@ -637,9 +650,9 @@ impl Editor {
         };
         st.view_size = view.size();
         // Only pointer positions on the view itself (not on a menu or popup above it).
-        let on_view = |p: Pos2| {
-            view.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id())
-        };
+        let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
+        let on_view =
+            |p: Pos2| view.contains(p) && ctx.layer_id_at(p).is_none_or(|over| over == layer);
         let (hover, wheel, pinch, middle_pressed, middle_down, moved) = ui.input(|i| {
             (
                 i.pointer.hover_pos(),
@@ -679,7 +692,7 @@ impl Editor {
         if middle_pressed && st.press.is_none() && hover.is_some_and(on_view) {
             st.panning = true;
         }
-        // `draw_canvas` never draws smaller than 5 %.
+        // Never smaller than 5 %.
         let scale = (fitted * st.zoom()).max(0.05);
         let canvas_size = size * scale;
         // Keep part of the canvas in the view so it cannot be panned out of reach.
@@ -731,46 +744,36 @@ impl Editor {
             ui.ctx().request_repaint();
         }
         // Canvas background, chrome and drop grid (clipped to the view when zoomed in).
-        let painter = ui.painter_at(view);
-        painter.rect_filled(view, 0.0, super::theme::FIELD);
-        painter.rect_filled(canvas, 0.0, Color32::from_rgb(38, 52, 58));
-        painter.rect_filled(
+        let below = hud.document.sketch(ui.ctx(), view);
+        let ground = |rect, ink| below.rect(rect, 0.0, ink, None);
+        ground(view, super::theme::FIELD);
+        ground(canvas, Color32::from_rgb(38, 52, 58));
+        ground(
             Rect::from_min_max(Pos2::new(canvas.min.x, canvas.center().y), canvas.max),
-            0.0,
             Color32::from_rgb(48, 64, 52),
         );
         let top = match doc.chrome {
             axiom_core::gameplay::Chrome::Full => {
                 let bar =
                     Rect::from_min_size(canvas.min, Vec2::new(canvas.width(), CHROME * scale));
-                painter.rect_filled(bar, 0.0, Color32::from_rgb(12, 22, 27));
-                painter.text(
+                ground(bar, Color32::from_rgb(12, 22, 27));
+                below.text(
                     bar.left_center() + Vec2::new(8.0, 0.0),
-                    egui::Align2::LEFT_CENTER,
-                    format!("AXIOM / WORLD IR v2 | {}", self.world.title),
-                    egui::FontId::proportional((14.0 * scale).max(7.0)),
+                    Align2::LEFT_CENTER,
+                    &format!("AXIOM / WORLD IR v2 | {}", self.world.title),
+                    (14.0 * scale).max(7.0),
                     ACCENT,
                 );
                 CHROME
             }
             axiom_core::gameplay::Chrome::Compact => 0.0,
         };
-        let overlay = ui
-            .ctx()
-            .layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                egui::Id::new("ui_canvas_overlay"),
-            ))
-            .with_clip_rect(canvas.intersect(view));
+        let overlay = hud.over.sketch(ui.ctx(), view);
         if st.drag.is_some() {
             for r in GRID {
                 let cell = cell_rect(canvas, r);
-                overlay.rect_stroke(
-                    cell.shrink(2.0),
-                    4.0,
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(40)),
-                    egui::StrokeKind::Inside,
-                );
+                let edge = Stroke::new(1.0_f32, Color32::from_white_alpha(40));
+                overlay.rect(cell.shrink(2.0), 4.0, Color32::TRANSPARENT, Some(edge));
             }
         }
         for r in GRID {
@@ -780,53 +783,48 @@ impl Editor {
             );
         }
         // The HUD itself, by the game's code.
-        st.canvas.playing = true;
-        let mut rects = crate::bound_ui::draw_canvas(
-            ui.ctx(),
-            canvas,
-            size,
-            top,
-            g,
-            &mut st.canvas,
-            fx.as_ref().map(|f| f as &dyn EffectVisuals),
-            view.intersect(ui.clip_rect()),
-        );
-        // Template instances (plan M5) are compiled after the authored widgets: they draw, but
-        // are edited through their template / use, so only authored widgets are selectable.
-        rects.retain(|(index, _)| {
-            doc.widgets.get(*index).is_some_and(|w| {
-                g.compiled
-                    .widgets
-                    .get(*index)
-                    .is_some_and(|b| axiom_core::gameplay::bound_widget_id(b) == w.id())
-            })
-        });
+        let (fonts, images) = (self.panels.fonts(), self.panels.images().clone());
+        let playing = fx.as_ref().map(|f| f as &dyn EffectVisuals);
+        let input = ui_canvas::input(top, now, playing);
+        let laid = hud.lay_out(g, size.into(), input, &fonts, &images);
+        match laid {
+            Ok(()) => below.scene(&hud.scene, canvas.min, scale, canvas.intersect(view)),
+            Err(e) => {
+                let text = format!("The game cannot draw this document: {e:#}");
+                let at = view.min + Vec2::new(8.0, CHROME + 8.0);
+                below.text(at, Align2::LEFT_TOP, &text, 12.0, WARNING);
+            }
+        }
+        self.show_sketch(ui, "ui_canvas", &hud.document, below);
+        if hud.pulses() {
+            ui.ctx().request_repaint();
+        }
+        let on_screen = |[x, y, w, h]: [f32; 4]| {
+            let corner = canvas.min + Vec2::new(x, y) * scale;
+            Rect::from_min_size(corner, Vec2::new(w, h) * scale)
+        };
+        let authored = |(id, rect)| Some((*preview.widgets.get(id)?, on_screen(rect)));
+        let rects: Vec<_> = hud.widgets().filter_map(authored).collect();
         if plates > 0.0 {
             // The game draws these over the 3D view at each entity; here they are listed in a
-            // row under the canvas view, painted by the same function.
+            // row under the canvas view, by the same function: fully opaque.
             let strip = Rect::from_min_size(
                 Pos2::new(view.min.x, view.max.y),
                 Vec2::new(view.width().max(panel.min.x - view.min.x - 8.0), plates),
             );
-            let painter = ui.painter_at(strip);
-            caption_at(&painter, strip.min + Vec2::new(2.0, 6.0), "ui.nameplate");
-            let mut x = strip.min.x + 92.0;
-            // Same look and label as in the game (theme class / style, locale), fully opaque.
-            let fonts_ready = crate::bound_ui::ensure_fonts(ui.ctx(), g);
-            for (_, plate) in &preview.nameplates {
-                let look =
-                    crate::nameplate::look(ui.ctx(), Some(g), &mut st.canvas, fonts_ready, plate);
-                let text = crate::nameplate::label(Some(g), plate);
-                let width = crate::nameplate::measure(&painter, &text, &look).x;
-                let at = Pos2::new(x + width / 2.0, strip.center().y);
-                let r = crate::nameplate::paint(&painter, at, &text, &look, 1.0);
-                self.rects.insert(format!("ui_nameplate:{text}"), r);
-                x += width + 8.0;
+            let row = hud.row.sketch(ui.ctx(), strip);
+            caption_at(&row, strip.min + Vec2::new(2.0, 11.0), "ui.nameplate");
+            let all = preview.nameplates.iter();
+            let placed = hud.tag_row(g, all, strip.size().into(), 92.0, &fonts, &images);
+            for (text, [x, y, w, h]) in placed {
+                let rect = Rect::from_min_size(strip.min + Vec2::new(x, y), Vec2::new(w, h));
+                self.rects.insert(format!("ui_nameplate:{text}"), rect);
             }
+            row.scene(&hud.tag_scene, strip.min, 1.0, strip);
+            self.show_sketch(ui, "ui_nameplates", &hud.row, row);
         }
         // Selection and drag between regions (one revision on release). Read from the raw
-        // pointer: the canvas areas pass clicks through, and widgets inside them must not
-        // take the press (text selection, buttons).
+        // pointer: the canvas passes it through.
         for (index, rect) in &rects {
             self.rects
                 .insert(format!("ui_canvas:{}", doc.widgets[*index].id()), *rect);
@@ -847,18 +845,14 @@ impl Editor {
             .and_then(|d| d.theme.as_ref())
             .map_or(1.0, |t| t.scale_factor([size.x, size.y]));
         let per_ref = canvas.width() / size.x * ui_scale;
-        let panel_rects: Vec<(usize, Rect)> = st
-            .canvas
-            .layout
-            .panels
-            .iter()
-            .copied()
-            .filter(|(i, _)| {
-                doc.panels.get(*i).is_some_and(|p| {
-                    compiled_doc.is_some_and(|c| c.panels.get(*i).is_some_and(|q| q.id == p.id))
-                        && !doc.panels.iter().any(|o| o.children.contains(&p.id))
-                })
-            })
+        let root = |id: &str| {
+            let i = doc.panels.iter().position(|p| p.id == id)?;
+            let mut children = doc.panels.iter().flat_map(|p| &p.children);
+            (!children.any(|child| child == id)).then_some(i)
+        };
+        let panel_rects: Vec<(usize, Rect)> = hud
+            .panels()
+            .filter_map(|(id, rect)| Some((root(id)?, on_screen(rect))))
             .collect();
         for (i, r) in &panel_rects {
             self.rects
@@ -971,12 +965,7 @@ impl Editor {
                     Some(_) => Rect::from_min_max(r.min, r.max + Vec2::new(grow, 0.0)),
                     None => r.translate(moved),
                 };
-                overlay.rect_stroke(
-                    ghost,
-                    4.0,
-                    Stroke::new(2.0_f32, ACCENT),
-                    egui::StrokeKind::Outside,
-                );
+                outline(&overlay, ghost, 4.0, 2.0);
                 caption_at(
                     &overlay,
                     ghost.left_top() + Vec2::new(0.0, -18.0),
@@ -1011,14 +1000,9 @@ impl Editor {
             .iter()
             .find(|(i, _)| st.selected_panel.as_deref() == Some(doc.panels[*i].id.as_str()))
         {
-            overlay.rect_stroke(
-                r.expand(3.0),
-                4.0,
-                Stroke::new(1.0_f32, ACCENT),
-                egui::StrokeKind::Outside,
-            );
+            outline(&overlay, r.expand(3.0), 4.0, 1.0);
             let (h, _) = resize_handle(*r, doc.panels[*i].anchor);
-            overlay.rect_filled(h, 3.0, ACCENT);
+            overlay.rect(h, 3.0, ACCENT, None);
         }
         let panel_held = st.panel_drag.is_some() || panel_press.is_some();
         let hit = |p: Pos2| {
@@ -1080,21 +1064,14 @@ impl Editor {
             let id = doc.widgets[*index].id();
             let selected = st.selected.as_deref() == Some(id);
             if selected || hovered.as_deref() == Some(id) {
-                overlay.rect_stroke(
-                    rect.expand(2.0),
-                    3.0,
-                    Stroke::new(if selected { 2.0_f32 } else { 1.0 }, ACCENT),
-                    egui::StrokeKind::Outside,
-                );
+                let width = if selected { 2.0 } else { 1.0 };
+                outline(&overlay, rect.expand(2.0), 3.0, width);
             }
         }
         if let (Some(dragged), Some((p, to))) = (&st.drag, pos.and_then(|p| Some((p, drop_at(p)?))))
         {
-            overlay.rect_filled(
-                cell_rect(canvas, to).shrink(2.0),
-                4.0,
-                ACCENT.gamma_multiply(0.18),
-            );
+            let cell = cell_rect(canvas, to).shrink(2.0);
+            overlay.rect(cell, 4.0, ACCENT.gamma_multiply(0.18), None);
             caption_at(
                 &overlay,
                 p + Vec2::new(12.0, 12.0),
@@ -1114,18 +1091,21 @@ impl Editor {
         if let Some((id, to)) = place {
             actions.extend(self.ui_place(&id, Some(to)));
         }
+        self.show_sketch(ui, "ui_canvas_marks", &hud.over, overlay);
+        st.hud = Some(hud);
         let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel));
         self.ui_side(&mut panel_ui, st, (doc, g), actions);
         ui.advance_cursor_after_rect(area);
     }
 }
 
-fn caption_at(painter: &egui::Painter, at: Pos2, text: &str) {
-    painter.text(
-        at,
-        egui::Align2::LEFT_TOP,
-        text,
-        egui::FontId::proportional(12.0),
-        Color32::from_rgb(220, 230, 235),
-    );
+/// A line round `rect`, outside it.
+fn outline(on: &Sketch, rect: Rect, radius: f32, width: f32) {
+    let edge = Stroke::new(width, ACCENT);
+    on.rect(rect.expand(width), radius, Color32::TRANSPARENT, Some(edge));
+}
+
+fn caption_at(on: &Sketch, at: Pos2, text: &str) {
+    let ink = Color32::from_rgb(220, 230, 235);
+    on.text(at, Align2::LEFT_TOP, text, 12.0, ink);
 }

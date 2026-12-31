@@ -124,7 +124,13 @@ impl Images {
         let mut uploads = self.uploads();
         uploads.last += 1;
         let handle = ResourceHandle::new(ICONS + uploads.last, 1);
-        uploads.added.push((handle, size, rgba));
+        drop(uploads);
+        self.add_as(handle, size, rgba)
+    }
+
+    /// The same under a number of the caller's own.
+    pub(crate) fn add_as(&self, handle: ResourceHandle, size: [u32; 2], rgba: Vec<u8>) -> Image {
+        self.uploads().added.push((handle, size, rgba));
         Image {
             handle,
             images: self.clone(),

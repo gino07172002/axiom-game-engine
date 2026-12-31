@@ -7,7 +7,6 @@ use crate::{
     marks::{Painter, TextStyle},
     plugin_hud::{Hud, HudView},
     presentation::RenderView,
-    ui::UiState,
     world::*,
 };
 use anyhow::{ensure, Result};
@@ -127,42 +126,71 @@ impl Hud for NameplateSystem {
     fn paint(&self, state: &RuntimeState, _view: &HudView, painter: &mut Painter) {
         let g = state.gameplay.as_ref();
         let [w, h] = painter.size();
-        self.each(state, [0.0, 0.0, w, h], |plate, [x, y], opacity| {
-            let fade = |[r, g, b, a]: [u8; 4]| [r, g, b, (f32::from(a) * opacity).round() as u8];
-            let [r, gr, b] = plate.color.map(|c| (c * 255.0) as u8);
-            let (class, style) = themed(g, plate);
-            let text = TextStyle {
-                size: class.and_then(|c| c.size).unwrap_or(14.0),
-                color: fade(class.and_then(|c| c.color).unwrap_or([r, gr, b, 255])),
-                font: class.and_then(|c| c.font.as_deref()),
-                shadow: class.and_then(|c| c.shadow).map(fade),
-                ..Default::default()
-            };
-            // Without a style: a dark rounded box.
-            let (fill, corner, pad) = match style {
-                Some(s) => (
-                    s.fill,
-                    s.corner.unwrap_or(0.0),
-                    s.padding.map_or([5.0, 2.0], |p| [p, p]),
-                ),
-                None => (Some([0, 0, 0, 140]), 4.0, [5.0, 2.0]),
-            };
-            let label = label(g, plate);
-            let [w, h] = painter.text_size(&label, &text);
-            let (w, h) = (w + pad[0] * 2.0, h + pad[1] * 2.0);
-            let back = [x - w * 0.5, y - h * 0.5, w, h];
-            if let Some(fill) = fill {
-                painter.rect(back, corner, fade(fill));
-            }
-            let frames = g.and_then(|g| Some(&g.compiled.ui.as_ref()?.theme.as_ref()?.frames));
-            let frame = style.and_then(|s| frames?.get(s.frame.as_ref()?));
-            if let Some(frame) = frame {
-                painter.frame(back, frame, opacity);
-            }
-            painter.text([x, y], [0.5, 0.5], &label, &text);
+        self.each(state, [0.0, 0.0, w, h], |plate, at, opacity| {
+            draw(painter, g, plate, at, opacity);
         });
     }
 }
+
+/// The text of a plate and its room beside and above it. Without a class or style: 14 px on a
+/// dark rounded box.
+fn look<'a>(
+    g: Option<&'a crate::gameplay::Gameplay>,
+    plate: &Nameplate,
+) -> (TextStyle<'a>, Option<&'a PanelStyle>, [f32; 2]) {
+    let [r, gr, b] = plate.color.map(|c| (c * 255.0) as u8);
+    let (class, style) = themed(g, plate);
+    let text = TextStyle {
+        size: class.and_then(|c| c.size).unwrap_or(14.0),
+        color: class.and_then(|c| c.color).unwrap_or([r, gr, b, 255]),
+        font: class.and_then(|c| c.font.as_deref()),
+        shadow: class.and_then(|c| c.shadow),
+        ..Default::default()
+    };
+    let pad = style.map_or([5.0, 2.0], |s| s.padding.map_or([5.0, 2.0], |p| [p, p]));
+    (text, style, pad)
+}
+
+/// The size of a plate.
+pub(crate) fn size(
+    painter: &Painter,
+    g: Option<&crate::gameplay::Gameplay>,
+    plate: &Nameplate,
+) -> [f32; 2] {
+    let (text, _, pad) = look(g, plate);
+    let [w, h] = painter.text_size(&label(g, plate), &text);
+    [w + pad[0] * 2.0, h + pad[1] * 2.0]
+}
+
+/// One name tag with its middle at `at` and `opacity` 0..1. Returns its rectangle.
+pub(crate) fn draw(
+    painter: &mut Painter,
+    g: Option<&crate::gameplay::Gameplay>,
+    plate: &Nameplate,
+    [x, y]: [f32; 2],
+    opacity: f32,
+) -> [f32; 4] {
+    let fade = |[r, g, b, a]: [u8; 4]| [r, g, b, (f32::from(a) * opacity).round() as u8];
+    let (mut text, style, _) = look(g, plate);
+    text.color = fade(text.color);
+    text.shadow = text.shadow.map(fade);
+    let [w, h] = size(painter, g, plate);
+    let back = [x - w * 0.5, y - h * 0.5, w, h];
+    let (fill, corner) = match style {
+        Some(s) => (s.fill, s.corner.unwrap_or(0.0)),
+        None => (Some([0, 0, 0, 140]), 4.0),
+    };
+    if let Some(fill) = fill {
+        painter.rect(back, corner, fade(fill));
+    }
+    let frames = g.and_then(|g| Some(&g.compiled.ui.as_ref()?.theme.as_ref()?.frames));
+    if let Some(frame) = style.and_then(|s| frames?.get(s.frame.as_ref()?)) {
+        painter.frame(back, frame, opacity);
+    }
+    painter.text([x, y], [0.5, 0.5], &label(g, plate), &text);
+    back
+}
+
 /// The first active camera, reconstructed from its live transform (for screen-space overlays:
 /// nameplates here, and plugins that draw their own HUD over world positions).
 pub fn active_view(state: &RuntimeState) -> Option<RenderView> {
@@ -239,125 +267,6 @@ fn themed<'a>(
         class.and_then(|c| theme.text.get(c)),
         style.and_then(|s| theme.panel.get(s)),
     )
-}
-
-/// How one plate is drawn. Without a class or style: the original 14 px label on a dark
-/// rounded box.
-pub struct Look {
-    size: f32,
-    family: egui::FontFamily,
-    color: egui::Color32,
-    shadow: Option<egui::Color32>,
-    fill: Option<egui::Color32>,
-    corner: f32,
-    pad: egui::Vec2,
-    frame: Option<(
-        egui::TextureId,
-        [usize; 2],
-        [u16; 4],
-        axiom_core::ui_theme::FrameCenter,
-    )>,
-}
-
-/// The look of `plate`: its class / style, else `theme.nameplate`'s, else the default.
-pub fn look(
-    ctx: &egui::Context,
-    g: Option<&crate::gameplay::Gameplay>,
-    state: &mut UiState,
-    fonts_ready: bool,
-    plate: &Nameplate,
-) -> Look {
-    let rgba = |[r, g, b, a]: [u8; 4]| egui::Color32::from_rgba_unmultiplied(r, g, b, a);
-    let [r, gr, b] = plate.color.map(|c| (c * 255.0) as u8);
-    let mut look = Look {
-        size: 14.0,
-        family: egui::FontFamily::Proportional,
-        color: egui::Color32::from_rgb(r, gr, b),
-        shadow: None,
-        fill: Some(egui::Color32::from_black_alpha(140)),
-        corner: 4.0,
-        pad: egui::vec2(5.0, 2.0),
-        frame: None,
-    };
-    let Some(g) = g else {
-        return look;
-    };
-    let (class, style) = themed(Some(g), plate);
-    if let Some(class) = class {
-        look.size = class.size.unwrap_or(look.size);
-        look.family = crate::bound_ui::font_family(g, fonts_ready, &class.font);
-        if let Some(c) = class.color {
-            look.color = rgba(c);
-        }
-        look.shadow = class.shadow.map(rgba);
-    }
-    if let Some(style) = style {
-        look.fill = style.fill.map(rgba);
-        look.corner = style.corner.unwrap_or(0.0);
-        if let Some(p) = style.padding {
-            look.pad = egui::vec2(p, p);
-        }
-        look.frame = style
-            .frame
-            .as_ref()
-            .and_then(|f| crate::bound_ui::frame_texture(ctx, g, state, f))
-            .map(|(f, tex, size)| (tex, size, f.slice, f.center));
-    }
-    look
-}
-
-/// The size of a plate (label plus padding) without painting it.
-pub fn measure(painter: &egui::Painter, text: &str, look: &Look) -> egui::Vec2 {
-    painter
-        .layout_no_wrap(
-            text.to_owned(),
-            egui::FontId::new(look.size, look.family.clone()),
-            egui::Color32::PLACEHOLDER,
-        )
-        .size()
-        + look.pad * 2.0
-}
-
-/// One name tag centered at `at` with `opacity` 0..1 (the game overlay and the editor's UI
-/// canvas preview). Returns its rectangle.
-pub fn paint(
-    painter: &egui::Painter,
-    at: egui::Pos2,
-    text: &str,
-    look: &Look,
-    opacity: f32,
-) -> egui::Rect {
-    let fade = |c: egui::Color32| {
-        if opacity >= 1.0 {
-            c
-        } else {
-            c.gamma_multiply(opacity)
-        }
-    };
-    let galley = painter.layout_no_wrap(
-        text.to_owned(),
-        egui::FontId::new(look.size, look.family.clone()),
-        egui::Color32::PLACEHOLDER,
-    );
-    let rect = egui::Rect::from_center_size(at, galley.size() + look.pad * 2.0);
-    if let Some(fill) = look.fill {
-        painter.rect_filled(rect, look.corner, fade(fill));
-    }
-    if let Some((tex, size, slice, center)) = look.frame {
-        let mut mesh = crate::bound_ui::nine_slice(rect, tex, size, slice, center);
-        if opacity < 1.0 {
-            for v in &mut mesh.vertices {
-                v.color = fade(v.color);
-            }
-        }
-        painter.add(egui::Shape::mesh(mesh));
-    }
-    let at = rect.min + look.pad;
-    if let Some(shadow) = look.shadow {
-        painter.galley(at + egui::vec2(2.0, 2.0), galley.clone(), fade(shadow));
-    }
-    painter.galley(at, galley, fade(look.color));
-    rect
 }
 
 pub fn register(r: &mut RuntimeRegistry) {

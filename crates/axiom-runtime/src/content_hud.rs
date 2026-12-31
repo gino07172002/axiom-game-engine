@@ -153,7 +153,7 @@ fn check_reserved(g: &Gameplay) -> Result<()> {
 }
 
 /// Whether `list` draws the image `handle`.
-fn draws_image(commands: &[DisplayCmd], handle: ResourceHandle) -> bool {
+pub(crate) fn draws_image(commands: &[DisplayCmd], handle: ResourceHandle) -> bool {
     commands.iter().any(|c| match c {
         DisplayCmd::Group { children, .. }
         | DisplayCmd::Clip { children, .. }
@@ -512,11 +512,15 @@ pub struct ContentHud {
     /// How far the bottom panel is scrolled, in logical pixels.
     scroll: f32,
     list: Option<DisplayList>,
+    /// Counts the lists made.
+    pub(crate) lowered: u64,
     observation: Option<adapter::LayoutObservation>,
     fonts: Arc<FontSystem>,
     /// Content fonts in `fonts` by their document ID, with the engine's name for the file's
     /// bytes.
     loaded_fonts: BTreeMap<String, egui::FontFamily>,
+    /// Another HUD draws with `fonts` too, with the same files: none is taken away here.
+    shares_fonts: bool,
     /// The document's images by ID with their handles, and the last handle given out. An image
     /// with the same file and bytes keeps its handle (and its upload) across conversions; a
     /// handle never names another image.
@@ -554,6 +558,20 @@ pub struct ContentHud {
 
 impl ContentHud {
     pub fn new() -> Self {
+        Self::with_fonts(Arc::new(FontSystem::with_system_defaults()))
+    }
+
+    /// A HUD that something else draws, with `fonts` that it shares with the game's HUD. Its
+    /// pictures are numbered from `pictures` on.
+    pub(crate) fn for_canvas(fonts: Arc<FontSystem>, pictures: u32) -> Self {
+        Self {
+            shares_fonts: true,
+            last_image: pictures,
+            ..Self::with_fonts(fonts)
+        }
+    }
+
+    fn with_fonts(fonts: Arc<FontSystem>) -> Self {
         Self {
             world: 0,
             generation: 0,
@@ -563,9 +581,11 @@ impl ContentHud {
             scale: 1.0,
             scroll: 0.0,
             list: None,
+            lowered: 0,
             observation: None,
-            fonts: Arc::new(FontSystem::with_system_defaults()),
+            fonts,
             loaded_fonts: BTreeMap::new(),
+            shares_fonts: false,
             textures: BTreeMap::new(),
             images: Vec::new(),
             last_image: 0,
@@ -780,6 +800,7 @@ impl ContentHud {
             .as_ref()
             .map_or(0.0, |s| s.scroll_y);
         self.list = Some(list);
+        self.lowered += 1;
         self.observation = Some(observation);
         self.build_targets(g, shown.live);
         Ok(())
@@ -1249,10 +1270,10 @@ impl ContentHud {
                 }
             }
         }
-        let fonts = &self.fonts;
+        let (fonts, shared) = (&self.fonts, self.shares_fonts);
         self.loaded_fonts.retain(|id, _| {
             let keep = g.fonts.contains_key(id);
-            if !keep {
+            if !keep && !shared {
                 fonts.remove_font_family(id);
             }
             keep
@@ -1288,6 +1309,26 @@ impl ContentHud {
             self.images.push((handle, image.clone()));
         }
         adapter_document(&doc)
+    }
+
+    /// Something on it changes with time alone.
+    pub(crate) fn pulses(&self) -> bool {
+        self.shown.time != 0.0
+    }
+
+    /// Reads the fonts and images of the content again.
+    pub(crate) fn reload(&mut self) {
+        self.source = None;
+    }
+
+    /// What the last lowering draws.
+    pub(crate) fn commands(&self) -> &[DisplayCmd] {
+        self.list.as_ref().map_or(&[], |list| &list.commands)
+    }
+
+    /// The document's images with their handles.
+    pub(crate) fn pictures(&self) -> &[(ResourceHandle, Arc<PreparedImage>)] {
+        &self.images
     }
 
     /// The layout of the last lowering, in logical window coordinates.
@@ -1982,6 +2023,27 @@ mod tests {
             doc["regions"] = serde_json::json!({ text.as_str(): "center" });
         };
         assert!(!runs(&region), "regions are drawn over panels");
+    }
+
+    /// The editor's canvas draws with the fonts of the game's HUD: it takes none away.
+    #[test]
+    fn a_canvas_leaves_the_shared_fonts() {
+        let mut r = pack("axiom-town");
+        crate::bound_ui::prepare_assets(r.state.gameplay.as_mut()).unwrap();
+        let game = hud(&r, true);
+        let count = game.fonts.font_count();
+        let mut canvas = ContentHud::for_canvas(game.fonts.clone(), 0);
+        for fonts in [true, false] {
+            let g = r.state.gameplay.as_mut().unwrap();
+            if !fonts {
+                g.fonts.clear();
+            }
+            canvas
+                .prepare(Some(g), 1280, 720, 1.0, input(true))
+                .unwrap();
+            assert_eq!(canvas.loaded_fonts.is_empty(), !fonts);
+            assert_eq!(game.fonts.font_count(), count);
+        }
     }
 
     /// A changed font file replaces the font of its family instead of joining or missing it.

@@ -292,6 +292,51 @@ fn in_the_game_tab_the_bars_are_under_the_editors_windows() {
     assert!(!app.over_play_bars());
 }
 
+/// Zones, routes and states are drawn where the game's camera has them, also in the Game tab,
+/// except while that shows one of the editor's own cameras.
+#[test]
+fn the_behavior_overlay_is_drawn_under_the_bars() {
+    let mut app = app("axiom-town", true);
+    command(&mut app, "play.maximize", None).unwrap();
+    command(&mut app, "play.start", None).unwrap();
+    for _ in 0..60 {
+        app.runtime.step(&ActionMap::default());
+    }
+    app.editor.as_mut().unwrap().overlay = true;
+    let marks = |app: &mut App| {
+        lay_out(app);
+        app.play_bars.as_ref().unwrap().huds.marks.lines()
+    };
+    let full = marks(&mut app);
+    let seen = app.behavior_overlay([0.0, 0.0, 1280.0, 720.0]);
+    let expected = seen.zones.len() + seen.routes.len() + seen.focus.len();
+    assert!(expected > 0 && !seen.labels.is_empty());
+    assert_eq!(full.len(), expected);
+    assert_eq!(full[0], seen.zones[0].0);
+    // The camera picked for the tab is not the one that fills the window.
+    app.editor.as_mut().unwrap().game.camera = Some("any".into());
+    assert_eq!(marks(&mut app).len(), expected);
+    app.editor.as_mut().unwrap().game.camera = None;
+    app.editor.as_mut().unwrap().overlay = false;
+    assert!(marks(&mut app).is_empty());
+
+    command(&mut app, "play.stop", None).unwrap();
+    command(&mut app, "play.maximize", None).unwrap();
+    command(&mut app, "play.start", None).unwrap();
+    app.runtime.step(&ActionMap::default());
+    let editor = app.editor.as_mut().unwrap();
+    (editor.overlay, editor.game.visible) = (true, true);
+    editor.game.rect =
+        egui::Rect::from_min_size(egui::pos2(200.0, 100.0), egui::vec2(640.0, 360.0));
+    assert!(app.play_in_tab());
+    // In the layout of the whole window, which is drawn at half the size.
+    let tab = marks(&mut app);
+    let seen = app.behavior_overlay([0.0, 0.0, 1280.0, 720.0]);
+    assert_eq!(tab[0], seen.zones[0].0);
+    app.editor.as_mut().unwrap().game.camera = Some("any".into());
+    assert!(marks(&mut app).is_empty());
+}
+
 /// egui's console stays clear of the bars, which are drawn over it.
 #[test]
 fn the_console_opens_below_the_bars() {
@@ -369,6 +414,14 @@ fn the_bars_are_drawn() {
     command(&mut editor, "play.maximize", None).unwrap();
     command(&mut editor, "play.start", None).unwrap();
     picture(&mut editor, "play_editor");
+    let mut lab = app("axiom-town", true);
+    command(&mut lab, "play.maximize", None).unwrap();
+    command(&mut lab, "play.start", None).unwrap();
+    for _ in 0..60 {
+        lab.runtime.step(&ActionMap::default());
+    }
+    lab.editor.as_mut().unwrap().overlay = true;
+    picture(&mut lab, "play_overlay");
 }
 
 /// `cargo test --release -p axiom-runtime --lib measure_the_bars -- --ignored --nocapture`

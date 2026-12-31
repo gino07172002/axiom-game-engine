@@ -333,8 +333,8 @@ pub(crate) enum Overlay<'a> {
     Bars(&'a mut crate::editor::bars::Bars, f64),
 }
 
-/// Draws the host's bars and the HUDs of plugins and content over `target`. One that cannot be drawn does not end the
-/// game: it keeps the error, and the host goes back to the egui HUD. Returns whether one failed.
+/// Draws the host's bars and the HUDs of plugins and content over `target`. One that cannot be
+/// drawn does not end the game: it keeps the error, and the host goes back to the egui HUD. Returns whether one failed.
 fn draw_huds(
     (device, queue, target): (&wgpu::Device, &wgpu::Queue, &wgpu::Texture),
     bars: Option<(&mut crate::plugin_hud::PluginHuds, f32, f64)>,
