@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2027-01-01 — Claude (Opus 5.6) — The dock on Axiom UI, `egui_dock` removed (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `333d88f..ba8944a`.
+
+**Done:** where the tabs are is a tree of our own (`editor/layout.rs`; the saved form is unchanged), drawn and used through `editor/dock_area.rs`: one panel for the main surface, one for each floating window, one for the mark of a drop. Axiom UI's `Dock` was not used: what it lacks is G-140. What behaves differently is in PLAN.md (drag rules, no minimize, no keyboard for tabs and gaps; `observe` lists `tabs` from left to right).
+
+**Fixed on the way, before it was pushed:** (1) a window brought back by a command stayed below the others: egui's `move_to_top` keeps the order of layers that are raised together, so they are raised one at a time until the order is right. (2) A new window could lie partly outside. (3) A panel whose tab has no room was not told so and kept the keyboard.
+
+**Checked:** full gate (debug) 2081 passed / 0 failed / 12 ignored, fmt, clippy, B1–B3, external plugin fixture; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20270101-000835-377`); 21 of 21 mutants caught, 5 of them only after a test was added; the picture of the dock with a window over the 3D view looked at. Not measured: the memory of the window-sized texture. Not tried by hand in the window.
+
+**Next:** the frames of the dialogs and of the live machine window, then what is drawn over the 3D view, then the layers of the floating windows, then egui goes (M10).
+
 ## 2026-12-31 — Claude (Opus 5.6) — The overview of graphs, Frame and Fullscreen, the notes of the UI Editor on Axiom UI (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `a7eb397..2381c54`.
