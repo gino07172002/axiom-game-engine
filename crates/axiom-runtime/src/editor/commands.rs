@@ -1599,7 +1599,7 @@ impl Editor {
         match id {
             // World keeps the old window toggle; the other window.* commands open / focus.
             "window.world" => {
-                let state = self.layout.dock.as_mut().ok_or_else(layout::busy)?;
+                let state = &mut self.layout.dock;
                 if !layout::close(state, Dock::World) {
                     layout::show(state, Dock::World);
                 }
@@ -1748,7 +1748,7 @@ impl Editor {
     /// the bridge reports them; from the menu they show in the status line.
     fn layout_command(&mut self, id: &str, arg: Option<&str>) -> anyhow::Result<()> {
         let arg = arg.map(str::trim);
-        let state = self.layout.dock.as_mut().ok_or_else(layout::busy)?;
+        let state = &mut self.layout.dock;
         match (id, arg) {
             ("window.close", None) => {
                 let tab = layout::focused(state)
@@ -1847,8 +1847,7 @@ impl Editor {
             // The tab is open (in the dock or a floating window).
             id => {
                 let tab = id.strip_prefix("window.").and_then(Dock::from_name)?;
-                let dock = self.layout.dock.as_ref();
-                dock.is_some_and(|s| layout::is_open(s, tab))
+                layout::is_open(&self.layout.dock, tab)
             }
         })
     }
@@ -1884,7 +1883,7 @@ impl Editor {
     pub(crate) fn save_prefs(&mut self) {
         if let Some(spec) = self.layout.sync() {
             self.prefs.layout = spec;
-            if let Some(tab) = self.layout.dock.as_ref().and_then(layout::active_bottom) {
+            if let Some(tab) = layout::active_bottom(&self.layout.dock) {
                 self.prefs.dock = tab.name().into();
             }
         }

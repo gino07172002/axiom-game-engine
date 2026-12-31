@@ -6,6 +6,7 @@ mod chrome;
 mod commands;
 pub(crate) mod debug;
 mod dialogs;
+mod dock_area;
 mod dock_lists;
 mod form;
 mod form_absent;
@@ -24,7 +25,6 @@ pub use thumbs::validate_thumbnails_gpu;
 mod layout;
 mod options;
 pub(crate) mod panel;
-mod panels;
 mod parts;
 pub(crate) mod record;
 mod resource;
@@ -592,12 +592,6 @@ pub(crate) struct Editor {
     redo: Vec<i64>,
     frame_selection: bool,
     scroll_selection: bool,
-    /// Icon atlas uploaded to the editor context (None until the first frame or if the
-    /// embedded atlas failed to decode, which is reported once).
-    icon_atlas: Option<icons::Atlas>,
-    icons_tried: bool,
-    /// Copy handle of the atlas for drawing.
-    icons: icons::Icons,
     /// The editor egui style (theme), built once.
     theme: Option<std::sync::Arc<egui::Style>>,
     /// Last frame's renderer counters and the GPU allocator total (host-supplied).
@@ -820,9 +814,6 @@ impl Editor {
             redo: Vec::new(),
             frame_selection: false,
             scroll_selection: false,
-            icon_atlas: None,
-            icons_tried: false,
-            icons: Default::default(),
             theme: None,
             frame_stats: Default::default(),
             gpu_alloc: None,
@@ -2875,22 +2866,15 @@ impl Editor {
         self.show_dock(Dock::History);
     }
 
-    /// Opens `tab` if it is closed and makes it the active, focused tab. While the dock is
-    /// being drawn (its state is borrowed) the request waits until the end of the frame.
+    /// Opens `tab` if it is closed and makes it the active, focused tab.
     fn show_dock(&mut self, tab: Dock) {
-        match &mut self.layout.dock {
-            Some(state) => layout::show(state, tab),
-            None => self.layout.pending.push(tab),
-        }
+        layout::show(&mut self.layout.dock, tab);
     }
 
-    /// Whether `tab` is the active tab of its leaf (shown unless its leaf is collapsed).
+    /// Whether `tab` is the active tab of its leaf.
     #[cfg(test)]
     fn dock_shows(&self, tab: Dock) -> bool {
-        self.layout
-            .dock
-            .as_ref()
-            .is_some_and(|state| layout::is_active(state, tab))
+        layout::is_active(&self.layout.dock, tab)
     }
 
     /// The error last shown, as an error for the caller: the structured diagnostic of a

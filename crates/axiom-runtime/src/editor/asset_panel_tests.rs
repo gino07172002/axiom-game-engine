@@ -610,7 +610,7 @@ fn an_entry_picked_as_the_panel_is_hidden_is_not_kept_for_later() {
         if hidden {
             let spec =
                 serde_json::json!({"v":1,"main":{"tabs":["console"],"active":0},"windows":[]});
-            h.editor.layout.dock = Some(super::layout::from_spec(&spec).unwrap().0);
+            h.editor.layout.dock = super::layout::from_spec(&spec).unwrap().0;
         }
         h.frame();
         h.editor.layout.dock = dock;

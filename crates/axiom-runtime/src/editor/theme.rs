@@ -1,8 +1,7 @@
 //! Editor look: one palette, the egui style built from it, and the shared chrome helpers
 //! (panel headers, cards, icon buttons, chips). Panels take their colours from here instead of
 //! defining their own.
-use super::icons::{Icon, Icons};
-use egui::{Color32, CornerRadius, Margin, Response, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, CornerRadius, Margin, Response, Stroke, Ui, Vec2};
 use std::sync::Arc;
 
 /// Window background behind the panels (menu row, gaps between docked panels).
@@ -108,49 +107,6 @@ pub(crate) fn style(base: &egui::Style) -> Arc<egui::Style> {
     Arc::new(style)
 }
 
-/// A square icon button (`selected` = toggled on). The tooltip names the action.
-pub(crate) fn icon_button_sized(
-    ui: &mut Ui,
-    icons: Icons,
-    icon: Icon,
-    tooltip: &str,
-    selected: bool,
-    size: f32,
-) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let enabled = ui.is_enabled();
-        let hovered = enabled && response.hovered();
-        let fill = if selected {
-            ACCENT_SOFT
-        } else if hovered {
-            CONTROL_HOVER
-        } else {
-            Color32::TRANSPARENT
-        };
-        if fill != Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, RADIUS, fill);
-        }
-        let tint = if !enabled {
-            MUTED.gamma_multiply(0.5)
-        } else if selected {
-            ACCENT
-        } else if hovered {
-            Color32::WHITE
-        } else {
-            TEXT
-        };
-        let glyph = (size * 0.66).round();
-        icons.paint(
-            ui.painter(),
-            egui::Rect::from_center_size(rect.center(), Vec2::splat(glyph)),
-            icon,
-            tint,
-        );
-    }
-    response.on_hover_text(tooltip)
-}
-
 /// A drop-down attached to `button`: a click toggles it, a click outside closes it. Unlike
 /// `menu_button` it also opens in headless egui tests (same popup memory as a ComboBox).
 pub(crate) fn dropdown<R>(
@@ -172,15 +128,6 @@ pub(crate) fn dropdown<R>(
             add_contents(ui)
         },
     )
-}
-
-/// Closes the drop-down `id` (after an item in it was picked).
-pub(crate) fn close_dropdown(ui: &Ui, id: egui::Id) {
-    ui.memory_mut(|m| {
-        if m.is_popup_open(id) {
-            m.close_popup();
-        }
-    });
 }
 
 /// Paints `color` over the four corners of `rect` outside a rounded rectangle of `radius`

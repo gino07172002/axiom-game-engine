@@ -26,7 +26,7 @@ cargo build -p axiom
 | Changes / AI | 檢視預覽、提交與外部修訂的局部差異,複製查詢或最近的交易 JSON。 |
 | Assets | 資產瀏覽器:左側類型樹(模型 glb、圖片、材質、shader、prefab、FSM 狀態機、音效片段、UI 文件、輸入表,各附數量)與來源資料夾,上方搜尋、Grid / List 切換、New…、Thumbnails。格子 / 列表都是虛擬清單(只排版看得到的列)。點選看詳細資料(檔案、參照數),**Open** 在 Inspector 開 prefab / 材質 / 所屬資源,**Place in Scene** 或把格子**拖到 Scene**(落在指標下的地面)建立物件(模型 = 骨架模型物件、prefab = 實例、材質 = 套用材質的方塊),拖到 Inspector 的同類參照欄位(模型 / 材質 / 狀態機 / 音效片段)直接設定。**Find Usages** 列出每個參照(點列跳過去),**Rename…** 改 ID 並在同一筆修訂修正所有參照。右鍵選單有同樣的動作與 Copy reference。 |
 
-每個區域都是可停靠的分頁(Hierarchy、Scene、Inspector、World 與 Changes / Proposals / History / Problems / Scenarios / Graphs / Assets / AI)。拖曳分頁標題可移到其他格或放在格子上方出現的上 / 下 / 左 / 右按鈕分割;拖到外面變成浮動視窗(Scene、Game 除外,它們由 renderer 直接畫在分頁位置)。分頁的 x 或中鍵關閉,Window 選單重新開啟(回到原本的位置附近)。**Window ▸ Layouts** 有內建的 Default(舊版的固定配置)與 Tall Inspector(Inspector 佔滿右側全高,適合 1080p 筆電),**Save Layout As…** 存成自己的名稱、**Reset Layout** 回到 Default。版面存在 `*.editor-prefs.json`(只影響這台機器的畫面,不進修訂);存檔內容有問題時改用 Default,狀態列會說明。Scene 分頁關閉或被同一格的其他分頁蓋住時不渲染 3D 視圖。
+每個區域都是可停靠的分頁(Hierarchy、Scene、Inspector、World 與 Changes / Proposals / History / Problems / Scenarios / Graphs / Assets / AI)。拖曳分頁標題可移到別處:放在一格的四邊會分割那一格,放在中間會併入,放在分頁列會插在兩個分頁之間;放在它自己那一格的中間會變成浮動視窗(Scene、Game、UI Editor 除外)。拖曳時會標出放下的位置,Esc 取消。浮動視窗用分頁列的空白處移動,用右邊、下邊或右下角縮放。在分頁上按右鍵,或按每格右上的「…」,可以切到其他分頁、關閉、移成視窗(Move to a Window);雙擊分割線會平分。關掉的分頁用 Window 選單重新開啟(回到原本的位置附近)。**Window ▸ Layouts** 有內建的 Default(舊版的固定配置)與 Tall Inspector(Inspector 佔滿右側全高,適合 1080p 筆電),**Save Layout As…** 存成自己的名稱、**Reset Layout** 回到 Default。版面存在 `*.editor-prefs.json`(只影響這台機器的畫面,不進修訂);存檔內容有問題時改用 Default,狀態列會說明。Scene 分頁關閉或被同一格的其他分頁蓋住時不渲染 3D 視圖。
 
 Assets 的縮圖:模型(靜止姿勢、材質顏色)與材質(以材質 tint 著色的球,**不是**材質的自訂 shader)由背景 job 在編輯器的 GPU 上離屏渲染後讀回,圖片在 CPU 解碼縮放;結果以內容雜湊存成 `<db>.thumbs/<hash>.png`(不進修訂,刪掉只會重新產生)。看得到的格子缺縮圖時自動排一個小 job(一次最多 24 個),**Thumbnails** 產生全部;進度顯示在工具列與狀態列,可 Cancel。貼圖最多同時保留 64 張(128×128,共 4 MiB),最久沒畫的先釋放,再出現時從磁碟快取載回;每幀最多上傳 4 張。沒有 GPU 時模型與材質縮圖標為失敗(橘點),不會卡住。AI:`assets [KIND]`、`usages KIND:ID`、`asset place|create|rename …`(`discover assets`),`editor_view {command:"asset.find_usages", arg:"model:hero"}`。
 
@@ -97,7 +97,7 @@ AI 可以執行同一批指令:`discover editor_commands` 列出所有 ID,再以
 - **Assets**:麵包屑(Assets › 類別或資料夾)、Grid / List、縮圖大小滑桿(48–144)、搜尋、類別篩選;格子標籤依寬度截斷,不再壓到鄰格。
 - **Graphs**:State machine 工具列多一個 Frame(`graph.frame`):平移畫布讓全部狀態可見。沒有縮放。
 - **狀態列**:狀態文字、場景(篩選中的或啟用中的)、物件數、選取數、Draw(世界 draw call + UI 網格數)、Tris(世界三角形 × instance)、VRAM(本程序在繪圖 adapter 上的專用顯示記憶體,DXGI,每 2 秒更新;見下方「外觀(工作線 E)」)、Edit / Play Mode、bridge、FPS、版本。Draw / Tris 是 renderer 錄製指令時在 CPU 上計數,不是 GPU 時間。
-- **面板外框**:每個停靠區是圓角、1 px 邊框的面板,面板之間留背景色間隙。分頁標題前有圖示;同一格只有一個分頁時顯示為面板標題,有多個時是膠囊形分頁(如 Scene / Game / Graphs)。分頁上不再有 X:每個面板右上角的「…」選單有 Close 與 Reset Layout(`window.close`、`layout.reset`;浮動視窗裡的分頁也有)。
+- **面板外框**:每個停靠區是圓角、1 px 邊框的面板,面板之間留背景色間隙。分頁標題前有圖示;同一格只有一個分頁時顯示為面板標題,有多個時是膠囊形分頁(如 Scene / Game / Graphs)。分頁上不再有 X:每個面板右上角的「…」選單有這一格的所有分頁(放不下的也在)、Close、Move to a Window 與 Reset Layout(`window.close`、`layout.reset`;浮動視窗裡的分頁也有)。
 - **預設版面(版面版本 3,M8 加入 Console)**:Hierarchy | Scene、Game、Graphs 在上,Assets、Console、Problems、History 在下 | 全高 Inspector。Changes、Proposals、Scenarios、AI / Protocol、Profiler、Event Trace 預設關閉,從 Window 選單或 `window.*` / `editor_view {dock}` 開啟(開在下方分頁區);Graphs、UI Editor 開在 Scene 旁。舊版存下的目前版面會在第一次啟動時換成新 Default,原本的排列存成具名版面 **Previous**;舊的預設排列是內建的 **Classic**。Window › Layouts › Reset Layout 隨時回到 Default。
 - **密度**:8 pt 間距格線、控制項 24 pt 高、Hierarchy 列高 26 pt、Inspector 欄位為「標籤欄 96 pt + 值」兩欄;收合的物件欄位在名稱後顯示前 36 個字元的摘要。
 - QA:`AXIOM_WINDOW_SIZE=WxH`(實體像素)可指定編輯器 / 遊戲視窗大小,用於固定大小截圖。

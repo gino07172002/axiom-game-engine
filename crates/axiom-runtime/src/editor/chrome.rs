@@ -9,7 +9,7 @@ use egui::Color32;
 const MIB: f64 = 1024.0 * 1024.0;
 
 impl Editor {
-    /// Theme and icon atlas for this context: built and uploaded once.
+    /// Theme for this context, built once.
     pub(super) fn chrome_setup(&mut self, ctx: &egui::Context) {
         let style = self
             .theme
@@ -17,16 +17,6 @@ impl Editor {
             .clone();
         if !std::sync::Arc::ptr_eq(&ctx.style(), &style) {
             ctx.set_style(style);
-        }
-        if !self.icons_tried {
-            self.icons_tried = true;
-            match super::icons::Atlas::load(ctx) {
-                Ok(atlas) => {
-                    self.icons = atlas.icons();
-                    self.icon_atlas = Some(atlas);
-                }
-                Err(e) => self.set_error(format!("Editor icons unavailable: {e:#}")),
-            }
         }
     }
 

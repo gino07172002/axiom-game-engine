@@ -67,7 +67,7 @@ impl Harness {
     /// The tab in the whole window.
     pub(super) fn alone(&mut self, tab: &str) {
         let spec = serde_json::json!({"v":1,"main":{"tabs":[tab],"active":0},"windows":[]});
-        self.editor.layout.dock = Some(super::layout::from_spec(&spec).unwrap().0);
+        self.editor.layout.dock = super::layout::from_spec(&spec).unwrap().0;
         self.frame();
         self.frame();
     }

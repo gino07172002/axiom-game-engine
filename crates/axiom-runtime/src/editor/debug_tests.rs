@@ -86,10 +86,7 @@ fn console_is_in_the_default_layout_and_logs_editor_messages_with_links() {
     let mut h = Harness::new(lab());
     h.frame();
     assert!(h.editor.dock_shows(Dock::Assets));
-    assert!(super::layout::is_open(
-        h.editor.layout.dock.as_ref().unwrap(),
-        Dock::Console
-    ));
+    assert!(super::layout::is_open(&h.editor.layout.dock, Dock::Console));
     h.editor.notice("Saved something");
     h.editor.notice("Saved something");
     h.editor.set_error("A failure");
@@ -573,7 +570,7 @@ fn a_layout_saved_under_version_2_gets_the_console_and_is_kept_as_previous() {
         "{}",
         h.editor.status
     );
-    let state = h.editor.layout.dock.as_ref().unwrap();
+    let state = &h.editor.layout.dock;
     assert!(super::layout::is_open(state, Dock::Console));
     assert!(!super::layout::is_open(state, Dock::Profiler));
     h.frame();
@@ -594,10 +591,7 @@ fn a_layout_saved_under_version_2_gets_the_console_and_is_kept_as_previous() {
         .editor
         .run_command_with("layout.load", Some("Previous 2"))
         .unwrap();
-    assert_eq!(
-        super::layout::to_spec(again.editor.layout.dock.as_ref().unwrap()),
-        v2
-    );
+    assert_eq!(super::layout::to_spec(&again.editor.layout.dock), v2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

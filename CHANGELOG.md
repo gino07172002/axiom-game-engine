@@ -107,6 +107,7 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - **新增**:`lightmap-bake` 預設去掉反彈光的雜訊(`denoise`),`--cache DIR` 只重算有改動的層。
 - **新增**:`axiom_animation::import::gltf::{buffers, generate_normals, generate_tangents}` 公開,給寫 glTF 的工具用。
 - **新增**:`lighting::GpuLocalLight::of` 與 `GpuLocalLight::sample`(點光、聚光、面光在一點的亮度,公式與內建著色器相同,不含影子);`WorldRuntime::render_frame_of_all`(不剔除的 `render_frame`)。
+- 行為:編輯器的分頁版面改用 Axiom UI 繪製(不再依賴 `egui_dock`)。存過的版面照樣可用。分頁拖到自己那一格的中間會變成浮動視窗;放不下的分頁在每格右上的「…」選單裡。
 
 ## 未發行(引擎／玩法解耦 M6)
 

@@ -487,7 +487,13 @@ pub(super) fn color(c: Color32) -> Color {
     Color::rgba(r, g, b, a)
 }
 
-fn picture(icon: Icon, size: f32, tint: Color32, at: [f32; 2], scale: f32) -> DisplayCmd {
+pub(super) fn picture(
+    icon: Icon,
+    size: f32,
+    tint: Color32,
+    at: [f32; 2],
+    scale: f32,
+) -> DisplayCmd {
     let [x, y, w, h] = texels(icon, size * scale);
     DisplayCmd::DrawImage {
         texture: ResourceHandle::new(super::panel::ICONS, 1),
@@ -500,13 +506,17 @@ fn picture(icon: Icon, size: f32, tint: Color32, at: [f32; 2], scale: f32) -> Di
 
 /// The edge of a rounded rectangle.
 fn outline(rect: Rect, radius: f32, width: f32) -> DisplayCmd {
+    edge(rect, radius, width, super::theme::ACCENT)
+}
+
+pub(super) fn edge(rect: Rect, radius: f32, width: f32, ink: Color32) -> DisplayCmd {
     let inset = width * 0.5;
     let (w, h) = (rect.w - width, rect.h - width);
     DisplayCmd::DrawGeometry {
         shape: Shape::rounded_rect(rect.x + inset, rect.y + inset, w, h, radius),
         fill: None,
         stroke: Some(StrokeStyle {
-            color: color(super::theme::ACCENT),
+            color: color(ink),
             width,
         }),
         shadow: None,
@@ -514,7 +524,7 @@ fn outline(rect: Rect, radius: f32, width: f32) -> DisplayCmd {
     }
 }
 
-fn block(rect: Rect, radius: f32, fill: Color32) -> DisplayCmd {
+pub(super) fn block(rect: Rect, radius: f32, fill: Color32) -> DisplayCmd {
     DisplayCmd::DrawGeometry {
         shape: Shape::Rect {
             x: rect.x,
@@ -543,7 +553,13 @@ pub(super) fn wide(m: &dyn TextMeasurer, text: &str, size: f32, mono: bool) -> f
 }
 
 /// The longest start of `text` that fits `width` with an ellipsis (all of it if it fits).
-fn cut(m: &dyn TextMeasurer, text: &str, size: f32, mono: bool, width: f32) -> (String, f32) {
+pub(super) fn cut(
+    m: &dyn TextMeasurer,
+    text: &str,
+    size: f32,
+    mono: bool,
+    width: f32,
+) -> (String, f32) {
     // A line that long is cut anyway, and measuring takes time by its length.
     let start = text
         .char_indices()

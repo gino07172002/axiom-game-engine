@@ -540,7 +540,7 @@ impl Editor {
                     return e.inspector_frame(ui, panel, &mut view, draft, at, &mut asked);
                 }
                 panel.about(0);
-                panel.apart = Rect::NOTHING;
+                panel.apart.clear();
                 panel.begin(ui)?;
                 panel.take();
                 panel.rows().clicks();
@@ -627,7 +627,8 @@ impl Editor {
         }
         let high = ui.available_height();
         let timeline = view.timeline.take();
-        panel.apart = timeline.map_or(Rect::NOTHING, |([place, seen], _)| place.intersect(seen));
+        panel.apart.clear();
+        (panel.apart).extend(timeline.map(|([place, seen], _)| place.intersect(seen)));
         panel.begin(ui)?;
         if other {
             let mut rows = panel.rows();
@@ -635,7 +636,7 @@ impl Editor {
             rows.slides();
         }
         let wheel = ui.input(|i| {
-            let over = i.pointer.hover_pos().filter(|at| panel.apart.contains(*at));
+            let over = i.pointer.hover_pos().filter(|at| panel.is_apart(*at));
             over.map_or(0.0, |_| i.raw_scroll_delta.y)
         });
         if wheel != 0.0 && panel.rows().wheel(wheel) {

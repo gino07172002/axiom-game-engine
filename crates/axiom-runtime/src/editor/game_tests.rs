@@ -110,13 +110,6 @@ fn key(key: Key, modifiers: Modifiers) -> Event {
     }
 }
 
-fn drawn(out: &egui::FullOutput, needle: &str) -> bool {
-    out.shapes.iter().any(|c| match &c.shape {
-        Shape::Text(t) => t.galley.text().contains(needle),
-        _ => false,
-    })
-}
-
 /// `viewport` (fractions of `screen`) as a rectangle in points.
 fn rect_of(viewport: [f32; 4], screen: Rect) -> Rect {
     Rect::from_min_size(
@@ -179,10 +172,7 @@ fn game_tab_composes_the_runtime_cameras_only_while_shown() {
     let mut h = Harness::new(two_cameras());
     h.settle();
     // Default layout: Scene and Game share a leaf, Scene in front -> only the editor view.
-    assert!(layout::is_open(
-        h.editor.layout.dock.as_ref().unwrap(),
-        Dock::Game
-    ));
+    assert!(layout::is_open(&h.editor.layout.dock, Dock::Game));
     assert!(h.editor.scene_visible && !h.editor.game.visible);
     let frame = h.render();
     assert_eq!(frame.views.len(), 1);
@@ -359,8 +349,9 @@ fn play_keeps_the_editor_routes_input_on_capture_and_esc_releases() {
     h.settle();
     // Play focuses the Game tab; the editor chrome (menus, Inspector, Hierarchy) stays.
     assert!(h.editor.game.visible);
-    let out = h.frame(vec![]).1;
-    assert!(drawn(&out, "Inspector") && drawn(&out, "Hierarchy"));
+    h.frame(vec![]);
+    let shown = |tab| h.editor.layout.view().tab(tab).is_some();
+    assert!(shown(Dock::Inspector) && shown(Dock::Hierarchy));
     // The top bar Play group: Stop is an icon button.
     let bars = super::bars::drive::Driver::new(&h.editor);
     assert!(bars.shown("stop") && bars.shown("pause") && !bars.shown("resume"));

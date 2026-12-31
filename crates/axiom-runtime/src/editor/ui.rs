@@ -5,7 +5,6 @@ use axiom_core::{merge_json, Entity, World};
 use egui::{Color32, Frame, Margin, Ui};
 use serde_json::Value;
 
-use super::theme::BACKDROP;
 pub(super) use super::theme::{ACCENT, MUTED, SURFACE};
 
 pub(super) fn component_value(world: &World, entity: &Entity, component: &str) -> Option<Value> {
@@ -134,19 +133,7 @@ impl Editor {
         } else {
             None
         };
-        // Every panel is a dock tab (Window menu / `window.*` reopen closed ones). The state is
-        // lent to the dock area for the frame; `show_dock` calls made meanwhile wait in
-        // `layout.pending`.
-        let mut dock = self
-            .layout
-            .dock
-            .take()
-            .unwrap_or_else(super::layout::default_state);
-        let style = self
-            .layout
-            .style
-            .get_or_insert_with(|| dock_style(&ctx.style()))
-            .clone();
+        // Every panel is a dock tab (Window menu / `window.*` reopen closed ones).
         // Filled again by the Game tab and the Inspector camera preview if they are drawn.
         self.game.rect = egui::Rect::NOTHING;
         self.game.hovered = false;
@@ -154,72 +141,7 @@ impl Editor {
         self.camera_preview.camera = None;
         self.live.shown = false;
         self.debug.profiler.visible = false;
-        // A floating Inspector has a window frame over the preview hole: no preview there.
-        let inspector_floating = dock
-            .find_tab(&Dock::Inspector)
-            .is_some_and(|(surface, _, _)| !surface.is_main());
-        let mut host = TabHost {
-            editor: self,
-            runtime,
-            actions: &mut actions,
-            scene: false,
-            game: false,
-            inspector_floating,
-            alone: dock
-                .main_surface()
-                .iter()
-                .filter_map(|n| match n {
-                    egui_dock::Node::Leaf { tabs, .. } if tabs.len() == 1 => Some(tabs[0]),
-                    _ => None,
-                })
-                .fold(0, |bits, tab| bits | tab_bit(tab)),
-            bars: {
-                // Each leaf's tab strip (last frame's rectangles), keyed by its active tab.
-                let mut bars = [None; 16];
-                // Every surface (floating windows too: their tabs close from this menu).
-                let leaves = dock.iter_all_nodes().filter_map(|(_, n)| match n {
-                    egui_dock::Node::Leaf {
-                        rect,
-                        viewport,
-                        tabs,
-                        active,
-                        collapsed,
-                        ..
-                    } if !*collapsed && rect.is_positive() && viewport.min.y > rect.min.y => {
-                        let bar = egui::Rect::from_min_max(
-                            rect.min,
-                            egui::pos2(rect.max.x, viewport.min.y),
-                        );
-                        tabs.get(active.0).map(|t| (*t, bar))
-                    }
-                    _ => None,
-                });
-                for (slot, leaf) in bars.iter_mut().zip(leaves) {
-                    *slot = Some(leaf);
-                }
-                bars
-            },
-            panel_command: None,
-        };
-        egui_dock::DockArea::new(&mut dock)
-            .id(egui::Id::new("editor_dock_area"))
-            .style(style)
-            .show_leaf_collapse_buttons(false)
-            // One click must not close a whole group (e.g. all eight bottom tabs).
-            .show_leaf_close_all_buttons(false)
-            // Tabs close from the panel "…" menu (window.close), not an X on every tab.
-            .show_close_buttons(false)
-            .show(ctx, &mut host);
-        let (scene, game) = (host.scene, host.game);
-        let panel_command = host.panel_command.take();
-        self.panel_icons(ctx, &dock);
-        self.layout.dock = Some(dock);
-        self.layout.apply_pending();
-        if let Some((id, arg)) = panel_command {
-            if let Err(e) = self.run_command_with(id, arg.as_deref()) {
-                self.set_error(format!("{e:#}"));
-            }
-        }
+        let [scene, game] = self.dock_area(ctx, runtime, &mut actions);
         self.scene_visible = scene;
         if !scene {
             self.scene_hidden();
@@ -268,6 +190,75 @@ impl Editor {
             self.save_prefs();
         }
         actions
+    }
+
+    /// What the tab `tab` shows. `drawn`: whether the Scene and the Game were.
+    pub(super) fn dock_tab(
+        &mut self,
+        ui: &mut Ui,
+        tab: Dock,
+        floating: bool,
+        runtime: &WorldRuntime,
+        actions: &mut Vec<Action>,
+        drawn: &mut [bool; 2],
+    ) {
+        match tab {
+            Dock::Hierarchy => {
+                self.hierarchy(ui, actions);
+            }
+            Dock::Inspector => {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+                // The docked Inspector paints its own background, leaving the camera
+                // preview hole (if any) transparent for the view drawn underneath.
+                let background =
+                    (!floating).then(|| (ui.painter().add(egui::Shape::Noop), ui.clip_rect()));
+                self.inspector(ui, runtime, actions, floating);
+                if let Some((index, body)) = background {
+                    let hole = self.camera_preview.rect.intersect(body);
+                    let shapes = if hole.is_positive() {
+                        [
+                            egui::Rect::from_min_max(body.min, egui::pos2(body.max.x, hole.min.y)),
+                            egui::Rect::from_min_max(egui::pos2(body.min.x, hole.max.y), body.max),
+                            egui::Rect::from_min_max(
+                                egui::pos2(body.min.x, hole.min.y),
+                                egui::pos2(hole.min.x, hole.max.y),
+                            ),
+                            egui::Rect::from_min_max(
+                                egui::pos2(hole.max.x, hole.min.y),
+                                egui::pos2(body.max.x, hole.max.y),
+                            ),
+                        ]
+                        .into_iter()
+                        .filter(|r| r.is_positive())
+                        .map(|r| egui::Shape::rect_filled(r, 0.0, SURFACE))
+                        .collect()
+                    } else {
+                        vec![egui::Shape::rect_filled(body, 0.0, SURFACE)]
+                    };
+                    ui.painter().set(index, egui::Shape::Vec(shapes));
+                }
+            }
+            Dock::Scene => {
+                drawn[0] = true;
+                self.scene_tab(ui, runtime, actions);
+            }
+            Dock::Game => {
+                drawn[1] = true;
+                self.game_tab(ui, runtime, actions);
+            }
+            Dock::World => self.world_tab(ui, actions),
+            Dock::UiEditor => self.ui_editor_tab(ui, actions),
+            Dock::Graphs => self.graph_tab(ui, runtime, actions),
+            Dock::Assets => self.asset_browser(ui, actions),
+            Dock::Console => self.console_tab(ui),
+            Dock::Profiler => self.profiler_tab(ui),
+            Dock::Trace => self.trace_tab(ui),
+            Dock::InputMap => self.input_map_tab(ui, actions),
+            Dock::Localization => self.localization_tab(ui, actions),
+            Dock::Animation => self.animation_tab(ui, runtime, actions),
+            Dock::Vfx => self.vfx_tab(ui, actions),
+            other => self.list_tab(ui, other, actions),
+        }
     }
 
     /// The Scene tab is not drawn (closed, behind another tab, collapsed): nothing may keep
@@ -340,242 +331,6 @@ impl Editor {
         };
         Some(Action::Restore { rev, redo })
     }
-}
-
-/// Draws the editor's panels as dock tabs for one frame.
-struct TabHost<'a> {
-    editor: &'a mut Editor,
-    runtime: &'a WorldRuntime,
-    actions: &'a mut Vec<Action>,
-    /// The Scene tab body was drawn.
-    scene: bool,
-    /// The Game tab body was drawn.
-    game: bool,
-    /// The Inspector is in a floating window (no camera preview hole there).
-    inspector_floating: bool,
-    /// Tabs alone in their leaf (bits by `Dock::ALL` index): their tab is the panel's title,
-    /// not a pill.
-    alone: u32,
-    /// Active tab -> its leaf's tab strip, for the "…" panel menu.
-    bars: [Option<(Dock, egui::Rect)>; 16],
-    /// A layout command picked in a panel menu (runs once the dock state is back).
-    panel_command: Option<(&'static str, Option<String>)>,
-}
-
-impl egui_dock::TabViewer for TabHost<'_> {
-    type Tab = Dock;
-    fn title(&mut self, tab: &mut Dock) -> egui::WidgetText {
-        // Room for the tab icon, painted over the leading spaces (panels.rs).
-        self.editor.tab_label(*tab).into()
-    }
-    /// Stable per tab (the default uses the title, which changes with the counts).
-    fn id(&mut self, tab: &mut Dock) -> egui::Id {
-        egui::Id::new(("editor_tab", tab.name()))
-    }
-    fn ui(&mut self, ui: &mut Ui, tab: &mut Dock) {
-        let bar = self
-            .bars
-            .iter()
-            .flatten()
-            .find(|(t, _)| t == tab)
-            .map(|(_, r)| *r);
-        if let Some(command) = self.editor.panel_menu(ui, *tab, bar) {
-            self.panel_command = Some(command);
-        }
-        let (editor, actions) = (&mut *self.editor, &mut *self.actions);
-        match *tab {
-            Dock::Hierarchy => {
-                editor.hierarchy(ui, actions);
-            }
-            Dock::Inspector => {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
-                // The docked Inspector paints its own background, leaving the camera
-                // preview hole (if any) transparent for the view drawn underneath.
-                let background = (!self.inspector_floating)
-                    .then(|| (ui.painter().add(egui::Shape::Noop), ui.clip_rect()));
-                editor.inspector(ui, self.runtime, actions, self.inspector_floating);
-                if let Some((index, body)) = background {
-                    let hole = editor.camera_preview.rect.intersect(body);
-                    let shapes = if hole.is_positive() {
-                        [
-                            egui::Rect::from_min_max(body.min, egui::pos2(body.max.x, hole.min.y)),
-                            egui::Rect::from_min_max(egui::pos2(body.min.x, hole.max.y), body.max),
-                            egui::Rect::from_min_max(
-                                egui::pos2(body.min.x, hole.min.y),
-                                egui::pos2(hole.min.x, hole.max.y),
-                            ),
-                            egui::Rect::from_min_max(
-                                egui::pos2(hole.max.x, hole.min.y),
-                                egui::pos2(body.max.x, hole.max.y),
-                            ),
-                        ]
-                        .into_iter()
-                        .filter(|r| r.is_positive())
-                        .map(|r| egui::Shape::rect_filled(r, 0.0, SURFACE))
-                        .collect()
-                    } else {
-                        vec![egui::Shape::rect_filled(body, 0.0, SURFACE)]
-                    };
-                    ui.painter().set(index, egui::Shape::Vec(shapes));
-                }
-            }
-            Dock::Scene => {
-                self.scene = true;
-                editor.scene_tab(ui, self.runtime, actions);
-            }
-            Dock::Game => {
-                self.game = true;
-                editor.game_tab(ui, self.runtime, actions);
-            }
-            Dock::World => editor.world_tab(ui, actions),
-            Dock::UiEditor => editor.ui_editor_tab(ui, actions),
-            Dock::Graphs => editor.graph_tab(ui, self.runtime, actions),
-            Dock::Assets => editor.asset_browser(ui, actions),
-            Dock::Console => editor.console_tab(ui),
-            Dock::Profiler => editor.profiler_tab(ui),
-            Dock::Trace => editor.trace_tab(ui),
-            Dock::InputMap => editor.input_map_tab(ui, actions),
-            Dock::Localization => editor.localization_tab(ui, actions),
-            Dock::Animation => editor.animation_tab(ui, self.runtime, actions),
-            Dock::Vfx => editor.vfx_tab(ui, actions),
-            other => editor.list_tab(ui, other, actions),
-        }
-    }
-    /// Scene and Game are composited by the renderer at the tab's rectangle on the main
-    /// surface (a floating window would draw its frame over them).
-    fn allowed_in_windows(&self, tab: &mut Dock) -> bool {
-        // The UI Editor canvas is drawn in its own egui areas, which would sit under a window.
-        !matches!(tab, Dock::Scene | Dock::Game | Dock::UiEditor)
-    }
-    /// Scene and Game bodies stay transparent so the world drawn underneath shows; the docked
-    /// Inspector paints its own background around the camera preview.
-    fn clear_background(&self, tab: &Dock) -> bool {
-        match tab {
-            Dock::Scene | Dock::Game => false,
-            Dock::Inspector => self.inspector_floating,
-            _ => true,
-        }
-    }
-    /// Every panel scrolls its own content (the hierarchy is a virtual list).
-    fn scroll_bars(&self, _tab: &Dock) -> [bool; 2] {
-        [false, false]
-    }
-    fn tab_style_override(
-        &self,
-        tab: &Dock,
-        global: &egui_dock::TabStyle,
-    ) -> Option<egui_dock::TabStyle> {
-        let alone = self.alone & tab_bit(*tab) != 0;
-        let canvas = matches!(tab, Dock::Scene | Dock::Game);
-        (alone || canvas).then(|| {
-            let mut style = if alone {
-                header_tab_style(global)
-            } else {
-                global.clone()
-            };
-            if canvas {
-                style.tab_body.inner_margin = Margin::ZERO;
-            }
-            style
-        })
-    }
-}
-
-/// The dock look: the editor's panel colors on the egui-derived defaults.
-fn dock_style(style: &egui::Style) -> egui_dock::Style {
-    let mut dock = egui_dock::Style::from_egui(style);
-    // Each leaf is a rounded, bordered panel; the strip on top is its header (pill tabs).
-    dock.tab_bar.bg_fill = SURFACE;
-    dock.tab_bar.height = 36.0;
-    dock.tab_bar.hline_color = theme::BORDER;
-    dock.tab_bar.corner_radius = egui::CornerRadius {
-        nw: 8,
-        ne: 8,
-        sw: 0,
-        se: 0,
-    };
-    dock.tab.tab_body.bg_fill = SURFACE;
-    dock.tab.tab_body.inner_margin = Margin::same(10);
-    dock.tab.tab_body.stroke = egui::Stroke::new(1.0_f32, theme::BORDER);
-    dock.tab.tab_body.corner_radius = egui::CornerRadius {
-        nw: 0,
-        ne: 0,
-        sw: 8,
-        se: 8,
-    };
-    for (tab, fill, outline, text) in [
-        (
-            &mut dock.tab.active,
-            theme::ACCENT_SOFT,
-            theme::ACCENT_EDGE,
-            Color32::WHITE,
-        ),
-        (
-            &mut dock.tab.focused,
-            theme::ACCENT_SOFT,
-            theme::ACCENT_EDGE,
-            Color32::WHITE,
-        ),
-        (
-            &mut dock.tab.active_with_kb_focus,
-            theme::ACCENT_SOFT,
-            ACCENT,
-            Color32::WHITE,
-        ),
-        (
-            &mut dock.tab.focused_with_kb_focus,
-            theme::ACCENT_SOFT,
-            ACCENT,
-            Color32::WHITE,
-        ),
-        (&mut dock.tab.inactive, SURFACE, SURFACE, MUTED),
-        (
-            &mut dock.tab.inactive_with_kb_focus,
-            SURFACE,
-            theme::BORDER,
-            MUTED,
-        ),
-        (
-            &mut dock.tab.hovered,
-            theme::CONTROL,
-            theme::CONTROL,
-            theme::TEXT,
-        ),
-    ] {
-        tab.bg_fill = fill;
-        tab.text_color = text;
-        tab.outline_color = outline;
-        tab.corner_radius = egui::CornerRadius::same(7);
-    }
-    // Gaps between panels show the window backdrop.
-    dock.separator.width = 6.0;
-    dock.separator.color_idle = BACKDROP;
-    dock.separator.color_hovered = theme::BORDER;
-    dock.separator.color_dragged = ACCENT;
-    dock.main_surface_border_stroke = egui::Stroke::NONE;
-    dock
-}
-
-fn tab_bit(tab: Dock) -> u32 {
-    1 << Dock::ALL.iter().position(|d| *d == tab).unwrap_or(31)
-}
-
-/// The tab of a single-tab leaf is drawn as a plain panel title (no pill).
-fn header_tab_style(global: &egui_dock::TabStyle) -> egui_dock::TabStyle {
-    let mut style = global.clone();
-    for tab in [
-        &mut style.active,
-        &mut style.focused,
-        &mut style.active_with_kb_focus,
-        &mut style.focused_with_kb_focus,
-        &mut style.hovered,
-        &mut style.inactive,
-    ] {
-        tab.bg_fill = SURFACE;
-        tab.outline_color = SURFACE;
-        tab.text_color = theme::TEXT;
-    }
-    style
 }
 
 /// Hierarchy row height (also the virtualization step of `show_rows`).

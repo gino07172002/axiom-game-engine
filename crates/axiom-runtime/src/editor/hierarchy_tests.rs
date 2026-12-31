@@ -677,7 +677,7 @@ fn a_command_that_does_not_fit_the_toolbar_is_in_the_menu() {
         let main =
             serde_json::json!({"split": "h", "fraction": fraction, "a": hierarchy, "b": scene});
         let spec = serde_json::json!({"v": 1, "main": main, "windows": []});
-        h.editor.layout.dock = Some(super::layout::from_spec(&spec).unwrap().0);
+        h.editor.layout.dock = super::layout::from_spec(&spec).unwrap().0;
         h.editor.select(Some("stage/crate".into()));
         h.frame(vec![]);
         h.frame(vec![]);

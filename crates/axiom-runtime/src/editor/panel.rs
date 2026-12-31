@@ -1,9 +1,10 @@
 //! Panels of the editor drawn by Axiom UI (plan M4b). A panel is one Axiom UI session that fills
-//! its dock tab. It draws into a texture of its own, which egui shows as an image: so egui's
-//! floating windows and pop-ups stay above or below it as they are ordered, and a panel that did
-//! not change is not drawn again. All panels share one renderer and the fonts.
+//! its dock tab; the frames of the dock are panels too (`dock_area`). It draws into a texture of
+//! its own, which egui shows as an image: so egui's floating windows and pop-ups stay above or
+//! below it as they are ordered, and a panel that did not change is not drawn again. All panels
+//! share one renderer and the fonts.
 //!
-//! While the dock is egui's, a panel gets its input through egui ([`Panel::begin`]): egui knows
+//! While the windows are egui's, a panel gets its input through egui ([`Panel::begin`]): egui knows
 //! what is on top and which widget has the keyboard.
 //!
 //! A frame of a panel, in [`Editor::show_panel`]: [`Panel::begin`] (input), the commands the
@@ -197,8 +198,8 @@ pub(crate) struct Panel {
     place: egui::Rect,
     /// [`SLACK`] of a bar, 0 of a panel that fills its tab.
     slack: f32,
-    /// Another panel is there, over this one: what happens in it is not for this one.
-    pub(super) apart: egui::Rect,
+    /// Something else is there, over this one: what happens in it is not for this one.
+    pub(super) apart: Vec<egui::Rect>,
     /// Its ground is whatever it lies on.
     pub(super) clear: bool,
     /// What of it can be seen of its place.
@@ -250,7 +251,7 @@ impl Panels {
         }
     }
 
-    fn fonts(&mut self) -> Arc<FontSystem> {
+    pub(super) fn fonts(&mut self) -> Arc<FontSystem> {
         #[cfg(test)]
         if self.fonts.is_none() {
             // Reading the system's fonts for every editor of every test takes minutes.
@@ -567,7 +568,7 @@ impl Panel {
             place: egui::Rect::NOTHING,
             slack: 0.0,
             seen: egui::Rect::NOTHING,
-            apart: egui::Rect::NOTHING,
+            apart: vec![],
             clear: false,
             subject: 0,
             drawn: 0,
@@ -737,7 +738,12 @@ impl Panel {
 
     /// Whether what happens at `at` is for the panel: it is there, and nothing over it.
     pub(super) fn owns(&self, ctx: &egui::Context, at: Pos2) -> bool {
-        !self.apart.contains(at) && self.clear(ctx, at)
+        !self.is_apart(at) && self.clear(ctx, at)
+    }
+
+    /// `at` is in one of [`Self::apart`].
+    pub(super) fn is_apart(&self, at: Pos2) -> bool {
+        self.apart.iter().any(|r| r.contains(at))
     }
 
     /// Nothing but [`Self::apart`] is over the panel at `at`.
@@ -846,7 +852,7 @@ impl Panel {
     fn input(&mut self, ui: &Ui, response: &egui::Response) -> Result<()> {
         let ctx = ui.ctx();
         let at = ctx.input(|i| i.pointer.latest_pos());
-        let apart = at.is_some_and(|at| self.apart.contains(at));
+        let apart = at.is_some_and(|at| self.is_apart(at));
         let over = response.contains_pointer() && !self.blank && !apart;
         let had = self.keys;
         if !response.has_focus() {
@@ -1014,7 +1020,7 @@ impl Panel {
                     self.keys = field;
                 } else if self.held[slot] && self.place.contains(*pos) && {
                     let still = ctx.input(|i| i.pointer.latest_pos()) == Some(*pos);
-                    let apart = self.apart.contains(*pos);
+                    let apart = self.is_apart(*pos);
                     !self.clear(ctx, *pos) || (still && !over && !apart)
                 } {
                     // Something came over the panel meanwhile.

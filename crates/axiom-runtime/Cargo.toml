@@ -21,7 +21,6 @@ egui = "0.31"
 ttf-parser = "0.25"
 egui-wgpu = "0.31"
 egui-winit = "0.31"
-egui_dock = "=0.16.0"
 # Axiom UI, fetched by Cargo from its public repository like the crates above and pinned to one
 # commit (a path dependency on a local checkout would build its uncommitted work, GAPS.md G-3).
 # Without `desktop`: its window, clipboard and file dialogs are not used here.

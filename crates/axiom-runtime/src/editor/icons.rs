@@ -1,8 +1,8 @@
 //! Editor icons: the project's SVG icon set, rasterized at build time by
 //! `scripts/build-editor-icons.ps1` into one white-on-transparent atlas (`atlas.png`, two cell
-//! sizes). The atlas is decoded and uploaded once per egui context; drawing an icon is one
-//! textured quad tinted through its vertex colour. Lookup is by enum index (no strings).
-use egui::{Color32, Pos2, Rect, TextureHandle, TextureId, Vec2};
+//! sizes). The bars and the panels each upload it to their renderer; drawing an icon is one
+//! textured quad with a tint. Lookup is by enum index (no strings).
+use egui::{Pos2, Rect, Vec2};
 
 const ATLAS_PNG: &[u8] = include_bytes!("../../../../assets/editor-icons/atlas.png");
 /// Icons per atlas row (both levels).
@@ -144,12 +144,6 @@ const ROWS: usize = Icon::NAMES.len().div_ceil(COLUMNS);
 const WIDTH: f32 = COLUMNS as f32 * LARGE;
 const HEIGHT: f32 = ROWS as f32 * (LARGE + SMALL);
 
-/// The uploaded atlas of one egui context. Kept alive by the editor; drawing uses the `Copy`
-/// [`Icons`] handle.
-pub(crate) struct Atlas {
-    handle: TextureHandle,
-}
-
 /// The embedded atlas, decoded: RGBA (alpha not premultiplied), width, height.
 pub(crate) fn atlas() -> anyhow::Result<(Vec<u8>, u32, u32)> {
     let (rgba, w, h) = crate::branding::decode_rgba(ATLAS_PNG)?;
@@ -159,23 +153,6 @@ pub(crate) fn atlas() -> anyhow::Result<(Vec<u8>, u32, u32)> {
     );
     Ok((rgba, w, h))
 }
-
-impl Atlas {
-    /// Decodes the embedded atlas and uploads it (once per context).
-    pub(crate) fn load(ctx: &egui::Context) -> anyhow::Result<Self> {
-        let (rgba, w, h) = atlas()?;
-        let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-        let handle = ctx.load_texture("editor-icons", image, egui::TextureOptions::LINEAR);
-        Ok(Self { handle })
-    }
-    pub(crate) fn icons(&self) -> Icons {
-        Icons(Some(self.handle.id()))
-    }
-}
-
-/// Copyable handle for drawing icons. `Icons(None)` (atlas failed to load) draws nothing.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Icons(pub(crate) Option<TextureId>);
 
 /// Normalized atlas rectangle of `icon` for drawing at `pixels` physical pixels.
 pub(crate) fn uv(icon: Icon, pixels: f32) -> Rect {
@@ -204,16 +181,6 @@ pub(crate) fn texels(icon: Icon, pixels: f32) -> [f32; 4] {
         uv.width() * WIDTH,
         uv.height() * HEIGHT,
     ]
-}
-
-impl Icons {
-    /// Paints `icon` filling `rect`, tinted with `color`.
-    pub(crate) fn paint(self, painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
-        if let Some(id) = self.0 {
-            let pixels = rect.width() * painter.ctx().pixels_per_point();
-            painter.image(id, rect, uv(icon, pixels), color);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -277,31 +244,5 @@ mod tests {
         // The small level is picked for 16-24 px icons, the large one above.
         assert_eq!((uv(Icon::Play, 20.0).height() * HEIGHT).round(), SMALL);
         assert_eq!((uv(Icon::Play, 30.0).height() * HEIGHT).round(), LARGE);
-    }
-
-    #[test]
-    fn atlas_uploads_once_and_draws_by_index() {
-        let ctx = egui::Context::default();
-        let atlas = Atlas::load(&ctx).unwrap();
-        let icons = atlas.icons();
-        let mut uploads = 0;
-        for _ in 0..3 {
-            let out = ctx.run(Default::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    for icon in Icon::ALL {
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-                        icons.paint(ui.painter(), rect, *icon, Color32::WHITE);
-                    }
-                });
-            });
-            uploads += out
-                .textures_delta
-                .set
-                .iter()
-                .filter(|(id, _)| Some(*id) == icons.0)
-                .count();
-        }
-        assert_eq!(uploads, 1, "the atlas is uploaded once, not per frame");
     }
 }
