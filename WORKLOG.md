@@ -1,5 +1,19 @@
 # WORKLOG
 
+## 2026-12-31 — Claude (Opus 5.6) — The right column of the UI Editor on Axiom UI (stage I3c); the first texture after an idle time (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `6ee06b3..8611758`.
+
+**Done:** the whole right column of the UI Editor: the list of widgets, a widget or an effect as a form that also shows the fields it leaves out, the command of a button picked by kind and written only once it is complete ("Not written yet: ..."), the style of a panel and the nine-slice guides on its picture. New: `ops::put_ui_widget` and the ACL verb `ui widget WIDGET JSON`. With a widget and its panel both selected the picture of the frame is folded away, so that the form has room.
+
+**Fixed on the way:** (1) older bug: after some 10 to 15 seconds without GPU work the first texture made was dead: nothing drawn on it or cleared ever arrived, so a panel stayed blank. Reproduced with wgpu alone (NVIDIA MX150, driver 566.14, Vulkan). `gpu_idle.rs` makes a 1x1 texture first; submitting work alone did not help. In the window it should matter after it was minimized or after a long stall: not tried there. (2) In this change, before it was pushed: the effect form was drawn again every frame; a list of numbers could not grow past its first item.
+
+**Checked:** full gate (debug) 2056 passed / 0 failed / 12 ignored, fmt, clippy, B1–B3, external plugin fixture; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20261231-144058-248`); 18 of 20 mutants caught, the other two change nothing that can be seen (a second guard in Play; asking again whether a refused command is complete), one of the 18 only after a test was added; the idle test passed (blank without the small texture); the pictures of the column looked at. Not tried by hand in the window.
+
+**Learned:** the flaky pictures of the last entries were whole panels missing. Many devices at a time in one process gave 5 blank runs of 12, one shared device 0 of 16; the picture tests share one now (`content_hud::test_target`). Whether that has the same cause as the idle time is not proven, nor whether the access violation of the last entry has to do with it. The idle check is an ignored test: `cargo test -p axiom-runtime --lib gpu_idle -- --ignored --nocapture`.
+
+**Next:** I4, the Transform and the component cards of the Inspector.
+
 ## 2026-12-31 — Claude (Opus 5.6) — The forms of graphs, rules and the animator on Axiom UI (stage I3b; branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `9d2b62e..625ec71`.
