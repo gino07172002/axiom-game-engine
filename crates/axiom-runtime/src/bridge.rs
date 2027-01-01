@@ -365,7 +365,12 @@ mod tests {
         .unwrap();
         assert_eq!(queried["enemies"], 12);
         drop(bridge);
-        std::fs::remove_file(path).unwrap();
+        // On a loaded machine the worker, or a virus scanner, may hold it a little longer.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while let Err(error) = std::fs::remove_file(&path) {
+            assert!(std::time::Instant::now() < deadline, "{error}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]

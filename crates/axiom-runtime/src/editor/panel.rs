@@ -1621,7 +1621,7 @@ pub(crate) mod testing {
     }
 
     /// Draws a frame of egui on a cleared target, as the renderer does.
-    pub(in crate::editor) fn draw_egui(
+    pub(crate) fn draw_egui(
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         egui: &mut egui_wgpu::Renderer,
         ctx: &egui::Context,
