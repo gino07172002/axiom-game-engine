@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2027-01-01 — Claude (Opus 5.6) — M10b: `ui_shell`, compared with egui (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `71356fe..90696e5`.
+
+**Done:** `crates/axiom-runtime/src/ui_shell` has what the editor needs under its panels (input, layers, focus, clicks and drags, the panels' pictures). It is compiled in the unit tests only: the editor still runs on egui until M10c. `PLAN-M10.md` says what it leaves out. The bridge test that failed on CI for `71356fe` (its temporary file was still in use) tries again for up to 20 s.
+
+**Checked:** full gate (debug) 2104 passed / 0 failed / 14 ignored, fmt, clippy, doc, B1–B3, external plugin fixture; 60 random screens of 250 frames do the same in egui and in the shell; 32 of 32 mutants caught (the first run missed one, a test was added). No smoke script: nothing that runs in a program changed.
+
+**Seen:** the unit test program of the runtime ended once with 0xC0000374 (heap corruption) while the picture tests of the editor ran, and passed the three times it was run again and in the gate. A crash of this program was seen once before (0xC0000005). Cause unknown.
+
+**Next:** M10c, the editor, the renderer and the window on `ui_shell`; M10d, egui out of the dependencies.
+
 ## 2027-01-01 — Claude (Opus 5.6) — M10a: the game's interface without egui (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `dc43d53..14c07fa`.
