@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2027-01-01 — Claude (Opus 5.6) — E-19 and Axiom UI `13301c8` (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `45449cb`.
+
+**Done:** a stored world that this build cannot read no longer keeps `--pack` and the release player from starting: `Store::open_replacing` appends the world of the pack as a new revision (`replace`) and keeps the old one. Axiom UI moved to `13301c8` (G-80, G-87, G-127, G-128 closed). `scripts/env.ps1` sets the console to UTF-8, so the smoke scripts read JSON by themselves.
+
+**Checked:** full gate (debug) 2117 passed / 0 failed / 14 ignored, fmt, clippy, doc, external plugin fixture, B1-B3; the old release program refuses the same database that the new one opens; 4 of 5 mutants caught, the fifth behaves the same; smoke scripts m2 (with m0, m1, m15), combat, effects, editor pass, 3 of their screenshots looked at.
+
+**Not reached:** G-141. 5000 moving lines take 3.67, 3.69 and 4.69 ms (release, median of each of 3 runs) after 5.75 ms before; the goal is below 3 ms. It stays open.
+
+**Next:** E-29 (fades between skies and ambients of different modes), written in `tex`, then E-10, E-30, E-31.
+
 ## 2027-01-01 — Claude (Opus 5.6) — M10c+M10d: the editor without egui (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `bd5f010..70285b6`.
