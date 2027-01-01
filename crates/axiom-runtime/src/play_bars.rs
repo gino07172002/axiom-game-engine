@@ -3,7 +3,7 @@
 //! empty world or of stopped events, and the editor's controls in Play Maximized.
 //!
 //! It is one more HUD on [`PluginHuds`], which lays it out, routes the mouse and draws; only
-//! what it shows and what its commands do is here. It is drawn over egui and under the HUDs of
+//! what it shows and what its commands do is here. It is drawn under the HUDs of
 //! the game, so a modal page covers its buttons; the editor's controls stay usable.
 
 use crate::{

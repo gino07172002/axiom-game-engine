@@ -39,7 +39,7 @@ impl Editor {
                 || g.fonts
                     .iter()
                     .zip(&self.ui_editor.fonts)
-                    .any(|((a, x), (b, y))| a != b || x.family != y.family)
+                    .any(|((a, x), (b, y))| a != b || x.name != y.name)
             {
                 self.ui_editor.fonts = g.fonts.clone();
             }

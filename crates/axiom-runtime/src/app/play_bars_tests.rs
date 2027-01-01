@@ -1,7 +1,7 @@
 //! The host's bars over a running game (`play_bars`): what a click on them does, and what is over
 //! and under them.
 use super::{tests::command, *};
-use crate::play_bars::{BarCommand, PlayBars};
+use crate::play_bars::BarCommand;
 use axiom_core::gameplay::RuntimeCommand;
 
 const SIZE: [u32; 2] = [1280, 720];
@@ -21,11 +21,8 @@ fn app(pack: &str, editor: bool) -> App {
     }
     let mut app = App::new(options, registry, store).unwrap();
     app.focused = true;
-    let hud = crate::content_hud::ContentHud::new();
-    app.plugin_huds = Some(crate::plugin_hud::PluginHuds::with_fonts(hud.fonts()));
-    app.play_bars = Some(PlayBars::new(hud.fonts()));
-    app.content_hud = Some(hud);
-    (app.ui.content_hud, app.ui.plugin_hud, app.ui.bars) = (true, true, true);
+    app.interface_fonts = Some(Arc::new(axiom_ui::FontSystem::with_system_defaults()));
+    app.make_interface();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
     app.screen = screen;
     let input = egui::RawInput {
@@ -48,7 +45,9 @@ fn lay_out(app: &mut App) {
     app.prepare_plugin_huds(SIZE[0], SIZE[1], 1.0).unwrap();
     app.play_bars.as_mut().unwrap().huds.mark_drawn();
     app.content_hud.as_mut().unwrap().mark_drawn();
-    app.plugin_huds.as_mut().unwrap().mark_drawn();
+    if let Some(huds) = &mut app.plugin_huds {
+        huds.mark_drawn();
+    }
 }
 
 fn rect(app: &App, id: &str) -> Option<[f32; 4]> {
@@ -137,14 +136,33 @@ fn the_developer_bar_runs_pauses_restarts_and_ends_the_game() {
     lay_out(&mut app);
     assert!(rect(&app, "dev").is_none() && rect(&app, "paused").is_none());
 
-    // The bars that cannot be drawn give the window back to egui, with the release they own.
+    // In a window of 200 % the bar is as high in logical pixels, so twice that in the window's.
     app.ui.no_chrome = false;
+    app.prepare_play_bars(2560, 1440, 2.0).unwrap();
+    assert_eq!(app.ui.hud_top, 68.0);
+
+    // Bars that cannot be drawn leave the window to the game, except the release they own.
     lay_out(&mut app);
     let on = middle(&app, "exit");
     assert!(button(&mut app, on, ElementState::Pressed));
     app.drop_play_bars(&anyhow::anyhow!("no GPU"));
-    assert!(!app.ui.bars && button(&mut app, on, ElementState::Released));
+    assert!(app.play_bars.is_none() && button(&mut app, on, ElementState::Released));
     assert!(!button(&mut app, on, ElementState::Released));
+}
+
+/// A game whose HUD has a menu of its own gets no bar, until that HUD cannot be drawn.
+#[test]
+fn a_menu_of_the_game_takes_the_place_of_the_bar() {
+    let mut app = app("fps", false);
+    for playing in [true, false] {
+        app.ui.playing = playing;
+        lay_out(&mut app);
+        assert!(rect(&app, "dev").is_none() && app.ui.hud_top == 0.0);
+    }
+    app.drop_plugin_huds(&anyhow::anyhow!("no GPU"));
+    lay_out(&mut app);
+    assert!(rect(&app, "dev").is_some() && app.ui.hud_top > 0.0);
+    assert!(matches!(act(&click(&mut app, "run")), Action::Start));
 }
 
 /// While the game runs the bar says a tick now and then: each text lays it out anew.
@@ -211,6 +229,7 @@ fn a_modal_page_covers_the_bars_but_not_the_controls_of_the_editor() {
     } else {
         "small_restart"
     };
+    assert!(matches!(act(&click(&mut app, restart)), Action::Restart));
     let restart = middle(&app, restart);
     assert!(button(&mut app, restart, ElementState::Pressed));
 
@@ -407,37 +426,20 @@ fn the_bars_are_drawn() {
 #[ignore = "prints timings"]
 fn measure_the_bars() {
     let mut app = app("two-cameras", false);
-    let mut old = crate::ui::UiState {
-        playing: true,
-        ..Default::default()
-    };
-    let ctx = egui::Context::default();
-    let mut times = [vec![], vec![]];
+    let mut times = vec![];
     for _ in 0..600 {
         app.runtime.step(&ActionMap::default());
         let start = Instant::now();
         app.prepare_play_bars(SIZE[0], SIZE[1], 1.0).unwrap();
-        times[0].push(start.elapsed().as_secs_f64() * 1000.0);
-        let input = egui::RawInput {
-            screen_rect: Some(app.screen),
-            ..Default::default()
-        };
-        let start = Instant::now();
-        let out = ctx.run(input, |ctx| {
-            crate::ui::draw_generic(ctx, app.runtime.state(), &mut old);
-        });
-        std::hint::black_box(ctx.tessellate(out.shapes, 1.0));
-        times[1].push(start.elapsed().as_secs_f64() * 1000.0);
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
     }
-    for (name, mut times) in ["bars", "egui"].into_iter().zip(times) {
-        times.drain(..60);
-        times.sort_by(f64::total_cmp);
-        let at = |k: f64| times[(times.len() as f64 * k) as usize];
-        eprintln!(
-            "{name}: median {:.4} ms, p95 {:.4} ms, worst {:.4} ms",
-            at(0.5),
-            at(0.95),
-            times[times.len() - 1]
-        );
-    }
+    times.drain(..60);
+    times.sort_by(f64::total_cmp);
+    let at = |k: f64| times[(times.len() as f64 * k) as usize];
+    eprintln!(
+        "bars: median {:.4} ms, p95 {:.4} ms, worst {:.4} ms",
+        at(0.5),
+        at(0.95),
+        times[times.len() - 1]
+    );
 }

@@ -16,7 +16,7 @@
 
 use crate::{
     bound_ui::PreparedImage,
-    content_hud::{straight_alpha, Nav},
+    content_hud::Nav,
     marks::{Marks, Painter},
     ui::Action,
     ui_host::{check_target, Pointer},
@@ -391,14 +391,14 @@ impl Entry {
                 handle = match known {
                     Some((_, handle)) => handle.id,
                     None => {
-                        let [w, h] = image.image.size;
+                        let [w, h] = image.size;
                         let new = self.session.upload_texture_rgba(
                             device,
                             queue,
                             format,
-                            w as u32,
-                            h as u32,
-                            &straight_alpha(image),
+                            w,
+                            h,
+                            &image.rgba,
                             false,
                             TextureFilter::Linear,
                         );
@@ -1790,27 +1790,6 @@ Window #root \"\":
             act(&runtime, click(&mut huds, exit)),
             Action::Quit
         ));
-
-        // The host's bar is not drawn beside it, but its console is.
-        let areas = |runtime: &WorldRuntime, console: bool, plugin_hud: bool| {
-            let ctx = egui::Context::default();
-            let mut ui = crate::ui::UiState {
-                console,
-                plugin_hud,
-                ..Default::default()
-            };
-            let mut top = 0.0;
-            for _ in 0..2 {
-                let _ = ctx.run(Default::default(), |ctx| {
-                    runtime.draw_ui(ctx, &mut ui);
-                    top = ctx.available_rect().top();
-                });
-            }
-            let window = egui::Id::new("WORLD CONSOLE / v2");
-            (top, ctx.memory(|m| m.area_rect(window)).is_some())
-        };
-        assert_eq!(areas(&runtime, false, true), (0.0, false));
-        assert_eq!(areas(&runtime, true, true), (0.0, true));
 
         let playing = HudView {
             playing: true,

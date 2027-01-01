@@ -911,7 +911,7 @@ impl Editor {
             Some((id, theme?.frames.get(id)?))
         });
         let image = frame.and_then(|(_, frame)| g.images.get(&frame.image));
-        let size = image.map_or([1.0, 1.0], |i| i.image.size.map(|side| side.max(1) as f32));
+        let size = image.map_or([1.0, 1.0], |i| i.size.map(|side| side.max(1) as f32));
         let [w, h] = size;
         let zoom = (FRAME / w).min(FRAME / h).max(0.25);
         let drawn = vec2(w, h) * zoom;
@@ -1009,10 +1009,8 @@ impl Editor {
         st.side.picture = image.map(|image| match kept {
             Some((key, picture)) if key == image.key && images.has(&picture) => (key, picture),
             _ => {
-                let pixels = image.image.pixels.iter();
-                let pixels = pixels.flat_map(Color32::to_srgba_unmultiplied).collect();
-                let size = image.image.size.map(|side| side as u32);
-                (image.key.clone(), images.add(size, pixels))
+                let picture = images.add(image.size, image.rgba.clone());
+                (image.key.clone(), picture)
             }
         });
         let picture = st

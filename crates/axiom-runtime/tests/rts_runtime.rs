@@ -4,6 +4,8 @@ use axiom_runtime::{
     ActionMap,
 };
 use serde_json::{json, Value};
+mod hud;
+
 fn runtime() -> WorldRuntime {
     WorldRuntime::new(
         axiom_rts::content::demo_world(64).unwrap(),
@@ -244,61 +246,21 @@ fn rts_hud_is_data_bound_and_buttons_use_shared_capability_commands() {
             .unwrap()
             .flow
     );
-    let ctx = egui::Context::default();
-    axiom_runtime::ui::configure(&ctx);
-    let mut ui = axiom_runtime::ui::UiState {
-        playing: true,
-        ..Default::default()
-    };
-    let raw = || egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(960.0, 600.0),
-        )),
-        ..Default::default()
-    };
-    for _ in 0..2 {
-        let _ = ctx.run(raw(), |ctx| {
-            r.draw_ui(ctx, &mut ui);
-        });
-    }
-    let pos = ui.targets["button/workers"].center();
-    for (id, rect) in &ui.targets {
+    let mut hud = hud::Hud::new(&r, [960, 600], true);
+    for (id, rect) in hud.hud.controls() {
         assert!(
-            rect.max.x <= 960.0,
+            rect[0] + rect[2] <= 960.0,
             "HUD target {id} must stay inside the view: {rect:?}"
         );
     }
+    let game = (0..60).filter(|y| !hud.hud.claims(480.0, *y as f32 * 10.0));
     assert!(
-        ctx.available_rect().height() > 350.0,
+        game.count() > 35,
         "RTS HUD must leave most of the game view visible"
     );
-    let mut actions = vec![];
-    for pressed in [true, false] {
-        let mut input = raw();
-        input.events = vec![
-            egui::Event::PointerMoved(pos),
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: Default::default(),
-            },
-        ];
-        let _ = ctx.run(input, |ctx| {
-            actions = r.draw_ui(ctx, &mut ui);
-        });
-    }
-    let command = actions
-        .into_iter()
-        .find_map(|a| {
-            if let axiom_runtime::ui::Action::Gameplay(c) = a {
-                Some(c)
-            } else {
-                None
-            }
-        })
-        .unwrap();
+    let Some(axiom_runtime::ui::Action::Gameplay(command)) = hud.click("button/workers") else {
+        panic!("no command")
+    };
     r.command(&command).unwrap();
     assert_eq!(stats(&r)["selected"], 16);
     assert_eq!(

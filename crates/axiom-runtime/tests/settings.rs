@@ -4,9 +4,10 @@
 use axiom_core::gameplay::RuntimeCommand;
 use axiom_core::{ContentPackage, World};
 use axiom_official::installed_registry;
-use axiom_runtime::{ui::Action, ui::UiState, ActionMap, WorldRuntime};
-use egui::{Pos2, Rect, Vec2};
+use axiom_runtime::{ActionMap, WorldRuntime};
 use serde_json::json;
+
+mod hud;
 
 fn town() -> World {
     ContentPackage::load(
@@ -99,41 +100,10 @@ fn the_settings_page_slider_sends_a_setting_and_shows_its_value() {
     assert_eq!(reply["value"], json!(0.5), "snapped to the 0.05 step");
     assert_eq!(r.player_settings().0.master, 0.5);
     // Drawn: the slider shows the setting's value.
-    let ctx = egui::Context::default();
-    let mut ui = UiState {
-        playing: true,
-        ..Default::default()
-    };
-    let mut texts = vec![];
-    for _ in 0..4 {
-        let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
-            ..Default::default()
-        };
-        let out = ctx.run(raw, |ctx| {
-            let actions: Vec<Action> = r.draw_ui(ctx, &mut ui);
-            assert!(actions.is_empty());
-        });
-        texts = out
-            .shapes
-            .iter()
-            .filter_map(|c| match &c.shape {
-                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-    }
-    assert!(
-        ui.targets.contains_key("slider/settings_master"),
-        "{:?}",
-        ui.targets.keys()
-    );
-    assert!(texts.iter().any(|t| t == "總音量"), "{texts:?}");
-    assert!(
-        texts.iter().any(|t| t.starts_with("0.5")),
-        "the value box: {texts:?}"
-    );
+    let hud = hud::Hud::new(&r, [1280, 720], true);
+    assert!(hud.control("slider/settings_master").is_some());
+    assert!(hud.says("總音量: 0.5"));
     // The pause menu under the settings page is not drawn while settings is on top.
-    assert!(!texts.iter().any(|t| t == "繼續遊戲"), "{texts:?}");
-    assert!(!ui.targets.contains_key("button/pause_resume"));
+    assert!(!hud.says("繼續遊戲"));
+    assert!(hud.control("button/pause_resume").is_none());
 }

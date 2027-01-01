@@ -572,7 +572,7 @@ impl Editor {
         // Content fonts the document names that the runtime has read (same path).
         for (id, font) in doc.theme.iter().flat_map(|t| &t.fonts) {
             if let Some(f) = st.fonts.get(id).filter(|f| f.path == font.path) {
-                if g.fonts.get(id).is_none_or(|have| have.family != f.family) {
+                if g.fonts.get(id).is_none_or(|have| have.name != f.name) {
                     changed |= g.fonts.insert(id.clone(), f.clone()).is_some();
                 }
             }

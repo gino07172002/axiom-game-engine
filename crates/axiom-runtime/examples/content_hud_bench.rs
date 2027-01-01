@@ -1,14 +1,12 @@
 //! Axiom UI migration M2 cost check: CPU time and heap allocations of one frame of the
-//! `ui.document` HUD drawn by Axiom UI (`ContentHud`), against the egui HUD it replaces, for
-//! `content/adv` and `content/axiom-town` in a 1280x720 window.
+//! `ui.document` HUD (`ContentHud`), for `content/adv` and `content/axiom-town` in a 1280x720
+//! window.
 //!
 //! - `steady`: `prepare` with nothing changed (the snapshot is built and compared, the last
 //!   lowering is kept): the per-frame cost of a HUD that does not change.
 //! - `relayout`: `prepare` with the output line changing every frame (a full lowering).
 //! - `render_cpu` / `render_wait`: `render` onto a 1280x720 texture, the call alone and until
 //!   the GPU has finished; skipped without a GPU adapter.
-//! - `egui`: the egui HUD's pass and tessellation (`ui_layout_bench`); not the same stages:
-//!   egui's GPU upload and paint are not included.
 //!
 //! `cargo run -p axiom-runtime --example content_hud_bench [--release]`; prints one JSON line.
 //! Label results debug / release.
@@ -16,8 +14,7 @@ use axiom_core::ContentPackage;
 use axiom_official::installed_registry;
 use axiom_runtime::content_hud::{ContentHud, HudInput};
 use axiom_runtime::plugin_hud::{HudView, PluginHuds};
-use axiom_runtime::{ui::UiState, ActionMap, WorldRuntime};
-use egui::{Pos2, Rect, Vec2};
+use axiom_runtime::{ActionMap, WorldRuntime};
 use serde_json::{json, Value};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -140,31 +137,12 @@ fn scene(content: &str, gpu: Option<&(wgpu::Device, wgpu::Queue, wgpu::Texture)>
         }
         None => (Value::Null, Value::Null),
     };
-    let ctx = egui::Context::default();
-    let mut ui = UiState {
-        playing: true,
-        ..Default::default()
-    };
-    let egui = measure(|_| {
-        let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(
-                Pos2::ZERO,
-                Vec2::new(SIZE[0] as f32, SIZE[1] as f32),
-            )),
-            ..Default::default()
-        };
-        let out = ctx.run(raw, |ctx| {
-            let _ = r.draw_ui(ctx, &mut ui);
-        });
-        let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
-    });
     json!({
         "widgets_observed": commands,
         "steady": steady,
         "relayout": relayout,
         "render_cpu": render_cpu,
         "render_wait": render_wait,
-        "egui": egui,
     })
 }
 

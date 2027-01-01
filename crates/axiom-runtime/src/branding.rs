@@ -33,14 +33,6 @@ pub fn window_icon() -> Option<winit::window::Icon> {
     winit::window::Icon::from_rgba(rgba, w, h).ok()
 }
 
-pub fn egui_icon() -> Option<egui::ColorImage> {
-    let (rgba, w, h) = decode_rgba(ICON_64).ok()?;
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [w as usize, h as usize],
-        &rgba,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     #[test]

@@ -103,9 +103,6 @@ pub struct Renderer {
     /// Player `quality.fxaa`: false turns off the FXAA the world asks for (it never adds it).
     pub player_fxaa: bool,
     pub egui: egui_wgpu::Renderer,
-    /// Second egui renderer for the game interface drawn inside the editor's Game tab (its own
-    /// egui context, so its own textures); created on first use.
-    game_egui: Option<egui_wgpu::Renderer>,
     pub gpu: String,
     pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
@@ -334,7 +331,7 @@ pub(crate) enum Overlay<'a> {
 }
 
 /// Draws the host's bars and the HUDs of plugins and content over `target`. One that cannot be
-/// drawn does not end the game: it keeps the error, and the host goes back to the egui HUD. Returns whether one failed.
+/// drawn does not end the game: it keeps the error for the host. Returns whether one failed.
 fn draw_huds(
     (device, queue, target): (&wgpu::Device, &wgpu::Queue, &wgpu::Texture),
     bars: Option<(&mut crate::plugin_hud::PluginHuds, f32, f64)>,
@@ -421,12 +418,11 @@ impl Renderer {
             .await?;
         crate::hdr_build::install_error_handler(&device);
         let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| f.is_srgb())
-            .unwrap_or(caps.formats[0]);
+        // The interface is drawn on 8-bit colours only.
+        let drawn = (caps.formats.iter().copied()).filter(|f| crate::ui_host::UiHost::draws_on(*f));
+        let format = (drawn.clone().find(|f| f.is_srgb()))
+            .or_else(|| drawn.clone().next())
+            .context("this window has no 8-bit RGBA or BGRA surface to draw on")?;
         let can_capture = caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
         let present_modes = caps.present_modes.clone();
         let config = wgpu::SurfaceConfiguration {
@@ -608,7 +604,6 @@ impl Renderer {
             shadow_texels: 2048,
             player_fxaa: true,
             egui,
-            game_egui: None,
             gpu,
             pipeline,
             shadow_pipeline,
@@ -1127,36 +1122,34 @@ impl Renderer {
         self.shaders.stats
     }
 
-    /// Draws the world views, then `game` (the game interface of the editor's Game tab, from its
-    /// own egui context) and finally the main interface on top.
+    /// Draws the world views and the interface on top.
     pub fn render(
         &mut self,
         snapshot: &RenderFrame,
         ctx: &egui::Context,
         output: egui::FullOutput,
-        game: Option<(&egui::Context, egui::FullOutput)>,
         screenshot: Option<&Path>,
     ) -> Result<bool> {
         self.render_with_overlay(
-            snapshot, ctx, output, game, None, None, None, None, None, screenshot,
+            snapshot, ctx, output, None, None, None, None, false, None, screenshot,
         )
     }
 
     /// [`Renderer::render`], then the Axiom UI layers on top of everything: the host's `bars` and the `plugins`' HUDs
     /// (with their scale factor and the frame time in milliseconds), the `content` HUD (with its
-    /// scale factor) and the `overlay`. With a `game` interface of its own (the
-    /// editor's Game tab) the HUDs are drawn right after it, under the editor's menus.
+    /// scale factor) and the `overlay`. `huds_below`: the HUDs are in the editor's Game tab, under
+    /// its menus.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_with_overlay(
         &mut self,
         snapshot: &RenderFrame,
         ctx: &egui::Context,
         output: egui::FullOutput,
-        game: Option<(&egui::Context, egui::FullOutput)>,
         panels: Option<&mut crate::editor::panel::Panels>,
         mut bars: Option<(&mut crate::plugin_hud::PluginHuds, f32, f64)>,
         mut plugins: Option<(&mut crate::plugin_hud::PluginHuds, f32, f64)>,
         mut content: Option<(&mut crate::content_hud::ContentHud, f32)>,
+        huds_below: bool,
         overlay: Option<Overlay>,
         screenshot: Option<&Path>,
     ) -> Result<bool> {
@@ -1785,14 +1778,6 @@ impl Renderer {
             self.egui
                 .update_texture(&self.device, &self.queue, *id, delta);
         }
-        if let Some((_, game)) = &game {
-            let renderer = self.game_egui.get_or_insert_with(|| {
-                egui_wgpu::Renderer::new(&self.device, self.config.format, None, 1, false)
-            });
-            for (id, delta) in &game.textures_delta.set {
-                renderer.update_texture(&self.device, &self.queue, *id, delta);
-            }
-        }
         let acquire = std::time::Instant::now();
         let current = self.surface.get_current_texture();
         self.last_acquire = acquire.elapsed();
@@ -1809,11 +1794,6 @@ impl Renderer {
                 }
                 for id in &output.textures_delta.free {
                     self.egui.free_texture(id);
-                }
-                if let (Some((_, game)), Some(renderer)) = (&game, &mut self.game_egui) {
-                    for id in &game.textures_delta.free {
-                        renderer.free_texture(id);
-                    }
                 }
                 self.record_post_build_frame(render_started, started_build, installed_build);
                 return Ok(false);
@@ -2532,62 +2512,41 @@ impl Renderer {
         // No world pass wrote the frame: the first interface pass starts from a cleared one.
         let mut cleared = !views.is_empty();
         let mut extra = vec![];
-        let mut game_free = vec![];
         let mut hud_failed = false;
-        if let (Some((game_ctx, game)), Some(renderer)) = (game, &mut self.game_egui) {
-            let screen = egui_wgpu::ScreenDescriptor {
-                size_in_pixels: [self.config.width, self.config.height],
-                pixels_per_point: game.pixels_per_point,
-            };
-            let jobs = game_ctx.tessellate(game.shapes, game.pixels_per_point);
-            stats.ui_draw_calls += jobs.len() as u32;
-            extra.extend(renderer.update_buffers(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                &jobs,
-                &screen,
-            ));
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("game interface"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: if cleared {
-                            wgpu::LoadOp::Load
-                        } else {
-                            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+        if huds_below && (bars.is_some() || plugins.is_some() || content.is_some()) {
+            // The Game tab's HUDs: under the editor's menus and windows, drawn below.
+            if !cleared {
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("no world"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
                         },
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                cleared = true;
+            }
+            self.queue.submit(std::iter::once(encoder.finish()));
+            hud_failed = draw_huds(
+                (&self.device, &self.queue, &frame.texture),
+                bars.take(),
+                plugins.take(),
+                content.take(),
+                &mut stats,
+            );
+            encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("after game HUDs"),
+                });
             self.timer
                 .mark(&mut encoder, crate::gpu_timing::Section::GameUi);
-            cleared = true;
-            game_free = game.textures_delta.free;
-            if bars.is_some() || plugins.is_some() || content.is_some() {
-                // The Game tab's HUDs: under the editor's menus and windows, drawn below.
-                self.queue
-                    .submit(extra.drain(..).chain(std::iter::once(encoder.finish())));
-                hud_failed = draw_huds(
-                    (&self.device, &self.queue, &frame.texture),
-                    bars.take(),
-                    plugins.take(),
-                    content.take(),
-                    &mut stats,
-                );
-                encoder = self
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("after game HUDs"),
-                    });
-            }
         }
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.config.width, self.config.height],
@@ -2771,11 +2730,6 @@ impl Renderer {
         }
         for id in &output.textures_delta.free {
             self.egui.free_texture(id);
-        }
-        if let Some(renderer) = &mut self.game_egui {
-            for id in &game_free {
-                renderer.free_texture(id);
-            }
         }
         self.record_post_build_frame(render_started, started_build, installed_build);
         Ok(true)

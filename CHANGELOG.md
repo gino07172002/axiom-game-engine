@@ -29,6 +29,10 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 行為:開發 Play 視窗的開發列、精簡按鈕、輸入情境列、暫停提示與編輯器 Play Maximized 的控制按鈕改用 Axiom UI。`ui::UiState` 多了 `bars`(預設 `false`:`draw_ui` 照舊用 egui 畫這些)。
 - 行為:編輯器 UI Editor 的畫布與名牌列、Play 的除錯疊層改用 Axiom UI。畫布和遊戲用同一份排版;除錯疊層現在在遊戲的 HUD 下面。
 - 行為:Play 的開發者主控台改用 Axiom UI:有關閉鈕,執行結果最新的在上面;在編輯器的 Game 分頁裡玩時也能打字。
+- **破壞性**:遊戲的介面只由 Axiom UI 畫,不再有 egui 的版本。移除 `WorldRuntime::{draw_ui, ui_layout_observation}`、`ui::{configure, base_fonts, draw_generic}`、`bound_ui::{draw, UiLayout, layout_observation}`、`branding::egui_icon`、`input::draw`,以及 `UiState` 裡畫面用的欄位(包含 `bars`、`content_hud`、`plugin_hud`、`targets`、`textures`);`Renderer::render` 少了 `game` 參數;`bound_ui::PreparedImage` 改成 `size` 加 `rgba`(直接 alpha),`PreparedFont` 的 `name` 改成文字。要在測試裡看版面或按按鈕,用 `content_hud::ContentHud`:`prepare`、`mark_drawn`,再用 `controls`、`pointer`、`key`、`commands`、`ui_layout`;範例:`crates/axiom-runtime/tests/hud/mod.rs`。
+- 行為:HUD、系統的 HUD 或宿主的列畫不出來時(例如 widget ID 以 `axiom.session.` 開頭),以前換成 egui 畫,現在那一部分不顯示,遊戲繼續;原因寫到主控台、Problems、stderr 與 `observe` 的 `interface_error`,換世界時再試一次。命令列截圖(`--screenshot`、鏡頭腳本)缺了這一部分就失敗。
+- 行為:視窗的 surface 沒有 8-bit RGBA 或 BGRA 格式時,開窗直接報錯(以前會少掉介面)。
+- 修正:`verify` 的缺字檢查(`missing_glyph`)改查 HUD 真正使用的字型:內容自己的與系統的。以前查的是 egui 內建字型加微軟正黑體,結果可能和畫面不同。
 - **破壞性**:移除 `bound_ui::draw_canvas` 與 `nameplate` 的 `Look`、`look`、`measure`、`paint`(只有編輯器用過)。要在畫面上畫名牌,加 `ui.nameplate` 元件即可。
 - **新增**:ACL `ui widget WIDGET JSON` 與 `ops::put_ui_widget`,整個取代一個 widget(可以拿掉欄位)。
 - 行為:沒有改過的欄位不會寫進內容;改回「不寫也一樣」的值時,那個欄位會從內容拿掉(狀態、轉移、圖層、參數、widget、特效)。

@@ -412,7 +412,7 @@ theme: {
   - 中途有一次 `app::tests::a_full_capture_queue_refuses_editor_view_before_its_edit` 報 database is locked(兩個 cargo test 同時跑);單獨重跑和最後的完整重跑都通過,和 M3 改動無關,沒有改它。
 - **截圖 A/B**(M2 exe 對 M3 exe,debug,每次用新的資料庫):9 個內容沒變的包逐位元相同;第一個包重跑一次確認截圖穩定。town 使用新欄位,舊 exe 讀不了,不做 A/B。
 - **GPU 截圖**(實際看過):1920×1080 和 1600×900 兩種視窗,`ui_layout` 都是 2 個面板、9 個元件、0 個診斷;對話框寬 1350 / 1125(都是視窗寬的 70.3%)、置中、離底 21 / 17.5 px(14 參考像素 × 縮放)。
-- **量測**(`examples/ui_layout_bench.rs`,1280×720 視窗,egui pass + tessellate 的 CPU 時間,300 幀):
+- **量測**(`examples/ui_layout_bench.rs`,2027-01-01 隨 egui 的 HUD 移除,1280×720 視窗,egui pass + tessellate 的 CPU 時間,300 幀):
 
   | 設定 | 面板 | debug 平均 / p95 | release 平均 / p95 |
   |---|---|---|---|
@@ -448,7 +448,7 @@ theme: {
 - **內容**:講者名字、對話台詞(新類別 `dialog_line`)、表情按鈕使用 `pixel` 字型;中文退回系統字型。
 - **實作中發現並修正**:編輯器命令的 op 沒有任何改變時,原本會送出空的 Apply,被 store 以 `batch must contain 1..256 edits` 拒絕(M1a 起的 UI 主題 op 對「設成相同的值」回傳空的編輯)。改成不寫入、顯示「no change」;parity 測試加了這個情況。
 - **測試**:core `ui_theme.rs` 新增 1 個;`ui_panels.rs` 新增 2 個(安裝後台詞改用內容字型、被別的 set_fonts 換掉後補回;不是字型的檔案讓啟用失敗並寫出 ID)。既有的滑過 / 按下測試要多等幾幀:字型換上後按鈕變寬,grid 下一幀才重新算欄寬。
-- **量測**(`examples/ui_font_bench.rs`,1280×720,context 先載入遊戲的基底字型;每幀 = egui pass + tessellate 的 CPU 時間):
+- **量測**(`examples/ui_font_bench.rs`,2027-01-01 隨 egui 的 HUD 移除,1280×720,context 先載入遊戲的基底字型;每幀 = egui pass + tessellate 的 CPU 時間):
 
   | | 第 0 幀 | 第 1 幀(套用字型) | 之後 |
   |---|---|---|---|

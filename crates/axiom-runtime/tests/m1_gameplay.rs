@@ -2,6 +2,8 @@ use axiom_core::{gameplay::*, *};
 use axiom_runtime::{world::RuntimeRegistry, ActionMap, WorldRuntime};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+mod hud;
+
 fn root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -218,16 +220,8 @@ fn ui_bindings_localize_and_update_after_rules() {
     assert_eq!(obs(&r)["bindings"]["chapter"], "Collected: Brass key");
     assert_eq!(obs(&r)["bindings"]["progress"], 1.0);
     assert_eq!(r.state().gameplay.as_ref().unwrap().images.len(), 1);
-    let ctx = egui::Context::default();
-    axiom_runtime::ui::configure(&ctx);
-    let mut ui = axiom_runtime::ui::UiState {
-        playing: true,
-        ..Default::default()
-    };
-    let _ = ctx.run(egui::RawInput::default(), |ctx| {
-        r.draw_ui(ctx, &mut ui);
-    });
-    assert_eq!(ui.textures.len(), 1);
+    let hud = hud::Hud::new(&r, [1280, 720], true);
+    assert_eq!(hud.images().len(), 1);
 }
 #[test]
 fn hot_reload_preserves_progress_and_applies_data_only_condition_edits() {
@@ -460,63 +454,14 @@ fn fps_still_uses_its_registered_system_and_rejects_unsupported_save() {
 }
 
 #[test]
-fn actual_egui_choice_click_produces_the_shared_typed_command() {
+fn a_click_on_a_choice_produces_the_shared_typed_command() {
     let mut r = runtime();
-    let ctx = egui::Context::default();
-    axiom_runtime::ui::configure(&ctx);
-    let mut ui = axiom_runtime::ui::UiState {
-        playing: true,
-        ..Default::default()
+    let mut hud = hud::Hud::new(&r, [1200, 900], true);
+    let key = hud.hud.controls().map(|(k, _)| k.to_owned());
+    let key = { key }.find(|k| k.ends_with("/help")).unwrap();
+    let Some(axiom_runtime::ui::Action::Gameplay(command)) = hud.click(&key) else {
+        panic!("choice click command")
     };
-    let mut actions = vec![];
-    for _ in 0..2 {
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1200.0, 900.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| {
-                actions = r.draw_ui(ctx, &mut ui);
-            },
-        );
-    }
-    let pos = ui.targets["choice/help"].center();
-    for pressed in [true, false] {
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1200.0, 900.0),
-                )),
-                events: vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Default::default(),
-                    },
-                ],
-                ..Default::default()
-            },
-            |ctx| {
-                actions = r.draw_ui(ctx, &mut ui);
-            },
-        );
-    }
-    let command = actions
-        .into_iter()
-        .find_map(|a| {
-            if let axiom_runtime::ui::Action::Gameplay(c) = a {
-                Some(c)
-            } else {
-                None
-            }
-        })
-        .expect("choice click command");
     assert_eq!(
         command,
         RuntimeCommand::Choose {

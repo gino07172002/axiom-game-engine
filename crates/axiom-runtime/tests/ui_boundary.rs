@@ -32,6 +32,25 @@ fn the_simulation_traits_name_no_ui_backend() {
     assert!(!source("src/extension.rs").contains("egui"));
 }
 
+/// The game's interface is drawn by Axiom UI alone: nothing in its modules is egui's.
+#[test]
+fn the_games_interface_names_no_egui() {
+    for file in [
+        "bound_ui",
+        "content_hud",
+        "marks",
+        "play_bars",
+        "plugin_hud",
+        "ui",
+        "ui_effects",
+    ] {
+        let text = source(&format!("src/{file}.rs"));
+        let code = text.lines().filter(|l| !l.trim_start().starts_with("//"));
+        let named: Vec<_> = { code }.filter(|l| l.contains("egui")).collect();
+        assert!(named.is_empty(), "{file}: {named:?}");
+    }
+}
+
 #[test]
 fn the_plugins_name_no_ui_backend() {
     let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugins");

@@ -1,8 +1,9 @@
 use axiom_core::{gameplay::RuntimeCommand, World};
 use axiom_official::installed_registry;
-use axiom_runtime::{ui::UiState, ActionMap, WorldRuntime};
-use egui::{epaint::Shape, Color32, Context, Pos2, RawInput, Rect, Vec2};
+use axiom_runtime::{ActionMap, WorldRuntime};
 use serde_json::{json, Value};
+
+mod hud;
 
 fn world() -> World {
     let mut w = World::empty("bound-ui");
@@ -68,28 +69,8 @@ fn fire(r: &mut WorldRuntime, event: &str) {
     .unwrap();
 }
 
-fn frame(r: &WorldRuntime, ctx: &Context, ui: &mut UiState) -> Vec<Shape> {
-    ctx.run(
-        RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 540.0))),
-            ..Default::default()
-        },
-        |ctx| {
-            r.draw_ui(ctx, ui);
-        },
-    )
-    .shapes
-    .into_iter()
-    .map(|s| s.shape)
-    .collect()
-}
-
-fn has_text(shapes: &[Shape], text: &str) -> bool {
-    shapes.iter().any(|s| match s {
-        Shape::Text(t) => t.galley.text() == text,
-        Shape::Vec(shapes) => has_text(shapes, text),
-        _ => false,
-    })
+fn frame(r: &WorldRuntime) -> hud::Hud {
+    hud::Hud::new(r, [960, 540], false)
 }
 
 fn fade(r: &WorldRuntime) -> Value {
@@ -102,10 +83,8 @@ fn condition_controls_normalized_observe_and_exit_effect_keeps_the_gauge_drawn()
     let binding =
         |r: &WorldRuntime| r.observation().metrics["gameplay"]["bindings"]["level"].clone();
     let step = ActionMap::default();
-    let ctx = Context::default();
-    let mut ui = UiState::default();
     assert!(binding(&r).is_null());
-    assert!(!has_text(&frame(&r, &ctx, &mut ui), "Level"));
+    assert!(!frame(&r).says("Level"));
 
     fire(&mut r, "show");
     r.step(&step);
@@ -116,9 +95,8 @@ fn condition_controls_normalized_observe_and_exit_effect_keeps_the_gauge_drawn()
     );
     for _ in 0..4 {
         r.step(&step);
-        frame(&r, &ctx, &mut ui);
     }
-    assert!(has_text(&frame(&r, &ctx, &mut ui), "Level"));
+    assert!(frame(&r).says("Level"));
 
     fire(&mut r, "hide");
     r.step(&step);
@@ -128,11 +106,11 @@ fn condition_controls_normalized_observe_and_exit_effect_keeps_the_gauge_drawn()
         r.observation().metrics["ui_effects"]["active"][0]["id"],
         "exit"
     );
-    assert!(has_text(&frame(&r, &ctx, &mut ui), "Level"));
+    assert!(frame(&r).says("Level"));
     for _ in 0..4 {
         r.step(&step);
     }
-    assert!(!has_text(&frame(&r, &ctx, &mut ui), "Level"));
+    assert!(!frame(&r).says("Level"));
     fire(&mut r, "show");
     assert_eq!(binding(&r), 0.0);
 }
@@ -140,8 +118,6 @@ fn condition_controls_normalized_observe_and_exit_effect_keeps_the_gauge_drawn()
 #[test]
 fn screen_fade_is_fixed_step_localized_and_resumes_from_checkpoint() {
     let mut r = runtime(world());
-    let ctx = Context::default();
-    let mut ui = UiState::default();
     let step = ActionMap::default();
     assert_eq!(fade(&r), json!({"amount":0.0,"caption":"Transition"}));
     fire(&mut r, "cover");
@@ -155,13 +131,16 @@ fn screen_fade_is_fixed_step_localized_and_resumes_from_checkpoint() {
     })
     .unwrap();
     assert_eq!(fade(&r)["caption"], "Fondu");
-    let shapes = frame(&r, &ctx, &mut ui);
-    assert!(has_text(&shapes, "Fondu"));
-    assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(rect)
-        if rect.rect.size() == Vec2::new(960.0, 540.0)
-            && rect.fill == Color32::BLACK.gamma_multiply(0.5))));
+    let hud = frame(&r);
+    assert!(hud.says("Fondu"));
+    let covers = |(at, c): &(hud::Rect, axiom_ui::Color)| {
+        hud::holds(*at, [0.0, 0.0, 960.0, 540.0])
+            && [c.r, c.g, c.b] == [0; 3]
+            && c.a.abs_diff(128) <= 1
+    };
+    assert!(hud.boxes().iter().any(covers), "half covered");
     fire(&mut r, "caption");
-    assert!(has_text(&frame(&r, &ctx, &mut ui), "Pret"));
+    assert!(frame(&r).says("Pret"));
     assert_eq!(
         fade(&r)["amount"],
         0.5,
@@ -183,7 +162,7 @@ fn screen_fade_is_fixed_step_localized_and_resumes_from_checkpoint() {
         r.step(&step);
         assert_eq!(fade(&r)["amount"], amount);
     }
-    assert!(!has_text(&frame(&r, &ctx, &mut ui), "Pret"));
+    assert!(!frame(&r).says("Pret"));
 }
 
 #[test]

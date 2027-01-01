@@ -86,3 +86,26 @@ egui 現在只剩五種用途:
 ## Phase 5 — 執行協定
 
 沿用 PLAN.md。另外:編譯集中在一批改完並自審之後才跑;Codex 審查目前暫停,範圍記錄下來,每批都標明「未經 Codex 審查」。
+
+## 補記
+
+### 2027-01-01:M10a
+
+- 遊戲介面的 egui 版本全部刪除,約 3,700 行。`tests/ui_boundary.rs` 檢查這些模組不再提到 egui。
+- **決策 #2 的重試時機**:只在換世界時重試。同一個世界裡改內容不會重試,因為原因多半是 GPU 或字型;要重試就重開 Play。
+- **決策 #3 的入口就是 `ContentHud`**,沒有另外做一個型別:公開了 `mark_drawn`、`controls`、`focus`、`commands`。整合測試共用的寫法在 `tests/hud/mod.rs`。
+- **版面比對**:移除前把 egui 排出的版面錄成 `tests/data/egui-hud-layout.json`(7 個場景、5 種視窗),`content_hud_layout.rs` 照舊逐項比對。
+- 被刪除的測試由誰接手:
+
+| 刪除的測試 | 原本斷言 | 接手 |
+|---|---|---|
+| `bound_ui` 的 5 個九宮格測試 | egui 網格的頂點與 UV | 網格是 Axiom UI 的,它自己有測試;引擎這邊檢查畫的是九宮格、畫在按鈕或面板的範圍(`ui_panels`) |
+| `game_raw_input_routes_pointer_and_keyboard_separately` | Game 分頁給遊戲的 egui 哪些事件 | 函式不在了;規則由 `the_game_tab_has_the_huds_in_its_area` 檢查 |
+| `game_tab_hud_keeps_the_maximized_layout_scaled_into_the_game_area` | Game 分頁的版面等於全螢幕的縮小版 | `the_game_tab_keeps_the_maximized_layout_of_the_content_hud`、`the_scale_of_the_game_tabs_hud_has_bounds` |
+| `a_modal_page_covers_the_compact_session_buttons` | 對話頁蓋住 Restart | `a_modal_page_covers_the_bars_but_not_the_controls_of_the_editor` |
+| `without_chrome_nothing_of_the_tools_is_drawn`、`the_development_bar_is_measured_in_window_pixels_under_egui_zoom` | `--no-chrome` 沒有列;列高以視窗像素計 | `the_developer_bar_runs_pauses_restarts_and_ends_the_game`(加了 200 % 的視窗) |
+| `the_fps_hud_has_a_menu_a_round_and_a_result` 裡關於宿主列的部分 | HUD 有自己的選單時沒有宿主列 | `a_menu_of_the_game_takes_the_place_of_the_bar` |
+| `the_dialog_line_switches_to_the_content_font_once_installed` | 第二幀起用內容的字型 | `the_dialog_line_is_drawn_in_the_content_font`(第一幀就是) |
+
+- 刪除範例 `ui_font_bench` 與 `ui_layout_bench`(量的是 egui);`capacity_bench` 與 `content_hud_bench` 改成只量 Axiom UI,`capacity_bench` 的 `frame` 數字和以前不能比。
+- 沒有自動測試的:「截圖缺了介面就失敗」在 `App::frame` 裡,需要真的視窗。

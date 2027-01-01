@@ -159,7 +159,7 @@ impl Painter<'_> {
             return;
         }
         let texture = self.marks.image(image);
-        let [w, h] = image.image.size;
+        let [w, h] = image.size;
         let [x, y, rw, rh] = rect;
         self.marks.list.push(DisplayCmd::DrawImage {
             texture,
@@ -428,12 +428,13 @@ mod tests {
     #[test]
     fn name_tags_have_the_look_of_the_theme_and_take_no_press() {
         let mut runtime = town();
-        let mut content = crate::content_hud::ContentHud::new();
+        let fonts = std::sync::Arc::new(FontSystem::with_system_defaults());
+        let mut content = crate::content_hud::ContentHud::with_fonts(fonts.clone());
         let g = runtime.state().gameplay.as_ref();
         content
             .prepare(g, 1920, 1080, 1.5, Default::default())
             .unwrap();
-        let mut huds = PluginHuds::with_fonts(content.fonts());
+        let mut huds = PluginHuds::with_fonts(fonts);
         let prepare = |huds: &mut PluginHuds, runtime: &WorldRuntime| {
             huds.prepare(runtime, HudView::default(), 1920, 1080, 1.5)
                 .unwrap();
@@ -544,7 +545,7 @@ mod tests {
         painter.image([4.0, f32::NAN, 60.0, 70.0], "tracker", [255; 4]);
         painter.image([4.0, 5.0, 60.0, 70.0], "tracker", [255, 255, 255, 0]);
         marks.list.validate().unwrap();
-        let [w, h] = gameplay.unwrap().images["tracker"].image.size;
+        let [w, h] = gameplay.unwrap().images["tracker"].size;
         assert_eq!(
             marks.list.commands,
             [DisplayCmd::DrawImage {

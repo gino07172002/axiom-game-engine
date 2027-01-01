@@ -1,7 +1,7 @@
 //! Generic player-control contexts. All scheduled simulations continue to run.
-use crate::{ui::Action, world::RuntimeRegistry};
+use crate::world::RuntimeRegistry;
 use anyhow::{ensure, Context, Result};
-use axiom_core::{gameplay::RuntimeCommand, valid_id, World};
+use axiom_core::{valid_id, World};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -149,31 +149,6 @@ impl Contexts {
     }
     pub fn observation(&self) -> Value {
         json!({"context":self.active,"capture_pointer":self.capture()})
-    }
-    pub fn draw(&self, ctx: &egui::Context, actions: &mut Vec<Action>, next_key: Option<&str>) {
-        egui::TopBottomPanel::top("input_contexts").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("CONTROL");
-                for (id, context) in &self.config.contexts {
-                    if ui
-                        .selectable_label(id == &self.active, &context.label)
-                        .clicked()
-                    {
-                        actions.push(Action::Gameplay(RuntimeCommand::Call {
-                            capability: "input".into(),
-                            action: "activate".into(),
-                            args: json!({"context":id}),
-                        }));
-                    }
-                }
-                if let Some(key) = next_key {
-                    ui.label(format!(
-                        "{} · switch control",
-                        key.strip_prefix("Key").unwrap_or(key)
-                    ));
-                }
-            });
-        });
     }
 }
 

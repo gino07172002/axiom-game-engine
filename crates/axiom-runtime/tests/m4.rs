@@ -7,6 +7,8 @@ use axiom_runtime::{scenario, ActionMap, WorldRuntime};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+mod hud;
+
 fn world() -> World {
     ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/m4"),
@@ -319,63 +321,20 @@ fn declared_quest_endings_follow_real_choices_and_hero_death() {
 #[test]
 fn compact_quest_choices_stay_visible_and_click_through_the_shared_command_path() {
     let mut r = runtime();
-    let ctx = egui::Context::default();
-    axiom_runtime::ui::configure(&ctx);
-    let mut ui = axiom_runtime::ui::UiState {
-        playing: true,
-        ..Default::default()
-    };
-    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
-    let mut frame = |events: Vec<egui::Event>| {
-        let mut actions = vec![];
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                events,
-                ..Default::default()
-            },
-            |ctx| actions = r.draw_ui(ctx, &mut ui),
-        );
-        (actions, ui.targets.clone())
-    };
-    frame(vec![]);
-    let (_, targets) = frame(vec![]);
+    let mut hud = hud::Hud::new(&r, [960, 600], true);
+    let key = hud.hud.controls().map(|(k, _)| k.to_owned());
+    let key = { key }.find(|k| k.ends_with("/accept")).unwrap();
+    let rect = hud.control(&key).unwrap();
+    assert!(hud::holds([0.0, 0.0, 960.0, 600.0], rect), "{rect:?}");
     assert!(
-        ctx.available_rect().height() > 300.0,
-        "quest panel covered the playable viewport"
-    );
-    let rect = targets["choice/accept"];
-    assert!(screen.contains_rect(rect), "{rect:?}");
-    assert!(
-        rect.height() < 60.0,
+        rect[3] < 60.0,
         "choice expanded to fill the viewport: {rect:?}"
     );
-    let position = rect.center();
-    frame(vec![
-        egui::Event::PointerMoved(position),
-        egui::Event::PointerButton {
-            pos: position,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::NONE,
-        },
-    ]);
-    let (actions, _) = frame(vec![egui::Event::PointerButton {
-        pos: position,
-        button: egui::PointerButton::Primary,
-        pressed: false,
-        modifiers: egui::Modifiers::NONE,
-    }]);
-    let command = actions
-        .into_iter()
-        .find_map(|a| {
-            if let axiom_runtime::ui::Action::Gameplay(command) = a {
-                Some(command)
-            } else {
-                None
-            }
-        })
-        .expect("choice click did not emit a gameplay command");
+    // The middle of the window is the game's.
+    assert!(!hud.hud.claims(480.0, 250.0), "the quest covers the game");
+    let Some(axiom_runtime::ui::Action::Gameplay(command)) = hud.click(&key) else {
+        panic!("choice click did not emit a gameplay command")
+    };
     r.command(&command).unwrap();
     assert_eq!(r.observation().metrics["gameplay"]["node"], "quest.active");
 }

@@ -1,11 +1,11 @@
 //! Editor follow-ups driven by real egui input: readable diff lines (Proposals / History),
 //! the Shader source card at 1366×768, the Tags summary row, prefab override markers with
-//! Revert / Apply to Prefab (compared with ACL `prefab revert|apply`) and the Game tab HUD
-//! laid out like Play Maximized and scaled into the game area.
+//! Revert / Apply to Prefab (compared with ACL `prefab revert|apply`) and the scale of the Game
+//! tab's HUD.
 use super::{Action, Dock, Editor};
 use crate::world::WorldRuntime;
-use axiom_core::{gameplay::Region, Request, Store, World};
-use egui::{epaint::Shape, pos2, vec2, Event, Modifiers, PointerButton, Pos2, Rect};
+use axiom_core::{Request, Store, World};
+use egui::{epaint::Shape, vec2, Event, Modifiers, PointerButton, Pos2, Rect};
 use serde_json::json;
 
 fn package(name: &str) -> World {
@@ -56,7 +56,6 @@ impl Harness {
         let mut editor = Editor::new(world.clone(), 1, None);
         editor.set_component_hints(&registry.authoring);
         let ctx = egui::Context::default();
-        crate::ui::configure(&ctx);
         Self {
             ctx,
             editor,
@@ -359,112 +358,10 @@ fn prefab_commands_are_blocked_during_play_and_without_selection() {
         .is_some_and(|r| r.contains("stop Play")));
 }
 
-/// Area rectangles of the HUD regions drawn in `ctx`, by region.
-fn hud_areas(ctx: &egui::Context) -> Vec<(Region, Rect)> {
-    [
-        Region::TopLeft,
-        Region::Top,
-        Region::TopRight,
-        Region::Left,
-        Region::Center,
-        Region::Right,
-        Region::BottomLeft,
-        Region::Bottom,
-        Region::BottomRight,
-    ]
-    .into_iter()
-    .filter_map(|region| {
-        ctx.memory(|m| m.area_rect(egui::Id::new(("bound_region", region))))
-            .map(|r| (region, r))
-    })
-    .collect()
-}
-
 #[test]
-fn game_tab_hud_keeps_the_maximized_layout_scaled_into_the_game_area() {
-    let runtime = WorldRuntime::new(package("axiom-town"), 1, crate::installed_registry()).unwrap();
-    // Play Maximized: the HUD in the whole window (1280×720 points).
+fn the_scale_of_the_game_tabs_hud_has_bounds() {
     let window = vec2(1280.0, 720.0);
-    let maximized = egui::Context::default();
-    let mut ui = crate::ui::UiState::default();
-    for _ in 0..3 {
-        let _ = maximized.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window)),
-                ..Default::default()
-            },
-            |ctx| {
-                runtime.draw_ui(ctx, &mut ui);
-            },
-        );
-    }
-    let reference = hud_areas(&maximized);
-    assert!(!reference.is_empty(), "Axiom Town draws HUD regions");
-    // Game tab: a 640×360 game area at (300, 120) of the same window.
-    let area = Rect::from_min_size(pos2(300.0, 120.0), vec2(640.0, 360.0));
-    let scale = super::game::hud_scale(area.size(), window);
-    assert_eq!(scale, 0.5);
-    let game = egui::Context::default();
-    let mut ui = crate::ui::UiState::default();
-    let mut out = None;
-    for _ in 0..3 {
-        let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window)),
-            ..Default::default()
-        };
-        let mut input = crate::app::game_raw_input(raw, area, false, false, false);
-        super::game::scale_game_input(&mut input, scale, 1.0);
-        out = Some(game.run(input, |ctx| {
-            runtime.draw_ui(ctx, &mut ui);
-        }));
-    }
-    assert_eq!(out.unwrap().pixels_per_point, 0.5, "drawn at half size");
-    let origin = super::game::hud_rect(area, scale).min;
-    let tab = hud_areas(&game);
-    assert_eq!(tab.len(), reference.len());
-    for ((region, max), (r2, small)) in reference.iter().zip(&tab) {
-        assert_eq!(region, r2);
-        // Same layout in the game's points (relative to the game area) up to text rows
-        // snapped to whole physical pixels at half the density (a few points per panel) ...
-        let moved = small.translate(-origin.to_vec2());
-        // (an anchored edge moves by at most the size difference).
-        let near = |a: f32, b: f32, size: f32| (a - b).abs() <= 2.0 + 0.05 * size;
-        assert!(
-            near(moved.min.x, max.min.x, max.width())
-                && near(moved.min.y, max.min.y, max.height())
-                && near(moved.width(), max.width(), max.width())
-                && near(moved.height(), max.height(), max.height()),
-            "{region:?}: tab {moved:?} vs maximized {max:?}"
-        );
-        // ... which on screen is the maximized rectangle at half size inside the area.
-        let on_screen = Rect::from_min_max(
-            (small.min.to_vec2() * scale).to_pos2(),
-            (small.max.to_vec2() * scale).to_pos2(),
-        );
-        assert!(
-            area.expand(1.0).contains_rect(on_screen),
-            "{region:?} {on_screen:?}"
-        );
-    }
-    // Pointer positions follow: editor (400, 200) is game (800, 400).
-    let mut input = egui::RawInput {
-        screen_rect: Some(area),
-        events: vec![
-            Event::PointerMoved(pos2(400.0, 200.0)),
-            press(pos2(400.0, 200.0), PointerButton::Primary, true),
-        ],
-        ..Default::default()
-    };
-    super::game::scale_game_input(&mut input, scale, 1.5);
-    assert_eq!(input.screen_rect, Some(super::game::hud_rect(area, 0.5)));
-    assert!(matches!(input.events[0], Event::PointerMoved(p) if p == pos2(800.0, 400.0)));
-    assert!(
-        matches!(input.events[1], Event::PointerButton { pos, .. } if pos == pos2(800.0, 400.0))
-    );
-    assert_eq!(
-        input.viewports[&egui::ViewportId::ROOT].native_pixels_per_point,
-        Some(0.75)
-    );
+    assert_eq!(super::game::hud_scale(vec2(640.0, 360.0), window), 0.5);
     // Bounds: a full-window game area is 1×; a tiny one stops at the minimum.
     assert_eq!(super::game::hud_scale(window, window), 1.0);
     assert_eq!(

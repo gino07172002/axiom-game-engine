@@ -1,8 +1,5 @@
 //! Fixed-step generic executor. Installed system factories provide optional gameplay.
-use crate::{
-    presentation::{Instance, RenderFrame, RenderView},
-    ui::{Action, UiState},
-};
+use crate::presentation::{Instance, RenderFrame, RenderView};
 use anyhow::{ensure, Context, Result};
 use axiom_core::gameplay::RuntimeCommand;
 use axiom_core::*;
@@ -4055,12 +4052,6 @@ impl WorldRuntime {
         Some((id.clone(), g.pages.contains(id)))
     }
 
-    /// `ui_layout` of the HUD last drawn with `ui` (plan M3); none without a
-    /// `ui.document` or before a frame placed any region or panel.
-    pub fn ui_layout_observation(&self, ui: &UiState) -> Option<serde_json::Value> {
-        crate::bound_ui::layout_observation(self.state.gameplay.as_ref()?, &ui.layout)
-    }
-
     /// The HUDs of the systems that take input now, with the systems' IDs, in schedule order.
     pub fn huds(&self) -> impl Iterator<Item = (&str, &dyn crate::plugin_hud::Hud)> {
         self.systems.iter().filter_map(|(id, system)| {
@@ -4078,41 +4069,6 @@ impl WorldRuntime {
         key.map(String::as_str)
     }
 
-    pub fn draw_ui(&self, ctx: &egui::Context, ui: &mut UiState) -> Vec<Action> {
-        let mut actions = vec![];
-        // Without the HUDs of the systems the generic bar still starts, pauses and quits.
-        if ui.bars {
-            // Axiom UI draws them, and the console.
-        } else if ui.plugin_hud && self.huds().any(|(_, hud)| hud.menu()) {
-            crate::ui::draw_overlays(ctx, &self.state, ui, &mut actions);
-        } else {
-            actions = crate::ui::draw_generic(ctx, &self.state, ui);
-        }
-        if let Some(contexts) = self.state.contexts.as_ref().filter(|_| !ui.bars) {
-            contexts.draw(ctx, &mut actions, self.next_context_key());
-        }
-        if ui.content_hud && !ui.bars {
-            let points = ctx.available_rect().top() - ctx.screen_rect().top();
-            ui.hud_top = points.max(0.0) * ctx.pixels_per_point();
-        }
-        if let Some(g) = self.state.gameplay.as_ref().filter(|_| !ui.content_hud) {
-            let fx = self
-                .system::<crate::ui_effects::UiEffects>()
-                .map(|s| s as &dyn crate::ui_effects::EffectVisuals);
-            actions.extend(crate::bound_ui::draw(ctx, g, ui, fx));
-        }
-        if let Some(error) = self.state.events.fault.as_ref().filter(|_| !ui.bars) {
-            egui::Window::new("Event delivery stopped")
-                .collapsible(false)
-                .show(ctx, |p| {
-                    p.label(
-                        "Simulation is stopped. Repair the event rules in the editor or console.",
-                    );
-                    p.monospace(error.to_string());
-                });
-        }
-        actions
-    }
     /// Sets or clears the engine-level camera override (used by `camera.override` & `snapshot`).
     pub fn set_camera_override(&mut self, ov: Option<CameraOverride>) {
         self.camera_override = ov;

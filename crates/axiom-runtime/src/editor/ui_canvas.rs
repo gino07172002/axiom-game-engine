@@ -5,7 +5,7 @@ use super::canvas::CanvasCell;
 use super::panel::{Image, Images};
 use crate::{
     bound_ui::PreparedImage,
-    content_hud::{draws_image, straight_alpha, ContentHud, HudInput},
+    content_hud::{draws_image, ContentHud, HudInput},
     gameplay::Gameplay,
     marks::{Marks, Painter},
     nameplate::{self, Nameplate},
@@ -53,9 +53,8 @@ impl Pictures {
             if self.0.iter().any(|kept| kept.handle() == *handle) || !drawn(*handle) {
                 continue;
             }
-            let [w, h] = image.image.size.map(|v| v as u32);
-            let rgba = straight_alpha(image);
-            self.0.push(images.add_as(*handle, [w, h], rgba));
+            let pixels = image.rgba.clone();
+            self.0.push(images.add_as(*handle, image.size, pixels));
         }
     }
 }

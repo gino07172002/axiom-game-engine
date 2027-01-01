@@ -1,11 +1,10 @@
 //! The content HUD (`ui.document`) drawn by Axiom UI (plan M2): the engine's document is
 //! converted once per content into the adapter's schema, lowered to a display list from a
 //! snapshot of the gameplay state whenever that snapshot (or the window) changes, and drawn over
-//! the frame after egui.
+//! the frame.
 //!
-//! The adapter also draws what the egui HUD draws besides the document's widgets
-//! (`bound_ui::draw`): the session controls, the default interaction prompt, the fault and the
-//! last output line.
+//! Besides the document's widgets the adapter draws the session controls, the default
+//! interaction prompt, the fault and the last output line.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -25,7 +24,7 @@ use crate::ui_host::Pointer;
 
 /// Prefix of the IDs of the adapter's session controls (save, load and locale buttons).
 const SESSION: &str = "axiom.session.";
-/// Logical pixels one wheel notch scrolls the bottom panel by (egui's).
+/// Logical pixels one wheel notch scrolls the bottom panel by.
 pub(crate) const WHEEL: f32 = 40.0;
 
 /// The engine's `ui.document` in the adapter's schema (the two are kept field-compatible; a
@@ -46,7 +45,7 @@ fn scalar(v: &axiom_core::gameplay::Scalar) -> adapter::Scalar {
 }
 
 /// The gameplay state the document shows. Texts the engine resolves itself (speaker, line,
-/// choices, prompt) are given resolved, so they read exactly as the egui HUD shows them.
+/// choices, prompt) are given resolved.
 pub(crate) fn snapshot(g: &Gameplay, doc: &adapter::UiDocument) -> adapter::UiRuntimeSnapshot {
     let c = &g.compiled;
     let node = g.node.map(|n| &c.nodes[n]);
@@ -140,7 +139,7 @@ fn flashes(g: &Gameplay, effects: &BTreeMap<String, adapter::WidgetVisualOverrid
 
 /// Refuses a document with an ID under [`SESSION`]: the HUD could not tell the adapter's session
 /// controls from the author's (an authored `axiom.session.save` must run its own command). The
-/// host falls back to the egui HUD, which has no such IDs.
+/// host says so and shows no HUD.
 fn check_reserved(g: &Gameplay) -> Result<()> {
     let widgets = g.compiled.widgets.iter();
     for id in widgets.map(axiom_core::gameplay::bound_widget_id) {
@@ -212,8 +211,8 @@ struct Marks {
     focused: Option<String>,
 }
 
-/// A keyboard move of the focus among the controls of an open modal page (`bound_ui::draw`), or
-/// without one among all controls: there nothing is focused until Tab.
+/// A keyboard move of the focus among the controls of an open modal page, or without one among
+/// all controls: there nothing is focused until Tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Nav {
     Next,
@@ -273,25 +272,12 @@ impl Gpu {
             if self.uploaded.contains(handle) || !draws_image(commands, *handle) {
                 continue;
             }
-            let [w, h] = image.image.size;
-            let rgba = straight_alpha(image);
-            self.renderer.upload_rgba_texture(
-                &self.device,
-                queue,
-                *handle,
-                w as u32,
-                h as u32,
-                &rgba,
-            );
+            let ([w, h], rgba) = (image.size, &image.rgba);
+            let renderer = &mut self.renderer;
+            renderer.upload_rgba_texture(&self.device, queue, *handle, w, h, rgba);
             self.uploaded.push(*handle);
         }
     }
-}
-
-/// Axiom UI draws images with straight alpha; egui keeps them premultiplied.
-pub(crate) fn straight_alpha(image: &PreparedImage) -> Vec<u8> {
-    let pixels = image.image.pixels.iter();
-    pixels.flat_map(|c| c.to_srgba_unmultiplied()).collect()
 }
 
 /// What a target does when used.
@@ -518,7 +504,7 @@ pub struct ContentHud {
     fonts: Arc<FontSystem>,
     /// Content fonts in `fonts` by their document ID, with the engine's name for the file's
     /// bytes.
-    loaded_fonts: BTreeMap<String, egui::FontFamily>,
+    loaded_fonts: BTreeMap<String, String>,
     /// Another HUD draws with `fonts` too, with the same files: none is taken away here.
     shares_fonts: bool,
     /// The document's images by ID with their handles, and the last handle given out. An image
@@ -571,7 +557,7 @@ impl ContentHud {
         }
     }
 
-    fn with_fonts(fonts: Arc<FontSystem>) -> Self {
+    pub(crate) fn with_fonts(fonts: Arc<FontSystem>) -> Self {
         Self {
             world: 0,
             generation: 0,
@@ -602,11 +588,6 @@ impl ContentHud {
             failure: None,
             area: None,
         }
-    }
-
-    /// The fonts the HUD draws with: the system's, and the content's under their document IDs.
-    pub(crate) fn fonts(&self) -> Arc<FontSystem> {
-        self.fonts.clone()
     }
 
     /// The last [`Self::render_or_fail`] drew nothing, and the host has not taken why yet.
@@ -701,7 +682,7 @@ impl ContentHud {
                 .slider_values
                 .insert(drag.slider.id.clone(), drag.value);
         }
-        // Content without a document shows only the prompt, as in egui.
+        // Content without a document shows only the prompt.
         let document = g.compiled.ui.is_some();
         let mut shown = Shown {
             snapshot,
@@ -806,10 +787,9 @@ impl ContentHud {
         Ok(())
     }
 
-    /// The targets of the last lowering with what using each does, under the rules of the
-    /// egui HUD (`bound_ui.rs`): buttons, choices and sliders do nothing while the game is
-    /// paused or the console is open, and under an open modal page only that page's buttons
-    /// can be used (its scrim covers the rest).
+    /// The targets of the last lowering with what using each does: buttons, choices and sliders
+    /// do nothing while the game is paused or the console is open, and under an open modal page
+    /// only that page's buttons can be used (its scrim covers the rest).
     fn build_targets(&mut self, g: &Gameplay, live: bool) {
         self.targets.clear();
         self.areas.clear();
@@ -845,7 +825,7 @@ impl ContentHud {
                 order: 0,
             };
             if let Kind::SessionControl { action, .. } = &hit.kind {
-                // They work while paused, as the egui HUD's do.
+                // They work while paused.
                 let run = match action.as_str() {
                     "save" => Some(Run::Save),
                     "load" => Some(Run::Load),
@@ -927,8 +907,8 @@ impl ContentHud {
                 .position(|id| id == &target.id);
             target.order = at.map_or(0, |at| at + 1);
         }
-        // The default prompt is not in the observation: it is not interactive (the egui HUD's
-        // is not either), so presses on it go on to the game.
+        // The default prompt is not in the observation: it is not interactive, so presses on it
+        // go on to the game.
         let regions = observation.regions.iter().enumerate();
         self.areas
             .extend(regions.map(|(i, r)| (r.rect, region_surface(observation, i))));
@@ -1101,15 +1081,27 @@ impl ContentHud {
         self.focus = Some(key.to_owned());
     }
 
-    #[cfg(test)]
-    pub(crate) fn mark_drawn(&mut self) {
+    /// Takes what was prepared for drawn, as [`Self::render`] does: for a host without a window,
+    /// which can use the HUD then ([`Self::pointer`], [`Self::key`]).
+    pub fn mark_drawn(&mut self) {
         self.drawn = true;
+    }
+
+    /// The keys and places (x, y, width, height in window pixels) of the buttons, choices and
+    /// sliders: `button/ID`, `choice/N/WIDGET/ID` (`N` is the length of `WIDGET`), `slider/ID`.
+    pub fn controls(&self) -> impl Iterator<Item = (&str, [f32; 4])> {
+        let targets = self.targets.iter();
+        targets.map(|t| (t.key.as_str(), t.rect.map(|v| v * self.scale)))
+    }
+
+    /// The key of the control that has the keyboard.
+    pub fn focus(&self) -> Option<&str> {
+        self.focus.as_deref()
     }
 
     #[cfg(test)]
     pub(crate) fn target_centre(&self, key: &str) -> Option<(f32, f32)> {
-        let t = self.targets.iter().find(|t| t.key == key)?;
-        let [x, y, w, h] = t.rect.map(|v| v * self.scale);
+        let (_, [x, y, w, h]) = self.controls().find(|(k, _)| *k == key)?;
         Some((x + w / 2.0, y + h / 2.0))
     }
 
@@ -1280,12 +1272,12 @@ impl ContentHud {
         });
         for (id, font) in &g.fonts {
             // Loading an ID again replaces its font.
-            if self.loaded_fonts.get(id) != Some(&font.family) {
+            if self.loaded_fonts.get(id) != Some(&font.name) {
                 self.fonts
                     .load_font_bytes_shared(id, font.bytes.to_vec())
                     .map_err(anyhow::Error::msg)
                     .with_context(|| format!("load font {}", font.path))?;
-                self.loaded_fonts.insert(id.clone(), font.family.clone());
+                self.loaded_fonts.insert(id.clone(), font.name.clone());
             }
         }
         for (id, image) in &g.images {
@@ -1297,7 +1289,7 @@ impl ContentHud {
                 },
                 |(handle, _)| *handle,
             );
-            let [w, h] = image.image.size;
+            let [w, h] = image.size;
             self.textures.insert(
                 id.clone(),
                 adapter::UploadedTextureInfo {
@@ -1322,7 +1314,7 @@ impl ContentHud {
     }
 
     /// What the last lowering draws.
-    pub(crate) fn commands(&self) -> &[DisplayCmd] {
+    pub fn commands(&self) -> &[DisplayCmd] {
         self.list.as_ref().map_or(&[], |list| &list.commands)
     }
 
@@ -1336,10 +1328,10 @@ impl ContentHud {
         self.observation.as_ref()
     }
 
-    /// `observe`'s `ui_layout` (plan M3) in window pixels, as the egui HUD reports it
-    /// (`bound_ui::layout_observation`): the document's regions (with the session controls in the
-    /// top-right one), its panels and the widgets in them; not the bottom document panel or the
-    /// widgets outside panels. None when no region or panel is drawn.
+    /// `observe`'s `ui_layout` (plan M3) in window pixels: the document's regions (with the
+    /// session controls in the top-right one), its panels and the widgets in them; not the
+    /// bottom document panel or the widgets outside panels. None when no region or panel is
+    /// drawn.
     pub fn ui_layout(&self) -> Option<serde_json::Value> {
         let mut observation = self.observation.clone()?;
         observation.widgets.retain(|w| w.panel.is_some());
@@ -1580,9 +1572,8 @@ mod tests {
         h.targets.iter().find(is).unwrap().key.clone()
     }
 
-    /// A click on each ADV choice runs the `choose` command the egui HUD runs for it; paused,
-    /// the same click is taken but runs nothing; a press that moves to another choice before
-    /// its release runs nothing; a press beside the HUD is not taken.
+    /// A click on each ADV choice runs its `choose` command; paused, the same click is taken but
+    /// runs nothing; a press that moves to another choice before its release runs nothing; a press beside the HUD is not taken.
     #[test]
     fn clicks_on_the_adv_choices_run_their_choose_command() {
         let mut r = pack("adv");
@@ -1779,8 +1770,7 @@ mod tests {
         o.panels.iter().map(|p| p.id.as_str()).collect()
     }
 
-    /// A root panel with nothing visible in it is not drawn (the egui HUD skips it) until it has
-    /// something to show.
+    /// A root panel with nothing visible in it is not drawn until it has something to show.
     #[test]
     fn empty_root_panels_are_left_out_until_they_show_something() {
         let r = pack("axiom-town");
@@ -2067,7 +2057,7 @@ mod tests {
             *font = Arc::new(crate::bound_ui::PreparedFont {
                 path: font.path.clone(),
                 bytes: Arc::new(bytes),
-                family: egui::FontFamily::Name("ui:changed".into()),
+                name: "ui:changed".into(),
             });
         }
         h.source = None;

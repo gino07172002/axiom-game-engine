@@ -2,7 +2,7 @@ use crate::{
     bridge::Bridge,
     editor::{self, Editor},
     render::Renderer,
-    ui::{self, Action, UiState},
+    ui::{Action, UiState},
     world::{ActionMap, Observation, RuntimeRegistry, WorldRuntime, FIXED_DT},
 };
 use anyhow::{Context, Result};
@@ -183,7 +183,7 @@ struct App {
     /// the last frame.
     play_bars: Option<crate::play_bars::PlayBars>,
     bar_commands: Vec<crate::play_bars::BarCommand>,
-    /// The release of a press the content HUD took is still to come though egui draws it now.
+    /// The release of a press the content HUD took is still to come though the HUD is off now.
     hud_release: bool,
     /// Where the two HUDs were last laid out; none while nothing plays or the Game tab is hidden.
     hud_place: Option<HudPlace>,
@@ -195,8 +195,8 @@ struct App {
     bars_cursor: ([f32; 2], bool),
     /// The whole window in egui points: with the bars egui's own screen is what they leave.
     screen: egui::Rect,
-    /// The HUDs of gameplay systems drawn by Axiom UI (plan M3), under the content HUD, and the actions of clicks on them since the last frame, each with
-    /// the world it was made in and the system it is for.
+    /// The HUDs of gameplay systems (plan M3), under the content HUD, and the actions of clicks
+    /// on them since the last frame, each with the world it was made in and the system it is for.
     plugin_huds: Option<crate::plugin_hud::PluginHuds>,
     plugin_actions: std::collections::VecDeque<(
         (u64, i64),
@@ -204,7 +204,7 @@ struct App {
         String,
         crate::plugin_hud::HudCommand,
     )>,
-    /// Clicks on the content HUD since the last frame, run with the frame's egui actions.
+    /// Clicks on the content HUD since the last frame, run with the frame's other actions.
     /// They run one per frame ([`Self::take_hud_action`]), each with the world
     /// and the content (the HUD's generation) it was made in and the key of its target.
     hud_actions: HudActions,
@@ -319,16 +319,12 @@ struct App {
     requester: Author,
     /// Closing: pending commits are flushed, no new runtime builds start.
     closing: bool,
-    /// Game interface during Play in the editor's Game tab: its own egui context whose screen
-    /// is the tab's game area (created on first use, kept for the session).
-    game_ctx: Option<egui::Context>,
+    /// The fonts all parts of the interface draw with, in a window.
+    interface_fonts: Option<Arc<axiom_ui::FontSystem>>,
+    /// The world a part of the game's interface could not be drawn in, and why.
+    interface_off: Option<(u64, String)>,
     /// The game has keyboard (and locked mouse) input inside the Game tab.
     game_input: bool,
-    /// The game context got pointer events last frame (a `PointerGone` follows on leaving).
-    game_pointer: bool,
-    /// The game interface style (`ui::configure`); the editor installs its own theme while it
-    /// draws, so Play Maximized puts this one back.
-    game_style: Arc<egui::Style>,
     /// Seconds since the editor's GPU allocator readout was refreshed (every 2 s).
     gpu_alloc_elapsed: f32,
     /// Play without editor under `AXIOM_GPU_TIMING=1`: summed section ms, summed total ms and
@@ -397,59 +393,6 @@ pub(crate) struct BehaviorOverlay {
     pub(crate) labels: Vec<([f32; 2], String)>,
 }
 
-impl BehaviorOverlay {
-    fn paint(&self, ctx: &egui::Context) {
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("behavior_overlay"),
-        ));
-        for ([ax, ay], [bx, by], occupied) in &self.zones {
-            let color = if *occupied {
-                egui::Color32::from_rgb(255, 92, 140)
-            } else {
-                egui::Color32::from_rgb(120, 230, 210)
-            };
-            painter.line_segment(
-                [egui::pos2(*ax, *ay), egui::pos2(*bx, *by)],
-                egui::Stroke::new(if *occupied { 2.0_f32 } else { 1.0 }, color),
-            );
-        }
-        for ([ax, ay], [bx, by]) in &self.routes {
-            painter.line_segment(
-                [egui::pos2(*ax, *ay), egui::pos2(*bx, *by)],
-                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(170, 240, 120)),
-            );
-        }
-        for ([ax, ay], [bx, by]) in &self.focus {
-            painter.line_segment(
-                [egui::pos2(*ax, *ay), egui::pos2(*bx, *by)],
-                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 205, 90)),
-            );
-        }
-        for ([x, y], text) in &self.labels {
-            let galley = painter.layout_no_wrap(
-                text.clone(),
-                egui::FontId::monospace(12.0),
-                egui::Color32::WHITE,
-            );
-            let rect = egui::Rect::from_center_size(
-                egui::pos2(*x, *y),
-                galley.size() + egui::vec2(8.0, 4.0),
-            );
-            painter.rect_filled(rect, 3.0, egui::Color32::from_black_alpha(170));
-            painter.galley(
-                rect.min + egui::vec2(4.0, 2.0),
-                galley,
-                egui::Color32::WHITE,
-            );
-        }
-    }
-}
-
-/// The input the Game tab's egui context gets this frame: the window's input with the tab's
-/// game area as its screen, pointer events only while `pointer`, keyboard and text only while
-/// `keyboard` (never Esc, which gives the keyboard back to the editor). `left` adds a
-/// `PointerGone` when the pointer just left the game.
 /// Raw mouse-look motion after the player's sensitivity and Y inversion (plan S2).
 pub(crate) fn look_delta(
     settings: &axiom_core::settings::PlayerSettings,
@@ -470,45 +413,6 @@ mod look_tests {
         s.invert_y = true;
         assert_eq!(super::look_delta(&s, 4.0, -2.0), (10.0, 5.0));
     }
-}
-
-pub(crate) fn game_raw_input(
-    mut raw: egui::RawInput,
-    rect: egui::Rect,
-    pointer: bool,
-    keyboard: bool,
-    left: bool,
-) -> egui::RawInput {
-    use egui::Event;
-    raw.screen_rect = Some(rect);
-    raw.events.retain(|event| match event {
-        Event::PointerMoved(_)
-        | Event::MouseMoved(_)
-        | Event::PointerButton { .. }
-        | Event::PointerGone
-        | Event::MouseWheel { .. }
-        | Event::Zoom(_)
-        | Event::Touch { .. } => pointer,
-        Event::Key {
-            key: egui::Key::Escape,
-            ..
-        } => false,
-        Event::Key { .. }
-        | Event::Text(_)
-        | Event::Copy
-        | Event::Cut
-        | Event::Paste(_)
-        | Event::Ime(_) => keyboard,
-        Event::WindowFocused(_) => true,
-        _ => false,
-    });
-    if !keyboard {
-        raw.modifiers = egui::Modifiers::NONE;
-    }
-    if left && !pointer {
-        raw.events.push(Event::PointerGone);
-    }
-    raw
 }
 
 /// Wall-clock phases of one main-loop frame; only frames over budget are kept.
@@ -1103,8 +1007,6 @@ impl App {
             None
         };
         let ctx = egui::Context::default();
-        ui::configure(&ctx);
-        let game_style = ctx.style();
         let ui = UiState {
             playing: editor.is_none() && options.start_play,
             player: matches!(options.mode, RunMode::Play { player: Some(_) }),
@@ -1201,10 +1103,9 @@ impl App {
             windowed_size: None,
             settings_written: 0,
             settings_files: Default::default(),
-            game_ctx: None,
+            interface_fonts: None,
+            interface_off: None,
             game_input: false,
-            game_pointer: false,
-            game_style,
             gpu_alloc_elapsed: f32::INFINITY,
             play_gpu: crate::gpu_timing::requested_by_env().then_some((
                 [0.0; crate::gpu_timing::SECTIONS],
@@ -1619,8 +1520,9 @@ impl App {
         let gameplay = self.runtime.state().gameplay.as_ref();
         let facts = crate::play_bars::Facts {
             ui: Some(&self.ui),
-            menu: self.ui.plugin_hud && self.runtime.huds().any(|(_, hud)| hud.menu()),
-            covered: self.ui.content_hud && gameplay.is_some_and(crate::bound_ui::modal_open),
+            menu: self.plugin_huds.is_some() && self.runtime.huds().any(|(_, hud)| hud.menu()),
+            covered: self.content_hud.is_some()
+                && gameplay.is_some_and(crate::bound_ui::modal_open),
             readout: self.ui_host.is_some(),
             editor: self.editor.as_ref().filter(|_| !tab).map(|e| e.overlay),
             next_key: self.runtime.next_context_key(),
@@ -1655,14 +1557,14 @@ impl App {
         asked
     }
 
-    /// The bars cannot be drawn: egui draws them from now on.
+    /// The bars, or the console, cannot be drawn.
     fn drop_play_bars(&mut self, error: &anyhow::Error) {
-        eprintln!("Axiom UI bars disabled, egui draws them: {error:#}");
         let bars = self.play_bars.take();
         self.hud_release |= bars.is_some_and(|bars| bars.huds.owns_release());
         self.bar_commands.clear();
         self.console = None;
-        self.ui.bars = false;
+        self.ui.hud_top = 0.0;
+        self.interface_failed("bars of the game", error);
     }
 
     /// Where the game's interface goes in a window of `size` physical pixels at `scale`: all of
@@ -1846,15 +1748,14 @@ impl App {
         huds.map_or(Vec::new(), |huds| huds.frame(&self.runtime, view, dt))
     }
 
-    /// The plugins' HUDs cannot be drawn: the generic bar takes their place from now on.
+    /// The plugins' HUDs cannot be drawn: the generic bar takes their place.
     fn drop_plugin_huds(&mut self, error: &anyhow::Error) {
-        eprintln!("HUDs of the systems disabled: {error:#}");
         self.hud_release |= self
             .plugin_huds
             .take()
             .is_some_and(|huds| huds.owns_release());
         self.plugin_actions.clear();
-        self.ui.plugin_hud = false;
+        self.interface_failed("HUD of a system", error);
     }
 
     /// Brings the content HUD up to date with the game for a window of `width` × `height`
@@ -1902,12 +1803,11 @@ impl App {
     }
 
     /// A key for the content HUD: while a modal page is open, the arrow keys and Tab move the
-    /// focus among its buttons and Enter / Space run the focused one (`bound_ui::draw`, which
-    /// takes these keys without modifiers). Without one, Tab first gives the HUD the focus and
-    /// Escape takes it back; in a development Play window Tab is the console's. The game still sees the
-    /// key, as with egui. `true`: the HUD used it, and egui may not (one key would run a button
-    /// of each). `synthetic` presses (a key already down when the window gets the focus) are
-    /// nobody's, as in egui. A `repeat` moves the focus but runs nothing: actions run one per
+    /// focus among its buttons and Enter / Space run the focused one. Without
+    /// one, Tab first gives the HUD the focus and Escape takes it back; in a development Play
+    /// window Tab is the console's. The game still sees the key. `true`: the HUD used it, and
+    /// egui may not (one key would run a button of each). `synthetic` presses (a key already
+    /// down when the window gets the focus) are nobody's. A `repeat` moves the focus but runs nothing: actions run one per
     /// frame, and a slow frame would leave more of them waiting than were meant.
     fn content_hud_key(&mut self, key: KeyCode, synthetic: bool, repeat: bool) -> bool {
         use crate::content_hud::Nav;
@@ -1991,24 +1891,13 @@ impl App {
     }
 
     /// A gamepad menu button, as the key it stands for: the D-pad moves the focus among a modal
-    /// page's buttons and A runs the focused one. `true`: the HUD used it, not egui.
-    fn content_hud_pad(&mut self, key: egui::Key) -> bool {
-        use crate::content_hud::Nav;
-        let mut used = false;
+    /// page's buttons and A runs the focused one.
+    fn content_hud_pad(&mut self, nav: crate::content_hud::Nav) {
         let keys = self.hud_keys();
         if let Some(hud) = self.content_hud.as_mut().filter(|_| keys) {
-            let nav = match key {
-                egui::Key::Enter => Nav::Activate,
-                egui::Key::ArrowUp => Nav::Prev,
-                egui::Key::ArrowLeft => Nav::Left,
-                egui::Key::ArrowRight => Nav::Right,
-                _ => Nav::Next,
-            };
             let action = hud.key(nav, waiting_slides(&self.hud_actions, hud));
-            used = hud.focused();
             self.queue_hud_action(action);
         }
-        used
     }
 
     /// The wheel scrolls the HUD's bottom panel (the camera does not get it there:
@@ -2111,16 +2000,50 @@ impl App {
                     .is_some_and(|huds| huds.claims(x, y)))
     }
 
-    /// The content HUD cannot be drawn: egui draws it from now on, so the content stays
-    /// playable.
+    /// The content HUD cannot be drawn.
     fn drop_content_hud(&mut self, error: &anyhow::Error) {
-        eprintln!("Axiom UI content HUD disabled, egui draws it: {error:#}");
-        self.hud_release |= self
-            .content_hud
-            .take()
-            .is_some_and(|hud| hud.owns_release());
+        let hud = self.content_hud.take();
+        self.hud_release |= hud.is_some_and(|hud| hud.owns_release());
         self.hud_actions.clear();
-        self.ui.content_hud = false;
+        self.interface_failed("content HUD", error);
+    }
+
+    /// A part of the game's interface is off until there is another world ([`Self::retry_interface`]).
+    /// The game goes on: pausing and the console are on keys too.
+    fn interface_failed(&mut self, part: &str, error: &anyhow::Error) {
+        let error = anyhow::anyhow!("the {part} cannot be drawn: {error:#}");
+        eprintln!("{error}");
+        self.ui.output.push(format!("ERROR  {error}"));
+        if let Some(editor) = &mut self.editor {
+            editor.problem(&error);
+        }
+        self.interface_off = Some((self.runtime.world_instance_id(), error.to_string()));
+    }
+
+    /// What could not be drawn in one world is tried again in the next.
+    fn retry_interface(&mut self) {
+        let world = self.runtime.world_instance_id();
+        if (self.interface_off.as_ref()).is_some_and(|(failed, _)| *failed != world) {
+            self.interface_off = None;
+            self.make_interface();
+        }
+    }
+
+    /// Makes the parts of the game's interface that are not there.
+    fn make_interface(&mut self) {
+        let Some(fonts) = &self.interface_fonts else {
+            return;
+        };
+        self.content_hud
+            .get_or_insert_with(|| crate::content_hud::ContentHud::with_fonts(fonts.clone()));
+        self.plugin_huds
+            .get_or_insert_with(|| crate::plugin_hud::PluginHuds::with_fonts(fonts.clone()));
+        self.play_bars
+            .get_or_insert_with(|| crate::play_bars::PlayBars::new(fonts.clone()));
+        if self.editor.is_none() {
+            self.console
+                .get_or_insert_with(|| editor::play_console::Console::new(fonts.clone()));
+        }
     }
 
     /// A press went to egui or the editor's bars: no surface of the game owns its release.
@@ -2146,23 +2069,12 @@ impl App {
         }
     }
 
-    /// An egui window or area (not the background layer that panels and the HUD painter use)
-    /// is under the pointer, as of egui's last frame, which saw every move. Same rule as
-    /// `camera_pointer_to_game`.
+    /// A window of the editor or the console is under the pointer, as of the last frame, which
+    /// saw every move. Same rule as `camera_pointer_to_game`.
     fn egui_under_pointer(&self) -> bool {
         let [x, y] = self.ui_host_cursor;
-        // The scrim of a modal page covers the session buttons, as egui's did.
-        let covered = |layer: egui::LayerId| {
-            layer.id == egui::Id::new(crate::ui::COMPACT_SESSION)
-                && self.content_hud.as_ref().is_some_and(|hud| hud.modal())
-        };
-        let over = |ctx: &egui::Context| {
-            ctx.layer_id_at(egui::pos2(x, y) / ctx.pixels_per_point())
-                .is_some_and(|layer| layer.order != egui::Order::Background && !covered(layer))
-        };
-        // The Game tab's own egui interface is under the editor's.
-        let game = self.game_ctx.as_ref().filter(|_| self.play_in_tab());
-        over(&self.ctx) || game.is_some_and(over)
+        let layer = (self.ctx).layer_id_at(egui::pos2(x, y) / self.ctx.pixels_per_point());
+        layer.is_some_and(|layer| layer.order != egui::Order::Background)
     }
 
     /// Window changes the Axiom UI host follows: a new size or scale lays it out again at once
@@ -2968,22 +2880,13 @@ impl App {
             return true;
         };
         let pos = egui::pos2(x as f32, y as f32) / self.ctx.pixels_per_point();
-        let over_overlay = |ctx: &egui::Context, pos| {
-            ctx.layer_id_at(pos)
-                .is_some_and(|layer| layer.order != egui::Order::Background)
-        };
+        let layer = self.ctx.layer_id_at(pos);
+        let over_overlay = layer.is_some_and(|layer| layer.order != egui::Order::Background);
         if self.play_in_tab() {
             let game = &self.editor.as_ref().unwrap().game;
-            let scale = editor::game::hud_scale(game.rect.size(), self.screen().size());
-            game.camera.is_none()
-                && game.rect.contains(pos)
-                && !over_overlay(&self.ctx, pos)
-                && !self
-                    .game_ctx
-                    .as_ref()
-                    .is_some_and(|ctx| ctx.is_using_pointer() || over_overlay(ctx, pos / scale))
+            game.camera.is_none() && game.rect.contains(pos) && !over_overlay
         } else {
-            !self.ctx.is_using_pointer() && !over_overlay(&self.ctx, pos)
+            !self.ctx.is_using_pointer() && !over_overlay
         }
     }
 
@@ -3287,10 +3190,10 @@ impl App {
         // Only documents with panels: their layout is what AI agents check (plan M3).
         if let Some(layout) = self.content_hud.as_ref().and_then(|hud| hud.ui_layout()) {
             observation.metrics.insert("ui_layout".into(), layout);
-        } else if !self.ui.layout.panels.is_empty() {
-            if let Some(layout) = self.runtime.ui_layout_observation(&self.ui) {
-                observation.metrics.insert("ui_layout".into(), layout);
-            }
+        }
+        if let Some((_, error)) = &self.interface_off {
+            let error = serde_json::json!(error);
+            observation.metrics.insert("interface_error".into(), error);
         }
         if let Some(reload) = self.reload_metrics() {
             observation.metrics.insert("reload".into(), reload);
@@ -3584,18 +3487,19 @@ impl App {
     }
 
     /// Gamepad menu buttons (plan M6), on the press edge: Start toggles the escape page, B
-    /// closes the top open page, and the D-pad / A become arrow keys / Enter for the UI (a
-    /// modal page takes them for focus; otherwise egui ignores them).
-    fn pad_menu_input(&mut self, raw: &mut egui::RawInput) {
+    /// closes the top open page, and the D-pad / A move the focus of a modal page and run what
+    /// has it.
+    fn pad_menu_input(&mut self) {
         if !self.gamepads.enabled() {
             return;
         }
         let levels = self.gamepads.poll().levels(0.5);
-        self.pad_menu_levels(&levels, raw);
+        self.pad_menu_levels(&levels);
     }
 
     /// [`Self::pad_menu_input`] for the levels of `axiom_core::PAD_INPUTS`.
-    fn pad_menu_levels(&mut self, levels: &[f32], raw: &mut egui::RawInput) {
+    fn pad_menu_levels(&mut self, levels: &[f32]) {
+        use crate::content_hud::Nav;
         const NAMES: [&str; 7] = [
             "PadDpadUp",
             "PadDpadDown",
@@ -3614,22 +3518,10 @@ impl App {
             pressed[k] = down && !self.pad_menu[k];
             self.pad_menu[k] = down;
         }
-        let keys = [
-            egui::Key::ArrowUp,
-            egui::Key::ArrowDown,
-            egui::Key::ArrowLeft,
-            egui::Key::ArrowRight,
-            egui::Key::Enter,
-        ];
-        for (k, key) in keys.into_iter().enumerate() {
-            if pressed[k] && !self.content_hud_pad(key) {
-                raw.events.push(egui::Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                });
+        let moves = [Nav::Prev, Nav::Next, Nav::Left, Nav::Right, Nav::Activate];
+        for (nav, pressed) in moves.into_iter().zip(pressed) {
+            if pressed {
+                self.content_hud_pad(nav);
             }
         }
         if pressed[5] && self.runtime.top_page().is_some() {
@@ -4762,11 +4654,7 @@ impl App {
         self.editor.as_mut().unwrap().set_playing(play);
         self.ui.playing = play;
         self.ui.console = false;
-        // Interface textures belong to the egui context that loaded them (the window's, or the
-        // Game tab's own during Play in the tab).
-        self.ui.textures.clear();
         self.release_input();
-        self.game_pointer = false;
         self.accumulator = 0.0;
         self.capture();
         Ok(())
@@ -5059,7 +4947,7 @@ impl App {
         phases.mark("simulate");
         let window = self.window.as_ref().unwrap().clone();
         let mut raw = self.egui_state.as_mut().unwrap().take_egui_input(&window);
-        self.pad_menu_input(&mut raw);
+        self.pad_menu_input();
         let ctx = self.ctx.clone();
         let chrome = self.chrome();
         if let Some(window) = raw.screen_rect {
@@ -5067,8 +4955,6 @@ impl App {
             raw.screen_rect = Some(self.prepare_bars(window));
         }
         let in_tab = self.play_in_tab();
-        // Play in the Game tab: the game's interface gets its own copy of this frame's input.
-        let game_raw = in_tab.then(|| raw.clone());
         if in_tab && self.game_input && !self.ui.console {
             // The game has the keyboard: the editor keeps key presses for the Play shortcuts
             // and Esc, but no text and none of the keys egui uses to move focus to a widget or
@@ -5100,66 +4986,26 @@ impl App {
         let mut stop = false;
         let mut toggle = false;
         let mut step = false;
-        // Play Maximized: the debug overlay over the whole window.
-        let overlay = if !chrome && !self.ui.bars && self.editor.as_ref().is_some_and(|e| e.overlay)
-        {
-            let screen = self.screen();
-            self.behavior_overlay([screen.min.x, screen.min.y, screen.width(), screen.height()])
-        } else {
-            BehaviorOverlay::default()
-        };
         let console = self.ui.console;
         let output = ctx.run(raw, |ctx| {
             if chrome {
                 let editor = self.editor.as_mut().unwrap();
                 editor.fps = self.ui.fps;
                 editor_actions = editor.draw(ctx, &self.runtime);
-                if in_tab && self.ui.bars {
+                if in_tab {
                     let ui = &mut self.ui;
                     editor::play_console::show(editor, ctx, ui, 0.0, &mut actions);
                 }
-            } else {
-                if self.editor.is_some() && !Arc::ptr_eq(&ctx.style(), &self.game_style) {
-                    ctx.set_style(self.game_style.clone());
-                }
-                actions = self.runtime.draw_ui(ctx, &mut self.ui);
-                if self.ui.bars {
-                    let top = self.ui.hud_top / ctx.pixels_per_point();
-                    let ui = &mut self.ui;
-                    if let Some(editor) = &mut self.editor {
-                        editor::play_console::show(editor, ctx, ui, top, &mut actions);
-                    } else if let Some(console) = &mut self.console {
-                        editor::play_console::show(console, ctx, ui, top, &mut actions);
-                    }
-                }
-                if self.editor.is_some() && !self.ui.bars {
-                    egui::Area::new(egui::Id::new("editor_stop"))
-                        .anchor(egui::Align2::RIGHT_TOP, [-12.0, 12.0])
-                        .order(egui::Order::Foreground)
-                        .show(ctx, |ui| {
-                            ui.horizontal(|ui| {
-                                stop = ui.button("■ Stop Preview  F8").clicked();
-                                toggle = ui
-                                    .button(if self.ui.playing { "Pause" } else { "Resume" })
-                                    .on_hover_text("Esc")
-                                    .clicked();
-                                step = ui
-                                    .add_enabled(!self.ui.playing, egui::Button::new("Step"))
-                                    .on_hover_text("Advance one fixed tick while paused")
-                                    .clicked();
-                            });
-                            if let Some(editor) = self.editor.as_mut() {
-                                ui.checkbox(&mut editor.overlay, "Behavior overlay");
-                            }
-                        });
-                }
-                if self.editor.is_some() {
-                    // The open state machine with each agent's live state (Graphs tab).
-                    if let Some(editor) = self.editor.as_mut() {
-                        editor.play_graph_overlay(ctx, &self.runtime);
-                    }
-                    overlay.paint(ctx);
-                }
+                return;
+            }
+            let top = self.ui.hud_top / ctx.pixels_per_point();
+            let ui = &mut self.ui;
+            if let Some(editor) = &mut self.editor {
+                editor::play_console::show(editor, ctx, ui, top, &mut actions);
+                // The open state machine with each agent's live state (Graphs tab).
+                editor.play_graph_overlay(ctx, &self.runtime);
+            } else if let Some(console) = &mut self.console {
+                editor::play_console::show(console, ctx, ui, top, &mut actions);
             }
         });
         if console && !self.ui.console {
@@ -5174,49 +5020,6 @@ impl App {
                 self.set_game_input(false);
             } else if capture {
                 self.set_game_input(true);
-            }
-        }
-        // The game's interface (HUD, dialogue, prompts) inside the Game tab's game area.
-        let mut game_frame: Option<(egui::Context, egui::FullOutput)> = None;
-        if let (Some(game_raw), Some(editor)) = (game_raw, self.editor.as_ref()) {
-            let (rect, hovered, visible) =
-                (editor.game.rect, editor.game.hovered, editor.game.visible);
-            let overlay_on = editor.overlay && editor.game.camera.is_none() && !self.ui.bars;
-            if visible {
-                let game_ctx = self
-                    .game_ctx
-                    .get_or_insert_with(|| {
-                        let context = egui::Context::default();
-                        ui::configure(&context);
-                        context
-                    })
-                    .clone();
-                // A press that started on the game keeps reaching it until released.
-                let held = self.game_pointer && game_ctx.input(|i| i.pointer.any_down());
-                let pointer = self.game_input || hovered || held;
-                let left = self.game_pointer && !pointer;
-                self.game_pointer = pointer;
-                let mut input = game_raw_input(game_raw, rect, pointer, self.game_input, left);
-                // The HUD keeps Play Maximized's layout, scaled into the game area.
-                let scale = crate::editor::game::hud_scale(rect.size(), self.screen().size());
-                crate::editor::game::scale_game_input(
-                    &mut input,
-                    scale,
-                    self.ctx.pixels_per_point(),
-                );
-                let area = crate::editor::game::hud_rect(rect, scale);
-                let overlay = if overlay_on {
-                    self.behavior_overlay([area.min.x, area.min.y, area.width(), area.height()])
-                } else {
-                    BehaviorOverlay::default()
-                };
-                let out = game_ctx.run(input, |game| {
-                    actions.extend(self.runtime.draw_ui(game, &mut self.ui));
-                    overlay.paint(game);
-                });
-                game_frame = Some((game_ctx, out));
-            } else {
-                self.game_pointer = false;
             }
         }
         phases.mark("jobs_overlay_ui");
@@ -5260,7 +5063,7 @@ impl App {
             .as_ref()
             .map(|r| [r.config.width, r.config.height])
         {
-            // What egui gave runs first and can replace the game (Restart): the HUD's waits for
+            // What the editor and the console gave runs first and can replace the game (Restart): the HUD's waits for
             // the next frame, which checks it against what is there then.
             if actions.is_empty() {
                 actions.extend(self.take_hud_action(config, window.scale_factor() as f32));
@@ -5527,7 +5330,7 @@ impl App {
             }
         }
         // Only the final `--smoke-frames` frame or a ready camera-script shot reads back synchronously.
-        let mut capture_path = if let Some((_, ref path, ..)) = script_capture {
+        let capture_path = if let Some((_, ref path, ..)) = script_capture {
             Some(path.as_path())
         } else if final_frame {
             self.options.screenshot.as_deref()
@@ -5535,13 +5338,6 @@ impl App {
             None
         }
         .map(std::path::Path::to_path_buf);
-        let (game_ctx, mut game_output) = game_frame.unzip();
-        if !self.play_in_tab() {
-            // Play stopped during this frame: upload / free its textures, draw nothing.
-            if let Some(out) = &mut game_output {
-                out.shapes.clear();
-            }
-        }
         // On-demand screenshots (loopback `screenshot`, editor `view.screenshot`) and the
         // editor Scene view display mode (view state, not content). The renderer maps the
         // grabbed frame asynchronously; it is handed over on a later frame (never waited for)
@@ -5597,49 +5393,29 @@ impl App {
             self.editor.as_ref().and_then(|e| e.unlit_view());
         // The picture of this frame has what its steps and commands asked for.
         self.apply_player_settings();
-        // egui's pass of this frame left the HUD out, so when the HUD turns out not to draw, the
-        // captures wait for the next frame. This one is still rendered: egui's texture updates
-        // are in it.
+        // A capture for the command line has the whole interface in it, or fails.
         let mut retake = false;
-        let mut held_grab = false;
-        if self.play_bars.is_some() {
-            let config = &self.renderer.as_ref().unwrap().config;
-            let (width, height) = (config.width, config.height);
-            let scale = window.scale_factor() as f32;
-            if let Err(error) = self.prepare_play_bars(width, height, scale) {
-                self.drop_play_bars(&error);
-                retake = capture_path.take().is_some();
-                held_grab = std::mem::take(&mut self.renderer.as_mut().unwrap().grab);
-            }
+        self.retry_interface();
+        let config = &self.renderer.as_ref().unwrap().config;
+        let (width, height) = (config.width, config.height);
+        let scale = window.scale_factor() as f32;
+        if let Err(error) = self.prepare_play_bars(width, height, scale) {
+            self.drop_play_bars(&error);
         }
-        if self.content_hud.is_some() {
-            let config = &self.renderer.as_ref().unwrap().config;
-            let (width, height) = (config.width, config.height);
-            let scale = window.scale_factor() as f32;
-            if let Err(error) = self.prepare_content_hud(width, height, scale) {
-                self.drop_content_hud(&error);
-                retake |= capture_path.take().is_some();
-                held_grab |= std::mem::take(&mut self.renderer.as_mut().unwrap().grab);
-            }
+        if let Err(error) = self.prepare_content_hud(width, height, scale) {
+            self.drop_content_hud(&error);
         }
-        if self.plugin_huds.is_some() {
-            let config = &self.renderer.as_ref().unwrap().config;
-            let (width, height) = (config.width, config.height);
-            let scale = window.scale_factor() as f32;
-            if let Err(error) = self.prepare_plugin_huds(width, height, scale) {
-                self.drop_plugin_huds(&error);
-                retake |= capture_path.take().is_some();
-                held_grab |= std::mem::take(&mut self.renderer.as_mut().unwrap().grab);
-            }
+        if let Err(error) = self.prepare_plugin_huds(width, height, scale) {
+            self.drop_plugin_huds(&error);
         }
         let capturing = capture_path.is_some();
         let hud_scale = (self.hud_place).map_or(window.scale_factor() as f32, |p| p.scale);
+        let huds_below = self.play_in_tab();
         let render_started = Instant::now();
         let rendered = self.renderer.as_mut().unwrap().render_with_overlay(
             &frame,
             &ctx,
             output,
-            game_ctx.as_ref().zip(game_output),
             match (&mut self.editor, &mut self.console) {
                 (Some(editor), _) => Some(&mut editor.panels),
                 (None, console) => console.as_mut().map(|console| &mut console.panels),
@@ -5651,6 +5427,7 @@ impl App {
                 .as_mut()
                 .map(|huds| (huds, hud_scale, f64::from(elapsed) * 1000.0)),
             self.content_hud.as_mut().map(|hud| (hud, hud_scale)),
+            huds_below,
             match (&mut self.ui_host, &mut self.bars) {
                 (Some(host), _) => Some(crate::render::Overlay::Readout(
                     host,
@@ -5665,7 +5442,6 @@ impl App {
             },
             capture_path.as_deref(),
         )?;
-        self.renderer.as_mut().unwrap().grab |= held_grab;
         if !in_flight && self.renderer.as_ref().unwrap().grab_in_flight() {
             // The whole frame (normal rendering + recording the copy), once per screenshot.
             eprintln!(
@@ -5679,18 +5455,18 @@ impl App {
         }
         if let Some(error) = self.content_hud.as_mut().and_then(|hud| hud.take_failure()) {
             self.drop_content_hud(&error);
-            retake |= capturing;
         }
         let console = self.console.as_mut().and_then(|c| c.take_failure());
         let failure = self.play_bars.as_mut().and_then(|b| b.huds.take_failure());
         let failure = failure.or(console);
         if let Some(error) = failure {
             self.drop_play_bars(&error);
-            retake |= capturing;
         }
         if let Some(error) = self.plugin_huds.as_mut().and_then(|h| h.take_failure()) {
             self.drop_plugin_huds(&error);
-            retake |= capturing;
+        }
+        if let (true, Some((_, error))) = (capturing, &self.interface_off) {
+            anyhow::bail!("the capture lacks a part of the interface: {error}");
         }
         if let Some(editor) = &mut self.editor {
             if let Some(error) = editor.panels.take_failure() {
@@ -5941,23 +5717,15 @@ impl App {
             host.layout(size.width, size.height, window.scale_factor() as f32)?;
             self.ui_host = Some(host);
         }
-        // Axiom UI draws the game's interface, in the editor's Play too.
-        if crate::ui_host::UiHost::draws_on(renderer.config.format) {
-            let hud = crate::content_hud::ContentHud::new();
-            self.plugin_huds = Some(crate::plugin_hud::PluginHuds::with_fonts(hud.fonts()));
-            if let Some(editor) = &mut self.editor {
-                editor.panels = editor::panel::Panels::with_fonts(hud.fonts());
-                let scale = window.scale_factor() as f32;
-                self.bars = Some(editor::bars::Bars::new(hud.fonts(), scale)?);
-            } else {
-                self.console = Some(editor::play_console::Console::new(hud.fonts()));
-            }
-            self.play_bars = Some(crate::play_bars::PlayBars::new(hud.fonts()));
-            self.ui.bars = true;
-            self.content_hud = Some(hud);
-            self.ui.content_hud = true;
-            self.ui.plugin_hud = true;
+        // The game's interface, in the editor's Play too.
+        let fonts = Arc::new(axiom_ui::FontSystem::with_system_defaults());
+        if let Some(editor) = &mut self.editor {
+            editor.panels = editor::panel::Panels::with_fonts(fonts.clone());
+            let scale = window.scale_factor() as f32;
+            self.bars = Some(editor::bars::Bars::new(fonts.clone(), scale)?);
         }
+        self.interface_fonts = Some(fonts);
+        self.make_interface();
         if !headless {
             let size = window.inner_size();
             if (size.width, size.height) != (renderer.config.width, renderer.config.height) {
@@ -6526,21 +6294,19 @@ mod tests {
         let pitch_delta = pitch(&camera(&app)) - pitch(&moved);
         assert!((pitch_delta - 5.0 * 0.0035).abs() < 1e-5, "{pitch_delta}");
 
-        // The docked viewport can forward pointer events it consumes, while the game's
-        // separate egui context gets priority over its own controls.
+        // The docked viewport can forward pointer events it consumes, not those over a window
+        // of the editor.
         let editor = app.editor.as_mut().unwrap();
         editor.play.maximized = false;
         editor.game.hovered = true;
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         editor.game.rect = rect;
-        let raw = || egui::RawInput {
-            screen_rect: Some(rect),
-            ..Default::default()
-        };
-        let _ = app.ctx.run(raw(), |_| {});
-        let game_ctx = egui::Context::default();
         for _ in 0..2 {
-            let _ = game_ctx.run(raw(), |ctx| {
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            let _ = app.ctx.run(raw, |ctx| {
                 egui::Area::new(egui::Id::new("wheel_ui"))
                     .fixed_pos(egui::pos2(20.0, 20.0))
                     .show(ctx, |ui| {
@@ -6548,7 +6314,6 @@ mod tests {
                     });
             });
         }
-        app.game_ctx = Some(game_ctx);
         app.camera_pointer_move([60.0, 60.0], true);
         app.camera_pointer_wheel(-1.0, true);
         assert_eq!(app.wheel, 0.0);
@@ -6633,7 +6398,6 @@ mod tests {
         app.focused = true;
         app.content_hud = Some(crate::content_hud::ContentHud::new());
         app.plugin_huds = Some(Default::default());
-        (app.ui.content_hud, app.ui.plugin_hud) = (true, true);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
         let _ = app.ctx.run(
             egui::RawInput {
@@ -6751,6 +6515,101 @@ mod tests {
         assert!(app.hud_place.is_none());
         prepare(&mut app);
         assert!(lock(&app).is_none() && app.content_hud.as_ref().unwrap().observation().is_none());
+    }
+
+    /// The content HUD in the Game tab: Play Maximized's layout at half the size, in its area.
+    #[test]
+    fn the_game_tab_keeps_the_maximized_layout_of_the_content_hud() {
+        let registry = crate::installed_registry();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/axiom-town");
+        let world = axiom_core::ContentPackage::load(path, &registry.authoring);
+        let mut app = editor_app_with(world.unwrap().world);
+        app.content_hud = Some(crate::content_hud::ContentHud::new());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let _ = app.ctx.run(input, |_| {});
+        let shown = |app: &mut App| {
+            app.runtime.step(&ActionMap::default());
+            app.prepare_content_hud(1280, 720, 1.0).unwrap();
+            let hud = app.content_hud.as_ref().unwrap();
+            let controls: Vec<_> = hud.controls().map(|(k, r)| (k.to_owned(), r)).collect();
+            (hud.ui_layout().unwrap(), controls)
+        };
+        command(&mut app, "play.maximize", None).unwrap();
+        command(&mut app, "play.start", None).unwrap();
+        let (layout, controls) = shown(&mut app);
+        command(&mut app, "play.stop", None).unwrap();
+        command(&mut app, "play.maximize", None).unwrap();
+        command(&mut app, "play.start", None).unwrap();
+        let game = &mut app.editor.as_mut().unwrap().game;
+        game.rect = egui::Rect::from_min_size(egui::pos2(300.0, 120.0), egui::vec2(640.0, 360.0));
+        game.visible = true;
+        let (tab, small) = shown(&mut app);
+        assert_eq!(app.hud_place.unwrap().area, Some([300, 120, 640, 360]));
+        // Both in pixels of the window.
+        assert_eq!(tab["screen"], json!([640.0, 360.0]));
+        let near = |a: f64, b: f64| (a - b).abs() < 2.0;
+        for part in ["regions", "panels"] {
+            let (full, tab) = (&layout[part], &tab[part]);
+            let (full, tab) = (full.as_array().unwrap(), tab.as_array().unwrap());
+            assert!(!full.is_empty() && full.len() == tab.len(), "{part}");
+            for (full, tab) in full.iter().zip(tab) {
+                assert_eq!((&full["id"], &full["region"]), (&tab["id"], &tab["region"]));
+                let rect = |v: &serde_json::Value| -> [f64; 4] {
+                    serde_json::from_value(v["rect"].clone()).unwrap()
+                };
+                let same = rect(full)
+                    .into_iter()
+                    .zip(rect(tab))
+                    .all(|(a, b)| near(a * 0.5, b));
+                assert!(same, "{full} {tab}");
+            }
+        }
+        assert!(!controls.is_empty() && controls.len() == small.len());
+        for ((id, full), (other, [x, y, w, h])) in controls.into_iter().zip(small) {
+            assert_eq!(id, other);
+            let half = full.into_iter().zip([x, y, w, h]);
+            assert!(
+                { half }.all(|(full, small)| near(f64::from(full) * 0.5, small.into())),
+                "{id}"
+            );
+            assert!(
+                x >= 0.0 && y >= 0.0 && x + w <= 641.0 && y + h <= 361.0,
+                "{id}"
+            );
+        }
+    }
+
+    /// What of the interface cannot be drawn is off for the world it failed in, and said once;
+    /// the next world has it again. The game goes on without it.
+    #[test]
+    fn an_interface_that_failed_is_tried_again_in_another_world() {
+        let mut app = editor_app();
+        let fonts = axiom_ui::FontSystem::with_system_defaults();
+        app.interface_fonts = Some(Arc::new(fonts));
+        app.make_interface();
+        command(&mut app, "play.start", None).unwrap();
+        let no_gpu = anyhow::anyhow!("no GPU");
+        app.ui.hud_top = 34.0;
+        app.drop_content_hud(&no_gpu);
+        app.drop_play_bars(&no_gpu);
+        assert_eq!(app.ui.hud_top, 0.0, "the bar takes no room");
+        let said = app.ui.output.iter().filter(|l| l.contains("no GPU"));
+        assert_eq!(said.count(), 2);
+        app.retry_interface();
+        assert!(app.content_hud.is_none() && app.play_bars.is_none());
+        assert!(app.plugin_huds.is_some(), "only what failed is off");
+        app.prepare_play_bars(1280, 720, 1.0).unwrap();
+        app.prepare_content_hud(1280, 720, 1.0).unwrap();
+        command(&mut app, "play.pause", None).unwrap();
+        command(&mut app, "play.stop", None).unwrap();
+        app.retry_interface();
+        assert!(app.content_hud.is_some() && app.play_bars.is_some());
+        assert!(app.interface_off.is_none() && app.console.is_none());
+        assert!(!app.observation().metrics.contains_key("interface_error"));
     }
 
     #[test]
@@ -7069,10 +6928,8 @@ mod tests {
             let at = axiom_core::PAD_INPUTS.iter().position(|n| *n == name);
             let mut levels = [0.0; axiom_core::PAD_INPUTS.len()];
             levels[at.unwrap()] = 1.0;
-            let mut raw = egui::RawInput::default();
-            app.pad_menu_levels(&levels, &mut raw);
-            assert!(raw.events.is_empty(), "the HUD used it, not egui too");
-            app.pad_menu_levels(&[0.0; axiom_core::PAD_INPUTS.len()], &mut raw);
+            app.pad_menu_levels(&levels);
+            app.pad_menu_levels(&[0.0; axiom_core::PAD_INPUTS.len()]);
         };
         for name in ["PadA", "PadDpadDown", "PadA", "PadDpadUp", "PadA"] {
             press(&mut app, name);
@@ -7168,34 +7025,36 @@ mod tests {
         assert!(app.content_hud_key(KeyCode::Space, false, true));
         assert_eq!(app.hud_actions.len(), 1, "a held key runs it once");
         app.hud_actions.clear();
-        // A click on egui's resume button where it covers one of the HUD's: egui's, and the
-        // keyboard goes with it. (egui's screen is placed so that they meet.)
+        // A click on the resume button where it covers one of the HUD's: the bars', and the
+        // keyboard goes with it. (The resume button keeps to the top of the window and the HUD's
+        // are at its bottom: in a low window they meet.)
         app.ui.playing = false;
-        let hud = app.content_hud.as_mut().unwrap();
-        hud.mark_drawn();
-        let (x, y) = hud.target_centre("button/axiom.session.save").unwrap();
-        assert!(hud.claims(x, y) && hud.focused());
-        for _ in 0..2 {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::pos2(x - 640.0, y - 28.0),
-                    egui::vec2(1280.0, 720.0),
-                )),
-                ..Default::default()
-            };
-            let ctx = app.ctx.clone();
-            let _ = ctx.run(input, |ctx| {
-                crate::ui::draw_generic(ctx, app.runtime.state(), &mut app.ui);
-            });
-        }
+        let fonts = axiom_ui::FontSystem::with_system_defaults();
+        app.play_bars = Some(crate::play_bars::PlayBars::new(Arc::new(fonts)));
+        let met = (40..720).step_by(4).find_map(|height| {
+            app.prepare_content_hud(1280, height, 1.0).unwrap();
+            let hud = app.content_hud.as_mut().unwrap();
+            hud.mark_drawn();
+            let (x, y) = hud.target_centre("button/axiom.session.save")?;
+            let on = hud.claims(x, y) && hud.focused();
+            let width = (2.0 * x).round() as u32;
+            app.prepare_play_bars(width, height, 1.0).unwrap();
+            let bars = app.play_bars.as_mut().unwrap();
+            bars.huds.mark_drawn();
+            (on && bars.claims(x, y)).then_some([x, y])
+        });
+        let [x, y] = met.expect("a window in which the two buttons meet");
+        let [left, top, w, h] = app.play_bars.as_ref().unwrap().rect("resume").unwrap();
+        assert!((left..left + w).contains(&x) && (top..top + h).contains(&y));
         app.ui_host_cursor = [x, y];
         for state in [ElementState::Pressed, ElementState::Released] {
-            assert!(!app.ui_host_pointer(&WindowEvent::MouseInput {
+            assert!(app.ui_host_pointer(&WindowEvent::MouseInput {
                 device_id: winit::event::DeviceId::dummy(),
                 state,
                 button: MouseButton::Left,
             }));
         }
+        assert_eq!(app.bar_commands.len(), 1, "the button ran");
         assert!(app.hud_actions.is_empty(), "the HUD's button is under it");
         app.ui.playing = true;
         assert!(!app.content_hud_key(KeyCode::Space, false, false));
@@ -7269,7 +7128,6 @@ mod tests {
         use crate::plugin_hud::AreaInput;
         let mut app = play_app("rts");
         app.plugin_huds = Some(Default::default());
-        app.ui.plugin_hud = true;
         app.prepare_plugin_huds(1280, 720, 1.0).unwrap();
         let huds = app.plugin_huds.as_mut().unwrap();
         huds.mark_drawn();
@@ -7356,13 +7214,12 @@ mod tests {
     }
 
     /// A click on a system's HUD runs its action on the next frame, once, and is not the game's;
-    /// when the HUDs can no longer be drawn, egui takes over and the release still to come is
-    /// not the game's either.
+    /// when the HUDs can no longer be drawn, that is said and the release still to come is not
+    /// the game's either.
     #[test]
     fn a_click_on_a_plugin_hud_runs_its_action_and_stays_off_the_game() {
         let mut app = play_app("action");
         app.plugin_huds = Some(Default::default());
-        app.ui.plugin_hud = true;
         app.prepare_plugin_huds(1280, 720, 1.0).unwrap();
         app.plugin_huds.as_mut().unwrap().mark_drawn();
         let rect = |app: &App, id: &str| {
@@ -7505,89 +7362,13 @@ mod tests {
 
         assert!(button(&mut app, ElementState::Pressed));
         app.drop_plugin_huds(&anyhow::anyhow!("no GPU"));
-        assert!(!app.ui.plugin_hud, "the generic bar is back");
+        let (world, error) = app.interface_off.clone().unwrap();
+        assert!(app.plugin_huds.is_none() && world == app.runtime.world_instance_id());
+        assert_eq!(error, "the HUD of a system cannot be drawn: no GPU");
+        assert_eq!(app.ui.output.last(), Some(&format!("ERROR  {error}")));
+        assert_eq!(app.observation().metrics["interface_error"], json!(error));
         assert!(button(&mut app, ElementState::Released));
         assert!(!button(&mut app, ElementState::Released));
-    }
-
-    /// The scrim of a modal page covers the compact session buttons (Restart): a press there is
-    /// the page's. Without a page it is the button's.
-    #[test]
-    fn a_modal_page_covers_the_compact_session_buttons() {
-        let mut app = play_app("axiom-town");
-        let at = egui::pos2(1240.0, 20.0);
-        let input = || egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1280.0, 720.0),
-            )),
-            ..Default::default()
-        };
-        for _ in 0..2 {
-            let ctx = app.ctx.clone();
-            let _ = ctx.run(input(), |ctx| {
-                egui::Area::new(egui::Id::new(crate::ui::COMPACT_SESSION))
-                    .anchor(egui::Align2::RIGHT_TOP, [-10.0, 10.0])
-                    .order(egui::Order::Foreground)
-                    .show(ctx, |ui| {
-                        ui.add_sized([200.0, 30.0], egui::Button::new("RESTART"))
-                    });
-            });
-        }
-        app.ui_host_cursor = [at.x, at.y];
-        assert!(app.egui_under_pointer(), "the button's");
-        app.runtime
-            .command(&axiom_core::gameplay::RuntimeCommand::Open {
-                page: "pause".into(),
-            })
-            .unwrap();
-        app.prepare_content_hud(1280, 720, 1.0).unwrap();
-        assert!(app.content_hud.as_ref().unwrap().modal());
-        assert!(!app.egui_under_pointer(), "the page's");
-
-        // The buttons themselves: a press before the page opened does not click under it.
-        app.ui.content_hud = true;
-        let mut restarts = |open: bool| {
-            let page = "pause".to_owned();
-            let close = axiom_core::gameplay::RuntimeCommand::Close { page: None };
-            let _ = app.runtime.command(&close);
-            let ctx = egui::Context::default();
-            let frame = |app: &mut App, events: Vec<egui::Event>| {
-                let mut raw = input();
-                raw.events = events;
-                let mut actions = vec![];
-                let mut found = None;
-                let out = ctx.run(raw, |ctx| {
-                    actions = crate::ui::draw_compact(ctx, app.runtime.state(), &mut app.ui);
-                });
-                for shape in &out.shapes {
-                    if let egui::Shape::Text(text) = &shape.shape {
-                        if text.galley.text() == "RESTART" {
-                            found = Some(text.visual_bounding_rect().center());
-                        }
-                    }
-                }
-                (actions, found)
-            };
-            frame(&mut app, vec![]);
-            let at = frame(&mut app, vec![]).1.expect("a RESTART button");
-            let press = |pressed| egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: Default::default(),
-            };
-            frame(&mut app, vec![egui::Event::PointerMoved(at)]);
-            frame(&mut app, vec![press(true)]);
-            if open {
-                let open = axiom_core::gameplay::RuntimeCommand::Open { page };
-                app.runtime.command(&open).unwrap();
-            }
-            let (actions, _) = frame(&mut app, vec![press(false)]);
-            actions.iter().any(|a| matches!(a, Action::Restart))
-        };
-        assert!(restarts(false));
-        assert!(!restarts(true));
     }
 
     /// A slider dragged out of the window and back goes on; losing the window's focus ends it.
@@ -7718,7 +7499,7 @@ mod tests {
         for slider in ["settings_master", "settings_music", "settings_master"] {
             let hud = app.content_hud.as_mut().unwrap();
             hud.focus_on(&format!("slider/{slider}"));
-            assert!(app.content_hud_pad(egui::Key::ArrowRight));
+            app.content_hud_pad(crate::content_hud::Nav::Right);
         }
         while let Some(action) = app.take_hud_action([1280, 720], 1.0) {
             let Action::Gameplay(command) = action else {
@@ -7794,10 +7575,10 @@ mod tests {
         }
     }
 
-    /// When egui takes over drawing the HUD while a press on it is held, the release is still
-    /// not the game's; the next click is.
+    /// When the HUD can no longer be drawn while a press on it is held, the release is still not
+    /// the game's; the next click is.
     #[test]
-    fn a_held_hud_press_keeps_its_release_when_egui_takes_over() {
+    fn a_held_hud_press_keeps_its_release_when_the_hud_fails() {
         let mut app = play_app("adv");
         let hud = app.content_hud.as_ref().unwrap();
         let (x, y) = hud.target_centre("button/axiom.session.save").unwrap();

@@ -408,49 +408,6 @@ fn play_keeps_the_editor_routes_input_on_capture_and_esc_releases() {
 }
 
 #[test]
-fn game_raw_input_routes_pointer_and_keyboard_separately() {
-    let rect = Rect::from_min_size(pos2(100.0, 100.0), vec2(320.0, 180.0));
-    let events = vec![
-        Event::PointerMoved(pos2(150.0, 150.0)),
-        press(pos2(150.0, 150.0), true),
-        key(Key::W, Modifiers::NONE),
-        Event::Text("w".into()),
-        key(Key::Escape, Modifiers::NONE),
-        Event::WindowFocused(true),
-    ];
-    let raw = egui::RawInput {
-        events,
-        modifiers: Modifiers::SHIFT,
-        ..Default::default()
-    };
-    let kinds = |r: &egui::RawInput| -> Vec<&'static str> {
-        r.events
-            .iter()
-            .map(|e| match e {
-                Event::PointerMoved(_) => "move",
-                Event::PointerButton { .. } => "button",
-                Event::PointerGone => "gone",
-                Event::Key { .. } => "key",
-                Event::Text(_) => "text",
-                Event::WindowFocused(_) => "focus",
-                _ => "other",
-            })
-            .collect()
-    };
-    // Hovered, no keyboard: pointer only, modifiers cleared.
-    let r = crate::app::game_raw_input(raw.clone(), rect, true, false, false);
-    assert_eq!(r.screen_rect, Some(rect));
-    assert_eq!(kinds(&r), ["move", "button", "focus"]);
-    assert_eq!(r.modifiers, Modifiers::NONE);
-    // Captured: everything but Esc.
-    let r = crate::app::game_raw_input(raw.clone(), rect, true, true, false);
-    assert_eq!(kinds(&r), ["move", "button", "key", "text", "focus"]);
-    // Neither, just left: no input, the pointer is gone for the game's widgets.
-    let r = crate::app::game_raw_input(raw, rect, false, false, true);
-    assert_eq!(kinds(&r), ["focus", "gone"]);
-}
-
-#[test]
 fn inspector_is_read_only_during_play_and_content_commands_say_why() {
     let mut h = Harness::new(lab());
     h.editor

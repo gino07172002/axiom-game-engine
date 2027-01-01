@@ -6,8 +6,8 @@ use axiom_core::{
 };
 use axiom_official::installed_registry;
 use axiom_runtime::{
+    content_hud::{ContentHud, HudInput},
     gameplay::{Gameplay, PendingEvent},
-    ui::UiState,
     ActionMap, WorldRuntime,
 };
 use serde_json::{json, Map, Value};
@@ -214,30 +214,32 @@ fn ui_world(widgets: usize, label_bytes: usize) -> World {
     w
 }
 
-fn ui_frame(rt: &WorldRuntime, ui: &mut UiState, ctx: &egui::Context) {
-    let input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(1920., 1080.),
-        )),
+/// A frame whose output line changed, so the whole document is laid out.
+fn ui_frame(rt: &WorldRuntime, hud: &mut ContentHud, odd: bool) {
+    let input = HudInput {
+        live: true,
+        output: Some(if odd { "OK a" } else { "OK b" }),
         ..Default::default()
     };
-    let out = ctx.run(input, |ctx| {
-        black_box(rt.draw_ui(ctx, ui));
-    });
-    black_box(ctx.tessellate(out.shapes, out.pixels_per_point));
+    let gameplay = rt.state().gameplay.as_ref();
+    hud.prepare(gameplay, 1920, 1080, 1.0, input).unwrap();
 }
 
 fn ui_frames(rt: &WorldRuntime, widgets: usize) -> Value {
-    let ctx = egui::Context::default();
-    let mut ui = UiState {
-        playing: true,
-        ..Default::default()
-    };
-    let (_, first_ms) = timed(|| ui_frame(rt, &mut ui, &ctx));
-    let mut stats = samples(&mut ui, |_| {}, |ui| ui_frame(rt, ui, &ctx));
-    assert_eq!(ui.layout.panels.len(), 32);
-    assert_eq!(ui.layout.widgets.len(), widgets);
+    let mut hud = ContentHud::new();
+    let mut odd = false;
+    let (_, first_ms) = timed(|| ui_frame(rt, &mut hud, odd));
+    let mut stats = samples(
+        &mut hud,
+        |_| {},
+        |hud| {
+            odd = !odd;
+            ui_frame(rt, hud, odd)
+        },
+    );
+    let layout = hud.ui_layout().unwrap();
+    assert_eq!(layout["panels"].as_array().unwrap().len(), 32);
+    assert_eq!(layout["widgets"].as_array().unwrap().len(), widgets);
     stats["first_ms"] = json!(first_ms);
     stats
 }

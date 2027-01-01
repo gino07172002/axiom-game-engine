@@ -4,6 +4,8 @@ use axiom_core::{ContentPackage, World};
 use axiom_official::installed_registry;
 use axiom_runtime::WorldRuntime;
 
+mod hud;
+
 fn town() -> World {
     ContentPackage::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/axiom-town"),
@@ -39,14 +41,6 @@ fn package(name: &str) -> World {
     .world
 }
 
-/// Every shape of a frame, nested ones included.
-fn flat(shape: &egui::Shape, out: &mut Vec<egui::Shape>) {
-    match shape {
-        egui::Shape::Vec(list) => list.iter().for_each(|s| flat(s, out)),
-        s => out.push(s.clone()),
-    }
-}
-
 #[test]
 fn the_default_prompt_takes_the_theme_prompt_look() {
     // The street without its own prompt widget: the engine draws the default prompt.
@@ -72,48 +66,15 @@ fn the_default_prompt_takes_the_theme_prompt_look() {
         r.state().gameplay.as_ref().unwrap().prompt.is_some(),
         "the player is in range of Ming"
     );
-    let ctx = egui::Context::default();
-    // Areas fade in over time; this test has no clock, so no animation.
-    ctx.style_mut(|s| s.animation_time = 0.0);
-    let mut ui = axiom_runtime::ui::UiState {
-        playing: true,
-        ..Default::default()
-    };
-    let mut shapes = vec![];
-    for _ in 0..3 {
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::Vec2::new(1280.0, 720.0),
-            )),
-            ..Default::default()
-        };
-        let out = ctx.run(raw, |ctx| {
-            r.draw_ui(ctx, &mut ui);
-        });
-        shapes.clear();
-        out.shapes.iter().for_each(|c| flat(&c.shape, &mut shapes));
-    }
-    let fill = egui::Color32::from_rgba_unmultiplied(16, 24, 32, 224);
+    let hud = hud::Hud::new(&r, [1280, 720], true);
+    let boxes = hud.boxes();
+    let fill = |c: &axiom_ui::Color| [c.r, c.g, c.b, c.a] == [16, 24, 32, 224];
     assert!(
-        shapes
-            .iter()
-            .any(|s| matches!(s, egui::Shape::Rect(rect) if rect.fill == fill)),
-        "the prompt box has the panel style's fill: {:?}",
-        shapes
-            .iter()
-            .filter_map(|s| match s {
-                egui::Shape::Rect(r) => Some(format!("rect {:?}", r.fill)),
-                egui::Shape::Text(t) =>
-                    Some(format!("text {} {:?}", t.galley.text(), t.fallback_color)),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
+        boxes.iter().any(|(_, c)| fill(c)),
+        "the prompt box has the panel style's fill: {boxes:?}"
     );
-    let gold = egui::Color32::from_rgba_unmultiplied(255, 224, 160, 255);
-    assert!(
-        shapes.iter().any(|s| matches!(s,
-            egui::Shape::Text(t) if t.galley.text().contains("[E]") && t.fallback_color == gold)),
-        "the prompt text has the text class colour"
-    );
+    let texts = hud.texts();
+    let prompt = texts.iter().find(|t| t.text.contains("[E]")).unwrap();
+    let c = prompt.color;
+    assert_eq!([c.r, c.g, c.b, c.a], [255, 224, 160, 255], "the text class");
 }
