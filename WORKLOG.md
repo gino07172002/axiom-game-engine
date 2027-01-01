@@ -1,5 +1,19 @@
 # WORKLOG
 
+## 2027-01-01 — Claude (Opus 5.6) — E-29: environments of different modes fade (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `0336320`.
+
+**Done:** `render.set_environment` with a `duration` also fades between a gradient and a procedural sky (both drawn, mixed in `axiom_sky`), between procedural skies, between ambients of different modes, and exposure and bloom. A call during a fade goes on to where the first went for the fields it leaves out. `RenderFrame.environment_fade` carries the two ends; `Globals` of the WGSL has `sky_from` at its end and a slot is 8704 bytes.
+
+**Checked:** full gate (debug) 2119 passed / 0 failed / 14 ignored, fmt, clippy, doc, external plugin fixture, B1-B3; 20 of 20 mutants caught (4 only after tests were added); smoke scripts m2 (with m0, m1, m15), combat, effects, editor pass; pictures of `render-lab` before, in the middle of, after and into a second fade looked at.
+
+**Caught by the tests:** a first version took the start of the fade after the override was set, so nothing faded.
+
+**Limits** (`docs/lighting.zh-TW.md`): a sky from a picture, no sky on one side, `hdr` on one side only and antialiasing switch at once; a fade that interrupts a mix of two skies begins with the one that shows more, so the sky jumps. CPU and GPU time of a fade not measured.
+
+**Next:** E-10 (planar reflection), E-30 (stereo, streamed music), E-31 (reverb, occlusion).
+
 ## 2027-01-01 — Claude (Opus 5.6) — E-19 and Axiom UI `13301c8` (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `45449cb`.
