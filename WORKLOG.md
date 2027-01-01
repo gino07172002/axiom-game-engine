@@ -1,5 +1,19 @@
 # WORKLOG
 
+## 2027-01-01 — Claude (Opus 5.6) — M10a: the game's interface without egui (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `dc43d53..14c07fa`.
+
+**Done:** the egui versions of the content HUD, the session controls and the host's bars are gone, and with them the second egui renderer. A part that cannot be drawn is left out and the reason reported; it is tried again in another world. `PLAN-M10.md` has the plan of M10 and, in its notes, which test takes over each removed one.
+
+**Checked:** full gate (debug): 2094 passed, 2 failed, 14 ignored. Both failures were mistakes in ported tests (`settings`, `ui_panels`); after correcting them these two files were run again (13 of 13) with fmt and clippy, the rest was not run again because nothing else changed. Doc, B1–B3, external plugin fixture; `scripts/m1-smoke-test.ps1` passed (`artifacts/m1-20270101-095643-113`); 10 of 10 mutants caught; pictures of the bars and of ADV in the real program looked at.
+
+**Not checked:** that a command-line capture fails when a part of the interface is missing has no automatic test (it is inside `App::frame`). Nothing was tried by hand in a window. No timing was measured.
+
+**Known:** content with a widget ID that starts with `axiom.session.` has no HUD now and says why.
+
+**Next:** M10b, the small shell `ui_shell` that takes the place of egui's context, input and layers in the editor.
+
 ## 2027-01-01 — Claude (Opus 5.6) — The developer console, the dragged name and the snap window on Axiom UI (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `d916cac..c8dd86c`.
