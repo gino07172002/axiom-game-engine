@@ -1,11 +1,12 @@
-//! UI Editor driven by real egui input on Axiom Town: canvas drag between regions, the
+//! UI Editor driven by real input on Axiom Town: canvas drag between regions, the
 //! element panel's dropdowns and effects, locale preview and effect preview. Every write is
 //! compared with the ACL `ui ...` line an agent would send.
 use super::bars::drive::Driver;
 use super::{Action, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{vec2, Event, Modifiers, PointerButton, Pos2, Rect};
 use crate::world::WorldRuntime;
 use axiom_core::{Edit, Request, Store, World};
-use egui::{epaint::Shape, vec2, Event, Modifiers, PointerButton, Pos2, Rect};
 
 fn town() -> World {
     with_regions(authored(raw_town()))
@@ -71,24 +72,8 @@ fn press(at: Pos2, pressed: bool) -> Event {
     }
 }
 
-/// Every text painted in a frame (to check what the canvas shows).
-fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
-    fn walk(shape: &Shape, out: &mut Vec<String>) {
-        match shape {
-            Shape::Text(t) => out.push(t.galley.text().to_owned()),
-            Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
-            _ => {}
-        }
-    }
-    let mut out = vec![];
-    for s in shapes {
-        walk(&s.shape, &mut out);
-    }
-    out
-}
-
 struct Harness {
-    ctx: egui::Context,
+    ctx: ui_shell::Context,
     editor: Editor,
     runtime: WorldRuntime,
     store: Store,
@@ -104,7 +89,7 @@ impl Harness {
         editor.set_component_hints(&registry.authoring);
         editor.run_command("window.ui_editor").unwrap();
         let mut h = Self {
-            ctx: egui::Context::default(),
+            ctx: ui_shell::Context::default(),
             editor,
             runtime,
             store: Store::memory_with(registry.authoring, world).unwrap(),
@@ -119,8 +104,8 @@ impl Harness {
     fn frame(&mut self, events: Vec<Event>) -> Vec<Action> {
         let mut actions = vec![];
         let (editor, runtime) = (&mut self.editor, &self.runtime);
-        let out = self.ctx.run(
-            egui::RawInput {
+        self.ctx.run(
+            ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1700.0, 1100.0))),
                 time: Some(self.time),
                 events,
@@ -128,7 +113,7 @@ impl Harness {
             },
             |ctx| actions = editor.draw(ctx, runtime),
         );
-        self.shown = texts(&out.shapes);
+        self.shown.clear();
         if let Some(hud) = &self.editor.ui_editor.hud {
             for part in [&hud.document, &hud.over, &hud.row] {
                 self.shown.extend(part.texts());
@@ -178,7 +163,7 @@ impl Harness {
     }
     fn enter(&mut self) -> Vec<Action> {
         let mut actions = self.frame(vec![Event::Key {
-            key: egui::Key::Enter,
+            key: ui_shell::Key::Enter,
             physical_key: None,
             pressed: true,
             repeat: false,
@@ -384,7 +369,7 @@ fn zoomed_canvas_drags_in_document_pixels_and_zoom_is_view_only() {
     assert_eq!(h.rect("ui_editor:canvas"), view, "100 % = fit to the tab");
     let fit = view.width() / 1280.0;
     let wheel = |dy: f32| Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
+        unit: ui_shell::MouseWheelUnit::Point,
         delta: vec2(0.0, dy),
         modifiers: Modifiers::NONE,
     };
@@ -735,7 +720,7 @@ fn dragging_and_resizing_a_panel_on_the_canvas_matches_acl() {
     h.frame(vec![]);
     let view = h.rect("ui_editor:view");
     let fit = view.width() / 1280.0; // the town reference is 1280x720 = the default canvas
-    let drag = |h: &mut Harness, from: Pos2, by: egui::Vec2| -> Vec<Action> {
+    let drag = |h: &mut Harness, from: Pos2, by: ui_shell::Vec2| -> Vec<Action> {
         assert!(h
             .frame(vec![Event::PointerMoved(from), press(from, true)])
             .is_empty());
@@ -1156,7 +1141,7 @@ fn a_flashing_bar_flashes_on_the_canvas() {
         let hud = h.editor.ui_editor.hud.as_ref().unwrap();
         scenes.push((hud.pulses(), hud.scene != before));
         let causes = h.ctx.repaint_causes();
-        let here = causes.iter().any(|c| c.file.ends_with("ui_editor.rs"));
+        let here = causes.iter().any(|c| c.ends_with("ui_editor.rs"));
         assert_eq!(here, hud.pulses(), "{causes:?}");
     }
     assert_eq!(scenes, [(false, false), (true, true)]);

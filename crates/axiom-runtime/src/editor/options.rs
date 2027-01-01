@@ -9,9 +9,10 @@ use super::panel::{Panel, PanelMenu, Spec};
 use super::parts::{self, control, opens, Control, FIELD};
 use super::window::Window;
 use super::{theme, Action, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{Key, Ui};
 use axiom_core::assets::AssetKind;
 use axiom_core::ops::{self, NewAsset};
-use egui::{Key, Ui};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Input {
@@ -184,7 +185,7 @@ pub(crate) struct OptionsDialog {
     title: &'static str,
     fields: Vec<Field>,
     focused: bool,
-    /// The egui pass it was first shown in: another one open later is not this one.
+    /// The frame it was first shown in: another one open later is not this one.
     opened: u64,
     /// The field that opened a menu.
     menu: Option<usize>,
@@ -858,7 +859,7 @@ impl Editor {
     }
 
     /// Draws the open options dialog; Create runs it, Esc / Cancel closes it.
-    pub(crate) fn options_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    pub(crate) fn options_window(&mut self, ctx: &ui_shell::Context, actions: &mut Vec<Action>) {
         let Some(mut dialog) = self.options.take() else {
             return;
         };
@@ -866,7 +867,7 @@ impl Editor {
         let window = Window {
             name: "options.window",
             title: dialog.title,
-            size: egui::vec2(WIDTH, self.panels.bar_height("options")),
+            size: ui_shell::vec2(WIDTH, self.panels.bar_height("options")),
             ..Default::default()
         };
         self.show_window(ctx, window, |e, ui| {
@@ -997,7 +998,7 @@ impl Editor {
                     self.panel_menu = Some(PanelMenu {
                         panel: "options",
                         id: slot.menu,
-                        at: place.left_bottom() + egui::vec2(0.0, 2.0),
+                        at: place.left_bottom() + ui_shell::vec2(0.0, 2.0),
                         items: Box::new(items),
                     });
                     ui.ctx().request_repaint();
@@ -1005,8 +1006,7 @@ impl Editor {
             }
         }
         // A menu that is open has Enter for itself.
-        let menu_open = self.menu_open || ui.memory(|m| m.any_popup_open());
-        create |= ours && !used && !menu_open && ui.input(|i| i.key_pressed(Key::Enter));
+        create |= ours && !used && !self.menu_open && ui.input(|i| i.key_pressed(Key::Enter));
         dialog.sync(&self.world);
         let machines = self.world.resources.get(ops::FSM_RESOURCE);
         let machines = machines.and_then(|r| r["machines"].as_object());

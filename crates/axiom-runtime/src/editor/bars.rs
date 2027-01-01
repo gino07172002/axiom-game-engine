@@ -1,5 +1,5 @@
 //! The editor's bars, drawn by Axiom UI (plan M4): the menu row and the toolbar above the
-//! panels, the status bar below them. The panels are still egui's: egui gets the space between
+//! panels, the status bar below them. The panels have the space between
 //! the bars as its screen, so none of its windows or pop-ups can reach under them, while the
 //! bars' own menus open over the panels.
 //!
@@ -14,9 +14,10 @@ use super::theme::{
 };
 use super::Editor;
 use crate::ui_host::check_target;
+use crate::ui_shell;
+use crate::ui_shell::Color32;
 use anyhow::{Context, Result};
 use axiom_ui::{wgpu, App, Color, FontSystem, PointerButton, TextureFilter, TypedValue, UiSession};
-use egui::Color32;
 use std::{cell::RefCell, fmt::Write, rc::Rc, sync::Arc, time::Instant};
 
 /// How often numbers that change all the time (frame rate, tick, draw calls) are shown anew:
@@ -54,7 +55,7 @@ impl BarRun {
 pub(crate) enum Route {
     /// Not on the bars.
     Pass,
-    /// On a bar. egui may see it too: it draws nothing there, and a press outside its widgets
+    /// On a bar. The shell may see it too: it has nothing there, and a press outside its widgets
     /// ends an edit or closes a pop-up as it always did.
     Share,
     /// On an open menu over the panels: nothing under it may see it.
@@ -895,7 +896,7 @@ impl Bars {
         }
         match key {
             // The user gave it to a command.
-            "Tab" if editor.bound(egui::Key::Tab, shift) => {
+            "Tab" if editor.bound(ui_shell::Key::Tab, shift) => {
                 self.leave_keys();
                 Ok(false)
             }
@@ -1309,7 +1310,7 @@ pub(super) mod drive {
         pub(in crate::editor) fn check_panel_menu(
             &mut self,
             editor: &Editor,
-            ctx: &egui::Context,
+            ctx: &ui_shell::Context,
         ) -> bool {
             self.bars
                 .check_panel_menu(|panel| editor.panels.shows(panel, ctx));

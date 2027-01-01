@@ -1,12 +1,13 @@
-//! Tuning editors driven by real egui input: Input Map key capture and conflicts,
+//! Tuning editors driven by real input: Input Map key capture and conflicts,
 //! Localization grid editing / warnings / filter, Animation scrub preview and ability event
 //! markers, VFX size curve and gradient, and the material shader source check. Every write is
 //! compared with the ACL line an agent would send, and drags write once on release.
 use super::bars::drive::Driver;
 use super::{Action, Dock, Editor, Tool};
+use crate::ui_shell;
+use crate::ui_shell::{pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use crate::world::{RuntimeSystem, WorldRuntime};
 use axiom_core::{Request, Store, World};
-use egui::{pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 
 fn package(name: &str) -> World {
     axiom_core::ContentPackage::load(
@@ -51,12 +52,12 @@ fn key(k: Key, modifiers: Modifiers) -> Event {
 }
 
 struct Harness {
-    ctx: egui::Context,
+    ctx: ui_shell::Context,
     editor: Editor,
     runtime: WorldRuntime,
     store: Store,
     time: f64,
-    screen: egui::Vec2,
+    screen: ui_shell::Vec2,
 }
 
 impl Harness {
@@ -64,14 +65,14 @@ impl Harness {
         Self::sized(world, tab, vec2(1700.0, 1100.0))
     }
     /// A taller screen gives the bottom tab strip room for long tables.
-    fn sized(world: World, tab: &str, screen: egui::Vec2) -> Self {
+    fn sized(world: World, tab: &str, screen: ui_shell::Vec2) -> Self {
         let registry = crate::installed_registry();
         let runtime = WorldRuntime::new(world.clone(), 1, crate::installed_registry()).unwrap();
         let mut editor = Editor::new(world.clone(), 1, None);
         editor.set_component_hints(&registry.authoring);
         editor.run_command(tab).unwrap();
         let mut h = Self {
-            ctx: egui::Context::default(),
+            ctx: ui_shell::Context::default(),
             editor,
             runtime,
             store: Store::memory_with(registry.authoring, world).unwrap(),
@@ -86,7 +87,7 @@ impl Harness {
         let mut actions = vec![];
         let (editor, runtime) = (&mut self.editor, &self.runtime);
         let _ = self.ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.screen)),
                 time: Some(self.time),
                 events,
@@ -225,7 +226,7 @@ fn input_map_captures_keys_flags_conflicts_and_matches_acl() {
     // New button: type the name, + Button, press T.
     h.click("input:new_action");
     h.frame(vec![Event::Text("taunt".into())]);
-    // egui hit-tests against last frame's widgets: the Add button was still disabled.
+    // The shell hit-tests against last frame's widgets: the Add button was still disabled.
     h.frame(vec![]);
     assert!(h.click("input:add_button").is_empty());
     let actions = h.frame(vec![key(Key::T, Modifiers::NONE)]);
@@ -234,7 +235,7 @@ fn input_map_captures_keys_flags_conflicts_and_matches_acl() {
     // New axis: + Axis, then the positive and the negative key (one revision).
     h.click("input:new_action");
     h.frame(vec![Event::Text("lean".into())]);
-    // egui hit-tests against last frame's widgets: the Add button was still disabled.
+    // The shell hit-tests against last frame's widgets: the Add button was still disabled.
     h.frame(vec![]);
     assert!(h.click("input:add_axis").is_empty());
     assert!(h.frame(vec![key(Key::Q, Modifiers::NONE)]).is_empty());
@@ -356,12 +357,12 @@ fn input_map_gamepad_cells_and_deadzone_match_acl() {
 }
 
 impl Harness {
-    /// One frame where only the modifiers change (how egui reports Shift / Ctrl / Alt).
+    /// One frame where only the modifiers change (how the shell reports Shift / Ctrl / Alt).
     fn ctx_frame_with_modifiers(&mut self, modifiers: Modifiers) -> Vec<Action> {
         let mut actions = vec![];
         let (editor, runtime) = (&mut self.editor, &self.runtime);
         let _ = self.ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.screen)),
                 time: Some(self.time),
                 modifiers,
@@ -418,7 +419,7 @@ fn localization_grid_edits_once_and_flags_missing_text() {
     // + Key: empty everywhere -> missing in every locale (chip with the count).
     h.click("loc:new_key");
     h.frame(vec![Event::Text("greeting".into())]);
-    // egui hit-tests against last frame's widgets: the Add button was still disabled.
+    // The shell hit-tests against last frame's widgets: the Add button was still disabled.
     h.frame(vec![]);
     let actions = h.click("loc:add_key");
     let added = h.commit(actions);
@@ -451,7 +452,7 @@ fn localization_grid_edits_once_and_flags_missing_text() {
     // + Locale (empty) and its removal.
     h.click("loc:new_locale");
     h.frame(vec![Event::Text("ja".into())]);
-    // egui hit-tests against last frame's widgets: the Add button was still disabled.
+    // The shell hit-tests against last frame's widgets: the Add button was still disabled.
     h.frame(vec![]);
     let actions = h.click("loc:add_locale");
     let ja = h.commit(actions);
@@ -1283,7 +1284,7 @@ fn the_input_map_and_the_world_tab_are_drawn() {
         if name == "world_post" {
             let over = h.editor.panels.rect_of("world", "scroll").center();
             let wheel = Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
+                unit: ui_shell::MouseWheelUnit::Point,
                 delta: vec2(0.0, -9999.0),
                 modifiers: Modifiers::NONE,
             };

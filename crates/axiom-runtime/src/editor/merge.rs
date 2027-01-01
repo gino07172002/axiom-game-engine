@@ -10,9 +10,10 @@ use super::rows::{Cell, Text, GAP};
 use super::window::{At, Window};
 use super::{theme, Action, Editor};
 use crate::jobs::{Job, Outcome};
+use crate::ui_shell;
+use crate::ui_shell::{Color32, Ui};
 use axiom_core::{ops, Edit, Request, Store, World};
 use axiom_ui::PointerButton;
-use egui::{Color32, Ui};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
@@ -550,7 +551,7 @@ impl Editor {
     }
 
     /// The merge window (open while a merge is).
-    pub(crate) fn merge_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    pub(crate) fn merge_window(&mut self, ctx: &ui_shell::Context, actions: &mut Vec<Action>) {
         self.take_merge_write(actions);
         let Some(source) = self.merge.source else {
             return;
@@ -564,7 +565,7 @@ impl Editor {
         let window = Window {
             name: "merge.window",
             title: &title,
-            size: egui::vec2(width, self.panels.bar_height("merge")),
+            size: ui_shell::vec2(width, self.panels.bar_height("merge")),
             at: At::Centre,
             ..Default::default()
         };
@@ -650,8 +651,9 @@ impl Editor {
                 };
                 for (side, at) in [("mine", 1.0), ("theirs", 2.0)] {
                     let x = columns.field + columns.value * at;
-                    let size = egui::vec2(columns.value - GAP, row.height());
-                    let place = egui::Rect::from_min_size(row.min + egui::vec2(x, 0.0), size);
+                    let size = ui_shell::vec2(columns.value - GAP, row.height());
+                    let place =
+                        ui_shell::Rect::from_min_size(row.min + ui_shell::vec2(x, 0.0), size);
                     self.rects.insert(format!("merge:{side}:{n}"), place);
                 }
             }

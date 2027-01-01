@@ -1,7 +1,7 @@
-//! The Build Game dialog: input through egui, a build it stops, and its picture.
+//! The Build Game dialog: input through the shell, a build it stops, and its picture.
 use super::*;
 use crate::editor::panel_tests::{colored, picture, Harness};
-use egui::{pos2, Event, Key, Modifiers};
+use crate::ui_shell::{pos2, Event, Key, Modifiers};
 
 fn opened() -> Harness {
     let mut h = Harness::new();

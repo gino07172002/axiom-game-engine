@@ -255,8 +255,13 @@ impl Memory {
     }
 
     /// The layers that have a place, from below.
-    pub(crate) fn layers(&self) -> impl DoubleEndedIterator<Item = LayerId> + '_ {
+    pub(crate) fn layer_ids(&self) -> impl DoubleEndedIterator<Item = LayerId> + '_ {
         self.areas.iter().map(|a| a.layer)
+    }
+
+    /// Where the surface `id` was drawn last.
+    pub(crate) fn area_rect(&self, id: Id) -> Option<Rect> {
+        self.areas.iter().find(|a| a.layer.id == id)?.rect
     }
 
     /// The topmost surface there.

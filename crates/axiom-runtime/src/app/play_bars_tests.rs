@@ -2,6 +2,7 @@
 //! and under them.
 use super::{tests::command, *};
 use crate::play_bars::BarCommand;
+use crate::ui_shell;
 use axiom_core::gameplay::RuntimeCommand;
 
 const SIZE: [u32; 2] = [1280, 720];
@@ -23,9 +24,9 @@ fn app(pack: &str, editor: bool) -> App {
     app.focused = true;
     app.interface_fonts = Some(Arc::new(axiom_ui::FontSystem::with_system_defaults()));
     app.make_interface();
-    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+    let screen = ui_shell::Rect::from_min_size(ui_shell::Pos2::ZERO, ui_shell::vec2(1280.0, 720.0));
     app.screen = screen;
-    let input = egui::RawInput {
+    let input = ui_shell::RawInput {
         screen_rect: Some(screen),
         ..Default::default()
     };
@@ -278,7 +279,7 @@ fn in_the_game_tab_the_bars_are_under_the_editors_windows() {
     let editor = app.editor.as_mut().unwrap();
     editor.game.visible = true;
     editor.game.rect =
-        egui::Rect::from_min_size(egui::pos2(200.0, 100.0), egui::vec2(640.0, 360.0));
+        ui_shell::Rect::from_min_size(ui_shell::pos2(200.0, 100.0), ui_shell::vec2(640.0, 360.0));
     assert!(app.play_in_tab());
     lay_out(&mut app);
     assert!(rect(&app, "editor").is_none(), "the editor's bar has them");
@@ -291,14 +292,14 @@ fn in_the_game_tab_the_bars_are_under_the_editors_windows() {
     let window = |app: &mut App| {
         for _ in 0..2 {
             let ctx = app.ctx.clone();
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
-            let input = egui::RawInput {
+            let screen =
+                ui_shell::Rect::from_min_size(ui_shell::Pos2::ZERO, ui_shell::vec2(1280.0, 720.0));
+            let input = ui_shell::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
-                let area = egui::Area::new("over".into()).fixed_pos(egui::pos2(200.0, 100.0));
-                area.show(ctx, |ui| ui.allocate_space(egui::vec2(640.0, 60.0)));
+                super::tests::over(ctx, [200.0, 100.0], [640.0, 60.0]);
             });
         }
     };
@@ -346,7 +347,7 @@ fn the_behavior_overlay_is_drawn_under_the_bars() {
     let editor = app.editor.as_mut().unwrap();
     (editor.overlay, editor.game.visible) = (true, true);
     editor.game.rect =
-        egui::Rect::from_min_size(egui::pos2(200.0, 100.0), egui::vec2(640.0, 360.0));
+        ui_shell::Rect::from_min_size(ui_shell::pos2(200.0, 100.0), ui_shell::vec2(640.0, 360.0));
     assert!(app.play_in_tab());
     // In the layout of the whole window, which is drawn at half the size.
     let tab = marks(&mut app);

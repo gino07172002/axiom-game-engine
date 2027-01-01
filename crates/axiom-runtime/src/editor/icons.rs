@@ -2,7 +2,7 @@
 //! `scripts/build-editor-icons.ps1` into one white-on-transparent atlas (`atlas.png`, two cell
 //! sizes). The bars and the panels each upload it to their renderer; drawing an icon is one
 //! textured quad with a tint. Lookup is by enum index (no strings).
-use egui::{Pos2, Rect, Vec2};
+use crate::ui_shell::{Pos2, Rect, Vec2};
 
 const ATLAS_PNG: &[u8] = include_bytes!("../../../../assets/editor-icons/atlas.png");
 /// Icons per atlas row (both levels).

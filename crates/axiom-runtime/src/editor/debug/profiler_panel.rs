@@ -4,11 +4,11 @@
 use super::trace_panel::{pause_button, write_pause};
 use super::*;
 use crate::editor::rows::{color, family, TIP};
+use crate::ui_shell::Color32;
 use axiom_ui::{
     indexmap::IndexMap, Affine2D, DisplayCmd, Length, MeshVertex, PaintFill, PointerButton, Rect,
     Shape, TextAlign, TypedValue, WidgetEventCtx, WidgetPaintCtx, WidgetPaintProvider,
 };
-use egui::Color32;
 use std::sync::{Mutex, MutexGuard};
 
 /// Body height below which the graph is thin and rows are tight (graph, captions and two full
@@ -540,8 +540,8 @@ impl Editor {
             return;
         };
         for (name, r) in &locked(&self.debug.profiler.sheet).marks {
-            let min = at.min + egui::vec2(r.x, r.y);
-            let rect = egui::Rect::from_min_size(min, egui::vec2(r.w, r.h));
+            let min = at.min + ui_shell::vec2(r.x, r.y);
+            let rect = ui_shell::Rect::from_min_size(min, ui_shell::vec2(r.w, r.h));
             self.rects.insert((*name).to_owned(), rect);
         }
     }

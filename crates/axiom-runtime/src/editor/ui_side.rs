@@ -10,12 +10,13 @@ use super::super::rows::{Cell, Text};
 use super::super::{commands::PLAY_BLOCKED, form, theme, ui_forms, Action, Editor};
 use super::{kind_of, UiEditorState, GRID, SNAP};
 use crate::gameplay::Gameplay;
+use crate::ui_shell;
+use crate::ui_shell::{pos2, vec2, Color32, Pos2, Rect, Ui, Vec2};
 use anyhow::Result;
 use axiom_core::gameplay::{EffectTrigger, TextStyle, UiDocument, UiEffect, UiEffectKind, Widget};
 use axiom_core::ui_theme::{UiFrame, UiPanel};
 use axiom_core::{ops, Request};
 use axiom_ui::PointerButton;
-use egui::{pos2, vec2, Color32, Pos2, Rect, Ui, Vec2};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -320,8 +321,8 @@ impl Editor {
         };
         let want = height(st);
         let size = vec2(room.x, want.max(120.0).min(room.y * 0.5));
-        let (place, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(place));
+        let (place, _) = ui.allocate_exact_size(size, ui_shell::Sense::hover());
+        let mut inside = ui.new_child(place);
         let mut asked = vec![];
         self.show_panel(&mut inside, "ui_widget", widget_spec, |e, ui, panel| {
             e.ui_widget_frame(ui, panel, st, (doc, &doc.widgets[at]), &mut asked)

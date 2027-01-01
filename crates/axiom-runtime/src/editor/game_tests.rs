@@ -1,11 +1,12 @@
-//! Game tab, Play controls and the Inspector camera preview driven by real egui input: views
+//! Game tab, Play controls and the Inspector camera preview driven by real input: views
 //! composed into the tab (or skipped when hidden), aspect letterboxing, the view-only camera
 //! choice, input capture / release, the read-only Inspector during Play and the preview hole.
 use super::game::{compose, fit, Aspect};
 use super::{layout, Action, Dock, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use crate::world::WorldRuntime;
 use axiom_core::{Request, Store, World};
-use egui::{epaint::Shape, pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use serde_json::json;
 
 fn lab() -> World {
@@ -31,7 +32,7 @@ fn acl(world: &World, script: &str) -> World {
 }
 
 struct Harness {
-    ctx: egui::Context,
+    ctx: ui_shell::Context,
     editor: Editor,
     runtime: WorldRuntime,
     screen: Rect,
@@ -44,14 +45,14 @@ impl Harness {
         let mut editor = Editor::new(world.clone(), 1, None);
         editor.set_component_hints(&registry.authoring);
         Self {
-            ctx: egui::Context::default(),
+            ctx: ui_shell::Context::default(),
             runtime: WorldRuntime::new(world, 1, registry).unwrap(),
             editor,
             screen: Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0)),
             time: 0.0,
         }
     }
-    fn frame(&mut self, events: Vec<Event>) -> (Vec<Action>, egui::FullOutput) {
+    fn frame(&mut self, events: Vec<Event>) -> (Vec<Action>, ui_shell::Output) {
         self.time += 1.0 / 60.0;
         let mut actions = vec![];
         let (editor, runtime) = (&mut self.editor, &self.runtime);
@@ -64,7 +65,7 @@ impl Harness {
             })
             .unwrap_or_default();
         let out = self.ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(self.screen),
                 time: Some(self.time),
                 modifiers,
@@ -75,8 +76,8 @@ impl Harness {
         );
         (actions, out)
     }
-    /// Two frames (egui lays new windows / tabs out invisibly on their first frame).
-    fn settle(&mut self) -> egui::FullOutput {
+    /// Two frames: a panel's picture is there from the second on.
+    fn settle(&mut self) -> ui_shell::Output {
         self.frame(vec![]);
         self.frame(vec![]).1
     }
@@ -506,17 +507,8 @@ fn camera_preview_composes_one_view_only_while_shown() {
     // The docked Inspector paints its background around the hole, never over it.
     let out = h.frame(vec![]).1;
     let surface = super::ui::SURFACE;
-    let mut fills = vec![];
-    fn collect(shape: &Shape, out: &mut Vec<(Rect, egui::Color32)>) {
-        match shape {
-            Shape::Vec(list) => list.iter().for_each(|s| collect(s, out)),
-            Shape::Rect(r) => out.push((r.rect, r.fill)),
-            _ => {}
-        }
-    }
-    for c in &out.shapes {
-        collect(&c.shape, &mut fills);
-    }
+    let plain = out.marks.iter().filter(|m| m.image.is_none());
+    let fills: Vec<_> = plain.map(|m| (m.rect.intersect(m.clip), m.color)).collect();
     assert!(fills
         .iter()
         .any(|(r, f)| *f == surface && r.max.y <= hole.min.y + 0.5));

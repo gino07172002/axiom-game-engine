@@ -63,6 +63,7 @@ mod build;
 mod reload;
 pub(crate) use reload::AssetReloadAsk;
 
+use crate::ui_shell;
 use crate::world::WorldRuntime;
 #[cfg(test)]
 mod asset_browser_tests;
@@ -576,7 +577,7 @@ pub(crate) struct Editor {
     orbit: Orbit,
     tool: Tool,
     drag: Option<Drag>,
-    viewport: egui::Rect,
+    viewport: ui_shell::Rect,
     search: String,
     scene: Option<String>,
     collapsed: BTreeSet<String>,
@@ -600,8 +601,6 @@ pub(crate) struct Editor {
     redo: Vec<i64>,
     frame_selection: bool,
     scroll_selection: bool,
-    /// The editor egui style (theme), built once.
-    theme: Option<std::sync::Arc<egui::Style>>,
     /// Last frame's renderer counters and the GPU allocator total (host-supplied).
     pub(crate) frame_stats: crate::render::FrameStats,
     pub(crate) gpu_alloc: Option<u64>,
@@ -669,7 +668,7 @@ pub(crate) struct Editor {
     /// Inline hierarchy rename in progress (F2 / context menu).
     renaming: Option<Rename>,
     /// Screen rects of hierarchy rows and context-menu items drawn last frame (tests, focus).
-    pub(crate) rects: std::collections::HashMap<String, egui::Rect>,
+    pub(crate) rects: std::collections::HashMap<String, ui_shell::Rect>,
     /// Scene-view input state: box selection, fly mode, speed readout.
     scene_input: SceneInput,
     /// Inspector tween timeline: clip, playhead, selected key, scrub preview.
@@ -809,7 +808,7 @@ impl Editor {
             orbit: Orbit::default(),
             tool: Tool::Move,
             drag: None,
-            viewport: egui::Rect::NOTHING,
+            viewport: ui_shell::Rect::NOTHING,
             search: String::new(),
             scene: None,
             collapsed: BTreeSet::new(),
@@ -829,7 +828,6 @@ impl Editor {
             redo: Vec::new(),
             frame_selection: false,
             scroll_selection: false,
-            theme: None,
             frame_stats: Default::default(),
             gpu_alloc: None,
             bar_runs: Vec::new(),
@@ -1291,7 +1289,7 @@ impl Editor {
     }
 
     /// Ctrl toggles, Shift adds, a plain click replaces the selection.
-    pub(crate) fn click_select(&mut self, id: Option<String>, modifiers: egui::Modifiers) {
+    pub(crate) fn click_select(&mut self, id: Option<String>, modifiers: ui_shell::Modifiers) {
         match id {
             Some(id) if (modifiers.command || modifiers.shift) && self.selected.is_some() => {
                 if self.selected.as_ref() == Some(&id) {
@@ -3247,7 +3245,7 @@ impl Editor {
     pub fn render_frame(
         &self,
         runtime: &mut WorldRuntime,
-        screen: egui::Rect,
+        screen: ui_shell::Rect,
     ) -> crate::presentation::RenderFrame {
         // Scene and Game tabs closed, behind other tabs or collapsed, and no camera preview:
         // nothing shows a world view, so skip extraction and the world passes (the renderer

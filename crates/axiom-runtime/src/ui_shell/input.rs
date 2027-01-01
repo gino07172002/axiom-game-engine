@@ -27,14 +27,17 @@ impl Modifiers {
         shift: false,
         command: false,
     };
+    #[cfg(test)]
     pub(crate) const ALT: Self = Self {
         alt: true,
         ..Self::NONE
     };
+    #[cfg(test)]
     pub(crate) const CTRL: Self = Self {
         ctrl: true,
         ..Self::NONE
     };
+    #[cfg(test)]
     pub(crate) const SHIFT: Self = Self {
         shift: true,
         ..Self::NONE
@@ -43,14 +46,6 @@ impl Modifiers {
         command: true,
         ..Self::NONE
     };
-
-    pub(crate) fn is_none(self) -> bool {
-        self == Self::NONE
-    }
-
-    pub(crate) fn any(self) -> bool {
-        !self.is_none()
-    }
 
     /// `wanted` is held; Alt and Shift may be held besides, Ctrl may not.
     fn matches_logically(self, wanted: Self) -> bool {
@@ -88,7 +83,6 @@ pub(crate) enum PointerButton {
 pub(crate) enum MouseWheelUnit {
     Point,
     Line,
-    Page,
 }
 
 /// What an input method says.
@@ -108,7 +102,10 @@ pub(crate) enum Event {
     Paste(String),
     Text(String),
     Key {
+        /// By its sign, or without one of ours by its place.
         key: Key,
+        /// What is at its place on an American keyboard.
+        physical_key: Option<Key>,
         pressed: bool,
         /// It was down already; the input state says so, not who gives the event.
         repeat: bool,
@@ -498,7 +495,6 @@ impl InputState {
                     let mut by = match unit {
                         MouseWheelUnit::Point => *delta,
                         MouseWheelUnit::Line => *delta * LINE,
-                        MouseWheelUnit::Page => *delta * self.screen_rect.height(),
                     };
                     if modifiers.shift {
                         by = vec2(by.x + by.y, 0.0);

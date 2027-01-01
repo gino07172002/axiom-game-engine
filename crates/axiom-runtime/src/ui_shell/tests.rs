@@ -1,4 +1,5 @@
-//! The same events through egui and through the shell, frame by frame.
+//! The rules of the shell. What it did on random screens was recorded while a test ran the same
+//! events through egui 0.31 and compared every frame.
 use super::*;
 
 /// Numbers that are the same in every run.
@@ -90,321 +91,183 @@ struct Seen {
     dropped: Vec<(usize, u32)>,
 }
 
-/// The same scene with the same names of either.
-macro_rules! shown {
-    ($name:ident, $of:ident, $area:ident, $ground:ident, $mark:ident, $sense:ident) => {
-        fn $name(ctx: &$of::Context, scene: &Scene) -> Seen {
-            use $of::{pos2, vec2, DragAndDrop, Id, Key, LayerId, Modifiers, Order, Rect};
-            let rect = |[x, y, w, h]: [f32; 4]| Rect::from_min_size(pos2(x, y), vec2(w, h));
-            let layer = |n: usize| match n {
-                0 => LayerId::background(),
-                n => {
-                    let order = [Order::Middle, Order::Foreground, Order::Tooltip][n.max(2) - 2];
-                    LayerId::new(order, Id::new(("area", n)))
-                }
-            };
-            let id = |n: usize| Id::new(("widget", n));
-            let mut seen = Seen::default();
-            if scene.consume {
-                let taken = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::A));
-                seen.flags.push(taken);
-            }
-            let mut on = |on: usize, ui: &mut $of::Ui| {
-                for (n, thing) in scene.widgets.iter().enumerate() {
-                    if thing.on != on || scene.gone >> (n + 8) & 1 == 1 {
-                        continue;
-                    }
-                    let corner = match on {
-                        0 => vec2(0.0, 0.0),
-                        on => vec2(scene.areas[on - 1][0], scene.areas[on - 1][1]),
-                    };
-                    let place = rect(thing.rect).translate(corner);
-                    ui.set_clip_rect(rect(thing.clip).translate(corner));
-                    $mark(ui, place, n as u8);
-                    if thing.twice {
-                        $sense(ui, place, id(n), thing);
-                    }
-                    let r = $sense(ui, place, id(n), thing);
-                    if r.clicked() && thing.typed {
-                        r.request_focus();
-                    }
-                    if r.has_focus() {
-                        let [tab, horizontal_arrows, vertical_arrows, escape] = thing.keeps;
-                        let filter = $of::EventFilter {
-                            tab,
-                            horizontal_arrows,
-                            vertical_arrows,
-                            escape,
-                        };
-                        ctx.memory_mut(|m| m.set_focus_lock_filter(r.id, filter));
-                    }
-                    if thing.gives {
-                        r.dnd_set_drag_payload(n as u32);
-                    } else {
-                        let held = r.dnd_hover_payload::<u32>();
-                        seen.dropped.extend(held.map(|p| (n, *p + 100)));
-                        let let_go = r.dnd_release_payload::<u32>();
-                        seen.dropped.extend(let_go.map(|p| (n, *p)));
-                    }
-                    let button = [
-                        $of::PointerButton::Primary,
-                        $of::PointerButton::Secondary,
-                        $of::PointerButton::Middle,
-                    ];
-                    let mut flags = vec![
-                        r.clicked(),
-                        r.double_clicked(),
-                        r.secondary_clicked(),
-                        r.hovered(),
-                        r.contains_pointer(),
-                        r.is_pointer_button_down_on(),
-                        r.dragged(),
-                        r.drag_started(),
-                        r.drag_stopped(),
-                        r.has_focus(),
-                        r.gained_focus(),
-                        r.lost_focus(),
-                        r.hover_pos().is_some(),
-                    ];
-                    for button in button {
-                        flags.extend([
-                            r.clicked_by(button),
-                            r.dragged_by(button),
-                            r.drag_started_by(button),
-                            r.drag_stopped_by(button),
-                        ]);
-                    }
-                    let at = r.interact_pointer_pos().map(Into::into);
-                    seen.widgets.push((n, flags, at, r.drag_delta().into()));
-                }
-            };
-            let mut ui = $ground(ctx);
-            on(0, &mut ui);
-            for n in 1..=AREAS {
-                if scene.gone >> n & 1 == 0 {
-                    let place = rect(scene.areas[n - 1]);
-                    $area(ctx, layer(n), place, n != AREAS, |ui| on(n, ui));
-                }
-            }
-            drop(ui);
-            if let Some(n) = scene.raise {
-                ctx.move_to_top(layer(n));
-            }
-            if let Some(ms) = scene.wake {
-                ctx.request_repaint_after(std::time::Duration::from_millis(ms));
-            }
-            let name = |l: LayerId| (0..=AREAS).position(|n| layer(n) == l);
-            seen.focus = ctx.memory(|m| m.focused()).map(|f| {
-                let widget = (0..scene.widgets.len()).position(|n| id(n) == f);
-                let area = || (1..=AREAS).position(|n| layer(n).id.with("move") == f);
-                widget.or_else(|| Some(100 + area()?)).unwrap_or(1000)
-            });
-            let pos = ctx.input(|i| i.pointer.interact_pos());
-            seen.at = pos.and_then(|at| ctx.layer_id_at(at)).and_then(name);
-            ctx.input(|i| {
-                let p = &i.pointer;
-                let place = |at: Option<$of::Pos2>| at.map_or([-1.0; 2], Into::into);
-                let pair: fn($of::Vec2) -> [f32; 2] = Into::into;
-                for pair in [
-                    pair(i.raw_scroll_delta),
-                    pair(i.smooth_scroll_delta),
-                    pair(p.delta()),
-                    place(p.latest_pos()),
-                    place(p.hover_pos()),
-                    place(p.press_origin()),
-                    [i.time as f32, i.stable_dt],
-                    [i.zoom_delta(), 0.0],
-                ] {
-                    seen.numbers.extend(pair);
-                }
-                let key = [Key::Tab, Key::Space, Key::A, Key::Escape];
-                seen.flags.extend(key.map(|k| i.key_down(k)));
-                seen.flags.extend(key.map(|k| i.key_pressed(k)));
-                seen.flags.extend([
-                    p.any_pressed(),
-                    p.any_released(),
-                    p.any_down(),
-                    p.primary_pressed(),
-                    p.primary_released(),
-                    p.primary_down(),
-                    p.secondary_down(),
-                    p.middle_down(),
-                    i.focused,
-                    i.modifiers.any(),
-                ]);
-                seen.events = i.events.len();
-            });
-            seen.flags.push(ctx.is_using_pointer());
-            seen.flags.push(DragAndDrop::has_any_payload(ctx));
-            seen
+/// Draws the scene and says what it saw.
+fn shown(ctx: &Context, scene: &Scene) -> Seen {
+    let rect = |[x, y, w, h]: [f32; 4]| Rect::from_min_size(pos2(x, y), vec2(w, h));
+    let layer = |n: usize| match n {
+        0 => LayerId::background(),
+        n => {
+            let order = [Order::Middle, Order::Foreground, Order::Tooltip][n.max(2) - 2];
+            LayerId::new(order, Id::new(("area", n)))
         }
     };
-}
-
-fn their_area(
-    ctx: &egui::Context,
-    layer: egui::LayerId,
-    rect: egui::Rect,
-    solid: bool,
-    draw: impl FnOnce(&mut egui::Ui),
-) {
-    let area = egui::Area::new(layer.id).order(layer.order);
-    let area = area.fixed_pos(rect.min).constrain(false).fade_in(false);
-    area.interactable(solid).show(ctx, |ui| {
-        ui.set_min_size(rect.size());
-        draw(ui);
+    let id = |n: usize| Id::new(("widget", n));
+    let mut seen = Seen::default();
+    if scene.consume {
+        let taken = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::A));
+        seen.flags.push(taken);
+    }
+    let mut on = |on: usize, ui: &mut Ui| {
+        for (n, thing) in scene.widgets.iter().enumerate() {
+            if thing.on != on || scene.gone >> (n + 8) & 1 == 1 {
+                continue;
+            }
+            let corner = match on {
+                0 => vec2(0.0, 0.0),
+                on => vec2(scene.areas[on - 1][0], scene.areas[on - 1][1]),
+            };
+            let place = rect(thing.rect).translate(corner);
+            ui.set_clip_rect(rect(thing.clip).translate(corner));
+            mark(ui, place, n as u8);
+            if thing.twice {
+                sense(ui, place, id(n), thing);
+            }
+            let r = sense(ui, place, id(n), thing);
+            if r.clicked() && thing.typed {
+                r.request_focus();
+            }
+            if r.has_focus() {
+                let [tab, horizontal_arrows, vertical_arrows, escape] = thing.keeps;
+                let filter = EventFilter {
+                    tab,
+                    horizontal_arrows,
+                    vertical_arrows,
+                    escape,
+                };
+                ctx.memory_mut(|m| m.set_focus_lock_filter(r.id, filter));
+            }
+            if thing.gives {
+                if r.drag_started {
+                    DragAndDrop::set_payload(ctx, n as u32);
+                }
+                if r.hovered() && !thing.click {
+                    ctx.set_cursor_icon(CursorIcon::Grab);
+                }
+            } else {
+                let held = r.dnd_hover_payload::<u32>();
+                seen.dropped.extend(held.map(|p| (n, *p + 100)));
+                let let_go = r.dnd_release_payload::<u32>();
+                seen.dropped.extend(let_go.map(|p| (n, *p)));
+            }
+            let button = [
+                PointerButton::Primary,
+                PointerButton::Secondary,
+                PointerButton::Middle,
+            ];
+            let twice = |i: &InputState| i.pointer.button_double_clicked(PointerButton::Primary);
+            let focus = |m: &Memory| (m.had_focus(r.id), m.has_focus(r.id));
+            let focus = ctx.memory(focus);
+            let mut flags = vec![
+                r.clicked(),
+                r.clicked && ctx.input(twice),
+                r.clicked_by(PointerButton::Secondary),
+                r.hovered(),
+                r.contains_pointer(),
+                r.pressed,
+                r.dragged,
+                r.drag_started,
+                r.drag_stopped,
+                r.has_focus(),
+                focus == (false, true),
+                focus == (true, false),
+                r.hover_pos().is_some(),
+            ];
+            for button in button {
+                flags.extend([
+                    r.clicked_by(button),
+                    r.dragged_by(button),
+                    r.drag_started_by(button),
+                    r.drag_stopped_by(button),
+                ]);
+            }
+            let at = r.interact_pointer_pos().map(Into::into);
+            let by = match r.dragged {
+                true => ctx.input(|i| i.pointer.delta()),
+                false => Vec2::ZERO,
+            };
+            seen.widgets.push((n, flags, at, by.into()));
+        }
+    };
+    let mut ui = ground(ctx);
+    on(0, &mut ui);
+    for n in 1..=AREAS {
+        if scene.gone >> n & 1 == 0 {
+            let place = rect(scene.areas[n - 1]);
+            area(ctx, layer(n), place, n != AREAS, |ui| on(n, ui));
+        }
+    }
+    drop(ui);
+    if let Some(n) = scene.raise {
+        ctx.move_to_top(layer(n));
+    }
+    if let Some(ms) = scene.wake {
+        ctx.request_repaint_after(std::time::Duration::from_millis(ms));
+    }
+    let name = |l: LayerId| (0..=AREAS).position(|n| layer(n) == l);
+    seen.focus = ctx.memory(|m| m.focused()).map(|f| {
+        let widget = (0..scene.widgets.len()).position(|n| id(n) == f);
+        let area = || (1..=AREAS).position(|n| layer(n).id.with("move") == f);
+        widget.or_else(|| Some(100 + area()?)).unwrap_or(1000)
     });
+    let pos = ctx.input(|i| i.pointer.interact_pos());
+    seen.at = pos.and_then(|at| ctx.layer_id_at(at)).and_then(name);
+    ctx.input(|i| {
+        let p = &i.pointer;
+        let place = |at: Option<Pos2>| at.map_or([-1.0; 2], Into::into);
+        let pair: fn(Vec2) -> [f32; 2] = Into::into;
+        for pair in [
+            pair(i.raw_scroll_delta),
+            pair(p.delta()),
+            place(p.latest_pos()),
+            place(p.hover_pos()),
+            place(p.press_origin()),
+            [i.time as f32, i.stable_dt],
+        ] {
+            seen.numbers.extend(pair);
+        }
+        let key = [Key::Tab, Key::Space, Key::A, Key::Escape];
+        seen.flags.extend(key.map(|k| i.key_down(k)));
+        seen.flags.extend(key.map(|k| i.key_pressed(k)));
+        seen.flags.extend([
+            p.any_pressed(),
+            p.any_released(),
+            p.any_down(),
+            p.primary_pressed(),
+            p.primary_released(),
+            p.primary_down(),
+            p.secondary_down(),
+            p.middle_down(),
+            i.focused,
+            i.modifiers != Modifiers::NONE,
+        ]);
+        seen.events = i.events.len();
+    });
+    seen.flags.push(ctx.is_using_pointer());
+    seen.flags.push(DragAndDrop::has_any_payload(ctx));
+    seen
 }
 
-fn our_area(ctx: &Context, layer: LayerId, rect: Rect, solid: bool, draw: impl FnOnce(&mut Ui)) {
+fn area(ctx: &Context, layer: LayerId, rect: Rect, solid: bool, draw: impl FnOnce(&mut Ui)) {
     ctx.area(layer, rect, solid, draw);
 }
 
-fn their_ground(ctx: &egui::Context) -> egui::Ui {
-    egui::Ui::new(ctx.clone(), "ground".into(), egui::UiBuilder::new())
-}
-
-fn our_ground(ctx: &Context) -> Ui {
+fn ground(ctx: &Context) -> Ui {
     let layer = LayerId::background();
     Ui::new(ctx.clone(), Id::new("ground"), layer, ctx.screen_rect())
 }
 
-fn their_mark(ui: &egui::Ui, rect: egui::Rect, n: u8) {
-    if rect.intersect(ui.clip_rect()).is_positive() {
-        let color = egui::Color32::from_gray(n);
-        ui.painter().rect_filled(rect, 0.0, color);
-    }
-}
-
-fn our_mark(ui: &Ui, rect: Rect, n: u8) {
+fn mark(ui: &Ui, rect: Rect, n: u8) {
     if rect.intersect(ui.clip_rect()).is_positive() {
         ui.paint(Mark::plain(rect, Color32::from_gray(n)));
     }
 }
 
-fn their_sense(ui: &egui::Ui, rect: egui::Rect, id: egui::Id, thing: &Thing) -> egui::Response {
-    let sense = match (thing.click, thing.drag) {
-        (true, true) => egui::Sense::click_and_drag(),
-        (true, false) => egui::Sense::click(),
-        (false, true) => egui::Sense::drag(),
-        (false, false) => egui::Sense::hover(),
-    };
-    let widget = egui::WidgetRect {
-        id,
-        layer_id: ui.layer_id(),
-        rect,
-        interact_rect: ui.clip_rect().intersect(rect),
-        sense,
-        enabled: thing.enabled,
-    };
-    // `Ui::interact` of a part of a disabled one.
-    let mut part = egui::Ui::new(
-        ui.ctx().clone(),
-        id.with("part"),
-        egui::UiBuilder::new()
-            .layer_id(widget.layer_id)
-            .max_rect(egui::Rect::from_min_size(
-                egui::pos2(-9e3, -9e3),
-                egui::Vec2::ZERO,
-            )),
-    );
-    part.set_clip_rect(ui.clip_rect());
-    if !thing.enabled {
-        part.disable();
-    }
-    part.interact(rect, id, sense)
-}
-
-fn our_sense(ui: &Ui, rect: Rect, id: Id, thing: &Thing) -> Response {
+fn sense(ui: &Ui, rect: Rect, id: Id, thing: &Thing) -> Response {
     let sense = Sense {
         click: thing.click,
         drag: thing.drag,
     };
     ui.interact_if(thing.enabled, rect, id, sense)
-}
-
-shown!(
-    theirs,
-    egui,
-    their_area,
-    their_ground,
-    their_mark,
-    their_sense
-);
-mod shell {
-    pub(super) use super::super::*;
-}
-shown!(ours, shell, our_area, our_ground, our_mark, our_sense);
-
-fn their_modifiers(m: Modifiers) -> egui::Modifiers {
-    egui::Modifiers {
-        alt: m.alt,
-        ctrl: m.ctrl,
-        shift: m.shift,
-        mac_cmd: false,
-        command: m.command,
-    }
-}
-
-fn their_event(event: &Event) -> egui::Event {
-    let place = |p: Pos2| egui::pos2(p.x, p.y);
-    match event.clone() {
-        Event::Copy => egui::Event::Copy,
-        Event::Cut => egui::Event::Cut,
-        Event::Paste(text) => egui::Event::Paste(text),
-        Event::Text(text) => egui::Event::Text(text),
-        Event::Key {
-            key,
-            pressed,
-            repeat,
-            modifiers,
-        } => egui::Event::Key {
-            key: egui::Key::from_name(key.name()).unwrap(),
-            physical_key: None,
-            pressed,
-            repeat,
-            modifiers: their_modifiers(modifiers),
-        },
-        Event::PointerMoved(pos) => egui::Event::PointerMoved(place(pos)),
-        Event::PointerButton {
-            pos,
-            button,
-            pressed,
-            modifiers,
-        } => egui::Event::PointerButton {
-            pos: place(pos),
-            button: match button {
-                PointerButton::Primary => egui::PointerButton::Primary,
-                PointerButton::Secondary => egui::PointerButton::Secondary,
-                PointerButton::Middle => egui::PointerButton::Middle,
-                PointerButton::Extra1 => egui::PointerButton::Extra1,
-                PointerButton::Extra2 => egui::PointerButton::Extra2,
-            },
-            pressed,
-            modifiers: their_modifiers(modifiers),
-        },
-        Event::PointerGone => egui::Event::PointerGone,
-        Event::MouseWheel {
-            unit,
-            delta,
-            modifiers,
-        } => egui::Event::MouseWheel {
-            unit: match unit {
-                MouseWheelUnit::Point => egui::MouseWheelUnit::Point,
-                MouseWheelUnit::Line => egui::MouseWheelUnit::Line,
-                MouseWheelUnit::Page => egui::MouseWheelUnit::Page,
-            },
-            delta: egui::vec2(delta.x, delta.y),
-            modifiers: their_modifiers(modifiers),
-        },
-        Event::Ime(event) => egui::Event::Ime(match event {
-            ImeEvent::Enabled => egui::ImeEvent::Enabled,
-            ImeEvent::Preedit(text) => egui::ImeEvent::Preedit(text),
-            ImeEvent::Commit(text) => egui::ImeEvent::Commit(text),
-            ImeEvent::Disabled => egui::ImeEvent::Disabled,
-        }),
-        Event::WindowFocused(focused) => egui::Event::WindowFocused(focused),
-    }
 }
 
 /// Somebody at the mouse and the keyboard.
@@ -469,15 +332,19 @@ impl Hand {
                     1 => Event::Text("x".into()),
                     _ => Event::Ime(ImeEvent::Commit("字".into())),
                 }),
-                12 => events.push(Event::MouseWheel {
-                    unit: [
-                        MouseWheelUnit::Point,
-                        MouseWheelUnit::Line,
-                        MouseWheelUnit::Page,
-                    ][dice.below(3)],
-                    delta: vec2(dice.between(-9.0, 9.0), dice.between(-9.0, 9.0)),
-                    modifiers: self.modifiers,
-                }),
+                12 => {
+                    // A little, lines, or far.
+                    let (unit, by) = [
+                        (MouseWheelUnit::Point, 1.0),
+                        (MouseWheelUnit::Line, 1.0),
+                        (MouseWheelUnit::Point, ROOM),
+                    ][dice.below(3)];
+                    events.push(Event::MouseWheel {
+                        unit,
+                        delta: vec2(dice.between(-9.0, 9.0), dice.between(-9.0, 9.0)) * by,
+                        modifiers: self.modifiers,
+                    });
+                }
                 _ => {
                     let keys = [
                         Key::Tab,
@@ -493,6 +360,7 @@ impl Hand {
                     ];
                     events.push(Event::Key {
                         key: keys[dice.below(keys.len())],
+                        physical_key: None,
                         pressed: !dice.one_in(3),
                         repeat: false,
                         modifiers: self.modifiers,
@@ -542,12 +410,19 @@ fn scene(dice: &mut Dice) -> Scene {
     }
 }
 
-/// Both do the same with whatever is done to them: 60 screens, 250 frames each.
+/// FNV-1a.
+pub(super) fn hash(text: &str) -> u64 {
+    let step = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, step)
+}
+
+/// Whatever is done to it, it does what it did when it was compared with egui: 60 screens, 250
+/// frames each. A rule that is changed on purpose changes the numbers, which the failure prints.
 #[test]
-fn it_does_what_egui_does() {
+fn it_does_what_it_did() {
     let mut kinds = [0usize; 25];
-    let mut focused = 0;
-    let mut dropped = 0;
+    let (mut focused, mut dropped) = (0, 0);
+    let mut did = vec![];
     for seed in 1..=60u64 {
         let dice = &mut Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut scene = scene(dice);
@@ -557,11 +432,10 @@ fn it_does_what_egui_does() {
             modifiers: Modifiers::NONE,
             time: 0.0,
         };
-        let (their, our) = (egui::Context::default(), Context::default());
-        let mut last: Vec<String> = vec![];
+        let ctx = Context::default();
+        let mut all = 0;
         for frame in 0..250 {
             let mut events = vec![];
-            // egui takes some frames to learn the sizes of its areas.
             if frame > 5 {
                 events = hand.acts(dice, &scene);
                 if dice.one_in(8) {
@@ -577,146 +451,154 @@ fn it_does_what_egui_does() {
             } else {
                 hand.time += 0.02;
             }
-            let focus = frame < 6 || !dice.one_in(9);
-            last.push(format!("{frame} {} {events:?}", hand.time));
-            let their_raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(ROOM, ROOM),
-                )),
-                time: Some(hand.time),
-                modifiers: their_modifiers(hand.modifiers),
-                events: events.iter().map(their_event).collect(),
-                focused: focus,
-                ..Default::default()
-            };
-            let our_raw = RawInput {
+            let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(ROOM, ROOM))),
                 time: Some(hand.time),
                 modifiers: hand.modifiers,
                 events,
-                focused: focus,
+                focused: frame < 6 || !dice.one_in(9),
                 ..Default::default()
             };
-            let (mut a, mut b) = (Seen::default(), Seen::default());
-            let out = their.run(their_raw, |ctx| a = theirs(ctx, &scene));
-            a.cursor = format!("{:?}", out.platform_output.cursor_icon);
-            a.marks = (out.shapes.iter())
-                .filter_map(|s| match &s.shape {
-                    egui::Shape::Rect(r) => Some(r.fill.r()),
-                    _ => None,
-                })
-                .collect();
-            let order = their.memory(|m| m.layer_ids().collect::<Vec<_>>());
-            a.layers = (order.iter())
-                .filter_map(|l| {
-                    let area = |n: usize| egui::Id::new(("area", n)) == l.id;
-                    (1..=AREAS).position(area)
-                })
-                .collect();
-            let out = our.run(our_raw, |ctx| b = ours(ctx, &scene));
-            b.cursor = format!("{:?}", out.cursor_icon);
-            b.marks = out.marks.iter().map(|m| m.color.r()).collect();
-            let order = our.memory(|m| m.layers().collect::<Vec<_>>());
-            b.layers = (order.iter())
+            let mut seen = Seen::default();
+            let out = ctx.run(raw, |ctx| seen = shown(ctx, &scene));
+            seen.cursor = format!("{:?}", out.cursor_icon);
+            seen.marks = out.marks.iter().map(|m| m.color.r()).collect();
+            let order = ctx.memory(|m| m.layer_ids().collect::<Vec<_>>());
+            seen.layers = (order.iter())
                 .filter_map(|l| (1..=AREAS).position(|n| Id::new(("area", n)) == l.id))
                 .collect();
             if frame < 6 {
                 continue;
             }
-            let told = &last[last.len().saturating_sub(6)..];
-            for (x, y) in a.widgets.iter().zip(&b.widgets) {
-                let t = &scene.widgets[x.0];
-                let (on, rect, click, drag) = (t.on, t.rect, t.click, t.drag);
-                assert_eq!(
-                    x, y,
-                    "seed {seed}: {told:#?} on {on} {rect:?} {click} {drag}"
-                );
-            }
-            assert_eq!(a, b, "seed {seed}: {told:#?}");
-            for (_, flags, ..) in &a.widgets {
+            all = hash(&format!("{all} {seen:?}"));
+            for (_, flags, ..) in &seen.widgets {
                 flags.iter().zip(&mut kinds).for_each(|(f, n)| {
                     *n += usize::from(*f);
                 });
             }
-            focused += usize::from(a.focus.is_some());
-            dropped += a.dropped.len();
+            focused += usize::from(seen.focus.is_some());
+            dropped += seen.dropped.len();
         }
+        did.push(all);
     }
     // It is worth something only if everything happened.
-    eprintln!("{kinds:?}, {focused} frames with a focus, {dropped} drops");
     assert!(kinds.iter().all(|n| *n > 5), "{kinds:?}");
     assert!(focused > 1000 && dropped > 50, "{focused} {dropped}");
+    assert!(did == DID, "{did:#x?}");
 }
 
-/// Rooms are handed out at the same places.
+/// Recorded from egui 0.31.
+const DID: [u64; 60] = [
+    0xb2a7_82c6_77c9_92bc,
+    0xdf3b_2ca8_548a_2b30,
+    0xb939_303e_0103_4221,
+    0xfa9b_a627_55f9_5f8d,
+    0xab59_0d41_8d5b_9d8a,
+    0x1ba6_40b2_7e6e_c253,
+    0x2384_0956_4990_745d,
+    0x6542_1cde_29e4_55eb,
+    0x7b60_5c1f_1fd3_6a36,
+    0x1ef9_db47_a6a0_a4ef,
+    0x9166_131b_ed57_47c0,
+    0x8d67_2111_f446_fb09,
+    0xe6d7_592f_5671_485c,
+    0xdb66_ec8c_eca6_f7e2,
+    0x4c55_a202_36d3_b40a,
+    0x6288_7247_7c09_25ff,
+    0x1dd2_f284_1d31_ee53,
+    0x6723_2a57_6cfb_8313,
+    0xea40_f989_2a62_9ed5,
+    0xbfd3_4623_c2d8_dede,
+    0x26c6_f4e1_d94e_4401,
+    0xc5e0_6e14_3da5_0b25,
+    0x07c0_7af0_740c_f6c8,
+    0x37ec_1cef_fcc4_e00b,
+    0x1df1_c9fb_22f7_9d0e,
+    0x09fe_a729_9859_bb34,
+    0x864d_2036_5ed1_1461,
+    0x6a41_4882_b929_39dd,
+    0x1932_f927_e575_c677,
+    0x061e_2189_d856_cafa,
+    0x95b6_ccc8_e218_a51d,
+    0x7f24_47d5_1fe7_0a0c,
+    0x2e21_4211_8ae2_9a9a,
+    0xec86_9da0_745a_293a,
+    0x7caa_4143_4dfa_83dd,
+    0xc597_e228_dfa3_6996,
+    0x7e7f_717f_9733_cb85,
+    0xc69d_37a6_680c_f9d9,
+    0xbef4_a55c_3af2_5b56,
+    0xe78d_a8ad_8bbd_5a42,
+    0xeb19_742c_9d1c_e445,
+    0x60fd_6d21_bf11_55d9,
+    0xdcb9_730b_11aa_f553,
+    0x63ae_1fcd_b1b2_94d1,
+    0x301c_15d5_8c7b_46d8,
+    0x9ab6_fc06_fba9_877d,
+    0xc28d_8d0e_17d0_d169,
+    0x54c0_7adc_582a_5c95,
+    0xa670_dcdb_18a3_9879,
+    0xee47_bd65_c219_b30a,
+    0x4d13_96f9_4153_8654,
+    0x1582_f843_aca5_460e,
+    0x9132_cb63_8a13_fe2b,
+    0x6477_6f00_45bc_b474,
+    0x3042_a62d_c1d1_0715,
+    0x8ec0_d70f_fbc4_ce87,
+    0xce94_6ced_8336_c000,
+    0xe4c7_9f09_0683_7958,
+    0xe6e5_e4f4_94e2_3f46,
+    0xf20f_23c2_0138_63c7,
+];
+
+/// Rooms are handed out below each other, at whole 32nds.
 #[test]
-fn rooms_are_where_egui_puts_them() {
-    let dice = &mut Dice(77);
-    for _ in 0..200 {
-        let [x, y, w, h] = dice.rect(200.0, [20.0, 300.0]);
-        let spacing = [dice.between(0.0, 9.0), dice.between(0.0, 9.0)];
-        let steps: Vec<[f32; 5]> = (0..8)
-            .map(|_| {
-                let [x, y, w, h] = dice.rect(300.0, [0.0, 120.0]);
-                [dice.below(4) as f32, x, y, w + 0.01, h + 0.02]
-            })
-            .collect();
-        let run = |ctx: &egui::Context| {
-            let place = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
-            let builder = egui::UiBuilder::new().max_rect(place);
-            let mut ui = egui::Ui::new(ctx.clone(), "a".into(), builder);
-            ui.spacing_mut().item_spacing = spacing.into();
-            let mut all = vec![];
-            for &[kind, x, y, w, h] in &steps {
-                let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
-                let size = rect.size();
-                let hover = egui::Sense::hover();
-                let got = match kind as u32 {
-                    0 => ui.allocate_exact_size(size, hover).0,
-                    1 => ui.allocate_rect(rect, hover).rect,
-                    2 => ui.allocate_space(size).1,
-                    _ => ui
-                        .new_child(egui::UiBuilder::new().max_rect(rect))
-                        .available_rect_before_wrap(),
-                };
-                let room = ui.available_rect_before_wrap();
-                all.push([got.min, got.max, room.min, room.max].map(<[f32; 2]>::from));
-                all.push(
-                    [ui.clip_rect().min, ui.clip_rect().max, room.min, room.max]
-                        .map(<[f32; 2]>::from),
-                );
-            }
-            all
-        };
-        let mut a = vec![];
-        let _ = egui::Context::default().run(Default::default(), |ctx| a = run(ctx));
-        let run = |ctx: &Context| {
-            let place = Rect::from_min_size(pos2(x, y), vec2(w, h));
-            let mut ui = Ui::new(ctx.clone(), Id::new("a"), LayerId::background(), place);
-            ui.item_spacing = spacing.into();
-            let mut all = vec![];
-            for &[kind, x, y, w, h] in &steps {
-                let rect = Rect::from_min_size(pos2(x, y), vec2(w, h));
-                let got = match kind as u32 {
-                    0 => ui.allocate_exact_size(rect.size(), Sense::hover()).0,
-                    1 => ui.allocate_rect(rect, Sense::hover()).rect,
-                    2 => ui.allocate_space(rect.size()).1,
-                    _ => ui.new_child(rect).available_rect_before_wrap(),
-                };
-                let room = ui.available_rect_before_wrap();
-                all.push([got.min, got.max, room.min, room.max].map(<[f32; 2]>::from));
-                all.push(
-                    [ui.clip_rect().min, ui.clip_rect().max, room.min, room.max]
-                        .map(<[f32; 2]>::from),
-                );
-            }
-            all
-        };
-        let mut b = vec![];
-        Context::default().run(RawInput::default(), |ctx| b = run(ctx));
-        assert_eq!(a, b, "{steps:?}");
-    }
+fn rooms_are_handed_out_from_the_top() {
+    let ctx = Context::default();
+    ctx.run(RawInput::default(), |ctx| {
+        let place = Rect::from_min_size(pos2(10.0, 20.0), vec2(100.0, 50.0));
+        let mut ui = Ui::new(ctx.clone(), Id::new("a"), LayerId::background(), place);
+        ui.item_spacing = vec2(3.0, 5.0);
+        let at = |x, y, w, h| Rect::from_min_size(pos2(x, y), vec2(w, h));
+        assert!(!ui.used.is_positive());
+        let first = ui.allocate_exact_size(vec2(30.01, 10.0), Sense::hover()).0;
+        assert_eq!(first, at(10.0, 20.0, 30.0, 10.0));
+        assert_eq!(ui.available_rect_before_wrap(), at(10.0, 35.0, 100.0, 35.0));
+        // One that is too large makes the whole larger.
+        let wide = ui.allocate_space(vec2(140.0, 20.0)).1;
+        assert_eq!(wide, at(10.0, 35.0, 140.0, 20.0));
+        assert_eq!(ui.available_rect_before_wrap(), at(10.0, 60.0, 140.0, 10.0));
+        assert_eq!(ui.used, at(10.0, 20.0, 140.0, 35.0));
+        ui.add_space(4.0);
+        assert_eq!(ui.available_height(), 6.0);
+        // A given place moves the next one below it.
+        ui.allocate_rect(at(20.0, 64.0, 10.0, 30.0), Sense::hover());
+        assert_eq!(ui.available_rect_before_wrap(), at(10.0, 99.0, 140.0, 0.0));
+        let child = ui.new_child(at(5.0, 5.0, 9.0, 9.0));
+        assert_eq!(child.available_rect_before_wrap(), at(5.0, 5.0, 9.0, 9.0));
+        assert_eq!(child.clip_rect(), place, "what is seen is its parent's");
+    });
+}
+
+/// A frame around what is drawn in it, and under it.
+#[test]
+fn a_frame_is_as_high_as_what_is_in_it() {
+    let (ground, ink) = (Color32::from_gray(9), Color32::from_gray(200));
+    let out = Context::default().run(RawInput::default(), |ctx| {
+        let place = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 80.0));
+        let mut ui = Ui::new(ctx.clone(), Id::new("a"), LayerId::background(), place);
+        ui.item_spacing.y = 0.0;
+        ui.framed(ground, vec2(6.0, 4.0), |ui| {
+            let size = vec2(ui.available_width(), 20.0);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.paint(Mark::plain(rect, ink));
+        });
+        assert_eq!(ui.available_rect_before_wrap().min, pos2(0.0, 28.0));
+    });
+    let drawn: Vec<_> = out.marks.iter().map(|m| (m.color, m.rect)).collect();
+    let all = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 28.0));
+    let inside = Rect::from_min_size(pos2(6.0, 4.0), vec2(88.0, 20.0));
+    assert_eq!(drawn, [(ground, all), (ink, inside)]);
 }
 
 /// What a widget is called does not change while what comes before it stays.
@@ -726,7 +608,7 @@ fn names_stay() {
     let mut frames = vec![];
     for _ in 0..2 {
         ctx.run(RawInput::default(), |ctx| {
-            let mut ui = our_ground(ctx);
+            let mut ui = ground(ctx);
             let size = vec2(5.0, 5.0);
             let mut ids = vec![ui.allocate_space(size).0, ui.allocate_space(size).0];
             for _ in 0..2 {
@@ -745,331 +627,301 @@ fn names_stay() {
 }
 
 #[test]
-fn keys_are_called_the_same() {
-    assert_eq!(Key::ALL.len(), egui::Key::ALL.len());
-    for (ours, theirs) in Key::ALL.iter().zip(egui::Key::ALL) {
-        assert_eq!(ours.name(), theirs.name());
-        for name in [
-            theirs.name(),
-            theirs.symbol_or_name(),
-            &format!("{theirs:?}"),
-        ] {
-            let wanted = egui::Key::from_name(name).map(egui::Key::name);
-            assert_eq!(Key::from_name(name).map(Key::name), wanted, "{name}");
-        }
+fn keys_have_names() {
+    for name in [
+        "A",
+        "0",
+        "F12",
+        "Enter",
+        "Escape",
+        "Space",
+        "Down",
+        "PageUp",
+        "OpenBracket",
+    ] {
+        assert_eq!(Key::from_name(name).map(Key::name), Some(name));
+    }
+    for (other, name) in [
+        ("ArrowDown", "Down"),
+        ("Esc", "Escape"),
+        ("[", "OpenBracket"),
+    ] {
+        assert_eq!(Key::from_name(other).map(Key::name), Some(name));
     }
     assert_eq!(Key::from_name("nothing"), None);
 }
 
+/// Alt and Shift may be held beyond what a shortcut asks for; Ctrl may not.
 #[test]
-fn a_shortcut_goes_by_the_same_modifiers() {
-    let all = || {
-        (0..16).map(|n| Modifiers {
-            alt: n & 1 > 0,
-            ctrl: n & 2 > 0,
-            shift: n & 4 > 0,
-            command: n & 8 > 0,
-        })
+fn a_shortcut_goes_by_its_modifiers() {
+    let with = |alt, ctrl, shift| Modifiers {
+        alt,
+        ctrl,
+        shift,
+        command: ctrl,
     };
-    for held in all() {
-        for wanted in all() {
-            let press = Event::Key {
-                key: Key::S,
-                pressed: true,
-                repeat: false,
-                modifiers: held,
-            };
-            let mut input = InputState::default();
-            input.events.push(press);
-            let theirs = their_modifiers(held).matches_logically(their_modifiers(wanted));
-            assert_eq!(
-                input.consume_key(wanted, Key::S),
-                theirs,
-                "{held:?} {wanted:?}"
-            );
-            assert_eq!(input.events.is_empty(), theirs);
-            let or = their_modifiers(held) | their_modifiers(wanted);
-            assert_eq!(their_modifiers(held | wanted), or);
-        }
+    let none = Modifiers::NONE;
+    let [alt, ctrl, shift] = [
+        with(true, false, false),
+        with(false, true, false),
+        with(false, false, true),
+    ];
+    for (held, wanted, is) in [
+        (none, none, true),
+        (shift, none, true),
+        (alt, none, true),
+        (ctrl, none, false),
+        (none, shift, false),
+        (shift, shift, true),
+        (ctrl | shift, ctrl, true),
+        (ctrl | shift, ctrl | shift, true),
+        (ctrl, ctrl | shift, false),
+        (ctrl, Modifiers::COMMAND, true),
+        (shift, Modifiers::COMMAND, false),
+        (ctrl | alt, ctrl, true),
+    ] {
+        let mut input = InputState::default();
+        input.events.push(Event::Key {
+            key: Key::S,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: held,
+        });
+        assert!(!input.consume_key(wanted, Key::A));
+        assert_eq!(input.consume_key(wanted, Key::S), is, "{held:?} {wanted:?}");
+        assert_eq!(input.events.is_empty(), is);
     }
 }
 
+/// The colours of the theme and some others, as egui had them.
 #[test]
-fn places_are_counted_the_same() {
-    let dice = &mut Dice(5);
-    let of = |r: egui::Rect| [r.min.x, r.min.y, r.max.x, r.max.y];
-    let ours = |r: Rect| [r.min.x, r.min.y, r.max.x, r.max.y];
-    for _ in 0..3000 {
-        // Inside out now and then.
-        let n = [(); 8].map(|()| dice.between(-20.0, 20.0) + 0.013);
-        let (a, b) = (
-            Rect::from_min_max(pos2(n[0], n[1]), pos2(n[2], n[3])),
-            Rect::from_min_max(pos2(n[4], n[5]), pos2(n[6], n[7])),
-        );
-        let (x, y) = (
-            egui::Rect::from_min_max(egui::pos2(n[0], n[1]), egui::pos2(n[2], n[3])),
-            egui::Rect::from_min_max(egui::pos2(n[4], n[5]), egui::pos2(n[6], n[7])),
-        );
-        let (p, q) = (pos2(n[5], n[2]), egui::pos2(n[5], n[2]));
-        assert_eq!(ours(a.union(b)), of(x.union(y)));
-        assert_eq!(ours(a.intersect(b)), of(x.intersect(y)));
-        assert_eq!(ours(a.expand(n[4])), of(x.expand(n[4])));
-        assert_eq!(ours(a.shrink2(b.size())), of(x.shrink2(y.size())));
-        assert_eq!(ours(a.translate(b.size())), of(x.translate(y.size())));
-        assert_eq!(
-            ours(a.round_ui()),
-            of(egui::emath::GuiRounding::round_ui(x))
-        );
-        assert_eq!(
-            ours(Rect::from_center_size(p, b.size())),
-            of(egui::Rect::from_center_size(q, y.size()))
-        );
-        assert_eq!(
-            ours(Rect::from_two_pos(a.min, a.max)),
-            of(egui::Rect::from_two_pos(x.min, x.max))
-        );
-        assert_eq!(
-            [
-                a.contains(p),
-                a.contains_rect(b),
-                a.intersects(b),
-                a.is_positive(),
-                a.is_negative(),
-                a.is_finite(),
-            ],
-            [
-                x.contains(q),
-                x.contains_rect(y),
-                x.intersects(y),
-                x.is_positive(),
-                x.is_negative(),
-                x.is_finite(),
-            ]
-        );
-        assert_eq!(a.distance_sq_to_pos(p), x.distance_sq_to_pos(q));
-        assert_eq!(a.area(), x.width() * x.height());
-        let corners = |p: [Pos2; 9]| p.map(<[f32; 2]>::from);
-        assert_eq!(
-            corners([
-                a.left_top(),
-                a.center_top(),
-                a.right_top(),
-                a.left_center(),
-                a.center(),
-                a.right_center(),
-                a.left_bottom(),
-                a.center_bottom(),
-                a.right_bottom(),
-            ]),
-            [
-                x.left_top(),
-                x.center_top(),
-                x.right_top(),
-                x.left_center(),
-                x.center(),
-                x.right_center(),
-                x.left_bottom(),
-                x.center_bottom(),
-                x.right_bottom(),
-            ]
-            .map(<[f32; 2]>::from)
-        );
-        let (v, w) = (a.size(), x.size());
-        assert_eq!(v.length(), w.length());
-        assert_eq!(
-            <[f32; 2]>::from(v.normalized()),
-            <[f32; 2]>::from(w.normalized())
-        );
-        assert_eq!(
-            <[f32; 2]>::from(Rot2::from_angle(n[7]) * v),
-            <[f32; 2]>::from(egui::emath::Rot2::from_angle(n[7]) * w)
-        );
-        assert_eq!(
-            <[f32; 2]>::from(a.min.lerp(a.max, 0.3)),
-            <[f32; 2]>::from(x.min.lerp(x.max, 0.3))
-        );
+fn colours_are_counted_in_linear_light() {
+    let of = |[r, g, b, a]: [u8; 4]| Color32::from_rgba_unmultiplied(r, g, b, a);
+    let mut did = vec![];
+    for color in [
+        [255, 77, 109, 255],
+        [13, 15, 21, 128],
+        [240, 96, 96, 30],
+        [7, 200, 90, 220],
+    ] {
+        let c = of(color);
+        let all = [
+            c.to_array(),
+            c.to_srgba_unmultiplied(),
+            c.gamma_multiply(0.5).to_array(),
+        ];
+        did.push(all);
     }
+    assert_eq!(did, COLOURS);
+    assert_eq!(linear_f32_from_gamma_u8(255), 1.0);
+    assert!((0..=255).all(|v| gamma_u8_from_linear_f32(linear_f32_from_gamma_u8(v)) == v));
+    assert_eq!(hsv_from_rgb([1.0, 0.0, 0.0]), (0.0, 1.0, 1.0));
+    assert_eq!(hsv_from_rgb([0.5; 3]), (0.0, 0.0, 0.5));
 }
 
-#[test]
-fn colours_are_counted_the_same() {
-    use egui::ecolor;
-    let dice = &mut Dice(9);
-    for v in 0..=255 {
-        assert_eq!(
-            linear_f32_from_gamma_u8(v),
-            ecolor::linear_f32_from_gamma_u8(v)
-        );
-    }
-    for n in -10..3000 {
-        let v = n as f32 / 2500.0;
-        assert_eq!(
-            gamma_u8_from_linear_f32(v),
-            ecolor::gamma_u8_from_linear_f32(v)
-        );
-    }
-    for _ in 0..20_000 {
-        let [r, g, b, a] = (dice.next() as u32).to_le_bytes();
-        let by = dice.between(0.0, 1.0);
-        let ours = Color32::from_rgba_unmultiplied(r, g, b, a);
-        let theirs = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
-        assert_eq!(ours.to_array(), theirs.to_array());
-        assert_eq!(ours.to_srgba_unmultiplied(), theirs.to_srgba_unmultiplied());
-        assert_eq!(
-            ours.gamma_multiply(by).to_array(),
-            theirs.gamma_multiply(by).to_array()
-        );
-        assert_eq!(
-            ours.linear_multiply(by).to_array(),
-            theirs.linear_multiply(by).to_array()
-        );
-        assert_eq!(
-            Color32::from_white_alpha(a).to_array(),
-            egui::Color32::from_white_alpha(a).to_array()
-        );
-        let rgb = [r, g, b].map(|v| f32::from(v) / 255.0);
-        assert_eq!(hsv_from_rgb(rgb), ecolor::hsv_from_rgb(rgb));
-    }
-}
+/// Each colour multiplied by its alpha, back again, and half of it.
+const COLOURS: [[[u8; 4]; 3]; 4] = [
+    [[255, 77, 109, 255], [255, 77, 109, 255], [128, 39, 55, 128]],
+    [[7, 8, 12, 128], [14, 15, 21, 128], [4, 4, 6, 64]],
+    [[90, 31, 31, 30], [240, 96, 96, 30], [45, 16, 16, 15]],
+    [[6, 187, 84, 220], [7, 200, 90, 220], [3, 94, 42, 110]],
+];
 
-/// Rectangles and pictures come out on the same pixels in the same colours, on both kinds of
-/// targets.
+/// Rectangles and pictures are on whole pixels, cut off where they should be, in the order they
+/// are given, on both kinds of targets.
 #[test]
-fn it_draws_what_egui_draws() {
-    use crate::editor::panel::testing::{draw_egui, read};
-    const SIZE: [u32; 2] = [256, 192];
+fn rectangles_and_pictures_are_drawn() {
+    use crate::editor::panel::testing::{draw_shell, read};
+    const SIZE: [u32; 2] = [64, 48];
     let Some((device, queue, srgb)) = crate::content_hud::test_target(SIZE) else {
         return;
     };
-    let plain = device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: srgb.size(),
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8Unorm,
-        usage: srgb.usage(),
-        view_formats: &[],
-    });
-    let dice = &mut Dice(31);
-    let bytes: Vec<u8> = (0..40 * 30)
-        .flat_map(|_| {
-            let [r, g, b, a] = (dice.next() as u32).to_le_bytes();
-            Color32::from_rgba_unmultiplied(r, g, b, a).to_array()
-        })
-        .collect();
-    let picture = wgpu::util::DeviceExt::create_texture_with_data(
-        &device,
-        &queue,
-        &wgpu::TextureDescriptor {
+    let target = |format, size| {
+        device.create_texture(&wgpu::TextureDescriptor {
             label: None,
-            size: wgpu::Extent3d {
-                width: 40,
-                height: 30,
-                depth_or_array_layers: 1,
-            },
+            size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            format,
+            usage: srgb.usage()
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-        },
-        wgpu::util::TextureDataOrder::LayerMajor,
+        })
+    };
+    // Each pixel of the picture says where it is.
+    let (w, h) = (16, 12);
+    let size = wgpu::Extent3d {
+        width: w,
+        height: h,
+        depth_or_array_layers: 1,
+    };
+    let picture = target(wgpu::TextureFormat::Rgba8UnormSrgb, size);
+    let bytes: Vec<u8> = (0..w * h)
+        .flat_map(|n| [(n % w * 10) as u8, (n / w * 20) as u8, 50, 255])
+        .collect();
+    queue.write_texture(
+        picture.as_image_copy(),
         &bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 4),
+            rows_per_image: None,
+        },
+        size,
     );
     let view = picture.create_view(&Default::default());
-    for (target, scale) in [(&srgb, 1.0), (&plain, 1.0), (&plain, 1.25), (&plain, 1.5)] {
-        let format = target.format();
-        let mut egui = egui_wgpu::Renderer::new(&device, format, None, 1, false);
-        let nearest = wgpu::FilterMode::Nearest;
-        let theirs = egui.register_native_texture(&device, &view, nearest);
-        let mut quads = Quads::new(&device, &queue, format);
+    let plain = target(wgpu::TextureFormat::Bgra8Unorm, srgb.size());
+    for (target, scale) in [(&srgb, 1.0), (&plain, 1.0), (&srgb, 2.0), (&plain, 1.25)] {
+        let mut quads = Quads::new(&device, &queue, target.format());
         let image = quads.add(&device, &view);
-        // A removed one makes room, and a picture that is gone is not drawn.
-        let gone = quads.add(&device, &view);
-        quads.remove(gone);
-        let mut marks = vec![Mark::image(gone, Rect::EVERYTHING, Rect::ZERO)];
-        let mut shapes = vec![];
-        for n in 0..24 {
-            let [x, y, w, h] = dice.rect(150.0, [4.0, 90.0]);
-            let rect = Rect::from_min_size(pos2(x, y), vec2(w, h));
-            let [cx, cy, cw, ch] = dice.rect(100.0, [30.0, 200.0]);
-            let clip = Rect::from_min_size(pos2(cx, cy), vec2(cw, ch));
-            let [r, g, b, a] = (dice.next() as u32).to_le_bytes();
-            let color = Color32::from_rgba_unmultiplied(r, g, b, a);
-            let part = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, [0.5, 1.0][n % 2]));
-            let their = |r: Rect| {
-                egui::Rect::from_min_max(egui::pos2(r.min.x, r.min.y), egui::pos2(r.max.x, r.max.y))
-            };
-            let plain = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
-            let (mark, shape) = if n % 3 == 0 {
-                // A panel's picture has a pixel for each of the window.
-                let size = (vec2(40.0, 30.0 * part.height())) / scale;
-                let at = (rect.min.to_vec2() * scale).round().to_pos2() / scale;
-                let rect = Rect::from_min_size(at, size);
-                (
-                    Mark::image(image, rect, part),
-                    egui::Shape::image(theirs, their(rect), their(part), egui::Color32::WHITE),
-                )
-            } else {
-                (
-                    Mark::plain(rect, color),
-                    egui::Shape::rect_filled(their(rect), 0.0, plain),
-                )
-            };
-            marks.push(Mark { clip, ..mark });
-            shapes.push((their(clip), shape));
-        }
-        let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(SIZE[0] as f32, SIZE[1] as f32) / scale,
-        );
-        ctx.set_pixels_per_point(scale);
-        let input = || egui::RawInput {
-            screen_rect: Some(screen),
+        let pixels = |x: f32, y: f32, w: f32, h: f32| {
+            Rect::from_min_size(pos2(x, y) / scale, vec2(w, h) / scale)
+        };
+        let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        let upper = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 0.5));
+        let red = Color32::from_rgb(200, 30, 60);
+        let marks = vec![
+            Mark::plain(pixels(4.0, 4.0, 20.0, 20.0), red),
+            Mark {
+                clip: pixels(0.0, 0.0, 30.0, 10.0),
+                ..Mark::image(image, pixels(20.0, 2.0, 16.0, 12.0), whole)
+            },
+            Mark::image(image, pixels(40.0, 30.0, 16.0, 6.0), upper),
+            // Half a pixel goes up.
+            Mark::plain(pixels(8.5, 40.5, 3.0, 3.0), red),
+            Mark::plain(
+                pixels(44.0, 32.0, 4.0, 4.0),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 128),
+            ),
+        ];
+        let out = Output {
+            marks,
+            pixels_per_point: scale,
             ..Default::default()
         };
-        // The scale counts from the second frame on; the first one brings egui's white pixel.
-        let mut textures = ctx.run(input(), |_| {}).textures_delta;
-        let mut out = ctx.run(input(), |ctx| {
-            for (clip, shape) in shapes.drain(..) {
-                let painter = ctx.layer_painter(egui::LayerId::background());
-                painter.with_clip_rect(clip).add(shape);
-            }
-        });
-        textures.append(std::mem::take(&mut out.textures_delta));
-        out.textures_delta = textures;
-        assert_eq!(out.pixels_per_point, scale);
-        draw_egui((&device, &queue), &mut egui, &ctx, out, target);
-        let wanted = read(&device, &queue, target);
-        let calls = quads.prepare(&device, &queue, &marks, scale, SIZE);
-        assert_eq!(calls, 24, "one each, without the one that is gone");
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let view = target.create_view(&Default::default());
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        quads.draw(&mut pass);
-        drop(pass);
-        queue.submit([encoder.finish()]);
+        draw_shell((&device, &queue), &mut quads, &out, target);
         let got = read(&device, &queue, target);
-        assert!(got.iter().any(|b| *b != 0 && *b != 255), "nothing drawn");
-        let off = |(a, b): (&u8, &u8)| a.abs_diff(*b) > 2;
-        let wrong = got.iter().zip(&wanted).filter(|p| off(*p)).count();
-        let most = (got.iter().zip(&wanted)).map(|(a, b)| a.abs_diff(*b)).max();
-        assert_eq!(wrong, 0, "{format:?} at {scale}, {most:?}");
+        let at = |x: u32, y: u32| {
+            let n = ((y * SIZE[0] + x) * 4) as usize;
+            [got[n + 2], got[n + 1], got[n]]
+        };
+        let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2);
+        let of = |x: u32, y: u32| [(x * 10) as u8, (y * 20) as u8, 50];
+        let black = [0; 3];
+        for (x, y, is) in [
+            (3, 4, black),
+            (4, 3, black),
+            (4, 4, [200, 30, 60]),
+            (4, 23, [200, 30, 60]),
+            (4, 24, black),
+            (19, 5, [200, 30, 60]),
+            // The picture over it, to its edges and to where it is cut off.
+            (20, 2, of(0, 0)),
+            (23, 9, of(3, 7)),
+            (23, 10, [200, 30, 60]),
+            (29, 5, of(9, 3)),
+            (30, 5, black),
+            (40, 30, of(0, 0)),
+            (55, 35, of(15, 5)),
+            (56, 35, black),
+            (55, 36, black),
+            (8, 42, black),
+            (9, 41, [200, 30, 60]),
+            (11, 43, [200, 30, 60]),
+            (12, 43, black),
+        ] {
+            let got = at(x, y);
+            assert!(
+                near(got, is),
+                "{x},{y}: {got:?}, not {is:?} at {scale} on {:?}",
+                target.format()
+            );
+        }
+        // Half of white over it.
+        let [r, g, b] = at(45, 33);
+        // An sRGB target adds light, another one numbers.
+        let half = match target.format().is_srgb() {
+            true => [191, 192, 191],
+            false => [213, 218, 213],
+        };
+        assert!(near([r, g, b], half), "{r} {g} {b}");
+        assert_eq!(quads.prepare(&device, &queue, &out.marks, scale, SIZE), 5);
+    }
+}
+
+/// Ctrl with + and - makes everything larger and smaller, each step a tenth.
+#[test]
+fn the_zoom_has_limits() {
+    let ctx = Context::default();
+    let press = |key, modifiers| {
+        let event = Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let raw = RawInput {
+            events: vec![event],
+            ..Default::default()
+        };
+        ctx.run(raw, |_| {});
+        ctx.zoom()
+    };
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::COMMAND
+    };
+    assert_eq!(press(Key::Plus, Modifiers::NONE), 1.0);
+    assert_eq!(press(Key::Plus, ctrl), 1.1);
+    assert_eq!(press(Key::Num0, ctrl), 1.0);
+    for _ in 0..60 {
+        press(Key::Minus, ctrl);
+    }
+    assert_eq!(ctx.zoom(), 0.2);
+    for _ in 0..60 {
+        press(Key::Equals, ctrl);
+    }
+    assert_eq!(ctx.zoom(), 5.0);
+}
+
+/// A wheel step is a line; it is spread over some frames and nothing of it is lost. With Ctrl it
+/// zooms and scrolls nothing, with Shift it goes sideways.
+#[test]
+fn the_wheel_scrolls_smoothly_sideways_or_zooms() {
+    for held in [Modifiers::NONE, Modifiers::SHIFT, Modifiers::COMMAND] {
+        let ctx = Context::default();
+        let (mut by, mut frames, mut zoom) = (Vec2::ZERO, 0, 1.0);
+        for frame in 0..60 {
+            let wheel = Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta: vec2(0.0, 2.0),
+                modifiers: held,
+            };
+            let raw = RawInput {
+                time: Some(f64::from(frame) / 60.0),
+                modifiers: held,
+                events: if frame == 1 { vec![wheel] } else { vec![] },
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| {
+                ctx.input(|i| {
+                    by += i.smooth_scroll_delta;
+                    frames += usize::from(i.smooth_scroll_delta != Vec2::ZERO);
+                    zoom *= i.zoom_delta();
+                });
+            });
+        }
+        let wanted = match held {
+            Modifiers::NONE => vec2(0.0, 2.0 * LINE),
+            Modifiers::SHIFT => vec2(2.0 * LINE, 0.0),
+            _ => Vec2::ZERO,
+        };
+        assert!((by - wanted).length() < 0.01, "{held:?}: {by:?}");
+        assert_eq!(frames > 3, held != Modifiers::COMMAND, "{held:?}: {frames}");
+        assert_eq!(zoom > 1.1, held == Modifiers::COMMAND, "{held:?}: {zoom}");
     }
 }

@@ -2,6 +2,7 @@
 //! editor (command registry or the method its widget calls), must leave the same world as
 //! the equivalent ACL script run against a store with no editor at all.
 use super::{Action, Editor};
+use crate::ui_shell;
 use axiom_core::assets::AssetKind;
 use axiom_core::{Request, Store, World};
 
@@ -256,7 +257,7 @@ fn path_presets_follow_and_point_edits_match_acl() {
         },
         "path road remove 0",
     );
-    // The handle drag commits through edit_path_point (driven with egui in viewport tests).
+    // The handle drag commits through edit_path_point (driven in viewport tests).
     assert_parity(
         road.clone(),
         |e| {
@@ -322,7 +323,7 @@ fn nav_agents_obstacles_and_targets_match_acl() {
         },
         "nav entities[id=bob,id=ann] target home",
     );
-    // The scene-view ground pick lands in set_nav_target (driven with egui in viewport tests).
+    // The scene-view ground pick lands in set_nav_target (driven in viewport tests).
     assert_parity(
         agents.clone(),
         |e| {
@@ -699,7 +700,8 @@ fn tween_scrub_previews_without_writing_or_moving_the_simulation() {
             })
             .unwrap()
     };
-    let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 760.0));
+    let screen =
+        ui_shell::Rect::from_min_size(ui_shell::pos2(0.0, 0.0), ui_shell::vec2(1280.0, 760.0));
     assert!(yaw_of(&e.render_frame(&mut runtime, screen)).abs() < 1e-3);
     e.tween_ui.time = 0.5;
     e.tween_ui.preview = true;

@@ -3,8 +3,9 @@
 use super::bars::drive::Driver;
 use super::panel_tests::{picture, Harness};
 use super::Action;
+use crate::ui_shell;
+use crate::ui_shell::{Event, Key, Modifiers, PointerButton, Pos2};
 use axiom_core::{Request, Store, World};
-use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 
 const NONE: Modifiers = Modifiers::NONE;
 
@@ -300,7 +301,7 @@ fn listed_anew_under(key: &str) -> (bool, Harness) {
 #[test]
 fn the_dialogs_are_drawn_and_an_idle_one_is_not_drawn_again() {
     let idle = |h: &mut Harness, name: &str| {
-        h.run(vec![Event::PointerMoved(egui::pos2(5.0, 5.0))]);
+        h.run(vec![Event::PointerMoved(ui_shell::pos2(5.0, 5.0))]);
         settle(h);
         h.editor.panels.mark_drawn();
         for _ in 0..10 {
@@ -340,7 +341,7 @@ fn a_pick_pressed_before_the_merge_window_changed_its_width_is_none() {
     h.screen.x = 500.0;
     settle(&mut h);
     // As far from the left as the other value is in the wide window.
-    let at = h.rects("merge:theirs:0").right_center() - egui::vec2(6.0, 0.0);
+    let at = h.rects("merge:theirs:0").right_center() - ui_shell::vec2(6.0, 0.0);
     h.press(at, true);
     h.screen.x = 1280.0;
     settle(&mut h);
@@ -588,11 +589,6 @@ fn enter_on_a_control_or_in_a_menu_creates_nothing() {
     h.key(Key::Enter, NONE);
     assert!(h.editor.options.is_some());
     d.menu_open(&mut h.editor);
-    // A menu egui still has.
-    h.ctx.memory_mut(|m| m.open_popup("snap".into()));
-    h.key(Key::Enter, NONE);
-    assert!(h.editor.options.is_some());
-    h.ctx.memory_mut(|m| m.close_popup());
     h.key(Key::Enter, NONE);
     assert!(h.editor.options.is_none());
     // One without a field.
@@ -614,7 +610,7 @@ fn the_options_are_drawn_and_idle_ones_are_not_drawn_again() {
         let mut h = Harness::new();
         options(&mut h, command);
         picture(&mut h, name);
-        h.run(vec![Event::PointerMoved(egui::pos2(5.0, 5.0))]);
+        h.run(vec![Event::PointerMoved(ui_shell::pos2(5.0, 5.0))]);
         settle(&mut h);
         h.editor.panels.mark_drawn();
         for _ in 0..10 {
@@ -821,7 +817,7 @@ fn a_window_is_dragged_by_its_title_and_closed_with_its_button() {
     let frame = |h: &Harness| h.editor.panels.rect(name, "frame").unwrap();
     let first = frame(&h);
     assert_eq!(first.center().x, h.screen.x * 0.5);
-    let title = first.min + egui::vec2(60.0, 16.0);
+    let title = first.min + ui_shell::vec2(60.0, 16.0);
     let drag = |h: &mut Harness, from: Pos2, to: Pos2| {
         h.run(vec![Event::PointerMoved(from)]);
         h.press(from, true);
@@ -830,9 +826,9 @@ fn a_window_is_dragged_by_its_title_and_closed_with_its_button() {
         h.press(to, false);
         settle(h);
     };
-    drag(&mut h, title, title + egui::vec2(-150.0, 40.0));
+    drag(&mut h, title, title + ui_shell::vec2(-150.0, 40.0));
     let moved = frame(&h);
-    assert_eq!(moved, first.translate(egui::vec2(-150.0, 40.0)));
+    assert_eq!(moved, first.translate(ui_shell::vec2(-150.0, 40.0)));
     // What is in it came along, and works there.
     assert!(moved.contains(h.at("prefs:grid")));
     let grid = h.editor.prefs.grid;
@@ -840,10 +836,10 @@ fn a_window_is_dragged_by_its_title_and_closed_with_its_button() {
     click(&mut h, at);
     assert_ne!(h.editor.prefs.grid, grid);
     // Not by what is in it, and not out of the window.
-    let inside = moved.max - egui::vec2(20.0, 6.0);
-    drag(&mut h, inside, inside + egui::vec2(50.0, 50.0));
+    let inside = moved.max - ui_shell::vec2(20.0, 6.0);
+    drag(&mut h, inside, inside + ui_shell::vec2(50.0, 50.0));
     assert_eq!(frame(&h), moved);
-    let title = moved.min + egui::vec2(60.0, 16.0);
+    let title = moved.min + ui_shell::vec2(60.0, 16.0);
     drag(&mut h, title, Pos2::new(1270.0, 760.0));
     assert_eq!(frame(&h).max, h.screen.to_pos2());
     // Its button is marked under the pointer, and only a whole click closes it.
@@ -855,9 +851,9 @@ fn a_window_is_dragged_by_its_title_and_closed_with_its_button() {
     h.run(vec![Event::PointerMoved(close)]);
     h.frame();
     assert!(h.editor.panels.stale(name));
-    drag(&mut h, close, close - egui::vec2(100.0, 0.0));
+    drag(&mut h, close, close - ui_shell::vec2(100.0, 0.0));
     assert!(h.editor.show_prefs);
-    drag(&mut h, close - egui::vec2(100.0, 0.0), close);
+    drag(&mut h, close - ui_shell::vec2(100.0, 0.0), close);
     assert!(h.editor.show_prefs);
     let close = h.editor.window_button(name, true).unwrap().center();
     click(&mut h, close);
@@ -867,8 +863,8 @@ fn a_window_is_dragged_by_its_title_and_closed_with_its_button() {
     settle(&mut h);
     let name = "save_layout.window";
     let before = h.editor.panels.rect(name, "frame").unwrap();
-    let title = before.min + egui::vec2(60.0, 16.0);
-    drag(&mut h, title, title + egui::vec2(50.0, 50.0));
+    let title = before.min + ui_shell::vec2(60.0, 16.0);
+    drag(&mut h, title, title + ui_shell::vec2(50.0, 50.0));
     assert_eq!(h.editor.panels.rect(name, "frame").unwrap(), before);
     let close = h.editor.window_button(name, true).unwrap().center();
     click(&mut h, close);

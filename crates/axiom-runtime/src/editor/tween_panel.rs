@@ -8,10 +8,10 @@ use super::{
     ruler_step, track_label, Bindings, TweenRequest, TweenUi, GRID, KEY, LABELS, PLAYHEAD, ROW,
     RULER, SELECTED, TEXT,
 };
+use crate::ui_shell::{pos2, vec2, Align2, Color32, Pos2, Rect, Ui, Vec2};
 use axiom_core::ops::TweenClipOptions;
 use axiom_core::tween::{TweenClip, TweenClips, TweenMode, PROPERTIES};
 use axiom_ui::PointerButton;
-use egui::{pos2, vec2, Align2, Color32, Pos2, Rect, Ui, Vec2};
 
 const MODES: [(TweenMode, &str); 3] = [
     (TweenMode::Once, "once"),

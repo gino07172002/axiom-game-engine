@@ -1,7 +1,7 @@
 //! A rectangle that is filled from the top down.
 use super::hits::Widget;
 use super::{
-    vec2, Context, CursorIcon, DragAndDrop, Id, InputState, LayerId, Mark, Memory, PointerButton,
+    vec2, Color32, Context, DragAndDrop, Id, InputState, LayerId, Mark, Memory, PointerButton,
     Pos2, Rect, Vec2,
 };
 use std::any::Any;
@@ -26,14 +26,6 @@ impl Sense {
         Self {
             click: true,
             drag: false,
-        }
-    }
-
-    /// It is dragged as soon as the button goes down.
-    pub(crate) const fn drag() -> Self {
-        Self {
-            click: false,
-            drag: true,
         }
     }
 
@@ -65,14 +57,12 @@ impl std::ops::BitOr for Sense {
 pub(crate) struct Response {
     pub ctx: Context,
     pub id: Id,
-    pub layer: LayerId,
-    pub rect: Rect,
-    pub sense: Sense,
-    pub enabled: bool,
+    pub layer_id: LayerId,
     pub(super) under: bool,
     pub(super) hovered: bool,
     pub(super) clicked: bool,
     pub(super) by_key: bool,
+    #[cfg(test)]
     pub(super) pressed: bool,
     pub(super) dragged: bool,
     pub(super) drag_started: bool,
@@ -90,15 +80,6 @@ impl Response {
         self.clicked && self.ctx.input(|i| i.pointer.button_clicked(button))
     }
 
-    pub(crate) fn secondary_clicked(&self) -> bool {
-        self.clicked_by(PointerButton::Secondary)
-    }
-
-    pub(crate) fn double_clicked(&self) -> bool {
-        let twice = |i: &InputState| i.pointer.button_double_clicked(PointerButton::Primary);
-        self.clicked && self.ctx.input(twice)
-    }
-
     /// It would get a click, and nothing else is held.
     pub(crate) fn hovered(&self) -> bool {
         self.hovered
@@ -109,40 +90,16 @@ impl Response {
         self.under
     }
 
-    pub(crate) fn is_pointer_button_down_on(&self) -> bool {
-        self.pressed
-    }
-
-    pub(crate) fn dragged(&self) -> bool {
-        self.dragged
-    }
-
     pub(crate) fn dragged_by(&self, button: PointerButton) -> bool {
         self.dragged && self.ctx.input(|i| i.pointer.button_down(button))
-    }
-
-    pub(crate) fn drag_started(&self) -> bool {
-        self.drag_started
     }
 
     pub(crate) fn drag_started_by(&self, button: PointerButton) -> bool {
         self.drag_started && self.ctx.input(|i| i.pointer.button_down(button))
     }
 
-    pub(crate) fn drag_stopped(&self) -> bool {
-        self.drag_stopped
-    }
-
     pub(crate) fn drag_stopped_by(&self, button: PointerButton) -> bool {
         self.drag_stopped && self.ctx.input(|i| i.pointer.button_released(button))
-    }
-
-    pub(crate) fn drag_delta(&self) -> Vec2 {
-        if self.dragged {
-            self.ctx.input(|i| i.pointer.delta())
-        } else {
-            Vec2::ZERO
-        }
     }
 
     /// Where the pointer is that holds it, clicked it or let it go.
@@ -159,30 +116,12 @@ impl Response {
         self.ctx.input(|i| i.focused) && self.ctx.memory(|m| m.has_focus(self.id))
     }
 
-    pub(crate) fn gained_focus(&self) -> bool {
-        (self.ctx).memory(|m| m.has_focus(self.id) && !m.had_focus(self.id))
-    }
-
-    pub(crate) fn lost_focus(&self) -> bool {
-        (self.ctx).memory(|m| m.had_focus(self.id) && !m.has_focus(self.id))
-    }
-
     pub(crate) fn request_focus(&self) {
         self.ctx.memory_mut(|m| m.request_focus(self.id));
     }
 
     pub(crate) fn surrender_focus(&self) {
         self.ctx.memory_mut(|m| m.surrender_focus(self.id));
-    }
-
-    /// Dragging this one is dragging `payload`.
-    pub(crate) fn dnd_set_drag_payload<T: Any>(&self, payload: T) {
-        if self.drag_started {
-            DragAndDrop::set_payload(&self.ctx, payload);
-        }
-        if self.hovered && !self.sense.click {
-            self.ctx.set_cursor_icon(CursorIcon::Grab);
-        }
     }
 
     /// What is held over this one.
@@ -208,6 +147,8 @@ pub(crate) struct Ui {
     layer: LayerId,
     clip: Rect,
     max: Rect,
+    /// What was taken of it.
+    pub(super) used: Rect,
     /// Where the next thing goes.
     y: f32,
     pub item_spacing: Vec2,
@@ -223,6 +164,7 @@ impl Ui {
             layer,
             clip: max,
             max,
+            used: Rect::NOTHING,
             y: max.min.y,
             item_spacing: vec2(8.0, 6.0),
         }
@@ -239,6 +181,7 @@ impl Ui {
             layer: self.layer,
             clip: self.clip,
             max,
+            used: Rect::NOTHING,
             y: max.min.y,
             item_spacing: self.item_spacing,
         }
@@ -283,10 +226,6 @@ impl Ui {
         self.ctx.input_mut(change)
     }
 
-    pub(crate) fn memory<R>(&self, read: impl FnOnce(&Memory) -> R) -> R {
-        self.ctx.memory(read)
-    }
-
     pub(crate) fn memory_mut<R>(&self, change: impl FnOnce(&mut Memory) -> R) -> R {
         self.ctx.memory_mut(change)
     }
@@ -310,10 +249,15 @@ impl Ui {
         self.available_size().y
     }
 
+    pub(crate) fn add_space(&mut self, height: f32) {
+        self.y += height;
+    }
+
     /// Takes the room down to the end of `rect`.
     pub(crate) fn advance_cursor_after_rect(&mut self, rect: Rect) -> Id {
         let rect = rect.round_ui();
         self.max = self.max.union(rect);
+        self.used = self.used.union(rect);
         self.y = rect.max.y + self.item_spacing.y;
         self.next_id()
     }
@@ -351,9 +295,26 @@ impl Ui {
         })
     }
 
+    /// What `draw` takes, with `margin` and `fill` around it.
+    pub(crate) fn framed(&mut self, fill: Color32, margin: Vec2, draw: impl FnOnce(&mut Self)) {
+        let since = self.ctx.painted();
+        let room = self.available_rect_before_wrap().shrink2(margin);
+        let mut inside = self.new_child(room);
+        draw(&mut inside);
+        let taken = inside.used.union(Rect::from_min_size(room.min, Vec2::ZERO));
+        let all = taken.expand2(margin);
+        self.paint_under(since, Mark::plain(all, fill));
+        self.allocate_rect(all, Sense::hover());
+    }
+
     /// Draws on this one's layer, where it can be seen.
     pub(crate) fn paint(&self, mark: Mark) {
+        self.paint_under(self.ctx.painted(), mark);
+    }
+
+    /// The same under what was drawn since [`Context::painted`] gave `since`.
+    pub(crate) fn paint_under(&self, since: usize, mark: Mark) {
         let clip = mark.clip.intersect(self.clip);
-        self.ctx.paint(self.layer, Mark { clip, ..mark });
+        self.ctx.paint(since, self.layer, Mark { clip, ..mark });
     }
 }

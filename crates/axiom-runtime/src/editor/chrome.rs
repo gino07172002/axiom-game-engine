@@ -4,22 +4,11 @@
 use super::bars::{BarRun, Values};
 use super::theme::{self, ACCENT, MUTED, SUCCESS, TEXT, WARNING};
 use super::{Action, Editor};
-use egui::Color32;
+use crate::ui_shell::Color32;
 
 const MIB: f64 = 1024.0 * 1024.0;
 
 impl Editor {
-    /// Theme for this context, built once.
-    pub(super) fn chrome_setup(&mut self, ctx: &egui::Context) {
-        let style = self
-            .theme
-            .get_or_insert_with(|| theme::style(&ctx.style()))
-            .clone();
-        if !std::sync::Arc::ptr_eq(&ctx.style(), &style) {
-            ctx.set_style(style);
-        }
-    }
-
     /// Runs what a control of the bars gave.
     pub(super) fn run_bar(&mut self, run: BarRun, actions: &mut Vec<Action>) {
         match run {

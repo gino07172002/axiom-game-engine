@@ -11,10 +11,11 @@ use super::super::parts::{self, control, Control, FIELD};
 use super::super::rows::{Cell, Row, Text, GAP, TOOL};
 use super::super::{commands::PLAY_BLOCKED, theme, Action, Editor};
 use super::{anim, Draft, RuleDraft, Sel};
+use crate::ui_shell;
+use crate::ui_shell::{Color32, Ui};
 use anyhow::Result;
 use axiom_core::ops::{self, ArrayEdit, FsmEdit, GraphDoc};
 use axiom_ui::PointerButton;
-use egui::{Color32, Ui};
 use serde_json::{json, Value};
 
 const RENAME: Control = control!("rename");
@@ -430,10 +431,10 @@ impl Editor {
         let room = ui.available_rect_before_wrap();
         let mut list = room;
         if index.is_some() {
-            list.set_height((room.height() * 0.4).max(100.0).min(room.height()));
+            list.max.y = room.min.y + (room.height() * 0.4).max(100.0).min(room.height());
         }
         let mut asked = None;
-        let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(list));
+        let mut inside = ui.new_child(list);
         let spec = |_| {
             let add = ADD.button(
                 "\"+ Rule\"",
@@ -454,9 +455,9 @@ impl Editor {
         }
         let index = self.graph.rule_index.filter(|&i| i < len);
         if let (Some(i), Some(rules)) = (index, rules) {
-            let below = egui::Rect::from_min_max(list.left_bottom(), room.max);
+            let below = ui_shell::Rect::from_min_max(list.left_bottom(), room.max);
             let below = below.with_min_y(below.min.y + 6.0);
-            let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(below));
+            let mut inside = ui.new_child(below);
             // The first frame of a selection still has the list over the whole room.
             if below.height() > 0.0 {
                 self.rule_view(&mut inside, i, &rules[i], actions);
@@ -464,7 +465,7 @@ impl Editor {
                 ui.ctx().request_repaint();
             }
         }
-        ui.allocate_rect(room, egui::Sense::hover());
+        ui.allocate_rect(room, ui_shell::Sense::hover());
         match asked {
             Some(Asked::Add) => self.rule_add(len, actions),
             Some(Asked::Edit(edit)) => self.rule_array(&edit, actions),

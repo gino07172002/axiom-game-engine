@@ -4,9 +4,9 @@ use super::form_view::{self, About, FormView, FORM};
 use super::panel::{Panel, Spec};
 use super::parts::{self, control, Control, FIELD};
 use super::{form, theme, Action, Editor};
+use crate::ui_shell::Ui;
 use anyhow::{Context, Result};
 use axiom_core::{local::Target, ops::ArrayEdit, CoreEdit, Edit, Request, World};
-use egui::Ui;
 use serde_json::Value;
 
 const APPLY: Control = control!("apply");
@@ -454,6 +454,7 @@ impl Editor {
 mod tests {
     use super::super::panel_tests::Harness;
     use super::*;
+    use crate::ui_shell;
     use serde_json::json;
     #[test]
     fn resource_inspector_edits_one_projection_and_retains_a_conflicted_draft() {
@@ -509,7 +510,7 @@ mod tests {
         world.resources.insert("test.parts".into(), value);
         h.editor.set_component_hints(&registry());
         h.editor.update(2, world, true);
-        h.screen = egui::vec2(1280.0, 1100.0);
+        h.screen = ui_shell::vec2(1280.0, 1100.0);
         h.editor.open_resource("test.parts");
         h.alone("inspector");
         h
@@ -541,16 +542,16 @@ mod tests {
         let mut h = opened(json!({"a": 1.0, "b": 2.0, "c": {"d": 3.0}}));
         let key = |key, pressed| super::super::panel_tests::key(key, pressed);
         h.click(h.at("form:/a"));
-        h.run(vec![egui::Event::Text("5".into())]);
-        let mut actions = h.run(vec![key(egui::Key::Tab, true)]);
+        h.run(vec![ui_shell::Event::Text("5".into())]);
+        let mut actions = h.run(vec![key(ui_shell::Key::Tab, true)]);
         actions.extend(h.run(vec![]));
-        actions.extend(h.run(vec![egui::Event::Text("6".into())]));
+        actions.extend(h.run(vec![ui_shell::Event::Text("6".into())]));
         assert!(edits(&actions).is_empty(), "still typing");
         for _ in 0..4 {
             actions.extend(h.run(vec![]));
         }
         assert!(edits(&actions).is_empty(), "still typing");
-        actions.extend(h.run(vec![key(egui::Key::Enter, true)]));
+        actions.extend(h.run(vec![key(ui_shell::Key::Enter, true)]));
         for _ in 0..4 {
             actions.extend(h.run(vec![]));
         }
@@ -571,14 +572,14 @@ mod tests {
         h.press(from, true);
         let mut actions = vec![];
         for by in [10.0, 20.0, 30.0] {
-            let at = from + egui::vec2(by, 0.0);
-            actions.extend(h.run(vec![egui::Event::PointerMoved(at)]));
+            let at = from + ui_shell::vec2(by, 0.0);
+            actions.extend(h.run(vec![ui_shell::Event::PointerMoved(at)]));
         }
         assert!(edits(&actions).is_empty(), "still held");
         assert!(h.editor.dirty());
-        let release = egui::Event::PointerButton {
-            pos: from + egui::vec2(30.0, 0.0),
-            button: egui::PointerButton::Primary,
+        let release = ui_shell::Event::PointerButton {
+            pos: from + ui_shell::vec2(30.0, 0.0),
+            button: ui_shell::PointerButton::Primary,
             pressed: false,
             modifiers: Default::default(),
         };
@@ -590,8 +591,8 @@ mod tests {
         // Without live writes it waits for Apply.
         h.editor.prefs.live_inspector = false;
         h.click(h.at("form:/a"));
-        h.run(vec![egui::Event::Text("7".into())]);
-        let mut actions = h.run(vec![key(egui::Key::Enter, true)]);
+        h.run(vec![ui_shell::Event::Text("7".into())]);
+        let mut actions = h.run(vec![key(ui_shell::Key::Enter, true)]);
         for _ in 0..4 {
             actions.extend(h.run(vec![]));
         }
@@ -679,7 +680,7 @@ mod tests {
         h.click(h.at("form:/box/in"));
         assert!(shown(&h));
         h.click(h.at("form:/speed"));
-        h.run(vec![egui::Event::Text("4".into())]);
+        h.run(vec![ui_shell::Event::Text("4".into())]);
         let mut world = (*h.editor.world).clone();
         let resource = world.resources.get_mut("test.parts").unwrap();
         resource["box"]["in"]["x"] = json!(9.0);
@@ -687,7 +688,10 @@ mod tests {
         h.frame();
         h.frame();
         assert!(shown(&h));
-        let mut actions = h.run(vec![super::super::panel_tests::key(egui::Key::Enter, true)]);
+        let mut actions = h.run(vec![super::super::panel_tests::key(
+            ui_shell::Key::Enter,
+            true,
+        )]);
         for _ in 0..4 {
             actions.extend(h.run(vec![]));
         }
@@ -707,18 +711,18 @@ mod tests {
         let mut h = opened(json!({"a": {"needle": 1, "other": 2}, "b": 3}));
         let place = |h: &Harness, id: &str| h.editor.panels.rect_of("resource", id).center();
         h.click(place(&h, "filter"));
-        h.run(vec![egui::Event::Text("Needle".into())]);
+        h.run(vec![ui_shell::Event::Text("Needle".into())]);
         h.frame();
         assert!(h.editor.rects.contains_key("form:/a/needle"));
         assert!(!h.editor.rects.contains_key("form:/b"));
-        h.key(egui::Key::A, egui::Modifiers::COMMAND);
-        h.key(egui::Key::Delete, egui::Modifiers::NONE);
+        h.key(ui_shell::Key::A, ui_shell::Modifiers::COMMAND);
+        h.key(ui_shell::Key::Delete, ui_shell::Modifiers::NONE);
         h.frame();
         assert!(h.editor.rects.contains_key("form:/b"));
         // A narrower part, by Enter.
         h.click(place(&h, "pointer"));
-        h.run(vec![egui::Event::Text("/a".into())]);
-        h.key(egui::Key::Enter, egui::Modifiers::NONE);
+        h.run(vec![ui_shell::Event::Text("/a".into())]);
+        h.key(ui_shell::Key::Enter, ui_shell::Modifiers::NONE);
         h.frame();
         assert_eq!(h.editor.resource.as_ref().unwrap().field, "/a");
         assert!(h.editor.rects.contains_key("form:/other"));
@@ -726,19 +730,19 @@ mod tests {
         h.click(place(&h, "json_mode"));
         assert!(!h.editor.rects.contains_key("form:/other"));
         h.click(place(&h, "json"));
-        h.key(egui::Key::A, egui::Modifiers::COMMAND);
-        h.run(vec![egui::Event::Text("{\"needle\":5}".into())]);
+        h.key(ui_shell::Key::A, ui_shell::Modifiers::COMMAND);
+        h.run(vec![ui_shell::Event::Text("{\"needle\":5}".into())]);
         for _ in 0..3 {
             assert!(h.run(vec![]).is_empty());
         }
         // Also when the field is left.
         let title = place(&h, "caption");
         let mut actions = vec![];
-        h.run(vec![egui::Event::PointerMoved(title)]);
+        h.run(vec![ui_shell::Event::PointerMoved(title)]);
         for pressed in [true, false] {
-            actions.extend(h.run(vec![egui::Event::PointerButton {
+            actions.extend(h.run(vec![ui_shell::Event::PointerButton {
                 pos: title,
-                button: egui::PointerButton::Primary,
+                button: ui_shell::PointerButton::Primary,
                 pressed,
                 modifiers: Default::default(),
             }]));
@@ -769,7 +773,7 @@ mod tests {
         let groups = (0..100).map(|at| (format!("g{at:03}"), group(at)));
         let mut h = opened(serde_json::Value::Object(groups.collect()));
         h.editor.prefs.live_inspector = false;
-        let time = |h: &mut Harness, name: &str, event: &dyn Fn(usize) -> Vec<egui::Event>| {
+        let time = |h: &mut Harness, name: &str, event: &dyn Fn(usize) -> Vec<ui_shell::Event>| {
             let mut ms: Vec<f64> = (0..60)
                 .map(|at| {
                     let start = std::time::Instant::now();
@@ -781,12 +785,12 @@ mod tests {
             println!("{name}: p50 {:.2} ms, p95 {:.2} ms", ms[30], ms[57]);
         };
         let from = h.at("form:/g000/k");
-        h.run(vec![egui::Event::PointerMoved(from)]);
+        h.run(vec![ui_shell::Event::PointerMoved(from)]);
         time(&mut h, "idle", &|_| vec![]);
         time(&mut h, "scroll", &|_| {
-            vec![egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Line,
-                delta: egui::vec2(0.0, -3.0),
+            vec![ui_shell::Event::MouseWheel {
+                unit: ui_shell::MouseWheelUnit::Line,
+                delta: ui_shell::vec2(0.0, -3.0),
                 modifiers: Default::default(),
             }]
         });
@@ -796,8 +800,8 @@ mod tests {
         }
         h.press(h.at("form:/g000/k"), true);
         time(&mut h, "drag", &|at| {
-            vec![egui::Event::PointerMoved(
-                from + egui::vec2(5.0 + at as f32, 0.0),
+            vec![ui_shell::Event::PointerMoved(
+                from + ui_shell::vec2(5.0 + at as f32, 0.0),
             )]
         });
         assert!(h.editor.dirty(), "it was dragged");

@@ -6,6 +6,7 @@
 //! the crop out of the mapped buffer, converts BGRA and writes the PNG. The loopback reply is sent
 //! when the file is written: `{ok, path, width, height, region, ms}`.
 use crate::jobs::{Job, Outcome, Progress};
+use crate::ui_shell;
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -85,7 +86,7 @@ pub(crate) fn validate_path(text: &str) -> anyhow::Result<PathBuf> {
 
 /// `rect` (points) → `[x, y, w, h]` physical pixels inside a `width` × `height` frame (at
 /// least one pixel).
-pub(crate) fn physical(rect: egui::Rect, scale: f32, width: u32, height: u32) -> [u32; 4] {
+pub(crate) fn physical(rect: ui_shell::Rect, scale: f32, width: u32, height: u32) -> [u32; 4] {
     let clamp = |v: f32, max: u32| (v * scale).round().clamp(0.0, max as f32) as u32;
     let (x0, y0) = (clamp(rect.min.x, width), clamp(rect.min.y, height));
     let (x1, y1) = (clamp(rect.max.x, width), clamp(rect.max.y, height));
@@ -490,11 +491,16 @@ mod tests {
 
     #[test]
     fn crops_scale_and_clamp_to_the_frame() {
-        let r = egui::Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(110.0, 70.0));
+        let r =
+            ui_shell::Rect::from_min_max(ui_shell::pos2(10.0, 20.0), ui_shell::pos2(110.0, 70.0));
         assert_eq!(physical(r, 1.5, 1000, 1000), [15, 30, 150, 75]);
-        let r = egui::Rect::from_min_max(egui::pos2(-5.0, 90.0), egui::pos2(500.0, 500.0));
+        let r =
+            ui_shell::Rect::from_min_max(ui_shell::pos2(-5.0, 90.0), ui_shell::pos2(500.0, 500.0));
         assert_eq!(physical(r, 1.0, 100, 100), [0, 90, 100, 10]);
-        let r = egui::Rect::from_min_max(egui::pos2(200.0, 200.0), egui::pos2(300.0, 300.0));
+        let r = ui_shell::Rect::from_min_max(
+            ui_shell::pos2(200.0, 200.0),
+            ui_shell::pos2(300.0, 300.0),
+        );
         assert_eq!(physical(r, 1.0, 100, 100), [99, 99, 1, 1]);
     }
 

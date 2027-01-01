@@ -1,10 +1,11 @@
-//! M10 co-editing: change ghosts, field-wise merges, context menus — driven by real egui input
+//! M10 co-editing: change ghosts, field-wise merges, context menus — driven by real input
 //! and checked against the headless protocol (`resolve_proposal {keep}`, ACL).
 use super::ghost::{GhostKind, GhostSource};
 use super::{merge, Action, Dock, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use crate::world::WorldRuntime;
 use axiom_core::{Request, Store, World};
-use egui::{vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use glam::Vec3;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -31,7 +32,7 @@ fn acl(store: &mut Store, text: &str, propose: bool) -> Value {
 }
 
 struct Harness {
-    ctx: egui::Context,
+    ctx: ui_shell::Context,
     editor: Editor,
     runtime: WorldRuntime,
 }
@@ -42,7 +43,7 @@ impl Harness {
         let mut editor = Editor::new(world, rev, None);
         editor.set_component_hints(&crate::installed_registry().authoring);
         Self {
-            ctx: egui::Context::default(),
+            ctx: ui_shell::Context::default(),
             editor,
             runtime,
         }
@@ -51,7 +52,7 @@ impl Harness {
         let mut actions = vec![];
         let (editor, runtime) = (&mut self.editor, &self.runtime);
         let _ = self.ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
                 events,
                 ..Default::default()

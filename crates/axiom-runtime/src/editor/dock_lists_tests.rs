@@ -1,8 +1,9 @@
 //! The list tabs driven by real input: Problems, History, Proposals, Scenarios, Changes, Agent.
 use super::panel_tests::Harness;
 use super::Action;
+use crate::ui_shell;
+use crate::ui_shell::{Event, Pos2};
 use axiom_core::World;
-use egui::{Event, Pos2};
 use serde_json::{json, Value};
 
 fn lab() -> World {
@@ -24,7 +25,7 @@ fn click(h: &mut Harness, key: &str) -> Vec<Action> {
 fn click_at(h: &mut Harness, at: Pos2) -> Vec<Action> {
     let button = |pressed| Event::PointerButton {
         pos: at,
-        button: egui::PointerButton::Primary,
+        button: ui_shell::PointerButton::Primary,
         pressed,
         modifiers: Default::default(),
     };
@@ -218,7 +219,7 @@ fn a_revision_is_looked_at_and_restored_by_its_own_row() {
 fn click_up(h: &mut Harness, at: Pos2) -> Vec<Action> {
     let up = Event::PointerButton {
         pos: at,
-        button: egui::PointerButton::Primary,
+        button: ui_shell::PointerButton::Primary,
         pressed: false,
         modifiers: Default::default(),
     };
@@ -310,7 +311,7 @@ fn changes_and_the_agent_tab_say_what_they_are_about() {
     idle(&mut h, "changes");
     // Clicks on lines that do nothing are not kept.
     let rows = h.editor.panels.rect_of("changes", "rows");
-    click_at(&mut h, rows.min + egui::vec2(40.0, 10.0));
+    click_at(&mut h, rows.min + ui_shell::vec2(40.0, 10.0));
     assert_eq!(h.editor.panels.clicks("changes"), 0);
     let mut h = open("agent");
     h.editor.select(Some("stage/crate".into()));
@@ -323,24 +324,19 @@ fn changes_and_the_agent_tab_say_what_they_are_about() {
     );
     idle(&mut h, "agent");
     let rows = h.editor.panels.rect_of("agent", "rows");
-    click_at(&mut h, rows.min + egui::vec2(40.0, 10.0));
+    click_at(&mut h, rows.min + ui_shell::vec2(40.0, 10.0));
     assert_eq!(h.editor.panels.clicks("agent"), 0);
     let at = h.at("agent:context");
     h.run(vec![Event::PointerMoved(at)]);
     h.press(at, true);
     let up = Event::PointerButton {
         pos: at,
-        button: egui::PointerButton::Primary,
+        button: ui_shell::PointerButton::Primary,
         pressed: false,
         modifiers: Default::default(),
     };
     let (_, out) = h.output(vec![up]);
-    let copied = out
-        .platform_output
-        .commands
-        .iter()
-        .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if *t == text));
-    assert!(copied);
+    assert_eq!(out.copied, Some(text));
 }
 
 /// Writes `history.png` and the others to `AXIOM_PANEL_PNG`.
@@ -424,7 +420,7 @@ fn a_long_name_leaves_room_for_the_button_of_its_line() {
         h.frame();
         h.frame();
         let place = h.rects(&format!("scenario:{path}"));
-        assert!(place.right() <= width, "{width}: {place}");
+        assert!(place.right() <= width, "{width}: {place:?}");
         let actions = click(&mut h, &format!("scenario:{path}"));
         assert!(
             matches!(actions.as_slice(), [Action::RunScenario { .. }]),

@@ -1,6 +1,4 @@
 //! What is in the command palette, Save Layout As and the list of shortcuts, drawn by Axiom UI.
-//! Their windows are still egui's (GAPS.md G-82). Preferences stays egui: Axiom UI has no number
-//! field that follows its value (G-75).
 use super::bars::hex;
 use super::canvas::Key;
 use super::commands::{Command, Palette, COMMANDS};
@@ -9,8 +7,9 @@ use super::parts::{self, control, Control, FIELD};
 use super::rows::{Cell, Row, Text};
 use super::window::{At, Window};
 use super::{layout, theme, Action, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{vec2, Color32, Ui};
 use axiom_ui::PointerButton;
-use egui::{vec2, Color32, Ui};
 
 const ROW: f32 = 24.0;
 const PALETTE_WIDTH: f32 = 460.0;
@@ -109,7 +108,7 @@ impl Palette {
 }
 
 impl Editor {
-    pub(super) fn palette_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    pub(super) fn palette_window(&mut self, ctx: &ui_shell::Context, actions: &mut Vec<Action>) {
         let Some(mut palette) = self.palette.take() else {
             return;
         };
@@ -118,7 +117,7 @@ impl Editor {
             name: "palette.window",
             size: vec2(PALETTE_WIDTH, self.panels.bar_height("palette")),
             at: At::Top(70.0),
-            order: egui::Order::Foreground,
+            order: ui_shell::Order::Foreground,
             ..Default::default()
         };
         self.show_window(ctx, window, |e, ui| {
@@ -127,7 +126,7 @@ impl Editor {
                 Ok(())
             });
         });
-        let keep = run.is_none() && !ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let keep = run.is_none() && !ctx.input(|i| i.key_pressed(ui_shell::Key::Escape));
         if let Some(id) = run {
             self.invoke(id, actions);
         }
@@ -169,8 +168,12 @@ impl Editor {
         }
         palette.find();
         let count = palette.found.as_ref().map_or(0, Vec::len);
-        let [down, up, enter] = [egui::Key::ArrowDown, egui::Key::ArrowUp, egui::Key::Enter]
-            .map(|key| ui.input(|i| i.num_presses(key)));
+        let [down, up, enter] = [
+            ui_shell::Key::ArrowDown,
+            ui_shell::Key::ArrowUp,
+            ui_shell::Key::Enter,
+        ]
+        .map(|key| ui.input(|i| i.num_presses(key)));
         let last = count.saturating_sub(1);
         palette.index = (palette.index.min(last) + down)
             .min(last)
@@ -241,7 +244,7 @@ impl Editor {
         Ok(run)
     }
 
-    pub(super) fn save_layout_window(&mut self, ctx: &egui::Context) {
+    pub(super) fn save_layout_window(&mut self, ctx: &ui_shell::Context) {
         let Some(mut name) = self.layout.save_as.take() else {
             return;
         };
@@ -263,7 +266,7 @@ impl Editor {
             if let Err(e) = self.run_command_with("layout.save_as", Some(&name)) {
                 self.set_error(format!("{e:#}"));
             }
-        } else if open && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        } else if open && !ctx.input(|i| i.key_pressed(ui_shell::Key::Escape)) {
             self.layout.save_as = Some(name);
         }
     }
@@ -301,7 +304,7 @@ impl Editor {
         Ok(save)
     }
 
-    pub(super) fn shortcuts_window(&mut self, ctx: &egui::Context) {
+    pub(super) fn shortcuts_window(&mut self, ctx: &ui_shell::Context) {
         if !self.show_shortcuts {
             return;
         }

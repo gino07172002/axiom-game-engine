@@ -1,9 +1,10 @@
-//! Dock tabs driven by real egui input: drag a tab to split, close / reopen through commands
+//! Dock tabs driven by real input: drag a tab to split, close / reopen through commands
 //! and bridge names, saved layouts and bad preferences, Scene visibility and render frames.
 use super::{layout, Dock, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{vec2, Event, Modifiers, PointerButton, Pos2, Rect};
 use crate::world::WorldRuntime;
 use axiom_core::World;
-use egui::{vec2, Event, Modifiers, PointerButton, Pos2, Rect};
 use serde_json::json;
 
 fn lab() -> World {
@@ -11,7 +12,7 @@ fn lab() -> World {
 }
 
 struct Harness {
-    ctx: egui::Context,
+    ctx: ui_shell::Context,
     editor: Editor,
     runtime: WorldRuntime,
     time: f64,
@@ -22,18 +23,18 @@ impl Harness {
     fn new() -> Self {
         let world = lab();
         Self {
-            ctx: egui::Context::default(),
+            ctx: ui_shell::Context::default(),
             runtime: WorldRuntime::new(world.clone(), 1, crate::installed_registry()).unwrap(),
             editor: Editor::new(world, 1, None),
             time: 0.0,
             screen: Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 760.0)),
         }
     }
-    fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+    fn frame(&mut self, events: Vec<Event>) -> ui_shell::Output {
         self.time += 1.0 / 60.0;
         let (editor, runtime) = (&mut self.editor, &self.runtime);
         self.ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(self.screen),
                 time: Some(self.time),
                 events,
@@ -59,7 +60,7 @@ impl Harness {
         self.button(at, false);
         self.settle();
     }
-    fn button(&mut self, at: Pos2, pressed: bool) -> egui::FullOutput {
+    fn button(&mut self, at: Pos2, pressed: bool) -> ui_shell::Output {
         self.frame(vec![
             Event::PointerMoved(at),
             Event::PointerButton {
@@ -119,7 +120,7 @@ fn dragging_a_tab_onto_the_scene_splits_it_and_saves_the_layout_on_release() {
     // Drop History on the right part of the Scene.
     let history = h.tab(Dock::History);
     let scene = h.leaf(Dock::Scene);
-    let target = egui::pos2(scene.max.x - 40.0, scene.center().y);
+    let target = ui_shell::pos2(scene.max.x - 40.0, scene.center().y);
     h.drag(history, target, |_| {
         assert!(
             !path.exists(),
@@ -435,6 +436,9 @@ fn slot(h: &Harness, tab: Dock) -> usize {
 fn a_tab_is_pulled_out_into_a_window_that_moves_sizes_and_docks_again() {
     let mut h = Harness::new();
     h.settle();
+    // All of the window is the editor's: the game gets no press, also none on the 3D view.
+    h.frame(vec![Event::PointerMoved(h.leaf(Dock::Scene).center())]);
+    assert!(h.ctx.wants_pointer_input());
     let window = |h: &Harness, tab: Dock| {
         let slot = slot(h, tab);
         let mut windows = h.state().windows.iter();
@@ -463,13 +467,13 @@ fn a_tab_is_pulled_out_into_a_window_that_moves_sizes_and_docks_again() {
         (sized.min, sized.max),
         (moved.min, moved.max + vec2(50.0, -40.0))
     );
-    let edge = egui::pos2(sized.max.x - 3.0, sized.center().y);
+    let edge = ui_shell::pos2(sized.max.x - 3.0, sized.center().y);
     h.drag(edge, edge - vec2(4000.0, 0.0), |_| {});
     let least = window(&h, Dock::Console);
     assert_eq!(least.width(), layout::MIN_WINDOW.x);
     assert_eq!(least.height(), sized.height());
     // Wide enough again for two tabs.
-    let edge = egui::pos2(least.max.x - 3.0, least.center().y);
+    let edge = ui_shell::pos2(least.max.x - 3.0, least.center().y);
     h.drag(edge, edge + vec2(200.0, 0.0), |_| {});
     // Another tab joins it from the main surface; the Game cannot.
     let into = h.tab(Dock::Console);
@@ -481,7 +485,7 @@ fn a_tab_is_pulled_out_into_a_window_that_moves_sizes_and_docks_again() {
     assert_eq!(tabs(&h, Dock::Console), [Dock::Console, Dock::History]);
     // A split in the window, and its gap.
     let body = h.leaf(Dock::History);
-    let lower = egui::pos2(body.center().x, body.max.y - 20.0);
+    let lower = ui_shell::pos2(body.center().x, body.max.y - 20.0);
     h.drag(h.tab(Dock::Console), lower, |_| {});
     assert_eq!(slot(&h, Dock::Console), 1);
     let gap = h.editor.layout.view().gap(1, 1).unwrap().center();
@@ -514,7 +518,7 @@ fn a_tab_is_pulled_out_into_a_window_that_moves_sizes_and_docks_again() {
     h.frame(vec![Event::PointerMoved(away)]);
     assert!(h.editor.layout.view().dropping());
     h.frame(vec![Event::Key {
-        key: egui::Key::Escape,
+        key: ui_shell::Key::Escape,
         physical_key: None,
         pressed: true,
         repeat: false,
@@ -552,19 +556,19 @@ fn the_window_on_top_takes_the_click_and_a_click_puts_one_on_top() {
     let order = |h: &Harness| h.state().windows.iter().map(|w| w.slot).collect::<Vec<_>>();
     assert_eq!(order(&h), [1, 2]);
     // Its content comes on top, and gets the focus, with a click in it.
-    h.click(egui::pos2(230.0, 400.0));
+    h.click(ui_shell::pos2(230.0, 400.0));
     assert_eq!(order(&h), [2, 1]);
     assert_eq!(layout::focused(h.state()), Some(Dock::Console));
     h.click(both);
     assert!(h.editor.dock_shows(Dock::Trace));
-    // A command puts the other one back on top, in egui too.
+    // A command puts the other one back on top, in the shell too.
     h.editor.run_command("window.changes").unwrap();
     h.settle();
     assert_eq!(order(&h), [1, 2]);
     h.click(both);
     assert!(h.editor.dock_shows(Dock::Trace) && order(&h) == [1, 2]);
     // The right button raises too, and it stays so.
-    let low = egui::pos2(230.0, 400.0);
+    let low = ui_shell::pos2(230.0, 400.0);
     for pressed in [true, false] {
         h.frame(vec![
             Event::PointerMoved(low),
@@ -683,15 +687,15 @@ fn a_small_pull_is_a_click_and_a_gap_leaves_room_for_both_parts() {
     let gap = h.editor.layout.view().gap(0, 6).unwrap();
     let cursor = |h: &mut Harness, at: Pos2| {
         h.frame(vec![Event::PointerMoved(at)]);
-        h.frame(vec![]).platform_output.cursor_icon
+        h.frame(vec![]).cursor_icon
     };
-    let resize = egui::CursorIcon::ResizeVertical;
+    let resize = ui_shell::CursorIcon::ResizeVertical;
     assert_eq!(cursor(&mut h, gap.center()), resize);
-    let above = egui::pos2(gap.center().x, gap.min.y - 2.0);
+    let above = ui_shell::pos2(gap.center().x, gap.min.y - 2.0);
     assert_ne!(cursor(&mut h, above), resize);
     // Pulled as far as it goes, the Hierarchy can still be seen.
     let gap = h.editor.layout.view().gap(0, 1).unwrap().center();
-    h.drag(gap, egui::pos2(0.0, gap.y), |_| {});
+    h.drag(gap, ui_shell::pos2(0.0, gap.y), |_| {});
     let width = h.leaf(Dock::Hierarchy).width();
     assert!((width - 80.0).abs() < 1.5, "{width}");
     // The leaf of a closed tab keeps the focus.
@@ -715,16 +719,16 @@ fn the_dock_is_drawn_with_the_3d_view_open_and_a_window_over_it() {
         let k = (p.y as usize * 1280 + p.x as usize) * 4;
         [pixels[k + 2], pixels[k + 1], pixels[k]]
     };
-    let rgb = |c: egui::Color32| [c.r(), c.g(), c.b()];
+    let rgb = |c: ui_shell::Color32| [c.r(), c.g(), c.b()];
     let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 4);
     // Nothing is drawn over the 3D view: the target was cleared to black.
     let view = h.editor.viewport;
-    let free = egui::pos2(view.max.x - 40.0, view.center().y);
+    let free = ui_shell::pos2(view.max.x - 40.0, view.center().y);
     assert_eq!(at(free), [0, 0, 0]);
     // The strips have the ground of the panels, a window too.
     for tab in [Dock::Hierarchy, Dock::World] {
         let strip = h.editor.layout.view().leaf_of(tab).unwrap();
-        let p = egui::pos2(strip.max.x - 50.0, strip.min.y + 8.0);
+        let p = ui_shell::pos2(strip.max.x - 50.0, strip.min.y + 8.0);
         assert!(
             near(at(p), rgb(super::theme::SURFACE)),
             "{tab:?} {:?}",
@@ -732,6 +736,6 @@ fn the_dock_is_drawn_with_the_3d_view_open_and_a_window_over_it() {
         );
     }
     let tab = h.editor.layout.view().tab(Dock::Assets).unwrap();
-    let p = egui::pos2(tab.min.x + 5.0, tab.center().y);
+    let p = ui_shell::pos2(tab.min.x + 5.0, tab.center().y);
     assert!(near(at(p), rgb(super::theme::ACCENT_SOFT)), "{:?}", at(p));
 }

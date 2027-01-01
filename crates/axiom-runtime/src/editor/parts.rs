@@ -4,8 +4,9 @@ use super::canvas::Key;
 use super::icons::Icon;
 use super::panel::{self, Panel, PanelItem, PanelMenu, Spec};
 use super::{theme, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{Color32, Ui};
 use axiom_ui::TypedValue;
-use egui::{Color32, Ui};
 
 /// A control of a panel, by its ID. Its action has the same name, its values start with it.
 pub(super) struct Control {
@@ -199,7 +200,7 @@ impl Editor {
         self.panel_menu = Some(PanelMenu {
             panel: name,
             id: menu,
-            at: place.left_bottom() + egui::vec2(0.0, 2.0),
+            at: place.left_bottom() + ui_shell::vec2(0.0, 2.0),
             items: Box::new(items),
         });
         ui.ctx().request_repaint();

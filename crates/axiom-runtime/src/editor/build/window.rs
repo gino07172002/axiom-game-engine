@@ -1,10 +1,10 @@
-//! The Build Game dialog. Its window is still egui's, like every floating window until Axiom UI
-//! has them (GAPS.md G-82); what is in it is an Axiom UI panel.
+//! The Build Game dialog: an Axiom UI panel in a window of `editor/window.rs`.
 use super::*;
 use crate::editor::bars::hex;
 use crate::editor::panel::{Panel, Spec};
 use crate::editor::theme::{ACCENT_SOFT, CARD, CONTROL, FIELD, TEXT};
 use crate::editor::window::Window;
+use crate::ui_shell;
 
 const WIDTH: f32 = 440.0;
 
@@ -112,7 +112,7 @@ impl BuildGame {
 
 impl Editor {
     /// The Build Game dialog (allocates only while open).
-    pub(in crate::editor) fn build_window(&mut self, ctx: &egui::Context) {
+    pub(in crate::editor) fn build_window(&mut self, ctx: &ui_shell::Context) {
         #[cfg(test)]
         self.rects.retain(|key, _| !key.starts_with("build:"));
         let Some(mut dialog) = self.build.dialog.take() else {
@@ -122,7 +122,7 @@ impl Editor {
         let window = Window {
             name: "build.window",
             title: "Build Game",
-            size: egui::vec2(WIDTH, self.panels.bar_height("build")),
+            size: ui_shell::vec2(WIDTH, self.panels.bar_height("build")),
             ..Default::default()
         };
         self.show_window(ctx, window, |e, ui| {
@@ -139,7 +139,7 @@ impl Editor {
     /// `true`: close it.
     fn build_frame(
         &mut self,
-        ui: &mut egui::Ui,
+        ui: &mut ui_shell::Ui,
         panel: &mut Panel,
         dialog: &mut Dialog,
     ) -> Result<bool> {

@@ -1,17 +1,18 @@
-//! M-UI chrome driven by real egui input: the top bar, the Hierarchy toolbar, card menus and
+//! M-UI chrome driven by real input: the top bar, the Hierarchy toolbar, card menus and
 //! the status bar run the same registry commands (and produce the same writes) as the menus,
 //! the palette and `editor_view {command}`.
 use super::{bars::drive::Driver, Action, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{vec2, Event, Modifiers, PointerButton, Pos2, Rect};
 use crate::world::WorldRuntime;
 use axiom_core::{Request, Store, World};
-use egui::{vec2, Event, Modifiers, PointerButton, Pos2, Rect};
 
 fn lab() -> World {
     serde_json::from_str(include_str!("../../../../content/editor-lab/world.json")).unwrap()
 }
 
 struct Harness {
-    ctx: egui::Context,
+    ctx: ui_shell::Context,
     editor: Editor,
     runtime: WorldRuntime,
 }
@@ -22,16 +23,16 @@ impl Harness {
         let mut editor = Editor::new(lab(), 1, None);
         editor.set_component_hints(&crate::installed_registry().authoring);
         Self {
-            ctx: egui::Context::default(),
+            ctx: ui_shell::Context::default(),
             editor,
             runtime,
         }
     }
-    fn run(&mut self, events: Vec<Event>) -> (Vec<Action>, egui::FullOutput) {
+    fn run(&mut self, events: Vec<Event>) -> (Vec<Action>, ui_shell::Output) {
         let mut actions = vec![];
         let (editor, runtime) = (&mut self.editor, &self.runtime);
         let out = self.ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1366.0, 768.0))),
                 events,
                 ..Default::default()
@@ -40,7 +41,7 @@ impl Harness {
         );
         (actions, out)
     }
-    fn frame(&mut self) -> egui::FullOutput {
+    fn frame(&mut self) -> ui_shell::Output {
         self.run(vec![]).1
     }
     fn click(&mut self, key: &str) -> Vec<Action> {
@@ -284,7 +285,7 @@ fn narrow_panels_keep_the_hierarchy_toolbar_and_transform_fields_on_screen() {
     let (editor, runtime) = (&mut narrow.editor, &narrow.runtime);
     for _ in 0..2 {
         let _ = narrow.ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 640.0))),
                 ..Default::default()
             },

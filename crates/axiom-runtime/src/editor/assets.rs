@@ -6,9 +6,9 @@ use super::form_view::{self, FormView, FORM};
 use super::panel::{Panel, Spec};
 use super::parts::{self, control, Control};
 use super::{form, shader_editor, theme, Action, Editor};
+use crate::ui_shell::Ui;
 use axiom_core::{local::Target, CoreEdit, Edit, Request, World};
 use axiom_ui::TypedValue;
-use egui::Ui;
 use serde_json::{json, Map, Value};
 
 fn escape(s: &str) -> String {

@@ -14,12 +14,12 @@ use super::rows::Click;
 use super::timeline::{Bindings, TweenRequest};
 use super::world_panel::TagRequest;
 use super::{theme, Action, Draft, Editor};
+use crate::ui_shell::{vec2, Key, Pos2, Rect, Ui};
 use crate::world::WorldRuntime;
 use anyhow::Result;
 use axiom_core::ops::{ArrayEdit, GraphDoc};
 use axiom_core::{CoreEdit, Edit, Entity, Request, Transform, World};
 use axiom_ui::PointerButton;
-use egui::{vec2, Key, Pos2, Rect, Ui};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -1377,8 +1377,7 @@ impl Editor {
         let live = self.prefs.live_inspector && !draft.component_dirty;
         let ready = draft.dirty() && draft.rev == self.rev && self.drag.is_none();
         let ready = ready && live && write.is_none() && !copy && !reload && !self.previewing;
-        let menu = ui.ctx().memory(|m| m.any_popup_open());
-        let taken = menu || self.options.is_some() || self.renaming.is_some();
+        let taken = self.options.is_some() || self.renaming.is_some();
         let taken = taken || self.panel_menu.is_some();
         let cancel = ready && !taken && ui.input(|i| i.key_pressed(Key::Escape));
         // While an earlier edit is saving the draft waits (kept by `apply_staged`), so the

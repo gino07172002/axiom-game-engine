@@ -1,15 +1,16 @@
-//! Hierarchy interaction tests driven by real egui input events (pointer, keys, text).
+//! Hierarchy interaction tests driven by real input events (pointer, keys, text).
 use super::{Action, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use crate::world::WorldRuntime;
 use axiom_core::{CoreEdit, Edit, Entity, Request, Store, Transform, World};
-use egui::{pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 
 fn lab() -> World {
     serde_json::from_str(include_str!("../../../../content/editor-lab/world.json")).unwrap()
 }
 
 struct Harness {
-    ctx: egui::Context,
+    ctx: ui_shell::Context,
     editor: Editor,
     runtime: WorldRuntime,
 }
@@ -18,7 +19,7 @@ impl Harness {
     fn new(world: World) -> Self {
         let runtime = WorldRuntime::new(world.clone(), 1, crate::installed_registry()).unwrap();
         Self {
-            ctx: egui::Context::default(),
+            ctx: ui_shell::Context::default(),
             editor: Editor::new(world, 1, None),
             runtime,
         }
@@ -27,7 +28,7 @@ impl Harness {
         let mut actions = vec![];
         let (editor, runtime) = (&mut self.editor, &self.runtime);
         let _ = self.ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 760.0))),
                 events,
                 ..Default::default()
@@ -461,7 +462,7 @@ fn rows_are_picked_by_what_they_are_and_folded_by_their_arrow() {
         vec![Event::PointerMoved(beacon), button(true)],
         vec![button(false)],
     ] {
-        let input = egui::RawInput {
+        let input = ui_shell::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 760.0))),
             events,
             modifiers: ctrl,
@@ -503,12 +504,12 @@ fn a_drop_on_the_count_makes_a_root_and_escape_or_the_row_itself_do_nothing() {
         let from = h.rect("label:stage/rack/cargo").center();
         let mut actions = h.frame(vec![Event::PointerMoved(from), press(from, left, true)]);
         actions.extend(h.frame(vec![Event::PointerMoved(from + vec2(0.0, 9.0))]));
-        assert!(egui::DragAndDrop::has_any_payload(&h.ctx));
+        assert!(ui_shell::DragAndDrop::has_any_payload(&h.ctx));
         actions.extend(h.frame(vec![Event::PointerMoved(to)]));
         actions.extend(h.frame(before_up));
         actions.extend(h.frame(vec![press(to, left, false)]));
         actions.extend(h.frame(vec![]));
-        assert!(!egui::DragAndDrop::has_any_payload(&h.ctx));
+        assert!(!ui_shell::DragAndDrop::has_any_payload(&h.ctx));
         actions
     };
     let mut h = Harness::new(lab());
@@ -643,7 +644,7 @@ fn the_hierarchy_is_drawn() {
         return;
     };
     let row = h.rect("row:stage/crate");
-    let count = |c: egui::Color32| {
+    let count = |c: ui_shell::Color32| {
         let mut count = 0;
         for y in row.top() as usize..row.bottom() as usize {
             for x in row.left() as usize..row.right() as usize {
@@ -699,7 +700,7 @@ fn a_command_that_does_not_fit_the_toolbar_is_in_the_menu() {
                 fit += 1;
             }
         }
-        assert!(more.x < count.right() + 8.0, "{more} {count}");
+        assert!(more.x < count.right() + 8.0, "{more:?} {count:?}");
         counts.push(fit);
     }
     assert!(
@@ -865,7 +866,7 @@ fn a_drag_after_a_click_of_the_same_frame_lands_where_it_was_let_go() {
     let [crate_, beacon] =
         ["stage/rack/cargo", "stage/beacon"].map(|id| h.rect(&format!("label:{id}")).center());
     let count = h.rect("hierarchy:count").center();
-    let step = crate_ + egui::vec2(12.0, 0.0);
+    let step = crate_ + ui_shell::vec2(12.0, 0.0);
     let events = vec![
         Event::PointerMoved(beacon),
         press(beacon, left, true),
@@ -900,7 +901,7 @@ fn a_press_that_a_held_button_blocks_leaves_the_keyboard_with_the_field() {
     let mut h = Harness::new(lab());
     h.frame(vec![]);
     h.editor.clipboard = vec!["stage/crate".into()];
-    let outside = egui::pos2(700.0, 300.0);
+    let outside = ui_shell::pos2(700.0, 300.0);
     let mut events = vec![Event::PointerMoved(field)];
     events.extend([press(field, left, true), press(field, left, false)]);
     events.extend([Event::PointerMoved(outside), press(outside, left, true)]);

@@ -57,7 +57,7 @@ pub(crate) struct Quads {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// The first one is white; the others are by their `TextureId`.
-    images: Vec<Option<wgpu::BindGroup>>,
+    images: Vec<wgpu::BindGroup>,
     buffer: wgpu::Buffer,
     quads: Vec<Quad>,
     calls: Vec<Call>,
@@ -246,25 +246,15 @@ impl Quads {
         })
     }
 
-    /// A picture to draw with, until `remove`.
+    /// A picture to draw with.
     pub(crate) fn add(&mut self, device: &wgpu::Device, view: &wgpu::TextureView) -> TextureId {
-        let image = Some(self.bind(device, view));
-        let free = self.images.iter().position(Option::is_none);
-        let at = free.unwrap_or_else(|| {
-            self.images.push(None);
-            self.images.len() - 1
-        });
-        self.images[at] = image;
-        TextureId(at)
+        self.images.push(self.bind(device, view));
+        TextureId(self.images.len() - 1)
     }
 
     /// Another picture under the same name.
     pub(crate) fn set(&mut self, device: &wgpu::Device, id: TextureId, view: &wgpu::TextureView) {
-        self.images[id.0] = Some(self.bind(device, view));
-    }
-
-    pub(crate) fn remove(&mut self, id: TextureId) {
-        self.images[id.0] = None;
+        self.images[id.0] = self.bind(device, view);
     }
 
     /// Takes the rectangles of a frame, from below, for a target of `size` pixels. Returns how
@@ -297,7 +287,7 @@ impl Quads {
                 pixel(mark.clip.max.x, size[0]).saturating_sub(x),
                 pixel(mark.clip.max.y, size[1]).saturating_sub(y),
             ];
-            let there = self.images.get(image).is_some_and(Option::is_some);
+            let there = image < self.images.len();
             if clip[2] == 0 || clip[3] == 0 || !there {
                 continue;
             }

@@ -1,12 +1,13 @@
-//! Graphs tab driven by real egui input on Axiom Town: states, transitions, node drags,
+//! Graphs tab driven by real input on Axiom Town: states, transitions, node drags,
 //! typed condition / action forms, the rule table, validation, Play highlight and the
 //! Inspector ▸ Behavior dialogs. Every write is compared with the ACL an agent would send.
 use super::bars::drive::Driver;
 use super::graph::{Sel, View};
 use super::{Action, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use crate::world::WorldRuntime;
 use axiom_core::{ContentPackage, Edit, Request, Store, World};
-use egui::{vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use serde_json::json;
 
 fn town() -> World {
@@ -33,7 +34,7 @@ fn acl(world: &World, script: &str) -> World {
 }
 
 struct Harness {
-    ctx: egui::Context,
+    ctx: ui_shell::Context,
     editor: Editor,
     runtime: WorldRuntime,
     store: Store,
@@ -64,7 +65,7 @@ impl Harness {
             .run_command_with("layout.load", Some("graph-test"))
             .unwrap();
         Self {
-            ctx: egui::Context::default(),
+            ctx: ui_shell::Context::default(),
             editor,
             runtime,
             store: Store::memory_with(registry.authoring, running).unwrap(),
@@ -75,7 +76,7 @@ impl Harness {
         let mut actions = vec![];
         let (editor, runtime) = (&mut self.editor, &self.runtime);
         let _ = self.ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(2000.0, 1300.0))),
                 events,
                 ..Default::default()
@@ -224,7 +225,7 @@ fn key(key: Key, modifiers: Modifiers) -> Event {
 }
 
 #[test]
-fn graph_edits_through_egui_match_the_fsm_acl_verbs() {
+fn graph_edits_with_the_pointer_match_the_fsm_acl_verbs() {
     let mut h = Harness::new(town());
     h.editor
         .run_command_with("graph.open", Some("lumi"))
@@ -420,12 +421,15 @@ fn play_highlights_each_agents_current_state() {
     // The Play preview overlay draws the same model read-only (no writes).
     let (editor, runtime) = (&mut h.editor, &h.runtime);
     for _ in 0..3 {
-        let _ = h.ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = h.ctx.run(ui_shell::RawInput::default(), |ctx| {
             editor.play_graph_overlay(ctx, runtime)
         });
     }
     let shown = h.editor.panels.rect("graph_overlay", "canvas").unwrap();
-    assert!(shown.width() >= 260.0 && shown.height() >= 120.0, "{shown}");
+    assert!(
+        shown.width() >= 260.0 && shown.height() >= 120.0,
+        "{shown:?}"
+    );
     // Folded only its title is left, at the lower edge; and back.
     let name = "live_graph.window";
     let frame = |h: &Harness| h.editor.panels.rect(name, "frame").unwrap();
@@ -440,7 +444,7 @@ fn play_highlights_each_agents_current_state() {
             vec![],
         ] {
             let (editor, runtime) = (&mut h.editor, &h.runtime);
-            let input = egui::RawInput {
+            let input = ui_shell::RawInput {
                 events,
                 ..Default::default()
             };
@@ -450,7 +454,7 @@ fn play_highlights_each_agents_current_state() {
         }
         let now = frame(&h);
         assert_eq!(now.max.y, whole.max.y);
-        assert_eq!(now.height() < 40.0, folded, "{now}");
+        assert_eq!(now.height() < 40.0, folded, "{now:?}");
         assert_eq!(now == whole, !folded);
     }
 }
@@ -951,7 +955,7 @@ fn zoomed_canvas_hit_tests_and_drags_in_canvas_units() {
     let at = node.center();
     h.frame(vec![Event::PointerMoved(at)]);
     let wheel = |dy: f32| Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
+        unit: ui_shell::MouseWheelUnit::Point,
         delta: vec2(0.0, dy),
         modifiers: Modifiers::NONE,
     };
@@ -1029,7 +1033,7 @@ fn animator_lab() -> World {
 }
 
 #[test]
-fn animator_graph_edits_through_egui_match_animctl_and_play_highlights_live_state() {
+fn animator_graph_edits_with_the_pointer_match_animctl_and_play_highlights_live_state() {
     let mut h = Harness::new(animator_lab());
     h.editor
         .run_command_with("graph.open_controller", Some("locomotion"))
@@ -1088,7 +1092,7 @@ fn animator_graph_edits_through_egui_match_animctl_and_play_highlights_live_stat
     assert!(observed["live"]["params"]["speed"].as_f64().unwrap() > 1.5);
     // The Play overlay draws the controller read-only.
     let (editor, runtime) = (&mut h.editor, &h.runtime);
-    let _ = h.ctx.run(egui::RawInput::default(), |ctx| {
+    let _ = h.ctx.run(ui_shell::RawInput::default(), |ctx| {
         editor.play_graph_overlay(ctx, runtime)
     });
 }

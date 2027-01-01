@@ -1,9 +1,10 @@
 use super::canvas::Sketch;
 use super::icons::Icon;
 use super::{theme, Action, Dock, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{pos2, vec2, Color32, Mark, Rect, Ui};
 use crate::world::WorldRuntime;
 use axiom_core::{merge_json, Entity, World};
-use egui::{Color32, Frame, Margin, Ui};
 use serde_json::Value;
 
 pub(super) use super::theme::{ACCENT, MUTED, SURFACE};
@@ -22,7 +23,7 @@ pub(super) fn component_value(world: &World, entity: &Entity, component: &str) -
 }
 
 impl Editor {
-    pub fn draw(&mut self, ctx: &egui::Context, runtime: &WorldRuntime) -> Vec<Action> {
+    pub fn draw(&mut self, ctx: &ui_shell::Context, runtime: &WorldRuntime) -> Vec<Action> {
         let mut actions = Vec::new();
         // The UI Editor preview reuses the runtime's decoded UI images (Arc clones, refreshed
         // only when its set changes): the editor never decodes on the main thread (plan M7).
@@ -45,7 +46,6 @@ impl Editor {
             }
         }
         self.poll_look();
-        let text_focused = super::panel::typing_in_egui(ctx);
         // These events are for the field of a panel.
         let typed = self.panels.typed_after_a_press(ctx);
         // While RMB is held in the scene view, WASD/QE fly the camera instead of switching
@@ -55,7 +55,7 @@ impl Editor {
         // While the game has the keyboard only the Play commands stay bound; Esc gives the
         // keyboard back to the editor (the game never sees it then).
         if self.game.input {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if ctx.input(|i| i.key_pressed(ui_shell::Key::Escape)) {
                 self.game.release_request = true;
             }
             let pressed = ctx.input(|i| self.shortcut_commands(i));
@@ -64,14 +64,13 @@ impl Editor {
                     self.run_into(id, &mut actions);
                 }
             }
-        } else if !text_focused
-            && self.renaming.is_none()
+        } else if self.renaming.is_none()
             && !scene_owns_keys
             && self.options.is_none()
             && !self.keys_captured(ctx)
         {
             // Every shortcut comes from the command registry (user overrides included).
-            let ours = |events: &mut Vec<egui::Event>| {
+            let ours = |events: &mut Vec<ui_shell::Event>| {
                 let mut at = 0..;
                 events.retain(|_| {
                     let at = at.next().unwrap_or_default();
@@ -91,15 +90,15 @@ impl Editor {
                     self.run_into(id, &mut actions);
                 }
             }
-            // egui-winit turns Ctrl+C / Ctrl+V into Copy / Paste events, not key presses.
+            // The window bridge turns Ctrl+C / Ctrl+V into Copy / Paste events, not key presses.
             let mut events = ctx.input(|i| i.events.clone());
             ours(&mut events);
             for event in events {
                 match event {
-                    egui::Event::Copy if self.selected.is_some() => {
+                    ui_shell::Event::Copy if self.selected.is_some() => {
                         self.run_into("edit.copy", &mut actions);
                     }
-                    egui::Event::Paste(text) if !self.dirty() && self.drag.is_none() => {
+                    ui_shell::Event::Paste(text) if !self.dirty() && self.drag.is_none() => {
                         // Pasted text may be an ID list from another window or an agent.
                         let ids: Vec<String> = text
                             .lines()
@@ -124,7 +123,6 @@ impl Editor {
         // Filled again by whichever tabs are drawn this frame.
         self.rects.clear();
         self.tuning.begin_frame();
-        self.chrome_setup(ctx);
         // Play preview: the timeline playhead follows the runtime.
         self.tween_ui.live = if self.previewing {
             self.selected
@@ -136,9 +134,9 @@ impl Editor {
         };
         // Every panel is a dock tab (Window menu / `window.*` reopen closed ones).
         // Filled again by the Game tab and the Inspector camera preview if they are drawn.
-        self.game.rect = egui::Rect::NOTHING;
+        self.game.rect = ui_shell::Rect::NOTHING;
         self.game.hovered = false;
-        self.camera_preview.rect = egui::Rect::NOTHING;
+        self.camera_preview.rect = ui_shell::Rect::NOTHING;
         self.camera_preview.camera = None;
         self.live.shown = false;
         self.debug.profiler.visible = false;
@@ -153,7 +151,7 @@ impl Editor {
             self.game.release_request = true;
         }
         if !self.game.visible {
-            self.game.rect = egui::Rect::NOTHING;
+            self.game.rect = ui_shell::Rect::NOTHING;
             // Hidden Game tab: the game cannot keep the keyboard.
             self.game.capture_request = false;
             if self.game.input {
@@ -208,35 +206,32 @@ impl Editor {
                 self.hierarchy(ui, actions);
             }
             Dock::Inspector => {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+                ui.item_spacing = ui_shell::vec2(8.0, 5.0);
                 // The docked Inspector paints its own background, leaving the camera
                 // preview hole (if any) transparent for the view drawn underneath.
-                let background =
-                    (!floating).then(|| (ui.painter().add(egui::Shape::Noop), ui.clip_rect()));
+                let (since, body) = (ui.ctx().painted(), ui.clip_rect());
                 self.inspector(ui, runtime, actions, floating);
-                if let Some((index, body)) = background {
-                    let hole = self.camera_preview.rect.intersect(body);
-                    let shapes = if hole.is_positive() {
-                        [
-                            egui::Rect::from_min_max(body.min, egui::pos2(body.max.x, hole.min.y)),
-                            egui::Rect::from_min_max(egui::pos2(body.min.x, hole.max.y), body.max),
-                            egui::Rect::from_min_max(
-                                egui::pos2(body.min.x, hole.min.y),
-                                egui::pos2(hole.min.x, hole.max.y),
-                            ),
-                            egui::Rect::from_min_max(
-                                egui::pos2(hole.max.x, hole.min.y),
-                                egui::pos2(body.max.x, hole.max.y),
-                            ),
-                        ]
-                        .into_iter()
-                        .filter(|r| r.is_positive())
-                        .map(|r| egui::Shape::rect_filled(r, 0.0, SURFACE))
-                        .collect()
-                    } else {
-                        vec![egui::Shape::rect_filled(body, 0.0, SURFACE)]
-                    };
-                    ui.painter().set(index, egui::Shape::Vec(shapes));
+                let hole = self.camera_preview.rect.intersect(body);
+                let parts = if floating {
+                    [Rect::NOTHING; 4]
+                } else if hole.is_positive() {
+                    [
+                        Rect::from_min_max(body.min, pos2(body.max.x, hole.min.y)),
+                        Rect::from_min_max(pos2(body.min.x, hole.max.y), body.max),
+                        Rect::from_min_max(
+                            pos2(body.min.x, hole.min.y),
+                            pos2(hole.min.x, hole.max.y),
+                        ),
+                        Rect::from_min_max(
+                            pos2(hole.max.x, hole.min.y),
+                            pos2(body.max.x, hole.max.y),
+                        ),
+                    ]
+                } else {
+                    [body, Rect::NOTHING, Rect::NOTHING, Rect::NOTHING]
+                };
+                for part in parts {
+                    ui.paint_under(since, Mark::plain(part, SURFACE));
                 }
             }
             Dock::Scene => {
@@ -265,7 +260,7 @@ impl Editor {
     /// The Scene tab is not drawn (closed, behind another tab, collapsed): nothing may keep
     /// acting on its last rectangle.
     fn scene_hidden(&mut self) {
-        self.viewport = egui::Rect::NOTHING;
+        self.viewport = ui_shell::Rect::NOTHING;
         self.scene_input.marquee = None;
         self.scene_input.flying = false;
         self.scene_input.point_drag = None;
@@ -277,11 +272,8 @@ impl Editor {
 
     /// Scene tab: tool strip and the viewport (composited by the renderer under the UI).
     fn scene_tab(&mut self, ui: &mut Ui, runtime: &WorldRuntime, actions: &mut Vec<Action>) {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        Frame::new()
-            .fill(SURFACE)
-            .inner_margin(Margin::symmetric(8, 6))
-            .show(ui, |ui| self.scene_bar(ui, actions));
+        ui.item_spacing.y = 0.0;
+        ui.framed(SURFACE, vec2(8.0, 6.0), |ui| self.scene_bar(ui, actions));
         self.scene_view(ui, runtime, actions);
     }
 
@@ -291,7 +283,7 @@ impl Editor {
         let rect = self.viewport;
         if rect.is_positive() && rect.height() >= 80.0 {
             painter.round_corners(rect, 10.0, SURFACE);
-            let edge = egui::Stroke::new(1.0_f32, theme::BORDER);
+            let edge = ui_shell::Stroke::new(1.0_f32, theme::BORDER);
             painter.rect(rect, 10.0, Color32::TRANSPARENT, Some(edge));
         }
     }
@@ -308,17 +300,19 @@ impl Editor {
         } else {
             0.0
         };
-        let at = rect.left_bottom() + egui::vec2(12.0, -12.0);
-        let area =
-            egui::Rect::from_min_max(at - egui::vec2(0.0, 32.0), at + egui::vec2(160.0, 0.0));
+        let at = rect.left_bottom() + ui_shell::vec2(12.0, -12.0);
+        let area = ui_shell::Rect::from_min_max(
+            at - ui_shell::vec2(0.0, 32.0),
+            at + ui_shell::vec2(160.0, 0.0),
+        );
         let marks = self.fps_mark.clone();
         let painter = marks.sketch(ui.ctx(), area.intersect(rect));
         painter.chip(
             at,
-            egui::Align2::LEFT_BOTTOM,
+            ui_shell::Align2::LEFT_BOTTOM,
             format!("FPS {:.0}  |  {ms:.1} ms", self.fps),
             12.0,
-            (egui::vec2(10.0, 6.0), 8.0),
+            (ui_shell::vec2(10.0, 6.0), 8.0),
             theme::TEXT,
         );
         self.show_sketch(ui, "scene_fps", &marks, painter);

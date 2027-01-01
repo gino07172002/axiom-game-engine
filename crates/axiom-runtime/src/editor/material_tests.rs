@@ -1,8 +1,8 @@
 //! The Material panel by hand: the form of its values and the code of its shader.
 use super::panel_tests::Harness;
 use super::{Action, Dock};
+use crate::ui_shell::{vec2, Event, Key, Modifiers};
 use axiom_core::{Request, World};
-use egui::{vec2, Event, Key, Modifiers};
 use serde_json::{json, Value};
 
 fn lab() -> World {

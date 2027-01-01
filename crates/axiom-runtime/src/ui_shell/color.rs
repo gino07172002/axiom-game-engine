@@ -11,11 +11,6 @@ pub(crate) struct Stroke {
 }
 
 impl Stroke {
-    pub(crate) const NONE: Self = Self {
-        width: 0.0,
-        color: Color32::TRANSPARENT,
-    };
-
     pub(crate) fn new(width: f32, color: Color32) -> Self {
         Self { width, color }
     }
@@ -33,10 +28,6 @@ impl Color32 {
 
     pub(crate) const fn from_gray(v: u8) -> Self {
         Self::from_rgb(v, v, v)
-    }
-
-    pub(crate) const fn from_rgba_premultiplied(r: u8, g: u8, b: u8, a: u8) -> Self {
-        Self([r, g, b, a])
     }
 
     /// The alpha counts in linear light.
@@ -74,10 +65,6 @@ impl Color32 {
         self.0[2]
     }
 
-    pub(crate) const fn a(self) -> u8 {
-        self.0[3]
-    }
-
     pub(crate) fn to_srgba_unmultiplied(self) -> [u8; 4] {
         let [r, g, b, a] = self.0;
         if a == 0 || a == 255 {
@@ -92,14 +79,6 @@ impl Color32 {
     /// Fainter (or, above 1, stronger) by `by`, as the eye sees it.
     pub(crate) fn gamma_multiply(self, by: f32) -> Self {
         Self(self.0.map(|v| round(f32::from(v) * by)))
-    }
-
-    /// The same in linear light.
-    pub(crate) fn linear_multiply(self, by: f32) -> Self {
-        let [r, g, b, a] = self.0;
-        let [r, g, b] =
-            [r, g, b].map(|v| gamma_u8_from_linear_f32(linear_f32_from_gamma_u8(v) * by));
-        Self([r, g, b, round(f32::from(a) * by)])
     }
 }
 

@@ -8,6 +8,7 @@
 use super::Editor;
 use crate::jobs::Job;
 use crate::screenshot::{Written, PENDING_LIMIT};
+use crate::ui_shell;
 use serde_json::{json, Value};
 use std::{path::PathBuf, time::Instant};
 
@@ -53,7 +54,7 @@ struct Pending {
     /// `screenshot::next_id`: the read-back is handed only to this request.
     id: u64,
     path: PathBuf,
-    region: Option<egui::Rect>,
+    region: Option<ui_shell::Rect>,
     asked: Instant,
     /// A bare NAME under artifacts/captures is replaced; an explicit path never overwrites.
     overwrite: bool,
@@ -203,7 +204,7 @@ impl Editor {
 
     /// The editor's capture area for a screenshot: the Scene view when shown, else the Game
     /// view when shown, else the whole window.
-    pub(crate) fn capture_region(&self) -> Option<egui::Rect> {
+    pub(crate) fn capture_region(&self) -> Option<ui_shell::Rect> {
         if self.scene_visible && self.viewport.is_positive() {
             Some(self.viewport)
         } else if self.game.visible && self.game.rect.is_positive() {
@@ -315,7 +316,8 @@ mod tests {
         e.scene_visible = true;
         let dir = std::env::temp_dir().join(format!("axiom-look-shot-{}", std::process::id()));
         e.look.dir = Some(dir.clone());
-        e.viewport = egui::Rect::from_min_max(egui::pos2(2.0, 1.0), egui::pos2(4.0, 3.0));
+        e.viewport =
+            ui_shell::Rect::from_min_max(ui_shell::pos2(2.0, 1.0), ui_shell::pos2(4.0, 3.0));
         let name = format!("we-look-test-{}", std::process::id());
         assert!(e
             .run_command_with("view.screenshot", Some(&name))

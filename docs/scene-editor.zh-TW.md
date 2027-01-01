@@ -88,7 +88,7 @@ AI 可以執行同一批指令:`discover editor_commands` 列出所有 ID,再以
 
 ## 外觀(M-UI 視覺改版)
 
-- **主題**:深色底、粉紅強調色 `#ff4d6d`、圓角卡片;所有顏色集中在 `editor/theme.rs`(另有 `theme::style` 建出編輯器專用的 egui style,遊戲 UI 仍用自己的 style)。
+- **主題**:深色底、粉紅強調色 `#ff4d6d`、圓角卡片;所有顏色集中在 `editor/theme.rs`。
 - **圖示**:`assets/editor-icons/` 的 106 個原創 SVG,由 `scripts/build-editor-icons.ps1`(Edge 無頭模式)在建置時點陣化成一張 `atlas.png`(40 px 與 20 px 兩層,白色 + alpha)與 `atlas.json`。編輯器把 PNG 內嵌、啟動時解碼並上傳一次,以頂點色著色;查表是 `Icon` 列舉的索引。改了 SVG 要重跑腳本並提交新的 atlas(`icons::tests` 會檢查名稱與 atlas 一致)。
 - **頂列**:Logo + Axiom、選單(File / Edit / View / Object / Assets / World / Play / Window / Help);第二列是圓角膠囊控制項:世界名稱 ▾(World Settings、Verify、Copy Context)、場景 ▾(Hierarchy 的場景篩選,只影響檢視)、`REV n`(Axiom 沒有「未存檔」:每次編輯都是背景寫入器提交的修訂;佇列中有 `writing N`)、Undo / Redo、Run(▾ 選 Game 分頁或 Play Maximized)/ Pause / Step / Stop、Agent API(bridge 連接埠、已處理的請求數、5 秒內有請求為 active;點一下開 AI / Protocol 分頁)、齒輪 = 偏好設定。
 - **Hierarchy**:工具列 Add ▾、Duplicate、Delete、Rename、Create Group(`object.group`,Ctrl+G)、Frame,右側「…」= 場景管理與其他選取指令;搜尋框 + 篩選圖示(依場景篩選);每列有類型圖示(滑鼠提示列出全部元件類別)、眼睛 / 鎖(只在滑鼠經過、選取或已設定時顯示)。Prefab 實例以藍色顯示。

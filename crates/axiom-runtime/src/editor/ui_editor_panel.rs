@@ -1,13 +1,13 @@
-//! The controls above the canvas of the UI Editor, drawn by Axiom UI. The canvas is the game's
-//! own HUD code on egui (GAPS.md G-123); the column beside it is `ui_side.rs`.
+//! The controls above the canvas of the UI Editor, drawn by Axiom UI. The canvas is
+//! `ui_canvas.rs`; the column beside it is `ui_side.rs`.
 use super::super::bars::hex;
 use super::super::canvas::Key;
 use super::super::panel::{Panel, Spec};
 use super::super::parts::{control, ink, list, opens, record, text, Control, BUTTON};
 use super::super::{theme, Editor};
 use super::{UiEditorState, RESOLUTIONS};
+use crate::ui_shell::Ui;
 use axiom_core::gameplay::UiDocument;
-use egui::Ui;
 
 const RESOLUTION: Control = control!("resolution");
 const ZOOM: Control = control!("zoom");

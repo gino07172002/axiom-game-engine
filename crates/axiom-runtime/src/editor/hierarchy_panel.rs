@@ -10,9 +10,10 @@ use super::rows::{Cell, Drop, Row, Text, TOOL};
 use super::theme::{self, MUTED, WARNING};
 use super::ui::{badge_meaning, badges, entity_icon, search_matches, truncate};
 use super::{Action, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{vec2, Ui};
 use axiom_core::{scene_edit::Hierarchy, World};
 use axiom_ui::PointerButton;
-use egui::{vec2, Ui};
 use std::collections::HashMap;
 
 const ROW: f32 = 26.0;
@@ -281,7 +282,7 @@ impl Editor {
                 actions.extend(self.rename_entity(&done.id, &done.text));
             }
         }
-        if let Some(id) = egui::DragAndDrop::payload::<String>(ui.ctx()) {
+        if let Some(id) = ui_shell::DragAndDrop::payload::<String>(ui.ctx()) {
             let label = self.world.entity(&id).and_then(|e| e.label.as_deref());
             let name = truncate(label.unwrap_or(&id), 24);
             self.drag_ghost(ui.ctx(), &name);
@@ -301,7 +302,7 @@ impl Editor {
                 typed.clone_into(&mut renaming.text);
             }
         }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ui.input(|i| i.key_pressed(ui_shell::Key::Escape)) {
             self.renaming = None;
         } else if !panel.has_focus("rename") {
             let done = self.renaming.take().expect("it is there");
@@ -404,7 +405,7 @@ impl Editor {
 
     /// The clicks on the rows. `Some`: an object was taken along since the last frame, and where
     /// it was let go if it was.
-    fn hierarchy_clicks(&mut self, ui: &Ui, panel: &mut Panel) -> Option<Option<egui::Pos2>> {
+    fn hierarchy_clicks(&mut self, ui: &Ui, panel: &mut Panel) -> Option<Option<ui_shell::Pos2>> {
         let mut rows = panel.rows();
         if !panel.holds() {
             // Also when the panel was hidden with a button down.
@@ -420,7 +421,7 @@ impl Editor {
         self.hierarchy_lines();
         let dragged = dragged.and_then(|drag| {
             let (id, _) = self.hierarchy_object(drag.id)?;
-            egui::DragAndDrop::set_payload(ui.ctx(), id);
+            ui_shell::DragAndDrop::set_payload(ui.ctx(), id);
             Some(drag.to.map(|to| panel.global(to)))
         });
         for click in clicks {
@@ -444,7 +445,7 @@ impl Editor {
                 (PointerButton::Right, _) => {
                     let selected = self.selected.as_deref() == Some(&*id);
                     if !selected && !self.extra.contains(&id) {
-                        self.click_select(Some(id), egui::Modifiers::NONE);
+                        self.click_select(Some(id), ui_shell::Modifiers::NONE);
                     }
                     self.hierarchy_menu(ui, panel, ROW_MENU);
                 }
@@ -470,19 +471,19 @@ impl Editor {
         &mut self,
         ui: &Ui,
         panel: &Panel,
-        taken: Option<Option<egui::Pos2>>,
+        taken: Option<Option<ui_shell::Pos2>>,
         actions: &mut Vec<Action>,
     ) -> Option<(Option<u64>, Drop)> {
         let ctx = ui.ctx();
-        let dragged = egui::DragAndDrop::payload::<String>(ctx)?;
+        let dragged = ui_shell::DragAndDrop::payload::<String>(ctx)?;
         // The left button's release drops it, where that was. In the frame it was taken along in,
         // others can have come before.
         let first = || {
             ctx.input(|i| {
                 i.events.iter().find_map(|event| match event {
-                    egui::Event::PointerButton {
+                    ui_shell::Event::PointerButton {
                         pos,
-                        button: egui::PointerButton::Primary,
+                        button: ui_shell::PointerButton::Primary,
                         pressed: false,
                         ..
                     } => Some(*pos),
@@ -510,7 +511,7 @@ impl Editor {
             let own = target == Some(id_of(&dragged));
             return (!own).then_some((target, drop));
         }
-        egui::DragAndDrop::clear_payload(ctx);
+        ui_shell::DragAndDrop::clear_payload(ctx);
         if self.dirty() {
             return None;
         }
@@ -974,7 +975,7 @@ impl Editor {
 
     #[cfg(test)]
     fn mark_hierarchy(&mut self, panel: &Panel) {
-        use egui::{pos2, Rect};
+        use crate::ui_shell::{pos2, Rect};
         const ROWS: [&str; 5] = ["row:", "label:", "fold:", "eye:", "lock:"];
         self.rects.retain(|key, _| {
             let ours = |start: &&str| key.starts_with(*start);

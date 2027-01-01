@@ -10,12 +10,13 @@ use super::layout::{self, DockState, Node, Place, Side, MAX_WINDOWS, MIN_WINDOW}
 use super::panel::{Panel, PanelItem, PanelMenu, Spec};
 use super::rows::{block, cut, edge, picture, wide};
 use super::{bars::BarRun, theme, Action, Dock, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{pos2, vec2, Color32, CursorIcon, Id, LayerId, Order, Pos2, Rect, Ui, Vec2};
 use crate::world::WorldRuntime;
 use axiom_ui::{
     indexmap::IndexMap, DisplayCmd, PointerButton, TextAlign, TextMeasurer, TypedValue,
     WidgetEventCtx, WidgetPaintCtx, WidgetPaintProvider,
 };
-use egui::{pos2, vec2, Color32, CursorIcon, Id, LayerId, Order, Pos2, Rect, Ui, Vec2};
 use std::hash::Hasher;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -203,9 +204,9 @@ fn window_at(at: Pos2, area: Rect) -> Rect {
     whole(Rect::from_min_size(min, size), 1.0)
 }
 
-/// The window egui has to put on top next, so that they lie on each other as in `dock`. One at a
-/// time: egui keeps the order of those that it raises together.
-fn to_raise(ctx: &egui::Context, dock: &DockState) -> Option<LayerId> {
+/// The window the shell has to put on top next, so that they lie on each other as in `dock`. One at a
+/// time: the shell keeps the order of those that it raises together.
+fn to_raise(ctx: &ui_shell::Context, dock: &DockState) -> Option<LayerId> {
     ctx.memory(|m| {
         let mut below = None;
         let mut layers = dock.windows.iter().map(|w| layer(w.slot));
@@ -415,7 +416,7 @@ impl View {
     }
 
     /// The surface that is on top at `at`.
-    fn surface_at(&self, ctx: &egui::Context, dock: &DockState, at: Pos2) -> Option<usize> {
+    fn surface_at(&self, ctx: &ui_shell::Context, dock: &DockState, at: Pos2) -> Option<usize> {
         let top = ctx.layer_id_at(at);
         if top.is_none_or(|top| top.order == Order::Background) {
             return self.area.filter(|area| area.contains(at)).map(|_| 0);
@@ -543,12 +544,12 @@ impl Editor {
     /// drawn.
     pub(super) fn dock_area(
         &mut self,
-        ctx: &egui::Context,
+        ctx: &ui_shell::Context,
         runtime: &WorldRuntime,
         actions: &mut Vec<Action>,
     ) -> [bool; 2] {
-        let room = egui::CentralPanel::default().frame(egui::Frame::NONE);
-        let room = room.show(ctx, |ui| ui.max_rect()).inner;
+        ctx.cover();
+        let room = ctx.screen_rect();
         let mut view = self.layout.view.take().unwrap_or_default();
         let scale = ctx.pixels_per_point();
         if let Some(picked) = self.take_pick(MENU) {
@@ -590,10 +591,7 @@ impl Editor {
             let Some(rect) = lock(&view.surfaces[slot]).now.area else {
                 continue;
             };
-            let area = egui::Area::new(area_id(slot)).order(Order::Middle);
-            let area = area.fixed_pos(rect.min).constrain(false).fade_in(false);
-            area.show(ctx, |ui| {
-                ui.set_min_size(rect.size());
+            ctx.area(layer(slot), rect, true, |_| {
                 self.surface(ctx, slot, &view, &mut press);
                 self.bodies(ctx, slot, &view, runtime, actions, &mut drawn);
             });
@@ -607,7 +605,7 @@ impl Editor {
     /// The strips, edges and gaps of a surface.
     fn surface(
         &mut self,
-        ctx: &egui::Context,
+        ctx: &ui_shell::Context,
         slot: usize,
         view: &View,
         press: &mut Option<(usize, Pos2, bool)>,
@@ -616,8 +614,8 @@ impl Editor {
         let Some(area) = lock(chrome).now.area else {
             return;
         };
-        let place = egui::UiBuilder::new().layer_id(layer(slot)).max_rect(area);
-        let mut ui = Ui::new(ctx.clone(), Id::new(("dock_frame", slot)), place);
+        let id = Id::new(("dock_frame", slot));
+        let mut ui = Ui::new(ctx.clone(), id, layer(slot), area);
         let frame = |_: &mut Self, ui: &mut Ui, panel: &mut Panel| {
             panel.clear = true;
             panel.apart.clear();
@@ -642,7 +640,7 @@ impl Editor {
     /// What the shown tabs of a surface show.
     fn bodies(
         &mut self,
-        ctx: &egui::Context,
+        ctx: &ui_shell::Context,
         slot: usize,
         view: &View,
         runtime: &WorldRuntime,
@@ -664,10 +662,9 @@ impl Editor {
             }
             // Without room its panel is told so: it gives back the keyboard.
             let inner = Rect::from_min_max(inner.min, inner.max.max(inner.min));
-            let place = egui::UiBuilder::new().layer_id(layer(slot)).max_rect(inner);
             // The same ID wherever the tab is.
             let id = Id::new(("editor_tab", g.tab.name()));
-            let mut ui = Ui::new(ctx.clone(), id, place);
+            let mut ui = Ui::new(ctx.clone(), id, layer(slot), inner);
             ui.set_clip_rect(g.body);
             self.dock_tab(&mut ui, g.tab, slot != 0, runtime, actions, drawn);
         }
@@ -709,19 +706,19 @@ impl Editor {
     /// What the pointer did in this frame, on the pictures of this frame.
     fn dock_input(
         &mut self,
-        ctx: &egui::Context,
+        ctx: &ui_shell::Context,
         view: &mut View,
         press: Option<(usize, Pos2, bool)>,
     ) {
         let (at, down, up, twice, pressed, any, escape) = ctx.input(|i| {
             let p = &i.pointer;
-            let escape = i.key_pressed(egui::Key::Escape);
+            let escape = i.key_pressed(ui_shell::Key::Escape);
             let pressed = p.primary_pressed().then(|| p.interact_pos()).flatten();
             (
                 p.latest_pos(),
                 p.primary_down(),
                 p.primary_released(),
-                p.button_double_clicked(egui::PointerButton::Primary),
+                p.button_double_clicked(ui_shell::PointerButton::Primary),
                 pressed,
                 p.any_pressed().then(|| p.interact_pos()).flatten(),
                 escape,
@@ -734,7 +731,7 @@ impl Editor {
         let before = layout::observed_key(&self.layout.dock);
         let before_drop = view.drop;
         let dock = &mut self.layout.dock;
-        // egui puts a window on top with any button.
+        // The shell puts a window on top with any button.
         if let Some(slot) = any.and_then(|at| view.surface_at(ctx, dock, at)) {
             dock.raise(slot);
         }
@@ -807,7 +804,7 @@ impl Editor {
     }
 
     /// Where the tab that is dragged would go, over everything.
-    fn show_mark(&mut self, ctx: &egui::Context, view: &mut View) {
+    fn show_mark(&mut self, ctx: &ui_shell::Context, view: &mut View) {
         let Some((tab, _, rect)) = view.drop else {
             return;
         };
@@ -816,10 +813,9 @@ impl Editor {
         view.next.mark = Some(tab);
         View::put(&mut view.next, &view.mark);
         let chrome = &view.mark;
-        // A layer egui knows no area of: the pointer goes through it.
+        // A layer the shell knows no area of: the pointer goes through it.
         let layer = LayerId::new(Order::Foreground, Id::new(DROP));
-        let place = egui::UiBuilder::new().layer_id(layer).max_rect(rect);
-        let mut ui = Ui::new(ctx.clone(), Id::new(DROP), place);
+        let mut ui = Ui::new(ctx.clone(), Id::new(DROP), layer, rect);
         let frame = |_: &mut Self, ui: &mut Ui, panel: &mut Panel| {
             panel.clear = true;
             panel.begin(ui)?;

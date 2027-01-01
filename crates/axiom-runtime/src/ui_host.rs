@@ -7,13 +7,13 @@
 //! - A press is taken only when it lands on one of the widgets the host lists as interactive.
 //!   Every press decides who owns the next release: the release of a taken press is taken
 //!   wherever it lands, the release of any other press never is. Nothing else changes that, so
-//!   egui and the game never see a release without its press, nor a press without its release.
+//!   the shell and the game never see a release without its press, nor a press without its release.
 //! - A taken press can be cancelled before its release (the window lost focus, the game
 //!   captured the pointer, the cursor left the window): the session drops the gesture without
 //!   running its command, and the release, when it comes, is still taken and does nothing.
 //! - Moves go to the session for hover and are never taken.
 //!
-//! Everything not taken goes on to egui and the game exactly as before. Only the mouse is
+//! Everything not taken goes on to the shell and the game exactly as before. Only the mouse is
 //! routed: touch and pen events never reach the host (per-contact ownership is part of the
 //! input routing planned before M4).
 
@@ -249,7 +249,7 @@ impl UiHost {
         }
     }
 
-    /// A press that egui or the game got instead (the pointer is captured, so the host was
+    /// A press that the shell or the game got instead (the pointer is captured, so the host was
     /// never asked): any gesture is cancelled and the next release is not the session's.
     pub fn yield_press(&mut self) -> Result<()> {
         self.cancel()?;
@@ -512,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn presses_elsewhere_are_left_for_egui_and_the_game() {
+    fn presses_elsewhere_are_left_for_the_editor_and_the_game() {
         let mut host = laid_out(1.0);
         assert_eq!(click(&mut host, 640.0, 360.0), (false, false));
         // Moves are never taken, even over the readout.
@@ -558,7 +558,7 @@ mod tests {
         let (x, y) = chip_centre(&host);
         assert!(host.pointer(Pointer::Down, x, y).unwrap());
         host.cancel().unwrap();
-        // The release that follows is still the session's (its press never reached egui or
+        // The release that follows is still the session's (its press never reached the shell or
         // the game), and the readout did not toggle.
         assert!(host.pointer(Pointer::Up, x, y).unwrap());
         assert!(!host.detail());

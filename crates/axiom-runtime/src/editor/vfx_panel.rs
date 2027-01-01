@@ -13,8 +13,8 @@ use super::{
     color32, color_at, color_edit, round3, size_at, size_edit, t_range, widest_gap, Model,
     OverLife, VfxEdit, VfxUi, BAR_H, CURVE_H, HANDLE, MAX_VFX_CURVE_KEYS, MIN_GAP,
 };
+use crate::ui_shell::{pos2, vec2, Align2, Color32, Pos2, Rect, Ui, Vec2};
 use axiom_ui::PointerButton;
-use egui::{pos2, vec2, Align2, Color32, Pos2, Rect, Ui, Vec2};
 use serde_json::{json, Value};
 
 const LEFT: PointerButton = PointerButton::Left;
@@ -391,7 +391,8 @@ impl VfxUi {
             edges.extend(v.color.iter().copied());
             edges.push((1.0, color_at(v, 1.0)));
             p.blends(edges.windows(2).map(|w| {
-                let part = Rect::from_x_y_ranges(x_of(w[0].0)..=x_of(w[1].0), bar.y_range());
+                let part =
+                    Rect::from_x_y_ranges(x_of(w[0].0)..=x_of(w[1].0), bar.top()..=bar.bottom());
                 (part, [color32(w[0].1), color32(w[1].1)])
             }));
             p.rect(bar, 2.0, Color32::TRANSPARENT, Some((1.0, theme::BORDER)));

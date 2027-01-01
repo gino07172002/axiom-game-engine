@@ -1,15 +1,16 @@
-//! Inspector tag chips and Window ▸ World driven by real egui input (pointer, keys, text).
+//! Inspector tag chips and Window ▸ World driven by real input (pointer, keys, text).
 use super::{Action, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use crate::world::WorldRuntime;
 use axiom_core::{ops, Edit, Request, Store, World};
-use egui::{vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 
 fn lab() -> World {
     serde_json::from_str(include_str!("../../../../content/editor-lab/world.json")).unwrap()
 }
 
 struct Harness {
-    ctx: egui::Context,
+    ctx: ui_shell::Context,
     editor: Editor,
     runtime: WorldRuntime,
     store: Store,
@@ -22,7 +23,7 @@ impl Harness {
         let mut editor = Editor::new(world.clone(), 1, None);
         editor.set_component_hints(&registry.authoring);
         Self {
-            ctx: egui::Context::default(),
+            ctx: ui_shell::Context::default(),
             editor,
             runtime,
             store: Store::memory_with(registry.authoring, world).unwrap(),
@@ -32,7 +33,7 @@ impl Harness {
         let mut actions = vec![];
         let (editor, runtime) = (&mut self.editor, &self.runtime);
         let _ = self.ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 760.0))),
                 events,
                 ..Default::default()
@@ -326,7 +327,7 @@ fn world_window_post_row_toggles_and_slider_write_through_the_shared_op() {
         h.frame(vec![
             Event::PointerMoved(anchor),
             Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
+                unit: ui_shell::MouseWheelUnit::Point,
                 delta: vec2(0.0, -120.0),
                 modifiers: Modifiers::NONE,
             },

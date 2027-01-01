@@ -8,6 +8,7 @@ macro_rules! keys {
         }
 
         impl Key {
+            #[cfg(test)]
             pub(crate) const ALL: &[Self] = &[$(Self::$key,)*];
 
             pub(crate) fn name(self) -> &'static str {

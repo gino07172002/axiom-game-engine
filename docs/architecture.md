@@ -32,7 +32,7 @@ Prefab 採單層組件繼承、物件欄位遞迴覆寫，陣列整體替換。�
 
 RenderFrame 包含共享 cube instances、獨立 camera views、view-local instances 與場景材質設定。Renderer 不接觸 FPS Simulation。多相機使用獨立的動態 uniform offsets、viewport／scissor 與 depth clear；透視與正交可並存。
 
-通用 WGSL 提供材質、方向光、PCF 陰影、格線與霧。FPS 的競技場、標記與外觀由內容資料提供；武器後座、步行姿勢及 HUD 由 FPS 原生能力模組產生。M1 的 ui.document 經編譯後由 egui 呈現文字、對話、按鈕、圖片、選項與進度；點擊輸出 typed RuntimeCommand。PNG 由內容包解析路徑並於準備階段解碼；語系與資料綁定讀取相同 Gameplay 狀態。
+通用 WGSL 提供材質、方向光、PCF 陰影、格線與霧。FPS 的競技場、標記與外觀由內容資料提供；武器後座、步行姿勢及 HUD 由 FPS 原生能力模組產生。M1 的 ui.document 經編譯後由 Axiom UI 呈現文字、對話、按鈕、圖片、選項與進度；點擊輸出 typed RuntimeCommand。PNG 由內容包解析路徑並於準備階段解碼；語系與資料綁定讀取相同 Gameplay 狀態。
 
 RTS 的資源／人口／選取／佇列 HUD 使用同一 ui.document，flow 版面與可選 session_controls 擴充均保留 ADV 預設行為。RTS 在建構時把 UI metric 對應到 typed variable handles，步進不解析 JSON 路徑；選取外框及拖曳框由能力抽取呈現。
 

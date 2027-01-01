@@ -1,5 +1,5 @@
 //! The Graphs tab's toolbar and canvas, drawn by Axiom UI. The forms beside the canvas are
-//! still egui's (`graph.rs`, `anim_graph.rs`).
+//! in `graph.rs` and `anim_graph.rs`.
 use super::super::bars::{hex, BarRun, Values};
 use super::super::canvas::{wheel_zoom, Canvas, CanvasCell, Gesture, Key, Painter, View as Look};
 use super::super::panel::{Panel, PanelItem, PanelMenu, Spec};
@@ -10,9 +10,9 @@ use super::{
     ACCENT, ANY_AT, ANY_SIZE, CANVAS, EDGE, FIT_MARGIN, LIVE, MUTED, NODE, NODE_FILL, PORT,
     WARNING, ZOOM_MAX, ZOOM_MIN,
 };
+use crate::ui_shell::{pos2, vec2, Align2, Color32, Pos2, Rect, Ui, Vec2};
 use axiom_core::ops;
 use axiom_ui::PointerButton;
-use egui::{pos2, vec2, Align2, Color32, Pos2, Rect, Ui, Vec2};
 
 /// Point where the segment from `center` toward `other` leaves a node rectangle.
 fn boundary(center: Pos2, other: Pos2, half: Vec2) -> Pos2 {

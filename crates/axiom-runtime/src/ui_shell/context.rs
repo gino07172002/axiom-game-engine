@@ -1,7 +1,7 @@
 //! One window's interface, frame by frame.
 use super::hits::{Hits, Interaction, Widget, Widgets};
 use super::{
-    CursorIcon, Id, InputState, Key, LayerId, Mark, Memory, Modifiers, Pos2, RawInput, Rect,
+    CursorIcon, Id, InputState, Key, LayerId, Mark, Memory, Modifiers, Order, Pos2, RawInput, Rect,
     Response, Sense, Ui,
 };
 use std::any::Any;
@@ -45,6 +45,14 @@ struct State {
     /// What is dragged from one place to another.
     payload: Option<Rc<dyn Any>>,
     frame: u64,
+    /// How much larger than usual everything is.
+    zoom: f32,
+    /// Something of the interface lies on the whole window, and did in the last frame.
+    covered: bool,
+    was_covered: bool,
+    /// Who asked for another frame.
+    #[cfg(test)]
+    asked: Vec<&'static std::panic::Location<'static>>,
     /// The next frame is to follow at once, and the one after it.
     follow: bool,
     follow_twice: bool,
@@ -64,6 +72,7 @@ impl Default for Context {
     fn default() -> Self {
         Self(Rc::new(RefCell::new(State {
             follow_twice: true,
+            zoom: 1.0,
             ..State::default()
         })))
     }
@@ -80,10 +89,12 @@ impl Context {
         let state = &mut *self.0.borrow_mut();
         let follows = std::mem::replace(&mut state.follow, state.follow_twice);
         state.follow_twice = false;
+        #[cfg(test)]
+        state.asked.clear();
         state.memory.begin(&raw.events);
         state.input.begin(raw, follows);
         // What a press means goes by what was there when it was made.
-        let layers = || state.memory.layers();
+        let layers = || state.memory.layer_ids();
         let rank = |layer: LayerId| {
             let at = layers().position(|l| l == layer).map_or(-1, |at| at as i64);
             (layer.order as i64) << 32 | (at + 1)
@@ -109,11 +120,23 @@ impl Context {
             }
         }
         state.frame += 1;
+        state.was_covered = std::mem::take(&mut state.covered);
+        let mut pressed = |key| state.input.consume_key(Modifiers::COMMAND, key);
+        let by = if pressed(Key::Num0) {
+            None
+        } else {
+            // + is = with Shift on most keyboards.
+            let in_ = pressed(Key::Plus) | pressed(Key::Equals);
+            Some(f32::from(u8::from(in_)) - f32::from(u8::from(pressed(Key::Minus))))
+        };
+        state.zoom = by.map_or(1.0, |by| {
+            ((state.zoom * 10.0 + by).round() / 10.0).clamp(0.2, 5.0)
+        });
         state.memory.end(&state.now);
         let mut output = std::mem::take(&mut state.output);
         output.pixels_per_point = state.input.pixels_per_point;
         // In the order of the layers; one without a place of its own is over those that have one.
-        let layers = || state.memory.layers();
+        let layers = || state.memory.layer_ids();
         (state.marks).sort_by_key(|(layer, _)| {
             let at = layers().position(|l| l == *layer);
             (layer.order, at.unwrap_or(usize::MAX))
@@ -173,8 +196,12 @@ impl Context {
     }
 
     /// Another frame is to follow at once.
+    #[track_caller]
     pub(crate) fn request_repaint(&self) {
-        self.0.borrow_mut().request_repaint();
+        let state = &mut *self.0.borrow_mut();
+        #[cfg(test)]
+        state.asked.push(std::panic::Location::caller());
+        state.request_repaint();
     }
 
     pub(crate) fn request_repaint_after(&self, after: Duration) {
@@ -183,6 +210,12 @@ impl Context {
         } else if after <= Duration::from_secs_f32(self.input(|i| i.predicted_dt)) {
             self.0.borrow_mut().follow = true;
         }
+    }
+
+    /// The files that asked for another frame in the last one.
+    #[cfg(test)]
+    pub(crate) fn repaint_causes(&self) -> Vec<&'static str> {
+        self.0.borrow().asked.iter().map(|c| c.file()).collect()
     }
 
     pub(crate) fn set_cursor_icon(&self, icon: CursorIcon) {
@@ -214,10 +247,38 @@ impl Context {
         self.memory_mut(|m| m.move_to_top(layer));
     }
 
-    pub(crate) fn paint(&self, layer: LayerId, mark: Mark) {
+    /// How much was drawn in this frame so far.
+    pub(crate) fn painted(&self) -> usize {
+        self.0.borrow().marks.len()
+    }
+
+    /// Draws under what was drawn on the layer since [`Self::painted`] gave `since`.
+    pub(crate) fn paint(&self, since: usize, layer: LayerId, mark: Mark) {
         if mark.clip.is_positive() && mark.rect.is_positive() {
-            self.0.borrow_mut().marks.push((layer, mark));
+            self.0.borrow_mut().marks.insert(since, (layer, mark));
         }
+    }
+
+    /// Ctrl with + and - makes everything larger and smaller, with 0 as usual.
+    pub(crate) fn zoom(&self) -> f32 {
+        self.0.borrow().zoom
+    }
+
+    /// The interface lies on the whole window: there is no game to press on beside it.
+    pub(crate) fn cover(&self) {
+        self.0.borrow_mut().covered = true;
+    }
+
+    /// What the pointer does now is not for what is behind the interface.
+    pub(crate) fn wants_pointer_input(&self) -> bool {
+        let at = self.input(|i| i.pointer.interact_pos().filter(|_| !i.pointer.any_down()));
+        let layer = at.and_then(|at| self.layer_id_at(at));
+        let covered = self.0.borrow().was_covered;
+        self.is_using_pointer() || layer.is_some_and(|l| covered || l.order != Order::Background)
+    }
+
+    pub(crate) fn wants_keyboard_input(&self) -> bool {
+        self.memory(|m| m.focused().is_some())
     }
 
     /// A surface of its own over others, at `rect`. A press on it brings it to the top, and if it
@@ -284,14 +345,12 @@ impl Context {
         let response = Response {
             ctx: self.clone(),
             id,
-            layer: widget.layer,
-            rect: widget.rect,
-            sense,
-            enabled,
+            layer_id: widget.layer,
             under: act.under.contains(&id),
             hovered,
             clicked: enabled && sense.click && meant && pointer.any_click(),
             by_key: enabled && sense.click && state.memory.has_focus(id) && key,
+            #[cfg(test)]
             pressed,
             dragged: enabled && act.dragged == Some(id) && !released,
             drag_started: enabled && act.drag_started == Some(id),

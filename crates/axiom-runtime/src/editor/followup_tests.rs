@@ -1,11 +1,12 @@
-//! Editor follow-ups driven by real egui input: readable diff lines (Proposals / History),
+//! Editor follow-ups driven by real input: readable diff lines (Proposals / History),
 //! the Shader source card at 1366×768, the Tags summary row, prefab override markers with
 //! Revert / Apply to Prefab (compared with ACL `prefab revert|apply`) and the scale of the Game
 //! tab's HUD.
 use super::{Action, Dock, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{vec2, Event, Modifiers, PointerButton, Pos2, Rect};
 use crate::world::WorldRuntime;
 use axiom_core::{Request, Store, World};
-use egui::{epaint::Shape, vec2, Event, Modifiers, PointerButton, Pos2, Rect};
 use serde_json::json;
 
 fn package(name: &str) -> World {
@@ -41,21 +42,21 @@ fn press(at: Pos2, button: PointerButton, pressed: bool) -> Event {
 }
 
 struct Harness {
-    ctx: egui::Context,
+    ctx: ui_shell::Context,
     editor: Editor,
     runtime: WorldRuntime,
     store: Store,
-    screen: egui::Vec2,
+    screen: ui_shell::Vec2,
     time: f64,
 }
 
 impl Harness {
-    fn new(world: World, screen: egui::Vec2) -> Self {
+    fn new(world: World, screen: ui_shell::Vec2) -> Self {
         let registry = crate::installed_registry();
         let runtime = WorldRuntime::new(world.clone(), 1, crate::installed_registry()).unwrap();
         let mut editor = Editor::new(world.clone(), 1, None);
         editor.set_component_hints(&registry.authoring);
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         Self {
             ctx,
             editor,
@@ -65,12 +66,12 @@ impl Harness {
             time: 0.0,
         }
     }
-    fn frame_out(&mut self, events: Vec<Event>) -> (Vec<Action>, egui::FullOutput) {
+    fn frame_out(&mut self, events: Vec<Event>) -> (Vec<Action>, ui_shell::Output) {
         self.time += 1.0 / 60.0;
         let mut actions = vec![];
         let (editor, runtime) = (&mut self.editor, &self.runtime);
         let out = self.ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.screen)),
                 time: Some(self.time),
                 events,
@@ -374,21 +375,13 @@ fn the_scale_of_the_game_tabs_hud_has_bounds() {
     );
 }
 
-/// Texts (visible part) and recorded widgets in the Inspector that end past the right edge of
+/// Recorded widgets in the Inspector that end past the right edge of
 /// its content (the "…" panel button's right; cards end there too), as (what, right, edge).
-fn inspector_overflow(h: &Harness, out: &egui::FullOutput) -> Vec<(String, f32, f32)> {
+fn inspector_overflow(h: &Harness) -> Vec<(String, f32, f32)> {
     let more = h.rect("panel:more:inspector");
     let edge = more.right() + 0.5;
     // Below the tab strip, above the status bar (the Inspector is the rightmost dock).
     let rows = more.bottom()..h.screen.y - 30.0;
-    let texts = out.shapes.iter().filter_map(|c| match &c.shape {
-        Shape::Text(t) => {
-            let r = Rect::from_min_size(t.pos, t.galley.size()).intersect(c.clip_rect);
-            (rows.contains(&t.pos.y) && r.is_positive() && r.right() > edge)
-                .then(|| (t.galley.text().to_owned(), r.right(), edge))
-        }
-        _ => None,
-    });
     let widgets = h.editor.rects.iter().filter_map(|(key, r)| {
         let inspector = ["form:", "component:", "behavior:", "override:"]
             .iter()
@@ -396,7 +389,7 @@ fn inspector_overflow(h: &Harness, out: &egui::FullOutput) -> Vec<(String, f32, 
         (inspector && rows.contains(&r.top()) && r.right() > edge)
             .then(|| (key.clone(), r.right(), edge))
     });
-    texts.chain(widgets).collect()
+    widgets.collect()
 }
 
 #[test]
@@ -408,9 +401,9 @@ fn material_tint_and_form_colour_rows_fit_the_inspector_at_1366x768() {
     h.frame(vec![]);
     h.editor.open_material("plinth");
     h.frame(vec![]);
-    let out = h.frame_out(vec![]).1;
+    h.frame(vec![]);
     assert!(h.editor.rects.contains_key("form:/tint/3"));
-    assert_eq!(inspector_overflow(&h, &out), vec![]);
+    assert_eq!(inspector_overflow(&h), vec![]);
     // Component forms: colour rows inside array items, vectors, numbers.
     let mut h = Harness::new(package("axiom-town"), vec2(1366.0, 768.0));
     h.editor.run_command("window.inspector").unwrap();
@@ -432,7 +425,7 @@ fn material_tint_and_form_colour_rows_fit_the_inspector_at_1366x768() {
             for _ in 0..30 {
                 h.frame(vec![]);
             }
-            let out = h.frame_out(vec![]).1;
+            h.frame(vec![]);
             let shown = h
                 .editor
                 .rects
@@ -446,7 +439,7 @@ fn material_tint_and_form_colour_rows_fit_the_inspector_at_1366x768() {
                     "{id}: a colour row inside the parts array is checked"
                 );
             }
-            assert_eq!(inspector_overflow(&h, &out), vec![], "{id} {component}");
+            assert_eq!(inspector_overflow(&h), vec![], "{id} {component}");
         }
     }
 }

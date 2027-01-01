@@ -1,11 +1,12 @@
-//! M8 debug tools driven by real egui input and the command registry: the Console, the Event
+//! M8 debug tools driven by real input and the command registry: the Console, the Event
 //! trace and the Profiler run the same commands as `editor_view {command}`, keep fixed-size
 //! buffers and do no work while nothing happens.
 use super::debug::{Level, CONSOLE_CAPACITY, TRACE_CAPACITY};
 use super::{Action, Dock, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{vec2, Event, Modifiers, PointerButton, Pos2, Rect};
 use crate::world::{ActionMap, WorldRuntime};
 use axiom_core::{ContentPackage, World};
-use egui::{vec2, Event, Modifiers, PointerButton, Pos2, Rect};
 
 fn lab() -> World {
     serde_json::from_str(include_str!("../../../../content/editor-lab/world.json")).unwrap()
@@ -21,7 +22,7 @@ fn town() -> World {
 }
 
 struct Harness {
-    ctx: egui::Context,
+    ctx: ui_shell::Context,
     editor: Editor,
     runtime: WorldRuntime,
 }
@@ -32,7 +33,7 @@ impl Harness {
         let mut editor = Editor::new(world, 1, None);
         editor.set_component_hints(&crate::installed_registry().authoring);
         Self {
-            ctx: egui::Context::default(),
+            ctx: ui_shell::Context::default(),
             editor,
             runtime,
         }
@@ -41,7 +42,7 @@ impl Harness {
         let mut actions = vec![];
         let (editor, runtime) = (&mut self.editor, &self.runtime);
         let _ = self.ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1366.0, 768.0))),
                 events,
                 ..Default::default()

@@ -4,11 +4,12 @@ use super::icons::Icon;
 use super::panel::{show_panel, Host, Panel, Spec};
 use super::rows::{block, color, cut, edge, picture};
 use super::{theme, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{pos2, vec2, Id, LayerId, Order, Pos2, Rect, Ui, Vec2};
 use axiom_ui::{
     indexmap::IndexMap, DisplayCmd, PointerButton, TextAlign, TypedValue, WidgetEventCtx,
     WidgetPaintCtx, WidgetPaintProvider,
 };
-use egui::{pos2, vec2, Id, LayerId, Order, Pos2, Rect, Ui, Vec2};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const TITLE: f32 = 34.0;
@@ -182,7 +183,7 @@ fn corner(at: At, moved: Option<Pos2>, size: Vec2, screen: Rect, scale: f32) -> 
 /// Shows a window with `content` in it. False: its X was clicked.
 pub(super) fn show_window<H: Host>(
     host: &mut H,
-    ctx: &egui::Context,
+    ctx: &ui_shell::Context,
     window: Window,
     content: impl FnOnce(&mut H, &mut Ui),
 ) -> bool {
@@ -217,17 +218,14 @@ pub(super) fn show_window<H: Host>(
         Rect::from_min_size(min, size)
     };
     let id = Id::new(("window", window.name));
-    let area = egui::Area::new(id).order(window.order);
-    let area = area.fixed_pos(rect.min).constrain(false).fade_in(false);
+    let layer = LayerId::new(window.order, id);
     let inside = Rect::from_min_size(
         pos2(rect.min.x + PAD, rect.max.y - PAD - window.size.y),
         window.size,
     );
     let mut press = None;
-    area.show(ctx, |ui| {
-        ui.set_min_size(rect.size());
-        let place = egui::UiBuilder::new().max_rect(rect);
-        let mut around = ui.new_child(place);
+    ctx.area(layer, rect, true, |ui| {
+        let mut around = ui.new_child(rect);
         let frame = |_: &mut H, ui: &mut Ui, panel: &mut Panel| {
             panel.clear = true;
             panel.apart.clear();
@@ -254,23 +252,22 @@ pub(super) fn show_window<H: Host>(
             frame,
         );
         if !folded {
-            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inside));
+            let mut ui = ui.new_child(inside);
             content(host, &mut ui);
         }
     });
-    host.windows()
-        .input(ctx, at, rect, LayerId::new(window.order, id), press)
+    host.windows().input(ctx, at, rect, layer, press)
 }
 
 /// Where the window `name` was in the last frame.
-pub(super) fn place(ctx: &egui::Context, name: &str) -> Option<Rect> {
+pub(super) fn place(ctx: &ui_shell::Context, name: &str) -> Option<Rect> {
     ctx.memory(|m| m.area_rect(Id::new(("window", name))))
 }
 
 impl Editor {
     pub(super) fn show_window(
         &mut self,
-        ctx: &egui::Context,
+        ctx: &ui_shell::Context,
         window: Window,
         content: impl FnOnce(&mut Self, &mut Ui),
     ) -> bool {
@@ -282,7 +279,7 @@ impl Windows {
     /// What the pointer did with the frame of a window. False: close it.
     fn input(
         &mut self,
-        ctx: &egui::Context,
+        ctx: &ui_shell::Context,
         at: usize,
         rect: Rect,
         layer: LayerId,

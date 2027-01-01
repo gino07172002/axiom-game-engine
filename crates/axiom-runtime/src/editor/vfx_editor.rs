@@ -12,8 +12,8 @@
 //! T:RGBA ..`). "Two-point" removes the list again (`.. none`).
 use super::canvas::CanvasCell;
 use super::{Action, Dock, Editor};
+use crate::ui_shell::{Color32, Mark, Ui};
 use axiom_core::ops::{self, VfxEdit, MAX_VFX_CURVE_KEYS};
-use egui::{Color32, Ui};
 use serde_json::{json, Value};
 
 #[path = "vfx_panel.rs"]
@@ -271,17 +271,14 @@ impl Editor {
             self.tuning.vfx.draft = None;
         }
         // Emitter list on the left, the selected emitter beside it.
-        egui::SidePanel::left("vfx_emitter_list")
-            .resizable(false)
-            .exact_width(210.0)
-            .frame(egui::Frame::new())
-            .show_inside(ui, |ui| self.vfx_list(ui, &model, actions));
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().inner_margin(egui::Margin {
-                left: 10,
-                ..Default::default()
-            }))
-            .show_inside(ui, |ui| self.vfx_details(ui, &model, actions));
+        let (mut list, mut details) = (ui.max_rect(), ui.max_rect());
+        list.max.x = list.min.x + 210.0;
+        details.min.x = list.max.x + 10.0;
+        self.vfx_list(&mut ui.new_child(list), &model, actions);
+        let mut line = list;
+        line.min.x = line.max.x - 1.0;
+        ui.paint(Mark::plain(line, super::theme::BORDER));
+        self.vfx_details(&mut ui.new_child(details), &model, actions);
         self.tuning.vfx.cache = Some(model);
     }
 }

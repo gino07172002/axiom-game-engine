@@ -1,11 +1,11 @@
 //! Panels of the editor drawn by Axiom UI (plan M4b). A panel is one Axiom UI session that fills
 //! its dock tab; the frames of the dock are panels too (`dock_area`). It draws into a texture of
-//! its own, which egui shows as an image: so egui's floating windows and pop-ups stay above or
+//! its own, which the shell (`ui_shell`) shows: so windows stay above or
 //! below it as they are ordered, and a panel that did not change is not drawn again. All panels
 //! share one renderer and the fonts.
 //!
-//! While the windows are egui's, a panel gets its input through egui ([`Panel::begin`]): egui knows
-//! what is on top and which widget has the keyboard.
+//! A panel gets its input through the shell ([`Panel::begin`]), which knows what is on top and who
+//! has the keyboard.
 //!
 //! A frame of a panel, in [`Editor::show_panel`]: [`Panel::begin`] (input), the commands the
 //! input gave ([`Panel::take`]), [`Panel::end`] (values, layout).
@@ -13,12 +13,13 @@ use super::bars::{BarRun, Values};
 use super::icons::{self, Icon};
 use super::rows::{self, Rows, RowsWidget};
 use super::{theme, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{Event, ImeEvent, Key, Mark, Pos2, Quads, TextureId, Ui};
 use anyhow::{Context, Result};
 use axiom_ui::{
     wgpu, ActionRef, App, AxiomWgpuRenderer, Color, FontSystem, KeyModifiers, PointerButton,
     ResourceHandle, TypedValue, UiKeyEvent, UiSession, WidgetPaintProvider,
 };
-use egui::{Color32, Event, ImeEvent, Key, Pos2, TextureId, Ui};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -35,7 +36,7 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const SLACK: f32 = 400.0;
 
 /// The room of the name that goes with the pointer.
-const GHOST: egui::Vec2 = egui::vec2(260.0, 22.0);
+const GHOST: ui_shell::Vec2 = ui_shell::vec2(260.0, 22.0);
 
 /// What a panel is made of.
 pub(crate) struct Spec {
@@ -203,16 +204,16 @@ pub(crate) struct Panel {
     rows: Arc<Mutex<Rows>>,
     scratch: String,
     scale: f32,
-    /// Its place in the window, in egui points on whole pixels.
-    place: egui::Rect,
+    /// Its place in the window, in points on whole pixels.
+    place: ui_shell::Rect,
     /// [`SLACK`] of a bar, 0 of a panel that fills its tab.
     slack: f32,
     /// Something else is there, over this one: what happens in it is not for this one.
-    pub(super) apart: Vec<egui::Rect>,
+    pub(super) apart: Vec<ui_shell::Rect>,
     /// Its ground is whatever it lies on.
     pub(super) clear: bool,
     /// What of it can be seen of its place.
-    seen: egui::Rect,
+    seen: ui_shell::Rect,
     /// What its controls act on: now, in the last picture, and in the one the held button went
     /// down on ([`Panel::about`]).
     subject: u64,
@@ -238,17 +239,17 @@ pub(crate) struct Panel {
     composing: bool,
     modifiers: KeyModifiers,
     revision: i64,
-    /// The egui pass it was last shown in, and the layer.
+    /// The frame it was last shown in, and the layer.
     pass: u64,
-    layer: egui::LayerId,
-    /// Its name in egui's focus.
-    id: egui::Id,
+    layer: ui_shell::LayerId,
+    /// Its name for the focus.
+    id: ui_shell::Id,
     /// Drawn this frame.
     shown: bool,
     /// The texture is behind the session.
     stale: bool,
     texture: Option<wgpu::Texture>,
-    /// The texture's name in egui.
+    /// The texture's name in [`Quads`].
     image: Option<TextureId>,
 }
 
@@ -278,7 +279,7 @@ impl Panels {
     fn open(
         &mut self,
         name: &'static str,
-        ctx: &egui::Context,
+        ctx: &ui_shell::Context,
         spec: impl FnOnce(f32) -> Spec,
     ) -> Result<Panel> {
         let scale = ctx.pixels_per_point();
@@ -298,7 +299,7 @@ impl Panels {
 
     /// The events of this frame that are for a text field of a panel: until a press elsewhere if
     /// it has the keyboard, and from a press on one to the next elsewhere.
-    pub(super) fn typed_after_a_press(&self, ctx: &egui::Context) -> Vec<Range<usize>> {
+    pub(super) fn typed_after_a_press(&self, ctx: &ui_shell::Context) -> Vec<Range<usize>> {
         let now = ctx.cumulative_pass_nr();
         let shown = self.list.iter().map(|(_, panel)| panel);
         let shown = shown.filter(|panel| panel.pass + 1 >= now);
@@ -367,32 +368,32 @@ impl Panels {
     }
 
     /// Whether the panel `name` was shown in the last frame of `ctx`.
-    pub(crate) fn shows(&self, name: &str, ctx: &egui::Context) -> bool {
+    pub(crate) fn shows(&self, name: &str, ctx: &ui_shell::Context) -> bool {
         let mut panels = self.list.iter().filter(|(n, _)| *n == name);
         panels.any(|(_, panel)| panel.pass + 1 >= ctx.cumulative_pass_nr())
     }
 
     /// Whether the panel `name` was shown in this pass of `ctx`.
-    pub(super) fn shown_now(&self, name: &str, ctx: &egui::Context) -> bool {
+    pub(super) fn shown_now(&self, name: &str, ctx: &ui_shell::Context) -> bool {
         let mut panels = self.list.iter().filter(|(n, _)| *n == name);
         panels.any(|(_, panel)| panel.pass == ctx.cumulative_pass_nr())
     }
 
-    /// Draws the panels that changed into their textures, before egui (`egui`) shows them. One
+    /// Draws the panels that changed into their textures, before `quads` shows them. One
     /// that fails keeps its last picture, and the host gets the reason. Returns the draw calls.
     pub(crate) fn render(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        egui: &mut egui_wgpu::Renderer,
+        quads: &mut Quads,
     ) -> u32 {
-        self.try_render(device, queue, egui).unwrap_or_else(|e| {
+        self.try_render(device, queue, quads).unwrap_or_else(|e| {
             self.failure = Some(e);
             0
         })
     }
 
-    /// Another device has other textures, and another egui renderer their names.
+    /// Another device has other textures, and another [`Quads`] their names.
     pub(super) fn forget_gpu(&mut self) {
         // Without one, what was added waits for it.
         if self.gpu.take().is_none() {
@@ -410,7 +411,7 @@ impl Panels {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        egui: &mut egui_wgpu::Renderer,
+        quads: &mut Quads,
     ) -> Result<u32> {
         if self.gpu.as_ref().is_some_and(|gpu| &gpu.device != device) {
             self.forget_gpu();
@@ -427,14 +428,13 @@ impl Panels {
                 // A hidden panel holds no texture: its image is one pixel until it shows again.
                 if let (Some(_), Some(id)) = (panel.texture.take(), panel.image) {
                     let blank = texture(device, [1, 1]).create_view(&Default::default());
-                    let nearest = wgpu::FilterMode::Nearest;
-                    egui.update_egui_texture_from_wgpu_texture(device, &blank, nearest, id);
+                    quads.set(device, id, &blank);
                 }
                 continue;
             }
             let fonts = self.fonts.as_ref().context("panels have fonts")?;
             let gpu = self.gpu.as_mut().context("made above")?;
-            match panel.render(gpu, queue, fonts, egui) {
+            match panel.render(gpu, queue, fonts, quads) {
                 Ok(calls) => draws += calls,
                 Err(error) => result = Err(error),
             }
@@ -509,7 +509,7 @@ impl Editor {
     }
 
     /// Shows the panel `name` across `ui`, as high as its control `bar`: the controls above or
-    /// below a part of the tab that is still egui's.
+    /// below another part of the tab.
     pub(super) fn show_bar(
         &mut self,
         ui: &mut Ui,
@@ -518,8 +518,8 @@ impl Editor {
         frame: impl FnOnce(&mut Self, &mut Ui, &mut Panel) -> Result<()>,
     ) {
         let before = self.panels.bar_height(name);
-        let size = egui::vec2(ui.available_width(), before);
-        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let size = ui_shell::vec2(ui.available_width(), before);
+        let (rect, _) = ui.allocate_exact_size(size, ui_shell::Sense::hover());
         self.show_bar_at(ui, [rect, ui.clip_rect()], name, spec, frame);
     }
 
@@ -527,13 +527,13 @@ impl Editor {
     pub(super) fn show_bar_at(
         &mut self,
         ui: &mut Ui,
-        [place, clip]: [egui::Rect; 2],
+        [place, clip]: [ui_shell::Rect; 2],
         name: &'static str,
         spec: impl FnOnce(f32) -> Spec,
         frame: impl FnOnce(&mut Self, &mut Ui, &mut Panel) -> Result<()>,
     ) {
         let before = self.panels.bar_height(name);
-        let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(place));
+        let mut inside = ui.new_child(place);
         inside.set_clip_rect(clip);
         self.show_panel(&mut inside, name, spec, |editor, ui, panel| {
             panel.slack = SLACK;
@@ -633,9 +633,9 @@ impl Panel {
             rows,
             scratch: String::new(),
             scale,
-            place: egui::Rect::NOTHING,
+            place: ui_shell::Rect::NOTHING,
             slack: 0.0,
-            seen: egui::Rect::NOTHING,
+            seen: ui_shell::Rect::NOTHING,
             apart: vec![],
             clear: false,
             subject: 0,
@@ -653,8 +653,8 @@ impl Panel {
             modifiers: KeyModifiers::default(),
             revision: 0,
             pass: 0,
-            layer: egui::LayerId::background(),
-            id: egui::Id::NULL,
+            layer: ui_shell::LayerId::background(),
+            id: ui_shell::Id::NULL,
             shown: false,
             stale: true,
             texture: None,
@@ -675,17 +675,18 @@ impl Panel {
         self.rows.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The place of a control in the window (egui points), also in something scrolled.
-    pub(crate) fn rect(&self, id: &str) -> Option<egui::Rect> {
+    /// The place of a control in the window (points), also in something scrolled.
+    pub(crate) fn rect(&self, id: &str) -> Option<ui_shell::Rect> {
         let r = self.session.screen_rect(id)?;
-        let at = self.place.min + egui::vec2(r.x, r.y);
-        (r.w > 0.0 && r.h > 0.0).then(|| egui::Rect::from_min_size(at, egui::vec2(r.w, r.h)))
+        let at = self.place.min + ui_shell::vec2(r.x, r.y);
+        (r.w > 0.0 && r.h > 0.0)
+            .then(|| ui_shell::Rect::from_min_size(at, ui_shell::vec2(r.w, r.h)))
     }
 
     /// Where the text `label` is drawn in the window, each time: the items of a `for` have no
     /// ID of their own.
     #[cfg(test)]
-    pub(super) fn text_places(&mut self, label: &str) -> Result<Vec<egui::Rect>> {
+    pub(super) fn text_places(&mut self, label: &str) -> Result<Vec<ui_shell::Rect>> {
         use axiom_ui::DisplayCmd as C;
         fn walk(commands: &[C], label: &str, out: &mut Vec<Pos2>) {
             for command in commands {
@@ -694,7 +695,7 @@ impl Panel {
                     | C::Clip { children, .. }
                     | C::Layer { children, .. } => walk(children, label, out),
                     C::DrawGlyphRun { text, x, y, .. } if text == label => {
-                        out.push(egui::pos2(*x, *y));
+                        out.push(ui_shell::pos2(*x, *y));
                     }
                     _ => {}
                 }
@@ -706,16 +707,16 @@ impl Panel {
         let list = self.session.resolve_display_list_ref(w, h, 0.0)?;
         walk(&list.commands, label, &mut places);
         let to = self.place.min.to_vec2();
-        let rect = |at: Pos2| egui::Rect::from_center_size(at + to, egui::Vec2::splat(4.0));
+        let rect = |at: Pos2| ui_shell::Rect::from_center_size(at + to, ui_shell::Vec2::splat(4.0));
         Ok(places.into_iter().map(rect).collect())
     }
 
     /// The place of row `row` of the widget `id` in the window, if it is on screen.
     #[cfg(test)]
-    pub(crate) fn row_rect(&self, id: &str, row: usize) -> Option<egui::Rect> {
+    pub(crate) fn row_rect(&self, id: &str, row: usize) -> Option<ui_shell::Rect> {
         let r = self.rows().place(self.session.layout_rect(id)?, row)?;
-        let at = self.place.min + egui::vec2(r.x, r.y);
-        Some(egui::Rect::from_min_size(at, egui::vec2(r.w, r.h)).intersect(self.rect(id)?))
+        let at = self.place.min + ui_shell::vec2(r.x, r.y);
+        Some(ui_shell::Rect::from_min_size(at, ui_shell::vec2(r.w, r.h)).intersect(self.rect(id)?))
     }
 
     /// The place in the window of a part of the widget `id`, from the widget's own.
@@ -724,10 +725,10 @@ impl Panel {
         &self,
         id: &str,
         part: impl FnOnce(axiom_ui::Rect) -> Option<axiom_ui::Rect>,
-    ) -> Option<egui::Rect> {
+    ) -> Option<ui_shell::Rect> {
         let r = part(self.session.layout_rect(id)?)?;
-        let at = self.place.min + egui::vec2(r.x, r.y);
-        let part = egui::Rect::from_min_size(at, egui::vec2(r.w, r.h));
+        let at = self.place.min + ui_shell::vec2(r.x, r.y);
+        let part = ui_shell::Rect::from_min_size(at, ui_shell::vec2(r.w, r.h));
         Some(part.intersect(self.rect(id)?)).filter(|part| part.is_positive())
     }
 
@@ -737,9 +738,11 @@ impl Panel {
     }
 
     /// The size the last layout gave the control `id`.
-    pub(crate) fn size(&self, id: &str) -> egui::Vec2 {
-        let size = |r: axiom_ui::Rect| egui::vec2(r.w.max(0.0), r.h.max(0.0));
-        self.session.layout_rect(id).map_or(egui::Vec2::ZERO, size)
+    pub(crate) fn size(&self, id: &str) -> ui_shell::Vec2 {
+        let size = |r: axiom_ui::Rect| ui_shell::vec2(r.w.max(0.0), r.h.max(0.0));
+        self.session
+            .layout_rect(id)
+            .map_or(ui_shell::Vec2::ZERO, size)
     }
 
     /// The host changed what a widget draws without changing a property of it.
@@ -780,20 +783,20 @@ impl Panel {
 
     /// Puts the panel at `room`. Without [`Panel::begin`] it is only looked at: the pointer is
     /// for what is behind it.
-    pub(crate) fn look_at(&mut self, ui: &Ui, room: egui::Rect) {
+    pub(crate) fn look_at(&mut self, ui: &Ui, room: ui_shell::Rect) {
         let scale = self.scale;
         // On whole pixels: the image is shown one to one.
         let min = room.min.to_vec2() * scale;
         let max = room.max.to_vec2() * scale;
         let (min, max) = (min.ceil() / scale, max.floor() / scale);
-        self.place = egui::Rect::from_min_max(min.to_pos2(), max.max(min).to_pos2());
+        self.place = ui_shell::Rect::from_min_max(min.to_pos2(), max.max(min).to_pos2());
         self.seen = self.place.intersect(ui.clip_rect());
     }
 
     /// Takes the rest of `ui` for the panel and gives the session its input.
     pub(crate) fn begin(&mut self, ui: &mut Ui) -> Result<()> {
         let room = ui.available_rect_before_wrap();
-        let response = ui.allocate_rect(room, egui::Sense::click_and_drag());
+        let response = ui.allocate_rect(room, ui_shell::Sense::click_and_drag());
         self.look_at(ui, room);
         let pass = ui.ctx().cumulative_pass_nr();
         if std::mem::replace(&mut self.pass, pass) + 1 < pass {
@@ -811,7 +814,7 @@ impl Panel {
     }
 
     /// Whether what happens at `at` is for the panel: it is there, and nothing over it.
-    pub(super) fn owns(&self, ctx: &egui::Context, at: Pos2) -> bool {
+    pub(super) fn owns(&self, ctx: &ui_shell::Context, at: Pos2) -> bool {
         !self.is_apart(at) && self.clear(ctx, at)
     }
 
@@ -821,9 +824,9 @@ impl Panel {
     }
 
     /// Nothing but [`Self::apart`] is over the panel at `at`.
-    fn clear(&self, ctx: &egui::Context, at: Pos2) -> bool {
+    fn clear(&self, ctx: &ui_shell::Context, at: Pos2) -> bool {
         let top = ctx.layer_id_at(at);
-        let background = self.layer.order == egui::Order::Background;
+        let background = self.layer.order == ui_shell::Order::Background;
         !self.blank && self.seen.contains(at) && top.map_or(background, |top| top == self.layer)
     }
 
@@ -853,10 +856,10 @@ impl Panel {
 
     /// Gives the keyboard to the control `id`, which was laid out.
     /// It starts anew: what was typed into it for another subject cannot be brought back in it.
-    pub(crate) fn focus(&mut self, ctx: &egui::Context, id: &str) {
+    pub(crate) fn focus(&mut self, ctx: &ui_shell::Context, id: &str) {
         self.start_anew(id);
         let pass = ctx.cumulative_pass_nr();
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new(TYPING), pass));
+        ctx.keep(ui_shell::Id::new(TYPING), pass);
         ctx.memory_mut(|m| m.request_focus(self.id));
         self.keys = true;
         self.session.set_focus(1, Some(id), false);
@@ -923,14 +926,14 @@ impl Panel {
         }
     }
 
-    fn input(&mut self, ui: &Ui, response: &egui::Response) -> Result<()> {
+    fn input(&mut self, ui: &Ui, response: &ui_shell::Response) -> Result<()> {
         let ctx = ui.ctx();
         let at = ctx.input(|i| i.pointer.latest_pos());
         let apart = at.is_some_and(|at| self.is_apart(at));
         let over = response.contains_pointer() && !self.blank && !apart;
         let had = self.keys;
         if !response.has_focus() {
-            // Escape: egui took the keyboard before the panel hears of the key. A number that
+            // Escape: the shell took the keyboard before the panel hears of the key. A number that
             // was typed is not written then, as it is by going elsewhere.
             let id = self.session.focused_id(1).filter(|_| self.keys);
             let id = id.filter(|_| ctx.input(|i| i.key_pressed(Key::Escape)));
@@ -941,7 +944,7 @@ impl Panel {
         } else {
             self.keys = true;
             // Tab and the arrows move in the panel; Escape leaves it.
-            let filter = egui::EventFilter {
+            let filter = ui_shell::EventFilter {
                 tab: true,
                 horizontal_arrows: true,
                 vertical_arrows: true,
@@ -1031,14 +1034,15 @@ impl Panel {
         }
         if self.keys && self.session.is_text_input_focused(1) {
             let pass = ctx.cumulative_pass_nr();
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new(TYPING), pass));
+            ctx.keep(ui_shell::Id::new(TYPING), pass);
             // Lets the system's input method work, and puts its window at the caret.
             let field = self.session.focused_id(1).map(str::to_owned);
             let caret = self.session.ime_cursor_area(1);
             if let (Some(rect), Some(caret)) = (field.and_then(|id| self.rect(&id)), caret) {
                 let min = self.global([caret.x, caret.y]);
-                let cursor_rect = egui::Rect::from_min_size(min, egui::vec2(caret.w, caret.h));
-                ctx.output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect, cursor_rect }));
+                let cursor_rect =
+                    ui_shell::Rect::from_min_size(min, ui_shell::vec2(caret.w, caret.h));
+                ctx.set_ime(ui_shell::Ime { rect, cursor_rect });
             }
         }
         Ok(())
@@ -1046,8 +1050,8 @@ impl Panel {
 
     fn event(
         &mut self,
-        ctx: &egui::Context,
-        response: &egui::Response,
+        ctx: &ui_shell::Context,
+        response: &ui_shell::Response,
         over: bool,
         event: &Event,
     ) -> Result<()> {
@@ -1065,7 +1069,7 @@ impl Panel {
                     return Ok(());
                 };
                 if *pressed {
-                    // Where the pointer still is, egui has the last word.
+                    // Where the pointer still is, the shell has the last word.
                     let still = ctx.input(|i| i.pointer.latest_pos()) == Some(*pos);
                     if !self.owns(ctx, *pos) || (still && !over) {
                         // What is typed after it is not for the panel.
@@ -1106,9 +1110,8 @@ impl Panel {
             Event::PointerGone | Event::WindowFocused(false) => self.release(),
             Event::MouseWheel { unit, delta, .. } if over => {
                 let step = match unit {
-                    egui::MouseWheelUnit::Point => 1.0,
-                    egui::MouseWheelUnit::Line => ctx.options(|o| o.line_scroll_speed),
-                    egui::MouseWheelUnit::Page => self.place.height(),
+                    ui_shell::MouseWheelUnit::Point => 1.0,
+                    ui_shell::MouseWheelUnit::Line => ui_shell::LINE,
                 };
                 if let Some(at) = ctx.input(|i| i.pointer.hover_pos()) {
                     let ([x, y], d) = (self.local(at), *delta * step);
@@ -1149,7 +1152,7 @@ impl Panel {
 
     /// Where a place in the panel is in the window.
     pub(crate) fn global(&self, at: [f32; 2]) -> Pos2 {
-        self.place.min + egui::Vec2::from(at)
+        self.place.min + ui_shell::Vec2::from(at)
     }
 
     fn local(&self, at: Pos2) -> [f32; 2] {
@@ -1176,7 +1179,7 @@ impl Panel {
         Ok(())
     }
 
-    fn copy(&mut self, ctx: &egui::Context, key: &str) -> Result<()> {
+    fn copy(&mut self, ctx: &ui_shell::Context, key: &str) -> Result<()> {
         // The session has a clipboard of its own: what the key puts there goes to the system's.
         let _ = self.session.clipboard.set_text(String::new());
         self.command_key(key)?;
@@ -1227,15 +1230,15 @@ impl Panel {
         if let Some(image) = self.image {
             let [_, all] = self.pixels(f32::INFINITY);
             let part = self.pixels(0.0)[1] as f32 / all as f32;
-            let uv = |from: f32, to: f32| egui::Rect::from_x_y_ranges(0.0..=1.0, from..=to);
-            (ui.painter()).image(image, self.place, uv(0.0, part), Color32::WHITE);
+            let uv = |from: f32, to: f32| ui_shell::Rect::from_x_y_ranges(0.0..=1.0, from..=to);
+            ui.paint(Mark::image(image, self.place, uv(0.0, part)));
             if part < 1.0 {
                 // A tooltip hangs out of the bar.
-                let size = egui::vec2(self.place.width(), self.slack);
-                let below = egui::Rect::from_min_size(self.place.left_bottom(), size);
-                let layer = egui::LayerId::new(egui::Order::Tooltip, ui.id().with("tip"));
-                let painter = ui.ctx().layer_painter(layer);
-                painter.image(image, below, uv(part, 1.0), Color32::WHITE);
+                let size = ui_shell::vec2(self.place.width(), self.slack);
+                let below = ui_shell::Rect::from_min_size(self.place.left_bottom(), size);
+                let layer = ui_shell::LayerId::new(ui_shell::Order::Tooltip, ui.id().with("tip"));
+                let (ctx, tip) = (ui.ctx(), Mark::image(image, below, uv(part, 1.0)));
+                ctx.paint(ctx.painted(), layer, tip);
             }
         } else {
             // The first frame makes the image.
@@ -1286,7 +1289,7 @@ impl Panel {
         gpu: &mut Gpu,
         queue: &wgpu::Queue,
         fonts: &FontSystem,
-        egui: &mut egui_wgpu::Renderer,
+        quads: &mut Quads,
     ) -> Result<u32> {
         let logical = self.room();
         let limit = gpu.device.limits().max_texture_dimension_2d;
@@ -1305,7 +1308,7 @@ impl Panel {
         let mut encoder = (gpu.device).create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("editor panel"),
         });
-        // A bar is part of what egui draws around it.
+        // A bar is part of what is drawn around it.
         let ground = if self.slack > 0.0 || self.clear {
             Color::rgba(0, 0, 0, 0)
         } else {
@@ -1328,15 +1331,9 @@ impl Panel {
             .map_err(|e| anyhow::anyhow!("{e}"))
             .context("draw an editor panel")?;
         queue.submit([encoder.finish()]);
-        let nearest = wgpu::FilterMode::Nearest;
         match self.image {
-            None => {
-                let id = egui.register_native_texture(&gpu.device, &view, nearest);
-                self.image = Some(id);
-            }
-            Some(id) if fresh => {
-                egui.update_egui_texture_from_wgpu_texture(&gpu.device, &view, nearest, id);
-            }
+            None => self.image = Some(quads.add(&gpu.device, &view)),
+            Some(id) if fresh => quads.set(&gpu.device, id, &view),
             Some(_) => {}
         }
         self.texture = Some(target);
@@ -1347,27 +1344,32 @@ impl Panel {
 
 impl Editor {
     /// Something was taken along out of a panel: `name` beside the pointer.
-    pub(super) fn drag_ghost(&mut self, ctx: &egui::Context, name: &str) {
-        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    pub(super) fn drag_ghost(&mut self, ctx: &ui_shell::Context, name: &str) {
+        ctx.set_cursor_icon(ui_shell::CursorIcon::Grabbing);
         let Some(at) = ctx.pointer_latest_pos() else {
             return;
         };
-        let place = egui::Rect::from_min_size(at + egui::vec2(14.0, -11.0), GHOST);
-        let area = egui::Area::new(egui::Id::new("panel_drag_ghost")).order(egui::Order::Tooltip);
-        let area = area.fixed_pos(place.min).constrain(false).fade_in(false);
-        area.interactable(false).show(ctx, |ui| {
-            ui.set_min_size(GHOST);
+        let place = ui_shell::Rect::from_min_size(at + ui_shell::vec2(14.0, -11.0), GHOST);
+        let id = ui_shell::Id::new("panel_drag_ghost");
+        let layer = ui_shell::LayerId::new(ui_shell::Order::Tooltip, id);
+        ctx.area(layer, place, false, |ui| {
             let cell = self.drag_name.clone();
             let sketch = cell.sketch(ctx, place);
-            let middle = place.left_center() + egui::vec2(2.0, 0.0);
-            sketch.text(middle, egui::Align2::LEFT_CENTER, name, 13.0, theme::ACCENT);
+            let middle = place.left_center() + ui_shell::vec2(2.0, 0.0);
+            sketch.text(
+                middle,
+                ui_shell::Align2::LEFT_CENTER,
+                name,
+                13.0,
+                theme::ACCENT,
+            );
             self.show_sketch(ui, "drag_ghost", &cell, sketch);
         });
     }
 }
 
 /// Where buttons went down in this frame.
-fn presses(ctx: &egui::Context) -> Vec<Pos2> {
+fn presses(ctx: &ui_shell::Context) -> Vec<Pos2> {
     let press = |e: &Event| match e {
         Event::PointerButton {
             pos, pressed: true, ..
@@ -1378,31 +1380,25 @@ fn presses(ctx: &egui::Context) -> Vec<Pos2> {
 }
 
 /// Which of the three buttons a panel knows it is.
-fn slot(button: egui::PointerButton) -> Option<(usize, PointerButton)> {
+fn slot(button: ui_shell::PointerButton) -> Option<(usize, PointerButton)> {
     match button {
-        egui::PointerButton::Primary => Some((0, PointerButton::Left)),
-        egui::PointerButton::Secondary => Some((1, PointerButton::Right)),
-        egui::PointerButton::Middle => Some((2, PointerButton::Middle)),
+        ui_shell::PointerButton::Primary => Some((0, PointerButton::Left)),
+        ui_shell::PointerButton::Secondary => Some((1, PointerButton::Right)),
+        ui_shell::PointerButton::Middle => Some((2, PointerButton::Middle)),
         _ => None,
     }
 }
 
-/// The last pass a panel's text field had the keyboard in, in egui's memory.
+/// The last frame a panel's text field had the keyboard in, as the shell keeps it.
 const TYPING: &str = "axiom_ui_typing";
 
-/// Whether the keyboard goes to a text field, of egui or of a panel: then keys and the clipboard
-/// are not the editor's.
-pub(super) fn typing(ctx: &egui::Context) -> bool {
-    let last = ctx.data(|d| d.get_temp::<u64>(egui::Id::new(TYPING)));
-    typing_in_egui(ctx) || last.is_some_and(|pass| pass + 1 >= ctx.cumulative_pass_nr())
+/// Whether the keyboard goes to a text field: then keys and the clipboard are not the editor's.
+pub(super) fn typing(ctx: &ui_shell::Context) -> bool {
+    let last = ctx.kept::<u64>(ui_shell::Id::new(TYPING));
+    last.is_some_and(|pass| pass + 1 >= ctx.cumulative_pass_nr())
 }
 
-pub(super) fn typing_in_egui(ctx: &egui::Context) -> bool {
-    let field = ctx.memory(|m| m.focused());
-    field.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
-}
-
-fn modifiers(m: egui::Modifiers) -> KeyModifiers {
+fn modifiers(m: ui_shell::Modifiers) -> KeyModifiers {
     KeyModifiers {
         shift: m.shift,
         ctrl: m.ctrl || m.command,
@@ -1412,19 +1408,19 @@ fn modifiers(m: egui::Modifiers) -> KeyModifiers {
 }
 
 /// Axiom UI's name of a key.
-fn key_name(key: egui::Key) -> String {
+fn key_name(key: ui_shell::Key) -> String {
     match key {
-        egui::Key::ArrowLeft => "ArrowLeft".into(),
-        egui::Key::ArrowRight => "ArrowRight".into(),
-        egui::Key::ArrowUp => "ArrowUp".into(),
-        egui::Key::ArrowDown => "ArrowDown".into(),
+        ui_shell::Key::ArrowLeft => "ArrowLeft".into(),
+        ui_shell::Key::ArrowRight => "ArrowRight".into(),
+        ui_shell::Key::ArrowUp => "ArrowUp".into(),
+        ui_shell::Key::ArrowDown => "ArrowDown".into(),
         key if key.name().len() == 1 => key.name().to_ascii_lowercase(),
         key => key.name().to_owned(),
     }
 }
 
-fn cursor(name: &str) -> egui::CursorIcon {
-    use egui::CursorIcon as C;
+fn cursor(name: &str) -> ui_shell::CursorIcon {
+    use crate::ui_shell::CursorIcon as C;
     match name {
         "pointer" => C::PointingHand,
         "text" => C::Text,
@@ -1447,7 +1443,7 @@ impl Panels {
         let panel = self.list.iter().find(|(n, _)| *n == name);
         &panel.unwrap_or_else(|| panic!("no panel {name}")).1
     }
-    pub(super) fn rect(&self, name: &str, id: &str) -> Option<egui::Rect> {
+    pub(super) fn rect(&self, name: &str, id: &str) -> Option<ui_shell::Rect> {
         self.get(name).rect(id)
     }
     /// The flag `name` of the document.
@@ -1456,7 +1452,7 @@ impl Panels {
         panel.expect("no panel").1.session().state_bool(flag)
     }
     /// Where the panel shows the text `label`.
-    pub(super) fn places(&mut self, name: &str, label: &str) -> Vec<egui::Rect> {
+    pub(super) fn places(&mut self, name: &str, label: &str) -> Vec<ui_shell::Rect> {
         let panel = self.list.iter_mut().find(|(n, _)| *n == name);
         panel.expect("no panel").1.text_places(label).unwrap()
     }
@@ -1465,11 +1461,11 @@ impl Panels {
         let mut panels = self.list.iter_mut().filter(|(n, _)| *n == name);
         panels.any(|(_, panel)| !panel.text_places(label).unwrap().is_empty())
     }
-    pub(super) fn text_place(&mut self, name: &str, label: &str) -> egui::Rect {
+    pub(super) fn text_place(&mut self, name: &str, label: &str) -> ui_shell::Rect {
         let panel = self.list.iter_mut().find(|(n, _)| *n == name);
         panel.unwrap().1.text_places(label).unwrap()[0]
     }
-    pub(super) fn rect_of(&self, name: &str, id: &str) -> egui::Rect {
+    pub(super) fn rect_of(&self, name: &str, id: &str) -> ui_shell::Rect {
         self.get(name).rect(id).unwrap()
     }
     /// Clicks on rows that nobody asked for yet.
@@ -1568,26 +1564,26 @@ pub(crate) mod testing {
         name: &str,
         size: [u32; 2],
         pointer: Option<Pos2>,
-        mut draw: impl FnMut(&mut Editor, &egui::Context),
+        mut draw: impl FnMut(&mut Editor, &ui_shell::Context),
     ) -> Option<Vec<u8>> {
         let (device, queue, target) = crate::content_hud::test_target(size)?;
-        let mut egui = egui_wgpu::Renderer::new(&device, target.format(), None, 1, false);
+        let mut quads = Quads::new(&device, &queue, target.format());
         editor.panels.forget_gpu();
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         let mut draws = 0;
         for frame in 0..8 {
             let moved = pointer.filter(|_| frame == 2);
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
+            let input = ui_shell::RawInput {
+                screen_rect: Some(ui_shell::Rect::from_min_size(
                     Pos2::ZERO,
-                    egui::vec2(size[0] as f32, size[1] as f32),
+                    ui_shell::vec2(size[0] as f32, size[1] as f32),
                 )),
                 time: Some(f64::from(frame)),
                 events: moved.map(Event::PointerMoved).into_iter().collect(),
                 ..Default::default()
             };
             let out = ctx.run(input, |ctx| draw(editor, ctx));
-            draws = editor.panels.render(&device, &queue, &mut egui);
+            draws = editor.panels.render(&device, &queue, &mut quads);
             if let Some(error) = editor.panels.take_failure() {
                 panic!("{name}: {error:#}");
             }
@@ -1597,7 +1593,7 @@ pub(crate) mod testing {
                 editor.panels.broken,
                 editor.status
             );
-            draw_egui((&device, &queue), &mut egui, &ctx, out, &target);
+            draw_shell((&device, &queue), &mut quads, &out, &target);
         }
         assert_eq!(draws, 0, "{name}: nothing new, drawn again");
         let pixels = read(&device, &queue, &target);
@@ -1620,26 +1616,18 @@ pub(crate) mod testing {
         png.write_header().unwrap().write_image_data(&rgba).unwrap();
     }
 
-    /// Draws a frame of egui on a cleared target, as the renderer does.
-    pub(crate) fn draw_egui(
+    /// Draws a frame of the shell on a cleared target, as the renderer does.
+    pub(crate) fn draw_shell(
         (device, queue): (&wgpu::Device, &wgpu::Queue),
-        egui: &mut egui_wgpu::Renderer,
-        ctx: &egui::Context,
-        out: egui::FullOutput,
+        quads: &mut Quads,
+        out: &ui_shell::Output,
         target: &wgpu::Texture,
     ) {
-        for (id, delta) in &out.textures_delta.set {
-            egui.update_texture(device, queue, *id, delta);
-        }
-        let screen = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [target.width(), target.height()],
-            pixels_per_point: out.pixels_per_point,
-        };
-        let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
+        let (size, scale) = ([target.width(), target.height()], out.pixels_per_point);
+        quads.prepare(device, queue, &out.marks, scale, size);
         let mut encoder = device.create_command_encoder(&Default::default());
-        egui.update_buffers(device, queue, &mut encoder, &jobs, &screen);
         let view = target.create_view(&Default::default());
-        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &view,
@@ -1653,7 +1641,8 @@ pub(crate) mod testing {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        egui.render(&mut pass.forget_lifetime(), &jobs, &screen);
+        quads.draw(&mut pass);
+        drop(pass);
         queue.submit([encoder.finish()]);
     }
 
@@ -1671,13 +1660,14 @@ pub(crate) mod testing {
             widgets: vec![],
         };
         let mut panel = Panel::new(fonts.clone(), 1.0, spec).unwrap();
-        let area = egui::vec2(size[0] as f32, size[1] as f32);
-        panel.place = egui::Rect::from_min_size(Pos2::ZERO, area);
+        let area = ui_shell::vec2(size[0] as f32, size[1] as f32);
+        panel.place = ui_shell::Rect::from_min_size(Pos2::ZERO, area);
         let mut gpu = crate::content_hud::test_target(size).map(|(device, queue, _)| {
-            let egui = egui_wgpu::Renderer::new(&device, FORMAT, None, 1, false);
-            (Gpu::new(&device, &queue).unwrap(), queue, egui)
+            let quads = Quads::new(&device, &queue, FORMAT);
+            (Gpu::new(&device, &queue).unwrap(), queue, quads)
         });
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
+        let layer = ui_shell::LayerId::background();
         for count in [40, 4000] {
             for (name, step, draw) in [
                 ("idle", 0.0, true),
@@ -1687,7 +1677,7 @@ pub(crate) mod testing {
                 let mut times = vec![];
                 for frame in 0..200 {
                     let _ = ctx.run(Default::default(), |ctx| {
-                        egui::Area::new("a".into()).show(ctx, |ui| {
+                        ctx.area(layer, panel.place, true, |ui| {
                             let start = std::time::Instant::now();
                             let y = if frame % 200 < 100 { -step } else { step };
                             if step > 0.0 {
@@ -1717,8 +1707,8 @@ pub(crate) mod testing {
                                 }
                             };
                             panel.end(ui, Some("rows"), write).unwrap();
-                            if let (true, Some((gpu, queue, egui))) = (draw, &mut gpu) {
-                                panel.render(gpu, queue, &fonts, egui).unwrap();
+                            if let (true, Some((gpu, queue, quads))) = (draw, &mut gpu) {
+                                panel.render(gpu, queue, &fonts, quads).unwrap();
                             }
                             times.push(start.elapsed().as_secs_f64() * 1000.0);
                         });
@@ -1733,7 +1723,7 @@ pub(crate) mod testing {
         }
     }
 
-    /// Lines that move each frame, as over the Scene: egui's painter and a canvas in a panel.
+    /// Lines that move each frame, as over the Scene: a canvas in a panel.
     /// `cargo test -p axiom-runtime --lib measure_lines -- --ignored --nocapture`
     #[test]
     #[ignore = "prints timings"]
@@ -1743,76 +1733,62 @@ pub(crate) mod testing {
         let Some((device, queue, target)) = crate::content_hud::test_target(size) else {
             return;
         };
-        let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1408.0, 896.0));
+        let area = ui_shell::Rect::from_min_size(Pos2::ZERO, ui_shell::vec2(1408.0, 896.0));
         let ends = |k: usize, frame: usize| {
             let a = Pos2::new((k * 37 % 1400) as f32, (k * 91 % 890) as f32);
-            let by = egui::vec2(((k + frame) % 23) as f32, 9.0);
+            let by = ui_shell::vec2(((k + frame) % 23) as f32, 9.0);
             [a, a + by]
         };
-        let ink = Color32::from_rgb(255, 110, 110);
+        let ink = ui_shell::Color32::from_rgb(255, 110, 110);
         for count in [100, 1000, 5000] {
-            for ours in [false, true] {
-                let mut egui = egui_wgpu::Renderer::new(&device, target.format(), None, 1, false);
-                let ctx = egui::Context::default();
-                let fonts = Arc::new(FontSystem::with_system_defaults());
-                let cell = CanvasCell::default();
-                let spec = Spec {
-                    document: "use Studio\n\nWindow #root \"\":\n  Board #canvas fill\n".into(),
-                    widgets: vec![("Board", cell.widget())],
+            let mut quads = Quads::new(&device, &queue, target.format());
+            let ctx = ui_shell::Context::default();
+            let fonts = Arc::new(FontSystem::with_system_defaults());
+            let cell = CanvasCell::default();
+            let spec = Spec {
+                document: "use Studio\n\nWindow #root \"\":\n  Board #canvas fill\n".into(),
+                widgets: vec![("Board", cell.widget())],
+            };
+            let mut panel = Panel::new(fonts.clone(), 1.0, spec).unwrap();
+            panel.place = area;
+            panel.clear = true;
+            let mut gpu = Gpu::new(&device, &queue).unwrap();
+            let mut times = vec![];
+            for frame in 0..120 {
+                let input = ui_shell::RawInput {
+                    screen_rect: Some(area),
+                    ..Default::default()
                 };
-                let mut panel = Panel::new(fonts.clone(), 1.0, spec).unwrap();
-                panel.place = area;
-                panel.clear = true;
-                let mut gpu = Gpu::new(&device, &queue).unwrap();
-                let mut times = vec![];
-                for frame in 0..120 {
-                    let input = egui::RawInput {
-                        screen_rect: Some(area),
-                        ..Default::default()
-                    };
-                    let start = std::time::Instant::now();
-                    let out = ctx.run(input, |ctx| {
-                        egui::Area::new("a".into()).show(ctx, |ui| {
-                            if !ours {
-                                let painter = ui.painter().with_clip_rect(area);
+                let start = std::time::Instant::now();
+                let out = ctx.run(input, |ctx| {
+                    ctx.area(ui_shell::LayerId::background(), area, true, |ui| {
+                        let write = |panel: &mut Panel| {
+                            let mut key = Key::default();
+                            key.add(frame);
+                            let changed = cell.get().paint(key, |p| {
                                 for k in 0..count {
-                                    let stroke = egui::Stroke::new(1.3_f32, ink);
-                                    painter.line_segment(ends(k, frame), stroke);
+                                    let [a, b] = ends(k, frame);
+                                    p.line(a, b, 1.3, ink);
                                 }
-                                return;
+                            });
+                            if changed {
+                                panel.redraw();
                             }
-                            let write = |panel: &mut Panel| {
-                                let mut key = Key::default();
-                                key.add(frame);
-                                let changed = cell.get().paint(key, |p| {
-                                    for k in 0..count {
-                                        let [a, b] = ends(k, frame);
-                                        p.line(a, b, 1.3, ink);
-                                    }
-                                });
-                                if changed {
-                                    panel.redraw();
-                                }
-                            };
-                            panel.end(ui, Some("canvas"), write).unwrap();
-                        });
+                        };
+                        panel.end(ui, Some("canvas"), write).unwrap();
                     });
-                    if ours {
-                        panel.render(&mut gpu, &queue, &fonts, &mut egui).unwrap();
-                    }
-                    draw_egui((&device, &queue), &mut egui, &ctx, out, &target);
-                    times.push(start.elapsed().as_secs_f64() * 1000.0);
-                    let _ = device.poll(wgpu::Maintain::Wait);
-                }
-                times.drain(..20);
-                times.sort_by(f64::total_cmp);
-                eprintln!(
-                    "{count} lines, {}: median {:.3} ms, p95 {:.3} ms",
-                    if ours { "panel" } else { "egui" },
-                    times[50],
-                    times[95]
-                );
+                });
+                panel.render(&mut gpu, &queue, &fonts, &mut quads).unwrap();
+                draw_shell((&device, &queue), &mut quads, &out, &target);
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+                let _ = device.poll(wgpu::Maintain::Wait);
             }
+            times.drain(..20);
+            times.sort_by(f64::total_cmp);
+            eprintln!(
+                "{count} lines: median {:.3} ms, p95 {:.3} ms",
+                times[50], times[95]
+            );
         }
     }
 }

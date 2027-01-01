@@ -1,8 +1,9 @@
 //! The form in a panel, through the Prefab panel: every kind of field by hand.
 use super::panel_tests::{key, Harness};
 use super::{Action, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{vec2, Event, Key, Modifiers, PointerButton, Pos2};
 use axiom_core::{Request, Store, World};
-use egui::{vec2, Event, Key, Modifiers, PointerButton, Pos2};
 use serde_json::{json, Value};
 
 const TEST: &str = "test.all";
@@ -333,7 +334,7 @@ fn a_hierarchy_row_and_an_asset_are_dropped_on_what_takes_them() {
         h.frame();
     };
     let mut h = opened();
-    let row = |h: &Harness, id: &str| egui::DragAndDrop::set_payload(&h.ctx, id.to_owned());
+    let row = |h: &Harness, id: &str| ui_shell::DragAndDrop::set_payload(&h.ctx, id.to_owned());
     row(&h, "enemy/2");
     drop(&mut h, "/target");
     assert_eq!(differs(&h), only("/target", json!("enemy/2")));
@@ -344,7 +345,7 @@ fn a_hierarchy_row_and_an_asset_are_dropped_on_what_takes_them() {
     assert_eq!(differs(&h), only("/target", json!("enemy/2")));
     let asset = |h: &Harness, kind, id: &str| {
         let id = id.to_owned();
-        egui::DragAndDrop::set_payload(&h.ctx, AssetDrag { kind, id });
+        ui_shell::DragAndDrop::set_payload(&h.ctx, AssetDrag { kind, id });
     };
     asset(&h, AssetKind::Model, "other");
     drop(&mut h, "/machine");
@@ -401,13 +402,13 @@ fn groups_open_and_an_array_has_pages() {
     h.frame();
     assert!(shown(&h, "/z_list/0") && !shown(&h, &format!("/z_list/{}", super::form::PAGE)));
     let bar = h.rects("form:page:/z_list");
-    h.click(egui::pos2(
+    h.click(ui_shell::pos2(
         bar.left() + 6.0 + 24.0 + 8.0 + 8.0,
         bar.center().y,
     ));
     assert!(!shown(&h, "/z_list/0") && shown(&h, &format!("/z_list/{}", super::form::PAGE)));
     let bar = h.rects("form:page:/z_list");
-    h.click(egui::pos2(bar.left() + 14.0, bar.center().y));
+    h.click(ui_shell::pos2(bar.left() + 14.0, bar.center().y));
     assert!(shown(&h, "/z_list/0"));
     assert_eq!(differs(&h), []);
 }

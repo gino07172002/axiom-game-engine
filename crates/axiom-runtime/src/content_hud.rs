@@ -1211,7 +1211,7 @@ impl ContentHud {
         }
     }
 
-    /// A press that egui, the game or the readout got instead: the next release is not the
+    /// A press that the shell, the game or the readout got instead: the next release is not the
     /// HUD's, nor is the keyboard any more.
     pub fn yield_press(&mut self) {
         self.blur();

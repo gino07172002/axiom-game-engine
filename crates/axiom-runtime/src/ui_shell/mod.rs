@@ -4,7 +4,7 @@
 //!
 //! The names and the rules (when a press becomes a click or a drag, which of two things near the
 //! pointer gets it, how Tab moves) are those of egui 0.31 (MIT OR Apache-2.0), which the editor
-//! was built on: `tests.rs` runs the same events through both and compares every frame.
+//! was built on. They were compared frame by frame on random screens; `tests.rs` has the results.
 
 mod color;
 mod context;
@@ -15,6 +15,7 @@ mod keys;
 mod memory;
 mod quads;
 mod ui;
+mod window;
 
 #[cfg(test)]
 mod tests;
@@ -26,12 +27,13 @@ pub(crate) use context::{Context, DragAndDrop, Ime, Output};
 pub(crate) use geom::{pos2, vec2, Align2, Pos2, Rect, Rot2, Vec2};
 pub(crate) use input::{
     CursorIcon, Event, EventFilter, ImeEvent, InputState, Modifiers, MouseWheelUnit, PointerButton,
-    PointerState, RawInput,
+    RawInput, LINE,
 };
 pub(crate) use keys::Key;
 pub(crate) use memory::Memory;
 pub(crate) use quads::{Mark, Quads, TextureId};
 pub(crate) use ui::{Response, Sense, Ui};
+pub(crate) use window::Bridge;
 
 use std::hash::{Hash, Hasher};
 

@@ -10,9 +10,10 @@ use super::panel::{Panel, Spec};
 use super::parts::{self, control, Control, FIELD};
 use super::rows::{Cell, Click, Row, Text, GAP, TOOL};
 use super::{theme, Action, Editor};
+use crate::ui_shell;
+use crate::ui_shell::Ui;
 use axiom_core::ops::{self, LocEdit, LocIssue};
 use axiom_ui::{PointerButton, TypedValue};
-use egui::Ui;
 use serde_json::{json, Value};
 
 const ROW: f32 = 24.0;
@@ -422,9 +423,9 @@ impl Editor {
                 typed.clone_into(text);
             }
         }
-        if panel.pressed(ui, egui::Key::Escape) || self.previewing {
+        if panel.pressed(ui, ui_shell::Key::Escape) || self.previewing {
             st.editing = None;
-        } else if !panel.has_focus("cell") || panel.pressed(ui, egui::Key::Enter) {
+        } else if !panel.has_focus("cell") || panel.pressed(ui, ui_shell::Key::Enter) {
             // One revision, none if it is unchanged.
             let (key, locale, text, _) = st.editing.take().expect("matched above");
             edits.push(LocEdit::Set { locale, key, text });
@@ -579,7 +580,7 @@ impl LocUi {
         m: &Model,
         c: &Columns,
         panel: &mut Panel,
-        rects: &mut std::collections::HashMap<String, egui::Rect>,
+        rects: &mut std::collections::HashMap<String, ui_shell::Rect>,
     ) {
         rects.retain(|key, _| !key.starts_with("loc:"));
         for id in [
@@ -601,8 +602,8 @@ impl LocUi {
             };
             let key = &m.keys[row as usize];
             let part = |x: f32, w: f32| {
-                let min = place.min + egui::vec2(x, 0.0);
-                egui::Rect::from_min_size(min, egui::vec2(w, place.height()))
+                let min = place.min + ui_shell::vec2(x, 0.0);
+                ui_shell::Rect::from_min_size(min, ui_shell::vec2(w, place.height()))
             };
             for (at, l) in c.locales(m) {
                 let x = c.key + (at - c.first) as f32 * c.width;

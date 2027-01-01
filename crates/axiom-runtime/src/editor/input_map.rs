@@ -11,10 +11,11 @@ use super::panel::{Panel, PanelMenu, Spec};
 use super::parts::{self, control, Control, FIELD};
 use super::rows::{Cell, Click, Row, Text, GAP, TOOL};
 use super::{theme, Action, Dock, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{Key, Ui};
 use axiom_core::ops::{self, InputEdit};
 use axiom_core::InputBindings;
 use axiom_ui::PointerButton;
-use egui::{Key, Ui};
 use serde_json::{json, Value};
 
 /// Which key of an action a capture writes.
@@ -34,7 +35,7 @@ pub(crate) struct Capture {
     /// The action does not exist yet (Add Button / Add Axis).
     pub new: bool,
     /// Modifiers held last frame (a modifier-only press arrives as a modifier change).
-    pub modifiers: egui::Modifiers,
+    pub modifiers: ui_shell::Modifiers,
     /// Pass number of the frame the tab last drew (a hidden tab does not capture).
     pub drawn: u64,
     /// Started by a command since the tab last drew: this frame's keys predate it.
@@ -298,7 +299,7 @@ impl Model {
 }
 
 impl InputUi {
-    pub fn capturing(&self, ctx: &egui::Context) -> bool {
+    pub fn capturing(&self, ctx: &ui_shell::Context) -> bool {
         self.capture
             .as_ref()
             .is_some_and(|c| c.drawn + 2 >= ctx.cumulative_pass_nr())
@@ -311,7 +312,7 @@ impl InputUi {
     }
 }
 
-/// The runtime's key name (winit `KeyCode` Debug form, see `app.rs`) of an egui key.
+/// The runtime's key name (winit `KeyCode` Debug form, see `app.rs`) of a key of the shell.
 pub(crate) fn key_name(key: Key) -> Option<String> {
     let debug = format!("{key:?}");
     Some(match key {
@@ -376,7 +377,7 @@ pub(crate) fn key_name(key: Key) -> Option<String> {
         | Key::Period
         | Key::Semicolon
         | Key::Quote => debug,
-        // F1..F35 are named alike in egui and winit.
+        // F1..F35 are named alike in the shell and winit.
         _ if debug.len() <= 3 && debug.starts_with('F') => debug,
         // Logical-only keys (Colon, Plus, Copy ..) have no physical key code.
         _ => return None,
@@ -392,10 +393,10 @@ fn short(key: &str) -> &str {
 
 /// The key captured this frame: Esc → `Err(())` (cancel), else the first physical key press or
 /// a newly held modifier.
-fn captured(ctx: &egui::Context, before: egui::Modifiers) -> Option<Result<String, ()>> {
+fn captured(ctx: &ui_shell::Context, before: ui_shell::Modifiers) -> Option<Result<String, ()>> {
     ctx.input(|i| {
         for event in &i.events {
-            if let egui::Event::Key {
+            if let ui_shell::Event::Key {
                 key,
                 physical_key,
                 pressed: true,
@@ -783,7 +784,7 @@ impl Editor {
                         let (Some(place), Some(list)) = (place, panel.rect("rows")) else {
                             continue;
                         };
-                        let at = list.min + egui::vec2(c.x(at), place.bottom() + 2.0);
+                        let at = list.min + ui_shell::vec2(c.x(at), place.bottom() + 2.0);
                         self.open_pad_menu(ui, at, action, slot);
                     }
                     None => {}
@@ -792,7 +793,7 @@ impl Editor {
         }
     }
 
-    fn open_pad_menu(&mut self, ui: &Ui, at: egui::Pos2, action: String, slot: Slot) {
+    fn open_pad_menu(&mut self, ui: &Ui, at: ui_shell::Pos2, action: String, slot: Slot) {
         let choice = |name: &str| (name.to_owned(), name.to_owned());
         let none = [("— (none)".to_owned(), String::new())];
         let choices: Vec<_> = (none.into_iter())
@@ -891,7 +892,7 @@ impl InputUi {
         &self,
         m: &Model,
         panel: &Panel,
-        rects: &mut std::collections::HashMap<String, egui::Rect>,
+        rects: &mut std::collections::HashMap<String, ui_shell::Rect>,
     ) {
         rects.retain(|key, _| !key.starts_with("input:"));
         let mut controls = vec!["create"];
@@ -912,8 +913,8 @@ impl InputUi {
                 continue;
             };
             let part = |x: f32, w: f32| {
-                let min = row.min + egui::vec2(x, 0.0);
-                egui::Rect::from_min_size(min, egui::vec2(w, row.height()))
+                let min = row.min + ui_shell::vec2(x, 0.0);
+                ui_shell::Rect::from_min_size(min, ui_shell::vec2(w, row.height()))
             };
             for at in 0..4 {
                 let Some((slot, pad)) = slot_of(*axis, at) else {

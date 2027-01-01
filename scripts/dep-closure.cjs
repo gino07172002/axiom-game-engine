@@ -4,7 +4,7 @@
 // Usage: cargo metadata --format-version 1 [--no-default-features --features ..] > m.json
 //        node scripts/dep-closure.cjs m.json [package ...] [--forbid a,b,c]
 // A forbidden name ending in `*` is a prefix (`axiom-plugin-*`).
-// Exit 1 if a listed package's closure contains a forbidden workspace package.
+// Exit 1 if a listed package's closure contains a forbidden package (of the workspace or not).
 'use strict';
 const fs = require('fs');
 const args = process.argv.slice(2);
@@ -42,7 +42,7 @@ for (const p of selected) {
   const ws = [...c].filter((id) => members.has(id)).map(nameOf).sort();
   const forbidden = (n) =>
     forbid.some((f) => (f.endsWith("*") ? n.startsWith(f.slice(0, -1)) : n === f));
-  const bad = ws.filter(forbidden);
+  const bad = [...c].map(nameOf).filter(forbidden).sort();
   console.log(`${p.name}: ${c.size} crates; workspace: [${ws.join(', ')}]${bad.length ? `  FORBIDDEN: ${bad.join(', ')}` : ''}`);
   if (bad.length) failed = true;
 }

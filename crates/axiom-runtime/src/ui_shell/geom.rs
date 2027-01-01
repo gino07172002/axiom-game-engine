@@ -36,18 +36,6 @@ macro_rules! pair {
                 $make(f(self.x), f(self.y))
             }
 
-            pub(crate) fn round(self) -> Self {
-                self.map(f32::round)
-            }
-
-            pub(crate) fn floor(self) -> Self {
-                self.map(f32::floor)
-            }
-
-            pub(crate) fn ceil(self) -> Self {
-                self.map(f32::ceil)
-            }
-
             pub(crate) fn min(self, other: Self) -> Self {
                 $make(self.x.min(other.x), self.y.min(other.y))
             }
@@ -58,10 +46,6 @@ macro_rules! pair {
 
             pub(crate) fn clamp(self, min: Self, max: Self) -> Self {
                 $make(self.x.clamp(min.x, max.x), self.y.clamp(min.y, max.y))
-            }
-
-            pub(crate) fn is_finite(self) -> bool {
-                self.x.is_finite() && self.y.is_finite()
             }
         }
 
@@ -150,6 +134,18 @@ pair!(Vec2, vec2);
 pair!(Pos2, pos2);
 
 impl Vec2 {
+    pub(crate) fn round(self) -> Self {
+        self.map(f32::round)
+    }
+
+    pub(crate) fn floor(self) -> Self {
+        self.map(f32::floor)
+    }
+
+    pub(crate) fn ceil(self) -> Self {
+        self.map(f32::ceil)
+    }
+
     pub(crate) const X: Self = vec2(1.0, 0.0);
     pub(crate) const Y: Self = vec2(0.0, 1.0);
 
@@ -229,6 +225,10 @@ impl DivAssign<f32> for Vec2 {
 }
 
 impl Pos2 {
+    pub(crate) fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
+    }
+
     pub(crate) fn to_vec2(self) -> Vec2 {
         vec2(self.x, self.y)
     }
@@ -237,10 +237,7 @@ impl Pos2 {
         (self - to).length()
     }
 
-    pub(crate) fn distance_sq(self, to: Self) -> f32 {
-        (self - to).length_sq()
-    }
-
+    #[cfg(test)]
     pub(crate) fn lerp(self, to: Self, t: f32) -> Self {
         pos2((1.0 - t) * self.x + t * to.x, (1.0 - t) * self.y + t * to.y)
     }
@@ -322,6 +319,7 @@ impl Rect {
         Self::from_min_max(pos2(*x.start(), *y.start()), pos2(*x.end(), *y.end()))
     }
 
+    #[cfg(test)]
     pub(crate) fn with_min_x(mut self, x: f32) -> Self {
         self.min.x = x;
         self
@@ -332,13 +330,9 @@ impl Rect {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_max_x(mut self, x: f32) -> Self {
         self.max.x = x;
-        self
-    }
-
-    pub(crate) fn with_max_y(mut self, y: f32) -> Self {
-        self.max.y = y;
         self
     }
 
@@ -405,6 +399,7 @@ impl Rect {
         self.max.y - self.min.y
     }
 
+    #[cfg(test)]
     pub(crate) fn area(self) -> f32 {
         self.width() * self.height()
     }
@@ -502,5 +497,4 @@ impl Align2 {
     pub(crate) const RIGHT_CENTER: Self = Self(vec2(1.0, 0.5));
     pub(crate) const LEFT_BOTTOM: Self = Self(vec2(0.0, 1.0));
     pub(crate) const CENTER_BOTTOM: Self = Self(vec2(0.5, 1.0));
-    pub(crate) const RIGHT_BOTTOM: Self = Self(vec2(1.0, 1.0));
 }

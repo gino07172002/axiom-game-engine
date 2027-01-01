@@ -7,14 +7,15 @@ use super::canvas::Key;
 use super::panel::{Panel, Spec};
 use super::parts::{self, control, Control, FIELD};
 use super::{theme, Action, Editor};
+use crate::ui_shell;
+use crate::ui_shell::Ui;
 use axiom_core::post;
 use axiom_core::{ops, World};
 use axiom_ui::TypedValue;
-use egui::Ui;
 use serde_json::Value;
 
-const MUTED: egui::Color32 = egui::Color32::from_rgb(155, 174, 194);
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(105, 222, 195);
+const MUTED: ui_shell::Color32 = ui_shell::Color32::from_rgb(155, 174, 194);
+const ACCENT: ui_shell::Color32 = ui_shell::Color32::from_rgb(105, 222, 195);
 
 /// Identity of the world a cache was built from: the revision and the editor's world version
 /// (a staged write shows a new world at the same revision).
@@ -1177,7 +1178,11 @@ impl WorldRows {
 }
 
 #[cfg(test)]
-fn mark(st: &WorldPanel, panel: &Panel, rects: &mut std::collections::HashMap<String, egui::Rect>) {
+fn mark(
+    st: &WorldPanel,
+    panel: &Panel,
+    rects: &mut std::collections::HashMap<String, ui_shell::Rect>,
+) {
     rects.retain(|key, _| !key.starts_with("world:"));
     let seen = panel.rect("scroll");
     let mut mark = |key: String, id: &str| {

@@ -78,9 +78,6 @@ pub mod tween;
 pub mod ui;
 pub mod ui_effects;
 pub mod ui_host;
-// The editor does not stand on it yet; see docs/plans/axiom-ui-migration/PLAN-M10.md.
-#[cfg(test)]
-#[allow(dead_code, unused_imports)]
 mod ui_shell;
 pub mod vfx;
 pub mod vfx_gpu;

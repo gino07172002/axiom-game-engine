@@ -1,6 +1,7 @@
 use crate::blended::Surface;
 use crate::mesh_render::Casts;
 use crate::presentation::{Instance, RenderFrame, RenderView};
+use crate::ui_shell;
 use anyhow::{Context, Result};
 use axiom_core::settings::SsaoQuality;
 use bytemuck::{Pod, Zeroable};
@@ -70,7 +71,7 @@ pub(crate) struct Globals {
 
 /// Draw commands the last `Renderer::render` recorded, counted on the CPU while recording (no
 /// GPU queries). World draws include shadow, sky, cubes, meshes, effects and post passes;
-/// `triangles` counts their primitives x instances. Interface draws are egui clipped meshes.
+/// `triangles` counts their primitives x instances. Interface draws are draw calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameStats {
     pub draw_calls: u32,
@@ -102,7 +103,7 @@ pub struct Renderer {
     world: crate::world_scale::WorldScale,
     /// Player `quality.fxaa`: false turns off the FXAA the world asks for (it never adds it).
     pub player_fxaa: bool,
-    pub egui: egui_wgpu::Renderer,
+    pub(crate) quads: crate::ui_shell::Quads,
     pub gpu: String,
     pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
@@ -322,7 +323,7 @@ struct Readback {
     ready: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
-/// What is drawn last, over egui, with the frame time in milliseconds.
+/// What is drawn last, over the panels, with the frame time in milliseconds.
 pub(crate) enum Overlay<'a> {
     /// The frame-rate readout of a Play window, with its scale factor.
     Readout(&'a mut crate::ui_host::UiHost, f32, f64),
@@ -562,7 +563,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let egui = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+        let quads = crate::ui_shell::Quads::new(&device, &queue, format);
         let meshes = crate::mesh_render::MeshRenderer::new(
             &device,
             &queue,
@@ -603,7 +604,7 @@ impl Renderer {
             present_modes,
             shadow_texels: 2048,
             player_fxaa: true,
-            egui,
+            quads,
             gpu,
             pipeline,
             shadow_pipeline,
@@ -1122,20 +1123,7 @@ impl Renderer {
         self.shaders.stats
     }
 
-    /// Draws the world views and the interface on top.
-    pub fn render(
-        &mut self,
-        snapshot: &RenderFrame,
-        ctx: &egui::Context,
-        output: egui::FullOutput,
-        screenshot: Option<&Path>,
-    ) -> Result<bool> {
-        self.render_with_overlay(
-            snapshot, ctx, output, None, None, None, None, false, None, screenshot,
-        )
-    }
-
-    /// [`Renderer::render`], then the Axiom UI layers on top of everything: the host's `bars` and the `plugins`' HUDs
+    /// Draws the world views and the panels (`output`), then the Axiom UI layers on top of everything: the host's `bars` and the `plugins`' HUDs
     /// (with their scale factor and the frame time in milliseconds), the `content` HUD (with its
     /// scale factor) and the `overlay`. `huds_below`: the HUDs are in the editor's Game tab, under
     /// its menus.
@@ -1143,8 +1131,7 @@ impl Renderer {
     pub(crate) fn render_with_overlay(
         &mut self,
         snapshot: &RenderFrame,
-        ctx: &egui::Context,
-        output: egui::FullOutput,
+        output: &ui_shell::Output,
         panels: Option<&mut crate::editor::panel::Panels>,
         mut bars: Option<(&mut crate::plugin_hud::PluginHuds, f32, f64)>,
         mut plugins: Option<(&mut crate::plugin_hud::PluginHuds, f32, f64)>,
@@ -1773,11 +1760,6 @@ impl Renderer {
         if first < shared {
             cube_runs.push((first..shared, None));
         }
-        // Preserve font/texture uploads even if this surface frame must be skipped.
-        for (id, delta) in &output.textures_delta.set {
-            self.egui
-                .update_texture(&self.device, &self.queue, *id, delta);
-        }
         let acquire = std::time::Instant::now();
         let current = self.surface.get_current_texture();
         self.last_acquire = acquire.elapsed();
@@ -1791,9 +1773,6 @@ impl Renderer {
                     self.surface.configure(&self.device, &self.config);
                 } else if !matches!(error, wgpu::SurfaceError::Timeout) {
                     return Err(error.into());
-                }
-                for id in &output.textures_delta.free {
-                    self.egui.free_texture(id);
                 }
                 self.record_post_build_frame(render_started, started_build, installed_build);
                 return Ok(false);
@@ -2548,24 +2527,18 @@ impl Renderer {
             self.timer
                 .mark(&mut encoder, crate::gpu_timing::Section::GameUi);
         }
-        let screen = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [self.config.width, self.config.height],
-            pixels_per_point: output.pixels_per_point,
-        };
         if let Some(panels) = panels {
-            stats.ui_draw_calls += panels.render(&self.device, &self.queue, &mut self.egui);
+            stats.ui_draw_calls += panels.render(&self.device, &self.queue, &mut self.quads);
         }
-        let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
-        stats.ui_draw_calls += jobs.len() as u32;
-        extra.extend(self.egui.update_buffers(
+        stats.ui_draw_calls += self.quads.prepare(
             &self.device,
             &self.queue,
-            &mut encoder,
-            &jobs,
-            &screen,
-        ));
+            &output.marks,
+            output.pixels_per_point,
+            [self.config.width, self.config.height],
+        );
         {
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("interface"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
@@ -2583,8 +2556,7 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            self.egui
-                .render(&mut pass.forget_lifetime(), &jobs, &screen);
+            self.quads.draw(&mut pass);
         }
         self.timer
             .mark(&mut encoder, crate::gpu_timing::Section::Ui);
@@ -2727,9 +2699,6 @@ impl Renderer {
                 ),
                 ready,
             });
-        }
-        for id in &output.textures_delta.free {
-            self.egui.free_texture(id);
         }
         self.record_post_build_frame(render_started, started_build, installed_build);
         Ok(true)

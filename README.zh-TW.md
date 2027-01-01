@@ -24,7 +24,7 @@
 - **Agent 只讀需要的部分。** 可以用選擇器(`enemy/*`、`where core.health/value<50`)只取需要的欄位，回傳每個物件一行的精簡文字。不必為了改一個數值而讀取整個場景。
 - **修改先驗證才保留。** Schema 驗證、CAS revision、冪等重試、無頭 scenario 斷言和確定性狀態雜湊，讓 agent 不看畫面也能確認修改有效。
 - **編輯與執行分離。** 編輯層(`axiom-core`)是存在 SQLite 的交易式資料。執行層(`axiom-runtime`)以 120 Hz 固定步進執行編譯後的世界，由原生 Rust 系統驅動。遊戲執行中會在安全點熱載入新的 revision。
-- **不使用 Bevy。** Axiom 在 `wgpu`、`winit`、`glam`、`egui`、`rapier3d` 上實作自己的精簡 ECS 式世界。
+- **不使用 Bevy。** Axiom 在 `wgpu`、`winit`、`glam`、`rapier3d` 上實作自己的精簡 ECS 式世界;介面用 [Axiom UI](https://github.com/gino07172002/Axiom_UI)。
 
 > **狀態:** 實驗性原型(v0.4),目前只在 Windows 11(x86_64、GNU 工具鏈、Vulkan)實測過。API 與檔案格式仍可能變動。
 

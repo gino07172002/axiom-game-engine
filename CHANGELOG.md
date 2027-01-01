@@ -13,7 +13,6 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 
 - 行為:Play、發行版玩家程式與編輯器先開啟視窗,並在背景建立世界。載入畫面顯示世界標題與進度。套件內容與資料庫目前版本相同時,不新增修訂版。
 - **新增**:模組 `axiom_runtime::ui_host`(`UiHost`):以 Axiom UI(`D:\Axiom_UI`,git 依賴固定在 `89a4aff`)繪製、疊在每一幀最上層的介面,並集中決定哪些滑鼠輸入給它。開發用的 Play 視窗(非編輯器、非發行版玩家程式、非 headless 擷取)左上角多了一個 FPS 讀數,點一下切換是否顯示幀時間。
-- `Renderer::render` 的簽名不變。
 - **新增**:模組 `axiom_runtime::plugin_hud` 與 `RuntimeSystem::hud`(預設 `None`)。系統實作 `Hud`,以 AUL 文件加上每幀寫入的值描述 HUD,由宿主用 Axiom UI 繪製;外掛不需要依賴任何 UI 套件。編輯器的 Game 分頁也用它顯示。範例:`crates/plugins/action/src/hud.rs`。
 - **新增**:`Hud::paint` 與模組 `axiom_runtime::marks`(`Painter`、`TextStyle`):系統每幀直接畫會移動的標記(名牌、血條、準星),畫在所有 HUD 文件之下,不接收輸入。只畫標記的 HUD 不用寫 `document` 與 `update`(都有預設)。範例:`crates/axiom-runtime/src/nameplate.rs`。
 - **新增**(`Hud`,都有預設):`menu`(HUD 自己負責開始、暫停、結束,宿主不畫開發列)、`areas`/`area`(指定的元件把滑鼠直接交給 HUD:拖曳、點擊、雙擊、滾輪)、`frame`(每幀一次的動作)。`HudView::console`;`HudValues::{slider, fresh, reveal}`;`Painter::pointer`。範例:`crates/plugins/showcase/src/hud.rs`、`crates/plugins/rts/src/hud.rs`。
@@ -33,6 +32,7 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 行為:HUD、系統的 HUD 或宿主的列畫不出來時(例如 widget ID 以 `axiom.session.` 開頭),以前換成 egui 畫,現在那一部分不顯示,遊戲繼續;原因寫到主控台、Problems、stderr 與 `observe` 的 `interface_error`,換世界時再試一次。命令列截圖(`--screenshot`、鏡頭腳本)缺了這一部分就失敗。
 - 行為:視窗的 surface 沒有 8-bit RGBA 或 BGRA 格式時,開窗直接報錯(以前會少掉介面)。
 - 修正:`verify` 的缺字檢查(`missing_glyph`)改查 HUD 真正使用的字型:內容自己的與系統的。以前查的是 egui 內建字型加微軟正黑體,結果可能和畫面不同。
+- **破壞性**:引擎不再依賴 egui。移除 `Renderer::render` 與公開欄位 `Renderer::egui`;編輯器的外觀與操作不變。剪貼簿改為直接用 `arboard`。
 - **破壞性**:移除 `bound_ui::draw_canvas` 與 `nameplate` 的 `Look`、`look`、`measure`、`paint`(只有編輯器用過)。要在畫面上畫名牌,加 `ui.nameplate` 元件即可。
 - **新增**:ACL `ui widget WIDGET JSON` 與 `ops::put_ui_widget`,整個取代一個 widget(可以拿掉欄位)。
 - 行為:沒有改過的欄位不會寫進內容;改回「不寫也一樣」的值時,那個欄位會從內容拿掉(狀態、轉移、圖層、參數、widget、特效)。

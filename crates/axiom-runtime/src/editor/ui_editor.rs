@@ -9,12 +9,13 @@ use super::ui_canvas::{self, HudCanvas};
 use super::{Action, Dock, Editor};
 use crate::gameplay::Gameplay;
 use crate::ui_effects::{contribution, EffectVisuals, Visual};
+use crate::ui_shell;
+use crate::ui_shell::{Align2, Color32, Pos2, Rect, Stroke, Ui, Vec2};
 use axiom_core::gameplay::{
     BoundWidget, CompiledGameplay, Region, RuntimeCommand, Scalar, TextStyle, UiDocument, UiEffect,
     UiEffectKind, Widget,
 };
 use axiom_core::ops;
-use egui::{Align2, Color32, Pos2, Rect, Stroke, Ui, Vec2};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -78,7 +79,7 @@ pub(crate) struct UiEditorState {
     pan: Vec2,
     panning: bool,
     view_size: Vec2,
-    /// egui time the effect preview of the selected widget started.
+    /// The time the effect preview of the selected widget started.
     playing: Option<f64>,
     /// Kind offered by Add effect.
     new_kind: Option<UiEffectKind>,
@@ -658,12 +659,12 @@ impl Editor {
                 i.pointer.hover_pos(),
                 i.raw_scroll_delta.y,
                 i.zoom_delta(),
-                i.pointer.button_pressed(egui::PointerButton::Middle),
+                i.pointer.button_pressed(ui_shell::PointerButton::Middle),
                 i.pointer.middle_down(),
                 i.pointer.delta(),
             )
         });
-        // Wheel (or pinch / Ctrl+wheel; egui reports Ctrl+wheel as both, use one) zooms around
+        // Wheel (or pinch / Ctrl+wheel; the shell reports Ctrl+wheel as both, use one) zooms around
         // the pointer and uses the scroll up; not while a widget press or a pan is held.
         let held = st.press.is_some() || st.panning;
         if let Some(p) = hover.filter(|p| !held && on_view(*p)) {
@@ -1093,7 +1094,7 @@ impl Editor {
         }
         self.show_sketch(ui, "ui_canvas_marks", &hud.over, overlay);
         st.hud = Some(hud);
-        let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel));
+        let mut panel_ui = ui.new_child(panel);
         self.ui_side(&mut panel_ui, st, (doc, g), actions);
         ui.advance_cursor_after_rect(area);
     }

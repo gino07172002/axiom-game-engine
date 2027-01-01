@@ -4,6 +4,7 @@
 //! `shader` verb); the `*.edit` registry commands take that verb's arguments and compile
 //! through `acl::tuning_command_edits`, so a person, a shortcut and an agent write the same.
 use super::{Action, Dock, Editor};
+use crate::ui_shell;
 use serde_json::{json, Value};
 
 /// Registry commands handled here (the `*.edit` ones write; the others are view state).
@@ -108,7 +109,7 @@ impl Editor {
 
     /// While a key is being captured for the Input Map, the editor's shortcuts stand down
     /// (the key goes to the binding instead).
-    pub(crate) fn keys_captured(&self, ctx: &egui::Context) -> bool {
+    pub(crate) fn keys_captured(&self, ctx: &ui_shell::Context) -> bool {
         !self.previewing && self.tuning.input.capturing(ctx)
     }
 

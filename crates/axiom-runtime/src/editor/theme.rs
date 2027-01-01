@@ -1,8 +1,5 @@
-//! Editor look: one palette, the egui style built from it, and the shared chrome helpers
-//! (panel headers, cards, icon buttons, chips). Panels take their colours from here instead of
-//! defining their own.
-use egui::{Color32, CornerRadius, Margin, Stroke, Vec2};
-use std::sync::Arc;
+//! Editor look: one palette. Panels take their colours from here instead of defining their own.
+use crate::ui_shell::Color32;
 
 /// Window background behind the panels (menu row, gaps between docked panels).
 pub(crate) const BACKDROP: Color32 = Color32::from_rgb(13, 15, 21);
@@ -33,76 +30,3 @@ pub(crate) const SUCCESS: Color32 = Color32::from_rgb(88, 214, 141);
 pub(crate) const ERROR: Color32 = Color32::from_rgb(240, 96, 96);
 /// Corner radius of cards, buttons and fields.
 pub(crate) const RADIUS: u8 = 5;
-
-/// The editor's egui style, built once per context (the game keeps its own style).
-pub(crate) fn style(base: &egui::Style) -> Arc<egui::Style> {
-    let mut style = base.clone();
-    let v = &mut style.visuals;
-    *v = egui::Visuals::dark();
-    v.override_text_color = None;
-    v.panel_fill = SURFACE;
-    v.window_fill = CARD;
-    v.window_stroke = Stroke::new(1.0_f32, BORDER);
-    v.window_corner_radius = CornerRadius::same(8);
-    v.menu_corner_radius = CornerRadius::same(6);
-    v.extreme_bg_color = FIELD;
-    v.faint_bg_color = Color32::from_rgb(24, 28, 37);
-    v.code_bg_color = FIELD;
-    v.hyperlink_color = ACCENT;
-    v.warn_fg_color = WARNING;
-    v.error_fg_color = ERROR;
-    v.selection.bg_fill = ACCENT_SOFT;
-    v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    v.text_cursor.stroke = Stroke::new(2.0_f32, ACCENT);
-    let radius = CornerRadius::same(RADIUS);
-    let w = &mut v.widgets;
-    w.noninteractive.bg_fill = SURFACE;
-    w.noninteractive.weak_bg_fill = SURFACE;
-    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    w.noninteractive.corner_radius = radius;
-    for (state, fill, stroke, text) in [
-        (&mut w.inactive, CONTROL, Stroke::NONE, TEXT),
-        (
-            &mut w.hovered,
-            CONTROL_HOVER,
-            Stroke::new(1.0_f32, BORDER),
-            Color32::WHITE,
-        ),
-        (
-            &mut w.active,
-            ACCENT_SOFT,
-            Stroke::new(1.0_f32, ACCENT),
-            Color32::WHITE,
-        ),
-        (&mut w.open, CONTROL, Stroke::new(1.0_f32, BORDER), TEXT),
-    ] {
-        state.bg_fill = fill;
-        state.weak_bg_fill = fill;
-        state.bg_stroke = stroke;
-        state.fg_stroke = Stroke::new(1.0_f32, text);
-        state.corner_radius = radius;
-        state.expansion = 0.0;
-    }
-    // An 8 pt grid: controls 24 pt tall, 8 pt between items, 6 pt vertical.
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(8.0, 4.0);
-    style.spacing.interact_size.y = 24.0;
-    // Taller rows: drop-down lists get more room before they scroll.
-    style.spacing.combo_height = 360.0;
-    style.spacing.icon_width = 16.0;
-    style.spacing.icon_width_inner = 10.0;
-    use egui::{FontFamily::Proportional, FontId, TextStyle};
-    for (text, size) in [
-        (TextStyle::Body, 13.5),
-        (TextStyle::Button, 13.5),
-        (TextStyle::Small, 11.0),
-        (TextStyle::Heading, 17.0),
-    ] {
-        style
-            .text_styles
-            .insert(text, FontId::new(size, Proportional));
-    }
-    style.spacing.menu_margin = Margin::same(6);
-    Arc::new(style)
-}

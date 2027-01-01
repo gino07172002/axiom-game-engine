@@ -13,12 +13,13 @@ use crate::editor::form_sheet::{settled, title, wait, Place, Shown};
 use crate::editor::form_view::{Names, FORM};
 use crate::editor::panel::{Panel, Spec};
 use crate::editor::{theme, Action, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{vec2, Ui};
 use crate::world::WorldRuntime;
 use anyhow::Result;
 use axiom_animation::controller::MAX_CONDITIONS;
 use axiom_core::ops::{self, GraphDoc, MAX_ANIM_LAYERS};
 use axiom_core::Edit;
-use egui::{vec2, Ui};
 use serde_json::{json, Map, Value};
 
 const KINDS: [&str; 3] = ["float", "bool", "trigger"];
@@ -550,8 +551,8 @@ impl Editor {
         };
         let (want, room) = (height(self), ui.available_size());
         let size = vec2(room.x, want.max(90.0).min(room.y * 0.5));
-        let (place, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(place));
+        let (place, _) = ui.allocate_exact_size(size, ui_shell::Sense::hover());
+        let mut inside = ui.new_child(place);
         let mut pokes = vec![];
         self.show_panel(
             &mut inside,
@@ -668,8 +669,9 @@ impl Editor {
             let form = draft.live.as_ref().unwrap_or(&draft.form);
             form.mark(panel, &place, &mut rects);
             self.rects.retain(|key, _| !key.starts_with("controller:"));
-            let named =
-                |(key, rect): (String, egui::Rect)| (key.replacen("form", "controller", 1), rect);
+            let named = |(key, rect): (String, ui_shell::Rect)| {
+                (key.replacen("form", "controller", 1), rect)
+            };
             self.rects.extend(rects.into_iter().map(named));
         }
         if let Some(menu) = menu {

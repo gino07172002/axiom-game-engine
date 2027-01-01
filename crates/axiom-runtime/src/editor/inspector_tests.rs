@@ -1,12 +1,13 @@
-//! Inspector 2.0 driven by real egui input: typed fields commit once per interaction, Esc
+//! Inspector 2.0 driven by real input: typed fields commit once per interaction, Esc
 //! cancels, arrays, mixed multi-object values, the entity picker and Hierarchy drops, the
 //! component header and the create-command options dialogs. Every write is compared with
 //! the ACL line an agent would send.
 use super::bars::drive::Driver;
 use super::{Action, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use crate::world::WorldRuntime;
 use axiom_core::{Edit, Request, Store, World};
-use egui::{pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use serde_json::{json, Value};
 
 fn lab() -> World {
@@ -28,11 +29,11 @@ fn acl(world: &World, script: &str) -> World {
 }
 
 struct Harness {
-    ctx: egui::Context,
+    ctx: ui_shell::Context,
     editor: Editor,
     runtime: WorldRuntime,
     store: Store,
-    screen: egui::Vec2,
+    screen: ui_shell::Vec2,
 }
 
 impl Harness {
@@ -46,7 +47,7 @@ impl Harness {
             .run_command_with("layout.load", Some("Tall Inspector"))
             .unwrap();
         Self {
-            ctx: egui::Context::default(),
+            ctx: ui_shell::Context::default(),
             editor,
             runtime,
             store: Store::memory_with(registry.authoring, world).unwrap(),
@@ -58,7 +59,7 @@ impl Harness {
         let screen = self.screen;
         let (editor, runtime) = (&mut self.editor, &self.runtime);
         let _ = self.ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
                 events,
                 ..Default::default()
@@ -1337,7 +1338,7 @@ fn the_wheel_over_the_timeline_scrolls_the_list_under_it() {
     let name = h.rect("form:/object/name").top();
     h.frame(vec![Event::PointerMoved(strip.center())]);
     h.frame(vec![Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
+        unit: ui_shell::MouseWheelUnit::Point,
         delta: vec2(0.0, -30.0),
         modifiers: Modifiers::NONE,
     }]);
@@ -1451,7 +1452,7 @@ fn the_list_follows_the_scene_the_filter_and_the_selection() {
     let name = h.rect("form:/object/name");
     h.frame(vec![Event::PointerMoved(name.center())]);
     h.frame(vec![Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
+        unit: ui_shell::MouseWheelUnit::Point,
         delta: vec2(0.0, -60.0),
         modifiers: Modifiers::NONE,
     }]);

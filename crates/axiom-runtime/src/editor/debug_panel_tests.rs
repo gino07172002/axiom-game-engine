@@ -1,8 +1,9 @@
-//! The Event Trace and the Profiler as Axiom UI panels (plan M9): input through egui, the rows
+//! The Event Trace and the Profiler as Axiom UI panels (plan M9): input through the shell, the rows
 //! and the pictures.
 use super::panel_tests::{colored, picture, Harness};
+use crate::ui_shell;
+use crate::ui_shell::{pos2, Event, Key, Modifiers};
 use crate::world::ActionMap;
-use egui::{pos2, Event, Key, Modifiers};
 
 /// Entries of the trace whose row is on screen.
 fn traced(h: &Harness) -> Vec<u64> {
@@ -195,10 +196,10 @@ fn the_profiler_draws_its_graph_and_tables() {
         assert_eq!(draws[3], 0, "nothing measured since: {draws:?}");
         let graph = h.editor.rects["profiler:graph"];
         // The bars are 80% of the colour over the field.
-        let over = |c: egui::Color32| {
+        let over = |c: ui_shell::Color32| {
             let f = super::theme::FIELD;
             let mix = |c: u8, f: u8| ((u32::from(c) * 8 + u32::from(f) * 2) / 10) as u8;
-            egui::Color32::from_rgb(mix(c.r(), f.r()), mix(c.g(), f.g()), mix(c.b(), f.b()))
+            ui_shell::Color32::from_rgb(mix(c.r(), f.r()), mix(c.g(), f.g()), mix(c.b(), f.b()))
         };
         let (slow, fine) = (
             colored(&h, &pixels, graph, over(ERROR)),

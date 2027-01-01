@@ -7,9 +7,9 @@
 //! `ACL: ability ID event add|move|sound|remove`. Ability windows are drawn read-only.
 use super::canvas::CanvasCell;
 use super::{Action, Dock, Editor};
+use crate::ui_shell::Ui;
 use crate::world::WorldRuntime;
 use axiom_core::ops::{self, AbilityEventEdit};
-use egui::Ui;
 use serde_json::{json, Value};
 
 #[path = "anim_panel.rs"]

@@ -2,8 +2,8 @@
 //! Scrubbing moves the playhead and previews the clip in the scene view for the current frame
 //! only (edit mode, nothing is written); key edits and options go through `axiom_core::ops`
 //! like their ACL verbs (`tween ID key ...`, `tween ID clip NAME set ...`).
+use crate::ui_shell::Color32;
 use axiom_core::ops::TweenClipOptions;
-use egui::Color32;
 
 #[path = "tween_panel.rs"]
 mod panel;

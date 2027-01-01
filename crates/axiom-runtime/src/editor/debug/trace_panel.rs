@@ -1,6 +1,7 @@
 //! The Event Trace tab: an Axiom UI panel with a virtual list, like the Console.
 use super::*;
 use crate::editor::icons;
+use crate::ui_shell;
 
 /// ID and command, text colour and background of the kind buttons, by `TraceKind`.
 const KIND_PATHS: [[&str; 3]; 5] = [
@@ -87,7 +88,7 @@ impl std::fmt::Display for Info<'_> {
     }
 }
 
-fn text(text: String, color: egui::Color32, size: f32) -> Text {
+fn text(text: String, color: ui_shell::Color32, size: f32) -> Text {
     Text {
         text,
         color,

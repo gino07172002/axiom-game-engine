@@ -3,7 +3,8 @@
 //! the same operations through the same validators.
 use super::viewport::{Bookmark, Orbit, ViewMode, FLY_MAX, FLY_MIN};
 use super::{layout, Action, Dock, Editor, Tool};
-use egui::Key;
+use crate::ui_shell;
+use crate::ui_shell::Key;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -939,7 +940,7 @@ impl Shortcut {
         s.key = key?;
         Some(s)
     }
-    fn pressed(&self, i: &egui::InputState) -> bool {
+    fn pressed(&self, i: &ui_shell::InputState) -> bool {
         i.key_pressed(self.key)
             && (i.modifiers.command || i.modifiers.ctrl) == self.ctrl
             && i.modifiers.shift == self.shift
@@ -1821,7 +1822,7 @@ impl Editor {
     }
 
     /// Keyboard dispatch for every registered shortcut (Copy/Paste arrive as events instead).
-    pub(crate) fn shortcut_commands(&self, i: &egui::InputState) -> Vec<&'static str> {
+    pub(crate) fn shortcut_commands(&self, i: &ui_shell::InputState) -> Vec<&'static str> {
         COMMANDS
             .iter()
             .filter(|c| !matches!(c.id, "edit.copy" | "edit.paste"))
@@ -1860,7 +1861,7 @@ impl Editor {
         }
     }
 
-    pub(crate) fn command_windows(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    pub(crate) fn command_windows(&mut self, ctx: &ui_shell::Context, actions: &mut Vec<Action>) {
         self.options_window(ctx, actions);
         self.build_window(ctx);
         self.palette_window(ctx, actions);
@@ -2128,9 +2129,9 @@ pub fn register_topics(r: &mut axiom_core::Registry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui_shell::{pos2, vec2, Rect};
     use crate::world::WorldRuntime;
     use axiom_core::World;
-    use egui::{pos2, vec2, Rect};
 
     fn fixture() -> (Editor, WorldRuntime) {
         let world: World =
@@ -2140,18 +2141,18 @@ mod tests {
         (Editor::new(world, 1, None), runtime)
     }
     fn key_frame(
-        ctx: &egui::Context,
+        ctx: &ui_shell::Context,
         editor: &mut Editor,
         runtime: &WorldRuntime,
         key: Key,
-        modifiers: egui::Modifiers,
+        modifiers: ui_shell::Modifiers,
     ) -> Vec<Action> {
         let mut actions = vec![];
         let _ = ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 760.0))),
                 modifiers,
-                events: vec![egui::Event::Key {
+                events: vec![ui_shell::Event::Key {
                     key,
                     physical_key: None,
                     pressed: true,
@@ -2243,8 +2244,8 @@ mod tests {
     #[test]
     fn keyboard_shortcuts_dispatch_through_the_registry_and_honor_overrides() {
         let (mut editor, runtime) = fixture();
-        let ctx = egui::Context::default();
-        let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        let ctx = ui_shell::Context::default();
+        let ctrl = ui_shell::Modifiers::CTRL | ui_shell::Modifiers::COMMAND;
         editor.select(Some("stage/crate".into()));
         let actions = key_frame(&ctx, &mut editor, &runtime, Key::D, ctrl);
         assert!(
@@ -2270,12 +2271,24 @@ mod tests {
             &mut editor,
             &runtime,
             Key::P,
-            ctrl | egui::Modifiers::SHIFT,
+            ctrl | ui_shell::Modifiers::SHIFT,
         );
         assert!(editor.palette.is_some());
-        key_frame(&ctx, &mut editor, &runtime, Key::A, egui::Modifiers::NONE);
+        key_frame(
+            &ctx,
+            &mut editor,
+            &runtime,
+            Key::A,
+            ui_shell::Modifiers::NONE,
+        );
         let tool = editor.tool;
-        key_frame(&ctx, &mut editor, &runtime, Key::R, egui::Modifiers::NONE);
+        key_frame(
+            &ctx,
+            &mut editor,
+            &runtime,
+            Key::R,
+            ui_shell::Modifiers::NONE,
+        );
         assert!(
             editor.tool == tool,
             "typing R in the palette must not switch tools"
@@ -2285,12 +2298,12 @@ mod tests {
     #[test]
     fn palette_filters_and_runs_the_selected_command() {
         let (mut editor, runtime) = fixture();
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         editor.run_command("view.palette").unwrap();
-        let run = |editor: &mut Editor, events: Vec<egui::Event>| {
+        let run = |editor: &mut Editor, events: Vec<ui_shell::Event>| {
             let mut actions = vec![];
             let _ = ctx.run(
-                egui::RawInput {
+                ui_shell::RawInput {
                     screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 760.0))),
                     events,
                     ..Default::default()
@@ -2300,16 +2313,19 @@ mod tests {
             actions
         };
         run(&mut editor, vec![]);
-        run(&mut editor, vec![egui::Event::Text("create cube".into())]);
+        run(
+            &mut editor,
+            vec![ui_shell::Event::Text("create cube".into())],
+        );
         assert_eq!(editor.palette.as_ref().unwrap().query, "create cube");
         let actions = run(
             &mut editor,
-            vec![egui::Event::Key {
+            vec![ui_shell::Event::Key {
                 key: Key::Enter,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
-                modifiers: egui::Modifiers::NONE,
+                modifiers: ui_shell::Modifiers::NONE,
             }],
         );
         assert!(
@@ -2322,21 +2338,27 @@ mod tests {
     #[test]
     fn view_modes_bookmarks_and_drop_to_ground_have_working_shortcuts() {
         let (mut editor, runtime) = fixture();
-        let ctx = egui::Context::default();
-        let alt = egui::Modifiers::ALT;
+        let ctx = ui_shell::Context::default();
+        let alt = ui_shell::Modifiers::ALT;
         key_frame(&ctx, &mut editor, &runtime, Key::Num2, alt);
         assert!(editor.orbit.mode == ViewMode::Top, "Alt+2 = Top");
         key_frame(&ctx, &mut editor, &runtime, Key::Num4, alt);
         assert!(editor.orbit.mode == ViewMode::Right, "Alt+4 = Right");
         // Ctrl+F7 saves slot 2; recall restores the exact camera after it moved.
-        let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        let ctrl = ui_shell::Modifiers::CTRL | ui_shell::Modifiers::COMMAND;
         assert!(editor.command_blocked("view.bookmark.recall.2").is_some());
         key_frame(&ctx, &mut editor, &runtime, Key::F7, ctrl);
         let saved = editor.orbit.clone();
         key_frame(&ctx, &mut editor, &runtime, Key::Num1, alt);
         editor.orbit.target += glam::Vec3::new(3.0, 0.0, -2.0);
         assert!(editor.orbit != saved);
-        key_frame(&ctx, &mut editor, &runtime, Key::F7, egui::Modifiers::NONE);
+        key_frame(
+            &ctx,
+            &mut editor,
+            &runtime,
+            Key::F7,
+            ui_shell::Modifiers::NONE,
+        );
         assert!(editor.orbit == saved, "F7 recalls bookmark 2");
         // Bookmarks persist per world in the prefs file.
         let dir = std::env::temp_dir().join(format!("axiom-bookmarks-{}", std::process::id()));
@@ -2358,7 +2380,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
         // End drops the selection to the ground (one write).
         editor.select(Some("stage/crate".into()));
-        let actions = key_frame(&ctx, &mut editor, &runtime, Key::End, egui::Modifiers::NONE);
+        let actions = key_frame(
+            &ctx,
+            &mut editor,
+            &runtime,
+            Key::End,
+            ui_shell::Modifiers::NONE,
+        );
         assert!(matches!(actions.as_slice(), [Action::Write { .. }]));
     }
 

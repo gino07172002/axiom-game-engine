@@ -7,11 +7,12 @@ use super::icons::Icon;
 use super::theme::{self, ACCENT, MUTED};
 use super::thumbs::{self, Request, Shown, Thumbnails};
 use super::{Action, Dock, Editor};
+use crate::ui_shell;
+#[cfg(test)]
+use crate::ui_shell::Rect;
+use crate::ui_shell::{vec2, Color32, Ui};
 use axiom_core::assets::{self, AssetEntry, AssetKind, Owner, Usage};
 use axiom_core::ops::{self, NewAsset};
-#[cfg(test)]
-use egui::Rect;
-use egui::{vec2, Color32, Ui};
 
 mod view;
 
@@ -21,7 +22,7 @@ const THUMB_RANGE: std::ops::RangeInclusive<f32> = 48.0..=144.0;
 const LIST_ROW: f32 = 22.0;
 
 /// Grid cell for a thumbnail edge: square plus a label line.
-fn cell_size(thumb: f32) -> egui::Vec2 {
+fn cell_size(thumb: f32) -> ui_shell::Vec2 {
     vec2(thumb + 12.0, thumb + 30.0)
 }
 
@@ -273,15 +274,15 @@ const REVEAL_KEY: &str = "axiom-asset-reveal";
 
 /// A form's asset reference asks to be shown in the Assets tab; the editor runs
 /// `asset.reveal KIND:ID` after drawing (`take_reveal`).
-pub(crate) fn request_reveal(ctx: &egui::Context, reference: String) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new(REVEAL_KEY), reference));
+pub(crate) fn request_reveal(ctx: &ui_shell::Context, reference: String) {
+    ctx.keep(ui_shell::Id::new(REVEAL_KEY), reference);
 }
 
 impl Editor {
     /// Runs a reveal a form asked for this frame (same path as the bridge command).
-    pub(super) fn take_reveal(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        let id = egui::Id::new(REVEAL_KEY);
-        let Some(reference) = ctx.data_mut(|d| d.remove_temp::<String>(id)) else {
+    pub(super) fn take_reveal(&mut self, ctx: &ui_shell::Context, actions: &mut Vec<Action>) {
+        let id = ui_shell::Id::new(REVEAL_KEY);
+        let Some(reference) = ctx.take_kept::<String>(id) else {
             return;
         };
         match self.run_command_with("asset.reveal", Some(&reference)) {

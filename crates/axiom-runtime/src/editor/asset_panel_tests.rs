@@ -3,11 +3,12 @@
 //! `asset_browser_tests`.
 use super::asset_browser::Filter;
 use super::bars::drive::Driver;
-use super::panel::testing::{draw_egui, read};
+use super::panel::testing::{draw_shell, read};
 use super::panel_tests::{colored, picture, Harness};
+use crate::ui_shell;
+use crate::ui_shell::{pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2};
 use axiom_core::assets::AssetKind;
 use axiom_core::World;
-use egui::{pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2};
 use std::time::{Duration, Instant};
 
 fn town() -> World {
@@ -37,7 +38,7 @@ fn right_click(h: &mut Harness, at: Pos2) {
 }
 
 /// Holds the left button at `from`, moves by `by` and lets go.
-fn drag(h: &mut Harness, from: Pos2, by: egui::Vec2) {
+fn drag(h: &mut Harness, from: Pos2, by: ui_shell::Vec2) {
     h.run(vec![Event::PointerMoved(from)]);
     h.press(from, true);
     for step in 1..=4 {
@@ -92,11 +93,7 @@ fn the_menus_of_the_assets_open_over_the_window() {
     assert!(d.open_panel_menu(&mut h.editor));
     d.pick_open(&mut h.editor, "Copy reference");
     let (_, out) = h.output(vec![]);
-    let copied =
-        out.platform_output.commands.iter().any(
-            |c| matches!(c, egui::OutputCommand::CopyText(text) if text == "model:axiom-short"),
-        );
-    assert!(copied);
+    assert_eq!(out.copied.as_deref(), Some("model:axiom-short"));
     let at = h.at(SHORT);
     right_click(&mut h, at);
     assert!(d.open_panel_menu(&mut h.editor));
@@ -210,7 +207,7 @@ fn a_dragged_asset_is_dropped_only_where_it_can_be() {
             from + vec2(-60.0, -80.0) * step as f32,
         )]);
     }
-    let held = egui::DragAndDrop::payload::<super::asset_browser::AssetDrag>(&h.ctx);
+    let held = ui_shell::DragAndDrop::payload::<super::asset_browser::AssetDrag>(&h.ctx);
     assert_eq!(held.unwrap().id, "axiom-short");
     assert!(h.editor.panels.says("drag_ghost", "axiom-short"));
     let actions = {
@@ -226,7 +223,7 @@ fn a_dragged_asset_is_dropped_only_where_it_can_be() {
     };
     assert!(actions.is_empty());
     h.frame();
-    assert!(!egui::DragAndDrop::has_any_payload(&h.ctx));
+    assert!(!ui_shell::DragAndDrop::has_any_payload(&h.ctx));
 }
 
 #[test]
@@ -270,7 +267,7 @@ fn a_hidden_panel_holds_nothing() {
     h.frame();
     h.run(vec![Event::PointerMoved(at + vec2(20.0, 0.0))]);
     h.run(vec![Event::PointerMoved(at + vec2(40.0, 0.0))]);
-    assert!(!egui::DragAndDrop::has_any_payload(&h.ctx));
+    assert!(!ui_shell::DragAndDrop::has_any_payload(&h.ctx));
     h.press(at, false);
     h.frame();
     assert_eq!(h.editor.assets.selected, None);
@@ -349,7 +346,7 @@ fn the_thumbnails_are_drawn() {
         if !list {
             // A model's picture is no plain card with an icon.
             let edge = tile.width() - 12.0;
-            let face = egui::Rect::from_min_size(tile.min + vec2(6.0, 4.0), vec2(edge, edge));
+            let face = ui_shell::Rect::from_min_size(tile.min + vec2(6.0, 4.0), vec2(edge, edge));
             let card = colored(&h, &pixels, face, super::theme::CARD);
             assert!((card as f32) < face.area() * 0.5, "{name}: {card}");
         }
@@ -384,8 +381,7 @@ fn a_click_on_an_asset_that_is_gone_does_nothing() {
 fn a_menu_entry_is_for_the_panel_and_the_asset_it_was_opened_on() {
     let copies = |h: &mut Harness| {
         let (_, out) = h.output(vec![]);
-        let copy = |c: &egui::OutputCommand| matches!(c, egui::OutputCommand::CopyText(_));
-        out.platform_output.commands.iter().any(copy)
+        out.copied.is_some()
     };
     for gone in [false, true] {
         let mut h = opened();
@@ -446,7 +442,7 @@ fn a_press_cancelled_off_the_list_starts_no_drag() {
             h.screen.y -= 40.0;
         }
         h.run(vec![Event::PointerMoved(at + vec2(40.0, 0.0))]);
-        assert_eq!(egui::DragAndDrop::has_any_payload(&h.ctx), !resized);
+        assert_eq!(ui_shell::DragAndDrop::has_any_payload(&h.ctx), !resized);
     }
 }
 
@@ -461,9 +457,9 @@ fn a_drag_that_begins_as_the_panel_loses_its_room_is_none() {
             h.screen.y = 74.0;
         }
         h.run(vec![Event::PointerMoved(at - vec2(60.0, 80.0))]);
-        assert_eq!(egui::DragAndDrop::has_any_payload(&h.ctx), !low);
+        assert_eq!(ui_shell::DragAndDrop::has_any_payload(&h.ctx), !low);
         h.run(vec![Event::PointerMoved(at - vec2(80.0, 90.0))]);
-        assert_eq!(egui::DragAndDrop::has_any_payload(&h.ctx), !low);
+        assert_eq!(ui_shell::DragAndDrop::has_any_payload(&h.ctx), !low);
     }
 }
 
@@ -483,10 +479,10 @@ fn a_press_that_leaves_the_panel_in_the_same_frame_drags() {
         press.clone(),
         Event::PointerMoved(scene),
     ]);
-    assert!(egui::DragAndDrop::has_any_payload(&h.ctx));
+    assert!(ui_shell::DragAndDrop::has_any_payload(&h.ctx));
     // Not when a window is over the tile.
     let mut h = Harness::with(town(), "window.assets");
-    h.window = Some(egui::Rect::from_center_size(at, vec2(200.0, 80.0)));
+    h.window = Some(ui_shell::Rect::from_center_size(at, vec2(200.0, 80.0)));
     h.frame();
     h.frame();
     h.run(vec![
@@ -494,7 +490,7 @@ fn a_press_that_leaves_the_panel_in_the_same_frame_drags() {
         press,
         Event::PointerMoved(scene),
     ]);
-    assert!(!egui::DragAndDrop::has_any_payload(&h.ctx));
+    assert!(!ui_shell::DragAndDrop::has_any_payload(&h.ctx));
 }
 
 #[test]
@@ -548,24 +544,23 @@ fn the_thumbnails_come_back_on_another_device() {
     let first = picture(&mut h, "assets-device-1").unwrap().0;
     let size = [1280, 768];
     let (device, queue, target) = crate::content_hud::other_target(size).unwrap();
-    let mut egui = egui_wgpu::Renderer::new(&device, target.format(), None, 1, false);
+    let mut quads = ui_shell::Quads::new(&device, &queue, target.format());
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut frames = 0;
     // They are read from the disk cache again, a few in a frame.
     while frames < 40 || h.editor.assets.thumbs.running().is_some() {
         assert!(Instant::now() < deadline);
         h.editor.poll_jobs();
-        let (_, mut out) = h.output(vec![]);
-        out.textures_delta = std::mem::take(&mut h.textures);
-        h.editor.panels.render(&device, &queue, &mut egui);
+        let (_, out) = h.output(vec![]);
+        h.editor.panels.render(&device, &queue, &mut quads);
         assert!(h.editor.panels.take_failure().is_none(), "frame {frames}");
-        draw_egui((&device, &queue), &mut egui, &h.ctx, out, &target);
+        draw_shell((&device, &queue), &mut quads, &out, &target);
         frames += 1;
     }
     let second = read(&device, &queue, &target);
     let tile = h.editor.rects[SHORT];
     let edge = tile.width() - 12.0;
-    let face = egui::Rect::from_min_size(tile.min + vec2(6.0, 4.0), vec2(edge, edge));
+    let face = ui_shell::Rect::from_min_size(tile.min + vec2(6.0, 4.0), vec2(edge, edge));
     for pixels in [&first, &second] {
         let card = colored(&h, pixels, face, super::theme::CARD);
         assert!((card as f32) < face.area() * 0.5, "{card}");

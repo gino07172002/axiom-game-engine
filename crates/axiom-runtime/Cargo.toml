@@ -16,11 +16,10 @@ rapier3d = { version = "0.23", features = ["simd-stable"] }
 wgpu = "24"
 naga = { version = "24", features = ["wgsl-in"] }
 winit = "0.30"
-egui = "0.31"
-# Already in the tree through egui's font stack; checks content fonts before egui sees them.
+# The clipboard of the system; text only.
+arboard = { version = "3.3", default-features = false }
+# Checks content fonts before they are drawn with.
 ttf-parser = "0.25"
-egui-wgpu = "0.31"
-egui-winit = "0.31"
 # Axiom UI, fetched by Cargo from its public repository like the crates above and pinned to one
 # commit (a path dependency on a local checkout would build its uncommitted work, GAPS.md G-3).
 # Without `desktop`: its window, clipboard and file dialogs are not used here.

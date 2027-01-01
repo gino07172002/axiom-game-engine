@@ -19,12 +19,13 @@ use super::canvas::{CanvasCell, View as Look};
 use super::form_sheet::Shown;
 use super::window::{At, Window};
 use super::{Action, Dock, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{pos2, vec2, Color32, Pos2, Sense, Ui, Vec2};
 use crate::world::WorldRuntime;
 #[cfg(test)]
 pub(crate) use anim::state_label as anim_state_label;
 use axiom_core::ops::{self, FsmEdit, GraphDoc, GraphProblem};
 use axiom_core::World;
-use egui::{pos2, vec2, Color32, Pos2, Sense, Ui, Vec2};
 use serde_json::{json, Map, Value};
 
 /// Node size on the canvas (canvas units = points at the default zoom).
@@ -1108,26 +1109,22 @@ impl Editor {
         } else {
             vec2(available.x, (available.y * 0.6).max(120.0))
         };
-        let layout = if side {
-            egui::Layout::left_to_right(egui::Align::Min)
+        let (place, _) = ui.allocate_exact_size(canvas, Sense::hover());
+        let mut inside = ui.new_child(place);
+        let asked = self.graph_canvas(&mut inside);
+        let rest = if side {
+            let min = pos2(place.max.x + 8.0, place.min.y);
+            ui_shell::Rect::from_min_max(min, ui.max_rect().max)
         } else {
-            egui::Layout::top_down(egui::Align::Min)
+            ui.available_rect_before_wrap()
         };
-        let asked = ui.with_layout(layout, |ui| {
-            let (place, _) = ui.allocate_exact_size(canvas, Sense::hover());
-            let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(place));
-            let asked = self.graph_canvas(&mut inside);
-            ui.vertical(|ui| {
-                ui.set_width(if side { SIDE } else { available.x });
-                if self.graph.doc == GraphDoc::Animator {
-                    self.controller_view(ui, actions);
-                }
-                self.element_view(ui, actions);
-            });
-            asked
-        });
+        let mut beside = ui.new_child(rest);
+        if self.graph.doc == GraphDoc::Animator {
+            self.controller_view(&mut beside, actions);
+        }
+        self.element_view(&mut beside, actions);
         // After the panel, which may have selected something itself.
-        self.graph_asked(ui, asked.inner, actions);
+        self.graph_asked(ui, asked, actions);
     }
 
     /// Brings `GraphUi::rows`, the static state machine checks, up to the world.
@@ -1223,7 +1220,7 @@ impl Editor {
     /// Play preview (this build draws the game UI instead of the editor): the open machine,
     /// read-only, with each agent's current state highlighted. Drawn when the behavior
     /// overlay is on and the Graphs tab has a machine open.
-    pub(crate) fn play_graph_overlay(&mut self, ctx: &egui::Context, runtime: &WorldRuntime) {
+    pub(crate) fn play_graph_overlay(&mut self, ctx: &ui_shell::Context, runtime: &WorldRuntime) {
         if !self.overlay || self.graph.machine.is_none() {
             return;
         }

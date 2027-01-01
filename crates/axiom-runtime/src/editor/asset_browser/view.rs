@@ -5,6 +5,7 @@ use crate::editor::bars::{hex, BarRun};
 use crate::editor::panel::{self, Images, Panel, PanelItem, PanelMenu, Spec};
 use crate::editor::rows::grid::{Face, Grid, GridWidget, Hit, Look, Tile};
 use crate::editor::rows::{Cell, Click, Row, Rows as List, RowsWidget, Text};
+use crate::ui_shell;
 use axiom_ui::{
     indexmap::IndexMap, DisplayCmd, Length, PaintFill, PointerButton, Rect as Place, Shape,
     TypedValue, WidgetEventCtx, WidgetPaintCtx, WidgetPaintProvider,
@@ -480,14 +481,14 @@ impl AssetBrowser {
                 continue;
             }
             if let Hit::Drag(_) = hit {
-                // The Scene and the reference fields take it from egui.
+                // The Scene and the reference fields take it from the shell.
                 let (kind, id) = this.clone();
-                egui::DragAndDrop::set_payload(ui.ctx(), AssetDrag { kind, id });
+                ui_shell::DragAndDrop::set_payload(ui.ctx(), AssetDrag { kind, id });
             } else if hit != Hit::Click(id, PointerButton::Left) {
                 continue;
             } else if ui.input(|i| {
                 i.pointer
-                    .button_double_clicked(egui::PointerButton::Primary)
+                    .button_double_clicked(ui_shell::PointerButton::Primary)
             }) {
                 intents.push(Intent::Open(entry.kind, entry.id.clone()));
             }
@@ -499,7 +500,7 @@ impl AssetBrowser {
     }
 
     /// Takes what was picked in the menus of the panel.
-    fn picked(&mut self, menu: &str, at: usize, ctx: &egui::Context) -> Option<Intent> {
+    fn picked(&mut self, menu: &str, at: usize, ctx: &ui_shell::Context) -> Option<Intent> {
         match menu {
             FILTER_MENU => {
                 self.filter = match at.checked_sub(1).and_then(|at| AssetKind::ALL.get(at)) {
@@ -882,7 +883,7 @@ impl Editor {
             self.asset_intent(again, actions);
             ui.ctx().request_repaint();
         }
-        if let Some(drag) = egui::DragAndDrop::payload::<AssetDrag>(ui.ctx()) {
+        if let Some(drag) = ui_shell::DragAndDrop::payload::<AssetDrag>(ui.ctx()) {
             self.drag_ghost(ui.ctx(), &drag.id);
         }
         Ok(())

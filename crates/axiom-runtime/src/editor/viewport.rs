@@ -1,9 +1,10 @@
 use super::canvas::Sketch;
 use super::panel::{PanelItem, PanelMenu};
 use super::{Action, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{pos2, vec2, Align2, Color32, PointerButton, Pos2, Rect, Stroke, Vec2};
 use crate::{presentation::RenderView, world::WorldRuntime};
 use axiom_core::{Camera, Projection, Transform};
-use egui::{pos2, vec2, Align2, Color32, PointerButton, Pos2, Rect, Stroke, Vec2};
 use glam::{EulerRot, Mat4, Quat, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
@@ -342,19 +343,19 @@ pub(super) struct PointDrag {
 }
 
 /// Movement weights (right, up, forward) from WASD/QE.
-fn fly_keys(i: &egui::InputState) -> Vec3 {
-    let axis = |pos: egui::Key, neg: egui::Key| {
+fn fly_keys(i: &ui_shell::InputState) -> Vec3 {
+    let axis = |pos: ui_shell::Key, neg: ui_shell::Key| {
         f32::from(u8::from(i.key_down(pos))) - f32::from(u8::from(i.key_down(neg)))
     };
     Vec3::new(
-        axis(egui::Key::D, egui::Key::A),
-        axis(egui::Key::E, egui::Key::Q),
-        axis(egui::Key::W, egui::Key::S),
+        axis(ui_shell::Key::D, ui_shell::Key::A),
+        axis(ui_shell::Key::E, ui_shell::Key::Q),
+        axis(ui_shell::Key::W, ui_shell::Key::S),
     )
 }
 
 /// RMB pressed inside `rect` and still held: the scene view owns WASD/QE and the wheel.
-pub(super) fn rmb_held_in(i: &egui::InputState, rect: Rect) -> bool {
+pub(super) fn rmb_held_in(i: &ui_shell::InputState, rect: Rect) -> bool {
     i.pointer.secondary_down() && i.pointer.press_origin().is_some_and(|p| rect.contains(p))
 }
 
@@ -1653,7 +1654,7 @@ fn draw_component_gizmos(
 impl Editor {
     /// Box selection result: Shift adds, Ctrl toggles (the primary selection stays), a plain
     /// drag replaces the selection (an empty box clears it).
-    pub(super) fn box_select(&mut self, ids: Vec<String>, modifiers: egui::Modifiers) {
+    pub(super) fn box_select(&mut self, ids: Vec<String>, modifiers: ui_shell::Modifiers) {
         if self.dirty() {
             self.set_error("Apply or reload the inspector draft before changing the selection.");
             return;
@@ -1701,7 +1702,7 @@ impl Editor {
 
     /// The menu of the selection in the Scene view (right click on an object): registry
     /// commands, including handing it to an agent (Copy Context for AI).
-    fn scene_menu(&mut self, ctx: &egui::Context, at: Pos2) {
+    fn scene_menu(&mut self, ctx: &ui_shell::Context, at: Pos2) {
         const ITEMS: [(&str, &str); 9] = [
             ("file.copy_context", "Copy Context for AI"),
             ("edit.copy", "Copy ID"),
@@ -1737,7 +1738,7 @@ impl Editor {
 
     pub(super) fn scene_view(
         &mut self,
-        ui: &mut egui::Ui,
+        ui: &mut ui_shell::Ui,
         runtime: &WorldRuntime,
         actions: &mut Vec<Action>,
     ) {
@@ -1753,7 +1754,7 @@ impl Editor {
             }
         };
         self.viewport = rect;
-        let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        let response = ui.allocate_rect(rect, ui_shell::Sense::click_and_drag());
         let marks = self.scene_marks.clone();
         let painter = marks.sketch(ui.ctx(), rect);
         // While queued writes save, the runtime may already run one of them (newer than the
@@ -2046,7 +2047,7 @@ impl Editor {
                 (
                     i.pointer.latest_pos(),
                     i.pointer.primary_down(),
-                    i.key_pressed(egui::Key::Escape) || !i.focused,
+                    i.key_pressed(ui_shell::Key::Escape) || !i.focused,
                     i.modifiers.command,
                 )
             });
@@ -2082,7 +2083,7 @@ impl Editor {
                 }
             }
         }
-        if self.scene_input.nav_pick && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if self.scene_input.nav_pick && ui.input(|i| i.key_pressed(ui_shell::Key::Escape)) {
             self.scene_input.nav_pick = false;
             self.notice("Nav target pick cancelled");
         }
@@ -2103,7 +2104,7 @@ impl Editor {
             }
         }
         if let Some(drag) = &self.drag {
-            let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.focused);
+            let cancel = ui.input(|i| i.key_pressed(ui_shell::Key::Escape) || !i.focused);
             if cancel {
                 self.select(self.selected.clone());
             } else if let Some(draft) = &mut self.draft {
@@ -2175,7 +2176,7 @@ impl Editor {
                 let hit = pick(runtime, &matrices, &view, pos, &skip);
                 if let Some(id) = &hit {
                     if !self.selection().contains(id) {
-                        self.click_select(hit.clone(), egui::Modifiers::NONE);
+                        self.click_select(hit.clone(), ui_shell::Modifiers::NONE);
                     }
                 }
                 if hit.is_some() {
@@ -2188,7 +2189,7 @@ impl Editor {
                 (
                     i.pointer.latest_pos(),
                     i.pointer.primary_down(),
-                    i.key_pressed(egui::Key::Escape),
+                    i.key_pressed(ui_shell::Key::Escape),
                     i.modifiers,
                 )
             });
@@ -2351,14 +2352,14 @@ mod tests {
     }
 
     fn frame(
-        ctx: &egui::Context,
+        ctx: &ui_shell::Context,
         editor: &mut Editor,
         runtime: &WorldRuntime,
-        events: Vec<egui::Event>,
+        events: Vec<ui_shell::Event>,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
         let _ = ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 760.0))),
                 events,
                 ..Default::default()
@@ -2368,12 +2369,12 @@ mod tests {
         actions
     }
 
-    fn primary(pos: Pos2, pressed: bool) -> egui::Event {
-        egui::Event::PointerButton {
+    fn primary(pos: Pos2, pressed: bool) -> ui_shell::Event {
+        ui_shell::Event::PointerButton {
             pos,
             button: PointerButton::Primary,
             pressed,
-            modifiers: egui::Modifiers::NONE,
+            modifiers: ui_shell::Modifiers::NONE,
         }
     }
 
@@ -2381,7 +2382,7 @@ mod tests {
     fn viewport_select_and_axis_drag_commit_once_against_the_original_revision() {
         let (world, mut runtime) = fixture();
         let mut editor = Editor::new(world.clone(), 1, None);
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         frame(&ctx, &mut editor, &runtime, vec![]);
         let slot = runtime.state.compiled.indices["stage/crate"];
         let model = runtime.state.matrices()[slot];
@@ -2407,7 +2408,7 @@ mod tests {
             &ctx,
             &mut editor,
             &runtime,
-            vec![egui::Event::PointerMoved(point), primary(point, true)],
+            vec![ui_shell::Event::PointerMoved(point), primary(point, true)],
         );
         frame(&ctx, &mut editor, &runtime, vec![primary(point, false)]);
         assert_eq!(editor.observation()["selected"], "stage/crate");
@@ -2425,14 +2426,14 @@ mod tests {
             &ctx,
             &mut editor,
             &runtime,
-            vec![egui::Event::PointerMoved(start), primary(start, true)]
+            vec![ui_shell::Event::PointerMoved(start), primary(start, true)]
         )
         .is_empty());
         assert!(frame(
             &ctx,
             &mut editor,
             &runtime,
-            vec![egui::Event::PointerMoved(end)]
+            vec![ui_shell::Event::PointerMoved(end)]
         )
         .is_empty());
         assert!(editor.dirty());
@@ -2478,14 +2479,14 @@ mod tests {
         assert_eq!(editor.draft.as_ref().unwrap().label, "Local edit");
         assert_eq!(editor.changes, ["changed  /entities/@stage~1crate/label"]);
         assert!(editor.dirty());
-        assert!(frame(&egui::Context::default(), &mut editor, &runtime, vec![]).is_empty());
+        assert!(frame(&ui_shell::Context::default(), &mut editor, &runtime, vec![]).is_empty());
         editor.reset_draft();
         assert_eq!(editor.draft.as_ref().unwrap().label, "Agent edit");
         assert!(!editor.dirty());
     }
 
     /// Starts a Move drag on the crate's X handle and returns the release point.
-    fn start_drag(ctx: &egui::Context, editor: &mut Editor, runtime: &WorldRuntime) -> Pos2 {
+    fn start_drag(ctx: &ui_shell::Context, editor: &mut Editor, runtime: &WorldRuntime) -> Pos2 {
         frame(ctx, editor, runtime, vec![]);
         let model = runtime.state.matrices()[runtime.state.compiled.indices["stage/crate"]];
         let projection = ProjectionView {
@@ -2499,9 +2500,14 @@ mod tests {
             ctx,
             editor,
             runtime,
-            vec![egui::Event::PointerMoved(start), primary(start, true)],
+            vec![ui_shell::Event::PointerMoved(start), primary(start, true)],
         );
-        frame(ctx, editor, runtime, vec![egui::Event::PointerMoved(end)]);
+        frame(
+            ctx,
+            editor,
+            runtime,
+            vec![ui_shell::Event::PointerMoved(end)],
+        );
         end
     }
 
@@ -2509,7 +2515,7 @@ mod tests {
     fn external_write_during_drag_cancels_the_drag_instead_of_stranding_a_stale_draft() {
         let (mut world, runtime) = fixture();
         let mut editor = Editor::new(world.clone(), 1, Some("stage/crate".into()));
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         let end = start_drag(&ctx, &mut editor, &runtime);
         assert!(editor.drag.is_some() && editor.dirty());
         world.entity_mut("stage/crate").unwrap().label = Some("Agent edit".into());
@@ -2529,15 +2535,15 @@ mod tests {
     fn modified_letter_keys_do_not_switch_tools_and_ctrl_y_redoes() {
         let (world, runtime) = fixture();
         let mut editor = Editor::new(world, 1, None);
-        let ctx = egui::Context::default();
-        // egui-winit reports modifiers both on the event and on RawInput; mirror that.
+        let ctx = ui_shell::Context::default();
+        // The window bridge reports modifiers both on the event and on RawInput; mirror that.
         let press = |editor: &mut Editor, key, modifiers| {
             let mut actions = Vec::new();
             let _ = ctx.run(
-                egui::RawInput {
+                ui_shell::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 760.0))),
                     modifiers,
-                    events: vec![egui::Event::Key {
+                    events: vec![ui_shell::Event::Key {
                         key,
                         physical_key: None,
                         pressed: true,
@@ -2550,15 +2556,15 @@ mod tests {
             );
             actions
         };
-        press(&mut editor, egui::Key::R, egui::Modifiers::CTRL);
+        press(&mut editor, ui_shell::Key::R, ui_shell::Modifiers::CTRL);
         assert!(editor.tool == Tool::Move);
-        press(&mut editor, egui::Key::R, egui::Modifiers::NONE);
+        press(&mut editor, ui_shell::Key::R, ui_shell::Modifiers::NONE);
         assert!(editor.tool == Tool::Scale);
         editor.redo.push(1);
         let actions = press(
             &mut editor,
-            egui::Key::Y,
-            egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+            ui_shell::Key::Y,
+            ui_shell::Modifiers::CTRL | ui_shell::Modifiers::COMMAND,
         );
         assert!(matches!(
             actions.as_slice(),
@@ -2650,9 +2656,9 @@ mod tests {
     fn multi_select_batch_delete_duplicate_and_clipboard() {
         let (world, runtime) = fixture();
         let mut editor = Editor::new(world, 1, Some("stage/crate".into()));
-        let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        let ctrl = ui_shell::Modifiers::CTRL | ui_shell::Modifiers::COMMAND;
         editor.click_select(Some("stage/rack".into()), ctrl);
-        editor.click_select(Some("stage/beacon".into()), egui::Modifiers::SHIFT);
+        editor.click_select(Some("stage/beacon".into()), ui_shell::Modifiers::SHIFT);
         assert_eq!(
             editor.selection(),
             ["stage/crate", "stage/beacon", "stage/rack"]
@@ -2685,27 +2691,27 @@ mod tests {
             .collect();
         assert_eq!(ids, ["stage/crate/copy", "stage/beacon/copy"]);
         assert_eq!(select.as_deref(), Some("stage/crate/copy"));
-        // Ctrl+C / Ctrl+V arrive as Copy / Paste events from egui-winit.
-        let ctx = egui::Context::default();
-        frame(&ctx, &mut editor, &runtime, vec![egui::Event::Copy]);
+        // Ctrl+C / Ctrl+V arrive as Copy / Paste events from the window bridge.
+        let ctx = ui_shell::Context::default();
+        frame(&ctx, &mut editor, &runtime, vec![ui_shell::Event::Copy]);
         assert_eq!(editor.clipboard, ["stage/crate", "stage/beacon"]);
         let pasted = frame(
             &ctx,
             &mut editor,
             &runtime,
-            vec![egui::Event::Paste("stage/rack\nnot-an-entity\n".into())],
+            vec![ui_shell::Event::Paste("stage/rack\nnot-an-entity\n".into())],
         );
         assert!(matches!(
             pasted.as_slice(),
             [Action::Write { request: Request::Apply { edits, .. }, .. }]
                 if matches!(&edits[0], Edit::Core(CoreEdit::DuplicateEntity { source, .. }) if source == "stage/rack")
         ));
-        let key = egui::Event::Key {
-            key: egui::Key::Escape,
+        let key = ui_shell::Event::Key {
+            key: ui_shell::Key::Escape,
             physical_key: None,
             pressed: true,
             repeat: false,
-            modifiers: egui::Modifiers::NONE,
+            modifiers: ui_shell::Modifiers::NONE,
         };
         frame(&ctx, &mut editor, &runtime, vec![key]);
         assert!(editor.selection().is_empty());
@@ -2924,7 +2930,7 @@ mod tests {
         editor.show_dock(Dock::Proposals);
         // Drawing writes nothing; the focused proposal only asks for its Scene-view ghosts.
         assert!(matches!(
-            frame(&egui::Context::default(), &mut editor, &runtime, vec![]).as_slice(),
+            frame(&ui_shell::Context::default(), &mut editor, &runtime, vec![]).as_slice(),
             [Action::LoadGhosts {
                 source: crate::editor::ghost::GhostSource::Proposal(1)
             }]
@@ -2985,7 +2991,7 @@ mod tests {
         editor.set_scenario_result("b.scenario.json", axiom_core::error_response(&err));
         assert!(editor.error && editor.status.contains("failed"));
         assert!(editor.dock_shows(Dock::Scenarios));
-        assert!(frame(&egui::Context::default(), &mut editor, &runtime, vec![]).is_empty());
+        assert!(frame(&ui_shell::Context::default(), &mut editor, &runtime, vec![]).is_empty());
     }
 
     fn pack(name: &str) -> World {
@@ -3082,7 +3088,7 @@ mod tests {
         for name in ["behavior-lab", "adv"] {
             let mut editor = Editor::new(pack(name), 1, None);
             editor.show_dock(Dock::Graphs);
-            assert!(frame(&egui::Context::default(), &mut editor, &runtime, vec![]).is_empty());
+            assert!(frame(&ui_shell::Context::default(), &mut editor, &runtime, vec![]).is_empty());
         }
         assert!(super::super::form::is_color(
             "color",
@@ -3148,7 +3154,7 @@ mod tests {
         editor.set_history_diff(2, diff);
         editor.problem(&conflict);
         assert_eq!(editor.problems[0]["code"], "revision_conflict");
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         for dock in [Dock::History, Dock::Problems] {
             editor.show_dock(dock);
             // Rendering must not panic and must not emit writes on its own.
@@ -3182,12 +3188,12 @@ mod tests {
         .unwrap()
     }
 
-    fn click_at(ctx: &egui::Context, editor: &mut Editor, runtime: &WorldRuntime, at: Pos2) {
+    fn click_at(ctx: &ui_shell::Context, editor: &mut Editor, runtime: &WorldRuntime, at: Pos2) {
         frame(
             ctx,
             editor,
             runtime,
-            vec![egui::Event::PointerMoved(at), primary(at, true)],
+            vec![ui_shell::Event::PointerMoved(at), primary(at, true)],
         );
         frame(ctx, editor, runtime, vec![primary(at, false)]);
     }
@@ -3195,7 +3201,7 @@ mod tests {
     #[test]
     fn hidden_objects_are_not_drawn_or_pickable_in_the_editor_view_only() {
         let (world, mut runtime) = fixture();
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         // Baseline: a click on the crate picks it.
         let mut editor = Editor::new(world.clone(), 1, None);
         frame(&ctx, &mut editor, &runtime, vec![]);
@@ -3224,35 +3230,35 @@ mod tests {
         assert!(editor.view_flagged(false).contains("stage/rack/cargo"));
     }
 
-    fn secondary(pos: Pos2, pressed: bool) -> egui::Event {
-        egui::Event::PointerButton {
+    fn secondary(pos: Pos2, pressed: bool) -> ui_shell::Event {
+        ui_shell::Event::PointerButton {
             pos,
             button: PointerButton::Secondary,
             pressed,
-            modifiers: egui::Modifiers::NONE,
+            modifiers: ui_shell::Modifiers::NONE,
         }
     }
 
-    fn key(key: egui::Key, pressed: bool) -> egui::Event {
-        egui::Event::Key {
+    fn key(key: ui_shell::Key, pressed: bool) -> ui_shell::Event {
+        ui_shell::Event::Key {
             key,
             physical_key: None,
             pressed,
             repeat: false,
-            modifiers: egui::Modifiers::NONE,
+            modifiers: ui_shell::Modifiers::NONE,
         }
     }
 
-    /// Like `frame`, with modifiers held on the raw input; returns the painted shape count.
+    /// Like `frame`, with modifiers held on the raw input.
     fn frame_with(
-        ctx: &egui::Context,
+        ctx: &ui_shell::Context,
         editor: &mut Editor,
         runtime: &WorldRuntime,
-        events: Vec<egui::Event>,
-        modifiers: egui::Modifiers,
-    ) -> usize {
+        events: Vec<ui_shell::Event>,
+        modifiers: ui_shell::Modifiers,
+    ) {
         ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 760.0))),
                 modifiers,
                 events,
@@ -3261,9 +3267,7 @@ mod tests {
             |ctx| {
                 editor.draw(ctx, runtime);
             },
-        )
-        .shapes
-        .len()
+        );
     }
 
     fn screen_of(editor: &Editor, point: Vec3) -> Pos2 {
@@ -3284,7 +3288,7 @@ mod tests {
         let (world, runtime) = fixture();
         let mut editor = Editor::new(world, 1, None);
         editor.tool = Tool::Select;
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         frame(&ctx, &mut editor, &runtime, vec![]);
         let at = editor.viewport.center();
         let (forward, _, _) = editor.orbit.basis();
@@ -3293,9 +3297,14 @@ mod tests {
             &ctx,
             &mut editor,
             &runtime,
-            vec![egui::Event::PointerMoved(at), secondary(at, true)],
+            vec![ui_shell::Event::PointerMoved(at), secondary(at, true)],
         );
-        frame(&ctx, &mut editor, &runtime, vec![key(egui::Key::W, true)]);
+        frame(
+            &ctx,
+            &mut editor,
+            &runtime,
+            vec![key(ui_shell::Key::W, true)],
+        );
         for _ in 0..11 {
             frame(&ctx, &mut editor, &runtime, vec![]);
         }
@@ -3317,11 +3326,11 @@ mod tests {
             &mut editor,
             &runtime,
             vec![
-                key(egui::Key::W, false),
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
+                key(ui_shell::Key::W, false),
+                ui_shell::Event::MouseWheel {
+                    unit: ui_shell::MouseWheelUnit::Point,
                     delta: vec2(0.0, 100.0),
-                    modifiers: egui::Modifiers::NONE,
+                    modifiers: ui_shell::Modifiers::NONE,
                 },
             ],
         );
@@ -3330,9 +3339,19 @@ mod tests {
         assert!(editor.scene_input.speed_hint_until > 0.0);
         frame(&ctx, &mut editor, &runtime, vec![secondary(at, false)]);
         // Released: W is the Move tool shortcut again.
-        frame(&ctx, &mut editor, &runtime, vec![key(egui::Key::W, true)]);
+        frame(
+            &ctx,
+            &mut editor,
+            &runtime,
+            vec![key(ui_shell::Key::W, true)],
+        );
         assert!(editor.tool == Tool::Move);
-        frame(&ctx, &mut editor, &runtime, vec![key(egui::Key::W, false)]);
+        frame(
+            &ctx,
+            &mut editor,
+            &runtime,
+            vec![key(ui_shell::Key::W, false)],
+        );
         // A plain RMB drag still orbits around the target.
         let target = editor.orbit.target;
         let yaw = editor.orbit.yaw;
@@ -3340,14 +3359,14 @@ mod tests {
             &ctx,
             &mut editor,
             &runtime,
-            vec![egui::Event::PointerMoved(at), secondary(at, true)],
+            vec![ui_shell::Event::PointerMoved(at), secondary(at, true)],
         );
         for step in 1..=4 {
             frame(
                 &ctx,
                 &mut editor,
                 &runtime,
-                vec![egui::Event::PointerMoved(
+                vec![ui_shell::Event::PointerMoved(
                     at + vec2(15.0 * step as f32, 0.0),
                 )],
             );
@@ -3365,7 +3384,7 @@ mod tests {
     fn orthographic_views_pick_and_drag_like_perspective() {
         let (world, mut runtime) = fixture();
         let mut editor = Editor::new(world, 1, None);
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         editor.run_command("view.top").unwrap();
         frame(&ctx, &mut editor, &runtime, vec![]);
         let view = editor.render_frame(&mut runtime, ctx.screen_rect()).views[0].clone();
@@ -3415,18 +3434,18 @@ mod tests {
 
     /// Left-drags a selection box from `a` to `b` with `modifiers` held.
     fn box_drag(
-        ctx: &egui::Context,
+        ctx: &ui_shell::Context,
         editor: &mut Editor,
         runtime: &WorldRuntime,
         a: Pos2,
         b: Pos2,
-        modifiers: egui::Modifiers,
+        modifiers: ui_shell::Modifiers,
     ) {
         frame_with(
             ctx,
             editor,
             runtime,
-            vec![egui::Event::PointerMoved(a), primary(a, true)],
+            vec![ui_shell::Event::PointerMoved(a), primary(a, true)],
             modifiers,
         );
         for t in [0.3, 0.7, 1.0] {
@@ -3434,7 +3453,7 @@ mod tests {
                 ctx,
                 editor,
                 runtime,
-                vec![egui::Event::PointerMoved(a + (b - a) * t)],
+                vec![ui_shell::Event::PointerMoved(a + (b - a) * t)],
                 modifiers,
             );
         }
@@ -3446,7 +3465,7 @@ mod tests {
         let (world, runtime) = fixture();
         let mut editor = Editor::new(world, 1, None);
         editor.tool = Tool::Select;
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         editor.run_command("view.top").unwrap();
         // Let the panel layout settle so projected points match the next frames.
         for _ in 0..3 {
@@ -3475,7 +3494,7 @@ mod tests {
         assert!(expected.contains(&"stage/crate".to_owned()));
         assert!(expected.contains(&"stage/beacon".to_owned()));
         assert!(!expected.contains(&"stage/rack".to_owned()));
-        box_drag(&ctx, &mut editor, &runtime, a, z, egui::Modifiers::NONE);
+        box_drag(&ctx, &mut editor, &runtime, a, z, ui_shell::Modifiers::NONE);
         let mut got = editor.selection();
         got.sort();
         let mut want = expected.clone();
@@ -3483,17 +3502,24 @@ mod tests {
         assert_eq!(got, want);
         assert!(editor.drag.is_none() && editor.scene_input.marquee.is_none());
         // Shift adds to an existing selection; Ctrl toggles the boxed ones back out.
-        editor.click_select(Some("stage/rack".into()), egui::Modifiers::NONE);
-        box_drag(&ctx, &mut editor, &runtime, a, z, egui::Modifiers::SHIFT);
+        editor.click_select(Some("stage/rack".into()), ui_shell::Modifiers::NONE);
+        box_drag(
+            &ctx,
+            &mut editor,
+            &runtime,
+            a,
+            z,
+            ui_shell::Modifiers::SHIFT,
+        );
         assert_eq!(editor.selection().len(), want.len() + 1);
         assert_eq!(editor.selected.as_deref(), Some("stage/rack"));
-        let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        let ctrl = ui_shell::Modifiers::CTRL | ui_shell::Modifiers::COMMAND;
         box_drag(&ctx, &mut editor, &runtime, a, z, ctrl);
         assert_eq!(editor.selection(), ["stage/rack"]);
         // Hidden and locked objects are never boxed.
         editor.set_view_flag(&["stage/crate".into()], false);
         editor.set_view_flag(&["stage/beacon".into()], true);
-        box_drag(&ctx, &mut editor, &runtime, a, z, egui::Modifiers::NONE);
+        box_drag(&ctx, &mut editor, &runtime, a, z, ui_shell::Modifiers::NONE);
         let got = editor.selection();
         assert!(
             !got.contains(&"stage/crate".to_owned()) && !got.contains(&"stage/beacon".to_owned())
@@ -3507,7 +3533,7 @@ mod tests {
             &runtime,
             corner,
             corner + vec2(12.0, 12.0),
-            egui::Modifiers::NONE,
+            ui_shell::Modifiers::NONE,
         );
         assert!(editor.selection().is_empty());
     }
@@ -3517,7 +3543,7 @@ mod tests {
         let world = pack("axiom-town");
         let mut runtime = WorldRuntime::new(world.clone(), 1, crate::installed_registry()).unwrap();
         let mut editor = Editor::new(world, 1, None);
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         for _ in 0..3 {
             frame(&ctx, &mut editor, &runtime, vec![]);
         }
@@ -3576,7 +3602,7 @@ mod tests {
         let shapes = |world: World| {
             let runtime = WorldRuntime::new(world.clone(), 1, crate::installed_registry()).unwrap();
             let mut editor = Editor::new(world, 1, None);
-            let ctx = egui::Context::default();
+            let ctx = ui_shell::Context::default();
             for _ in 0..3 {
                 frame(&ctx, &mut editor, &runtime, vec![]);
             }
@@ -3609,7 +3635,7 @@ mod tests {
         let runtime_for = |world: &World| {
             WorldRuntime::new(world.clone(), 1, crate::installed_registry()).unwrap()
         };
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         let shapes = |editor: &mut Editor, runtime: &WorldRuntime| {
             for _ in 0..3 {
                 frame(&ctx, editor, runtime, vec![]);
@@ -3657,7 +3683,7 @@ mod tests {
         };
         let plain = acl("create camera id=rig\ncreate cube id=hero_box at=0,0.5,-2");
         let following = acl("camera rig follow hero_box distance=4");
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         let count = |world: &World, hide: bool| {
             let runtime = WorldRuntime::new(world.clone(), 1, crate::installed_registry()).unwrap();
             let mut editor = Editor::new(world.clone(), 1, None);
@@ -3699,7 +3725,7 @@ mod tests {
     fn path_point_handles_drag_one_point_through_the_shared_op() {
         let (world, runtime) = path_fixture();
         let mut editor = Editor::new(world.clone(), 1, Some("road".into()));
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         for _ in 0..2 {
             frame(&ctx, &mut editor, &runtime, vec![]);
         }
@@ -3716,14 +3742,14 @@ mod tests {
             &ctx,
             &mut editor,
             &runtime,
-            vec![egui::Event::PointerMoved(start), primary(start, true)]
+            vec![ui_shell::Event::PointerMoved(start), primary(start, true)]
         )
         .is_empty());
         assert!(frame(
             &ctx,
             &mut editor,
             &runtime,
-            vec![egui::Event::PointerMoved(end)]
+            vec![ui_shell::Event::PointerMoved(end)]
         )
         .is_empty());
         assert!(editor.scene_input.point_drag.is_some());
@@ -3764,7 +3790,7 @@ mod tests {
             &ctx,
             &mut editor,
             &runtime,
-            vec![egui::Event::PointerMoved(other), primary(other, true)],
+            vec![ui_shell::Event::PointerMoved(other), primary(other, true)],
         );
         frame(&ctx, &mut editor, &runtime, vec![primary(other, false)]);
         assert_eq!(editor.scene_input.path_point, Some(3));
@@ -3775,7 +3801,7 @@ mod tests {
     fn path_gizmos_follow_hidden_and_toggle() {
         let (world, runtime) = path_fixture();
         let mut editor = Editor::new(world, 1, Some("road".into()));
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         let draw = |editor: &mut Editor| {
             for _ in 0..2 {
                 frame(&ctx, editor, &runtime, vec![]);
@@ -3803,7 +3829,7 @@ mod tests {
         let world = pack("axiom-town");
         let runtime = WorldRuntime::new(world.clone(), 1, crate::installed_registry()).unwrap();
         let mut editor = Editor::new(world, 1, None);
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         let shapes = |editor: &mut Editor, runtime: &WorldRuntime| {
             for _ in 0..3 {
                 frame(&ctx, editor, runtime, vec![]);
@@ -3830,7 +3856,7 @@ mod tests {
         let world = pack("light-lab");
         let runtime = WorldRuntime::new(world.clone(), 1, crate::installed_registry()).unwrap();
         let mut editor = Editor::new(world, 1, None);
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         let shapes = |editor: &mut Editor| {
             for _ in 0..3 {
                 frame(&ctx, editor, &runtime, vec![]);
@@ -3921,7 +3947,7 @@ mod tests {
     #[test]
     fn locked_objects_are_drawn_but_not_pickable_or_draggable() {
         let (world, runtime) = fixture();
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         let mut editor = Editor::new(world.clone(), 1, None);
         editor.set_view_flag(&["stage/crate".into()], true);
         frame(&ctx, &mut editor, &runtime, vec![]);
@@ -3975,7 +4001,7 @@ mod tests {
         assert!(route.iter().any(|w| w.z.abs() > 1.0), "{route:?}");
         assert_eq!(system.preview_path(&runtime.state, slot).unwrap(), route);
         let mut editor = Editor::new(world, 1, Some("bob".into()));
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         let draw = |editor: &mut Editor| {
             for _ in 0..2 {
                 frame(&ctx, editor, &runtime, vec![]);
@@ -4006,7 +4032,7 @@ mod tests {
     fn nav_ground_pick_sets_the_target_through_the_shared_op() {
         let (world, runtime) = nav_fixture();
         let mut editor = Editor::new(world.clone(), 1, Some("bob".into()));
-        let ctx = egui::Context::default();
+        let ctx = ui_shell::Context::default();
         for _ in 0..2 {
             frame(&ctx, &mut editor, &runtime, vec![]);
         }
@@ -4018,7 +4044,7 @@ mod tests {
             &ctx,
             &mut editor,
             &runtime,
-            vec![egui::Event::PointerMoved(at), primary(at, true)]
+            vec![ui_shell::Event::PointerMoved(at), primary(at, true)]
         )
         .is_empty());
         let actions = frame(&ctx, &mut editor, &runtime, vec![primary(at, false)]);
@@ -4058,7 +4084,7 @@ mod tests {
             &ctx,
             &mut editor,
             &runtime,
-            vec![key(egui::Key::Escape, true)],
+            vec![key(ui_shell::Key::Escape, true)],
         );
         assert!(!editor.scene_input.nav_pick);
         editor.select(Some("home".into()));

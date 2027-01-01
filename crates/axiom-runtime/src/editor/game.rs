@@ -7,8 +7,9 @@
 use super::ui::{ACCENT, MUTED};
 use super::{Action, Editor};
 use crate::presentation::{RenderFrame, RenderView};
+use crate::ui_shell;
+use crate::ui_shell::{Color32, Rect, Ui};
 use crate::world::WorldRuntime;
-use egui::{Color32, Rect, Ui};
 use serde_json::{json, Value};
 
 /// Game tab aspect presets (letterboxed inside the tab body).
@@ -69,9 +70,9 @@ pub(crate) fn fit(body: Rect, aspect: Aspect) -> Rect {
         return body;
     }
     let size = if body.width() / body.height() > ratio {
-        egui::vec2(body.height() * ratio, body.height())
+        ui_shell::vec2(body.height() * ratio, body.height())
     } else {
-        egui::vec2(body.width(), body.width() / ratio)
+        ui_shell::vec2(body.width(), body.width() / ratio)
     };
     Rect::from_center_size(body.center(), size)
 }
@@ -95,7 +96,7 @@ pub(crate) const HUD_SCALE_MIN: f32 = 0.25;
 /// out in the screen Play Maximized gives it (the editor `window`, in points) and is shrunk
 /// to fit, so the Game tab shows the maximized layout at a smaller size. When the aspects
 /// differ the shorter side matches and the longer one gets the extra room.
-pub(crate) fn hud_scale(area: egui::Vec2, window: egui::Vec2) -> f32 {
+pub(crate) fn hud_scale(area: ui_shell::Vec2, window: ui_shell::Vec2) -> f32 {
     if !(area.x > 0.0 && area.y > 0.0 && window.x > 0.0 && window.y > 0.0) {
         return 1.0;
     }
@@ -525,28 +526,28 @@ impl Editor {
         runtime: &WorldRuntime,
         actions: &mut Vec<Action>,
     ) {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        egui::Frame::new()
-            .fill(super::theme::HEADER)
-            .inner_margin(egui::Margin::symmetric(6, 4))
-            .show(ui, |ui| self.game_bar(ui, runtime, actions));
+        ui.item_spacing.y = 0.0;
+        let margin = ui_shell::vec2(6.0, 4.0);
+        ui.framed(super::theme::HEADER, margin, |ui| {
+            self.game_bar(ui, runtime, actions)
+        });
         let body = ui.available_rect_before_wrap();
         let rect = fit(body, self.aspect());
-        let response = ui.allocate_rect(body, egui::Sense::click());
+        let response = ui.allocate_rect(body, ui_shell::Sense::click());
         let marks = self.game_marks.clone();
         let painter = marks.sketch(ui.ctx(), body);
         // Letterbox: everything outside the game area is painted; the area itself stays
         // transparent so the views drawn underneath show.
         for bar in [
-            Rect::from_min_max(body.min, egui::pos2(body.max.x, rect.min.y)),
-            Rect::from_min_max(egui::pos2(body.min.x, rect.max.y), body.max),
+            Rect::from_min_max(body.min, ui_shell::pos2(body.max.x, rect.min.y)),
+            Rect::from_min_max(ui_shell::pos2(body.min.x, rect.max.y), body.max),
             Rect::from_min_max(
-                egui::pos2(body.min.x, rect.min.y),
-                egui::pos2(rect.min.x, rect.max.y),
+                ui_shell::pos2(body.min.x, rect.min.y),
+                ui_shell::pos2(rect.min.x, rect.max.y),
             ),
             Rect::from_min_max(
-                egui::pos2(rect.max.x, rect.min.y),
-                egui::pos2(body.max.x, rect.max.y),
+                ui_shell::pos2(rect.max.x, rect.min.y),
+                ui_shell::pos2(body.max.x, rect.max.y),
             ),
         ] {
             if bar.is_positive() {
@@ -574,7 +575,7 @@ impl Editor {
             painter.rect(rect, 0.0, super::theme::FIELD, None);
             painter.text(
                 rect.center(),
-                egui::Align2::CENTER_CENTER,
+                ui_shell::Align2::CENTER_CENTER,
                 "No active camera · pick one above",
                 13.0,
                 MUTED,
@@ -588,7 +589,7 @@ impl Editor {
                 self.game.capture_request = true;
             }
             if self.game.input {
-                let edge = egui::Stroke::new(2.0_f32, ACCENT);
+                let edge = ui_shell::Stroke::new(2.0_f32, ACCENT);
                 painter.rect(rect.shrink(1.0), 0.0, Color32::TRANSPARENT, Some(edge));
             }
         }

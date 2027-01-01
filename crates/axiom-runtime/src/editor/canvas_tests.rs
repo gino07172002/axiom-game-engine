@@ -1,6 +1,7 @@
 //! Pictures of the panels with a canvas, and what they do while nothing happens.
 use super::panel::testing::{picture, picture_of};
 use super::Editor;
+use crate::ui_shell;
 use crate::world::WorldRuntime;
 use axiom_core::World;
 
@@ -166,11 +167,11 @@ fn the_timelines_are_drawn() {
         .unwrap();
     let (mut e, r) = editor_of(store.current().unwrap().1, ["inspector", "problems"]);
     e.select(Some("door".into()));
-    let ctx = egui::Context::default();
+    let ctx = ui_shell::Context::default();
     for _ in 0..3 {
-        let size = egui::vec2(SIZE[0] as f32, SIZE[1] as f32);
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        let size = ui_shell::vec2(SIZE[0] as f32, SIZE[1] as f32);
+        let input = ui_shell::RawInput {
+            screen_rect: Some(ui_shell::Rect::from_min_size(ui_shell::Pos2::ZERO, size)),
             ..Default::default()
         };
         let _ = ctx.run(input, |ctx| _ = e.draw(ctx, &r));

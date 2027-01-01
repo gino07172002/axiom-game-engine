@@ -1,12 +1,13 @@
-//! Assets browser driven by real egui input: browse / search / virtualization, dragging an
+//! Assets browser driven by real input: browse / search / virtualization, dragging an
 //! asset onto the Scene and onto a typed reference field, Find Usages, rename with reference
 //! fix-up, the New asset dialogs and the thumbnail job (progress, cancel, disk cache, texture
 //! budget). Every write is compared with the ACL line an agent would send.
 use super::{Action, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{vec2, Event, Modifiers, PointerButton, Pos2, Rect};
 use crate::world::WorldRuntime;
 use axiom_core::assets::{AssetKind, Owner};
 use axiom_core::{Edit, Request, Store, World};
-use egui::{vec2, Event, Modifiers, PointerButton, Pos2, Rect};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -60,7 +61,7 @@ fn press(pos: Pos2, pressed: bool) -> Event {
 }
 
 struct Harness {
-    ctx: egui::Context,
+    ctx: ui_shell::Context,
     editor: Editor,
     runtime: WorldRuntime,
     /// The editor's world as a store (None for fixtures the store would refuse, e.g. 600
@@ -83,7 +84,7 @@ impl Harness {
         editor.set_component_hints(&registry.authoring);
         editor.run_command("window.assets").unwrap();
         let mut h = Self {
-            ctx: egui::Context::default(),
+            ctx: ui_shell::Context::default(),
             editor,
             runtime,
             store: Store::memory_with(registry.authoring, world.clone()).ok(),
@@ -99,7 +100,7 @@ impl Harness {
         let (editor, runtime) = (&mut self.editor, &self.runtime);
         editor.poll_jobs();
         let _ = self.ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 1000.0))),
                 events,
                 ..Default::default()
@@ -141,7 +142,7 @@ impl Harness {
     fn type_text(&mut self, key: &str, text: &str) {
         self.click(key);
         let select_all = Event::Key {
-            key: egui::Key::A,
+            key: ui_shell::Key::A,
             physical_key: None,
             pressed: true,
             repeat: false,
@@ -215,7 +216,7 @@ fn browse_filters_by_kind_folder_and_search_and_lists_the_pack() {
     // The last one is below the edge: only what is on screen is laid out.
     let over = h.rect("assets:grid").center();
     let wheel = |y| Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Line,
+        unit: ui_shell::MouseWheelUnit::Line,
         delta: vec2(0.0, y),
         modifiers: Modifiers::NONE,
     };
@@ -649,7 +650,7 @@ fn model_thumbnails_without_a_gpu_fail_visibly_instead_of_hanging() {
 }
 
 /// Measurement, not a check (`cargo test --release -p axiom-runtime --lib -- --ignored
-/// measure_assets_tab --nocapture`): whole editor frame (headless egui) with the Assets tab
+/// measure_assets_tab --nocapture`): whole editor frame (headless) with the Assets tab
 /// shown vs the Changes tab in the same dock leaf, for Axiom Town and for 600 prefabs + 100
 /// image thumbnails.
 #[test]
@@ -663,7 +664,7 @@ fn measure_assets_tab_frame_cost() {
             let (editor, runtime) = (&mut h.editor, &h.runtime);
             editor.poll_jobs();
             let _ = h.ctx.run(
-                egui::RawInput {
+                ui_shell::RawInput {
                     screen_rect: screen,
                     ..Default::default()
                 },

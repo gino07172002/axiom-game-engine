@@ -387,6 +387,7 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui_shell;
     use crate::world::WorldRuntime;
     use std::time::Instant;
 
@@ -628,13 +629,13 @@ mod tests {
         // Point the dialog at the temp folder (typing has a test of its own).
         f.editor.build.dialog.as_mut().unwrap().out =
             f.base.join("out/dialog").to_string_lossy().into_owned();
-        let ctx = egui::Context::default();
-        let frame = |editor: &mut Editor, events: Vec<egui::Event>| {
+        let ctx = ui_shell::Context::default();
+        let frame = |editor: &mut Editor, events: Vec<ui_shell::Event>| {
             let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1366.0, 768.0),
+                ui_shell::RawInput {
+                    screen_rect: Some(ui_shell::Rect::from_min_size(
+                        ui_shell::Pos2::ZERO,
+                        ui_shell::vec2(1366.0, 768.0),
                     )),
                     events,
                     ..Default::default()
@@ -647,15 +648,15 @@ mod tests {
         frame(&mut f.editor, vec![]);
         frame(&mut f.editor, vec![]);
         let at = f.editor.rects["build:build"].center();
-        let press = |pressed| egui::Event::PointerButton {
+        let press = |pressed| ui_shell::Event::PointerButton {
             pos: at,
-            button: egui::PointerButton::Primary,
+            button: ui_shell::PointerButton::Primary,
             pressed,
-            modifiers: egui::Modifiers::NONE,
+            modifiers: ui_shell::Modifiers::NONE,
         };
         frame(
             &mut f.editor,
-            vec![egui::Event::PointerMoved(at), press(true)],
+            vec![ui_shell::Event::PointerMoved(at), press(true)],
         );
         frame(&mut f.editor, vec![press(false)]);
         assert!(f.editor.build_running() || f.editor.build.last.is_some());

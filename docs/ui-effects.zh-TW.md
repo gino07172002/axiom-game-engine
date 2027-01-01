@@ -52,7 +52,7 @@
 - 建立執行期時,`axiom_core::gameplay::CompiledGameplay::effects` 已把 widget、事件、條件解析成索引並套好預設值;`ui.effects` 在建立時配置每個動效一個槽、每個 widget 一個基準值(可見、變數指紋、數值)與兩個小緩衝區,之後**每步不配置**:可見性用不建字串的判斷(`ui_effects::widget_visible`,區域面板也改用它),變數改變用 FNV 指紋(不保留文字副本),事件用 gameplay trace 的序號掃描,條件求值改為借用(`Gameplay::read` 回傳參照,比較文字不再複製)。測試 `steps_reuse_the_storage_built_with_the_runtime` 確認 300 步後各緩衝區位址與容量不變。
 - 預算:同時播放最多 `MAX_ACTIVE_UI_EFFECTS` = 16 個;超出的觸發**丟棄並計數**(`observe ui_effects.dropped`),重新觸發已在播放的動效不佔額度(從頭播)。
 - 決定性:進度以固定步計;沒有亂數(震動是公式)。同樣的輸入與指令得到同樣的 `ui_effects` 狀態與 `state_hash`。
-- 繪製:`bound_ui` 每個 widget 問一次 `EffectVisuals::visual`(最多 64 個定義的線性掃描),以 `multiply_opacity` 與 egui 圖層的形狀轉換(位移、以中心縮放)套用;只影響畫面,不影響排版(滑入時不會推擠其他元件)。
+- 繪製:`bound_ui` 每個 widget 問一次 `EffectVisuals::visual`(最多 64 個定義的線性掃描),以不透明度與轉換(位移、以中心縮放)套用;只影響畫面,不影響排版(滑入時不會推擠其他元件)。
 
 ## 熱重載、存檔、觀察
 
@@ -151,7 +151,7 @@ ui class WIDGET CLASS|none            # 文字元件 → text class;按鈕 → b
 - text class 和 button class 用 `font=ID` 指定字型;字型沒有的字(例如中文)會退回預設 UI 字型,再退回系統的微軟正黑體(系統字型只在本機讀取,不會被打包)。
 - 載入:
   - 世界啟用時(不在主執行緒)讀檔並檢查是不是 TrueType / OpenType;壞掉的檔案讓啟用失敗,錯誤寫出字型 ID。
-  - 主執行緒只把檢查過的字型交給 egui;egui 在下一幀才套用,所以第一幀用預設字型畫。
+  - 主執行緒只把檢查過的字型交給 Axiom UI,第一幀就用它畫。
   - 字型組合沒變時不會重新安裝;別的 `set_fonts`(例如編輯器主題)把字型換掉時,會自動補回。
 - `axiom package` 打包遊戲時會一起複製字型檔。
 - 示範:Axiom Town 的 `ui/axiom-pixel.ttf` 是 `cargo run -p axiom-runtime --example build_ui_font` 產生的原創 5×7 點陣字(大寫、數字、常用標點,小寫對應到大寫;MIT),用在講者名字、對話台詞和表情按鈕;每次產生的結果都相同。
@@ -176,7 +176,7 @@ ui class WIDGET CLASS|none            # 文字元件 → text class;按鈕 → b
   - `ui_offscreen`:超出視窗。
   - 只有文件有面板時才會出現。headless 的 `observe` 不排版,所以沒有這一項。
 - 示範:Axiom Town 的參考畫面是 1280×720;6 個表情按鈕在右側的 `emotes` 面板(3 欄的 grid,往上偏 60,讓開和 Lumi 對話時變高的對話框)。
-- 單位:參考座標以「整個視窗」為準,和螢幕的 DPI 縮放無關;`ui_layout` 回報的是視窗像素(egui point × DPI 縮放)。舊的 regions 仍跟著 DPI 縮放,所以參考畫面最好選接近「視窗 point 大小」的尺寸(例如 150% 縮放的 1920×1080 視窗是 1280×720 point),面板和 regions 的字級才會一致。
+- 單位:參考座標以「整個視窗」為準,和螢幕的 DPI 縮放無關;`ui_layout` 回報的是視窗像素(point × DPI 縮放)。舊的 regions 仍跟著 DPI 縮放,所以參考畫面最好選接近「視窗 point 大小」的尺寸(例如 150% 縮放的 1920×1080 視窗是 1280×720 point),面板和 regions 的字級才會一致。
 
 每個動詞都是 `axiom_core::ops` 的純函式(`set_ui_region`、`set_ui_style`、`set_ui_button_command`、`add_ui_effect`、`set_ui_effect`、`edit_ui_effect`、`remove_ui_effect`、`set_ui_widget_fields`),編輯器呼叫同一組函式。`discover ui_effects` 列出種類、觸發、預設與預算。
 

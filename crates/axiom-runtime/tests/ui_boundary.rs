@@ -1,5 +1,5 @@
 //! UI boundary audit (engine separation M5, UI-01): the generic simulation SDK names no UI
-//! backend. egui appears only in the hosts; the plugins that draw HUDs and the authoring core do not
+//! backend. The plugins that draw HUDs and the authoring core do not
 //! depend on it at all.
 use std::path::Path;
 

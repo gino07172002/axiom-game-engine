@@ -8,7 +8,8 @@
 //! `NODE = {"tabs":["scene",…],"active":0} | {"split":"h"|"v","fraction":F,"a":NODE,"b":NODE}`
 //! and `F` is the share of `a` (left / top).
 use super::Dock;
-use egui::Rect;
+use crate::ui_shell;
+use crate::ui_shell::Rect;
 use serde_json::{json, Value};
 use std::hash::{Hash, Hasher};
 
@@ -33,7 +34,7 @@ const BOTTOM: [Dock; 11] = [
 ];
 const MAX_DEPTH: usize = 12;
 pub(crate) const MAX_WINDOWS: usize = 8;
-pub(crate) const MIN_WINDOW: egui::Vec2 = egui::vec2(160.0, 100.0);
+pub(crate) const MIN_WINDOW: ui_shell::Vec2 = ui_shell::vec2(160.0, 100.0);
 pub(crate) const MAX_NAMED: usize = 32;
 /// Where the World tab opens when it is not in the layout (the old floating window).
 const WORLD_WINDOW: [f32; 4] = [300.0, 50.0, 400.0, 560.0];
@@ -127,7 +128,7 @@ impl Dock {
         )
     }
     /// It can be in a floating window. The renderer draws the Scene and the Game under the main
-    /// surface; the canvas of the UI Editor is in egui areas of its own, under every window.
+    /// surface; the canvas of the UI Editor stays in it too.
     pub(crate) fn floats(self) -> bool {
         !matches!(self, Dock::Scene | Dock::Game | Dock::UiEditor)
     }
@@ -694,8 +695,8 @@ pub(crate) fn from_spec(spec: &Value) -> Result<(DockState, Vec<String>), String
 
 fn window_rect([x, y, w, h]: [f32; 4]) -> Rect {
     Rect::from_min_size(
-        egui::pos2(x.clamp(-4096.0, 16384.0), y.clamp(-4096.0, 16384.0)),
-        egui::vec2(w.clamp(MIN_WINDOW.x, 8192.0), h.clamp(MIN_WINDOW.y, 8192.0)),
+        ui_shell::pos2(x.clamp(-4096.0, 16384.0), y.clamp(-4096.0, 16384.0)),
+        ui_shell::vec2(w.clamp(MIN_WINDOW.x, 8192.0), h.clamp(MIN_WINDOW.y, 8192.0)),
     )
 }
 
@@ -999,7 +1000,7 @@ mod tests {
     #[test]
     fn tabs_move_between_leaves_sides_and_windows() {
         use Dock::*;
-        let at = Rect::from_min_size(egui::pos2(9.0, 9.0), egui::vec2(300.0, 200.0));
+        let at = Rect::from_min_size(ui_shell::pos2(9.0, 9.0), ui_shell::vec2(300.0, 200.0));
         let mut state = default_state();
         // Before the second tab of another leaf; its old leaf shows the one before it.
         let beside = Place::Tab { of: Scene, at: 1 };

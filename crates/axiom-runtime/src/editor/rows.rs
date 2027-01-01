@@ -2,12 +2,12 @@
 //! list costs the same with ten rows or ten thousand (GAPS.md G-9 to G-12). `Rows` in a document
 //! is this widget; [`Rows`] is what the panel and the widget share.
 use super::icons::{texels, Icon};
+use crate::ui_shell::Color32;
 use axiom_ui::{
     indexmap::IndexMap, Color, DisplayCmd, FillRule, PaintFill, PointerButton, Rect,
     ResourceHandle, Shape, StrokeStyle, TextAlign, TextMeasurer, TypedValue, WidgetEventCtx,
     WidgetPaintCtx, WidgetPaintProvider,
 };
-use egui::Color32;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard};
 

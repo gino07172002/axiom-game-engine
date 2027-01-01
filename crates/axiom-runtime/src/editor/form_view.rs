@@ -13,9 +13,10 @@ use super::parts;
 use super::rows::{Cell, Click, Drop, Row, Slide, Text, GAP, TOOL};
 use super::theme::{ACCENT, ERROR, FIELD, MUTED, PREFAB, TEXT, WARNING};
 use super::Editor;
+use crate::ui_shell;
+use crate::ui_shell::{Color32, DragAndDrop, Event, Key, Ui};
 use axiom_core::{ops::ArrayEdit, World};
 use axiom_ui::{PointerButton, TypedValue};
-use egui::{Color32, DragAndDrop, Event, Key, Ui};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -137,11 +138,11 @@ pub(super) struct Heard {
     /// Clicks on the rows of [`Around`].
     pub own: Vec<(String, Click)>,
     /// The line at a pointer was clicked with the right button, and where a menu goes.
-    pub right: Option<(String, egui::Pos2)>,
+    pub right: Option<(String, ui_shell::Pos2)>,
 }
 
 pub(super) struct Menu {
-    at: egui::Pos2,
+    at: ui_shell::Pos2,
     choices: Vec<(String, String)>,
     now: String,
     /// The values that cannot be picked now.
@@ -342,7 +343,7 @@ fn colour_of(value: &Value) -> Option<Color32> {
         .collect();
     let [r, g, b] = [0, 1, 2].map(|at| {
         let x = c.get(at).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-        egui::ecolor::gamma_u8_from_linear_f32(x)
+        ui_shell::gamma_u8_from_linear_f32(x)
     });
     let a = c.get(3).copied().unwrap_or(1.0).clamp(0.0, 1.0);
     Some(Color32::from_rgba_unmultiplied(
@@ -975,7 +976,7 @@ impl FormView {
             return false;
         };
         let round = |x: f32| (f64::from(x) * 10000.0).round() / 10000.0;
-        let [r, g, b] = [c.r, c.g, c.b].map(|x| round(egui::ecolor::linear_f32_from_gamma_u8(x)));
+        let [r, g, b] = [c.r, c.g, c.b].map(|x| round(ui_shell::linear_f32_from_gamma_u8(x)));
         let all = [r, g, b, round(f32::from(c.a) / 255.0)];
         let count = value.pointer(&line.pointer).and_then(Value::as_array);
         let count = count.map_or(3, Vec::len).min(4);
@@ -1222,18 +1223,18 @@ impl FormView {
     }
 
     /// The same for the row the caller calls `name`.
-    pub(super) fn below(&self, panel: &Panel, name: &str, x: f32) -> Option<egui::Pos2> {
+    pub(super) fn below(&self, panel: &Panel, name: &str, x: f32) -> Option<ui_shell::Pos2> {
         let x = x.min(panel.size("rows").x - 150.0).max(6.0);
         self.under(panel, id_of(self.shown.get(self.own(name)?)?), x)
     }
 
     /// The place in the window `x` along and below the row `id`.
-    fn under(&self, panel: &Panel, id: u64, x: f32) -> Option<egui::Pos2> {
+    fn under(&self, panel: &Panel, id: u64, x: f32) -> Option<ui_shell::Pos2> {
         let at = self.shown.iter().position(|s| id_of(s) == id)?;
         let size = panel.size("rows");
         let all = axiom_ui::Rect::new(0.0, 0.0, size.x, size.y);
         let row = panel.rows().place(all, at)?;
-        Some(panel.rect("rows")?.min + egui::vec2(x, row.bottom() + 2.0))
+        Some(panel.rect("rows")?.min + ui_shell::vec2(x, row.bottom() + 2.0))
     }
 
     /// Opens the menu of an item of an array.
@@ -1426,7 +1427,7 @@ impl FormView {
             let now = now.unwrap_or(Color32::WHITE);
             // The picker's are of the colour as shown; those of `Hsva` are of a linear one.
             let [r, g, b, a] = now.to_srgba_unmultiplied().map(|x| f32::from(x) / 255.0);
-            let (h, s, v) = egui::ecolor::hsv_from_rgb([r, g, b]);
+            let (h, s, v) = ui_shell::hsv_from_rgb([r, g, b]);
             *last = super::rows::color(now).to_hex();
             panel.session().set_state("colour", last.as_str());
             panel.set_widget("colour", "value", TypedValue::String(last.clone()));
@@ -1466,7 +1467,7 @@ impl FormView {
         panel: &Panel,
         value: Option<&Value>,
         about: &About,
-        rects: &mut std::collections::HashMap<String, egui::Rect>,
+        rects: &mut std::collections::HashMap<String, ui_shell::Rect>,
     ) {
         rects.retain(|key, _| !key.starts_with("form:"));
         let width = panel.size("rows").x - 12.0;
@@ -1475,7 +1476,10 @@ impl FormView {
                 continue;
             };
             let part = |x: f32, w: f32| {
-                egui::Rect::from_min_size(row.min + egui::vec2(x, 0.0), egui::vec2(w, row.height()))
+                ui_shell::Rect::from_min_size(
+                    row.min + ui_shell::vec2(x, 0.0),
+                    ui_shell::vec2(w, row.height()),
+                )
             };
             let line = match shown {
                 Shown::Line(line) => line,
@@ -1808,7 +1812,7 @@ fn field(says: &str, ink: Color32, width: f32) -> Cell {
     }
 }
 
-fn kinds_menu(at: egui::Pos2, kinds: Tag, now: &str) -> Menu {
+fn kinds_menu(at: ui_shell::Pos2, kinds: Tag, now: &str) -> Menu {
     let choice = |v: &Variant| (v.title.clone(), v.name.to_owned());
     Menu {
         at,

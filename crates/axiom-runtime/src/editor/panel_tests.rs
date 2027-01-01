@@ -1,25 +1,24 @@
-//! The Console as an Axiom UI panel (plan M4b): input through egui, menus over the window, the
-//! virtual rows, and the picture egui shows.
+//! The Console as an Axiom UI panel (plan M4b): input through the shell, menus over the window, the
+//! virtual rows, and the picture of it.
 use super::bars::drive::Driver;
 use super::debug::{Level, Source};
-use super::panel::testing::{draw_egui, read, write_png};
+use super::panel::testing::{draw_shell, read, write_png};
 use super::{Action, Dock, Editor};
+use crate::ui_shell;
+use crate::ui_shell::{pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use crate::world::{ActionMap, WorldRuntime};
 use axiom_core::World;
-use egui::{pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 
 pub(super) struct Harness {
-    pub(super) ctx: egui::Context,
+    pub(super) ctx: ui_shell::Context,
     pub(super) editor: Editor,
     pub(super) runtime: WorldRuntime,
-    /// An egui window over this place.
+    /// A window over this place.
     pub(super) window: Option<Rect>,
-    /// Pixels per point, and whether egui keeps the keyboard after the last frame.
+    /// Pixels per point, and whether the shell keeps the keyboard after the last frame.
     pub(super) scale: f32,
     pub(super) keyboard: bool,
-    /// What egui made or changed of its textures since they were last taken.
-    pub(super) textures: egui::TexturesDelta,
-    pub(super) screen: egui::Vec2,
+    pub(super) screen: ui_shell::Vec2,
 }
 
 impl Harness {
@@ -50,13 +49,12 @@ impl Harness {
         let mut editor = Editor::new(world, 1, None);
         editor.run_command(window).unwrap();
         let mut h = Self {
-            ctx: egui::Context::default(),
+            ctx: ui_shell::Context::default(),
             editor,
             runtime,
             window: None,
             scale: 1.0,
             keyboard: false,
-            textures: Default::default(),
             screen: vec2(1280.0, 768.0),
         };
         h.frame();
@@ -71,28 +69,27 @@ impl Harness {
         self.frame();
         self.frame();
     }
-    pub(super) fn output(&mut self, events: Vec<Event>) -> (Vec<Action>, egui::FullOutput) {
+    pub(super) fn output(&mut self, events: Vec<Event>) -> (Vec<Action>, ui_shell::Output) {
         let mut actions = vec![];
         let screen = self.screen;
         let (editor, runtime, window) = (&mut self.editor, &self.runtime, self.window);
-        self.ctx.set_pixels_per_point(self.scale);
         let out = self.ctx.run(
-            egui::RawInput {
+            ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+                pixels_per_point: self.scale,
                 events,
                 ..Default::default()
             },
             |ctx| {
                 actions = editor.draw(ctx, runtime);
                 if let Some(rect) = window {
-                    egui::Window::new("over").fixed_rect(rect).show(ctx, |ui| {
-                        ui.allocate_space(ui.available_size());
-                    });
+                    let over = ui_shell::Id::new("over");
+                    let layer = ui_shell::LayerId::new(ui_shell::Order::Middle, over);
+                    ctx.area(layer, rect, true, |_| {});
                 }
             },
         );
         self.keyboard = self.ctx.wants_keyboard_input();
-        self.textures.append(out.textures_delta.clone());
         (actions, out)
     }
     pub(super) fn run(&mut self, events: Vec<Event>) -> Vec<Action> {
@@ -173,7 +170,7 @@ impl Harness {
     pub(super) fn wheel(&mut self, at: Pos2, lines: f32) {
         self.run(vec![Event::PointerMoved(at)]);
         self.run(vec![Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
+            unit: ui_shell::MouseWheelUnit::Line,
             delta: vec2(0.0, lines),
             modifiers: Modifiers::NONE,
         }]);
@@ -209,32 +206,31 @@ fn typing_in_the_filter_filters_and_keeps_the_keyboard() {
     assert_eq!(h.text(), "AGE ");
     h.key(Key::A, Modifiers::COMMAND);
     let (_, out) = h.output(vec![Event::Copy]);
-    let copied = |c: &egui::OutputCommand| *c == egui::OutputCommand::CopyText("AGE ".into());
-    assert!(out.platform_output.commands.iter().any(copied));
-    assert!(out.platform_output.ime.is_some());
+    assert_eq!(out.copied.as_deref(), Some("AGE "));
+    assert!(out.ime.is_some());
     h.run(vec![Event::Paste("message 3".into())]);
     assert_eq!(h.text(), "message 3");
     h.key(Key::A, Modifiers::COMMAND);
     h.run(vec![
-        Event::Ime(egui::ImeEvent::Preedit("ㄉ".into())),
+        Event::Ime(ui_shell::ImeEvent::Preedit("ㄉ".into())),
         Event::Text("d".into()),
     ]);
     assert_eq!(h.text(), "message 3", "nothing while it is composed");
     h.frame();
     assert!(h.editor.panels.says("console", "message 3ㄉ"), "but seen");
-    h.run(vec![Event::Ime(egui::ImeEvent::Commit("燈".into()))]);
+    h.run(vec![Event::Ime(ui_shell::ImeEvent::Commit("燈".into()))]);
     assert_eq!(h.text(), "燈");
     // The input method's window is at the caret, not at the field.
     let caret = |h: &mut Harness, key| {
         h.key(key, Modifiers::NONE);
-        h.output(vec![]).1.platform_output.ime.unwrap()
+        h.output(vec![]).1.ime.unwrap()
     };
     let (end, home) = (caret(&mut h, Key::End), caret(&mut h, Key::Home));
     assert!(end.rect.contains_rect(end.cursor_rect), "{end:?}");
     assert!(home.cursor_rect.left() + 8.0 < end.cursor_rect.left());
     assert!(end.cursor_rect.width() < 8.0);
     // Composing ends with the keyboard: the next field does not show it.
-    h.run(vec![Event::Ime(egui::ImeEvent::Preedit("ㄉ".into()))]);
+    h.run(vec![Event::Ime(ui_shell::ImeEvent::Preedit("ㄉ".into()))]);
     h.key(Key::Escape, Modifiers::NONE);
     h.frame();
     h.click(h.at("console:text"));
@@ -404,15 +400,14 @@ fn a_window_over_the_panel_gets_the_pointer() {
 pub(super) fn picture(h: &mut Harness, name: &str) -> Option<(Vec<u8>, Vec<u32>)> {
     let size = [1280.0 * h.scale, 768.0 * h.scale].map(|v| v as u32);
     let (device, queue, target) = crate::content_hud::test_target(size)?;
-    let mut egui = egui_wgpu::Renderer::new(&device, target.format(), None, 1, false);
+    let mut quads = ui_shell::Quads::new(&device, &queue, target.format());
     h.editor.panels.forget_gpu();
     let mut draws = vec![];
     for _ in 0..4 {
-        let (_, mut out) = h.output(vec![]);
-        out.textures_delta = std::mem::take(&mut h.textures);
-        draws.push(h.editor.panels.render(&device, &queue, &mut egui));
+        let (_, out) = h.output(vec![]);
+        draws.push(h.editor.panels.render(&device, &queue, &mut quads));
         assert!(h.editor.panels.take_failure().is_none());
-        draw_egui((&device, &queue), &mut egui, &h.ctx, out, &target);
+        draw_shell((&device, &queue), &mut quads, &out, &target);
     }
     let pixels = read(&device, &queue, &target);
     if let Ok(path) = std::env::var("AXIOM_PANEL_PNG") {
@@ -422,8 +417,10 @@ pub(super) fn picture(h: &mut Harness, name: &str) -> Option<(Vec<u8>, Vec<u32>)
 }
 
 /// The pixels in `rect` that are `color`.
-pub(super) fn colored(h: &Harness, pixels: &[u8], rect: Rect, color: egui::Color32) -> usize {
-    let (r, width) = (rect * h.scale, (1280.0 * h.scale) as usize);
+pub(super) fn colored(h: &Harness, pixels: &[u8], rect: Rect, color: ui_shell::Color32) -> usize {
+    let scaled = |p: Pos2| (p.to_vec2() * h.scale).to_pos2();
+    let r = Rect::from_min_max(scaled(rect.min), scaled(rect.max));
+    let width = (1280.0 * h.scale) as usize;
     let near = |p: &&[u8; 4]| {
         let d = [p[2].abs_diff(color.r()), p[1].abs_diff(color.g())];
         d.iter().all(|d| *d < 12)
@@ -597,7 +594,7 @@ fn a_click_is_for_the_row_that_was_shown_under_it() {
     h.run(vec![Event::PointerMoved(at)]);
     h.run(vec![
         Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
+            unit: ui_shell::MouseWheelUnit::Line,
             delta: vec2(0.0, 3.0),
             modifiers: Modifiers::NONE,
         },
@@ -650,7 +647,7 @@ fn an_open_panel_menu_follows_the_editor_and_its_panel() {
     assert!(!d.check_panel_menu(&h.editor, &h.ctx), "its panel is gone");
 }
 
-/// What egui shows of the panel is the panel, on whole pixels, at 100% and 150%. Writes the
+/// What is shown of the panel is the panel, on whole pixels, at 100% and 150%. Writes the
 /// pictures to `AXIOM_PANEL_PNG`.
 #[test]
 fn the_panel_is_drawn_and_shown() {
@@ -659,7 +656,7 @@ fn the_panel_is_drawn_and_shown() {
         let Some((device, queue, target)) = crate::content_hud::test_target(size) else {
             return;
         };
-        let mut egui = egui_wgpu::Renderer::new(&device, target.format(), None, 1, false);
+        let mut quads = ui_shell::Quads::new(&device, &queue, target.format());
         let mut h = Harness::new();
         h.scale = scale;
         h.editor.notice("Saved the world 存檔完成");
@@ -667,11 +664,10 @@ fn the_panel_is_drawn_and_shown() {
         h.editor.set_error("broken");
         let mut draws = vec![];
         for _ in 0..4 {
-            let (_, mut out) = h.output(vec![]);
-            out.textures_delta = std::mem::take(&mut h.textures);
-            draws.push(h.editor.panels.render(&device, &queue, &mut egui));
+            let (_, out) = h.output(vec![]);
+            draws.push(h.editor.panels.render(&device, &queue, &mut quads));
             assert!(h.editor.panels.take_failure().is_none());
-            draw_egui((&device, &queue), &mut egui, &h.ctx, out, &target);
+            draw_shell((&device, &queue), &mut quads, &out, &target);
         }
         assert!(draws[0] > 0);
         assert_eq!(draws[3], 0, "nothing new: {draws:?}");
@@ -693,11 +689,11 @@ fn the_panel_is_drawn_and_shown() {
         // Hidden: its texture is let go; shown again: drawn anew.
         h.editor.run_command("window.history").unwrap();
         h.frame();
-        h.editor.panels.render(&device, &queue, &mut egui);
+        h.editor.panels.render(&device, &queue, &mut quads);
         assert!(!h.editor.panels.has_texture("console"));
         h.editor.run_command("window.console").unwrap();
         h.frame();
-        assert!(h.editor.panels.render(&device, &queue, &mut egui) > 0);
+        assert!(h.editor.panels.render(&device, &queue, &mut quads) > 0);
     }
 }
 
@@ -724,17 +720,17 @@ fn a_dropped_picture_is_released_and_one_not_uploaded_is_forgotten() {
     let Some((device, queue, target)) = crate::content_hud::test_target([64, 64]) else {
         return;
     };
-    let mut egui = egui_wgpu::Renderer::new(&device, target.format(), None, 1, false);
+    let mut quads = ui_shell::Quads::new(&device, &queue, target.format());
     let ours = h.editor.panels.images().clone();
     let kept = ours.add([1, 1], pixels());
     assert!(ours.has(&kept) && !ours.has(&second));
     h.frame();
-    h.editor.panels.render(&device, &queue, &mut egui);
+    h.editor.panels.render(&device, &queue, &mut quads);
     assert_eq!(ours.waiting(), (0, 0));
     drop(kept);
     assert_eq!(ours.waiting(), (0, 1));
     h.frame();
-    h.editor.panels.render(&device, &queue, &mut egui);
+    h.editor.panels.render(&device, &queue, &mut quads);
     assert_eq!(ours.waiting(), (0, 0));
 }
 

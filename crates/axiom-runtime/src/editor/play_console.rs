@@ -7,12 +7,13 @@ use super::parts::{control, list, record, text, Control};
 use super::theme;
 use super::window::{show_window, At, Window, Windows};
 use crate::ui::{Action, UiState};
+use crate::ui_shell;
+use crate::ui_shell::vec2;
 use anyhow::Result;
 use axiom_ui::FontSystem;
-use egui::vec2;
 use std::sync::Arc;
 
-const SIZE: egui::Vec2 = vec2(500.0, 400.0);
+const SIZE: ui_shell::Vec2 = vec2(500.0, 400.0);
 const EXECUTE: Control = control!("execute");
 
 /// The console of a Play window without an editor.
@@ -76,7 +77,7 @@ Window #root "":
 /// Shows the console, `top` points below the upper edge of the window.
 pub(crate) fn show<H: Host>(
     host: &mut H,
-    ctx: &egui::Context,
+    ctx: &ui_shell::Context,
     state: &mut UiState,
     top: f32,
     actions: &mut Vec<Action>,
@@ -105,7 +106,7 @@ pub(crate) fn show<H: Host>(
 }
 
 fn frame(
-    ui: &mut egui::Ui,
+    ui: &mut ui_shell::Ui,
     panel: &mut Panel,
     state: &mut UiState,
     actions: &mut Vec<Action>,
@@ -143,10 +144,10 @@ fn frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{pos2, Event, ImeEvent, Pos2, Rect};
+    use crate::ui_shell::{pos2, Event, ImeEvent, Pos2, Rect};
 
     struct Harness {
-        ctx: egui::Context,
+        ctx: ui_shell::Context,
         console: Console,
         state: UiState,
         top: f32,
@@ -156,7 +157,7 @@ mod tests {
     impl Harness {
         fn new() -> Self {
             let mut h = Self {
-                ctx: egui::Context::default(),
+                ctx: ui_shell::Context::default(),
                 console: Console::new(Panels::default().fonts()),
                 state: UiState::default(),
                 top: 34.0,
@@ -172,7 +173,7 @@ mod tests {
         fn frame(&mut self, events: Vec<Event>) -> Vec<Action> {
             let mut actions = vec![];
             self.time += 0.02;
-            let input = egui::RawInput {
+            let input = ui_shell::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
                 time: Some(self.time),
                 events,
@@ -189,9 +190,9 @@ mod tests {
         fn click(&mut self, at: Pos2) -> Vec<Action> {
             let button = |pressed| Event::PointerButton {
                 pos: at,
-                button: egui::PointerButton::Primary,
+                button: ui_shell::PointerButton::Primary,
                 pressed,
-                modifiers: egui::Modifiers::NONE,
+                modifiers: ui_shell::Modifiers::NONE,
             };
             let mut actions = self.frame(vec![Event::PointerMoved(at)]);
             actions.extend(self.frame(vec![button(true)]));
@@ -255,9 +256,9 @@ mod tests {
         assert!(h.window().top() >= 34.0);
         let button = |pos, pressed| Event::PointerButton {
             pos,
-            button: egui::PointerButton::Primary,
+            button: ui_shell::PointerButton::Primary,
             pressed,
-            modifiers: egui::Modifiers::NONE,
+            modifiers: ui_shell::Modifiers::NONE,
         };
         let up = pos2(grab.x, 2.0);
         h.frame(vec![Event::PointerMoved(grab)]);

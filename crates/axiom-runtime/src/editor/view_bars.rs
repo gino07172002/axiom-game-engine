@@ -10,8 +10,9 @@ use super::steps::SNAP_WIDTH;
 use super::viewport::ViewMode;
 use super::window::{At, Window};
 use super::{theme, Action, Editor, Tool};
+use crate::ui_shell;
+use crate::ui_shell::Ui;
 use crate::world::WorldRuntime;
-use egui::Ui;
 
 /// A square button with an icon that is on or off, for a registry command.
 struct Switch {
@@ -257,7 +258,7 @@ impl Editor {
     }
 
     /// The window under the snap button.
-    fn snap_window(&mut self, ctx: &egui::Context, panel: &Panel) {
+    fn snap_window(&mut self, ctx: &ui_shell::Context, panel: &Panel) {
         let button = panel.rect(STEPS.id).filter(|_| self.snap_open);
         let Some(button) = button else {
             self.snap_open = false;
@@ -265,19 +266,19 @@ impl Editor {
         };
         let window = Window {
             name: "snap.window",
-            size: egui::vec2(SNAP_WIDTH, self.panels.bar_height("snap_steps")),
-            at: At::Place(button.left_bottom() + egui::vec2(0.0, 2.0)),
-            order: egui::Order::Foreground,
+            size: ui_shell::vec2(SNAP_WIDTH, self.panels.bar_height("snap_steps")),
+            at: At::Place(button.left_bottom() + ui_shell::vec2(0.0, 2.0)),
+            order: ui_shell::Order::Foreground,
             ..Default::default()
         };
         let place = super::window::place(ctx, window.name);
         self.show_window(ctx, window, |e, ui| e.snap_fields(ui));
         // A press elsewhere closes it; one on the button is the button's.
         let beside =
-            |at: egui::Pos2| !button.contains(at) && !place.is_some_and(|p| p.contains(at));
+            |at: ui_shell::Pos2| !button.contains(at) && !place.is_some_and(|p| p.contains(at));
         self.snap_open = !ctx.input(|i| {
             let pressed = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(beside);
-            pressed || i.key_pressed(egui::Key::Escape)
+            pressed || i.key_pressed(ui_shell::Key::Escape)
         });
     }
 
@@ -291,7 +292,7 @@ impl Editor {
         self.panel_menu = panel.rect(id).map(|place| PanelMenu {
             panel: "scene_bar",
             id,
-            at: place.left_bottom() + egui::vec2(0.0, 2.0),
+            at: place.left_bottom() + ui_shell::vec2(0.0, 2.0),
             items: Box::new(items),
         });
         ui.ctx().request_repaint();

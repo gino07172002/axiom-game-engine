@@ -1,11 +1,12 @@
 //! The preferences that are numbers, as fields in the window under the snap button and in
-//! Preferences, and the rest of that window. Drawn by Axiom UI in egui's frames (GAPS.md G-82).
+//! Preferences, and the rest of that window.
 use super::bars::{hex, Values};
 use super::panel::{Panel, Spec};
 use super::parts::{control, Control, FIELD};
 use super::window::{At, Window};
 use super::{theme, Editor};
-use egui::Ui;
+use crate::ui_shell;
+use crate::ui_shell::Ui;
 
 const WIDTH: f32 = 340.0;
 pub(super) const SNAP_WIDTH: f32 = 190.0;
@@ -118,14 +119,14 @@ impl Editor {
         });
     }
 
-    pub(super) fn preferences_window(&mut self, ctx: &egui::Context) {
+    pub(super) fn preferences_window(&mut self, ctx: &ui_shell::Context) {
         if !self.show_prefs {
             return;
         }
         let window = Window {
             name: "preferences.window",
             title: "Preferences",
-            size: egui::vec2(WIDTH, self.panels.bar_height("preferences")),
+            size: ui_shell::vec2(WIDTH, self.panels.bar_height("preferences")),
             at: At::Free,
             close: true,
             ..Default::default()

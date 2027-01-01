@@ -4,9 +4,9 @@ use super::bars::{hex, Values};
 use super::form_view::{self, About, FormView, Menu, Names};
 use super::panel::{self, Panel};
 use super::{form, theme};
+use crate::ui_shell::Ui;
 use anyhow::Result;
 use axiom_core::World;
-use egui::Ui;
 use serde_json::Value;
 
 /// A part of the world as its form shows it: also the fields it leaves out.
@@ -184,7 +184,7 @@ impl Shown {
         &self,
         panel: &Panel,
         place: &Place,
-        rects: &mut std::collections::HashMap<String, egui::Rect>,
+        rects: &mut std::collections::HashMap<String, crate::ui_shell::Rect>,
     ) {
         if let Some(sheet) = &self.sheet {
             let about = about(place, &sheet.spec, &sheet.base);
@@ -218,7 +218,7 @@ pub(super) fn title(id: &str) -> String {
 pub(super) fn settled(ui: &Ui, saving: usize) -> bool {
     let held = ui.input(|i| i.pointer.any_down());
     let typing = panel::typing(ui.ctx());
-    !held && !typing && saving == 0 && !ui.ctx().memory(|m| m.any_popup_open())
+    !held && !typing && saving == 0
 }
 
 /// An edit that is not over: the field that was typed in still has the keyboard for a frame.

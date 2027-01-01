@@ -6,6 +6,7 @@ use super::inspector::View;
 use super::rows::{Cell, Click, Row, GAP, TOOL};
 use super::theme::{ACCENT, CARD, CONTROL, MUTED, PREFAB, TEXT, WARNING};
 use super::{Draft, Editor};
+use crate::ui_shell;
 use axiom_core::path::PathSpline;
 use axiom_core::{Entity, Prefab, World};
 use serde_json::Value;
@@ -61,9 +62,15 @@ fn keys(row: &mut Row, all: &[(&str, bool)]) {
 
 /// The places of the parts of a header in its row, by their names.
 #[cfg(test)]
-fn places(row: egui::Rect, tools: usize) -> (egui::Rect, egui::Rect, Vec<egui::Rect>) {
+fn places(
+    row: ui_shell::Rect,
+    tools: usize,
+) -> (ui_shell::Rect, ui_shell::Rect, Vec<ui_shell::Rect>) {
     let place = |x: f32, w: f32| {
-        egui::Rect::from_min_size(row.min + egui::vec2(x, 0.0), egui::vec2(w, row.height()))
+        ui_shell::Rect::from_min_size(
+            row.min + ui_shell::vec2(x, 0.0),
+            ui_shell::vec2(w, row.height()),
+        )
     };
     (
         place(6.0, TURN),
@@ -73,11 +80,11 @@ fn places(row: egui::Rect, tools: usize) -> (egui::Rect, egui::Rect, Vec<egui::R
 }
 
 #[cfg(test)]
-fn places_of_tools(row: egui::Rect, tools: usize) -> Vec<egui::Rect> {
+fn places_of_tools(row: ui_shell::Rect, tools: usize) -> Vec<ui_shell::Rect> {
     let tool = |at: usize| {
         let right = 6.0 + at as f32 * (TOOL + GAP) + TOOL;
-        let min = egui::pos2(row.max.x - right, row.min.y);
-        egui::Rect::from_min_size(min, egui::vec2(TOOL, row.height()))
+        let min = ui_shell::pos2(row.max.x - right, row.min.y);
+        ui_shell::Rect::from_min_size(min, ui_shell::vec2(TOOL, row.height()))
     };
     (0..tools).map(tool).collect()
 }
@@ -196,7 +203,7 @@ impl List<'_> {
         &self,
         panel: &super::panel::Panel,
         form: &super::form_view::FormView,
-        rects: &mut std::collections::HashMap<String, egui::Rect>,
+        rects: &mut std::collections::HashMap<String, ui_shell::Rect>,
     ) {
         let kinds = [
             "component:",
@@ -251,12 +258,12 @@ impl List<'_> {
                 }
             }
         }
-        let list = panel.rect("rows").unwrap_or(egui::Rect::NOTHING);
+        let list = panel.rect("rows").unwrap_or(ui_shell::Rect::NOTHING);
         if let (Some(at), Some(row)) = (form.own("components"), place("components")) {
             let all = axiom_ui::Rect::new(list.min.x, list.min.y, list.width(), list.height());
             if let Some(button) = panel.rows().button(all, at) {
                 let (from, to) = (list.min.x + button.x, list.min.x + button.right());
-                let place = egui::Rect::from_x_y_ranges(from..=to, row.y_range());
+                let place = ui_shell::Rect::from_x_y_ranges(from..=to, row.top()..=row.bottom());
                 rects.insert("component:add".into(), place);
             }
         }
@@ -268,11 +275,11 @@ impl List<'_> {
         for (name, both) in keyed {
             for (at, key) in both.into_iter().enumerate() {
                 if let Some(row) = place(name) {
-                    let min = row.min + egui::vec2(6.0 + at as f32 * (KEY + GAP), 0.0);
+                    let min = row.min + ui_shell::vec2(6.0 + at as f32 * (KEY + GAP), 0.0);
                     let key = format!("inspector:{key}");
                     rects.insert(
                         key,
-                        egui::Rect::from_min_size(min, egui::vec2(KEY, row.height())),
+                        ui_shell::Rect::from_min_size(min, ui_shell::vec2(KEY, row.height())),
                     );
                 }
             }
@@ -423,7 +430,7 @@ fn turn(row: &mut Row, open: bool) {
     });
 }
 
-fn icon_of(icon: Icon, tint: egui::Color32) -> Cell {
+fn icon_of(icon: Icon, tint: ui_shell::Color32) -> Cell {
     Cell::Icon {
         icon,
         size: 15.0,

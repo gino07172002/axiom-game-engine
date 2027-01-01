@@ -6,9 +6,9 @@ use super::super::panel::{icon, Panel, Spec};
 use super::super::parts::{control, list, opens, record, text, Control, BUTTON};
 use super::super::{theme, Editor};
 use super::{tick_at, Ability, AnimUi, Intent, Model, LABELS, MARKER, ROW, RULER};
+use crate::ui_shell::{pos2, vec2, Align2, Color32, Pos2, Rect, Ui, Vec2};
 use axiom_core::ops::AbilityEventEdit;
 use axiom_ui::PointerButton;
-use egui::{pos2, vec2, Align2, Color32, Pos2, Rect, Ui, Vec2};
 use std::collections::BTreeMap;
 
 type Clips = BTreeMap<String, f32>;

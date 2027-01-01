@@ -10,8 +10,8 @@ use super::rows::{Cell, Row, Rows, RowsWidget, Text};
 use super::theme::{self, ACCENT, MUTED, TEXT, WARNING};
 use super::ui::truncate;
 use super::{ghost::GhostSource, graph, Action, Dock, Draft, Editor};
+use crate::ui_shell::{Color32, Ui};
 use axiom_ui::PointerButton;
-use egui::{Color32, Ui};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, MutexGuard};
 

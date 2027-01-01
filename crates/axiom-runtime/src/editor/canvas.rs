@@ -6,12 +6,13 @@
 //! pixels from the canvas' top left corner. [`View`] maps them to a content that pans and zooms.
 use super::rows::{color, family, wide};
 use super::ui_canvas::Scene;
+use crate::ui_shell;
+use crate::ui_shell::{pos2, vec2, Align2, Color32, Pos2, Stroke, Vec2};
 use axiom_ui::{
     indexmap::IndexMap, Affine2D, DisplayCmd, FillRule, MeshVertex, PaintFill, PointerButton, Rect,
     ResourceHandle, Shape, StrokeStyle, TextAlign, TextMeasurer, TypedValue, WidgetEventCtx,
     WidgetPaintCtx, WidgetPaintProvider,
 };
-use egui::{pos2, vec2, Align, Align2, Color32, Pos2, Stroke, Vec2};
 use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::RangeInclusive;
@@ -151,16 +152,16 @@ pub(crate) struct Canvas {
     pub paints: usize,
     /// Named places of the last drawing.
     #[cfg(test)]
-    pub places: Vec<(String, egui::Rect)>,
+    pub places: Vec<(String, ui_shell::Rect)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum Mark {
     Draw(DisplayCmd),
     Label(Label),
-    Clip(egui::Rect, Vec<Mark>),
+    Clip(ui_shell::Rect, Vec<Mark>),
     /// Drawn elsewhere: its corner, how much larger it is shown, and the part that shows.
-    Scene(Scene, Pos2, f32, egui::Rect),
+    Scene(Scene, Pos2, f32, ui_shell::Rect),
 }
 
 /// A text on a background of its own size.
@@ -223,8 +224,8 @@ impl Canvas {
     #[cfg(test)]
     pub(crate) fn mark(
         &self,
-        canvas: Option<egui::Rect>,
-        rects: &mut std::collections::HashMap<String, egui::Rect>,
+        canvas: Option<ui_shell::Rect>,
+        rects: &mut std::collections::HashMap<String, ui_shell::Rect>,
     ) {
         if let Some(canvas) = canvas {
             let places = self.places.iter();
@@ -315,7 +316,7 @@ impl Canvas {
 pub(crate) struct Painter<'a> {
     marks: &'a mut Vec<Mark>,
     #[cfg(test)]
-    places: &'a mut Vec<(String, egui::Rect)>,
+    places: &'a mut Vec<(String, ui_shell::Rect)>,
 }
 
 fn line_style((width, ink): (f32, Color32)) -> StrokeStyle {
@@ -343,7 +344,7 @@ impl Painter<'_> {
     /// `edge` (width, colour) is drawn inside the rectangle.
     pub(crate) fn rect(
         &mut self,
-        rect: egui::Rect,
+        rect: ui_shell::Rect,
         radius: f32,
         fill: Color32,
         edge: Option<(f32, Color32)>,
@@ -354,7 +355,12 @@ impl Painter<'_> {
     }
 
     /// A picture of `size` texels.
-    pub(crate) fn picture(&mut self, rect: egui::Rect, texture: ResourceHandle, size: [f32; 2]) {
+    pub(crate) fn picture(
+        &mut self,
+        rect: ui_shell::Rect,
+        texture: ResourceHandle,
+        size: [f32; 2],
+    ) {
         self.marks.push(Mark::Draw(DisplayCmd::DrawImage {
             texture,
             src_rect: Rect::new(0.0, 0.0, size[0], size[1]),
@@ -397,7 +403,7 @@ impl Painter<'_> {
     }
 
     /// Rectangles whose left and right side have a colour each.
-    pub(crate) fn blends(&mut self, parts: impl Iterator<Item = (egui::Rect, [Color32; 2])>) {
+    pub(crate) fn blends(&mut self, parts: impl Iterator<Item = (ui_shell::Rect, [Color32; 2])>) {
         let (mut vertices, mut indices) = (vec![], vec![]);
         for (r, [a, b]) in parts {
             let base = vertices.len() as u32;
@@ -435,11 +441,7 @@ impl Painter<'_> {
 
     fn run(&mut self, at: Pos2, align: Align2, text: &str, size: f32, ink: Color32, mono: bool) {
         // Axiom UI places a line by its middle.
-        let half = match align.y() {
-            Align::Min => size * 0.6,
-            Align::Center => 0.0,
-            Align::Max => size * -0.6,
-        };
+        let half = size * (0.6 - 1.2 * align.0.y);
         self.marks.push(Mark::Draw(DisplayCmd::DrawGlyphRun {
             font_family: family(mono).into(),
             text: text.to_owned(),
@@ -448,10 +450,10 @@ impl Painter<'_> {
             size,
             weight: 400,
             color: color(ink),
-            align: match align.x() {
-                Align::Min => TextAlign::Left,
-                Align::Center => TextAlign::Center,
-                Align::Max => TextAlign::Right,
+            align: match align.0.x {
+                0.0 => TextAlign::Left,
+                0.5 => TextAlign::Center,
+                _ => TextAlign::Right,
             },
             max_width: None,
             glyphs: vec![],
@@ -474,7 +476,7 @@ impl Painter<'_> {
     }
 
     /// What `draw` draws shows only inside `rect`.
-    pub(crate) fn clip(&mut self, rect: egui::Rect, draw: impl FnOnce(&mut Painter)) {
+    pub(crate) fn clip(&mut self, rect: ui_shell::Rect, draw: impl FnOnce(&mut Painter)) {
         let mut marks = vec![];
         draw(&mut Painter {
             marks: &mut marks,
@@ -488,7 +490,7 @@ impl Painter<'_> {
 
     /// Names a place, for the tests.
     #[cfg(test)]
-    pub(crate) fn place(&mut self, name: String, rect: egui::Rect) {
+    pub(crate) fn place(&mut self, name: String, rect: ui_shell::Rect) {
         self.places.push((name, rect));
     }
 }
@@ -501,7 +503,8 @@ fn lay_out(m: &dyn TextMeasurer, marks: &[Mark], out: &mut Vec<DisplayCmd>) {
                 let (text, size) = (&label.text, label.size);
                 let width = wide(m, text, size, label.mono);
                 let room = vec2(width, size * 1.35) + label.pad * 2.0;
-                let place = label.align.anchor_size(label.at, room);
+                let by = vec2(room.x * label.align.0.x, room.y * label.align.0.y);
+                let place = ui_shell::Rect::from_min_size(label.at - by, room);
                 let mut both = vec![];
                 let mut painter = Painter {
                     marks: &mut both,
@@ -531,7 +534,7 @@ fn lay_out(m: &dyn TextMeasurer, marks: &[Mark], out: &mut Vec<DisplayCmd>) {
     }
 }
 
-fn clip(r: egui::Rect, children: Vec<DisplayCmd>) -> DisplayCmd {
+fn clip(r: ui_shell::Rect, children: Vec<DisplayCmd>) -> DisplayCmd {
     DisplayCmd::Clip {
         shape: Shape::rect(r.left(), r.top(), r.width(), r.height()),
         rule: FillRule::EvenOdd,
@@ -549,7 +552,7 @@ impl CanvasCell {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// A drawing for this canvas at `area` of the window, made anew each frame.
-    pub(crate) fn sketch(&self, ctx: &egui::Context, area: egui::Rect) -> Sketch {
+    pub(crate) fn sketch(&self, ctx: &ui_shell::Context, area: ui_shell::Rect) -> Sketch {
         let mut marks = std::mem::take(&mut self.get().spare);
         marks.clear();
         Sketch {
@@ -614,16 +617,16 @@ impl CanvasCell {
 /// compared with the last picture instead of a key. It takes no input.
 pub(crate) struct Sketch {
     marks: RefCell<Vec<Mark>>,
-    area: egui::Rect,
-    ctx: egui::Context,
+    area: ui_shell::Rect,
+    ctx: ui_shell::Context,
 }
 
 impl Sketch {
-    pub(crate) fn area(&self) -> egui::Rect {
+    pub(crate) fn area(&self) -> ui_shell::Rect {
         self.area
     }
 
-    pub(crate) fn ctx(&self) -> &egui::Context {
+    pub(crate) fn ctx(&self) -> &ui_shell::Context {
         &self.ctx
     }
 
@@ -642,7 +645,9 @@ impl Sketch {
     pub(crate) fn line(&self, [a, b]: [Pos2; 2], stroke: Stroke) {
         // Of a scene most lines can be beside the view.
         let near = self.area.expand(stroke.width + 1.0);
-        let beside = egui::Rect::from_two_pos(a, b).intersect(near).is_negative();
+        let beside = ui_shell::Rect::from_two_pos(a, b)
+            .intersect(near)
+            .is_negative();
         if a.is_finite() && b.is_finite() && !beside {
             let (a, b) = (self.to(a), self.to(b));
             self.on(|p| p.line(a, b, stroke.width, stroke.color));
@@ -653,13 +658,19 @@ impl Sketch {
         let tip = from + by;
         self.line([from, tip], stroke);
         for turn in [-0.1, 0.1] {
-            let back = egui::emath::Rot2::from_angle(turn * std::f32::consts::TAU) * by * 0.25;
+            let back = ui_shell::Rot2::from_angle(turn * std::f32::consts::TAU) * by * 0.25;
             self.line([tip, tip - back], stroke);
         }
     }
 
     /// `edge` is drawn inside the rectangle.
-    pub(crate) fn rect(&self, rect: egui::Rect, radius: f32, fill: Color32, edge: Option<Stroke>) {
+    pub(crate) fn rect(
+        &self,
+        rect: ui_shell::Rect,
+        radius: f32,
+        fill: Color32,
+        edge: Option<Stroke>,
+    ) {
         if rect.is_finite() && rect.is_positive() {
             let rect = rect.translate(-self.area.min.to_vec2());
             self.on(|p| p.rect(rect, radius, fill, edge.map(|e| (e.width, e.color))));
@@ -689,7 +700,7 @@ impl Sketch {
     }
 
     /// `scene` with its corner at `at`, `scale` times as large; what is outside `shown` is not.
-    pub(super) fn scene(&self, scene: &Scene, at: Pos2, scale: f32, shown: egui::Rect) {
+    pub(super) fn scene(&self, scene: &Scene, at: Pos2, scale: f32, shown: ui_shell::Rect) {
         let shown = shown.intersect(self.area);
         if shown.is_positive() && !scene.0.is_empty() {
             let shown = shown.translate(-self.area.min.to_vec2());
@@ -723,7 +734,7 @@ impl Sketch {
     }
 
     /// Covers the corners of `rect` outside a rounded rectangle.
-    pub(crate) fn round_corners(&self, rect: egui::Rect, radius: f32, color: Color32) {
+    pub(crate) fn round_corners(&self, rect: ui_shell::Rect, radius: f32, color: Color32) {
         const STEPS: usize = 6;
         for (corner, side, start) in [
             (rect.left_top(), vec2(1.0, 1.0), 2.0),
@@ -772,7 +783,7 @@ impl WidgetPaintProvider for CanvasWidget {
         let r = ctx.rect;
         // One that is out of room draws nothing: an empty clip is refused with the whole list.
         if r.w > 0.0 && r.h > 0.0 {
-            let all = egui::Rect::from_min_size(Pos2::ZERO, vec2(r.w, r.h));
+            let all = ui_shell::Rect::from_min_size(Pos2::ZERO, vec2(r.w, r.h));
             out.push(DisplayCmd::Group {
                 matrix: Affine2D::translate(r.x, r.y),
                 children: vec![clip(all, canvas.laid.clone())],
@@ -824,8 +835,8 @@ mod tests {
     #[test]
     fn a_sketch_is_another_picture_only_when_something_in_it_changed() {
         let cell = CanvasCell::default();
-        let area = egui::Rect::from_min_size(pos2(100.0, 50.0), vec2(200.0, 100.0));
-        let ctx = egui::Context::default();
+        let area = ui_shell::Rect::from_min_size(pos2(100.0, 50.0), vec2(200.0, 100.0));
+        let ctx = ui_shell::Context::default();
         let stroke = Stroke::new(1.0_f32, Color32::WHITE);
         let show = |x: f32, text: &str| {
             let sketch = cell.sketch(&ctx, area);
@@ -995,9 +1006,9 @@ mod tests {
         };
         let scene = Scene(std::sync::Arc::new(vec![line]));
         let cell = CanvasCell::default();
-        let area = egui::Rect::from_min_size(pos2(100.0, 50.0), vec2(200.0, 100.0));
-        let sketch = cell.sketch(&egui::Context::default(), area);
-        let shown = egui::Rect::from_min_max(pos2(90.0, 60.0), pos2(180.0, 400.0));
+        let area = ui_shell::Rect::from_min_size(pos2(100.0, 50.0), vec2(200.0, 100.0));
+        let sketch = cell.sketch(&ui_shell::Context::default(), area);
+        let shown = ui_shell::Rect::from_min_max(pos2(90.0, 60.0), pos2(180.0, 400.0));
         sketch.scene(&scene, pos2(110.0, 40.0), 2.0, shown);
         assert!(cell.show(sketch));
         let canvas = cell.get();
@@ -1031,5 +1042,36 @@ mod tests {
             assert_eq!(c.paint(key(n), draw), drawn, "{n}");
             assert_eq!(c.marks.len(), 1);
         }
+    }
+
+    #[test]
+    fn a_label_hangs_on_its_point() {
+        let middle = |align| {
+            let label = Label {
+                at: pos2(100.0, 50.0),
+                align,
+                text: "label".into(),
+                size: 10.0,
+                mono: false,
+                pad: vec2(4.0, 1.0),
+                radius: 3.0,
+                ink: Color32::WHITE,
+                back: Color32::BLACK,
+            };
+            let measurer = axiom_ui::HeuristicTextMeasurer;
+            let width = wide(&measurer, &label.text, label.size, false) + 8.0;
+            let mut out = vec![];
+            lay_out(&measurer, &[Mark::Label(label)], &mut out);
+            let at = out.iter().find_map(|c| match c {
+                DisplayCmd::DrawGlyphRun { x, y, .. } => Some(pos2(*x, *y)),
+                _ => None,
+            });
+            let by = at.expect("its text") - pos2(100.0, 50.0);
+            [by.x / width, by.y / 15.5].map(|v| (v * 100.0).round())
+        };
+        assert_eq!(middle(Align2::CENTER_CENTER), [0.0, 0.0]);
+        assert_eq!(middle(Align2::LEFT_TOP), [50.0, 50.0]);
+        assert_eq!(middle(Align2::RIGHT_TOP), [-50.0, 50.0]);
+        assert_eq!(middle(Align2::LEFT_BOTTOM), [50.0, -50.0]);
     }
 }

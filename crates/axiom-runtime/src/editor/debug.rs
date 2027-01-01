@@ -14,8 +14,9 @@ use super::rows::{Cell, Row, Text};
 use super::theme::{self, ACCENT, CARD, ERROR, MUTED, SUCCESS, TEXT, WARNING};
 use super::{Action, Editor};
 use crate::gpu_timing::{GpuFrame, Section, SECTIONS};
+use crate::ui_shell;
+use crate::ui_shell::Ui;
 use crate::world::WorldRuntime;
-use egui::Ui;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
@@ -52,7 +53,7 @@ impl Level {
             Level::Error => "error",
         }
     }
-    pub(super) fn color(self) -> egui::Color32 {
+    pub(super) fn color(self) -> ui_shell::Color32 {
         match self {
             Level::Info => MUTED,
             Level::Warn => WARNING,
@@ -471,7 +472,7 @@ impl TraceKind {
             TraceKind::State => "state",
         }
     }
-    fn color(self) -> egui::Color32 {
+    fn color(self) -> ui_shell::Color32 {
         match self {
             TraceKind::Event => ACCENT,
             TraceKind::Rule => theme::PREFAB,
@@ -1418,7 +1419,7 @@ impl Editor {
                     self.panel_menu = panel.rect("source").map(|r| PanelMenu {
                         panel: "console",
                         id: "console_source",
-                        at: r.left_bottom() + egui::vec2(0.0, 2.0),
+                        at: r.left_bottom() + ui_shell::vec2(0.0, 2.0),
                         items: Box::new(items),
                     });
                     ui.ctx().request_repaint();

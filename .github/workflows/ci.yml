@@ -67,16 +67,16 @@ jobs:
 
       # Engine/gameplay boundary (docs/plans/engine-separation): the generic runtime and the
       # neutral player depend on no gameplay crate, and the single-genre RTS player on no other
-      # genre. Fails the build when a forbidden crate re-enters a closure.
+      # genre; none of them on egui. Fails the build when a forbidden crate re-enters a closure.
       - name: Dependency boundary
         shell: pwsh
         run: |
           cargo metadata --format-version 1 | Out-File -Encoding ascii metadata.json
-          node scripts/dep-closure.cjs metadata.json axiom-runtime axiom-core --forbid "axiom-bake,axiom-official,axiom-devtools,axiom-plugin-*,axiom-fps,axiom-rts,axiom-action,axiom-combat,axiom-cli"
+          node scripts/dep-closure.cjs metadata.json axiom-runtime axiom-core --forbid "axiom-bake,axiom-official,axiom-devtools,axiom-plugin-*,axiom-fps,axiom-rts,axiom-action,axiom-combat,axiom-cli,egui*,epaint*,emath,ecolor"
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          node scripts/dep-closure.cjs metadata.json axiom-player-neutral axiom-player --forbid "axiom-bake,axiom-official,axiom-devtools,axiom-plugin-*,axiom-fps,axiom-rts,axiom-action,axiom-combat,axiom-cli"
+          node scripts/dep-closure.cjs metadata.json axiom-player-neutral axiom-player --forbid "axiom-bake,axiom-official,axiom-devtools,axiom-plugin-*,axiom-fps,axiom-rts,axiom-action,axiom-combat,axiom-cli,egui*,epaint*,emath,ecolor"
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          node scripts/dep-closure.cjs metadata.json axiom-player-rts --forbid "axiom-bake,axiom-official,axiom-devtools,axiom-cli,axiom-fps,axiom-action,axiom-plugin-fps,axiom-plugin-action,axiom-plugin-rhythm,axiom-plugin-showcase"
+          node scripts/dep-closure.cjs metadata.json axiom-player-rts --forbid "axiom-bake,axiom-official,axiom-devtools,axiom-cli,axiom-fps,axiom-action,axiom-plugin-fps,axiom-plugin-action,axiom-plugin-rhythm,axiom-plugin-showcase,egui*,epaint*,emath,ecolor"
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
       # A third-party plugin outside the workspace, built only against the public SDK.

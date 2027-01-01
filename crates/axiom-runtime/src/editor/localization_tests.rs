@@ -1,9 +1,10 @@
 //! The Localization tab driven by real input.
 use super::panel_tests::{picture, Harness};
 use super::Action;
+use crate::ui_shell;
+use crate::ui_shell::{Event, Key, Modifiers, PointerButton, Pos2};
 use axiom_core::ops::LocIssue;
 use axiom_core::World;
-use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 use serde_json::{json, Map, Value};
 
 fn world(keys: usize, locales: &[&str]) -> World {
@@ -269,7 +270,7 @@ fn a_key_after_a_press_outside_the_field_is_a_shortcut_again() {
     assert!(h.editor.tool == super::Tool::Move, "typed");
     // The line above the rows.
     let rows = h.editor.panels.rect_of("localization", "rows");
-    let mut events = click_events(rows.min + egui::vec2(20.0, -10.0));
+    let mut events = click_events(rows.min + ui_shell::vec2(20.0, -10.0));
     events.push(key(Key::Q));
     h.run(events);
     h.frame();

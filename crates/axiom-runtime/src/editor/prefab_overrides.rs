@@ -8,6 +8,7 @@
 //! overridden keys above the text.
 //! The sets are computed once per revision and selected object, never per frame.
 use super::{theme, Action, Editor};
+use crate::ui_shell;
 use axiom_core::ops;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -210,7 +211,7 @@ pub(super) struct Entry {
 
 impl OverrideSet {
     /// The colour of the mark of a field.
-    pub(super) fn ink(mark: Mark) -> egui::Color32 {
+    pub(super) fn ink(mark: Mark) -> ui_shell::Color32 {
         if mark.strong() {
             theme::PREFAB
         } else {
