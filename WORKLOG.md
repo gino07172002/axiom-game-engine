@@ -1,5 +1,19 @@
 # WORKLOG
 
+## 2027-01-02 — Claude (Opus 5.6) — E-30: full-rate stereo and streamed file clips (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `ed9b363`.
+
+**Done:** `file.quality` of an audio clip: `compact` (default, as before), `full` (own rate and channels), `stream` (the same, decoded while it plays by its own thread, up to 30 minutes). The output mixes at 48 kHz instead of 22,050 Hz.
+
+**Checked:** full gate (debug) 2140 passed / 0 failed / 14 ignored, fmt, clippy, doc, external plugin fixture, B1-B3; 18 of 18 mutants caught; smoke scripts m2 (with m0, m1, m15), combat and editor pass; 37 of 37 effects pictures identical to the batch before. The release executable streamed the song of `audio-lab` through the audio device: one stream opened, no underruns, no errors, longest mix 0.25 ms (one voice, 510 buffers).
+
+**Not clean:** the script `effects-smoke-test.ps1` itself FAILED twice: its live step has 60 s for 900 frames, and the window got about 4 frames a second (80 frames took 20-28 s). An executable from before this change was just as slow at the same time (21-24 s against 20-21 s, debug), so the cause is the display of this machine at that hour. All checks of that step passed in a copy of the script that waits 400 s.
+
+**Not measured:** CPU cost of the 48 kHz mix with many voices and of decoding a stream. Nobody listened to it.
+
+**Next:** E-31 (echo of a room, walls and occlusion): written in the `tex` worktree, not built yet.
+
 ## 2027-01-01 — Claude (Opus 5.6) — E-10: flat mirrors (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `9e014e3`.
