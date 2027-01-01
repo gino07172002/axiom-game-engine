@@ -1,5 +1,19 @@
 # WORKLOG
 
+## 2027-01-02 — Claude (Opus 5.6) — E-31: echo of a room, walls and occlusion (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `faeb5ef`.
+
+**Done:** component `audio.zone` (echo while the listener is inside, `walls` that muffle sound between inside and outside) and `occlusion` of a spatial `audio.source` (a collider or a closed door between it and the listener muffles it).
+
+**Checked:** full gate (debug) 2153 passed / 0 failed / 14 ignored, fmt, clippy, doc, external plugin fixture, B1-B3; 24 of 24 mutants caught; smoke scripts m2 (with m0, m1, m15) and editor pass; 37 of 37 effects pictures identical to the batch before. Release executable on copies of `audio-lab`: the room is reported, the sound behind the wall is fully muffled, no underruns; longest mix with echo 0.46 ms in both runs, without it 0.31 and 1.02 ms (two voices, one machine, a maximum and not a mean).
+
+**Not clean:** the scripts `combat-smoke-test.ps1` and `effects-smoke-test.ps1` FAILED as committed: both wait 60 s for a fixed number of window frames, and the window got about 4 frames a second. A debug executable of 2026-12-30 was as slow in the same minutes (effects 80 frames: 23 and 39 s against 25 and 26 s; combat 120 frames: 33 and 33 s against 29 and 33 s), so this change is not the cause. Copies of both scripts that wait 400 s passed, for effects without the station pictures, which the first run had already taken. Why the window is that slow at night was not found out.
+
+**Not measured:** cost of the echo with many voices. Nobody listened to it.
+
+**Next:** the named engine gaps are done apart from the deferred ones (E-05 level of detail, E-15 streaming); then the remaining Axiom UI gaps.
+
 ## 2027-01-02 — Claude (Opus 5.6) — E-30: full-rate stereo and streamed file clips (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `ed9b363`.
