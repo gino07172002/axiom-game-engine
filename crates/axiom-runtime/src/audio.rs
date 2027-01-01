@@ -2,6 +2,7 @@
 //! cues and the `audio.spatial` voices (`audio_mix::Mixer`) into a WinMM wave-out stream. Device
 //! I/O only runs in the native host; headless runs never open a device.
 use crate::audio_mix::{ClipTable, Mixer, SharedVoices, VoiceParams, MAX_VOICES};
+use crate::audio_reverb::Room;
 use crate::audio_stream::{Streamer, Streams};
 use crate::world::{ActionMap, RuntimeRegistry, RuntimeState, RuntimeSystem};
 use anyhow::{ensure, Result};
@@ -186,6 +187,9 @@ const DEVICE_DISABLED: u32 = 3;
 struct Shared {
     voices: SharedVoices,
     streams: Arc<Streams>,
+    /// The listener's room: seconds, level and damping as f32 bits. Not read as one: a buffer
+    /// with a part of the next room's values does not matter.
+    room: [AtomicU32; 3],
     stop: AtomicBool,
     device: AtomicU32,
     /// Device error code when unavailable.
@@ -345,6 +349,11 @@ impl Output {
             _ => &self.silent,
         };
         self.shared.voices.publish(voices);
+        let room = spatial.map(|s| s.room()).unwrap_or_default();
+        for (atom, value) in (self.shared.room.iter()).zip([room.seconds, room.level, room.damping])
+        {
+            atom.store(value.to_bits(), Ordering::Relaxed);
+        }
     }
     /// Hands `table` to the stream worker, which is started when it is first needed.
     fn stream_from(&mut self, table: &Arc<ClipTable>) {
@@ -486,6 +495,12 @@ fn mix(shared: &Shared, mixer: &mut Mixer, out: &mut [i16]) {
         mixer.set_params(&voices);
     }
     let gain = |g: &AtomicU32| f32::from_bits(g.load(Ordering::Relaxed));
+    let [seconds, level, damping] = [0, 1, 2].map(|k| gain(&shared.room[k]));
+    mixer.set_room(Room {
+        seconds,
+        level,
+        damping,
+    });
     mixer.set_master(gain(&shared.master));
     mixer.set_buses(gain(&shared.music), gain(&shared.sfx));
     mixer.render(out);

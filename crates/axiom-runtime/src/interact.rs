@@ -163,7 +163,7 @@ struct Pose {
 
 /// What decides whether a view is on the targets with `aim`: the cameras, and what blocks sight
 /// (the shapes that block follow cameras).
-struct Sight {
+pub(crate) struct Sight {
     /// Slots with `render.camera`, ascending.
     cameras: Vec<u32>,
     grid: BlockerGrid,
@@ -179,7 +179,7 @@ const FLUSH: f32 = 0.05;
 const MAX_SIGHT_TESTS: usize = 512;
 
 impl Sight {
-    fn new(state: &RuntimeState) -> Result<Self> {
+    pub(crate) fn new(state: &RuntimeState) -> Result<Self> {
         let c = &state.compiled;
         let blockers = crate::collision::blockers(state)?;
         // A rectangle on the map says nothing of how high it is.
@@ -210,9 +210,14 @@ impl Sight {
         })
     }
 
+    /// Moves what moves to where it is in this step.
+    pub(crate) fn place(&mut self, state: &RuntimeState) {
+        self.moving.place(state);
+    }
+
     /// The first blocker of an active scene on `way` from `eye`, but for the interactor and the
     /// target with what hangs on them.
-    fn blocker(
+    pub(crate) fn blocker(
         &mut self,
         state: &RuntimeState,
         (eye, way): (Vec3, Vec3),
@@ -590,7 +595,7 @@ impl InteractSystem {
         let Some(sight) = &mut self.sight else {
             return;
         };
-        sight.moving.place(state);
+        sight.place(state);
         let c = &state.compiled;
         let mut first = None;
         for &camera in &sight.cameras {

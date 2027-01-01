@@ -358,6 +358,7 @@ pub(super) fn badges(world: &World, e: &Entity) -> Vec<(&'static str, Color32)> 
         ("tween.clips", "TWEEN", Color32::from_rgb(240, 150, 200)),
         ("audio.source", "SND", Color32::from_rgb(150, 230, 140)),
         ("audio.listener", "EAR", Color32::from_rgb(190, 170, 255)),
+        ("audio.zone", "ROOM", Color32::from_rgb(150, 210, 190)),
         ("camera.follow", "RIG", Color32::from_rgb(255, 214, 92)),
     ] {
         if has_component(world, e, component) {
@@ -386,6 +387,7 @@ pub(super) fn badge_meaning(text: &str) -> &'static str {
         "TWEEN" => "tween.clips (keyframed property animation)",
         "SND" => "audio.source (positional sound)",
         "EAR" => "audio.listener (where sounds are heard from)",
+        "ROOM" => "audio.zone (echo and walls for sounds)",
         "RIG" => "camera.follow (follows a target, stops in front of walls)",
         _ => "prefab instance",
     }
@@ -425,6 +427,8 @@ pub(super) fn entity_icon(world: &World, e: &Entity, branch: bool) -> (Icon, &'s
         (Icon::Audio, "Audio source")
     } else if has("audio.listener") {
         (Icon::AudioListener, "Audio listener")
+    } else if has("audio.zone") {
+        (Icon::Audio, "Audio zone")
     } else if has("animation.player") {
         (Icon::Skeleton, "Animated model")
     } else if has("render.mesh") || has("render.geometry") {

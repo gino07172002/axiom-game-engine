@@ -414,6 +414,12 @@ impl Registry {
             crate::audio::AudioListener
         ));
         typed!(r.component(
+            "audio.zone",
+            "audio",
+            crate::audio::zone_schema(),
+            crate::audio::AudioZone
+        ));
+        typed!(r.component(
             "camera.follow",
             "camera",
             crate::camera::follow_schema(),
@@ -665,6 +671,7 @@ impl Registry {
                 reads: vec![
                     "audio.source".into(),
                     "audio.listener".into(),
+                    "audio.zone".into(),
                     "audio.library".into(),
                     "core.transform".into(),
                 ],

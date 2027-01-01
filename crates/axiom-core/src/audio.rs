@@ -25,6 +25,8 @@ pub const MAX_LIBRARY_CLIPS: usize = 64;
 pub const MAX_CLIP_SECONDS: f32 = 20.0;
 /// PCM samples of all clips of one library together (16-bit mono: 16 MiB).
 pub const MAX_LIBRARY_SAMPLES: usize = 8 * 1024 * 1024;
+/// `audio.zone` components per world.
+pub const MAX_AUDIO_ZONES: usize = 64;
 /// `audio.source` components per world.
 pub const MAX_AUDIO_SOURCES: usize = 1024;
 /// Clip names a preset can create (`ops::add_audio_clip`, ACL `audio clip ID PRESET`).
@@ -484,6 +486,9 @@ pub enum AudioBus {
     Sfx,
     Music,
 }
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
 fn is_sfx(b: &AudioBus) -> bool {
     *b == AudioBus::Sfx
 }
@@ -524,6 +529,9 @@ pub struct AudioSource {
     /// Player volume it follows; sfx (default) or music.
     #[serde(default, skip_serializing_if = "is_sfx")]
     pub bus: AudioBus,
+    /// How much a wall or a closed door between it and the listener muffles it, 0..1.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub occlusion: f32,
 }
 
 impl AudioSource {
@@ -541,6 +549,7 @@ impl AudioSource {
             priority: 0,
             enabled: true,
             bus: AudioBus::Sfx,
+            occlusion: 0.0,
         }
     }
     pub fn validate(&self) -> Result<()> {
@@ -560,8 +569,110 @@ impl AudioSource {
             (-1000..=1000).contains(&self.priority),
             "priority must be -1000..1000"
         );
+        ensure!(within(self.occlusion, 0.0, 1.0), "occlusion must be 0..1");
+        ensure!(
+            self.spatial || self.occlusion == 0.0,
+            "occlusion needs a spatial source"
+        );
         Ok(())
     }
+}
+
+/// The echo of a room.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Reverb {
+    /// Time until the echo has faded by 60 dB.
+    pub seconds: f32,
+    /// Loudness of the echo next to the sound itself.
+    #[serde(default = "default_reverb_level")]
+    pub level: f32,
+    /// How fast the high tones of the echo fade: 0 tiles, 1 curtains and carpet.
+    #[serde(default = "half")]
+    pub damping: f32,
+}
+
+fn default_reverb_level() -> f32 {
+    0.3
+}
+
+/// A room as one hears it (`audio.zone`): a box at the entity's world position and rotation
+/// (scale ignored, like `trigger.zone`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AudioZone {
+    /// Half size along the entity's local X, Y, Z in meters.
+    pub half_extents: [f32; 3],
+    /// Heard by a listener inside, on every spatial sound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverb: Option<Reverb>,
+    /// How much its walls muffle a sound that is inside while the listener is outside, or the
+    /// other way round, 0..1.
+    #[serde(default)]
+    pub walls: f32,
+    /// Where zones with a reverb overlap, the higher one is heard, then the smaller one.
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+impl Default for AudioZone {
+    fn default() -> Self {
+        Self {
+            half_extents: [3.0, 1.5, 3.0],
+            reverb: Some(Reverb {
+                seconds: 1.0,
+                level: default_reverb_level(),
+                damping: 0.5,
+            }),
+            walls: 0.0,
+            priority: 0,
+            enabled: true,
+        }
+    }
+}
+
+impl AudioZone {
+    pub fn validate(&self) -> Result<()> {
+        let within = |v: f32, lo: f32, hi: f32| v.is_finite() && (lo..=hi).contains(&v);
+        ensure!(
+            self.half_extents.iter().all(|&v| within(v, 0.01, 1000.0)),
+            "half_extents must be 0.01..1000 meters"
+        );
+        ensure!(within(self.walls, 0.0, 1.0), "walls must be 0..1");
+        ensure!(
+            (-1000..=1000).contains(&self.priority),
+            "priority must be -1000..1000"
+        );
+        if let Some(r) = &self.reverb {
+            ensure!(
+                within(r.seconds, 0.1, 10.0),
+                "reverb seconds must be 0.1..10"
+            );
+            ensure!(within(r.level, 0.0, 1.0), "reverb level must be 0..1");
+            ensure!(within(r.damping, 0.0, 1.0), "reverb damping must be 0..1");
+        }
+        Ok(())
+    }
+}
+
+/// What a fully muffled sound keeps of its loudness.
+const MUFFLED_GAIN: f32 = 0.3;
+/// The low-pass of a muffled sound: from just open to fully muffled, in Hz.
+const MUFFLED_HZ: (f32, f32) = (20_000.0, 500.0);
+
+/// Loudness factor and low-pass cutoff (Hz, 0 = none) of a sound muffled by `amount` (0..1).
+pub fn muffled(amount: f32) -> (f32, f32) {
+    if amount < 1e-3 {
+        return (1.0, 0.0);
+    }
+    let amount = amount.min(1.0);
+    let (open, shut) = MUFFLED_HZ;
+    (
+        1.0 - (1.0 - MUFFLED_GAIN) * amount,
+        open * (shut / open).powf(amount),
+    )
 }
 
 /// Which local axis the listener faces (its right ear is then on the right of that axis).
@@ -677,10 +788,23 @@ pub fn source_schema() -> Value {
         "rolloff": "inverse (default; min/d, faded to 0 over the last 10% before max) | linear (1 at min to 0 at max)",
         "priority": "integer -1000..1000, default 0: voices go to higher priority, then nearer, then authored order",
         "enabled": "bool, default true",
+        "occlusion": "0..1, default 0: how much walls and closed doors between it and the listener muffle it (softer and without high tones); what blocks sight blocks sound: physics.collider and nav.blocker boxes, not characters; spatial sources only",
         "pan": "constant power from the listener-relative horizontal direction (sin azimuth), pulled to the centre inside min_distance",
         "requires": "system audio.spatial (capability audio); spatial sources need core.transform",
         "actions": "audio.play {id, restart?} | audio.stop {id} | audio.inspect {id} | audio.summary; usable from runtime.bindings",
         "observe": "metrics `audio`: listener, voices with gain/left/right/pan per voiced source, stolen and culled counts"
+    })
+}
+
+pub fn zone_schema() -> Value {
+    json!({
+        "half_extents": "[x,y,z] meters 0.01..1000 (required): the box, at the entity's position and rotation (scale ignored)",
+        "reverb": "optional {seconds:0.1..10 until the echo is gone, level:0..1 (0.3), damping:0..1 (0.5; 0 tiles, 1 carpet)}: heard on every spatial sound while the listener is inside",
+        "walls": "0..1, default 0: how much a sound inside is muffled for a listener outside, and the other way round",
+        "priority": "integer -1000..1000, default 0: of overlapping zones with a reverb the highest is heard, then the smallest",
+        "enabled": "bool, default true",
+        "budget": format!("{MAX_AUDIO_ZONES} per world"),
+        "requires": "system audio.spatial and core.transform"
     })
 }
 
@@ -699,8 +823,9 @@ pub fn validate_world(
     world: &crate::World,
     sources: &[(&str, &AudioSource, bool)],
     listeners: &[(&str, &AudioListener, bool)],
+    zones: &[&str],
 ) -> Result<()> {
-    if sources.is_empty() && listeners.is_empty() {
+    if sources.is_empty() && listeners.is_empty() && zones.is_empty() {
         return Ok(());
     }
     let at = |id: &str, component: &str, field: &str| {
@@ -719,12 +844,23 @@ pub fn validate_world(
             ),
         ));
     }
+    if zones.len() > MAX_AUDIO_ZONES {
+        return Err(crate::Diagnostic::error(
+            "audio_budget",
+            "/entities",
+            format!(
+                "audio zone budget exceeded ({} > {MAX_AUDIO_ZONES})",
+                zones.len()
+            ),
+        ));
+    }
     if !world.systems.iter().any(|s| s == "audio.spatial") {
         let (id, component) = sources
             .first()
             .map(|s| (s.0, "audio.source"))
             .or_else(|| listeners.first().map(|l| (l.0, "audio.listener")))
-            .expect("sources or listeners is non-empty (checked above)");
+            .or_else(|| zones.first().map(|z| (*z, "audio.zone")))
+            .expect("one of them is non-empty (checked above)");
         return Err(crate::Diagnostic::error(
             "invalid_audio",
             at(id, component, ""),
@@ -818,15 +954,72 @@ mod tests {
     }
 
     #[test]
+    fn zones_and_occlusion_are_checked() {
+        let zone = |v: Value| serde_json::from_value::<AudioZone>(v).unwrap();
+        let pool = json!({"half_extents":[10.0,3.0,6.0],"reverb":{"seconds":2.5,"level":0.5,"damping":0.125},"walls":0.75,"priority":2,"enabled":false});
+        assert_eq!(json!(zone(pool.clone())), pool);
+        zone(pool).validate().unwrap();
+        AudioZone::default().validate().unwrap();
+        let plain = zone(json!({"half_extents":[1,1,1],"reverb":{"seconds":1}}));
+        let r = plain.reverb.unwrap();
+        assert_eq!((r.level, r.damping, plain.walls), (0.3, 0.5, 0.0));
+        for (bad, why) in [
+            (json!({"half_extents":[1,0,1]}), "half_extents"),
+            (json!({"half_extents":[1,1,1],"walls":1.5}), "walls"),
+            (json!({"half_extents":[1,1,1],"priority":1001}), "priority"),
+            (
+                json!({"half_extents":[1,1,1],"reverb":{"seconds":0}}),
+                "seconds",
+            ),
+            (
+                json!({"half_extents":[1,1,1],"reverb":{"seconds":1,"level":2}}),
+                "level",
+            ),
+            (
+                json!({"half_extents":[1,1,1],"reverb":{"seconds":1,"damping":-1}}),
+                "damping",
+            ),
+        ] {
+            let e = format!("{:#}", zone(bad).validate().unwrap_err());
+            assert!(e.contains(why), "{e}");
+        }
+        let source = |v: Value| serde_json::from_value::<AudioSource>(v).unwrap().validate();
+        source(json!({"clip":"a","occlusion":1})).unwrap();
+        assert!(source(json!({"clip":"a","occlusion":1.1})).is_err());
+        assert!(source(json!({"clip":"a","occlusion":1,"spatial":false})).is_err());
+        let error = validate_world(&crate::World::empty("w"), &[], &[], &["pool"]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("audio.zone needs"),
+            "{error:#}"
+        );
+        let many = ["z"; MAX_AUDIO_ZONES + 1];
+        let error = validate_world(&crate::World::empty("w"), &[], &[], &many).unwrap_err();
+        assert!(format!("{error:#}").contains("zone budget"), "{error:#}");
+    }
+
+    #[test]
+    fn muffling_is_softer_and_lower_the_more_there_is() {
+        assert_eq!(muffled(0.0), (1.0, 0.0));
+        let mut last = (1.0, 20_000.0);
+        for k in 1..=10 {
+            let now = muffled(k as f32 / 10.0);
+            assert!(now.0 < last.0 && now.1 < last.1, "{now:?}");
+            last = now;
+        }
+        assert!((last.0 - 0.3).abs() < 1e-6 && (last.1 - 500.0).abs() < 0.1);
+        assert_eq!(muffled(7.0), last);
+    }
+
+    #[test]
     fn a_source_without_listener_or_spatial_system_is_a_diagnostic_not_a_panic() {
         let world = crate::World::empty("w");
         let source = AudioSource::new("engine");
-        let error = validate_world(&world, &[("boat", &source, true)], &[]).unwrap_err();
+        let error = validate_world(&world, &[("boat", &source, true)], &[], &[]).unwrap_err();
         let d = error.downcast_ref::<crate::Diagnostic>().unwrap();
         assert_eq!(d.code, "invalid_audio");
         assert!(d.path.contains("boat"), "{}", d.path);
         let listener: AudioListener = serde_json::from_value(json!({})).unwrap();
-        let error = validate_world(&world, &[], &[("ear", &listener, true)]).unwrap_err();
+        let error = validate_world(&world, &[], &[("ear", &listener, true)], &[]).unwrap_err();
         assert!(format!("{error:#}").contains("audio.listener"), "{error:#}");
     }
 

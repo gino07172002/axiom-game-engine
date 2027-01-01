@@ -12,13 +12,16 @@
 //! a listener would hear.
 use crate::audio_file::StreamSource;
 use crate::audio_mix::{ClipData, ClipTable, VoiceParams, MAX_VOICES};
+use crate::audio_reverb::Room;
+use crate::interact::Sight;
 use crate::world::*;
 use anyhow::{bail, ensure, Context, Result};
 use axiom_core::audio::{
-    attenuation, pan, pan_gains, AudioClip, AudioLibrary, AudioListener, AudioSource, ClipFile,
-    FileQuality, ListenerForward, MAX_FILE_BYTES, MAX_LIBRARY_SAMPLES, MAX_STREAMS,
+    attenuation, muffled, pan, pan_gains, AudioClip, AudioLibrary, AudioListener, AudioSource,
+    AudioZone, ClipFile, FileQuality, ListenerForward, MAX_FILE_BYTES, MAX_LIBRARY_SAMPLES,
+    MAX_STREAMS,
 };
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -40,6 +43,11 @@ const MIN_AUDIBLE: f32 = 1e-4;
 /// the output whole ([`AudioSpatialSystem::shots`]): they can start and end between two frames'
 /// voice blocks (or two mixer reads), so the voice block alone might never sound them.
 pub const SHOT_SECONDS: f32 = 0.25;
+/// Sight tests per step for sources with `occlusion` that already sound (each gets one every few
+/// steps); a source that begins to sound is tested at once.
+const SIGHT_TESTS: usize = 4;
+/// Time a sound takes to go from open to fully muffled.
+const MUFFLE_SECONDS: f32 = 0.15;
 /// Ended one-shots kept for the output (oldest dropped first, counted).
 const SHOTS: usize = 32;
 
@@ -375,6 +383,33 @@ struct Source {
     left: f32,
     right: f32,
     distance: f32,
+    /// Something stands between it and the listener (the last test).
+    blocked: bool,
+    /// How muffled it is now, 0..1.
+    muffle: f32,
+    cutoff: f32,
+}
+
+/// An `audio.zone` and where it is in this step.
+struct Zone {
+    slot: usize,
+    def: AudioZone,
+    /// World to box; `None` while its scene is off.
+    inverse: Option<Mat4>,
+    /// The listener is inside.
+    heard: bool,
+}
+
+impl Zone {
+    fn contains(&self, p: Vec3) -> bool {
+        self.inverse.is_some_and(|m| {
+            let local = m.transform_point3(p).abs();
+            local.cmple(Vec3::from_array(self.def.half_extents)).all()
+        })
+    }
+    fn volume(&self) -> f32 {
+        self.def.half_extents.iter().product()
+    }
 }
 
 pub struct AudioSpatialSystem {
@@ -385,6 +420,14 @@ pub struct AudioSpatialSystem {
     /// Authored listener slot (validated: at most one active).
     listener: Option<usize>,
     listener_def: AudioListener,
+    zones: Vec<Zone>,
+    /// The zone whose reverb the listener hears, and its echo.
+    room_zone: Option<usize>,
+    room: Room,
+    /// What blocks sound; only when some source has `occlusion`.
+    sight: Option<Sight>,
+    /// Voice whose source is tested next.
+    sight_next: usize,
     /// Entities with `render.camera` (fallback listener: first enabled active one) and IDs
     /// of every possible listener entity (observe never needs the runtime state).
     cameras: Vec<usize>,
@@ -434,6 +477,11 @@ impl AudioSpatialSystem {
             table: Arc::new(ClipTable::new(vec![])),
             listener: None,
             listener_def: AudioListener::default(),
+            zones: vec![],
+            room_zone: None,
+            room: Room::default(),
+            sight: None,
+            sight_next: 0,
             cameras: vec![],
             names: BTreeMap::new(),
             heard: None,
@@ -467,6 +515,17 @@ impl AudioSpatialSystem {
                 system.listener = Some(slot);
                 system.listener_def = l.clone();
                 system.names.insert(slot, e.id.clone());
+            }
+            if let Some(def) = e.audio_zone.as_ref().filter(|z| z.enabled) {
+                def.validate()
+                    .with_context(|| format!("audio.zone {}", e.id))?;
+                system.names.insert(slot, e.id.clone());
+                system.zones.push(Zone {
+                    slot,
+                    def: def.clone(),
+                    inverse: None,
+                    heard: false,
+                });
             }
             let Some(def) = &e.audio_source else { continue };
             def.validate()
@@ -508,6 +567,9 @@ impl AudioSpatialSystem {
                 left: 0.0,
                 right: 0.0,
                 distance: 0.0,
+                blocked: false,
+                muffle: 0.0,
+                cutoff: 0.0,
             });
             system.ids.push(e.id.clone());
         }
@@ -523,12 +585,20 @@ impl AudioSpatialSystem {
         );
         system.table = Arc::new(ClipTable::new(sounds));
         system.order.reserve(system.sources.len());
+        if system.sources.iter().any(|s| s.def.occlusion > 0.0) {
+            system.sight = Some(Sight::new(state)?);
+        }
         Ok(system)
     }
 
     /// Voice block of the last step (the host publishes it to the audio thread).
     pub fn voices(&self) -> &[VoiceParams; MAX_VOICES] {
         &self.params
+    }
+
+    /// The echo around the listener in the last step.
+    pub fn room(&self) -> Room {
+        self.room
     }
 
     /// Short one-shots that ended while voiced, with serial > `after` (oldest first): the
@@ -586,6 +656,8 @@ impl AudioSpatialSystem {
             "right": round(s.right),
             "pan": round(s.pan),
             "distance": round(s.distance),
+            "muffle": round(s.muffle),
+            "blocked": s.blocked,
             "voice": s.voice,
             "priority": s.def.priority,
         })
@@ -627,11 +699,14 @@ impl AudioSpatialSystem {
             "shots": self.shot_serial,
             "shots_dropped": self.shots_dropped,
             "listener": self.listener_json(),
+            "room": self.room_zone.map(|z| json!({"zone": self.names.get(&self.zones[z].slot),
+                "seconds": round(self.room.seconds), "level": round(self.room.level), "damping": round(self.room.damping)})),
+            "zones": self.zones.len(),
             "voices": voices.iter().map(|&(v, i)| {
                 let s = &self.sources[i];
                 json!({"voice": v, "id": self.ids[i], "clip": self.clips[s.clip].name,
                     "gain": round(s.gain), "left": round(s.left), "right": round(s.right),
-                    "pan": round(s.pan), "distance": round(s.distance)})
+                    "pan": round(s.pan), "distance": round(s.distance), "muffle": round(s.muffle)})
             }).collect::<Vec<_>>(),
             "clips": {"count": self.table.len(), "bytes": self.table.bytes(), "cache_bytes": clip_cache_bytes(),
                 "files": self.clips.iter().filter_map(|c| {
@@ -675,6 +750,10 @@ struct SavedSource {
     left: f32,
     right: f32,
     distance: f32,
+    #[serde(default)]
+    blocked: bool,
+    #[serde(default)]
+    muffle: f32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -691,9 +770,93 @@ struct SavedSpatialAudio {
     shots: std::collections::VecDeque<(u64, VoiceParams)>,
     shot_serial: u64,
     shots_dropped: u64,
+    #[serde(default)]
+    sight_next: usize,
 }
 
 impl AudioSpatialSystem {
+    /// Places the zones and finds the one whose echo a listener at `at` hears.
+    fn enter_zones(&mut self, state: &RuntimeState, at: Option<Vec3>) {
+        for z in &mut self.zones {
+            z.inverse = state.compiled.enabled[z.slot].then(|| {
+                let m = crate::trigger::world_matrix(state, z.slot);
+                let (_, rotation, position) = m.to_scale_rotation_translation();
+                Mat4::from_rotation_translation(rotation, position).inverse()
+            });
+            z.heard = at.is_some_and(|p| z.contains(p));
+        }
+        let zones = self.zones.iter().enumerate();
+        self.room_zone = zones
+            .filter(|(_, z)| z.heard && z.def.reverb.is_some())
+            .min_by(|(_, a), (_, b)| {
+                let by_size = || a.volume().total_cmp(&b.volume());
+                b.def.priority.cmp(&a.def.priority).then_with(by_size)
+            })
+            .map(|(i, _)| i);
+        let reverb = self.room_zone.and_then(|z| self.zones[z].def.reverb);
+        self.room = reverb.map_or(Room::default(), |r| Room {
+            seconds: r.seconds,
+            level: r.level,
+            damping: r.damping,
+        });
+    }
+
+    /// Muffles the voiced sources: walls of zones with only one of the two inside, and what
+    /// stands in between.
+    fn muffle_voices(&mut self, state: &RuntimeState, listener: Option<(usize, Vec3)>) {
+        let Some((ear, at)) = listener else { return };
+        if let Some(sight) = &mut self.sight {
+            sight.place(state);
+        }
+        let mut tests = SIGHT_TESTS;
+        let first = self.sight_next;
+        for k in 0..MAX_VOICES {
+            let voice = (first + k) % MAX_VOICES;
+            let Some(i) = self.voices[voice] else {
+                continue;
+            };
+            let s = &mut self.sources[i as usize];
+            if !s.def.spatial {
+                continue;
+            }
+            // Not sounding before this step (a free voice has token 0): nothing to move from.
+            let begins = self.params[voice].token != s.token;
+            let from = crate::trigger::pivot(state, s.slot);
+            if let Some(sight) = self.sight.as_mut().filter(|_| s.def.occlusion > 0.0) {
+                if begins || tests > 0 {
+                    if !begins {
+                        tests -= 1;
+                        self.sight_next = (voice + 1) % MAX_VOICES;
+                    }
+                    let way = from - at;
+                    s.blocked = sight.blocker(state, (at, way), [ear, s.slot]).is_some();
+                }
+            }
+            let mut open = if s.blocked {
+                1.0 - s.def.occlusion
+            } else {
+                1.0
+            };
+            for z in self.zones.iter().filter(|z| z.def.walls > 0.0) {
+                if z.contains(from) != z.heard {
+                    open *= 1.0 - z.def.walls;
+                }
+            }
+            let wanted = 1.0 - open;
+            let most = if begins {
+                1.0
+            } else {
+                FIXED_DT / MUFFLE_SECONDS
+            };
+            s.muffle += (wanted - s.muffle).clamp(-most, most);
+            let (gain, cutoff) = muffled(s.muffle);
+            s.gain *= gain;
+            s.left *= gain;
+            s.right *= gain;
+            s.cutoff = cutoff;
+        }
+    }
+
     pub(crate) fn restored_shots_through(&self) -> u64 {
         self.restored_shots_through
     }
@@ -702,6 +865,15 @@ impl AudioSpatialSystem {
 impl RuntimeSystem for AudioSpatialSystem {
     fn checkpoint_supported(&self) -> bool {
         true
+    }
+    /// 2: how muffled each source is, and `flat` and `cutoff` of the voices.
+    fn state_version(&self) -> u32 {
+        2
+    }
+    fn migrate_state(&self, version: u32, saved: &Value) -> Result<Value> {
+        ensure!(version == 1, "saved state version {version} cannot be read");
+        // What version 2 added is what version 1 did: nothing muffled.
+        Ok(saved.clone())
     }
     fn save_state(&self, state: &RuntimeState) -> Option<Result<Value>> {
         Some((|| {
@@ -723,6 +895,8 @@ impl RuntimeSystem for AudioSpatialSystem {
                     left: s.left,
                     right: s.right,
                     distance: s.distance,
+                    blocked: s.blocked,
+                    muffle: s.muffle,
                 })
                 .collect();
             Ok(serde_json::to_value(SavedSpatialAudio {
@@ -737,6 +911,7 @@ impl RuntimeSystem for AudioSpatialSystem {
                 shots: self.shots.clone(),
                 shot_serial: self.shot_serial,
                 shots_dropped: self.shots_dropped,
+                sight_next: self.sight_next,
             })?)
         })())
     }
@@ -786,7 +961,8 @@ impl RuntimeSystem for AudioSpatialSystem {
                         playback.distance
                     ]
                     .into_iter()
-                    .all(f32::is_finite),
+                    .all(f32::is_finite)
+                    && (0.0..=1.0).contains(&playback.muffle),
                 "invalid checkpoint audio source {}",
                 playback.id
             );
@@ -801,6 +977,9 @@ impl RuntimeSystem for AudioSpatialSystem {
             s.left = playback.left;
             s.right = playback.right;
             s.distance = playback.distance;
+            s.blocked = playback.blocked;
+            s.muffle = playback.muffle;
+            s.cutoff = muffled(s.muffle).1;
             // The audio thread starts restored voices at the current cursor with new tokens.
             s.token = next_token();
             s.from = s.time;
@@ -821,9 +1000,11 @@ impl RuntimeSystem for AudioSpatialSystem {
                     looping: s.def.looping,
                     music: s.def.bus == axiom_core::audio::AudioBus::Music,
                     flat: !s.def.spatial,
+                    cutoff: s.cutoff,
                 };
             }
         }
+        self.sight_next = saved.sight_next % MAX_VOICES;
         self.heard = saved.heard;
         self.audible = saved.audible;
         self.culled = saved.culled;
@@ -847,7 +1028,7 @@ impl RuntimeSystem for AudioSpatialSystem {
         if let Some(e) = self
             .slots
             .first_spawned(state, |e| {
-                e.audio_source.is_some() || e.audio_listener.is_some()
+                e.audio_source.is_some() || e.audio_listener.is_some() || e.audio_zone.is_some()
             })
             .map(|slot| &state.compiled.entities[slot])
         {
@@ -856,6 +1037,7 @@ impl RuntimeSystem for AudioSpatialSystem {
                 e.id
             ));
             self.params = [VoiceParams::default(); MAX_VOICES];
+            self.room = Room::default();
             self.voices = [None; MAX_VOICES];
             for s in &mut self.sources {
                 s.voice = None;
@@ -895,6 +1077,7 @@ impl RuntimeSystem for AudioSpatialSystem {
             (slot, camera, position, right, forward)
         });
         self.heard = pose.map(|(slot, camera, at, _, _)| (slot, camera, at));
+        self.enter_zones(state, pose.map(|p| p.2));
         let master = match pose {
             Some((_, false, ..)) => self.listener_def.volume,
             _ => 1.0,
@@ -933,6 +1116,7 @@ impl RuntimeSystem for AudioSpatialSystem {
                                     looping: false,
                                     music: s.def.bus == axiom_core::audio::AudioBus::Music,
                                     flat: !s.def.spatial,
+                                    cutoff: s.cutoff,
                                 },
                             ));
                         }
@@ -1007,6 +1191,7 @@ impl RuntimeSystem for AudioSpatialSystem {
                 s.voice = Some(free as u8);
             }
         }
+        self.muffle_voices(state, pose.map(|p| (p.0, p.2)));
         for (v, slot) in self.voices.iter().enumerate() {
             let Some(i) = *slot else { continue };
             let s = &self.sources[i as usize];
@@ -1020,6 +1205,7 @@ impl RuntimeSystem for AudioSpatialSystem {
                 looping: s.def.looping,
                 music: s.def.bus == axiom_core::audio::AudioBus::Music,
                 flat: !s.def.spatial,
+                cutoff: s.cutoff,
             };
         }
     }
@@ -1057,12 +1243,17 @@ impl RuntimeSystem for AudioSpatialSystem {
             s.token = was.token;
             s.from = was.from;
             s.fresh = was.fresh;
+            s.blocked = was.blocked;
+            s.muffle = was.muffle;
             // Keep the voice slot too, so the audio thread continues the same voice.
             if let Some(v) = was.voice.filter(|&v| self.voices[usize::from(v)].is_none()) {
                 s.voice = Some(v);
                 self.voices[usize::from(v)] = Some(i as u32);
+                // It goes on from as muffled as it is, like a voice of the step before.
+                self.params[usize::from(v)] = old.params[usize::from(v)];
             }
         }
+        self.room = old.room;
         self.steals = old.steals;
         self.finished = old.finished;
         self.starts = old.starts;

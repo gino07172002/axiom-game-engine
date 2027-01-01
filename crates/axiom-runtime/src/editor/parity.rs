@@ -1537,6 +1537,20 @@ fn add_component_brings_its_capability_and_systems_like_acl() {
     let made = headless(&start, "add gate nav.link");
     assert_eq!(made.capabilities.get("nav"), Some(&1));
     assert!(made.systems.iter().any(|s| s == "nav.steer"));
+    // A room as one hears it, with the system that plays sounds.
+    assert_parity(
+        start.clone(),
+        |e| {
+            e.select(Some("gate".into()));
+            vec![e
+                .run_command_with("object.add_component", Some("audio.zone"))
+                .unwrap()]
+        },
+        "add gate audio.zone",
+    );
+    let made = headless(&start, "add gate audio.zone");
+    assert_eq!(made.capabilities.get("audio"), Some(&1));
+    assert!(made.systems.iter().any(|s| s == "audio.spatial"));
     // physics.collider: capability only; the component then opens in the Inspector form.
     assert_parity(
         start.clone(),

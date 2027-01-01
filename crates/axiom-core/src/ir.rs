@@ -205,6 +205,7 @@ impl World {
             let tween = decode::<crate::tween::TweenClips>(&c, "tween.clips")?;
             let audio_source = decode::<crate::audio::AudioSource>(&c, "audio.source")?;
             let audio_listener = decode::<crate::audio::AudioListener>(&c, "audio.listener")?;
+            let audio_zone = decode::<crate::audio::AudioZone>(&c, "audio.zone")?;
             let camera_follow = decode::<crate::camera::CameraFollow>(&c, "camera.follow")?;
             let collider = decode::<Collider>(&c, "physics.collider")?;
             let body = decode::<crate::physics::RigidBody>(&c, crate::physics::BODY)?;
@@ -220,6 +221,7 @@ impl World {
                     && follow.is_none()
                     && nav_agent.is_none()
                     && interact.is_none()
+                    && audio_zone.is_none()
                     && camera_follow.is_none()
                     && collider.is_none()
                     && body.is_none()
@@ -259,6 +261,7 @@ impl World {
                 tween,
                 audio_source,
                 audio_listener,
+                audio_zone,
                 camera_follow,
                 collider,
                 body,
@@ -291,7 +294,12 @@ impl World {
                 ))
             })
             .collect();
-        crate::audio::validate_world(self, &sources, &listeners)?;
+        let zones: Vec<&str> = entities
+            .iter()
+            .filter(|e| e.audio_zone.is_some())
+            .map(|e| e.id.as_str())
+            .collect();
+        crate::audio::validate_world(self, &sources, &listeners, &zones)?;
         ensure!(
             instances <= MAX_INSTANCES,
             "render instance budget exceeded"
@@ -1252,6 +1260,7 @@ pub struct CompiledEntity {
     pub tween: Option<crate::tween::TweenClips>,
     pub audio_source: Option<crate::audio::AudioSource>,
     pub audio_listener: Option<crate::audio::AudioListener>,
+    pub audio_zone: Option<crate::audio::AudioZone>,
     pub camera_follow: Option<crate::camera::CameraFollow>,
     pub collider: Option<Collider>,
     /// `physics.body` (dynamic / kinematic rigid body; needs `physics.collider`).

@@ -123,6 +123,8 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - **新增** 元件 `render.planar_reflection`:平面鏡、亮面地板與水面的真實倒影(`size`、`tint`、`intensity`、`fresnel`、`ripple`、`resolution`、`max_distance`)。每幀最多畫一面,預設半解析度;用法、成本與限制見 `docs/lighting.zh-TW.md`。**破壞性**(只影響用欄位建立這些結構的程式):`RenderFrame` 多了 `mirrors`,`CompiledEntity` 多了 `planar_reflection`。
 - **新增**(內容):檔案音效片段的 `file.quality`:`compact`(預設,跟以前一樣)、`full`(檔案自己的取樣率與立體聲)、`stream`(同上,邊播邊解碼,最長 30 分鐘,背景音樂用)。混音輸出從 22,050 Hz 改成 48,000 Hz。說明見 `docs/audio.zh-TW.md`。
 - **破壞性**(Rust):`audio_mix::ClipTable` 的內容是 `ClipData`(原本是 `Arc<[i16]>`);`VoiceParams` 多了 `flat`;`audio_file::decode` 多一個 `full` 參數;`ops::add_audio_file_clip` 多一個 `quality` 參數;`spatial_audio::FileInfo` 多了 `quality`。
+- **新增**(內容):元件 `audio.zone`(房間的回音 `reverb`、牆隔音 `walls`)與 `audio.source.occlusion`(隔著牆或關著的門時變小、變悶)。都是選填,沒寫的世界聲音不變。`audio.inspect` 多了 `muffle`、`blocked`,`observe` 的 `audio` 多了 `room`、`zones`。見 `docs/audio.zh-TW.md`。
+- **破壞性**(Rust):`audio_mix::VoiceParams` 多了 `cutoff`;`axiom_core::audio::validate_world` 多一個 `zones` 參數;`audio::AudioSource` 多了 `occlusion`,`CompiledEntity` 多了 `audio_zone`。`audio.spatial` 的存檔狀態是第 2 版(第 1 版照樣讀得進來)。
 
 ## 未發行(引擎／玩法解耦 M6)
 

@@ -1,4 +1,4 @@
-# 3D 聲源與聽者(`audio.source` / `audio.listener`)
+# 3D 聲源、聽者與聲音區域(`audio.source` / `audio.listener` / `audio.zone`)
 
 聲源掛在物件上,依「聽者」的位置與朝向計算距離衰減與左右聲道;聽者預設是啟用中的攝影機。用途:街道 demo 的車聲(車子經過時由小變大再變小、從左聲道移到右聲道)、噴水池的循環環境音、門被補間打開時的吱嘎聲(單次播放)。
 
@@ -112,8 +112,9 @@
 | `rolloff` | `inverse`(預設)/ `linear`,見下 |
 | `priority` | -1000..1000,預設 0:voice 不夠時大的優先 |
 | `enabled` | 預設 true;false 的聲源不會播放,`audio.play` 回錯誤 |
+| `occlusion` | 0..1,預設 0:和聽者之間隔著牆或關著的門時悶掉多少(見「牆與遮蔽」)。只能用在 `spatial` 聲源 |
 
-世界層級檢查(`World::compile`):有聲源或聽者就必須排入 `audio.spatial`(`invalid_audio`);`spatial` 聲源與聽者必須有 `core.transform`(`invalid_audio`);片段必須存在(`missing_clip`);同時啟用的聽者最多一個(`audio_listener_conflict`)。
+世界層級檢查(`World::compile`):有聲源、聽者或聲音區域就必須排入 `audio.spatial`(`invalid_audio`);`spatial` 聲源、聽者與聲音區域必須有 `core.transform`(`invalid_audio`);片段必須存在(`missing_clip`);同時啟用的聽者最多一個(`audio_listener_conflict`)。
 
 ## `audio.listener`
 
@@ -128,6 +129,35 @@
 | `forward` | `"-z"`(預設,攝影機的慣例)/ `"+z"`(角色模型的慣例):聽者面向的軸,右耳在它的右手邊 |
 
 **沒有編寫聽者時**,聽者是「編寫順序第一個啟用中(場景啟用)、`render.camera.active` 為 true、而且目前的輸入情境允許的攝影機」(和畫面用的攝影機同一條規則),朝 -Z。聽者實體所在場景停用時也改用攝影機。兩者都沒有時,`spatial` 聲源一律無聲(2D 聲源照常),`observe` 的 `audio.listener` 是 `null` 並附 `listener_note` 說明原因。
+
+## `audio.zone`:房間的回音與牆
+
+```json
+"audio.zone":{"half_extents":[10,3,6],"reverb":{"seconds":2.5,"level":0.4,"damping":0.1},"walls":0.8}
+```
+
+一個方盒,中心與方向取自實體的世界位置與旋轉(忽略縮放,和 `trigger.zone` 一樣)。每個世界最多 64 個。
+
+| 欄位 | 說明 |
+|---|---|
+| `half_extents` | 必填,`[x,y,z]` 半徑,0.01..1000 公尺 |
+| `reverb` | 選填。聽者在裡面時,所有 `spatial` 聲源(包含外面傳進來的)都有這個回音。2D 聲源與 `audio.events` 沒有 |
+| `reverb.seconds` | 必填,0.1..10:回音減弱 60 dB 的時間。小房間約 0.3–0.6,教室 0.8–1.2,體育館或泳池 2–4 |
+| `reverb.level` | 0..1,預設 0.3:回音和原聲相比的大小 |
+| `reverb.damping` | 0..1,預設 0.5:高音消失得多快。0 = 磁磚,1 = 地毯與窗簾 |
+| `walls` | 0..1,預設 0:聲源在裡面而聽者在外面(或反過來)時悶掉多少。兩者都在裡面或都在外面時不影響 |
+| `priority` | -1000..1000,預設 0:有 `reverb` 的區域重疊時,大的優先,同樣大時用體積小的 |
+| `enabled` | 預設 true |
+
+編輯器:Inspector ▸ Add component ▸ `audio.zone`,無頭 `add ID audio.zone`;兩者都補上 `audio` capability 與 `audio.spatial`。場景視圖畫出方盒,標 `ROOM`。
+
+### 牆與遮蔽
+
+一個聲音被悶掉的程度(`audio.inspect` 的 `muffle`,0..1)由兩件事合成:隔著幾個區域的 `walls`,以及 `occlusion`(聽者到聲源的直線被擋住時才算)。擋聲音的東西和擋視線的相同:`physics.collider`(感應區除外)與 `nav.blocker`,包括會動的門;角色的碰撞體、聽者與聲源自己的碰撞體不算。聲源掛在有碰撞體的物件底下(子物件)時,那個碰撞體會擋住它:請把 `audio.source` 放在有碰撞體的那個實體上。
+
+- 完全悶掉時音量剩 0.3,低通截止頻率 500 Hz;中間值平滑變化,0 = 完全不處理。
+- 開始播放的聲音直接用當下的程度,之後最快 0.15 秒從全開到全悶,不會突然跳。
+- 每個固定步最多重新檢查 4 個播放中的聲源(輪流),所以 32 個都有 `occlusion` 時,開門後最多晚 8 步(約 0.07 秒)聽到。
 
 ## 空間化(每個固定步,在模擬端計算)
 
@@ -167,7 +197,7 @@
 |---|---|---|
 | `audio.play` | `id`、`restart`(選填) | 開始播放(單次:播完自停);已在播放時不變,除非 `restart`。停用的聲源回錯誤 |
 | `audio.stop` | `id` | 停止並倒回 0;voice 在下一步釋放 |
-| `audio.inspect` | `id` | clip、playing、time、length、loop、gain、left、right、pan、distance、voice(null = 沒有 voice)、priority |
+| `audio.inspect` | `id` | clip、playing、time、length、loop、gain、left、right、pan、distance、muffle(悶掉的程度)、blocked(直線被擋住)、voice(null = 沒有 voice)、priority |
 | `audio.summary` | — | 同 `observe` 的 `audio` |
 
 可以從 `runtime.bindings` 呼叫,所以 `behavior.program` 規則、互動事件、補間的 `on_finish`、觸發區事件都能播聲音而不用寫 Rust:
@@ -191,12 +221,14 @@
  "clips":{"count":2,"bytes":176400,"cache_bytes":176400},"halted":null}
 ```
 
+`room` 是聽者現在聽到的回音(`{"zone":ID,"seconds","level","damping"}`,沒有時是 `null`),`zones` 是啟用的區域數。
+
 有 `audio.events` 時 `emitted` / `recent` 也合併在同一段。
 
 ## 熱重載、生成、存檔
 
 - **熱重載**:依實體 ID 對應;片段內容(hash)、`loop`、`enabled` 都沒變時保留播放狀態、時間、voice token 與 **voice 槽**(音訊執行緒繼續播同一個聲音,不重新開始);改了其中之一就照編寫值重新開始(`autoplay` 從 0 播放,否則停止)。改 volume、距離、rolloff、priority 立即生效而不中斷。
-- **執行期生成**帶有 `audio.source` / `audio.listener` 的實體:系統停止(`halted` 說明原因),所有 voice 靜音,`audio.play` 回錯誤。請改用編寫的實體。
+- **執行期生成**帶有 `audio.source` / `audio.listener` / `audio.zone` 的實體:系統停止(`halted` 說明原因),所有 voice 靜音,`audio.play` 回錯誤。請改用編寫的實體。
 - **存檔(checkpoint)**:保存播放位置、聲道分配和音訊事件歷史。讀檔會從保存的播放位置恢復聲音，先前的短音效不重播。播放狀態不寫進 revision。
 
 ## 編輯器與無頭等價
@@ -216,7 +248,7 @@ Gizmo(受 Gizmos 開關與隱藏旗標控制):`spatial` 聲源畫 `min_distance`
 
 ## 已知限制
 
-- 沒有都卜勒、HRTF、殘響、遮蔽;聲像只用水平方位角(上下不分)。
+- 沒有都卜勒、HRTF;聲音不會繞過門口或牆角傳來(直線被擋就是悶掉),區域邊界沒有漸層(回音在約 0.3 秒內淡入淡出);聲像只用水平方位角(上下不分)。
 - 沒有 MP3。立體聲聲源不能放在 3D 位置上還保留左右。
 - voice 參數每個畫面送一次:比一個畫面還短的單次聲音(例如 10 ms 片段、或畫面卡頓時)可能在兩次送出之間開始又結束而聽不到(`observe` 照樣記錄 `finished`)。
 - 模擬端的播放時間與音訊執行緒的實際位置各自前進,長時間播放會有小幅偏差;只在 voice 重新開始時對齊。

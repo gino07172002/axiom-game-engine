@@ -351,6 +351,7 @@ mod tests {
             looping: true,
             music: true,
             flat: true,
+            cutoff: 0.0,
         }
     }
     fn block(voices: &[VoiceParams]) -> [VoiceParams; MAX_VOICES] {

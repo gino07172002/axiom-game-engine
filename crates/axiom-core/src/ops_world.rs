@@ -410,6 +410,7 @@ pub fn default_value(world: &World, registry: &Registry, id: &str) -> Option<Val
         }
         "interact.target" => Some(json!(crate::interact::InteractTarget::default())),
         "audio.listener" => Some(json!(crate::audio::AudioListener::default())),
+        "audio.zone" => Some(json!(crate::audio::AudioZone::default())),
         "physics.collider" => Some(json!(Collider::new(ColliderShape::Box {
             half_extents: [0.5; 3]
         }))),

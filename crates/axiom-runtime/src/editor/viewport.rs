@@ -994,6 +994,26 @@ fn draw_path_gizmo(
     }
 }
 
+fn draw_zone_box(
+    pen: &mut Pen,
+    [hx, hy, hz]: [f32; 3],
+    position: Vec3,
+    [x, y, z]: [Vec3; 3],
+    color: Color32,
+) {
+    let corner = |j: usize| {
+        let s = |bit: usize| if j & bit == 0 { -1.0 } else { 1.0 };
+        position + x * (s(1) * hx) + y * (s(2) * hy) + z * (s(4) * hz)
+    };
+    for j in 0..8 {
+        for bit in [1, 2, 4] {
+            if j & bit == 0 {
+                pen.line(corner(j), corner(j | bit), color);
+            }
+        }
+    }
+}
+
 /// `trigger.zone` wireframe: a box along the entity's world axes (scale ignored, like the
 /// runtime) or three sphere circles; `exit_margin` adds a dim ring / rectangle at mid height.
 fn draw_trigger_gizmo(
@@ -1017,17 +1037,7 @@ fn draw_trigger_gizmo(
         }
     }
     if let Some([hx, hy, hz]) = zone.half_extents {
-        let corner = |j: usize| {
-            let s = |bit: usize| if j & bit == 0 { -1.0 } else { 1.0 };
-            position + x * (s(1) * hx) + y * (s(2) * hy) + z * (s(4) * hz)
-        };
-        for j in 0..8 {
-            for bit in [1, 2, 4] {
-                if j & bit == 0 {
-                    pen.line(corner(j), corner(j | bit), color);
-                }
-            }
-        }
+        draw_zone_box(pen, [hx, hy, hz], position, [x, y, z], color);
         if margin > 0.0 {
             let (mx, mz) = (hx + margin, hz + margin);
             pen.loop_through(
@@ -1586,6 +1596,17 @@ fn draw_component_gizmos(
             }
             let name = if source.spatial { "SND" } else { "SND 2D" };
             pen.label(position + Vec3::Y * 0.3, name, color);
+        }
+        if let Some(zone) = &e.audio_zone {
+            let color = if selected == Some(i) {
+                Color32::WHITE
+            } else if zone.enabled {
+                GIZMO_AUDIO
+            } else {
+                GIZMO_AUDIO_OFF
+            };
+            draw_zone_box(&mut pen, zone.half_extents, position, [x, y, z], color);
+            pen.label(position, "ROOM", color);
         }
         if let Some(listener) = &e.audio_listener {
             // Ear: a small ring around the pivot and a line along the facing axis.

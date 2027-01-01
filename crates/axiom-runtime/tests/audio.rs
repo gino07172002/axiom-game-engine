@@ -574,6 +574,197 @@ fn checkpoint_restores_audio_and_refuses_runtime_spawns() {
     );
 }
 
+/// The same with saved games.
+fn rooms(entities: Value) -> World {
+    let mut w = world(entities);
+    w.capabilities.insert("physics".into(), 1);
+    w.capabilities.insert("save".into(), 1);
+    w
+}
+fn zone(id: &str, at: [f32; 3], zone: Value) -> Value {
+    json!({"id":id,"components":{"core.transform":{"position":at,"scale":[9,9,9]},"audio.zone":zone}})
+}
+fn place(r: &mut WorldRuntime, id: &str, at: [f32; 3]) {
+    r.set_position(id, at);
+}
+
+#[test]
+fn the_listener_hears_the_echo_of_the_zone_it_is_in() {
+    let echo = |seconds: f32| json!({"seconds":seconds,"level":0.5,"damping":0.25});
+    let mut r = runtime(rooms(json!([
+        zone(
+            "hall",
+            [0.0, 0.0, 0.0],
+            json!({"half_extents":[10,3,10],"reverb":echo(3.0)})
+        ),
+        zone(
+            "booth",
+            [5.0, 0.0, 0.0],
+            json!({"half_extents":[1,3,1],"reverb":echo(0.5)})
+        ),
+        zone(
+            "top",
+            [-5.0, 0.0, 0.0],
+            json!({"half_extents":[1,3,1],"reverb":echo(6.0)})
+        ),
+        zone(
+            "over",
+            [-5.0, 0.0, 0.0],
+            json!({"half_extents":[2,3,2],"reverb":echo(7.0),"priority":1})
+        ),
+        zone(
+            "plain",
+            [0.0, 0.0, 5.0],
+            json!({"half_extents":[1,3,1],"walls":1,"priority":9})
+        ),
+        zone(
+            "off",
+            [0.0, 0.0, -5.0],
+            json!({"half_extents":[1,3,1],"reverb":echo(9.0),"enabled":false})
+        ),
+    ])));
+    for (at, zone, seconds) in [
+        ([0.0; 3], Some("hall"), 3.0),
+        ([9.9, 2.9, 0.0], Some("hall"), 3.0),
+        ([5.5, 0.0, 0.5], Some("booth"), 0.5),
+        ([-5.0, 0.0, 0.0], Some("over"), 7.0),
+        ([0.0, 0.0, 5.0], Some("hall"), 3.0),
+        ([0.0, 0.0, -5.0], Some("hall"), 3.0),
+        ([10.1, 0.0, 0.0], None, 1.0),
+        ([0.0, 3.1, 0.0], None, 1.0),
+    ] {
+        place(&mut r, "ear", at);
+        steps(&mut r, 1);
+        let s = summary(&r);
+        assert_eq!(s["room"]["zone"].as_str(), zone, "{at:?}");
+        let room = r
+            .system::<axiom_runtime::spatial_audio::AudioSpatialSystem>()
+            .unwrap()
+            .room();
+        assert_eq!(room.seconds, seconds);
+        assert_eq!(room.level > 0.0, zone.is_some());
+        if zone.is_some() {
+            assert_eq!((room.level, room.damping), (0.5, 0.25));
+        }
+    }
+}
+
+#[test]
+fn zone_walls_muffle_what_is_on_their_other_side() {
+    let mut r = runtime(rooms(json!([
+        zone(
+            "pool",
+            [0.0, 0.0, 0.0],
+            json!({"half_extents":[3,3,3],"walls":0.5})
+        ),
+        source(
+            "splash",
+            [0.0, 0.0, -1.0],
+            json!({"min_distance":50,"max_distance":100})
+        ),
+        source(
+            "street",
+            [0.0, 0.0, -20.0],
+            json!({"min_distance":50,"max_distance":100})
+        ),
+        source("tune", [0.0, 0.0, -20.0], json!({"spatial":false})),
+    ])));
+    steps(&mut r, 1);
+    // Inside with the splash: at once as it is, the street through the wall.
+    let got = |r: &mut WorldRuntime, id: &str| {
+        let s = inspect(r, id);
+        let sys = r.system::<axiom_runtime::spatial_audio::AudioSpatialSystem>();
+        let v = sys.unwrap().voices()[s["voice"].as_u64().unwrap() as usize];
+        (f(&s["muffle"]), f(&s["gain"]), v.cutoff, v.left)
+    };
+    assert_eq!(
+        got(&mut r, "splash"),
+        (0.0, 1.0, 0.0, got(&mut r, "tune").3)
+    );
+    let (gain, cutoff) = audio::muffled(0.5);
+    let street = got(&mut r, "street");
+    assert!(close(street.0, 0.5) && close(street.1, gain), "{street:?}");
+    assert!((street.2 - cutoff).abs() < 1.0);
+    assert!(close(street.3, gain * std::f32::consts::FRAC_1_SQRT_2));
+    // Out to the street: both change over a little, not at once.
+    place(&mut r, "ear", [0.0, 0.0, -10.0]);
+    steps(&mut r, 1);
+    let first = got(&mut r, "splash").0;
+    assert!(first > 0.0 && first < 0.1, "{first}");
+    steps(&mut r, 20);
+    assert!(close(got(&mut r, "splash").0, 0.5));
+    assert_eq!(got(&mut r, "street").0, 0.0);
+    assert_eq!(got(&mut r, "tune").0, 0.0, "a 2D sound has no place");
+}
+
+#[test]
+fn a_wall_in_between_muffles_a_source_with_occlusion() {
+    let wall = json!({"id":"door","components":{"core.transform":{"position":[0,0,-2]},
+        "physics.collider":{"shape":{"shape":"box","half_extents":[2,2,0.1]}}}});
+    let far = json!({"min_distance":50,"max_distance":100,"occlusion":0.8});
+    let mut entities = vec![
+        wall,
+        source(
+            "plain",
+            [0.0, 0.0, -4.0],
+            json!({"min_distance":50,"max_distance":100}),
+        ),
+        // Its own box does not count.
+        {
+            let mut s = source("near", [0.0, 0.0, -1.0], far.clone());
+            s["components"]["physics.collider"] =
+                json!({"shape":{"shape":"box","half_extents":[0.2,0.2,0.2]}});
+            s
+        },
+    ];
+    // More than are tested in one step.
+    for k in 0..10 {
+        entities.push(source(&format!("s/{k}"), [0.0, 0.0, -4.0], far.clone()));
+    }
+    let w = rooms(Value::Array(entities));
+    let mut r = runtime(w.clone());
+    steps(&mut r, 1);
+    for k in 0..10 {
+        let s = inspect(&mut r, &format!("s/{k}"));
+        assert!(close(f(&s["muffle"]), 0.8) && s["blocked"] == true, "{s}");
+    }
+    assert_eq!(f(&inspect(&mut r, "plain")["muffle"]), 0.0);
+    assert_eq!(f(&inspect(&mut r, "near")["muffle"]), 0.0);
+    // Beside the door: all are heard again within a moment, each tested in its turn.
+    place(&mut r, "ear", [9.0, 0.0, -4.0]);
+    steps(&mut r, 1);
+    let open = |r: &mut WorldRuntime| {
+        (0..10)
+            .filter(|k| inspect(r, &format!("s/{k}"))["blocked"] == false)
+            .count()
+    };
+    assert!((1..=4).contains(&open(&mut r)));
+    let (saved, before) = (r.checkpoint().unwrap(), summary(&r));
+    steps(&mut r, 3);
+    assert_eq!(open(&mut r), 10);
+    let later = summary(&r);
+    steps(&mut r, 20);
+    for k in 0..10 {
+        assert_eq!(f(&inspect(&mut r, &format!("s/{k}"))["muffle"]), 0.0);
+    }
+    // A saved game goes on with the same sound, step for step.
+    r.restore_checkpoint(&saved).unwrap();
+    assert_eq!(summary(&r)["voices"], before["voices"]);
+    steps(&mut r, 3);
+    assert_eq!(summary(&r)["voices"], later["voices"]);
+    // And so does a reload, which does not jump to the end.
+    let muffled = f(&inspect(&mut r, "s/0")["muffle"]);
+    assert!(muffled > 0.1);
+    r.reconcile(w, 2).unwrap();
+    place(&mut r, "ear", [9.0, 0.0, -4.0]);
+    steps(&mut r, 1);
+    let next = f(&inspect(&mut r, "s/0")["muffle"]);
+    assert!(
+        (next - muffled).abs() < 0.1 && next != 0.0,
+        "{muffled} {next}"
+    );
+}
+
 #[test]
 fn steady_steps_and_mixing_do_not_allocate() {
     // 256 moving sources compete for 32 voices.
@@ -586,13 +777,23 @@ fn steady_steps_and_mixing_do_not_allocate() {
                     0.0,
                     (k / 16) as f32 * 3.0 - 24.0,
                 ],
-                json!({"max_distance":60,"priority":k % 3}),
+                json!({"max_distance":60,"priority":k % 3,"occlusion":1}),
             );
             s["components"]["core.motion"] = json!({"velocity":[0.5,0,0.25]});
             s
         })
         .collect();
-    let mut r = runtime(world(Value::Array(sources)));
+    let mut all = sources;
+    all.push(zone(
+        "hall",
+        [0.0; 3],
+        json!({"half_extents":[20,5,20],"walls":0.5,"reverb":{"seconds":2}}),
+    ));
+    all.push(
+        json!({"id":"wall","components":{"core.transform":{"position":[0,0,-4]},
+        "physics.collider":{"shape":{"shape":"box","half_extents":[9,2,0.1]}}}}),
+    );
+    let mut r = runtime(rooms(Value::Array(all)));
     steps(&mut r, 10);
     let before = allocations();
     steps(&mut r, 200);
@@ -607,6 +808,8 @@ fn steady_steps_and_mixing_do_not_allocate() {
     assert!(voices.iter().all(VoiceParams::active));
     let mut mixer = Mixer::default();
     mixer.set_clips(table);
+    assert!(voices.iter().any(|v| v.cutoff > 0.0) && sys.room().level > 0.0);
+    mixer.set_room(sys.room());
     mixer.set_params(&voices);
     let mut out = vec![0i16; 1024];
     mixer.render(&mut out);

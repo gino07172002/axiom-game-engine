@@ -7,7 +7,11 @@
 //! finished cue buffers are handed back to the caller (`set_clips`, `play_cue`,
 //! `take_finished_cue`) so the last reference is dropped on the main thread, not here. Streamed
 //! clips are read from rings another thread fills (`audio_stream`).
-use crate::{audio_file::StreamSource, audio_stream::Streams};
+use crate::{
+    audio_file::StreamSource,
+    audio_reverb::{Echo, Room},
+    audio_stream::Streams,
+};
 use axiom_core::audio::{OUTPUT_RATE, SAMPLE_RATE};
 use std::sync::{
     atomic::{fence, AtomicU32, Ordering},
@@ -71,6 +75,9 @@ pub struct VoiceParams {
     /// A 2D sound: a stereo clip keeps its sides (else its mono mix is panned).
     #[serde(default)]
     pub flat: bool,
+    /// Low-pass of a muffled sound in Hz; 0 = none.
+    #[serde(default)]
+    pub cutoff: f32,
 }
 
 impl VoiceParams {
@@ -79,7 +86,7 @@ impl VoiceParams {
     }
 }
 
-const WORDS: usize = 8;
+const WORDS: usize = 9;
 
 /// Single-writer, single-reader sequence lock over the voice block. The writer never waits;
 /// the reader retries a bounded number of times and otherwise keeps its previous copy.
@@ -112,6 +119,7 @@ impl SharedVoices {
                 v.left.to_bits(),
                 v.right.to_bits(),
                 u32::from(v.looping) | (u32::from(v.music) << 1) | (u32::from(v.flat) << 2),
+                v.cutoff.to_bits(),
             ];
             for (a, x) in w.iter().zip(values) {
                 a.store(x, Ordering::Relaxed);
@@ -142,6 +150,7 @@ impl SharedVoices {
                     looping: x[7] & 1 != 0,
                     music: x[7] & 2 != 0,
                     flat: x[7] & 4 != 0,
+                    cutoff: f32::from_bits(x[8]),
                 };
             }
             fence(Ordering::Acquire);
@@ -251,6 +260,17 @@ struct MixVoice {
     flat: bool,
     /// A stream that waits for decoded frames.
     waiting: bool,
+    /// The low-pass: how far it opens (1 = no filter) and its two stages per side.
+    open: f32,
+    low: [[f32; 2]; 2],
+}
+
+/// How far the one-pole low-pass of `cutoff` Hz opens (0 = none: fully).
+fn opening(cutoff: f32) -> f32 {
+    if cutoff <= 0.0 {
+        return 1.0;
+    }
+    1.0 - (-std::f32::consts::TAU * cutoff / OUTPUT_RATE as f32).exp()
 }
 
 impl MixVoice {
@@ -265,6 +285,24 @@ impl MixVoice {
         };
         out[0] += l * UNIT * gl;
         out[1] += r * UNIT * gr;
+    }
+
+    /// Filters what the voice made in this buffer, moving to `open` across it.
+    fn muffle(&mut self, sound: &mut [f32], open: f32) {
+        if self.open >= 1.0 && open >= 1.0 {
+            return;
+        }
+        let step = (open - self.open) / (sound.len() / 2).max(1) as f32;
+        for frame in sound.as_chunks_mut::<2>().0 {
+            self.open += step;
+            for (x, low) in frame.iter_mut().zip(&mut self.low) {
+                // A trace of a signal keeps silence off the slow denormal numbers.
+                low[0] += self.open * (*x + 1e-20 - low[0]);
+                low[1] += self.open * (low[0] - low[1]);
+                *x = low[1];
+            }
+        }
+        self.open = open;
     }
 }
 
@@ -302,6 +340,12 @@ pub struct Mixer {
     scratch: Box<[f32; 2 * MAX_FRAMES]>,
     /// Music voices mix here (their own volume), sound effects and cues in `scratch`.
     music_scratch: Box<[f32; 2 * MAX_FRAMES]>,
+    /// One voice, before it is filtered and added.
+    voice_scratch: Box<[f32; 2 * MAX_FRAMES]>,
+    /// What the room echoes: the spatial voices, mono, with the volume of their bus.
+    send: Box<[f32; MAX_FRAMES]>,
+    echo: Echo,
+    room: Room,
     /// Master / music / sound-effect gains now and the ones they ramp to across the next
     /// buffer (player settings).
     master: f32,
@@ -335,6 +379,10 @@ impl Mixer {
             shot_tokens: Tokens::default(),
             scratch: Box::new([0.0; 2 * MAX_FRAMES]),
             music_scratch: Box::new([0.0; 2 * MAX_FRAMES]),
+            voice_scratch: Box::new([0.0; 2 * MAX_FRAMES]),
+            send: Box::new([0.0; MAX_FRAMES]),
+            echo: Echo::default(),
+            room: Room::default(),
             master: 1.0,
             master_target: 1.0,
             music: 1.0,
@@ -525,6 +573,10 @@ impl Mixer {
         self.music_target = music.clamp(0.0, 1.0);
         self.sfx_target = sfx.clamp(0.0, 1.0);
     }
+    /// The room whose echo the next buffer has.
+    pub fn set_room(&mut self, room: Room) {
+        self.room = room;
+    }
     /// Replaces the voice block (from `SharedVoices::read` or a test).
     pub fn set_params(&mut self, params: &[VoiceParams; MAX_VOICES]) {
         self.params = *params;
@@ -583,6 +635,8 @@ impl Mixer {
             music: p.music,
             flat: p.flat,
             waiting: false,
+            open: opening(p.cutoff),
+            low: Default::default(),
         };
     }
     /// A finished cue buffer to drop off the audio thread (call until `None`).
@@ -602,6 +656,29 @@ impl Mixer {
         mix.fill(0.0);
         let music = &mut self.music_scratch[..frames * 2];
         music.fill(0.0);
+        let echoes = self.echo.on(&self.room);
+        let send = &mut self.send[..frames];
+        send.fill(0.0);
+        let one = &mut self.voice_scratch[..frames * 2];
+        let (music_gain, sfx_gain) = (self.music_target, self.sfx_target);
+        // Adds the voice in `one`, filtered, to its bus and to what the room echoes.
+        let mut add = |v: &mut MixVoice, one: &mut [f32], open: f32| {
+            v.muffle(one, open);
+            let (bus, gain) = if v.music {
+                (&mut *music, music_gain)
+            } else {
+                (&mut *mix, sfx_gain)
+            };
+            for (b, x) in bus.iter_mut().zip(one.iter()) {
+                *b += x;
+            }
+            if echoes && !v.flat {
+                for (s, x) in send.iter_mut().zip(one.as_chunks::<2>().0) {
+                    // Equal power panning: the centre has 0.7071 on both sides.
+                    *s += (x[0] + x[1]) * std::f32::consts::FRAC_1_SQRT_2 * gain;
+                }
+            }
+        };
         let mut voiced = 0;
         let table = self.table.as_deref();
         for (p, v) in self.params.iter().zip(self.voices.iter_mut()) {
@@ -634,6 +711,8 @@ impl Mixer {
                         music: p.music,
                         flat: p.flat,
                         waiting: matches!(data, Some(ClipData::Stream(_))),
+                        open: opening(p.cutoff),
+                        low: Default::default(),
                     };
                     target = (p.left, p.right);
                 }
@@ -651,8 +730,10 @@ impl Mixer {
                 v.live = false;
                 continue;
             };
-            let into = if v.music { &mut *music } else { &mut *mix };
-            voiced += u32::from(mix_clip(v, data, &self.streams, into, target));
+            one.fill(0.0);
+            voiced += u32::from(mix_clip(v, data, &self.streams, one, target));
+            let open = if wants { opening(p.cutoff) } else { v.open };
+            add(v, one, open);
             if !wants {
                 // Faded out across this buffer.
                 v.live = false;
@@ -662,9 +743,10 @@ impl Mixer {
         for v in self.shots.iter_mut().filter(|v| v.live) {
             match table.and_then(|t| t.get(v.clip)) {
                 Some(data) => {
-                    let into = if v.music { &mut *music } else { &mut *mix };
+                    one.fill(0.0);
                     let gains = (v.left, v.right);
-                    mix_clip(v, data, &self.streams, into, gains);
+                    mix_clip(v, data, &self.streams, one, gains);
+                    add(v, one, v.open);
                 }
                 None => v.live = false,
             }
@@ -686,16 +768,24 @@ impl Mixer {
                 *at += 1;
             }
         }
+        // The voice buffer is free again: the echo.
+        let wet = &mut self.voice_scratch[..frames * 2];
+        wet.fill(0.0);
+        if echoes {
+            self.echo.render(&self.room, send, wet);
+        }
         // Player volumes, each ramped across the buffer so a change never clicks:
-        // (sound effects + music) x master.
+        // (sound effects + music + echo) x master.
         let n = frames.max(1) as f32;
         let ramp = |from: f32, to: f32| (from, (to - from) / n);
         let (m0, dm) = ramp(self.master, self.master_target);
         let (u0, du) = ramp(self.music, self.music_target);
         let (s0, ds) = ramp(self.sfx, self.sfx_target);
-        for (i, ((o, m), u)) in out.iter_mut().zip(mix.iter()).zip(music.iter()).enumerate() {
+        let buses = mix.iter().zip(music.iter()).zip(wet.iter());
+        for (i, (o, ((m, u), w))) in out.iter_mut().zip(buses).enumerate() {
             let f = (i / 2) as f32;
-            let x = ((m * (s0 + ds * f) + u * (u0 + du * f)) * (m0 + dm * f) * 32768.0).round();
+            let x = m * (s0 + ds * f) + u * (u0 + du * f) + w;
+            let x = (x * (m0 + dm * f) * 32768.0).round();
             if !(-32768.0..=32767.0).contains(&x) {
                 self.stats.clipped_samples += 1;
             }
@@ -734,6 +824,115 @@ mod tests {
             looping: true,
             music: false,
             flat: false,
+            cutoff: 0.0,
+        }
+    }
+
+    /// Loudness of a tone of `hz` played with `change` applied to its voice, in `room`, after
+    /// half a second.
+    fn loudness(hz: f32, room: Room, change: impl Fn(&mut VoiceParams)) -> f32 {
+        let mut m = Mixer::default();
+        m.set_clips(table(
+            (0..48_000)
+                .map(|i| {
+                    let x = std::f32::consts::TAU * hz * i as f32 / 48_000.0;
+                    (x.sin() * 8_000.0) as i16
+                })
+                .collect(),
+        ));
+        let mut p = [VoiceParams::default(); MAX_VOICES];
+        p[0] = voice(0.5, 0.5, 1);
+        change(&mut p[0]);
+        m.set_params(&p);
+        m.set_room(room);
+        let mut out = vec![0i16; 2_048];
+        for _ in 0..24 {
+            m.render(&mut out);
+        }
+        (out.iter().map(|s| f32::from(*s).powi(2)).sum::<f32>() / 2_048.0).sqrt()
+    }
+
+    #[test]
+    fn a_muffled_voice_loses_its_high_tones() {
+        let level = |hz, cutoff| loudness(hz, Room::default(), |v| v.cutoff = cutoff);
+        let kept = |hz, cutoff| level(hz, cutoff) / level(hz, 0.0);
+        assert!(kept(100.0, 500.0) > 0.9, "{}", kept(100.0, 500.0));
+        assert!(kept(4_000.0, 500.0) < 0.05, "{}", kept(4_000.0, 500.0));
+        assert!(kept(4_000.0, 20_000.0) > 0.9);
+        // Also one that already sounds: every other sample up, then down.
+        let mut m = Mixer::default();
+        m.set_clips(table(
+            (0..4_096).map(|i| [8_000, -8_000][i / 2 % 2]).collect(),
+        ));
+        let mut p = [VoiceParams::default(); MAX_VOICES];
+        p[0] = voice(1.0, 1.0, 1);
+        let mut out = vec![0i16; 2_048];
+        for (cutoff, most) in [(0.0, 9_999), (500.0, 200), (0.0, 9_999)] {
+            p[0].cutoff = cutoff;
+            m.set_params(&p);
+            for _ in 0..3 {
+                m.render(&mut out);
+            }
+            let peak = out.iter().map(|s| s.unsigned_abs()).max().unwrap();
+            assert!(
+                peak <= most && (most < 999 || peak > 5_000),
+                "{cutoff}: {peak}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_low_pass_moves_without_a_jump() {
+        let mut m = Mixer::default();
+        m.set_clips(table(vec![10_000; 4_096]));
+        let mut p = [VoiceParams::default(); MAX_VOICES];
+        p[0] = voice(1.0, 1.0, 1);
+        let mut last = 0i16;
+        let mut out = vec![0i16; 2 * 512];
+        for cutoff in [0.0, 0.0, 500.0, 500.0, 5_000.0, 0.0, 0.0] {
+            p[0].cutoff = cutoff;
+            m.set_params(&p);
+            m.render(&mut out);
+            if m.stats.renders > 1 {
+                for s in out.iter().step_by(2) {
+                    assert!(s.abs_diff(last) < 600, "{cutoff}: {last} -> {s}");
+                    last = *s;
+                }
+            }
+            last = out[1_022];
+        }
+        assert_eq!(last, 10_000);
+    }
+
+    #[test]
+    fn only_spatial_voices_echo_and_with_their_bus_volume() {
+        let hall = Room {
+            seconds: 1.0,
+            level: 1.0,
+            damping: 0.0,
+        };
+        let same = |v: &mut VoiceParams| v.flat = true;
+        let dry = loudness(440.0, Room::default(), same);
+        assert_eq!(loudness(440.0, hall, same), dry);
+        let wet = loudness(440.0, hall, |_| {});
+        assert!((wet - dry).abs() > dry * 0.05, "{dry} {wet}");
+        // A click in the hall sounds on; with the volume of its bus at 0 it does not.
+        for (sfx, rings) in [(1.0, true), (0.0, false)] {
+            let mut m = Mixer::default();
+            m.set_clips(table(vec![20_000; 64]));
+            m.set_room(hall);
+            m.set_buses(1.0, sfx);
+            let mut p = [VoiceParams::default(); MAX_VOICES];
+            p[0] = VoiceParams {
+                looping: false,
+                ..voice(1.0, 1.0, 1)
+            };
+            m.set_params(&p);
+            let mut out = vec![0i16; 2_048];
+            for _ in 0..8 {
+                m.render(&mut out);
+            }
+            assert_eq!(out.iter().any(|s| *s != 0), rings, "{sfx}");
         }
     }
 
@@ -850,6 +1049,7 @@ mod tests {
         let mut block = [VoiceParams::default(); MAX_VOICES];
         block[1] = VoiceParams {
             flat: true,
+            cutoff: 750.0,
             ..voice(0.3, 0.3, 4)
         };
         shared.publish(&block);
