@@ -199,6 +199,14 @@ impl MainPasses {
         }
     }
 
+    /// Counts the camera mirrored at a `render.planar_reflection` in. It may be in another room
+    /// than what it shows, or in none.
+    pub(crate) fn with_mirror(mut self, view: Option<&RenderView>, aspect: f32) -> Self {
+        let planes = view.map(|view| crate::static_mesh::frustum_planes(view, aspect));
+        self.views.extend(planes.map(|planes| (planes, None)));
+        self
+    }
+
     /// Whether a camera can see `item`.
     pub(crate) fn show(&self, item: Bounds) -> bool {
         self.views.iter().any(|(planes, seen)| {

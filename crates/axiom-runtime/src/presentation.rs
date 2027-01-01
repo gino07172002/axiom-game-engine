@@ -299,6 +299,8 @@ pub struct RenderFrame {
     /// While `render.set_environment` fades: its two ends. `environment` is between them where
     /// one environment can say that; skies and ambients of different modes are mixed from here.
     pub environment_fade: Option<EnvironmentFade>,
+    /// Enabled `render.planar_reflection` entities in active scenes.
+    pub mirrors: Vec<crate::planar::SceneMirror>,
     pub postfx: Vec<crate::postfx::Volume>,
     /// Centre of the sun shadow box (None = the world origin, the legacy behaviour). Set by a
     /// system in `extract` (e.g. the action camera focus) so far-away areas keep sun shadows.

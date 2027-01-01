@@ -6,8 +6,16 @@ use glam::{Mat4, Vec3};
 /// of the world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Surface {
-    Cube { run: u32, instance: u32 },
-    Part { mesh: u32, part: u32 },
+    Cube {
+        run: u32,
+        instance: u32,
+    },
+    Part {
+        mesh: u32,
+        part: u32,
+    },
+    /// The pane of the one `render.planar_reflection` of the frame.
+    Mirror,
 }
 
 /// Where a picture is taken from.
@@ -80,7 +88,7 @@ mod tests {
             sort(&mut surfaces);
             let index = |s| match s {
                 Surface::Part { mesh, .. } => mesh as usize,
-                Surface::Cube { .. } => unreachable!(),
+                Surface::Cube { .. } | Surface::Mirror => unreachable!(),
             };
             surfaces
                 .iter()

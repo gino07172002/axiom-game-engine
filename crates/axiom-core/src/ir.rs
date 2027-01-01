@@ -195,6 +195,8 @@ impl World {
             let surface = decode::<crate::light::RenderSurface>(&c, "render.surface")?;
             let reflection_probe =
                 decode::<crate::light::RenderReflectionProbe>(&c, "render.reflection_probe")?;
+            let planar_reflection =
+                decode::<crate::light::RenderPlanarReflection>(&c, "render.planar_reflection")?;
             let trigger = decode::<crate::trigger::TriggerZone>(&c, "trigger.zone")?;
             let path = decode::<crate::path::PathSpline>(&c, "path.spline")?;
             let follow = decode::<crate::path::PathFollow>(&c, "path.follow")?;
@@ -212,6 +214,7 @@ impl World {
                     && camera.is_none()
                     && light.is_none()
                     && reflection_probe.is_none()
+                    && planar_reflection.is_none()
                     && trigger.is_none()
                     && path.is_none()
                     && follow.is_none()
@@ -247,6 +250,7 @@ impl World {
                 light,
                 surface,
                 reflection_probe,
+                planar_reflection,
                 trigger,
                 path,
                 follow,
@@ -401,6 +405,17 @@ impl World {
             .count();
         crate::light::validate_reflection_probe_budget(probe_count)
             .map_err(|err| Diagnostic::error("probe_budget", "/entities", format!("{err:#}")))?;
+        let mirrors = (entities.iter().filter(|e| e.planar_reflection.is_some())).count();
+        if mirrors > crate::light::MAX_PLANAR_REFLECTIONS {
+            return Err(Diagnostic::error(
+                "mirror_budget",
+                "/entities",
+                format!(
+                    "planar reflection budget exceeded ({mirrors} > {})",
+                    crate::light::MAX_PLANAR_REFLECTIONS
+                ),
+            ));
+        }
         let enabled = (0..entities.len())
             .map(|i| !mentioned.contains(&i) || active.contains(&i))
             .collect();
@@ -1227,6 +1242,8 @@ pub struct CompiledEntity {
     pub surface: Option<crate::light::RenderSurface>,
     /// `render.reflection_probe`: local box-projected IBL reflection probe volume.
     pub reflection_probe: Option<crate::light::RenderReflectionProbe>,
+    /// `render.planar_reflection`: a flat mirror.
+    pub planar_reflection: Option<crate::light::RenderPlanarReflection>,
     pub trigger: Option<crate::trigger::TriggerZone>,
     pub path: Option<crate::path::PathSpline>,
     pub follow: Option<crate::path::PathFollow>,

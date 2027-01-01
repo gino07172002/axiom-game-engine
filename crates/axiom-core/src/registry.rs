@@ -302,6 +302,12 @@ impl Registry {
             crate::light::RenderReflectionProbe
         ));
         typed!(r.component(
+            "render.planar_reflection",
+            "render",
+            crate::light::planar_reflection_schema(),
+            crate::light::RenderPlanarReflection
+        ));
+        typed!(r.component(
             "render.toon",
             "render",
             crate::style::toon_schema(),

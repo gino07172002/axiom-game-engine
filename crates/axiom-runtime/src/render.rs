@@ -146,6 +146,8 @@ pub struct Renderer {
     blended: Vec<(f32, Surface)>,
     meshes: crate::mesh_render::MeshRenderer,
     shaders: crate::shader_gpu::ShaderGpu,
+    /// While the world has a `render.planar_reflection`.
+    mirror: Option<crate::planar::PlanarGpu>,
     /// Time the last `render` waited for the swapchain image (part of its wall time, not CPU
     /// work); reported separately in slow-frame phases.
     pub last_acquire: std::time::Duration,
@@ -594,6 +596,7 @@ impl Renderer {
             pipeline_layout,
             scene_shader: shader,
             hdr_scene: None,
+            mirror: None,
             post_build: Default::default(),
             wait_post_build: false,
             blended: vec![],
@@ -970,6 +973,11 @@ impl Renderer {
                     let part = (mesh, part);
                     self.meshes
                         .draw_blended(pass, view, &self.shaders, part, behind, wireframe)
+                }
+                Surface::Mirror => {
+                    bound = None;
+                    pass.set_bind_group(0, &self.bind, &[view * GLOBALS_STRIDE]);
+                    self.mirror.as_ref().map_or((0, 0), |m| m.draw(pass))
                 }
             };
             stats.add(calls, triangles);
@@ -1375,6 +1383,29 @@ impl Renderer {
                 world_height,
             );
         }
+        if snapshot.mirrors.is_empty() {
+            self.mirror = None;
+        }
+        let wired = snapshot.debug_overlay.shading == crate::presentation::DebugShading::Wireframe;
+        let mirrored = (views.first().filter(|_| !wired)).and_then(|view| {
+            let window = [self.config.width, self.config.height];
+            let ([.., w, h], _) = pixel_rect(view.camera.viewport, window[0], window[1]);
+            crate::planar::choose(snapshot, view, w / h)
+        });
+        if let Some(seen) = &mirrored {
+            let mirror = &snapshot.mirrors[seen.index];
+            let (device, layout) = (&self.device, &self.scene_layout);
+            let gpu =
+                (self.mirror).get_or_insert_with(|| crate::planar::PlanarGpu::new(device, layout));
+            let ([.., w, h], _) = pixel_rect(seen.view.camera.viewport, world_width, world_height);
+            let size = [w, h].map(|side| (side * mirror.mirror.resolution).ceil().max(1.0) as u32);
+            let format = if hdr {
+                crate::hdr::HDR_FORMAT
+            } else {
+                self.config.format
+            };
+            gpu.prepare(device, &self.queue, mirror, seen, size, format);
+        }
         let lighting = crate::lighting::pack_with_texels(snapshot, self.shadow_texels);
         if snapshot.draw_world {
             self.local_lights = (lighting.local_count, lighting.dropped);
@@ -1390,7 +1421,7 @@ impl Renderer {
             self.light_cells.0.extend_from_slice(locals);
         }
         let cells = self.light_cells.1;
-        let mut uniforms = vec![0_u8; views.len() * GLOBALS_STRIDE as usize];
+        let mut uniforms = vec![0_u8; (views.len() + 1) * GLOBALS_STRIDE as usize];
         let mut geometry = snapshot.instances.clone();
         let shared = geometry.len() as u32;
         let mut ranges = vec![];
@@ -1484,6 +1515,25 @@ impl Renderer {
             let bytes = bytemuck::bytes_of(&global);
             uniforms[i * GLOBALS_STRIDE as usize..i * GLOBALS_STRIDE as usize + bytes.len()]
                 .copy_from_slice(bytes);
+            let picture = (self.mirror.as_ref()).and_then(|m| m.picture());
+            if let (0, Some(seen), Some((.., [w, h]))) = (i, &mirrored, picture) {
+                let look = Mat4::look_at_rh(
+                    seen.view.eye,
+                    seen.view.eye + seen.view.forward,
+                    seen.view.up,
+                );
+                let cut = crate::planar::cut_at(projection, look, seen.plane);
+                global.view_proj = (cut * look).to_cols_array_2d();
+                // For the direction of a pixel, which the cut does not change.
+                global.inv_view_proj = (projection * look).inverse().to_cols_array_2d();
+                global.eye_time[..3].copy_from_slice(&seen.view.eye.to_array());
+                global.sky_viewport = [0.0, 0.0, w as f32, h as f32];
+                global.sky[3][2] = shown[3] / h as f32 - 1.0;
+                global.near_fade = [0.0; 4];
+                let bytes = bytemuck::bytes_of(&global);
+                let at = views.len() * GLOBALS_STRIDE as usize;
+                uniforms[at..at + bytes.len()].copy_from_slice(bytes);
+            }
             let first = geometry.len() as u32;
             geometry.extend_from_slice(&v.instances);
             ranges.push(first..geometry.len() as u32);
@@ -1718,10 +1768,17 @@ impl Renderer {
                 }
             }
             let size = [self.config.width, self.config.height];
-            self.meshes
-                .cull(|| crate::probe_reach::MainPasses::of(snapshot, views, size, &lighting));
+            let mirror_view = mirrored.as_ref().map(|m| &m.view);
+            self.meshes.cull(|| {
+                let aspect = mirror_view.map_or(1.0, |view| {
+                    let ([.., w, h], _) = pixel_rect(view.camera.viewport, size[0], size[1]);
+                    w / h
+                });
+                crate::probe_reach::MainPasses::of(snapshot, views, size, &lighting)
+                    .with_mirror(mirror_view, aspect)
+            });
             (self.meshes).sort_casters(&self.device, &self.queue, &lighting.sun_levels);
-            let eyes = views.iter().map(|v| v.eye);
+            let eyes = views.iter().chain(mirror_view).map(|v| v.eye);
             self.meshes.sort_near_first(&self.device, &self.queue, eyes);
             if strict {
                 if let Some((reason, entity, layer)) = self.meshes.lightmap_unready() {
@@ -2055,6 +2112,7 @@ impl Renderer {
                                     true,
                                 );
                             }
+                            Surface::Mirror => {}
                         }
                     }
                 },
@@ -2163,6 +2221,69 @@ impl Renderer {
         } else {
             base_cube_pipeline
         };
+        let picture = (self.mirror.as_ref()).and_then(|m| m.picture());
+        if let (Some(seen), Some((color, depth, _))) = (&mirrored, picture) {
+            let slot = views.len() as u32;
+            blended.clear();
+            let from = crate::blended::Viewer::of(&seen.view);
+            blended_cubes(&cube_runs, &geometry, from, &mut blended);
+            self.meshes
+                .blended_parts(&self.shaders, from, false, &mut blended);
+            crate::blended::sort(&mut blended);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("mirror"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            let late_sky = lighting.sky.mode != crate::lighting::SKY_NONE;
+            pass.set_bind_group(0, &self.bind, &[slot * GLOBALS_STRIDE]);
+            if !late_sky {
+                pass.set_pipeline(sky_pipeline);
+                pass.draw(0..3, 0..1);
+                stats.add(1, 1);
+            }
+            pass.set_vertex_buffer(0, self.vertices.slice(..));
+            pass.set_vertex_buffer(1, self.instances.slice(..));
+            for (range, material) in &cube_runs {
+                if let Some((_, material)) = material {
+                    if material.alpha.blended() {
+                        continue;
+                    }
+                    let double_sided = material.double_sided.unwrap_or(false);
+                    pass.set_pipeline(material.pipeline(false, false, double_sided));
+                    self.shaders.bind_material(&mut pass, material, None, None);
+                } else {
+                    pass.set_pipeline(cube_pipeline);
+                }
+                pass.draw(0..36, range.clone());
+                stats.add(1, 12 * range.len() as u64);
+            }
+            let (calls, triangles) = self.meshes.draw(&mut pass, slot, &self.shaders, false);
+            stats.add(calls, triangles);
+            if late_sky {
+                pass.set_bind_group(0, &self.bind, &[slot * GLOBALS_STRIDE]);
+                draw_late_sky(&mut pass);
+                stats.add(1, 1);
+            }
+            let from = (slot, None);
+            self.draw_blended(&mut pass, from, &blended, &cube_runs, false, &mut stats);
+        }
         for (i, camera_view) in views.iter().enumerate() {
             let ([x, y, w, h], [sx, sy, sw, sh]) =
                 pixel_rect(camera_view.camera.viewport, world_width, world_height);
@@ -2176,6 +2297,10 @@ impl Renderer {
             blended_cubes(&cube_runs, &geometry, from, &mut blended);
             self.meshes
                 .blended_parts(&self.shaders, from, false, &mut blended);
+            if let (0, Some(seen)) = (i, &mirrored) {
+                let far = crate::planar::far(&snapshot.mirrors[seen.index], from);
+                blended.push((far, Surface::Mirror));
+            }
             crate::blended::sort(&mut blended);
             let seen_through = seen_through.filter(|_| {
                 let sees = |surface: &Surface| match *surface {
@@ -2185,6 +2310,7 @@ impl Renderer {
                     Surface::Part { mesh, part } => {
                         self.meshes.sees_behind(&self.shaders, (mesh, part))
                     }
+                    Surface::Mirror => false,
                 };
                 sw > 0 && sh > 0 && blended.iter().any(|(_, surface)| sees(surface))
             });
@@ -3415,6 +3541,183 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A pane shows the sky that is where the line of sight is turned to, left and right as in a
+    /// mirror, and as much of it as it is asked to.
+    #[test]
+    fn a_mirror_shows_the_sky_of_the_mirrored_direction() {
+        use super::*;
+        let Some((device, queue)) = crate::mesh_textures::tests::device() else {
+            return;
+        };
+        const SIDE: u32 = 64;
+        let format = crate::hdr::HDR_FORMAT;
+        let layout = scene_bind_layout(&device);
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(crate::lighting::SCENE_WGSL.into()),
+        });
+        let [_, _, sky, _] =
+            scene_color_pipelines(&device, (&pipeline_layout, &layout), &shader, format);
+        let shadow = crate::sun_levels::SunMap::new(&device, 4, 1).all;
+        let compare = device.create_sampler(&wgpu::SamplerDescriptor {
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let local = crate::shadow_local::LocalShadowGpu::new(&device);
+        let ibl = crate::ibl::IblGpu::new(&device);
+        let day = two_skies("procedural", "procedural");
+        let sun = Vec3::from_slice(&day.suns[0].direction_shadow[..3]);
+
+        // The sun is seen a little to the side of the middle of the pane.
+        let eye = Vec3::new(0.0, 0.0, 2.0);
+        let forward = Vec3::new(0.05, 0.02, -1.0).normalize();
+        let normal = (sun - forward).normalize();
+        let model = Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, normal));
+        let mirror = |intensity: f32, tint: [f32; 3]| crate::planar::SceneMirror {
+            id: "mirror".into(),
+            mirror: serde_json::from_value(
+                serde_json::json!({"size": [20, 20], "intensity": intensity, "tint": tint}),
+            )
+            .unwrap(),
+            model,
+        };
+        let right = forward.cross(Vec3::Y).normalize();
+        let view = RenderView {
+            id: "main".into(),
+            eye,
+            forward,
+            up: right.cross(forward),
+            camera: axiom_core::Camera::perspective(),
+            instances: vec![],
+        };
+        let projection = Mat4::perspective_rh(0.8, 1.0, 0.1, 100.0);
+        let bind = |eye: Vec3, view_proj: Mat4, all: Mat4| {
+            let mut globals: Globals = bytemuck::Zeroable::zeroed();
+            globals.view_proj = view_proj.to_cols_array_2d();
+            globals.inv_view_proj = all.inverse().to_cols_array_2d();
+            globals.eye_time[..3].copy_from_slice(&eye.to_array());
+            globals.sky_viewport = [0.0, 0.0, SIDE as f32, SIDE as f32];
+            globals.ambient[2][3] = 1.0;
+            globals.suns = day.suns;
+            globals.sky = day.sky_uniform();
+            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::bytes_of(&globals),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            scene_bind(&device, &layout, &uniform, &shadow, &compare, &local, &ibl)
+        };
+        for (intensity, tint) in [(1.0, [1.0; 3]), (0.25, [1.0, 0.5, 0.0])] {
+            let mut frame = crate::lighting::tests::frame();
+            frame.mirrors = vec![mirror(intensity, tint)];
+            let seen = crate::planar::choose(&frame, &view, 1.0).unwrap();
+            let mut gpu = crate::planar::PlanarGpu::new(&device, &layout);
+            let size = [SIDE, SIDE];
+            gpu.prepare(&device, &queue, &frame.mirrors[0], &seen, size, format);
+            let look = |v: &RenderView| Mat4::look_at_rh(v.eye, v.eye + v.forward, v.up);
+            let there = look(&seen.view);
+            let cut = crate::planar::cut_at(projection, there, seen.plane);
+            let mirrored = bind(seen.view.eye, cut * there, projection * there);
+            let all = projection * look(&view);
+            let main = bind(eye, all, all);
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: SIDE,
+                    height: SIDE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let onto = target.create_view(&Default::default());
+            let depth = depth_view(&device, SIDE, SIDE, "test depth", false);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let (picture, picture_depth, _) = gpu.picture().unwrap();
+            for (color, depth, pane) in [(picture, picture_depth, false), (&onto, &depth, true)] {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color,
+                        resolve_target: None,
+                        ops: wgpu::Operations::default(),
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                if pane {
+                    pass.set_bind_group(0, &main, &[0]);
+                    assert_eq!(gpu.draw(&mut pass), (1, 2));
+                } else {
+                    pass.set_bind_group(0, &mirrored, &[0]);
+                    pass.set_pipeline(&sky);
+                    pass.draw(0..3, 0..1);
+                }
+            }
+            let read = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(SIDE * SIDE * 8),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &read,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(SIDE * 8),
+                        rows_per_image: None,
+                    },
+                },
+                target.size(),
+            );
+            queue.submit([encoder.finish()]);
+            read.slice(..)
+                .map_async(wgpu::MapMode::Read, |mapped| mapped.unwrap());
+            device.poll(wgpu::Maintain::Wait);
+            let bytes = read.slice(..).get_mapped_range();
+            let pixels: &[[u16; 4]] = bytemuck::cast_slice(&bytes);
+            let mut brightest = 0.0f32;
+            for (i, pixel) in (0..).zip(pixels) {
+                let at = glam::vec2((i % SIDE) as f32, (i / SIDE) as f32) + 0.5;
+                let ndc = at / SIDE as f32 * 2.0 - 1.0;
+                let through = all.inverse().project_point3(Vec3::new(ndc.x, -ndc.y, 0.5));
+                let w = (through - eye).normalize();
+                let w = w - normal * (2.0 * normal.dot(w));
+                let expected = day.sky.radiance(w, true);
+                for c in 0..3 {
+                    let want = expected[c] * tint[c] * intensity;
+                    brightest = brightest.max(want);
+                    let got = match pixel[c] {
+                        0 => 0.0,
+                        bits => f32::from_bits((u32::from(bits) << 13) + (112 << 23)),
+                    };
+                    let off = (got - want).abs();
+                    assert!(off < 0.01 + want * 0.02, "{intensity} {at}: {got} {want}");
+                }
+            }
+            assert!(brightest > 2.0 * intensity, "the sun is in the picture");
         }
     }
 

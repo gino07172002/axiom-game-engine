@@ -160,6 +160,11 @@ pub fn unity_mapping() -> Value {
                 "notes": "Up to 256 probes per world, 8 in use at once: by priority, then the nearest to the cameras (box-projected parallax correction, smooth blend_distance falloff, priority sorting, split-sum GGX specular prefilter + diffuse irradiance) sourced from live 6-face HDR scene capture ('scene'), '.hdr'/'.png' equirectangular maps ('equirectangular'), or analytic trilight ('gradient'). Equirectangular HDRI skies also provide automatic global IBL."
             },
             {
+                "unity": "Mirror / planar reflection (a second Camera with a RenderTexture)",
+                "axiom": "render.planar_reflection component {size, tint?, intensity?, fresnel?, ripple?, resolution?, max_distance?}",
+                "notes": "A flat mirror, shiny floor or water surface. One per frame: the nearest the first camera sees. Draws the world once more at half resolution by default; no particles or post effects in the image."
+            },
+            {
                 "unity": "Screen Space Ambient Occlusion (URP SSAO Renderer Feature)",
                 "axiom": "render.environment.post.ssao {intensity, radius, bias, power} (or ACL: post ssao on|off)",
                 "notes": "Depth-based horizon/hemisphere SSAO with edge-preserving normal reconstruction and separable cross-bilateral depth blur. Works in both LDR and HDR pipelines, perspective and orthographic cameras, and split-screen viewports; runs on opaque geometry before transparents, VFX, bloom, and tone mapping."

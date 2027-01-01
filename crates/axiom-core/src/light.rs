@@ -1330,6 +1330,93 @@ pub fn validate_reflection_probe_budget(count: usize) -> Result<()> {
     Ok(())
 }
 
+/// Total authored `render.planar_reflection` entities allowed per world, in all its scenes.
+pub const MAX_PLANAR_REFLECTIONS: usize = 64;
+
+/// Waves on a `render.planar_reflection`: the mirror image sways, as on water.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Ripple {
+    /// How far the image sways, as a part of the picture, from a metre away.
+    pub strength: f32,
+    /// Waves per metre.
+    #[serde(default = "one")]
+    pub density: f32,
+    #[serde(default = "one")]
+    pub speed: f32,
+}
+
+/// A flat mirror (`render.planar_reflection`): a pane in the local XY plane of the entity that is
+/// looked at from +Z and shows the world mirrored at it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RenderPlanarReflection {
+    /// Width and height in metres, before the scale of the entity.
+    pub size: [f32; 2],
+    #[serde(default = "white")]
+    pub tint: [f32; 3],
+    /// How much of what is behind the pane the image covers.
+    #[serde(default = "one")]
+    pub intensity: f32,
+    /// 0: as strong from everywhere; 1: as on glass and water, which mirror at a glancing angle.
+    #[serde(default)]
+    pub fresnel: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ripple: Option<Ripple>,
+    /// Pixels of the image along each side, as a part of those of the view.
+    #[serde(default = "half")]
+    pub resolution: f32,
+    /// From further away than this it is not drawn.
+    #[serde(default = "mirror_distance")]
+    pub max_distance: f32,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+fn mirror_distance() -> f32 {
+    30.0
+}
+
+impl RenderPlanarReflection {
+    pub fn validate(&self) -> Result<()> {
+        let within = |name: &str, v: f32, low: f32, high: f32| {
+            ensure!(
+                (low..=high).contains(&v),
+                "planar reflection {name} must be {low}..{high}"
+            );
+            Ok(())
+        };
+        within("size", self.size[0], 0.01, 500.0)?;
+        within("size", self.size[1], 0.01, 500.0)?;
+        ensure!(
+            rgb_ok(&self.tint),
+            "planar reflection tint must be rgb in 0..1"
+        );
+        within("intensity", self.intensity, 0.0, 1.0)?;
+        within("fresnel", self.fresnel, 0.0, 1.0)?;
+        if let Some(ripple) = self.ripple {
+            within("ripple strength", ripple.strength, 0.0, 1.0)?;
+            within("ripple density", ripple.density, 0.0, 100.0)?;
+            within("ripple speed", ripple.speed, 0.0, 100.0)?;
+        }
+        within("resolution", self.resolution, 0.1, 1.0)?;
+        within("max_distance", self.max_distance, 0.1, 2000.0)
+    }
+}
+
+pub fn planar_reflection_schema() -> Value {
+    json!({
+        "size": "[width, height] in metres (0.01..500) of a pane in the entity's local XY plane, centred on it and looked at from +Z (turn it -90 degrees about X for water or a floor)",
+        "tint": "optional rgb 0..1 (default white): multiplies the image",
+        "intensity": "optional 0..1 (default 1): how much of what is behind the pane the image covers",
+        "fresnel": "optional 0..1 (default 0): 0 = a mirror; 1 = glass or water, which show little from straight ahead and all at a glancing angle",
+        "ripple": "optional {strength 0..1 (0.02 is calm water), density? 1 waves per metre 0..100, speed? 1 0..100}: the image sways",
+        "resolution": "optional 0.1..1 (default 0.5): size of the image, as a part of the view along each side",
+        "max_distance": "optional metres 0.1..2000 (default 30): further away the pane is not drawn; it fades over the last fifth",
+        "enabled": "optional bool (default true)",
+        "budget": format!("up to {MAX_PLANAR_REFLECTIONS} per world; one is drawn per frame, the nearest the first camera sees. The world is drawn once more for it. No particles, post effects or other mirrors in the image. Put the pane a few millimetres in front of the surface it lies on.")
+    })
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Fog {
@@ -1940,6 +2027,54 @@ mod tests {
         assert_eq!(resolved["keep"], 1);
         assert_eq!(resolved["over"], 99);
         assert_eq!(resolved["blob"].as_str().unwrap().len(), 20_000);
+    }
+
+    #[test]
+    fn planar_reflection_validation() {
+        let parse = |v: Value| -> Result<RenderPlanarReflection> {
+            let mirror: RenderPlanarReflection = serde_json::from_value(v)?;
+            mirror.validate()?;
+            Ok(mirror)
+        };
+        let plain = parse(json!({"size": [1, 2]})).unwrap();
+        assert_eq!((plain.intensity, plain.fresnel), (1.0, 0.0));
+        assert_eq!((plain.resolution, plain.max_distance), (0.5, 30.0));
+        assert!(plain.enabled && plain.ripple.is_none());
+        let water = json!({"size": [8, 4], "fresnel": 1, "ripple": {"strength": 0.02}});
+        assert_eq!(parse(water).unwrap().ripple.unwrap().density, 1.0);
+        for wrong in [
+            json!({}),
+            json!({"size": [0, 1]}),
+            json!({"size": [1, 501]}),
+            json!({"size": [1, 1], "tint": [1, 1, 2]}),
+            json!({"size": [1, 1], "intensity": 1.1}),
+            json!({"size": [1, 1], "fresnel": -0.1}),
+            json!({"size": [1, 1], "resolution": 0}),
+            json!({"size": [1, 1], "max_distance": 0}),
+            json!({"size": [1, 1], "ripple": {"strength": 2}}),
+            json!({"size": [1, 1], "ripple": {"strength": 0.1, "speed": -1}}),
+            json!({"size": [1, 1], "blur": 1}),
+        ] {
+            assert!(parse(wrong.clone()).is_err(), "{wrong}");
+        }
+
+        let world = |count: usize, placed: bool| {
+            let mut w = crate::World::empty("mirrors");
+            w.capabilities.insert("render".into(), 1);
+            for i in 0..count {
+                let mut components = json!({"render.planar_reflection": {"size": [1, 1]}});
+                if placed {
+                    components["core.transform"] = json!({});
+                }
+                let entity = json!({"id": format!("m/{i}"), "components": components});
+                w.entities.push(serde_json::from_value(entity).unwrap());
+            }
+            w.compile(&crate::Registry::core())
+        };
+        let compiled = world(MAX_PLANAR_REFLECTIONS, true).unwrap();
+        assert!(compiled.entities[0].planar_reflection.is_some());
+        assert!(world(MAX_PLANAR_REFLECTIONS + 1, true).is_err());
+        assert!(world(1, false).is_err());
     }
 
     #[test]

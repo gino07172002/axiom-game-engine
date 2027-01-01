@@ -32,7 +32,7 @@ pub const SKY_SLOT: usize = MAX_PROBES;
 pub const TOTAL_SLOTS: u32 = (MAX_PROBES + 1) as u32;
 /// First `Globals` dynamic uniform slot reserved for cubemap capture faces
 /// (`MAX_PROBES * 6` slots so all dirty scene probes can capture in the same frame).
-pub const CAPTURE_SLOT_BASE: usize = axiom_core::MAX_CAMERAS + crate::shadow_local::FACES;
+pub const CAPTURE_SLOT_BASE: usize = crate::shadow_local::SLOT_BASE + crate::shadow_local::FACES;
 pub const CAPTURE_FACE_SLOTS: usize = MAX_PROBES * 6;
 /// Maximum local probes baked in a single interactive frame (spreads large bursts smoothly).
 pub const MAX_INTERACTIVE_BAKES_PER_FRAME: usize = 2;
@@ -4527,6 +4527,7 @@ mod tests {
             probe_bake_epoch: 0,
             probe_bakes: Default::default(),
             environment_fade: None,
+            mirrors: vec![],
         };
         let mut failed = BTreeMap::new();
         failed.insert("env/missing.hdr".into(), "not found".into());
@@ -5233,6 +5234,7 @@ mod tests {
             probe_bake_epoch: 0,
             probe_bakes: Default::default(),
             environment_fade: None,
+            mirrors: vec![],
         };
         let sig0 = frame_world_signature(&frame);
         let plan = IblPlan::build(&frame, sig0);
@@ -5756,6 +5758,7 @@ mod tests {
             probe_bake_epoch: 0,
             probe_bakes: Default::default(),
             environment_fade: None,
+            mirrors: vec![],
         };
         let p_w1 = IblPlan::build(&onload_frame, frame_world_signature(&onload_frame));
         let pr_w1 = ibl.prepare_frame(&p_w1, true, true);
@@ -6713,6 +6716,7 @@ mod tests {
                     probe_bake_epoch: 0,
                     probe_bakes: Default::default(),
                     environment_fade: None,
+                    mirrors: vec![],
                 };
                 assert!(
                     ibl.revalidate_headless_declared_images(&disabled_frame)
@@ -6952,6 +6956,7 @@ mod tests {
             probe_bake_epoch: 0,
             probe_bakes: Default::default(),
             environment_fade: None,
+            mirrors: vec![],
         };
         let plan = IblPlan::build(&frame, frame_world_signature(&frame));
         let main_tid = std::thread::current().id();

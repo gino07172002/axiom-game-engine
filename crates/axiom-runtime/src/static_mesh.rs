@@ -839,6 +839,26 @@ mod tests {
         assert_eq!(every, ["prop_near", "prop_far"]);
         assert_eq!(rt.render_frame().views[0].id, "cam");
 
+        // One that only a mirror shows is there too.
+        let mut mirror = Entity::new("mirror");
+        mirror.components.insert(
+            "core.transform".into(),
+            json!(Transform {
+                position: [0.0, 1.0, -4.0],
+                ..Transform::default()
+            }),
+        );
+        mirror.components.insert(
+            "render.planar_reflection".into(),
+            json!({"size": [4.0, 4.0]}),
+        );
+        world.entities.push(mirror);
+        let mut mirrored = WorldRuntime::new(&world, 1, crate::installed_registry()).unwrap();
+        mirrored.set_active_scenes(Some(&["cave".into()]));
+        let frame = mirrored.render_frame();
+        assert_eq!(ids(&frame), ["prop_near", "prop_far"]);
+        assert_eq!(frame.views.len(), 1);
+
         // camera.override rejects non-finite f32, identical eye/target, and bad near/far.
         for bad in [
             json!({"eye": [1e300, 0.0, 0.0], "target": [0.0, 0.0, 0.0]}),

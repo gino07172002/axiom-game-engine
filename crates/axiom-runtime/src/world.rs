@@ -4252,6 +4252,7 @@ impl WorldRuntime {
             scene_lights: vec![],
             environment: self.effective_environment(),
             environment_fade: None,
+            mirrors: vec![],
             postfx: vec![],
             shadow_center: None,
             debug_overlay: self.debug_overlay.clone(),
@@ -4312,6 +4313,7 @@ impl WorldRuntime {
             scene_lights: vec![],
             environment,
             environment_fade: self.env_blend.as_ref().map(EnvBlend::fade),
+            mirrors: vec![],
             postfx: vec![],
             shadow_center: None,
             debug_overlay: self.debug_overlay.clone(),
@@ -4392,6 +4394,13 @@ impl WorldRuntime {
                         [0.85, 0.95, 1.0, 0.95],
                     );
                 }
+            }
+            if let Some(mirror) = e.planar_reflection.as_ref().filter(|m| m.enabled) {
+                frame.mirrors.push(crate::planar::SceneMirror {
+                    id: e.id.clone(),
+                    mirror: mirror.clone(),
+                    model: matrices[i],
+                });
             }
             if let Some(camera) = &e.camera {
                 if camera.active {
@@ -4516,6 +4525,11 @@ impl WorldRuntime {
                     id: ONLY_CULLS.into(),
                     ..v.clone()
                 }));
+                // What is only seen in a mirror.
+                let mirrored = (frame.views.iter())
+                    .flat_map(|v| crate::planar::views(&frame.mirrors, v))
+                    .collect::<Vec<_>>();
+                frame.views.extend(mirrored);
             }
             Culling::Nothing => std::mem::swap(&mut frame.views, &mut unused),
         }

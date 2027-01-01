@@ -766,6 +766,11 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
         .views
         .iter()
         .map(crate::static_mesh::widest_frustum)
+        .chain(
+            (frame.views.iter())
+                .flat_map(|v| crate::planar::views(&frame.mirrors, v))
+                .map(|v| crate::static_mesh::widest_frustum(&v)),
+        )
         .collect();
     let camera_anchors: Vec<(Vec3, Vec3)> = frame
         .views
@@ -1105,6 +1110,7 @@ pub(crate) mod tests {
             scene_lights: vec![],
             environment: RenderEnvironment::default(),
             environment_fade: None,
+            mirrors: vec![],
             postfx: vec![],
             shadow_center: None,
             debug_overlay: Default::default(),

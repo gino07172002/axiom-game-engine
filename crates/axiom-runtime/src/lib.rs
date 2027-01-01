@@ -52,6 +52,7 @@ pub mod nav_agent;
 pub mod packaging;
 pub mod path_follow;
 pub mod physics;
+pub mod planar;
 pub(crate) mod play_bars;
 pub mod plugin_hud;
 pub mod postfx;

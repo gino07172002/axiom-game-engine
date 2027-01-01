@@ -19,8 +19,8 @@ use glam::{Mat4, Vec3};
 
 /// Shadow faces: the spot maps, then six per point light.
 pub const FACES: usize = MAX_SPOT_SHADOWS + 6 * MAX_POINT_SHADOWS;
-/// First per-view globals slot used by the face matrices (after the camera slots).
-pub(crate) const SLOT_BASE: usize = axiom_core::MAX_CAMERAS;
+/// First per-view globals slot used by the face matrices (after the slots of the cameras and the mirrored one).
+pub(crate) const SLOT_BASE: usize = axiom_core::MAX_CAMERAS + 1;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// PCF reads one texel around the centre: widen each frustum by 3 texels so the kernel of a
 /// point just inside the cone (or a cube face edge) stays inside its own map.
