@@ -1,5 +1,21 @@
 # WORKLOG
 
+## 2027-01-01 — Claude (Opus 5.6) — M10c+M10d: the editor without egui (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Range: `bd5f010..70285b6`.
+
+**Done:** the editor, the renderer and the window run on `ui_shell`; egui is out of every crate, tests included, and the dependency check forbids it. This ends the migration (M10 of `PLAN.md`). Breaking: `Renderer::render` and the public field `Renderer::egui` are gone. Differences and the assertions that lost their subject: `PLAN-M10.md`.
+
+**Checked:** full gate (debug) 2114 passed / 0 failed / 14 ignored, fmt, clippy, doc, external plugin fixture, B1–B3 (and the dependency check does fail when told to forbid `winit`); 60 random screens of 250 frames give the 60 results egui gave; 52 of 52 mutants caught (4 only after tests were added); 84 pictures of the editor: 79 the same as before, 4 differ from run to run in the old program too, 1 explained in `PLAN-M10.md`; smoke scripts m2 (with m0, m1, m15), combat, effects, editor pass, screenshots looked at.
+
+**Not checked:** an input method in the real editor (somebody has to type Chinese in it once).
+
+**Trap:** the smoke scripts read the JSON of the CLI through the code page of the console. With 932 the first run of m2 and combat failed in `ConvertFrom-Json`; with `[Console]::OutputEncoding` set to UTF-8 both passed. The scripts do not set it themselves yet.
+
+**Seen, old:** the status column of the action HUD starts 48 points from the top and lies over the second line of the host's bar when there is one (Beacon Alliance). It did since the first import.
+
+**Next:** open gaps of Axiom UI (G-80, G-101, G-102 first), then the engine's (E-19 first).
+
 ## 2027-01-01 — Claude (Opus 5.6) — M10b: `ui_shell`, compared with egui (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Range: `71356fe..90696e5`.
