@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2027-01-02 — Claude (Opus 5.6) — Editor: exact colours, bars beside overridden JSON lines; Axiom UI 97f2002 (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only (the Axiom UI commit too). Commit: `ea44583`.
+
+**Done:** Axiom UI pinned to `97f2002`. The colour picker of the Inspector works on the numbers themselves: a pick changes only the components that moved, the others keep their digits. In JSON mode of the Inspector, lines overridden on a prefab instance have a coloured bar beside them. GAPS.md: G-101, G-102, G-137, G-138, G-139, G-142 updated.
+
+**Checked:** full gate (debug) 2154 passed / 0 failed / 14 ignored, fmt, clippy, doc, external plugin fixture, B1-B3; 11 of 11 mutants caught; pictures of the picker and the bars looked at; editor smoke script passes; 37 of 37 effects pictures identical to the batch before.
+
+**Not clean:** `m2-smoke-test.ps1 -TimeoutSec 240`, `combat-smoke-test.ps1` and `effects-smoke-test.ps1` FAILED in the first run, each waiting for a fixed number of window frames. A debug executable of 2026-12-30 was as slow in the same minutes (120 frames, two runs each: rts-bench 27 and 30 s against 32 and 30 s; effects-tour 30 and 41 s against 38 and 38 s), so this change is not the cause. Run again with longer waits all three passed: m2 with `-SkipEarlier -TimeoutSec 900` (m0, m1, m15 had passed in the first run), combat and effects as copies waiting 500 s, effects without the station pictures, which the first run had taken.
+
+**Next:** remaining Axiom UI gaps: G-140, G-141, G-84, G-131.
+
 ## 2027-01-02 — Claude (Opus 5.6) — E-31: echo of a room, walls and occlusion (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `faeb5ef`.
