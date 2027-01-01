@@ -197,10 +197,6 @@ impl Ui {
         &self.ctx
     }
 
-    pub(crate) fn id(&self) -> Id {
-        self.id
-    }
-
     pub(crate) fn layer_id(&self) -> LayerId {
         self.layer
     }

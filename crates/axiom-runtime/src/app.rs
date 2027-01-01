@@ -5021,6 +5021,9 @@ impl App {
                 editor::play_console::show(console, ctx, ui, top, &mut actions);
             }
         });
+        if let (Some(bars), Some(editor)) = (&mut self.bars, &self.editor) {
+            bars.show_tip(editor.panels.tip(&ctx).filter(|_| chrome));
+        }
         if console && !self.ui.console {
             // Its X was clicked: the game goes on with the pointer, as after Tab.
             self.capture();

@@ -1070,6 +1070,13 @@ impl Bars {
         (self.session).open_context_menu(1, &id, at.x, at.y);
     }
 
+    /// Shows the tooltip of a panel, in window points, unless a menu of the bars is open or they
+    /// have one of their own to show.
+    pub(crate) fn show_tip(&mut self, tip: Option<axiom_ui::TooltipOverlay>) {
+        let free = self.open.is_none() && self.session.active_tooltip(1).is_none();
+        self.session.set_external_tooltip(1, tip.filter(|_| free));
+    }
+
     /// What [`Self::button`] gave was picked in the menu of a panel.
     pub(crate) fn gave_from_panel(&self) -> bool {
         self.from_panel
@@ -1596,6 +1603,49 @@ mod tests {
         d.bars.session.tick_time(1, 3_000);
         let says = d.bars.session.active_tooltip(1);
         assert_eq!(says.as_deref(), editor.command_blocked(command.id));
+    }
+
+    #[test]
+    fn the_bars_show_the_tooltip_of_a_panel() {
+        let editor = editor();
+        let mut d = Driver::new(&editor);
+        let tip = |x, y| {
+            let text = "says what it is".to_owned();
+            Some(axiom_ui::TooltipOverlay {
+                text,
+                pointer_pos: [x, y],
+                max_width: None,
+            })
+        };
+        // At the lower right corner it is moved into the window.
+        for ([x, y], [left, top]) in [
+            ([300.0, 400.0], [300.0, 400.0]),
+            ([1360.0, 760.0], [0.0, 0.0]),
+        ] {
+            d.bars.show_tip(tip(x, y));
+            let at = d.text("says what it is").expect("shown");
+            assert!(
+                at[0] > left && at[1] > top && at[0] < 1330.0 && at[1] < 768.0,
+                "{at:?}"
+            );
+        }
+        d.bars.show_tip(None);
+        assert_eq!(d.text("says what it is"), None);
+        // Not over a menu, nor beside one of the bars' own.
+        d.bars.show_tip(tip(300.0, 400.0));
+        d.click_at(&editor, d.place("world"));
+        d.bars.show_tip(tip(300.0, 400.0));
+        assert_eq!(d.text("says what it is"), None);
+        d.bars.close();
+        d.bars.show_tip(tip(300.0, 400.0));
+        assert!(d.text("says what it is").is_some());
+        let [x, y] = d.place("preferences");
+        d.bars.session.tick_time(1, 1_000);
+        d.bars.moved(x, y).unwrap();
+        d.bars.session.tick_time(1, 3_000);
+        d.bars.show_tip(tip(300.0, 400.0));
+        assert_eq!(d.text("says what it is"), None);
+        assert!(d.bars.session.active_tooltip(1).is_some());
     }
 
     #[test]

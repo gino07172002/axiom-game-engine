@@ -18,7 +18,7 @@ use crate::ui_shell::{Event, ImeEvent, Key, Mark, Pos2, Quads, TextureId, Ui};
 use anyhow::{Context, Result};
 use axiom_ui::{
     wgpu, ActionRef, App, AxiomWgpuRenderer, Color, FontSystem, KeyModifiers, PointerButton,
-    ResourceHandle, TypedValue, UiKeyEvent, UiSession, WidgetPaintProvider,
+    ResourceHandle, TooltipOverlay, TypedValue, UiKeyEvent, UiSession, WidgetPaintProvider,
 };
 use std::cell::RefCell;
 use std::ops::Range;
@@ -32,7 +32,7 @@ pub(crate) const ICONS: u32 = 1;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 /// How much higher than its place a bar is laid out: what it has more to show makes it higher in
-/// the next frame, and its tooltips have room below it.
+/// the next frame.
 const SLACK: f32 = 400.0;
 
 /// The room of the name that goes with the pointer.
@@ -208,6 +208,8 @@ pub(crate) struct Panel {
     place: ui_shell::Rect,
     /// [`SLACK`] of a bar, 0 of a panel that fills its tab.
     slack: f32,
+    /// The tooltip under the pointer, in window points.
+    tip: Option<TooltipOverlay>,
     /// Something else is there, over this one: what happens in it is not for this one.
     pub(super) apart: Vec<ui_shell::Rect>,
     /// Its ground is whatever it lies on.
@@ -377,6 +379,15 @@ impl Panels {
     pub(super) fn shown_now(&self, name: &str, ctx: &ui_shell::Context) -> bool {
         let mut panels = self.list.iter().filter(|(n, _)| *n == name);
         panels.any(|(_, panel)| panel.pass == ctx.cumulative_pass_nr())
+    }
+
+    /// The tooltip of the panel the pointer is on, in window points, after a frame of `ctx`. The
+    /// bars show it over the whole window.
+    pub(crate) fn tip(&self, ctx: &ui_shell::Context) -> Option<TooltipOverlay> {
+        // The frame that ended has been counted.
+        let now = ctx.cumulative_pass_nr();
+        let mut shown = (self.list.iter()).filter(|(_, panel)| panel.pass + 1 == now);
+        shown.find_map(|(_, panel)| panel.tip.clone())
     }
 
     /// Draws the panels that changed into their textures, before `quads` shows them. One
@@ -627,8 +638,12 @@ impl Panel {
         for (kind, widget) in spec.widgets {
             app = app.register_widget(kind, widget);
         }
+        let mut session = app.load_aul(spec.document).into_session()?;
+        // The bars show it: a panel can be too small ([`Panels::tip`]).
+        session.set_suppress_tooltip_overlay(true);
         Ok(Self {
-            session: app.load_aul(spec.document).into_session()?,
+            session,
+            tip: None,
             given,
             rows,
             scratch: String::new(),
@@ -1227,19 +1242,13 @@ impl Panel {
             self.stale = true;
             ui.ctx().request_repaint();
         }
+        self.tip = self.session.active_tooltip_overlay(1);
+        if let Some(tip) = &mut self.tip {
+            tip.pointer_pos = (self.place.min + ui_shell::Vec2::from(tip.pointer_pos)).into();
+        }
         if let Some(image) = self.image {
-            let [_, all] = self.pixels(f32::INFINITY);
-            let part = self.pixels(0.0)[1] as f32 / all as f32;
-            let uv = |from: f32, to: f32| ui_shell::Rect::from_x_y_ranges(0.0..=1.0, from..=to);
-            ui.paint(Mark::image(image, self.place, uv(0.0, part)));
-            if part < 1.0 {
-                // A tooltip hangs out of the bar.
-                let size = ui_shell::vec2(self.place.width(), self.slack);
-                let below = ui_shell::Rect::from_min_size(self.place.left_bottom(), size);
-                let layer = ui_shell::LayerId::new(ui_shell::Order::Tooltip, ui.id().with("tip"));
-                let (ctx, tip) = (ui.ctx(), Mark::image(image, below, uv(part, 1.0)));
-                ctx.paint(ctx.painted(), layer, tip);
-            }
+            let all = ui_shell::Rect::from_x_y_ranges(0.0..=1.0, 0.0..=1.0);
+            ui.paint(Mark::image(image, self.place, all));
         } else {
             // The first frame makes the image.
             ui.ctx().request_repaint();
@@ -1251,6 +1260,7 @@ impl Panel {
     /// is the release of a button held now.
     fn out_of_sight(&mut self, ui: &Ui) {
         self.blank = true;
+        self.tip = None;
         self.release();
         if self.keys {
             ui.memory_mut(|m| m.surrender_focus(self.id));
@@ -1275,15 +1285,6 @@ impl Panel {
         [self.place.width(), self.place.height() + self.slack]
     }
 
-    /// The size of its texture: a bar with a tooltip has up to `more` of the slack too.
-    fn pixels(&self, more: f32) -> [u32; 2] {
-        let mut size = self.place.size();
-        if self.slack > 0.0 && self.session.active_tooltip(1).is_some() {
-            size.y += self.slack.min(more);
-        }
-        [size.x, size.y].map(|v| (v * self.scale).round() as u32)
-    }
-
     fn render(
         &mut self,
         gpu: &mut Gpu,
@@ -1293,7 +1294,8 @@ impl Panel {
     ) -> Result<u32> {
         let logical = self.room();
         let limit = gpu.device.limits().max_texture_dimension_2d;
-        let size = self.pixels(f32::INFINITY).map(|v| v.clamp(1, limit));
+        let size = [self.place.width(), self.place.height()];
+        let size = size.map(|v| ((v * self.scale).round() as u32).clamp(1, limit));
         let fits = |t: &wgpu::Texture| [t.width(), t.height()] == size;
         let kept = self.texture.take_if(|t| fits(t));
         if let (Some(_), false) = (&kept, self.stale) {
@@ -1483,6 +1485,10 @@ impl Panels {
     }
     pub(super) fn has_texture(&self, name: &str) -> bool {
         self.get(name).texture.is_some()
+    }
+    /// Whether the last frame had room for the panel, which was in it.
+    pub(super) fn seen(&self, name: &str) -> bool {
+        self.get(name).shown
     }
     pub(super) fn tooltip(&self, name: &str) -> Option<String> {
         self.get(name).session.active_tooltip(1)

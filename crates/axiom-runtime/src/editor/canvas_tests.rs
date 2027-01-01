@@ -181,9 +181,8 @@ fn the_timelines_are_drawn() {
         e.draw(ctx, &r);
     })
     .unwrap();
-    // The tooltip of "Record key" hangs out below the timeline.
+    // The bars show the tooltip of "Record key", not the panel.
     assert!(e.panels.tooltip("tween").is_some());
-    assert!(has(&pixels, [72, 86, 114]));
     for color in [[105, 222, 195], [240, 72, 72]] {
         assert!(has(&pixels, color), "{color:?}");
     }

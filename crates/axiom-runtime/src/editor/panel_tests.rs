@@ -356,6 +356,43 @@ fn a_row_with_an_object_says_what_a_click_does() {
 }
 
 #[test]
+fn the_tooltip_of_a_panel_is_for_the_whole_window() {
+    let mut h = Harness::new();
+    let problem = axiom_core::Diagnostic::error("test", "/entities/@stage~1crate", "broken");
+    h.editor.problem(&problem);
+    h.frame();
+    let wait = |h: &mut Harness, at: Pos2| {
+        h.run(vec![Event::PointerMoved(at)]);
+        assert_eq!(h.editor.panels.tip(&h.ctx), None, "not at once");
+        for _ in 0..60 {
+            h.frame();
+        }
+        h.editor.panels.tip(&h.ctx)
+    };
+    let at = h.at("console:row:1");
+    let tip = wait(&mut h, at).expect("a tooltip");
+    assert_eq!(tip.text, "Click to select this object");
+    let there = Pos2::from(tip.pointer_pos);
+    assert!((there - at).length() < 0.01, "{there:?} {at:?}");
+    // The panel draws none itself.
+    let inside = h.editor.panels.says("console", &tip.text);
+    assert!(!inside);
+    // No room is left for the panel.
+    let screen = std::mem::replace(&mut h.screen, vec2(1280.0, 4.0));
+    h.frame();
+    assert!(!h.editor.panels.seen("console"));
+    assert_eq!(h.editor.panels.tip(&h.ctx), None);
+    h.screen = screen;
+    // Another tab in its place.
+    h.alone("problems");
+    assert_eq!(h.editor.panels.tip(&h.ctx), None);
+    h.alone("console");
+    let at = h.at("console:row:1");
+    assert!(wait(&mut h, at).is_some());
+    assert_eq!(wait(&mut h, pos2(1279.0, 1.0)), None);
+}
+
+#[test]
 fn a_window_over_the_panel_gets_the_pointer() {
     let mut h = Harness::new();
     let button = h.at("console:level:warn");
