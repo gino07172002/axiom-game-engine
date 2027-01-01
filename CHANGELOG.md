@@ -12,7 +12,7 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 ## 未發行(Axiom UI 遷移 M1)
 
 - 行為:Play、發行版玩家程式與編輯器先開啟視窗,並在背景建立世界。載入畫面顯示世界標題與進度。套件內容與資料庫目前版本相同時,不新增修訂版。
-- **新增**:模組 `axiom_runtime::ui_host`(`UiHost`):以 Axiom UI(`D:\Axiom_UI`,git 依賴固定在 `89a4aff`)繪製、疊在每一幀最上層的介面,並集中決定哪些滑鼠輸入給它。開發用的 Play 視窗(非編輯器、非發行版玩家程式、非 headless 擷取)左上角多了一個 FPS 讀數,點一下切換是否顯示幀時間。
+- **新增**:模組 `axiom_runtime::ui_host`(`UiHost`):以 Axiom UI(`D:\Axiom_UI`,git 依賴固定在 `13301c8`)繪製、疊在每一幀最上層的介面,並集中決定哪些滑鼠輸入給它。開發用的 Play 視窗(非編輯器、非發行版玩家程式、非 headless 擷取)左上角多了一個 FPS 讀數,點一下切換是否顯示幀時間。
 - **新增**:模組 `axiom_runtime::plugin_hud` 與 `RuntimeSystem::hud`(預設 `None`)。系統實作 `Hud`,以 AUL 文件加上每幀寫入的值描述 HUD,由宿主用 Axiom UI 繪製;外掛不需要依賴任何 UI 套件。編輯器的 Game 分頁也用它顯示。範例:`crates/plugins/action/src/hud.rs`。
 - **新增**:`Hud::paint` 與模組 `axiom_runtime::marks`(`Painter`、`TextStyle`):系統每幀直接畫會移動的標記(名牌、血條、準星),畫在所有 HUD 文件之下,不接收輸入。只畫標記的 HUD 不用寫 `document` 與 `update`(都有預設)。範例:`crates/axiom-runtime/src/nameplate.rs`。
 - **新增**(`Hud`,都有預設):`menu`(HUD 自己負責開始、暫停、結束,宿主不畫開發列)、`areas`/`area`(指定的元件把滑鼠直接交給 HUD:拖曳、點擊、雙擊、滾輪)、`frame`(每幀一次的動作)。`HudView::console`;`HudValues::{slider, fresh, reveal}`;`Painter::pointer`。範例:`crates/plugins/showcase/src/hud.rs`、`crates/plugins/rts/src/hud.rs`。
@@ -118,6 +118,7 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 行為:編輯器的分頁版面改用 Axiom UI 繪製(不再依賴 `egui_dock`)。存過的版面照樣可用。分頁拖到自己那一格的中間會變成浮動視窗;放不下的分頁在每格右上的「…」選單裡。
 - 編輯器對話框與視窗的外框改用 Axiom UI;Preferences 與 Keyboard Shortcuts 用標題拖動,不能再摺疊。
 - Scene 與 Game 視圖上的標記(gizmo、線框、提示文字、FPS)改用 Axiom UI 繪製;操作不變。
+- 修正:資料庫裡存的世界這一版讀不懂(元件換了格式、少了外掛)時,發行版玩家程式與 `play`/`editor --pack` 不再打不開,直接改用內容包的世界(修訂版的 `reason` 是 `replace`)並在 stderr 說明原因。舊的修訂版、提案、玩家設定與存檔都不動;讀不懂的修訂版不能用 `undo` 回去。沒有 `--pack` 時照舊拒絕。**新增** `Store::open_replacing`。
 
 ## 未發行(引擎／玩法解耦 M6)
 

@@ -172,6 +172,7 @@ fn spec(scale: f32, view: [Arc<Mutex<List>>; 2], grid: Arc<Mutex<Grid>>) -> Spec
             panel::icon(icon, 16.0, scale)
         )
     };
+    let search = panel::icon(Icon::Search, 14.0, scale);
     let document = format!(
         r#"use Studio
 
@@ -188,6 +189,7 @@ Window #root "":
         {list}
         Slider #size w=150 h=24 min={min} max={max} step=1 show_value=false visible=@is_grid tooltip="Thumbnail size" <-> thumb
         Box w=1 h=18 bg={border}
+        Image {search} icon_tint={muted} w=14 h=14
         Input #search placeholder="Search assets…" w=160 h=24 font=12.5 <-> query
         {filter}
         Box w=1 h=18 bg={border}

@@ -63,15 +63,111 @@ impl Store {
         if let Some(p) = path.as_ref().parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(p)?;
         }
-        Self::from_connection(Connection::open(path)?, registry, initial)
+        Self::from_connection(Connection::open(path)?, registry, |tx, registry| {
+            Self::first_world(tx, registry, initial)
+        })
+    }
+    /// `open_with` followed by `install_world`, in one transaction, for startup content that
+    /// takes the place of the stored world. A stored world this build cannot read (a component
+    /// changed its form) does not stop it: `world` becomes the next revision and the error is
+    /// returned. The unreadable revision stays in the history; nothing else in the database
+    /// changes.
+    pub fn open_replacing(
+        path: impl AsRef<Path>,
+        registry: Registry,
+        world: &World,
+    ) -> Result<(Self, Option<anyhow::Error>)> {
+        if let Some(p) = path.as_ref().parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(p)?;
+        }
+        let mut unreadable = None;
+        let mut installed = None;
+        let store = Self::from_connection(Connection::open(path)?, registry, |tx, registry| {
+            let Some(raw) = Self::stored_world(tx)? else {
+                return Self::first_world(tx, registry, || Ok(world.clone()));
+            };
+            match Self::read_stored(&raw, registry) {
+                Ok((previous, migrated)) => {
+                    Self::keep_migrated(tx, &previous, migrated)?;
+                    let (rev, next) = Self::install_in(tx, registry, None, world)?;
+                    installed = next.map(|next| (rev, next));
+                    Ok(())
+                }
+                Err(error) => {
+                    unreadable = Some(error);
+                    let next = Self::decode_startup(registry, world)?;
+                    next.compile(registry)?;
+                    registry.validate_write(&next, None)?;
+                    tx.execute(
+                        "INSERT INTO revisions(world,reason) VALUES (?1,'replace')",
+                        [serde_json::to_string(&next)?],
+                    )?;
+                    installed = Some((tx.last_insert_rowid(), next));
+                    Ok(())
+                }
+            }
+        })?;
+        if let Some((rev, next)) = installed {
+            store.remember(rev, std::sync::Arc::new(next));
+        }
+        Ok((store, unreadable))
     }
     pub fn memory_with(registry: Registry, initial: World) -> Result<Self> {
-        Self::from_connection(Connection::open_in_memory()?, registry, || Ok(initial))
+        Self::from_connection(Connection::open_in_memory()?, registry, |tx, registry| {
+            Self::first_world(tx, registry, || Ok(initial))
+        })
+    }
+    /// JSON of the newest stored world.
+    fn stored_world(tx: &Connection) -> Result<Option<String>> {
+        Ok(tx
+            .query_row(
+                "SELECT world FROM revisions ORDER BY rev DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    /// A stored world, checked, and whether it had an older schema version.
+    fn read_stored(raw: &str, registry: &Registry) -> Result<(World, bool)> {
+        let value: Value = serde_json::from_str(raw)?;
+        let migrated = value["schema_version"].as_u64() != Some(2);
+        let world = registry.decode(value)?;
+        world.compile(registry)?;
+        crate::light::validate_stored_env_paths_with_registry(&world, registry)?;
+        Ok((world, migrated))
+    }
+    fn keep_migrated(tx: &Connection, world: &World, migrated: bool) -> Result<()> {
+        if migrated {
+            tx.execute(
+                "INSERT INTO revisions(world,reason) VALUES (?1,'migrate:1->2')",
+                [serde_json::to_string(world)?],
+            )?;
+        }
+        Ok(())
+    }
+    /// Check the newest stored world, or store the first one.
+    fn first_world(
+        tx: &Connection,
+        registry: &Registry,
+        initial: impl FnOnce() -> Result<World>,
+    ) -> Result<()> {
+        if let Some(raw) = Self::stored_world(tx)? {
+            let (world, migrated) = Self::read_stored(&raw, registry)?;
+            return Self::keep_migrated(tx, &world, migrated);
+        }
+        let initial = initial()?;
+        initial.compile(registry)?;
+        registry.validate_write(&initial, None)?;
+        tx.execute(
+            "INSERT INTO revisions(world,reason) VALUES (?1,'initialize')",
+            [serde_json::to_string(&initial)?],
+        )?;
+        Ok(())
     }
     fn from_connection(
         mut connection: Connection,
         registry: Registry,
-        initial: impl FnOnce() -> Result<World>,
+        world: impl FnOnce(&Connection, &Registry) -> Result<()>,
     ) -> Result<Self> {
         connection.busy_timeout(Duration::from_secs(3))?;
         connection.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS revisions(rev INTEGER PRIMARY KEY AUTOINCREMENT,world TEXT NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')));")?;
@@ -104,34 +200,7 @@ impl Store {
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS proposals_resolved_rev ON proposals(resolved_rev)",
         )?;
-        let old: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT rev,world FROM revisions ORDER BY rev DESC LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((_, raw)) = old {
-            let value: Value = serde_json::from_str(&raw)?;
-            let version = value["schema_version"].as_u64();
-            let w = registry.decode(value)?;
-            w.compile(&registry)?;
-            crate::light::validate_stored_env_paths_with_registry(&w, &registry)?;
-            if version != Some(2) {
-                tx.execute(
-                    "INSERT INTO revisions(world,reason) VALUES (?1,'migrate:1->2')",
-                    [serde_json::to_string(&w)?],
-                )?;
-            }
-        } else {
-            let initial = initial()?;
-            initial.compile(&registry)?;
-            registry.validate_write(&initial, None)?;
-            tx.execute(
-                "INSERT INTO revisions(world,reason) VALUES (?1,'initialize')",
-                [serde_json::to_string(&initial)?],
-            )?;
-        }
+        world(&tx, &registry)?;
         tx.commit()?;
         Ok(Self {
             connection,
@@ -314,37 +383,47 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (rev, previous) = Self::latest_in(&tx, &self.registry)?;
-        let next = crate::local::at(
+        let (rev, next) = Self::install_in(&tx, &self.registry, self.author, world)?;
+        tx.commit()?;
+        if let Some(next) = next {
+            self.remember(rev, std::sync::Arc::new(next));
+        }
+        Ok(rev)
+    }
+    fn decode_startup(registry: &Registry, world: &World) -> Result<World> {
+        crate::local::at(
             "/edits/0",
-            self.registry.decode_new(serde_json::to_value(world)?),
-        )?;
+            registry.decode_new(serde_json::to_value(world)?),
+        )
+    }
+    /// The revision that has `world`, and the world when that revision is new.
+    fn install_in(
+        tx: &Connection,
+        registry: &Registry,
+        author: Option<Author>,
+        world: &World,
+    ) -> Result<(i64, Option<World>)> {
+        let (rev, previous) = Self::latest_in(tx, registry)?;
+        let next = Self::decode_startup(registry, world)?;
         let unchanged = previous == next || {
             let mut decoded = next.clone();
-            self.registry.normalize(&mut decoded);
+            registry.normalize(&mut decoded);
             previous == decoded
         };
         if unchanged {
-            previous.compile(&self.registry)?;
-            self.registry.validate_write(&previous, Some(&previous))?;
-            tx.commit()?;
-            return Ok(rev);
+            previous.compile(registry)?;
+            registry.validate_write(&previous, Some(&previous))?;
+            return Ok((rev, None));
         }
 
-        next.compile(&self.registry)?;
-        previous.compile(&self.registry)?;
-        self.registry.validate_write(&next, Some(&previous))?;
+        next.compile(registry)?;
+        previous.compile(registry)?;
+        registry.validate_write(&next, Some(&previous))?;
         tx.execute(
             "INSERT INTO revisions(world,reason,author) VALUES (?1,'apply',?2)",
-            params![
-                serde_json::to_string(&next)?,
-                self.author.map(Author::as_str)
-            ],
+            params![serde_json::to_string(&next)?, author.map(Author::as_str)],
         )?;
-        let rev = tx.last_insert_rowid();
-        tx.commit()?;
-        self.remember(rev, std::sync::Arc::new(next));
-        Ok(rev)
+        Ok((tx.last_insert_rowid(), Some(next)))
     }
     pub fn apply(&mut self, expected_rev: Option<i64>, edits: Vec<Edit>) -> Result<Value> {
         self.edit(expected_rev, edits, true)
@@ -1440,5 +1519,126 @@ mod tests {
             assert_eq!(store.revision().unwrap(), 2);
             assert_eq!(store.revision_json(2).unwrap(), raw);
         }
+    }
+
+    /// A database file of its own, gone with the value.
+    struct File(std::path::PathBuf);
+    impl File {
+        fn new(name: &str) -> Self {
+            let name = format!("axiom-store-{name}-{}.sqlite", std::process::id());
+            let file = Self(std::env::temp_dir().join(name));
+            file.remove();
+            file
+        }
+        fn remove(&self) {
+            for side in ["", "-wal", "-shm"] {
+                let mut path = self.0.clone().into_os_string();
+                path.push(side);
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        fn replacing(&self, world: &World) -> Result<(Store, Option<anyhow::Error>)> {
+            Store::open_replacing(&self.0, Registry::core(), world)
+        }
+        fn reasons(&self) -> Vec<String> {
+            let db = Connection::open(&self.0).unwrap();
+            let mut rows = db
+                .prepare("SELECT reason FROM revisions ORDER BY rev")
+                .unwrap();
+            let reasons = rows.query_map([], |r| r.get(0)).unwrap();
+            reasons.map(Result::unwrap).collect()
+        }
+    }
+    impl Drop for File {
+        fn drop(&mut self) {
+            self.remove();
+        }
+    }
+
+    #[test]
+    fn replacing_keeps_a_world_that_can_be_read_as_installing_does() {
+        let file = File::new("replace-same");
+        let world = World::empty("pack");
+        for _ in 0..2 {
+            let (store, unreadable) = file.replacing(&world).unwrap();
+            assert!(unreadable.is_none());
+            assert_eq!(store.current().unwrap(), (1, world.clone()));
+        }
+        assert_eq!(file.reasons(), ["initialize"]);
+        let next = World::empty("next");
+        let (store, unreadable) = file.replacing(&next).unwrap();
+        assert!(unreadable.is_none());
+        assert_eq!(store.latest.lock().unwrap().as_ref().unwrap().0, 2);
+        assert_eq!(store.current().unwrap(), (2, next));
+        assert_eq!(file.reasons(), ["initialize", "apply"]);
+    }
+
+    #[test]
+    fn replacing_takes_the_place_of_a_world_that_cannot_be_read() {
+        let mut unknown = json!(World::empty("old"));
+        unknown["entities"] = json!([{"id": "box", "components": {"gone.plugin": {"a": 1}}}]);
+        let mut stale = World::empty("stale");
+        stale.title = "a".repeat(129);
+        let worlds = [
+            "not json".to_string(),
+            json!({"schema_version":999}).to_string(),
+            unknown.to_string(),
+            json!(stale).to_string(),
+        ];
+        for raw in worlds {
+            let file = File::new("replace-unreadable");
+            let (mut store, _) = file.replacing(&World::empty("first")).unwrap();
+            store
+                .execute(Request::Propose {
+                    edits: vec![Edit::Core(crate::CoreEdit::ReplaceWorld {
+                        world: json!(World::empty("idea")),
+                    })],
+                    note: "kept".into(),
+                    expected_rev: None,
+                })
+                .unwrap();
+            store
+                .connection
+                .execute(
+                    "INSERT INTO revisions(world,reason) VALUES (?1,'old')",
+                    [&raw],
+                )
+                .unwrap();
+            drop(store);
+            let open = |world| Store::open_with(&file.0, Registry::core(), world);
+            assert!(open(World::empty("next")).is_err(), "{raw}");
+
+            // A new world that is not valid changes nothing.
+            assert!(file.replacing(&stale).is_err());
+            assert_eq!(file.reasons(), ["initialize", "old"]);
+
+            let next = World::empty("next");
+            let (mut store, unreadable) = file.replacing(&next).unwrap();
+            assert!(unreadable.is_some(), "{raw}");
+            assert_eq!(store.current_shared().unwrap(), (3, next.clone().into()));
+            assert_eq!(store.current().unwrap(), (3, next.clone()));
+            assert_eq!(store.revision_json(2).unwrap(), raw);
+            assert_eq!(store.proposal_signature().unwrap(), (1, 1));
+            let history = store.execute(Request::History { limit: None }).unwrap();
+            assert_eq!(history["revisions"][0]["reason"], "replace");
+            // From now on it opens as any other.
+            drop(store);
+            assert_eq!(open(World::empty("x")).unwrap().current().unwrap().1, next);
+            assert!(file.replacing(&next).unwrap().1.is_none());
+            assert_eq!(file.reasons(), ["initialize", "old", "replace"]);
+        }
+    }
+
+    #[test]
+    fn replacing_does_not_touch_a_file_that_is_no_database() {
+        let file = File::new("replace-other");
+        std::fs::write(
+            &file.0,
+            "some notes of the user, long enough to be looked at".repeat(40),
+        )
+        .unwrap();
+        let before = std::fs::read(&file.0).unwrap();
+        assert!(file.replacing(&World::empty("pack")).is_err());
+        assert_eq!(std::fs::read(&file.0).unwrap(), before);
     }
 }

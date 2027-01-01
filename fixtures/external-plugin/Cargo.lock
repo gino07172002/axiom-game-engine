@@ -221,7 +221,7 @@ version = "0.4.0"
 [[package]]
 name = "axiom-ui"
 version = "0.1.0"
-source = "git+https://github.com/gino07172002/Axiom_UI?rev=89a4affff9c6c2b052deb19d7f4709b489fc30f4#89a4affff9c6c2b052deb19d7f4709b489fc30f4"
+source = "git+https://github.com/gino07172002/Axiom_UI?rev=13301c8ffa334d7b7254a908dae0fdd77b023d90#13301c8ffa334d7b7254a908dae0fdd77b023d90"
 dependencies = [
  "anyhow",
  "axiom-ui-authoring",
@@ -236,7 +236,7 @@ dependencies = [
 [[package]]
 name = "axiom-ui-authoring"
 version = "0.1.0"
-source = "git+https://github.com/gino07172002/Axiom_UI?rev=89a4affff9c6c2b052deb19d7f4709b489fc30f4#89a4affff9c6c2b052deb19d7f4709b489fc30f4"
+source = "git+https://github.com/gino07172002/Axiom_UI?rev=13301c8ffa334d7b7254a908dae0fdd77b023d90#13301c8ffa334d7b7254a908dae0fdd77b023d90"
 dependencies = [
  "axiom-ui-core",
  "indexmap",
@@ -249,7 +249,7 @@ dependencies = [
 [[package]]
 name = "axiom-ui-axiom-adapter"
 version = "0.1.0"
-source = "git+https://github.com/gino07172002/Axiom_UI?rev=89a4affff9c6c2b052deb19d7f4709b489fc30f4#89a4affff9c6c2b052deb19d7f4709b489fc30f4"
+source = "git+https://github.com/gino07172002/Axiom_UI?rev=13301c8ffa334d7b7254a908dae0fdd77b023d90#13301c8ffa334d7b7254a908dae0fdd77b023d90"
 dependencies = [
  "axiom-ui-authoring",
  "axiom-ui-core",
@@ -263,7 +263,7 @@ dependencies = [
 [[package]]
 name = "axiom-ui-core"
 version = "0.1.0"
-source = "git+https://github.com/gino07172002/Axiom_UI?rev=89a4affff9c6c2b052deb19d7f4709b489fc30f4#89a4affff9c6c2b052deb19d7f4709b489fc30f4"
+source = "git+https://github.com/gino07172002/Axiom_UI?rev=13301c8ffa334d7b7254a908dae0fdd77b023d90#13301c8ffa334d7b7254a908dae0fdd77b023d90"
 dependencies = [
  "bitflags 2.13.2",
  "glam",
@@ -279,13 +279,14 @@ dependencies = [
 [[package]]
 name = "axiom-ui-render"
 version = "0.1.0"
-source = "git+https://github.com/gino07172002/Axiom_UI?rev=89a4affff9c6c2b052deb19d7f4709b489fc30f4#89a4affff9c6c2b052deb19d7f4709b489fc30f4"
+source = "git+https://github.com/gino07172002/Axiom_UI?rev=13301c8ffa334d7b7254a908dae0fdd77b023d90#13301c8ffa334d7b7254a908dae0fdd77b023d90"
 dependencies = [
  "ab_glyph",
  "anyhow",
  "axiom-ui-core",
  "bytemuck",
  "cosmic-text",
+ "foldhash 0.2.0",
  "glam",
  "indexmap",
  "naga",
@@ -303,7 +304,7 @@ dependencies = [
 [[package]]
 name = "axiom-ui-widgets"
 version = "0.1.0"
-source = "git+https://github.com/gino07172002/Axiom_UI?rev=89a4affff9c6c2b052deb19d7f4709b489fc30f4#89a4affff9c6c2b052deb19d7f4709b489fc30f4"
+source = "git+https://github.com/gino07172002/Axiom_UI?rev=13301c8ffa334d7b7254a908dae0fdd77b023d90#13301c8ffa334d7b7254a908dae0fdd77b023d90"
 dependencies = [
  "axiom-ui-authoring",
  "axiom-ui-core",

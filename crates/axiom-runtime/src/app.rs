@@ -81,6 +81,8 @@ fn prepare_gpu(renderer: &mut Option<Renderer>, next: &WorldRuntime) -> Result<(
 pub struct RunOptions {
     pub mode: RunMode,
     pub load_slot: Option<String>,
+    /// Start with the given world whatever the database has: its world becomes an earlier
+    /// revision, also when this build cannot read it. Saves and settings stay.
     pub replace_world: bool,
     pub db: PathBuf,
     pub port: u16,
@@ -659,10 +661,16 @@ pub struct ReloadTimings {
 }
 
 pub fn run(options: RunOptions, registry: RuntimeRegistry, initial: World) -> Result<()> {
-    let mut store = Store::open_with(&options.db, registry.authoring.clone(), initial.clone())?;
-    if options.replace_world {
-        store.install_world(&initial)?;
-    }
+    let store = if options.replace_world {
+        let (store, unreadable) =
+            Store::open_replacing(&options.db, registry.authoring.clone(), &initial)?;
+        if let Some(error) = unreadable {
+            eprintln!("The stored world cannot be read and was replaced: {error:#}");
+        }
+        store
+    } else {
+        Store::open_with(&options.db, registry.authoring.clone(), initial)?
+    };
     run_with_store(options, registry, store)
 }
 

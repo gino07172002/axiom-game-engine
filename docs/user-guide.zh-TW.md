@@ -31,7 +31,7 @@ cd D:\rust_learn
 .\target\debug\axiom.exe play
 ```
 
-沒有 `--pack` 時,新資料庫從中性空世界開始。`--pack DIR` 會把既有資料庫的世界換成該內容包(新增一個 revision);`--seed-pack DIR` 只在資料庫是新的時候當作初始世界,既有資料庫完全不動(`Play Axiom.cmd`、`Edit Axiom.cmd` 用它在第一次執行時放進 FPS 範例)。兩者不能同時使用。
+沒有 `--pack` 時,新資料庫從中性空世界開始。`--pack DIR` 會把既有資料庫的世界換成該內容包(新增一個 revision;既有的世界這一版讀不懂時也一樣,設定與存檔不動);`--seed-pack DIR` 只在資料庫是新的時候當作初始世界,既有資料庫完全不動(`Play Axiom.cmd`、`Edit Axiom.cmd` 用它在第一次執行時放進 FPS 範例)。兩者不能同時使用。
 
 從原始碼建置先執行 `. .\scripts\env.ps1`，再執行 `cargo build --workspace`。全新 Windows checkout 使用 `scripts/setup.ps1` 安裝工作區內的 Rust／GNU 工具鏈。編譯快取、工具及 temp 都留在 D 槽；建置限制為 2 個並行工作，開發版不產生除錯符號。
 
