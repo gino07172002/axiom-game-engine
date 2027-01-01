@@ -1,5 +1,19 @@
 # WORKLOG
 
+## 2027-01-01 — Claude (Opus 5.6) — E-10: flat mirrors (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `9e014e3`.
+
+**Done:** `render.planar_reflection` shows the real mirrored scene on a flat mirror, shiny floor or water surface: the world is drawn once more from the camera mirrored at the pane, with an oblique near plane, and the pane samples that picture. One per frame (the nearest one the first camera sees).
+
+**Checked:** full gate (debug) 2125 passed / 0 failed / 14 ignored, fmt, clippy, doc, external plugin fixture, B1-B3; 14 of 14 mutants caught; smoke scripts m2 (with m0, m1, m15), combat, effects, editor pass; 37 of 38 effects pictures identical to the batch before (`live-repaired.png` differs in a small area, as it did the batch before; cause not looked into); pictures of a mirror, a water surface and a mirror with HDR looked at.
+
+**Measured** (MX150, release, a copy of `render-lab`, 1805x950, no post effects, `AXIOM_GPU_TIMING`, only runs whose clock stayed at 1480 MHz): GPU time of a frame 1.85-1.87 ms without (3 runs), 2.15 ms with a mirror (2 runs), 2.23 ms with a water surface (2 runs). The scene has nine entities: a large one costs about another drawing of its world, which was not measured. CPU time not measured.
+
+**Pitfall:** wall time per frame is useless when the window does not get its turns from the display (170 ms per frame at an idle GPU); use `AXIOM_GPU_TIMING=1` and drop runs with `clock.steady` false.
+
+**Next:** E-30 (stereo, streamed music; written in the `tex` worktree, not tested), E-31 (reverb, occlusion).
+
 ## 2027-01-01 — Claude (Opus 5.6) — E-29: environments of different modes fade (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `0336320`.
