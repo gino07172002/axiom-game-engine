@@ -22,12 +22,11 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 
-/// The part of a panel's document a form is. Of the colour picker only what it opens is to be
-/// seen: a narrow one writes beside itself.
+/// The part of a panel's document a form is. The colour picker is over the swatch of the colour
+/// that is picked; `colour` is that colour as numbers, as it is shown (not linear).
 pub(super) const FORM: &str = "    Overlay #grid fill clip=true visible=@form:
       Rows #rows fill
-      Overlay #shade x=@colour_x y=@cell_y w=1 h=22 clip=true visible=@colouring:
-        ColorPicker #colour w=1 h=22 show_alpha=@see_through <-> colour
+      ColorPicker #colour x=@colour_x y=@cell_y w=20 h=22 visible=@colouring <-> colour
       Input #cell x=@cell_x y=@cell_y w=@cell_w h=24 font=12.5 visible=@editing <-> cell
 ";
 /// [`FORM`] as high as the value `@form_h`: other things come below it.
@@ -201,8 +200,9 @@ pub(super) struct FormView {
     pick: Option<Pick>,
     /// The line whose menu is open.
     menu: Option<Line>,
-    /// The colour that is picked, and what the picker was last given or gave.
-    colour: Option<(Line, String, bool)>,
+    /// The colour that is picked, and what the picker was last given or gave; `None`: it is not
+    /// open yet.
+    colour: Option<(Line, Option<Vec<f64>>)>,
     /// The angles last given to a rotation: one that is dragged leaves the others alone.
     angles: Option<(String, [f32; 3], [f32; 4])>,
 }
@@ -352,6 +352,23 @@ fn colour_of(value: &Value) -> Option<Color32> {
         b,
         (a * 255.0).round() as u8,
     ))
+}
+
+/// A part of a colour as it is shown, of a linear one, and the other way round.
+fn encoded(x: f64) -> f64 {
+    if x <= 0.003_130_8 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn linear(x: f64) -> f64 {
+    if x <= 0.040_45 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 /// The names a reference can have: the keys of a map of a resource.
@@ -955,32 +972,38 @@ impl FormView {
     }
 
     fn coloured(&mut self, panel: &mut Panel, value: &mut Value) -> bool {
-        let Some((line, last, true)) = &mut self.colour else {
+        let Some((line, Some(last))) = &mut self.colour else {
             return false;
         };
-        let now = panel
-            .session()
-            .state_str("colour")
-            .filter(|now| now != last);
-        let picked = now.and_then(|now| {
-            now.clone_into(last);
-            axiom_ui::Color::parse(now).ok()
-        });
+        let now: Vec<f64> = match panel.session().state("colour") {
+            Some(TypedValue::List(now)) => now.iter().filter_map(TypedValue::as_f64).collect(),
+            _ => vec![],
+        };
+        let picked = (now.len() == last.len() && now != *last)
+            .then(|| (std::mem::replace(last, now.clone()), now));
         let line = line.clone();
         let open = panel.widget("colour", "open").and_then(|v| v.as_bool());
         if open != Some(true) {
             self.colour = None;
             self.changed();
         }
-        let Some(c) = picked else {
+        let is = value.pointer(&line.pointer).and_then(Value::as_array);
+        let (Some((before, now)), Some(is)) = (picked, is) else {
             return false;
         };
-        let round = |x: f32| (f64::from(x) * 10000.0).round() / 10000.0;
-        let [r, g, b] = [c.r, c.g, c.b].map(|x| round(ui_shell::linear_f32_from_gamma_u8(x)));
-        let all = [r, g, b, round(f32::from(c.a) / 255.0)];
-        let count = value.pointer(&line.pointer).and_then(Value::as_array);
-        let count = count.map_or(3, Vec::len).min(4);
-        self.set(&line, value, json!(all[..count]))
+        // What was not picked keeps its digits.
+        let next = is.iter().enumerate().map(|(at, is)| {
+            let (Some(before), Some(now)) = (before.get(at), now.get(at)) else {
+                return is.clone();
+            };
+            if (before - now).abs() < 1e-6 {
+                return is.clone();
+            }
+            let now = if at < 3 { linear(*now) } else { *now };
+            json!((now * 10000.0).round() / 10000.0)
+        });
+        let next = Value::Array(next.collect());
+        self.set(&line, value, next)
     }
 
     fn slid(
@@ -1145,7 +1168,7 @@ impl FormView {
                 return;
             }
             (Some(Part::Swatch), _) if about.editable => {
-                self.colour = Some((line, String::new(), false));
+                self.colour = Some((line, None));
                 return;
             }
             (Some(Part::Value(part)), _) if about.editable && part < place.count => part,
@@ -1400,13 +1423,11 @@ impl FormView {
             v.length("cell_w", w);
             v.text("cell", &edit.text);
         } else if let Some([_, y, _]) = colour {
-            v.length("colour_x", start(width));
+            // What it shows of the colour is 3 in from its sides.
+            v.length("colour_x", start(width) - 3.0);
             v.length("cell_y", y);
         }
-        if let Some((line, ..)) = self.colour.as_ref().filter(|_| colour.is_some()) {
-            let now = value.pointer(&line.pointer).and_then(Value::as_array);
-            v.flag("see_through", now.is_some_and(|now| now.len() > 3));
-        } else {
+        if colour.is_none() {
             self.colour = None;
         }
     }
@@ -1421,20 +1442,23 @@ impl FormView {
         value: &mut Value,
     ) -> bool {
         let shows = panel.session().state("editing").and_then(|v| v.as_bool()) == Some(true);
-        if let Some((line, last, open @ false)) = &mut self.colour {
-            *open = true;
-            let now = value.pointer(&line.pointer).and_then(colour_of);
-            let now = now.unwrap_or(Color32::WHITE);
-            // The picker's are of the colour as shown; those of `Hsva` are of a linear one.
-            let [r, g, b, a] = now.to_srgba_unmultiplied().map(|x| f32::from(x) / 255.0);
-            let (h, s, v) = ui_shell::hsv_from_rgb([r, g, b]);
-            *last = super::rows::color(now).to_hex();
-            panel.session().set_state("colour", last.as_str());
-            panel.set_widget("colour", "value", TypedValue::String(last.clone()));
-            for (name, x) in [("__h", h * 360.0), ("__s", s), ("__v", v), ("__a", a)] {
-                panel.set_widget("colour", name, TypedValue::Float(f64::from(x)));
+        if let Some((line, last @ None)) = &mut self.colour {
+            let now = value.pointer(&line.pointer).and_then(Value::as_array);
+            let now = now.map_or(&[][..], |now| &now[..now.len().min(4)]);
+            let shown = now.iter().enumerate().map(|(at, x)| {
+                let x = x.as_f64().unwrap_or(0.0);
+                if at < 3 {
+                    encoded(x)
+                } else {
+                    x
+                }
+            });
+            let shown = last.insert(shown.collect());
+            let list = shown.iter().map(|x| TypedValue::Float(*x)).collect();
+            panel.session().set_state("colour", TypedValue::List(list));
+            if !panel.session().open_context_menu(1, "colour", 0.0, 0.0) {
+                self.colour = None;
             }
-            panel.set_widget("colour", "open", TypedValue::Bool(true));
             ui.ctx().request_repaint();
         }
         match &mut self.edit {

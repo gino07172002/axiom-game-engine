@@ -4,6 +4,7 @@ use super::{Action, Editor};
 use crate::ui_shell;
 use crate::ui_shell::{vec2, Event, Key, Modifiers, PointerButton, Pos2};
 use axiom_core::{Request, Store, World};
+use axiom_ui::TypedValue;
 use serde_json::{json, Value};
 
 const TEST: &str = "test.all";
@@ -36,7 +37,7 @@ fn schema() -> Value {
 fn value() -> Value {
     json!({
         "on": false, "count": 7, "speed": 1.5, "name": "wolf", "mode": "walk", "at": [1.0, 2.0, 3.0],
-        "turn": [0.0, 0.0, 0.0, 1.0], "ink": [0.1234, 0.5, 1.0, 0.75], "target": "enemy/0",
+        "turn": [0.0, 0.0, 0.0, 1.0], "ink": [0.123456, 0.5, 1.0, 0.75], "target": "enemy/0",
         "machine": "enemy.basic", "event": "", "any": null, "more": {"deep": 2.0},
         "z_list": (0..60).map(f64::from).collect::<Vec<_>>(),
     })
@@ -361,16 +362,14 @@ fn a_colour_is_picked_by_eye_and_keeps_its_digits_until_then() {
     h.click(h.at("form:swatch:/ink"));
     h.frame();
     assert_eq!(differs(&h), [], "only looked at");
-    // Less of it is the same colour, as near as a picture can tell.
+    // Less of it is the same colour.
     let less = h.at("form:swatch:/ink") + vec2(40.0, 188.0);
     h.click(less);
     let ink = now(&h)["ink"].as_array().unwrap().clone();
-    for (at, was) in [0.1234, 0.5, 1.0].into_iter().enumerate() {
-        let is = ink[at].as_f64().unwrap();
-        assert!((is - was).abs() < 0.01, "{at}: {is}");
-    }
+    assert_eq!(ink[..3], value()["ink"].as_array().unwrap()[..3]);
     let alpha = ink[3].as_f64().unwrap();
-    assert!(alpha < 0.4, "{alpha}");
+    // It is not counted like a colour.
+    assert!((0.1..0.4).contains(&alpha), "{alpha}");
     // The square of the picker is under the swatch: its middle is a half grey of the hue.
     let at = h.at("form:swatch:/ink") + vec2(60.0, 60.0);
     h.click(at);
@@ -385,6 +384,40 @@ fn a_colour_is_picked_by_eye_and_keeps_its_digits_until_then() {
     typed(&mut h, "/ink/0", "0.3333");
     assert_eq!(now(&h)["ink"][0], json!(0.3333));
     assert_eq!(now(&h)["ink"][1], before["ink"][1]);
+}
+
+#[test]
+fn a_colour_of_three_numbers_stays_one() {
+    let mut h = opened();
+    let draft = h.editor.prefab.as_mut().unwrap();
+    let was = json!([0.1234, 0.002, 1.0]);
+    draft.value.as_mut().unwrap()["ink"] = was.clone();
+    h.frame();
+    let swatch = h.at("form:swatch:/ink");
+    h.click(swatch);
+    h.frame();
+    // There is no alpha to pick.
+    let Some(TypedValue::List(shown)) = h.editor.panels.state("prefab", "colour") else {
+        panic!("nothing is picked");
+    };
+    assert_eq!(shown.len(), 3);
+    h.click(swatch + vec2(40.0, 188.0));
+    assert_eq!(now(&h)["ink"], was);
+    // The middle of the square: half as bright as can be, half as far from grey.
+    h.click(swatch + vec2(95.0, 83.0));
+    let ink: Vec<f64> = serde_json::from_value(now(&h)["ink"].clone()).unwrap();
+    assert_eq!(ink.len(), 3);
+    // As it is shown about a third, a quarter and a half, and those are linear.
+    assert!((0.085..0.11).contains(&ink[0]), "{ink:?}");
+    assert!((0.04..0.07).contains(&ink[1]), "{ink:?}");
+    assert!((0.19..0.24).contains(&ink[2]), "{ink:?}");
+    // What it was has no part in another one that is picked later.
+    h.key(Key::Escape, Modifiers::NONE);
+    h.frame();
+    let was = now(&h).clone();
+    h.click(h.at("form:swatch:/ink"));
+    h.frame();
+    assert_eq!(*now(&h), was);
 }
 
 #[test]

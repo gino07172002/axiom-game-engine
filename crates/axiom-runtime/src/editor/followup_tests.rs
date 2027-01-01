@@ -536,6 +536,28 @@ fn json_mode_marks_overridden_keys_and_reverts_like_acl() {
     h.editor.draft.as_mut().unwrap().json_mode = true;
     h.frame(vec![]);
     h.frame(vec![]);
+    // Each of them is marked beside its line.
+    let marked = |h: &mut Harness| -> Vec<(String, axiom_ui::TypedValue)> {
+        let json = h.editor.draft.as_ref().unwrap().json.clone();
+        let Some(axiom_ui::TypedValue::List(marks)) =
+            h.editor.panels.state("inspector", "json_marks")
+        else {
+            panic!("no marks");
+        };
+        let of = |mark| match mark {
+            axiom_ui::TypedValue::Record(mark) => {
+                let line = mark["line"].as_f64().unwrap() as usize;
+                let line = json.lines().nth(line).unwrap().trim();
+                (line.to_owned(), mark["color"].clone())
+            }
+            other => panic!("{other:?}"),
+        };
+        marks.into_iter().map(of).collect()
+    };
+    let marks = marked(&mut h);
+    let keys: Vec<&str> = marks.iter().map(|(line, _)| &**line).collect();
+    assert_eq!(keys, ["\"parts\": [", "{", "\"color\": ["]);
+    assert_ne!(marks[0].1, marks[1].1, "what only holds one is paler");
     // The overridden keys are listed above the text.
     let text = h.rect("inspector:json");
     let row = h.rect("override:/parts/1/color");
@@ -559,9 +581,32 @@ fn json_mode_marks_overridden_keys_and_reverts_like_acl() {
     h.frame(vec![]);
     h.frame(vec![]);
     assert!(h.editor.rects.contains_key("override:/half"));
+    let marks = marked(&mut h);
+    let keys: Vec<&str> = marks.iter().map(|(line, _)| &**line).collect();
+    assert_eq!(keys, ["\"half\": [", "0.3,", "0.3"]);
+    // A bar beside each of the three: between the numbers of the lines and the text.
+    let size = [1728, 1600];
+    h.screen = vec2(1728.0, 1600.0);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let text = h.rect("inspector:json");
+    let picture =
+        super::panel::testing::picture(&mut h.editor, &h.runtime, "inspector-marks", size);
+    if let Some(pixels) = picture {
+        let ink = super::theme::PREFAB;
+        let bars = (text.top() as usize..text.bottom() as usize).filter(|y| {
+            let row = &pixels[y * size[0] as usize * 4..][..size[0] as usize * 4];
+            let beside = &row[text.left() as usize * 4..(text.left() as usize + 50) * 4];
+            let marked = |p: &&[u8; 4]| [p[2], p[1], p[0]] == [ink.r(), ink.g(), ink.b()];
+            beside.as_chunks::<4>().0.iter().filter(marked).count() >= 2
+        });
+        let high = bars.count();
+        assert!((40..75).contains(&high), "{high}");
+    }
     let draft = h.editor.draft.as_mut().unwrap();
     draft.json.push(' ');
     draft.component_dirty = true;
     h.frame(vec![]);
     assert!(!h.editor.rects.contains_key("override:/half"));
+    assert!(marked(&mut h).is_empty());
 }

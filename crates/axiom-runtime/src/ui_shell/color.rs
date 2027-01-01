@@ -107,20 +107,3 @@ pub(crate) fn gamma_u8_from_linear_f32(v: f32) -> u8 {
         255
     }
 }
-
-/// Hue, saturation and value, each 0 to 1.
-pub(crate) fn hsv_from_rgb([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
-    let (min, max) = (r.min(g).min(b), r.max(g).max(b));
-    let range = max - min;
-    let hue = if range == 0.0 {
-        0.0
-    } else if max == r {
-        (g - b) / (6.0 * range)
-    } else if max == g {
-        (b - r) / (6.0 * range) + 1.0 / 3.0
-    } else {
-        (r - g) / (6.0 * range) + 2.0 / 3.0
-    };
-    let saturation = if max == 0.0 { 0.0 } else { 1.0 - min / max };
-    ((hue + 1.0) % 1.0, saturation, max)
-}

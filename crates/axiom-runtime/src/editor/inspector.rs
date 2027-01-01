@@ -10,7 +10,7 @@ use super::inspector_rows::{self as rows, List, Part, Tool};
 use super::panel::{Panel, PanelItem, PanelItems, PanelMenu, Spec};
 use super::parts::{self, control, Control, FIELD};
 use super::prefab_overrides::{OverrideSet, PrefabAction};
-use super::rows::Click;
+use super::rows::{color, Click};
 use super::timeline::{Bindings, TweenRequest};
 use super::world_panel::TagRequest;
 use super::{theme, Action, Draft, Editor};
@@ -19,8 +19,9 @@ use crate::world::WorldRuntime;
 use anyhow::Result;
 use axiom_core::ops::{ArrayEdit, GraphDoc};
 use axiom_core::{CoreEdit, Edit, Entity, Request, Transform, World};
-use axiom_ui::PointerButton;
+use axiom_ui::{PointerButton, TypedValue};
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -68,6 +69,8 @@ pub(super) struct View {
     clips: Vec<Names>,
     /// The draft the JSON shown is of.
     json: u64,
+    /// What the marks beside the JSON are of.
+    marked: Cell<Option<(u64, u64)>>,
     /// Of the component that is written as JSON.
     pub(super) schema: Option<String>,
     /// Where the timeline of a tween is in the window, what of it is seen, and whether it can be
@@ -164,7 +167,7 @@ Window #root "" tooltip_max_width=360:
       {apply}      {preview}      {reload}      {copy}    Text @changes pad=0 wrap=true font=11 color={muted} visible=@has_changes
     Row gap=6 align=center visible=@component:
       {as_form}      {as_json}      Input #filter placeholder="Filter fields" fill {FIELD} visible=@by_form <-> filter
-{FORM}    TextArea #json h=@json_h visible=@by_json font=12 font_family=monospace disabled=@json_off <-> json
+{FORM}    TextArea #json h=@json_h visible=@by_json font=12 font_family=monospace disabled=@json_off line_marks=@json_marks <-> json
 "#,
         merge = MERGE.button(
             "\"Merge…\"",
@@ -760,6 +763,23 @@ impl Editor {
             marks.is_some_and(|(set, at)| set.marked(at).is_some())
         };
         let json_h = (high * 0.45).max(90.0).round();
+        let marks_of = Some((list.of, self.overrides.builds as u64));
+        if draft.json_mode && view.marked.replace(marks_of) != marks_of {
+            let marks = list.json_marks(&draft.component);
+            let marks = marks.map(|(set, line, at)| {
+                let ink = set.marked(at).map_or(theme::PREFAB, OverrideSet::ink);
+                TypedValue::Record(
+                    [
+                        ("line".to_owned(), TypedValue::Int(line as i64)),
+                        ("color".to_owned(), TypedValue::Color(color(ink))),
+                    ]
+                    .into_iter()
+                    .collect(),
+                )
+            });
+            let marks = TypedValue::List(marks.collect());
+            panel.session().set_state("json_marks", marks);
+        }
         let head = [form.typing(), stale, editable];
         let result = panel.end(ui, Some("rows"), |panel| {
             list.fit(panel.size("rows").x - 12.0);

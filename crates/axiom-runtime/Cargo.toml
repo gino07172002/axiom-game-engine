@@ -23,9 +23,9 @@ ttf-parser = "0.25"
 # Axiom UI, fetched by Cargo from its public repository like the crates above and pinned to one
 # commit (a path dependency on a local checkout would build its uncommitted work, GAPS.md G-3).
 # Without `desktop`: its window, clipboard and file dialogs are not used here.
-axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", rev = "13301c8ffa334d7b7254a908dae0fdd77b023d90", default-features = false }
+axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", rev = "97f20024e09cebbcb79ddae8b232229bb50def94", default-features = false }
 # Lowering of ui.document for the content HUD; the same commit as axiom-ui.
-axiom-ui-axiom-adapter = { git = "https://github.com/gino07172002/Axiom_UI", rev = "13301c8ffa334d7b7254a908dae0fdd77b023d90" }
+axiom-ui-axiom-adapter = { git = "https://github.com/gino07172002/Axiom_UI", rev = "97f20024e09cebbcb79ddae8b232229bb50def94" }
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 png = "0.17"

@@ -1,5 +1,6 @@
 //! The rules of the shell. What it did on random screens was recorded while a test ran the same
 //! events through egui 0.31 and compared every frame.
+use super::color::linear_f32_from_gamma_u8;
 use super::*;
 
 /// Numbers that are the same in every run.
@@ -716,8 +717,6 @@ fn colours_are_counted_in_linear_light() {
     assert_eq!(did, COLOURS);
     assert_eq!(linear_f32_from_gamma_u8(255), 1.0);
     assert!((0..=255).all(|v| gamma_u8_from_linear_f32(linear_f32_from_gamma_u8(v)) == v));
-    assert_eq!(hsv_from_rgb([1.0, 0.0, 0.0]), (0.0, 1.0, 1.0));
-    assert_eq!(hsv_from_rgb([0.5; 3]), (0.0, 0.0, 0.5));
 }
 
 /// Each colour multiplied by its alpha, back again, and half of it.

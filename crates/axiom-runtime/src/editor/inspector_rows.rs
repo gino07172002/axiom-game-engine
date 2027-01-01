@@ -3,6 +3,7 @@
 use super::form_view::{cut, more, names_width, text, Around, Piece, HEIGHT};
 use super::icons::Icon;
 use super::inspector::View;
+use super::prefab_overrides::OverrideSet;
 use super::rows::{Cell, Click, Row, GAP, TOOL};
 use super::theme::{ACCENT, CARD, CONTROL, MUTED, PREFAB, TEXT, WARNING};
 use super::{Draft, Editor};
@@ -308,6 +309,20 @@ impl List<'_> {
             .is_some_and(|prefab| prefab.components.contains_key(component))
     }
 
+    /// The lines of the JSON of `component` that override the prefab, and what each is. None while
+    /// something is edited: they are of what is written.
+    pub(super) fn json_marks<'b>(
+        &'b self,
+        component: &str,
+    ) -> impl Iterator<Item = (&'b OverrideSet, usize, &'b str)> {
+        let marks = self.own(component) && self.inherits(component) && self.clean && self.editable;
+        let set = self.editor.overrides.get(component).filter(|_| marks);
+        set.into_iter().flat_map(|set| {
+            let lines = set.json_lines.iter();
+            lines.map(move |(line, at)| (set, *line, at.as_str()))
+        })
+    }
+
     fn open(&self, section: &str) -> bool {
         !self.view.closed.contains(section)
     }
@@ -526,11 +541,8 @@ impl Around for List<'_> {
             }
             if self.draft.json_mode {
                 out.push(own("json"));
-                if let Some(set) = self.editor.overrides.get(component) {
-                    let marks = mine && inherits && self.clean && self.editable;
-                    let lines = set.json_lines.iter().filter(|_| marks);
-                    out.extend(lines.map(|(_, at)| Piece::Own(format!("override:{at}"))));
-                }
+                let marks = self.json_marks(component);
+                out.extend(marks.map(|(.., at)| Piece::Own(format!("override:{at}"))));
                 out.push(own("stage"));
             } else {
                 out.push(Piece::Form("/component", true));

@@ -1451,6 +1451,11 @@ impl Panels {
         let panel = self.list.iter_mut().find(|(n, _)| *n == name);
         panel.expect("no panel").1.session().state_bool(flag)
     }
+    /// The value `state` of the document.
+    pub(super) fn state(&mut self, name: &str, state: &str) -> Option<TypedValue> {
+        let panel = self.list.iter_mut().find(|(n, _)| *n == name);
+        panel.expect("no panel").1.session().state(state).cloned()
+    }
     /// Where the panel shows the text `label`.
     pub(super) fn places(&mut self, name: &str, label: &str) -> Vec<ui_shell::Rect> {
         let panel = self.list.iter_mut().find(|(n, _)| *n == name);

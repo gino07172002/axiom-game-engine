@@ -20,9 +20,7 @@ mod window;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use color::{
-    gamma_u8_from_linear_f32, hsv_from_rgb, linear_f32_from_gamma_u8, Color32, Stroke,
-};
+pub(crate) use color::{gamma_u8_from_linear_f32, Color32, Stroke};
 pub(crate) use context::{Context, DragAndDrop, Ime, Output};
 pub(crate) use geom::{pos2, vec2, Align2, Pos2, Rect, Rot2, Vec2};
 pub(crate) use input::{
