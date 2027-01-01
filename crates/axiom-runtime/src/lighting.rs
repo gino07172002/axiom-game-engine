@@ -191,6 +191,20 @@ impl SkyParams {
         }
     }
 
+    fn uniform(&self) -> [[f32; 4]; 4] {
+        [
+            [self.zenith[0], self.zenith[1], self.zenith[2], self.mode],
+            [
+                self.horizon[0],
+                self.horizon[1],
+                self.horizon[2],
+                self.shape,
+            ],
+            [self.ground[0], self.ground[1], self.ground[2], self.scale],
+            [self.sun_cos, self.haze, 0.0, 0.0],
+        ]
+    }
+
     /// Sky radiance toward unit direction `d` (no clamp). `disk` adds the sun disk.
     pub fn radiance(&self, d: Vec3, disk: bool) -> [f32; 3] {
         if self.mode == SKY_NONE {
@@ -291,6 +305,8 @@ pub struct PackedLighting {
     pub authored: bool,
     /// The authored sky (`SkyParams::NONE` = legacy screen-space background).
     pub sky: SkyParams,
+    /// The sky that fades out over it, and how much of it is left.
+    pub sky_from: Option<(SkyParams, f32)>,
     /// Spot / point shadow casters and their face matrices (shadow_local.rs).
     pub local_shadows: crate::shadow_local::LocalShadowPlan,
 }
@@ -298,13 +314,13 @@ pub struct PackedLighting {
 impl PackedLighting {
     /// The four sky vectors of the per-view globals (see `Globals` in lighting.wgsl).
     pub fn sky_uniform(&self) -> [[f32; 4]; 4] {
-        let s = &self.sky;
-        [
-            [s.zenith[0], s.zenith[1], s.zenith[2], s.mode],
-            [s.horizon[0], s.horizon[1], s.horizon[2], s.shape],
-            [s.ground[0], s.ground[1], s.ground[2], s.scale],
-            [s.sun_cos, s.haze, 0.0, 0.0],
-        ]
+        let mut sky = self.sky.uniform();
+        sky[3][3] = self.sky_from.map_or(0.0, |(_, left)| left);
+        sky
+    }
+    /// Those of the sky that fades out.
+    pub fn sky_from_uniform(&self) -> [[f32; 4]; 4] {
+        (self.sky_from).map_or([[0.0; 4]; 4], |(sky, _)| sky.uniform())
     }
 }
 
@@ -894,23 +910,39 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
     let env = &frame.environment;
     let authored = authored(frame);
     // The procedural sky follows sun 0 (the first directional light or the default sun).
-    let sky_params = SkyParams::new(
-        env.sky.as_ref(),
-        Vec3::from_slice(&suns[0].direction_shadow[..3]),
-        [suns[0].color[0], suns[0].color[1], suns[0].color[2]],
-    );
-    let sky_light = env.sky_ambient().map(|k| {
-        let [s, e, g] = sky_params.trilight();
-        [s, e, g].map(|c| c.map(|v| v * k))
-    });
-    let [sky, equator, ground] = sky_light.or_else(|| env.trilight()).unwrap_or_else(|| {
-        let a = frame.settings.accent;
-        let tint = [0.85 + a[0] * 0.15, 0.85 + a[1] * 0.15, 0.85 + a[2] * 0.15];
-        let sky: [f32; 3] = std::array::from_fn(|i| DEFAULT_AMBIENT_SKY[i] * tint[i]);
-        let ground: [f32; 3] = std::array::from_fn(|i| DEFAULT_AMBIENT_GROUND[i] * tint[i]);
-        let equator = std::array::from_fn(|i| (sky[i] + ground[i]) * 0.5);
-        [sky, equator, ground]
-    });
+    let sky_of = |env: &axiom_core::RenderEnvironment| {
+        SkyParams::new(
+            env.sky.as_ref(),
+            Vec3::from_slice(&suns[0].direction_shadow[..3]),
+            [suns[0].color[0], suns[0].color[1], suns[0].color[2]],
+        )
+    };
+    let ambient_of = |env: &axiom_core::RenderEnvironment, sky: &SkyParams| {
+        let sky_light = (env.sky_ambient()).map(|k| sky.trilight().map(|c| c.map(|v| v * k)));
+        sky_light.or_else(|| env.trilight()).unwrap_or_else(|| {
+            let a = frame.settings.accent;
+            let tint = [0.85 + a[0] * 0.15, 0.85 + a[1] * 0.15, 0.85 + a[2] * 0.15];
+            let sky: [f32; 3] = std::array::from_fn(|i| DEFAULT_AMBIENT_SKY[i] * tint[i]);
+            let ground: [f32; 3] = std::array::from_fn(|i| DEFAULT_AMBIENT_GROUND[i] * tint[i]);
+            let equator = std::array::from_fn(|i| (sky[i] + ground[i]) * 0.5);
+            [sky, equator, ground]
+        })
+    };
+    let fade = frame.environment_fade.as_ref();
+    // While two skies mix, `env.sky` is the one that comes.
+    let sky_params = sky_of(env);
+    let sky_from = (fade.filter(|f| f.mixes_sky())).map(|f| (sky_of(&f.ends[0]), 1.0 - f.t));
+    let [sky, equator, ground] = match fade.filter(|f| f.mixes_ambient()) {
+        Some(f) => {
+            let [from, to] = [0, 1].map(|end| {
+                let env = &f.ends[end];
+                ambient_of(env, &sky_of(env))
+            });
+            let mix = |k: usize, i: usize| from[k][i] + (to[k][i] - from[k][i]) * f.t;
+            std::array::from_fn(|k| std::array::from_fn(|i| mix(k, i)))
+        }
+        None => ambient_of(env, &sky_params),
+    };
     let fog = match env.fog {
         Some(f) => [f.color[0], f.color[1], f.color[2], f.density * f.density],
         None => [
@@ -943,6 +975,7 @@ pub fn pack_with_texels(frame: &RenderFrame, sun_texels: u32) -> PackedLighting 
         fog,
         authored,
         sky: sky_params,
+        sky_from,
         local_shadows,
     }
 }
@@ -1071,6 +1104,7 @@ pub(crate) mod tests {
             lights: vec![],
             scene_lights: vec![],
             environment: RenderEnvironment::default(),
+            environment_fade: None,
             postfx: vec![],
             shadow_center: None,
             debug_overlay: Default::default(),
@@ -1387,6 +1421,91 @@ pub(crate) mod tests {
             assert_eq!(a[..3], b[..3]);
         }
         assert!(sky_only.authored && !legacy.authored);
+    }
+
+    /// An environment that fades to one with another kind of sky and ambient.
+    #[test]
+    fn environments_of_different_modes_mix() {
+        let gradient = json!({"mode":"gradient","zenith_color":[0.1,0.2,0.8],
+            "horizon_color":[0.9,0.6,0.3],"ground_color":[0.2,0.1,0.05]});
+        let procedural = json!({"mode":"procedural"});
+        let env = |sky: &serde_json::Value, ambient: serde_json::Value| -> RenderEnvironment {
+            serde_json::from_value(json!({"sky":sky,"ambient":ambient})).unwrap()
+        };
+        let of_sky = || json!({"mode":"sky","intensity":1.5});
+        let even = || json!({"mode":"color","color":[0.3,0.2,0.1],"intensity":1});
+        let fading = |from: &RenderEnvironment, to: &RenderEnvironment, t: f32| {
+            let mut f = frame();
+            f.environment = to.clone();
+            f.environment_fade = Some(crate::presentation::EnvironmentFade {
+                ends: std::sync::Arc::new([from.clone(), to.clone()]),
+                t,
+            });
+            pack(&f)
+        };
+        let alone = |env: &RenderEnvironment| {
+            let mut f = frame();
+            f.environment = env.clone();
+            pack(&f)
+        };
+        let between = |from: &RenderEnvironment, to: &RenderEnvironment| {
+            let (a, b) = (alone(from), alone(to));
+            for t in [0.0, 0.25, 1.0] {
+                let got = fading(from, to, t);
+                for k in 0..3 {
+                    for i in 0..3 {
+                        let want = a.ambient[k][i] * (1.0 - t) + b.ambient[k][i] * t;
+                        let got = got.ambient[k][i];
+                        assert!((got - want).abs() < 1e-5, "{t}: {got} {want}");
+                    }
+                }
+            }
+        };
+        let (a, b) = (env(&gradient, of_sky()), env(&procedural, of_sky()));
+        between(&a, &b);
+        between(&b, &a);
+        between(&env(&gradient, even()), &a);
+        between(&RenderEnvironment::default(), &a);
+        let mixed = fading(&a, &b, 0.25);
+        assert_eq!(mixed.sky, alone(&b).sky);
+        assert_eq!(mixed.sky_from, Some((alone(&a).sky, 0.75)));
+        assert_eq!(mixed.sky_uniform()[3][3], 0.75);
+        assert_eq!(mixed.sky_from_uniform(), alone(&a).sky_uniform());
+
+        // Skies of one mode, pictures and no sky are not mixed.
+        let picture = env(&json!({"mode":"equirectangular","path":"a.hdr"}), of_sky());
+        let bare = RenderEnvironment::default();
+        for (from, to) in [
+            (&a, &a),
+            (&b, &b),
+            (&a, &picture),
+            (&picture, &a),
+            (&bare, &a),
+        ] {
+            let p = fading(from, to, 0.25);
+            assert_eq!((p.sky_from, p.sky_uniform()[3][3]), (None, 0.0));
+        }
+        let to_picture = fading(&a, &picture, 0.25);
+        assert_eq!(to_picture.ambient, alone(&picture).ambient);
+        let even_sky = env(&gradient, even());
+        for (from, to) in [(&even_sky, &picture), (&picture, &even_sky)] {
+            assert_eq!(fading(from, to, 0.25).ambient, alone(to).ambient);
+        }
+
+        // A probe that takes the scene anew on a change sees each step of the fade.
+        let signature = |from: &RenderEnvironment, to: &RenderEnvironment, t: f32| {
+            let mut f = frame();
+            f.environment = to.clone();
+            f.environment_fade = Some(crate::presentation::EnvironmentFade {
+                ends: std::sync::Arc::new([from.clone(), to.clone()]),
+                t,
+            });
+            crate::ibl::frame_world_signature(&f)
+        };
+        let (early, late) = (signature(&a, &b, 0.25), signature(&a, &b, 0.5));
+        assert!(early.sky != late.sky && early.scene != late.scene);
+        let (early, late) = [0.25, 0.5].map(|t| signature(&even_sky, &a, t)).into();
+        assert!(early.sky == late.sky && early.scene != late.scene);
     }
 
     #[test]

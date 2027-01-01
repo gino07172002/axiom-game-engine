@@ -33,7 +33,7 @@ pub(crate) fn cube_vertex_layouts() -> [wgpu::VertexBufferLayout<'static>; 2] {
     ]
 }
 /// Per-view uniform slot (dynamic offset); a multiple of the 256-byte offset alignment.
-pub(crate) const GLOBALS_STRIDE: u32 = 8448;
+pub(crate) const GLOBALS_STRIDE: u32 = 8704;
 /// Bytes of `Globals` (the WGSL struct in lighting.wgsl must match).
 pub(crate) const GLOBALS_SIZE: u64 = std::mem::size_of::<Globals>() as u64;
 const _: () = assert!(GLOBALS_SIZE <= GLOBALS_STRIDE as u64);
@@ -67,6 +67,7 @@ pub(crate) struct Globals {
     pub(crate) near_fade: [f32; 4],
     pub(crate) sun_far: [[[f32; 4]; 4]; crate::sun_levels::MAX - 1],
     pub(crate) sun_levels: [f32; 4],
+    pub(crate) sky_from: [[f32; 4]; 4],
 }
 
 /// Draw commands the last `Renderer::render` recorded, counted on the CPU while recording (no
@@ -1381,6 +1382,7 @@ impl Renderer {
         let light_vp = lighting.light_vp;
         let (sun_far, sun_levels) = lighting.sun_levels.uniform();
         let sky = lighting.sky_uniform();
+        let sky_from = lighting.sky_from_uniform();
         let locals = &lighting.locals[..lighting.local_count];
         if self.light_cells.0 != locals {
             self.light_cells.1 = crate::lighting::LightCells::of(locals);
@@ -1460,6 +1462,7 @@ impl Renderer {
                 near_fade: [0.0; 4],
                 sun_far,
                 sun_levels,
+                sky_from,
             };
             if let Some(fade) = snapshot.near_fades.iter().find(|f| f.view == v.id) {
                 global.near_fade[..2].copy_from_slice(&fade.range);
@@ -1590,7 +1593,8 @@ impl Renderer {
                     let mut cap_ambient = lighting.ambient;
                     // Linear HDR radiance output for Rgba16Float cubemap faces.
                     cap_ambient[2][3] = 1.0;
-                    let uses_sky_ambient = snapshot.environment.sky_ambient().is_some();
+                    let uses_sky_ambient = snapshot.environment.sky_ambient().is_some()
+                        || (snapshot.environment_fade.as_ref()).is_some_and(|f| f.sky_ambient());
                     let main_shadow_extent = snapshot.settings.shadow_extent;
                     let sun_dir = Vec3::from_slice(&lighting.suns[0].direction_shadow[..3]);
                     for &slot in prepared.scene_slots() {
@@ -1675,6 +1679,7 @@ impl Renderer {
                                 near_fade: [0.0; 4],
                                 sun_far,
                                 sun_levels: [0.0; 4],
+                                sky_from,
                             };
                             let slot_idx = (crate::ibl::CAPTURE_SLOT_BASE + slot * 6 + face) as u64;
                             self.queue.write_buffer(
@@ -3191,8 +3196,23 @@ mod tests {
         assert!(body.contains("vec4<f32>(p[i],1.0,1.0)"), "{body}");
     }
 
+    /// A sky that fades to one of another mode.
+    fn two_skies(from: &str, to: &str) -> crate::lighting::PackedLighting {
+        let sky = |mode: &str| axiom_core::RenderEnvironment {
+            sky: axiom_core::Sky::preset(mode),
+            ..Default::default()
+        };
+        let mut frame = crate::lighting::tests::frame();
+        frame.environment = sky(to);
+        frame.environment_fade = Some(crate::presentation::EnvironmentFade {
+            ends: [sky(from), sky(to)].into(),
+            t: 0.4,
+        });
+        crate::lighting::pack(&frame)
+    }
+
     /// Each direction shows the pixel of the picture that the reflections have there, over the
-    /// seam behind and with the sky turned.
+    /// seam behind and with the sky turned; without a picture, the two skies of a fade.
     #[test]
     fn the_background_is_the_picture_of_the_sky() {
         use super::*;
@@ -3282,7 +3302,14 @@ mod tests {
             ..Default::default()
         });
         let local = crate::shadow_local::LocalShadowGpu::new(&device);
-        for toward in [Vec3::X, Vec3::NEG_X, Vec3::NEG_Z, Vec3::new(0.3, 0.8, 0.4)] {
+        let picture_seen = [Vec3::X, Vec3::NEG_X, Vec3::NEG_Z, Vec3::new(0.3, 0.8, 0.4)];
+        let to_day = two_skies("gradient", "procedural");
+        let from_day = two_skies("procedural", "gradient");
+        let sun = Vec3::from_slice(&to_day.suns[0].direction_shadow[..3]);
+        let sky_seen = [(Vec3::X, &to_day), (sun, &to_day), (sun, &from_day)];
+        let cases = (picture_seen.map(|toward| (toward, None)).into_iter())
+            .chain(sky_seen.map(|(toward, sky)| (toward, Some(sky))));
+        for (toward, analytic) in cases {
             let view = Mat4::perspective_rh(1.4, 1.0, 0.1, 100.0)
                 * Mat4::look_at_rh(Vec3::ZERO, toward, Vec3::Y);
             let mut globals: Globals = bytemuck::Zeroable::zeroed();
@@ -3290,6 +3317,12 @@ mod tests {
             globals.sky_viewport = [0.0, 0.0, SIDE as f32, SIDE as f32];
             // Linear, as with HDR.
             globals.ambient[2][3] = 1.0;
+            if let Some(lighting) = analytic {
+                queue.write_buffer(&ibl.uniform, 0, &[0; 32]);
+                globals.suns = lighting.suns;
+                globals.sky = lighting.sky_uniform();
+                globals.sky_from = lighting.sky_from_uniform();
+            }
             let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
                 contents: bytemuck::bytes_of(&globals),
@@ -3364,11 +3397,22 @@ mod tests {
                     continue;
                 }
                 let expected = color(u * W as f32, row);
-                for (got, expected) in pixel.iter().zip(expected).take(3) {
+                let expected = match analytic {
+                    Some(lighting) => {
+                        let (from, left) = lighting.sky_from.unwrap();
+                        let [to, from] = [lighting.sky, from].map(|sky| sky.radiance(w, true));
+                        Vec3::from(to).lerp(from.into(), left).to_array()
+                    }
+                    None => std::array::from_fn(|i| expected[i] * 2.0),
+                };
+                for (got, expected) in pixel.iter().zip(expected) {
                     // Of a half float between 2^-14 and 65504.
                     let got = f32::from_bits((u32::from(*got) << 13) + (112 << 23));
-                    let off = (got - expected * 2.0).abs();
-                    assert!(off < 0.008, "{toward} {at}: {got} {expected}");
+                    let off = (got - expected).abs();
+                    assert!(
+                        off < 0.008 + expected * 0.002,
+                        "{toward} {at}: {got} {expected}"
+                    );
                 }
             }
         }

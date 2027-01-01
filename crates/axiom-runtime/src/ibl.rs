@@ -1447,7 +1447,7 @@ impl IblPlan {
 /// `(scene, sky)`:
 /// - `scene`: shadow settings, accent, custom shader/material content (full texture content
 ///   hashes), directional lights, and non-sky environment settings (`ambient`, `fog`, `post`).
-/// - `sky`: `environment.sky` only (ignored by `capture_sky: false` scene probes).
+/// - `sky`: `environment.sky` and the sky that fades into it (ignored by `capture_sky: false` scene probes).
 ///
 /// Cubes, meshes and local lights are signed per probe ([`IblPlan`]'s `content`).
 pub fn frame_world_signature(frame: &RenderFrame) -> FrameWorldSig {
@@ -1697,7 +1697,22 @@ pub fn frame_world_signature_with_shadow(frame: &RenderFrame, shadow_texels: u32
     if let Ok(post_s) = serde_json::to_string(&frame.environment.post) {
         post_s.hash(&mut h);
     }
+    let fade = frame.environment_fade.as_ref();
+    if let Some(f) = fade.filter(|f| f.mixes_ambient()) {
+        f.t.to_bits().hash(&mut h);
+        for end in f.ends.iter() {
+            if let Ok(ambient) = serde_json::to_string(&end.ambient) {
+                ambient.hash(&mut h);
+            }
+        }
+    }
     let mut sky_h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(f) = fade.filter(|f| f.mixes_sky()) {
+        f.t.to_bits().hash(&mut sky_h);
+        if let Ok(from) = serde_json::to_string(&f.ends[0].sky) {
+            from.hash(&mut sky_h);
+        }
+    }
     if let Ok(sky_s) = serde_json::to_string(&frame.environment.sky) {
         sky_s.hash(&mut sky_h);
     }
@@ -4511,6 +4526,7 @@ mod tests {
             world_instance_id: 1,
             probe_bake_epoch: 0,
             probe_bakes: Default::default(),
+            environment_fade: None,
         };
         let mut failed = BTreeMap::new();
         failed.insert("env/missing.hdr".into(), "not found".into());
@@ -5216,6 +5232,7 @@ mod tests {
             world_instance_id: 1,
             probe_bake_epoch: 0,
             probe_bakes: Default::default(),
+            environment_fade: None,
         };
         let sig0 = frame_world_signature(&frame);
         let plan = IblPlan::build(&frame, sig0);
@@ -5345,6 +5362,7 @@ mod tests {
                 near_fade: [0.0; 4],
                 sun_far: [[[0.0; 4]; 4]; 2],
                 sun_levels: [0.0; 4],
+                sky_from: [[0.0; 4]; 4],
             };
             let slot_idx = (CAPTURE_SLOT_BASE + face) as u64;
             queue.write_buffer(
@@ -5737,6 +5755,7 @@ mod tests {
             world_instance_id: 10,
             probe_bake_epoch: 0,
             probe_bakes: Default::default(),
+            environment_fade: None,
         };
         let p_w1 = IblPlan::build(&onload_frame, frame_world_signature(&onload_frame));
         let pr_w1 = ibl.prepare_frame(&p_w1, true, true);
@@ -6693,6 +6712,7 @@ mod tests {
                     world_instance_id: 20,
                     probe_bake_epoch: 0,
                     probe_bakes: Default::default(),
+                    environment_fade: None,
                 };
                 assert!(
                     ibl.revalidate_headless_declared_images(&disabled_frame)
@@ -6931,6 +6951,7 @@ mod tests {
             world_instance_id: 1,
             probe_bake_epoch: 0,
             probe_bakes: Default::default(),
+            environment_fade: None,
         };
         let plan = IblPlan::build(&frame, frame_world_signature(&frame));
         let main_tid = std::thread::current().id();

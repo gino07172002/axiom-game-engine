@@ -121,6 +121,7 @@
 | `procedural` | `sun_size_degrees` 0..10(預設 1.5,0 = 不畫日盤)、`atmosphere` 0..4(預設 1,越大地平線霧帶越高、日落越紅;0 = 整片天頂色)、`ground_color`、`exposure` 0..8(預設 1) | 解析式日光天空,跟著**第一盞啟用的 directional**(沒有時是預設太陽)的方向與顏色:太陽高 = 藍天,接近地平線 = 暖色地平線,低於地平線 = 夜色;太陽周圍有光暈與日盤。**近似**,不是物理散射解算 |
 | `equirectangular` | `path`(`.hdr` 或 `.png` 全景圖,最寬 4096)、`intensity`(預設 1)、`rotation_degrees`(預設 0)。背景直接取原圖;反射與環境光用縮小過的版本。原圖留在顯示記憶體裡(4096×2048 是 64 MB) |
 
+- **漸變**:動作 `render.set_environment` 的 `duration`(0–10 秒)讓 `sky`、`ambient`、`fog`、`post` 慢慢變過去。`gradient` 與 `procedural` 之間兩個天空疊著淡入淡出(背景、反射與天空光都是);曝光、泛光與 SSAO 也會內插,只有一邊有泛光時從強度 0 開始或結束。**立刻切換的**:`equirectangular` 與其他天空之間(或兩張不同的圖)、一邊沒有 `sky`、一邊沒有 `post.hdr`(色調曲線不同,要漸變就兩邊都寫 `hdr`)、抗鋸齒。漸變途中再下一個,沒寫到的欄位繼續走到原本的終點;兩個天空正疊著(或兩邊環境光的模式不同、只有一邊有)時,從比較明顯的那一個開始,所以會跳一下。漸變期間 `refresh: on_change` 的反射探針每幀都要重新擷取,同以前的 `gradient` 漸變。
 - 背景天空在每個 view 用 inverse view-projection 算出像素的世界方向,所以會跟著相機轉;多相機各自正確(NDC 由像素位置和該 view 的 viewport 矩形算出:把 NDC 當 vertex→fragment varying 傳的版本在 MX150 Vulkan 驅動 32.0.15.6614 建立 pipeline 時直接當掉)。**正交相機**的每個像素方向相同,整片是同一個顏色。
 - 背景天空**不套**色調曲線與霧(跟舊版背景一樣直接輸出,只截到 1,所以 `gradient` 寫的顏色就是畫面上的顏色);物體上的反射與天空光則和其他光照一樣經過 `x/(x+0.7)` 與霧。所以完美鏡面裡的天空會比背後的天空暗一些,遠方霧化的地面也不會和地平線完全融合。
 - `ambient: {"mode":"sky","intensity":k}` = **天空光**:CPU 每幀用固定 16×16 方向格點(等立體角)積分天空(不含日盤),得到法線朝上 / 水平(四個方位平均)/ 朝下的 irradiance/π,再乘 `k` 當作 trilight。必須同時有 `sky`,否則交易失敗(`ambient mode sky requires a sky`)。

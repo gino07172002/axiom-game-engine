@@ -1989,10 +1989,34 @@ impl CameraOverride {
 
 #[derive(Clone, Debug)]
 struct EnvBlend {
-    from: axiom_core::RenderEnvironment,
-    to: axiom_core::RenderEnvironment,
+    /// From and to.
+    ends: std::sync::Arc<[axiom_core::RenderEnvironment; 2]>,
     elapsed: f32,
     duration: f32,
+}
+impl EnvBlend {
+    fn new(
+        from: axiom_core::RenderEnvironment,
+        to: axiom_core::RenderEnvironment,
+        duration: f32,
+    ) -> Self {
+        Self {
+            ends: [from, to].into(),
+            elapsed: 0.0,
+            duration,
+        }
+    }
+    fn fade(&self) -> crate::presentation::EnvironmentFade {
+        let t = if self.duration > 0.0 {
+            (self.elapsed / self.duration).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        crate::presentation::EnvironmentFade {
+            ends: self.ends.clone(),
+            t,
+        }
+    }
 }
 
 fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -2001,6 +2025,29 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
         a[1] + (b[1] - a[1]) * t,
         a[2] + (b[2] - a[2]) * t,
     ]
+}
+
+/// Bloom that only one side has comes or goes by its intensity.
+fn lerp_bloom(
+    a: Option<axiom_core::post::Bloom>,
+    b: Option<axiom_core::post::Bloom>,
+    t: f32,
+) -> Option<axiom_core::post::Bloom> {
+    let none = |other: axiom_core::post::Bloom| axiom_core::post::Bloom {
+        intensity: 0.0,
+        ..other
+    };
+    let (a, b) = match (a, b) {
+        (Some(a), Some(b)) => (a, b),
+        (Some(a), None) => (a, none(a)),
+        (None, Some(b)) => (none(b), b),
+        (None, None) => return None,
+    };
+    Some(axiom_core::post::Bloom {
+        threshold: a.threshold + (b.threshold - a.threshold) * t,
+        intensity: a.intensity + (b.intensity - a.intensity) * t,
+        radius: a.radius + (b.radius - a.radius) * t,
+    })
 }
 
 fn lerp_env(
@@ -2121,6 +2168,25 @@ fn lerp_env(
                 rotation_degrees: (r0 + dr * t).rem_euclid(360.0),
             })
         }
+        (
+            Some(axiom_core::Sky::Procedural {
+                sun_size_degrees: s0,
+                atmosphere: a0,
+                ground_color: g0,
+                exposure: e0,
+            }),
+            Some(axiom_core::Sky::Procedural {
+                sun_size_degrees: s1,
+                atmosphere: a1,
+                ground_color: g1,
+                exposure: e1,
+            }),
+        ) => Some(axiom_core::Sky::Procedural {
+            sun_size_degrees: s0 + (s1 - s0) * t,
+            atmosphere: a0 + (a1 - a0) * t,
+            ground_color: lerp3(*g0, *g1, t),
+            exposure: e0 + (e1 - e0) * t,
+        }),
         (_, Some(s1)) => Some(s1.clone()),
         (Some(s0), None) => Some(s0.clone()),
         (None, None) => None,
@@ -2144,7 +2210,17 @@ fn lerp_env(
                 }),
                 (None, None) => None,
             };
-            Some(axiom_core::post::PostProcess { ssao, ..pb })
+            // Without HDR on both sides there is nothing between: the tone curve of the target
+            // environment is there at once.
+            let hdr = match (pa.hdr, pb.hdr) {
+                (Some(h0), Some(h1)) => Some(axiom_core::post::Hdr {
+                    exposure: h0.exposure + (h1.exposure - h0.exposure) * t,
+                    bloom: lerp_bloom(h0.bloom, h1.bloom, t),
+                    ..h1
+                }),
+                (_, hdr) => hdr,
+            };
+            Some(axiom_core::post::PostProcess { ssao, hdr, ..pb })
         }
         (None, Some(mut pb)) => {
             if let Some(s1) = &mut pb.ssao {
@@ -2957,7 +3033,7 @@ impl WorldRuntime {
                     .and_then(Value::as_f64)
                     .map_or(0.0, |v| (v as f32).clamp(0.0, 10.0));
                 if args.get("clear").and_then(Value::as_bool) == Some(true) {
-                    let from = self.effective_environment();
+                    let from = self.environment_to_fade_from();
                     self.env_override = None;
                     // Clear any in-flight blend BEFORE computing the authored destination `to`,
                     // otherwise `effective_environment()` returns the stale intermediate blend.
@@ -2965,18 +3041,12 @@ impl WorldRuntime {
                     self.shadow_extent_override = None;
                     if duration > 0.0 {
                         let to = self.effective_environment();
-                        self.env_blend = Some(EnvBlend {
-                            from,
-                            to,
-                            elapsed: 0.0,
-                            duration,
-                        });
+                        self.env_blend = Some(EnvBlend::new(from, to, duration));
                     }
                     return Ok(
                         serde_json::json!({"ok":true,"rev":self.rev,"tick":self.state.tick,"result":{"cleared":true}}),
                     );
                 }
-                let from = self.effective_environment();
                 let mut env_obj = serde_json::Map::new();
                 for k in ["ambient", "fog", "sky", "post"] {
                     if let Some(val) = args.get(k) {
@@ -2992,16 +3062,18 @@ impl WorldRuntime {
                             "render.set_environment sky image '{path}' is not a package-resolved environment asset"
                         );
                     }
-                    let merged = from.merged(&patch);
+                    // What the patch leaves out goes on to where a running fade takes it.
+                    let base = match &self.env_blend {
+                        Some(blend) => blend.ends[1].clone(),
+                        None => self.effective_environment(),
+                    };
+                    let merged = base.merged(&patch);
                     merged.validate()?;
+                    // Before the override: afterwards it would be where the fade ends.
+                    let from = self.environment_to_fade_from();
                     self.env_override = Some(merged.clone());
                     if duration > 0.0 {
-                        self.env_blend = Some(EnvBlend {
-                            from,
-                            to: merged,
-                            elapsed: 0.0,
-                            duration,
-                        });
+                        self.env_blend = Some(EnvBlend::new(from, merged, duration));
                     } else {
                         self.env_blend = None;
                     }
@@ -3551,7 +3623,7 @@ impl WorldRuntime {
             next.env_blend = self
                 .env_blend
                 .clone()
-                .filter(|b| env_allowed(&b.from) && env_allowed(&b.to));
+                .filter(|b| b.ends.iter().all(env_allowed));
             next.probe_bake_epoch = self.probe_bake_epoch;
             next.probe_bakes = self.probe_bakes.clone();
             next.lightmaps.carry(&self.lightmaps);
@@ -4118,17 +4190,28 @@ impl WorldRuntime {
             }
         }
         if let Some(blend) = &self.env_blend {
-            let t = if blend.duration > 0.0 {
-                (blend.elapsed / blend.duration).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            return lerp_env(&blend.from, &blend.to, t);
+            let fade = blend.fade();
+            return lerp_env(&fade.ends[0], &fade.ends[1], fade.t);
         }
         if let Some(ov) = &self.env_override {
             env = env.merged(ov);
         }
         env
+    }
+    /// The effective environment as the start of another fade. Two skies that are mixed now,
+    /// or an ambient and none, are nothing to start from: it is the one that shows more.
+    fn environment_to_fade_from(&self) -> axiom_core::RenderEnvironment {
+        let mut from = self.effective_environment();
+        if let Some(fade) = self.env_blend.as_ref().map(EnvBlend::fade) {
+            let more = &fade.ends[usize::from(fade.t >= 0.5)];
+            if fade.mixes_sky() {
+                from.sky = more.sky.clone();
+            }
+            if fade.ends.iter().any(|end| end.ambient.is_none()) {
+                from.ambient = more.ambient.clone();
+            }
+        }
+        from
     }
     /// Effective render settings (incorporating active scene `shadow_extent` and
     /// `shadow_distance` & runtime override).
@@ -4168,6 +4251,7 @@ impl WorldRuntime {
             lights: vec![],
             scene_lights: vec![],
             environment: self.effective_environment(),
+            environment_fade: None,
             postfx: vec![],
             shadow_center: None,
             debug_overlay: self.debug_overlay.clone(),
@@ -4227,6 +4311,7 @@ impl WorldRuntime {
             lights: vec![],
             scene_lights: vec![],
             environment,
+            environment_fade: self.env_blend.as_ref().map(EnvBlend::fade),
             postfx: vec![],
             shadow_center: None,
             debug_overlay: self.debug_overlay.clone(),
@@ -4941,6 +5026,125 @@ mod generation_tests {
         assert!(light.direction.z < 0.0 && light.direction.x.abs() > 0.8);
         assert!(light.right.dot(light.direction).abs() < 1e-6);
         assert!((light.right.length() - 1.0).abs() < 1e-6 && light.right.x > 0.0);
+    }
+
+    #[test]
+    fn an_environment_fades_also_between_modes() {
+        let mut w = World::empty("env_modes");
+        w.capabilities.insert("render".into(), 1);
+        w.resources.insert(
+            "render.environment".into(),
+            serde_json::json!({
+                "sky": { "mode": "procedural", "exposure": 1.0, "atmosphere": 2.0 },
+                "ambient": { "mode": "sky", "intensity": 1.0 },
+                "post": { "hdr": { "exposure": 1.0 } }
+            }),
+        );
+        let mut rt = WorldRuntime::new(w, 1, crate::installed_registry()).unwrap();
+        let set = |rt: &mut WorldRuntime, args: Value| {
+            rt.command(&axiom_core::gameplay::RuntimeCommand::Call {
+                capability: "render".into(),
+                action: "set_environment".into(),
+                args,
+            })
+            .unwrap();
+        };
+        let run = |rt: &mut WorldRuntime, steps: usize| {
+            for _ in 0..steps {
+                rt.step(&ActionMap::default());
+            }
+            rt.render_frame()
+        };
+        assert!(run(&mut rt, 1).environment_fade.is_none());
+
+        // Between two procedural skies, exposures and a bloom that is new.
+        set(
+            &mut rt,
+            serde_json::json!({
+                "duration": 1.0,
+                "sky": { "mode": "procedural", "exposure": 3.0, "atmosphere": 1.0 },
+                "post": { "hdr": { "exposure": 2.0, "bloom": { "intensity": 0.8 } } }
+            }),
+        );
+        let half = run(&mut rt, 60).environment;
+        let near = |got: f32, want: f32| assert!((got - want).abs() < 0.02, "{got} {want}");
+        let Some(axiom_core::Sky::Procedural {
+            exposure,
+            atmosphere,
+            ..
+        }) = half.sky
+        else {
+            panic!("{:?}", half.sky);
+        };
+        near(exposure, 2.0);
+        near(atmosphere, 1.5);
+        let hdr = half.post.unwrap().hdr.unwrap();
+        near(hdr.exposure, 1.5);
+        near(hdr.bloom.unwrap().intensity, 0.4);
+        near(hdr.bloom.unwrap().radius, 0.7);
+        let done = run(&mut rt, 61);
+        assert!(done.environment_fade.is_none());
+        near(done.environment.post.unwrap().hdr.unwrap().exposure, 2.0);
+
+        // To a gradient: the frame has both skies.
+        let gradient = serde_json::json!({
+            "mode": "gradient", "zenith_color": [0.1, 0.2, 0.3],
+            "horizon_color": [0.4, 0.5, 0.6], "ground_color": [0.1, 0.1, 0.1]
+        });
+        set(
+            &mut rt,
+            serde_json::json!({
+                "duration": 1.0, "sky": gradient, "post": { "hdr": { "exposure": 4.0 } },
+                "ambient": { "mode": "color", "color": [0.2, 0.3, 0.4], "intensity": 1.0 }
+            }),
+        );
+        let frame = run(&mut rt, 30);
+        let fade = frame.environment_fade.as_ref().unwrap();
+        near(fade.t, 0.25);
+        assert!(fade.mixes_sky() && fade.mixes_ambient());
+        assert_eq!(fade.ends[1].sky, frame.environment.sky);
+        assert_eq!(fade.ends[0].sky, done.environment.sky);
+
+        // Another fade begins with the sky and the ambient that showed more.
+        set(
+            &mut rt,
+            serde_json::json!({ "duration": 1.0, "fog": { "color": [0, 0, 0], "density": 0.1 } }),
+        );
+        let early = run(&mut rt, 1).environment_fade.unwrap();
+        assert_eq!(early.ends[0].sky, done.environment.sky);
+        assert_eq!(early.ends[0].ambient, done.environment.ambient);
+        // The rest goes on to where the first fade took it.
+        let exposure = |end: usize| early.ends[end].post.unwrap().hdr.unwrap().exposure;
+        near(exposure(0), 2.5);
+        near(exposure(1), 4.0);
+        assert_eq!(early.ends[1].sky, frame.environment.sky);
+        run(&mut rt, 89);
+        set(
+            &mut rt,
+            serde_json::json!({ "duration": 1.0, "clear": true }),
+        );
+        let late = run(&mut rt, 1).environment_fade.unwrap();
+        assert_eq!(late.ends[0].sky, frame.environment.sky);
+        assert_eq!(late.ends[0].ambient, fade.ends[1].ambient);
+
+        // So does one that begins while an ambient comes where there was none.
+        let mut w = World::empty("env_ambient");
+        w.capabilities.insert("render".into(), 1);
+        let mut rt = WorldRuntime::new(w, 1, crate::installed_registry()).unwrap();
+        let ambient = serde_json::json!({ "mode": "color", "color": [1, 1, 1], "intensity": 1 });
+        set(
+            &mut rt,
+            serde_json::json!({ "duration": 1.0, "ambient": ambient }),
+        );
+        let first = run(&mut rt, 30).environment_fade.unwrap();
+        set(
+            &mut rt,
+            serde_json::json!({ "duration": 1.0, "fog": { "color": [0, 0, 0], "density": 0.1 } }),
+        );
+        let second = run(&mut rt, 1).environment_fade.unwrap();
+        assert_eq!(second.ends[0].ambient, None);
+        assert!(first.ends[1].ambient.is_some());
+        assert_eq!(second.ends[1].ambient, first.ends[1].ambient);
     }
 
     #[test]

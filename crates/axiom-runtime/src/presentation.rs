@@ -296,6 +296,9 @@ pub struct RenderFrame {
     pub scene_lights: Vec<SceneLight>,
     /// `render.environment` (default = legacy ambient and fog).
     pub environment: axiom_core::RenderEnvironment,
+    /// While `render.set_environment` fades: its two ends. `environment` is between them where
+    /// one environment can say that; skies and ambients of different modes are mixed from here.
+    pub environment_fade: Option<EnvironmentFade>,
     pub postfx: Vec<crate::postfx::Volume>,
     /// Centre of the sun shadow box (None = the world origin, the legacy behaviour). Set by a
     /// system in `extract` (e.g. the action camera focus) so far-away areas keep sun shadows.
@@ -320,6 +323,44 @@ pub struct RenderFrame {
     pub probe_bake_epoch: u64,
     /// How often `render.bake_probes` named each probe, by ID.
     pub probe_bakes: std::sync::Arc<std::collections::BTreeMap<String, u64>>,
+}
+/// A `render.set_environment` with a `duration` on its way.
+#[derive(Clone, Debug)]
+pub struct EnvironmentFade {
+    /// From and to.
+    pub ends: std::sync::Arc<[axiom_core::RenderEnvironment; 2]>,
+    /// How far it is, between 0 and 1.
+    pub t: f32,
+}
+impl EnvironmentFade {
+    /// Whether the two skies are drawn over each other: a gradient and a procedural one. A sky
+    /// from a picture, or none, takes turns with the other at once.
+    pub fn mixes_sky(&self) -> bool {
+        use axiom_core::Sky::{Gradient, Procedural};
+        matches!(
+            [&self.ends[0].sky, &self.ends[1].sky],
+            [Some(Gradient { .. }), Some(Procedural { .. })]
+                | [Some(Procedural { .. }), Some(Gradient { .. })]
+        )
+    }
+    /// Whether the ambient is between what the two ends give, as their modes differ or the light
+    /// of two skies meets.
+    pub fn mixes_ambient(&self) -> bool {
+        let ambient = |end: usize| &self.ends[end].ambient;
+        let of_picture = |end: usize| {
+            let end = &self.ends[end];
+            end.sky_ambient().is_some()
+                && matches!(end.sky, Some(axiom_core::Sky::Equirectangular { .. }))
+        };
+        let mode = |end: usize| ambient(end).as_ref().map(std::mem::discriminant);
+        !of_picture(0)
+            && !of_picture(1)
+            && (mode(0) != mode(1) || self.mixes_sky() && self.sky_ambient())
+    }
+    /// Whether an end takes its ambient from the sky.
+    pub fn sky_ambient(&self) -> bool {
+        self.ends.iter().any(|end| end.sky_ambient().is_some())
+    }
 }
 /// One authored reflection probe in world space.
 #[derive(Clone, Debug)]

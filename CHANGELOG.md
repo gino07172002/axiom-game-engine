@@ -119,6 +119,7 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 編輯器對話框與視窗的外框改用 Axiom UI;Preferences 與 Keyboard Shortcuts 用標題拖動,不能再摺疊。
 - Scene 與 Game 視圖上的標記(gizmo、線框、提示文字、FPS)改用 Axiom UI 繪製;操作不變。
 - 修正:資料庫裡存的世界這一版讀不懂(元件換了格式、少了外掛)時,發行版玩家程式與 `play`/`editor --pack` 不再打不開,直接改用內容包的世界(修訂版的 `reason` 是 `replace`)並在 stderr 說明原因。舊的修訂版、提案、玩家設定與存檔都不動;讀不懂的修訂版不能用 `undo` 回去。沒有 `--pack` 時照舊拒絕。**新增** `Store::open_replacing`。
+- `render.set_environment` 的 `duration` 現在也對 `gradient` 與 `procedural` 天空之間、兩個 `procedural` 之間、不同模式的環境光、曝光與泛光有效(以前立刻跳過去)。限制見 `docs/lighting.zh-TW.md`。修正:漸變途中再下一個 `render.set_environment`,沒寫到的欄位不再停在半路的值。**破壞性**(只影響用欄位建立或自己組渲染的程式):`RenderFrame` 多了 `environment_fade`,`PackedLighting` 多了 `sky_from`,WGSL 的 `Globals` 最後多了 `sky_from`。
 
 ## 未發行(引擎／玩法解耦 M6)
 

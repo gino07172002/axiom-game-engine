@@ -20,30 +20,36 @@ struct SunLight {direction_shadow:vec4<f32>,color:vec4<f32>,specular:vec4<f32>}
 // sky_viewport = this view's viewport (x, y, width, height) in framebuffer pixels.
 // ambient_ground.w = 1 while the view renders into the HDR target (render.environment.post.hdr):
 // lit shaders then write linear radiance and the post pass tone maps (hdr.rs).
-struct Globals { view_proj: mat4x4<f32>, light_vp: mat4x4<f32>, eye_time: vec4<f32>, accent: vec4<f32>, lights:array<LocalLight,32>, view_params:vec4<f32>, suns:array<SunLight,4>, ambient_sky:vec4<f32>, ambient_equator:vec4<f32>, ambient_ground:vec4<f32>, fog:vec4<f32>, inv_view_proj: mat4x4<f32>, sky_zenith:vec4<f32>, sky_horizon:vec4<f32>, sky_ground:vec4<f32>, sky_sun:vec4<f32>, sky_viewport:vec4<f32>, cells_from:vec4<f32>, cells_count:vec4<f32>, cells:array<vec4<u32>,256>, near_fade:vec4<f32>, sun_far:array<mat4x4<f32>,2>, sun_levels:vec4<f32> }
+struct Globals { view_proj: mat4x4<f32>, light_vp: mat4x4<f32>, eye_time: vec4<f32>, accent: vec4<f32>, lights:array<LocalLight,32>, view_params:vec4<f32>, suns:array<SunLight,4>, ambient_sky:vec4<f32>, ambient_equator:vec4<f32>, ambient_ground:vec4<f32>, fog:vec4<f32>, inv_view_proj: mat4x4<f32>, sky_zenith:vec4<f32>, sky_horizon:vec4<f32>, sky_ground:vec4<f32>, sky_sun:vec4<f32>, sky_viewport:vec4<f32>, cells_from:vec4<f32>, cells_count:vec4<f32>, cells:array<vec4<u32>,256>, near_fade:vec4<f32>, sun_far:array<mat4x4<f32>,2>, sun_levels:vec4<f32>, sky_from:array<vec4<f32>,4> }
 @group(0) @binding(0) var<uniform> g: Globals;
 fn axiom_window_pixels(framebuffer:f32)->f32 {return framebuffer*(1.0+g.sky_sun.z);}
 
 // Sky radiance toward unit direction d (the formula of SkyParams::radiance); disk adds the sun.
 fn axiom_sky(d:vec3<f32>,disk:bool)->vec3<f32> {
- let mode=g.sky_zenith.w;let y=clamp(d.y,-1.0,1.0);
+ let sky=axiom_sky_of(g.sky_zenith,g.sky_horizon,g.sky_ground,g.sky_sun.xy,d,disk);
+ // Another sky fades out over it (sky_sun.w = what is left of it).
+ if g.sky_sun.w<=0.0 {return sky;}
+ return mix(sky,axiom_sky_of(g.sky_from[0],g.sky_from[1],g.sky_from[2],g.sky_from[3].xy,d,disk),g.sky_sun.w);
+}
+fn axiom_sky_of(zenith:vec4<f32>,horizon:vec4<f32>,ground:vec4<f32>,sun:vec2<f32>,d:vec3<f32>,disk:bool)->vec3<f32> {
+ let mode=zenith.w;let y=clamp(d.y,-1.0,1.0);
  var c:vec3<f32>;
  if y>=0.0 {
-  var t=pow(y,g.sky_horizon.w);
-  if mode>1.5&&mode<2.5 {t=1.0-pow(1.0-y,g.sky_horizon.w);}
-  c=mix(g.sky_horizon.rgb,g.sky_zenith.rgb,t);
+  var t=pow(y,horizon.w);
+  if mode>1.5&&mode<2.5 {t=1.0-pow(1.0-y,horizon.w);}
+  c=mix(horizon.rgb,zenith.rgb,t);
  } else {
-  c=mix(g.sky_horizon.rgb,g.sky_ground.rgb,smoothstep(0.0,1.0,clamp(-y/0.17,0.0,1.0)));
+  c=mix(horizon.rgb,ground.rgb,smoothstep(0.0,1.0,clamp(-y/0.17,0.0,1.0)));
  }
- c*=g.sky_ground.w;
+ c*=ground.w;
  if mode>1.5&&mode<2.5 {
   let cs=max(dot(d,g.suns[0].direction_shadow.xyz),0.0);let above=clamp((y+0.02)/0.04,0.0,1.0);
-  var glow=pow(cs,12.0)*g.sky_sun.y*above;
-  if disk&&g.sky_sun.x<=1.0 {
-   let edge=max(1.0-g.sky_sun.x,0.000001)*0.25;
-   glow+=smoothstep(0.0,1.0,clamp((cs-(g.sky_sun.x-edge))/(2.0*edge),0.0,1.0))*12.0*above;
+  var glow=pow(cs,12.0)*sun.y*above;
+  if disk&&sun.x<=1.0 {
+   let edge=max(1.0-sun.x,0.000001)*0.25;
+   glow+=smoothstep(0.0,1.0,clamp((cs-(sun.x-edge))/(2.0*edge),0.0,1.0))*12.0*above;
   }
-  c+=g.suns[0].color.rgb*glow*g.sky_ground.w;
+  c+=g.suns[0].color.rgb*glow*ground.w;
  }
  return c;
 }
