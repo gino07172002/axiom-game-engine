@@ -1681,7 +1681,7 @@ fn a_resource_in_array_form_is_refused_and_never_panics_an_op() {
         .insert("audio.library".into(), serde_json::json!([]));
     let error = ops::add_audio_clip(&world, "creak", "creak").unwrap_err();
     assert!(format!("{error:#}").contains("JSON object"), "{error:#}");
-    assert!(ops::add_audio_file_clip(&world, "f", "a.wav", None).is_err());
+    assert!(ops::add_audio_file_clip(&world, "f", "a.wav", None, None).is_err());
 }
 
 #[test]

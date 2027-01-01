@@ -1963,12 +1963,14 @@ pub fn add_audio_file_clip(
     id: &str,
     path: &str,
     gain: Option<f32>,
+    quality: Option<crate::audio::FileQuality>,
 ) -> Result<Vec<Edit>> {
     let at = format!("/resources/audio.library/clips/{}", escape(id));
     check_new_id(at.clone(), id)?;
     let file = crate::audio::ClipFile {
         path: path.to_owned(),
         gain: gain.unwrap_or(1.0),
+        quality: quality.unwrap_or_default(),
     };
     file.validate()
         .map_err(|e| Diagnostic::error("invalid_value", format!("{at}/file"), format!("{e:#}")))?;
@@ -1991,6 +1993,9 @@ pub fn add_audio_file_clip(
     let mut entry = json!({"path": path});
     if let Some(gain) = gain {
         entry["gain"] = json!(gain);
+    }
+    if let Some(quality) = quality {
+        entry["quality"] = json!(quality);
     }
     let mut value = world
         .resources

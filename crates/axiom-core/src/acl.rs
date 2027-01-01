@@ -59,7 +59,7 @@ EDIT (any number, atomic):
   interact SEL [event=E] [prompt=TEXT] [range=M] [action=BUTTON]   interact.target on each object
                                   (defaults: event interacted declared with interactor/target, action interact -> KeyE)
   audio clip ID tone|engine|fountain|creak|footstep   procedural clip in audio.library
-  audio clip ID file=PATH [gain=G]  WAV / Ogg Vorbis file clip (pack-relative path; gain 0..1)
+  audio clip ID file=PATH [gain=G] [quality=compact|full|stream]  WAV / Ogg Vorbis file clip (pack-relative path; gain 0..1; full = own rate and stereo, stream = the same decoded while playing, for music)
   audio SEL source [clip=ID] [volume=V] [loop=on|off] [autoplay=on|off] [spatial=on|off] [min=M] [max=M]
         [rolloff=inverse|linear]  audio.source on each object (default clip: the first; none -> clip tone)
   audio ID listener               audio.listener on ID; every other listener becomes inactive
@@ -501,8 +501,13 @@ enum Statement {
     Joint(Box<Selection>, crate::physics::PhysicsJoint),
     Rig(Box<Selection>, crate::ops::RigEdit),
     AudioClip(String, String),
-    /// `audio clip ID file=PATH [gain=G]`.
-    AudioFileClip(String, String, Option<f32>),
+    /// `audio clip ID file=PATH [gain=G] [quality=Q]`.
+    AudioFileClip(
+        String,
+        String,
+        Option<f32>,
+        Option<crate::audio::FileQuality>,
+    ),
     AudioSource(Box<Selection>, Box<crate::ops::AudioSourceOptions>),
     AudioListener(String),
     TweenClip(Box<Selection>, String, Box<crate::ops::TweenClipOptions>),
@@ -2169,7 +2174,7 @@ fn camera_follow(tokens: &[String]) -> Result<Statement> {
 /// `source` or `listener`); otherwise `source` / `listener` in third place select entities
 /// (an entity named `clip` still works).
 fn audio(tokens: &[String]) -> Result<Statement> {
-    const USE: &str = "use: audio clip ID PRESET | audio clip ID file=PATH [gain=..] | audio SEL source [clip=..] [volume=..] [loop=..] [autoplay=..] [spatial=..] [min=..] [max=..] [rolloff=..] | audio ID listener";
+    const USE: &str = "use: audio clip ID PRESET | audio clip ID file=PATH [gain=..] [quality=..] | audio SEL source [clip=..] [volume=..] [loop=..] [autoplay=..] [spatial=..] [min=..] [max=..] [rolloff=..] | audio ID listener";
     let arg = |n: usize| tokens.get(n).map(String::as_str).context(USE);
     if tokens.len() == 4 && tokens[1] == "clip" && !tokens[3].contains('=') {
         return Ok(Statement::AudioClip(tokens[2].clone(), tokens[3].clone()));
@@ -2177,6 +2182,7 @@ fn audio(tokens: &[String]) -> Result<Statement> {
     if tokens.len() >= 4 && tokens[1] == "clip" && tokens[3].starts_with("file=") {
         let mut path = None;
         let mut gain = None;
+        let mut quality = None;
         for t in &tokens[3..] {
             match t.split_once('=') {
                 Some(("file", v)) => {
@@ -2188,13 +2194,17 @@ fn audio(tokens: &[String]) -> Result<Statement> {
                 Some(("gain", v)) => {
                     gain = Some(v.parse::<f32>().context("gain must be a number")?)
                 }
-                _ => bail!("use: audio clip ID file=PATH [gain=0..1]"),
+                Some(("quality", v)) => quality = Some(crate::audio::FileQuality::parse(v)?),
+                _ => {
+                    bail!("use: audio clip ID file=PATH [gain=0..1] [quality=compact|full|stream]")
+                }
             }
         }
         return Ok(Statement::AudioFileClip(
             tokens[2].clone(),
             path.context("audio clip ID file=PATH")?,
             gain,
+            quality,
         ));
     }
     match (arg(1)?, arg(2)?) {
@@ -2936,8 +2946,8 @@ pub fn run(
             Statement::Rig(select, edit) => entity_ids(w, r, &select, line)
                 .and_then(|ids| crate::ops::rig_edit(w, r, &ids, &edit)),
             Statement::AudioClip(id, preset) => crate::ops::add_audio_clip(w, &id, &preset),
-            Statement::AudioFileClip(id, path, gain) => {
-                crate::ops::add_audio_file_clip(w, &id, &path, gain)
+            Statement::AudioFileClip(id, path, gain, quality) => {
+                crate::ops::add_audio_file_clip(w, &id, &path, gain, quality)
             }
             Statement::AudioSource(select, options) => entity_ids(w, r, &select, line)
                 .and_then(|ids| crate::ops::add_audio_source(w, &ids, &options)),

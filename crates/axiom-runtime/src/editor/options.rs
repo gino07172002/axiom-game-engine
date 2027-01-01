@@ -337,6 +337,12 @@ impl OptionsDialog {
                         Text,
                         "",
                     ),
+                    Field::new(
+                        "quality",
+                        "File quality (stream = music)",
+                        Choice(&axiom_core::audio::FileQuality::NAMES),
+                        "compact",
+                    ),
                 ],
             ),
             "object.follow_path" => (
@@ -755,7 +761,14 @@ impl OptionsDialog {
             "audio.new_clip" => {
                 let id = self.field("Clip ID").value.trim().to_owned();
                 match self.text("file").filter(|f| !f.is_empty()) {
-                    Some(file) => editor.add_audio_file_clip(&id, &file),
+                    Some(file) => {
+                        let quality = self
+                            .text("quality")
+                            .map(|q| axiom_core::audio::FileQuality::parse(&q))
+                            .transpose()
+                            .map_err(|e| e.to_string())?;
+                        editor.add_audio_file_clip(&id, &file, quality)
+                    }
                     None => {
                         let preset = self.field("Preset").value.clone();
                         editor.add_audio_clip(&id, &preset)

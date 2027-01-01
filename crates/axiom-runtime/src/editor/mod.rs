@@ -1821,9 +1821,14 @@ impl Editor {
         self.op_write(result, None)
     }
 
-    /// New clip… with a file (`ACL: audio clip ID file=PATH`).
-    pub(super) fn add_audio_file_clip(&mut self, id: &str, path: &str) -> Option<Action> {
-        let result = ops::add_audio_file_clip(&self.world, id, path, None);
+    /// New clip… with a file (`ACL: audio clip ID file=PATH [quality=Q]`).
+    pub(super) fn add_audio_file_clip(
+        &mut self,
+        id: &str,
+        path: &str,
+        quality: Option<axiom_core::audio::FileQuality>,
+    ) -> Option<Action> {
+        let result = ops::add_audio_file_clip(&self.world, id, path, None, quality);
         self.op_write(result, None)
     }
 

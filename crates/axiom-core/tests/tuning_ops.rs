@@ -942,7 +942,7 @@ fn old_bindings_round_trip_unchanged_and_bad_gamepad_maps_fail_validation() {
 #[test]
 fn audio_file_clips_are_added_by_acl_like_the_op() {
     let w = world();
-    let edits = ops::add_audio_file_clip(&w, "theme", "sounds/theme.ogg", Some(0.5)).unwrap();
+    let edits = ops::add_audio_file_clip(&w, "theme", "sounds/theme.ogg", Some(0.5), None).unwrap();
     let mut s = store();
     let after = acl(&mut s, "audio clip theme file=sounds/theme.ogg gain=0.5").unwrap();
     assert_eq!(after, apply(edits));
@@ -958,18 +958,30 @@ fn audio_file_clips_are_added_by_acl_like_the_op() {
     );
     let err = |r: anyhow::Result<Vec<Edit>>| code(&r.unwrap_err());
     assert_eq!(
-        err(ops::add_audio_file_clip(&quoted, "theme", "a.wav", None)),
+        err(ops::add_audio_file_clip(
+            &quoted, "theme", "a.wav", None, None
+        )),
         "id_taken"
     );
     assert_eq!(
-        err(ops::add_audio_file_clip(&w, "x", "song.mp3", None)),
+        err(ops::add_audio_file_clip(&w, "x", "song.mp3", None, None)),
         "invalid_value"
     );
     assert_eq!(
-        err(ops::add_audio_file_clip(&w, "x", "a.wav", Some(3.0))),
+        err(ops::add_audio_file_clip(&w, "x", "a.wav", Some(3.0), None)),
         "invalid_value"
     );
     assert!(acl(&mut s, "audio clip x file=a.wav loud=1").is_err());
+    // Music: streamed, with the file's own rate and channels.
+    let stream = Some(axiom_core::audio::FileQuality::Stream);
+    let edits = ops::add_audio_file_clip(&w, "bgm", "bgm.ogg", None, stream).unwrap();
+    let after = acl(&mut store(), "audio clip bgm file=bgm.ogg quality=stream").unwrap();
+    assert_eq!(after, apply(edits));
+    assert_eq!(
+        after.resources["audio.library"]["clips"]["bgm"],
+        json!({"file":{"path":"bgm.ogg","quality":"stream"}})
+    );
+    assert!(acl(&mut s, "audio clip x file=a.wav quality=best").is_err());
 }
 
 /// A database whose newest revision holds `input.bindings` stored before key names and the

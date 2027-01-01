@@ -619,3 +619,39 @@ fn steady_steps_and_mixing_do_not_allocate() {
     assert_eq!(mixer.stats.voices as usize, MAX_VOICES);
     assert!(out.iter().any(|&s| s != 0));
 }
+
+#[test]
+fn mixing_a_stream_does_not_allocate() {
+    use axiom_runtime::{audio_file::StreamSource, audio_mix::ClipData, audio_stream};
+    use std::sync::Arc;
+    let song = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../content/audio-lab/sounds/song.ogg");
+    let source = StreamSource::new(std::fs::read(song).unwrap(), 1.0).unwrap();
+    let table = Arc::new(ClipTable::new(vec![(
+        1,
+        ClipData::Stream(Arc::new(source)),
+    )]));
+    let mut voices = [VoiceParams::default(); MAX_VOICES];
+    voices[0] = VoiceParams {
+        clip: 1,
+        token: 1,
+        pitch: 1.0,
+        left: 1.0,
+        right: 1.0,
+        looping: true,
+        ..VoiceParams::default()
+    };
+    let streams = Arc::new(audio_stream::Streams::default());
+    let mut streamer = audio_stream::Streamer::new(streams.clone());
+    let mut mixer = Mixer::new(streams);
+    mixer.set_clips(table.clone());
+    mixer.set_params(&voices);
+    let mut out = vec![0i16; 2048];
+    for _ in 0..100 {
+        while streamer.pump(&table, &voices, std::time::Instant::now()) {}
+        let before = allocations();
+        mixer.render(&mut out);
+        assert_eq!(allocations() - before, 0, "the mixer allocates");
+        assert!(out.iter().any(|&s| s != 0));
+    }
+}

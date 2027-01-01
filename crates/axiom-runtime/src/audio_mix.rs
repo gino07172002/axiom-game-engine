@@ -5,7 +5,10 @@
 //! The mixer owns only fixed-size state allocated when it is created. `render` never allocates,
 //! frees or locks: voices read PCM through `Arc`s it already holds; replaced clip tables and
 //! finished cue buffers are handed back to the caller (`set_clips`, `play_cue`,
-//! `take_finished_cue`) so the last reference is dropped on the main thread, not here.
+//! `take_finished_cue`) so the last reference is dropped on the main thread, not here. Streamed
+//! clips are read from rings another thread fills (`audio_stream`).
+use crate::{audio_file::StreamSource, audio_stream::Streams};
+use axiom_core::audio::{OUTPUT_RATE, SAMPLE_RATE};
 use std::sync::{
     atomic::{fence, AtomicU32, Ordering},
     Arc,
@@ -46,7 +49,8 @@ impl Tokens {
         token != 0 && self.ring.contains(&token)
     }
 }
-const RATE: f64 = axiom_core::audio::SAMPLE_RATE as f64;
+/// A stream starts to sound (and sounds again after it ran dry) with this much of it decoded.
+const PREBUFFER_SECONDS: f32 = 0.1;
 
 /// What one voice should play, computed by the simulation each fixed step.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -64,6 +68,9 @@ pub struct VoiceParams {
     pub looping: bool,
     /// Follows the music volume (else the sound-effect volume).
     pub music: bool,
+    /// A 2D sound: a stereo clip keeps its sides (else its mono mix is panned).
+    #[serde(default)]
+    pub flat: bool,
 }
 
 impl VoiceParams {
@@ -104,7 +111,7 @@ impl SharedVoices {
                 v.pitch.to_bits(),
                 v.left.to_bits(),
                 v.right.to_bits(),
-                u32::from(v.looping) | (u32::from(v.music) << 1),
+                u32::from(v.looping) | (u32::from(v.music) << 1) | (u32::from(v.flat) << 2),
             ];
             for (a, x) in w.iter().zip(values) {
                 a.store(x, Ordering::Relaxed);
@@ -134,6 +141,7 @@ impl SharedVoices {
                     right: f32::from_bits(x[6]),
                     looping: x[7] & 1 != 0,
                     music: x[7] & 2 != 0,
+                    flat: x[7] & 4 != 0,
                 };
             }
             fence(Ordering::Acquire);
@@ -146,22 +154,75 @@ impl SharedVoices {
     }
 }
 
-/// Clip PCM by content hash (sorted for binary search).
+/// The sound of one clip.
+#[derive(Clone)]
+pub enum ClipData {
+    /// Decoded whole: interleaved samples of 1 or 2 `channels`.
+    Pcm {
+        samples: Arc<[i16]>,
+        channels: u16,
+        rate: u32,
+    },
+    /// Decoded while it plays.
+    Stream(Arc<StreamSource>),
+}
+
+impl ClipData {
+    /// Mono PCM at the rate of procedural clips.
+    pub fn mono(samples: Vec<i16>) -> Self {
+        Self::Pcm {
+            samples: samples.into(),
+            channels: 1,
+            rate: SAMPLE_RATE,
+        }
+    }
+    /// Bytes held (of a stream: the encoded file).
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Pcm { samples, .. } => samples.len() * 2,
+            Self::Stream(s) => s.bytes(),
+        }
+    }
+    pub fn seconds(&self) -> f64 {
+        match self {
+            Self::Pcm {
+                samples,
+                channels,
+                rate,
+            } => (samples.len() / usize::from(*channels)) as f64 / f64::from(*rate),
+            Self::Stream(s) => s.seconds(),
+        }
+    }
+    /// Whether anything besides this value holds the sound.
+    pub(crate) fn shared(&self) -> bool {
+        match self {
+            Self::Pcm { samples, .. } => Arc::strong_count(samples) > 1,
+            Self::Stream(s) => Arc::strong_count(s) > 1,
+        }
+    }
+}
+
+/// Clips by content hash (sorted for binary search).
 pub struct ClipTable {
-    entries: Vec<(u64, Arc<[i16]>)>,
+    entries: Vec<(u64, ClipData)>,
 }
 
 impl ClipTable {
-    pub fn new(mut entries: Vec<(u64, Arc<[i16]>)>) -> Self {
+    pub fn new(mut entries: Vec<(u64, ClipData)>) -> Self {
         entries.sort_by_key(|e| e.0);
         entries.dedup_by_key(|e| e.0);
         Self { entries }
     }
-    pub fn get(&self, clip: u64) -> Option<&[i16]> {
+    pub fn get(&self, clip: u64) -> Option<&ClipData> {
         self.entries
             .binary_search_by_key(&clip, |e| e.0)
             .ok()
-            .map(|i| &*self.entries[i].1)
+            .map(|i| &self.entries[i].1)
+    }
+    pub fn has_streams(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|e| matches!(e.1, ClipData::Stream(_)))
     }
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -169,9 +230,9 @@ impl ClipTable {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
-    /// PCM bytes referenced (shared with the clip cache).
+    /// Bytes referenced (shared with the clip cache).
     pub fn bytes(&self) -> usize {
-        self.entries.iter().map(|e| e.1.len() * 2).sum()
+        self.entries.iter().map(|e| e.1.bytes()).sum()
     }
 }
 
@@ -181,11 +242,35 @@ struct MixVoice {
     clip: u64,
     pitch: f32,
     looping: bool,
+    /// Position in the clip's own frames; of a stream only the fraction past the ring's tail.
     pos: f64,
     left: f32,
     right: f32,
     live: bool,
     music: bool,
+    flat: bool,
+    /// A stream that waits for decoded frames.
+    waiting: bool,
+}
+
+impl MixVoice {
+    /// Adds one clip frame to `out`.
+    fn add(&self, [l, r]: [f32; 2], (gl, gr): (f32, f32), out: &mut [f32; 2]) {
+        const UNIT: f32 = 1.0 / 32768.0;
+        let (l, r) = if self.flat {
+            (l, r)
+        } else {
+            let mono = (l + r) * 0.5;
+            (mono, mono)
+        };
+        out[0] += l * UNIT * gl;
+        out[1] += r * UNIT * gr;
+    }
+}
+
+/// The cue sample that sounds at output frame `at` of the cue.
+fn cue_frame(at: usize) -> f64 {
+    at as f64 * f64::from(SAMPLE_RATE) / f64::from(OUTPUT_RATE)
 }
 
 /// Counters of the mixer (read by the audio thread's owner).
@@ -206,6 +291,8 @@ pub struct Mixer {
     table: Option<Arc<ClipTable>>,
     params: [VoiceParams; MAX_VOICES],
     voices: [MixVoice; MAX_VOICES],
+    streams: Arc<Streams>,
+    /// Mono PCM at [`SAMPLE_RATE`] and the output frames played of it.
     cues: [(Option<Arc<[i16]>>, usize); CUE_VOICES],
     next_cue: usize,
     shots: [MixVoice; SHOT_VOICES],
@@ -228,7 +315,15 @@ pub struct Mixer {
 
 impl Default for Mixer {
     fn default() -> Self {
+        Self::new(Arc::default())
+    }
+}
+
+impl Mixer {
+    /// A mixer that reads streamed clips from `streams`.
+    pub fn new(streams: Arc<Streams>) -> Self {
         Self {
+            streams,
             table: None,
             params: [VoiceParams::default(); MAX_VOICES],
             voices: [MixVoice::default(); MAX_VOICES],
@@ -251,45 +346,173 @@ impl Default for Mixer {
     }
 }
 
+/// The value `t` (0..1) of the way from `p[1]` to `p[2]` on a cubic through the four frames
+/// (Catmull-Rom; exactly `p[1]` at 0).
+fn between(p: [[f32; 2]; 4], t: f32) -> [f32; 2] {
+    std::array::from_fn(|c| {
+        let [a, b, d, e] = p.map(|f| f[c]);
+        b + 0.5 * t * (d - a + t * (2.0 * a - 5.0 * b + 4.0 * d - e + t * (3.0 * (b - d) + e - a)))
+    })
+}
+
 /// Adds `v` (ramping its gains to `target` across the buffer) into `mix`; ends it at the clip
 /// end unless it loops.
-fn mix_voice(v: &mut MixVoice, pcm: &[i16], mix: &mut [f32], target: (f32, f32)) {
+fn mix_voice(
+    v: &mut MixVoice,
+    (samples, channels, rate): (&[i16], usize, u32),
+    mix: &mut [f32],
+    target: (f32, f32),
+) {
     let frames = mix.len() / 2;
-    let len = pcm.len();
-    let step = f64::from(v.pitch.max(0.0));
+    let len = samples.len() / channels;
+    let step = f64::from(v.pitch.max(0.0)) * f64::from(rate) / f64::from(OUTPUT_RATE);
     let (dl, dr) = (
         (target.0 - v.left) / frames.max(1) as f32,
         (target.1 - v.right) / frames.max(1) as f32,
     );
     let (mut gl, mut gr) = (v.left, v.right);
-    for frame in mix.as_chunks_mut::<2>().0.iter_mut() {
+    let frame_at = |i: usize| {
+        let at = i * channels;
+        [
+            f32::from(samples[at]),
+            f32::from(samples[at + channels - 1]),
+        ]
+    };
+    // Frames before the start and after the end: the other end of a loop, else silence.
+    let around = |i: isize| {
+        if (0..len as isize).contains(&i) {
+            frame_at(i as usize)
+        } else if v.looping {
+            frame_at(i.rem_euclid(len as isize) as usize)
+        } else {
+            [0.0; 2]
+        }
+    };
+    let (mut pos, mut live) = (v.pos, true);
+    for out in mix.as_chunks_mut::<2>().0.iter_mut() {
         gl += dl;
         gr += dr;
-        let i = v.pos as usize;
+        let i = pos as usize;
         if i >= len {
-            v.live = false;
+            live = false;
             break;
         }
-        let frac = (v.pos - i as f64) as f32;
-        let next = if i + 1 < len {
-            pcm[i + 1]
-        } else if v.looping {
-            pcm[0]
+        let frac = (pos - i as f64) as f32;
+        let s = if i >= 1 && i + 2 < len {
+            between(std::array::from_fn(|k| frame_at(i + k - 1)), frac)
         } else {
-            0
+            between(
+                std::array::from_fn(|k| around(i as isize + k as isize - 1)),
+                frac,
+            )
         };
-        let s =
-            (f32::from(pcm[i]) + (f32::from(next) - f32::from(pcm[i])) * frac) * (1.0 / 32768.0);
-        frame[0] += s * gl;
-        frame[1] += s * gr;
-        v.pos += step;
-        if v.pos >= len as f64 && v.looping {
+        v.add(s, (gl, gr), out);
+        pos += step;
+        if pos >= len as f64 && v.looping {
             // Modulo, not one subtraction: a clip shorter than the step (a one-frame WAV at
             // pitch 4) would otherwise stay past the end and fall silent.
-            v.pos %= len as f64;
+            pos %= len as f64;
         }
     }
+    v.pos = pos;
+    v.live &= live;
     (v.left, v.right) = target;
+}
+
+/// [`mix_voice`] for a streamed clip: reads the ring of the voice's token. Silent until the
+/// ring has enough, and again after it ran dry. True when it made a sound.
+fn mix_stream(v: &mut MixVoice, streams: &Streams, mix: &mut [f32], target: (f32, f32)) -> bool {
+    let Some(ring) = streams.hold(v.token) else {
+        // Not opened yet, or all rings are taken.
+        v.waiting = true;
+        (v.left, v.right) = (0.0, 0.0);
+        return false;
+    };
+    if v.waiting {
+        if !ring.ended && (ring.available as f32) < ring.rate as f32 * PREBUFFER_SECONDS {
+            return false;
+        }
+        v.waiting = false;
+    }
+    let frames = mix.len() / 2;
+    let step = f64::from(v.pitch.max(0.0)) * f64::from(ring.rate) / f64::from(OUTPUT_RATE);
+    let (dl, dr) = (
+        (target.0 - v.left) / frames.max(1) as f32,
+        (target.1 - v.right) / frames.max(1) as f32,
+    );
+    let (mut gl, mut gr) = (v.left, v.right);
+    let mut pos = v.pos;
+    for out in mix.as_chunks_mut::<2>().0.iter_mut() {
+        gl += dl;
+        gr += dr;
+        // The ring begins one frame before the position.
+        let i = pos as u32;
+        if i + 4 > ring.available {
+            if ring.ended {
+                v.live = false;
+            } else {
+                streams
+                    .underruns
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                v.waiting = true;
+            }
+            break;
+        }
+        let s = between(
+            std::array::from_fn(|k| ring.frame(i + k as u32)),
+            (pos - f64::from(i)) as f32,
+        );
+        v.add(s, (gl, gr), out);
+        pos += step;
+    }
+    // A step may pass more than is there when the ring runs dry.
+    let used = (pos as u32).min(ring.available);
+    ring.consume(used);
+    v.pos = pos - f64::from(used);
+    (v.left, v.right) = if v.waiting { (0.0, 0.0) } else { target };
+    true
+}
+
+/// Mixes a voice whose clip is `data`; true when it made a sound.
+fn mix_clip(
+    v: &mut MixVoice,
+    data: &ClipData,
+    streams: &Streams,
+    mix: &mut [f32],
+    target: (f32, f32),
+) -> bool {
+    match data {
+        ClipData::Pcm {
+            samples,
+            channels,
+            rate,
+        } => {
+            mix_voice(v, (samples, usize::from(*channels), *rate), mix, target);
+            true
+        }
+        ClipData::Stream(_) => mix_stream(v, streams, mix, target),
+    }
+}
+
+/// Where playback begins in `data`: `(position, inside the clip)` (see [`MixVoice::pos`]).
+fn start_at(data: Option<&ClipData>, offset: f32, looping: bool) -> (f64, bool) {
+    match data {
+        Some(ClipData::Pcm {
+            samples,
+            channels,
+            rate,
+        }) => {
+            let len = (samples.len() / usize::from(*channels)) as f64;
+            let mut pos = f64::from(offset.max(0.0)) * f64::from(*rate);
+            if looping {
+                pos %= len;
+            }
+            (pos, pos < len)
+        }
+        // The worker seeks; the ring begins at the offset.
+        Some(ClipData::Stream(_)) => (0.0, true),
+        None => (0.0, false),
+    }
 }
 
 impl Mixer {
@@ -318,7 +541,7 @@ impl Mixer {
                 self.cues[k]
                     .0
                     .as_ref()
-                    .is_none_or(|p| self.cues[k].1 >= p.len())
+                    .is_none_or(|p| cue_frame(self.cues[k].1) >= p.len() as f64)
             })
             .unwrap_or(self.next_cue);
         self.next_cue = (slot + 1) % CUE_VOICES;
@@ -346,27 +569,31 @@ impl Mixer {
         self.next_shot = (slot + 1) % SHOT_VOICES;
         self.shot_tokens.push(p.token);
         self.stats.shots_started += 1;
+        let data = self.table.as_deref().and_then(|t| t.get(p.clip));
+        let (pos, live) = start_at(data, p.offset, false);
         self.shots[slot] = MixVoice {
             token: p.token,
             clip: p.clip,
             pitch: p.pitch,
             looping: false,
-            pos: f64::from(p.offset.max(0.0)) * RATE,
+            pos,
             left: p.left,
             right: p.right,
-            live: true,
+            live,
             music: p.music,
+            flat: p.flat,
+            waiting: false,
         };
     }
     /// A finished cue buffer to drop off the audio thread (call until `None`).
     pub fn take_finished_cue(&mut self) -> Option<Arc<[i16]>> {
         self.cues
             .iter_mut()
-            .find(|(p, at)| p.as_ref().is_some_and(|p| *at >= p.len()))
+            .find(|(p, at)| p.as_ref().is_some_and(|p| cue_frame(*at) >= p.len() as f64))
             .and_then(|(p, _)| p.take())
     }
 
-    /// Mixes `out.len() / 2` stereo frames (interleaved L R, 16-bit) at the clip rate. Gains
+    /// Mixes `out.len() / 2` stereo frames (interleaved L R, 16-bit) at [`OUTPUT_RATE`]. Gains
     /// ramp linearly across the buffer from the previous to the new parameters; a voice whose
     /// token changes first fades its old sound out for one buffer, then starts at its offset.
     pub fn render(&mut self, out: &mut [i16]) {
@@ -388,11 +615,8 @@ impl Mixer {
             }
             if wants && (v.token != p.token || v.clip != p.clip) {
                 if !(v.live && v.left.max(v.right) > 1e-3) {
-                    let len = table.and_then(|t| t.get(p.clip)).map_or(1, <[i16]>::len) as f64;
-                    let mut pos = f64::from(p.offset.max(0.0)) * RATE;
-                    if p.looping {
-                        pos %= len;
-                    }
+                    let data = table.and_then(|t| t.get(p.clip));
+                    let (pos, inside) = start_at(data, p.offset, p.looping);
                     // A one-shot `play_shot` already started whole is not started twice.
                     let shot = !p.looping && self.shot_tokens.contains(p.token);
                     if !shot {
@@ -406,8 +630,10 @@ impl Mixer {
                         pos,
                         left: 0.0,
                         right: 0.0,
-                        live: pos < len && !shot,
+                        live: inside && !shot,
                         music: p.music,
+                        flat: p.flat,
+                        waiting: matches!(data, Some(ClipData::Stream(_))),
                     };
                     target = (p.left, p.right);
                 }
@@ -415,18 +641,18 @@ impl Mixer {
                 v.pitch = p.pitch;
                 v.looping = p.looping;
                 v.music = p.music;
+                v.flat = p.flat;
                 target = (p.left, p.right);
             }
             if !v.live {
                 continue;
             }
-            let Some(pcm) = table.and_then(|t| t.get(v.clip)) else {
+            let Some(data) = table.and_then(|t| t.get(v.clip)) else {
                 v.live = false;
                 continue;
             };
             let into = if v.music { &mut *music } else { &mut *mix };
-            mix_voice(v, pcm, into, target);
-            voiced += 1;
+            voiced += u32::from(mix_clip(v, data, &self.streams, into, target));
             if !wants {
                 // Faded out across this buffer.
                 v.live = false;
@@ -435,20 +661,26 @@ impl Mixer {
         }
         for v in self.shots.iter_mut().filter(|v| v.live) {
             match table.and_then(|t| t.get(v.clip)) {
-                Some(pcm) => {
+                Some(data) => {
                     let into = if v.music { &mut *music } else { &mut *mix };
-                    mix_voice(v, pcm, into, (v.left, v.right))
+                    let gains = (v.left, v.right);
+                    mix_clip(v, data, &self.streams, into, gains);
                 }
                 None => v.live = false,
             }
         }
         for (pcm, at) in &mut self.cues {
             let Some(pcm) = pcm else { continue };
+            let sample = |i: usize| pcm.get(i).map_or(0.0, |&s| f32::from(s));
             for frame in mix.as_chunks_mut::<2>().0.iter_mut() {
-                if *at >= pcm.len() {
+                let pos = cue_frame(*at);
+                let i = pos as usize;
+                if i >= pcm.len() {
                     break;
                 }
-                let s = f32::from(pcm[*at]) * (1.0 / 32768.0);
+                // Cues are short tones of at most 4 kHz: a straight line is enough.
+                let s = sample(i) + (sample(i + 1) - sample(i)) * (pos - i as f64) as f32;
+                let s = s * (1.0 / 32768.0);
                 frame[0] += s;
                 frame[1] += s;
                 *at += 1;
@@ -483,7 +715,13 @@ mod tests {
     use super::*;
 
     fn table(samples: Vec<i16>) -> Arc<ClipTable> {
-        Arc::new(ClipTable::new(vec![(7, samples.into())]))
+        // At the output rate, so that one clip frame is one output frame.
+        let data = ClipData::Pcm {
+            samples: samples.into(),
+            channels: 1,
+            rate: OUTPUT_RATE,
+        };
+        Arc::new(ClipTable::new(vec![(7, data)]))
     }
     fn voice(left: f32, right: f32, token: u32) -> VoiceParams {
         VoiceParams {
@@ -495,6 +733,7 @@ mod tests {
             right,
             looping: true,
             music: false,
+            flat: false,
         }
     }
 
@@ -542,6 +781,81 @@ mod tests {
         let mut out = [VoiceParams::default(); MAX_VOICES];
         assert!(shared.read(&mut out));
         assert!(out[1].music && !out[1].looping);
+    }
+
+    /// A tone of `hz` in `channels` at `rate`, played flat: output frames with upward zero
+    /// crossings per second, left and right.
+    #[test]
+    fn clips_of_any_rate_keep_their_pitch_and_a_flat_stereo_clip_its_sides() {
+        let play = |rate: u32, pitch: f32, flat: bool| -> ([f32; 2], [i16; 2]) {
+            let tone = |hz: f32, i: usize| {
+                ((std::f32::consts::TAU * hz * i as f32 / rate as f32).sin() * 16_000.0) as i16
+            };
+            let samples: Vec<i16> = (0..rate as usize * 2)
+                .flat_map(|i| [tone(400.0, i), tone(1_000.0, i)])
+                .collect();
+            let mut m = Mixer::default();
+            m.set_clips(Arc::new(ClipTable::new(vec![(
+                7,
+                ClipData::Pcm {
+                    samples: samples.into(),
+                    channels: 2,
+                    rate,
+                },
+            )])));
+            let mut p = [VoiceParams::default(); MAX_VOICES];
+            p[0] = VoiceParams {
+                pitch,
+                flat,
+                ..voice(1.0, 1.0, 1)
+            };
+            m.set_params(&p);
+            let (mut all, mut out) = (vec![], vec![0i16; 1_000]);
+            for _ in 0..49 {
+                m.render(&mut out);
+                all.extend_from_slice(&out);
+            }
+            // The first buffer fades in.
+            let side = |k: usize| -> Vec<i16> {
+                all[1_000..].iter().skip(k).step_by(2).copied().collect()
+            };
+            let hz = |s: &[i16]| {
+                let ups = s.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
+                ups as f32 * OUTPUT_RATE as f32 / s.len() as f32
+            };
+            let peak = |s: &[i16]| s.iter().copied().max().unwrap();
+            let (l, r) = (side(0), side(1));
+            ([hz(&l), hz(&r)], [peak(&l), peak(&r)])
+        };
+        for rate in [22_050, 44_100, 48_000] {
+            for pitch in [1.0, 1.5] {
+                let ([l, r], peaks) = play(rate, pitch, true);
+                assert!((l - 400.0 * pitch).abs() < 6.0, "{rate} {pitch}: {l}");
+                assert!((r - 1_000.0 * pitch).abs() < 6.0, "{rate} {pitch}: {r}");
+                assert!(peaks.iter().all(|p| p.abs_diff(16_000) < 250), "{peaks:?}");
+            }
+        }
+        // Panned: the mono mix of both sides on each ear.
+        let ([l, r], peaks) = play(48_000, 1.0, false);
+        assert!(
+            l == r && peaks[0] == peaks[1] && peaks[0] < 16_001,
+            "{l} {r}"
+        );
+        assert!(peaks[0] > 14_000, "both tones together: {peaks:?}");
+    }
+
+    #[test]
+    fn the_flat_flag_survives_the_voice_block() {
+        let shared = SharedVoices::default();
+        let mut block = [VoiceParams::default(); MAX_VOICES];
+        block[1] = VoiceParams {
+            flat: true,
+            ..voice(0.3, 0.3, 4)
+        };
+        shared.publish(&block);
+        let mut out = [VoiceParams::default(); MAX_VOICES];
+        assert!(shared.read(&mut out));
+        assert!(out == block && !out[0].flat);
     }
 
     #[test]
@@ -626,7 +940,8 @@ mod tests {
         assert!(m.play_cue(vec![1_000i16; 10].into()).is_none());
         m.render(&mut out);
         assert_eq!(&out[..4], &[1_000, 1_000, 1_000, 1_000]);
-        assert_eq!(out[20], 0);
+        // 10 samples at 22,050 Hz are 21.8 frames at 48 kHz.
+        assert!(out[2 * 18] == 1_000 && out[2 * 22] == 0, "{out:?}");
         assert!(m.take_finished_cue().is_some());
         assert!(m.take_finished_cue().is_none());
     }

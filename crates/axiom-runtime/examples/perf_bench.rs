@@ -646,7 +646,7 @@ fn main() -> Result<()> {
         let tests: u64 = follow.iter().filter_map(|f| f["tests"].as_u64()).sum();
         json!({"cameras":follow.len(),"blocked":hits,"tests_last_step":tests,"blockers":c["blockers"],"grid":c["grid"],"over_budget":c["over_budget"]})
     });
-    // Audio: the audio thread's work per device buffer (512 frames = 23.2 ms of sound) with
+    // Audio: the audio thread's work per device buffer (512 frames = 10.7 ms of sound) with
     // this world's voices, and the voice counters after the measured steps.
     let audio = runtime
         .system::<axiom_runtime::spatial_audio::AudioSpatialSystem>()

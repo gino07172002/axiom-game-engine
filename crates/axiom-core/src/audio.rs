@@ -2,8 +2,9 @@
 //! procedural clips), positional sources (`audio.source`) and the listener (`audio.listener`).
 //!
 //! Clips are synthesis definitions or WAV / Ogg Vorbis files: the runtime renders or decodes
-//! each one once to 22,050 Hz mono 16-bit PCM (cached by content hash) when a runtime is built,
-//! so playing a clip never decodes anything. Spatialisation is a pure function of the listener
+//! each one once to 16-bit PCM (cached by content hash) when a runtime is built, so playing a
+//! clip decodes nothing, except a file marked [`FileQuality::Stream`] (long music), which a
+//! worker thread decodes while it plays. Spatialisation is a pure function of the listener
 //! and source poses ([`attenuation`], [`pan`], [`pan_gains`]); the runtime system
 //! `audio.spatial` applies it every fixed step and reports the results in `observe`, so
 //! headless runs can verify what a listener would hear without an audio device.
@@ -12,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-/// PCM rate of synthesised clips and of the mixer output.
+/// PCM rate of synthesised clips, cues and `compact` file clips (all mono).
 pub const SAMPLE_RATE: u32 = 22_050;
+/// Rate of the mixer output, and the highest rate a `full` file clip is kept at.
+pub const OUTPUT_RATE: u32 = 48_000;
 /// Tone cues per library (existing `audio.events` budget).
 pub const MAX_CUES: usize = 64;
 /// Procedural clips per library.
@@ -28,8 +31,14 @@ pub const MAX_AUDIO_SOURCES: usize = 1024;
 pub const CLIP_PRESETS: [&str; 5] = ["tone", "engine", "fountain", "creak", "footstep"];
 /// Encoded size of one file clip (WAV / Ogg Vorbis).
 pub const MAX_FILE_BYTES: u64 = 16 << 20;
-/// Decoded duration of one file clip (decoded whole, never streamed).
+/// Decoded duration of one file clip that is decoded whole (`compact`, `full`).
 pub const MAX_FILE_SECONDS: f32 = 120.0;
+/// Duration of one `stream` file clip.
+pub const MAX_STREAM_SECONDS: f32 = 1800.0;
+/// Shortest `stream` file clip: a shorter one-shot could end before its first samples arrive.
+pub const MIN_STREAM_SECONDS: f32 = 2.0;
+/// `stream` clips that sound at once; further ones wait, silent, for a free stream.
+pub const MAX_STREAMS: usize = 4;
 /// File extensions a file clip may name.
 pub const FILE_EXTENSIONS: [&str; 2] = ["wav", "ogg"];
 
@@ -121,6 +130,37 @@ pub struct ClipFile {
     /// Linear gain applied when decoding (0..1, default 1: the file as recorded).
     #[serde(default = "one")]
     pub gain: f32,
+    #[serde(default, skip_serializing_if = "FileQuality::is_compact")]
+    pub quality: FileQuality,
+}
+
+/// How a file clip is kept.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileQuality {
+    /// Mono at [`SAMPLE_RATE`]: the smallest, for sound effects.
+    #[default]
+    Compact,
+    /// The file's channels and rate (at most [`OUTPUT_RATE`]), decoded whole.
+    Full,
+    /// The file's channels and rate, decoded while it plays: only the encoded file stays in
+    /// memory. For music.
+    Stream,
+}
+
+impl FileQuality {
+    pub const NAMES: [&str; 3] = ["compact", "full", "stream"];
+    pub fn parse(name: &str) -> Result<Self> {
+        Ok(match name {
+            "compact" => Self::Compact,
+            "full" => Self::Full,
+            "stream" => Self::Stream,
+            _ => anyhow::bail!("quality is one of {}", Self::NAMES.join(", ")),
+        })
+    }
+    fn is_compact(&self) -> bool {
+        *self == Self::Compact
+    }
 }
 
 impl ClipFile {
@@ -617,9 +657,9 @@ pub fn library_schema() -> Value {
     json!({
         "cues": format!("stable ID -> {{frequency:40..4000 Hz,duration_ms:10..150,gain:0..0.5}} (<= {MAX_CUES}); played by audio.events for gameplay events"),
         "clips": format!("stable ID -> procedural clip (<= {MAX_LIBRARY_CLIPS}): {{wave:sine|square|saw|triangle|noise, frequency:20..8000 Hz (220), frequency_end:optional sweep target, seconds:0.01..{MAX_CLIP_SECONDS} (1), gain:peak 0..1 (0.5), harmonics:0..8, lowpass_hz:optional 20..11025, tremolo_hz:0..40, tremolo_depth:0..1, jitter:0..1 pitch wobble, attack/release:seconds (0.005), seed:u64}}; presets: {}", CLIP_PRESETS.join(", ")),
-        "files": format!("a clip may instead be {{file:{{path, gain:0..1 (1)}}}} with no synthesis field: a .wav (PCM 8/16/24/32-bit or 32-bit float) or .ogg (Vorbis) file, mono or stereo, 8..192 kHz, <= {MAX_FILE_BYTES} bytes and <= {MAX_FILE_SECONDS} s; path relative to the content pack (confined to it); decoded once (downmixed to mono, resampled to {SAMPLE_RATE} Hz) when the runtime is built; add with `audio clip ID file=PATH [gain=G]`"),
-        "output": format!("mono {SAMPLE_RATE} Hz 16-bit PCM rendered once per definition (cached by content hash, never per play); mixer output stereo {SAMPLE_RATE} Hz through the native Windows host"),
-        "budget": format!("{MAX_LIBRARY_SAMPLES} PCM samples across a library's clips; the runtime clip cache holds at most 32 MiB"),
+        "files": format!("a clip may instead be {{file:{{path, gain:0..1 (1), quality:compact (default)|full|stream}}}} with no synthesis field: a .wav (PCM 8/16/24/32-bit or 32-bit float) or .ogg (Vorbis) file, mono or stereo, 8..192 kHz, <= {MAX_FILE_BYTES} bytes; path relative to the content pack (confined to it); compact = decoded once to mono {SAMPLE_RATE} Hz, full = decoded once, own channels and rate (at most {OUTPUT_RATE} Hz), both <= {MAX_FILE_SECONDS} s; stream = own channels and rate (at most {OUTPUT_RATE} Hz), decoded while it plays, for music of {MIN_STREAM_SECONDS}..{MAX_STREAM_SECONDS} s, {MAX_STREAMS} at once; a stereo file plays in stereo from a source with spatial:false, else as its mono mix; add with `audio clip ID file=PATH [gain=G] [quality=Q]`"),
+        "output": format!("procedural clips: mono {SAMPLE_RATE} Hz 16-bit PCM rendered once per definition (cached by content hash, never per play); mixer output stereo {OUTPUT_RATE} Hz through the native Windows host"),
+        "budget": format!("{MAX_LIBRARY_SAMPLES} PCM samples across a library's clips (a stereo frame is 2; a stream counts its encoded bytes / 2); the runtime clip cache holds at most 32 MiB"),
         "events": "cues: simulation tick + monotonic sequence"
     })
 }

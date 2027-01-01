@@ -2286,7 +2286,7 @@ mod tests {
             ["sounds/unused.wav"],
             "{report}"
         );
-        for file in ["sounds/hum.wav", "sounds/chime.ogg"] {
+        for file in ["sounds/hum.wav", "sounds/chime.ogg", "sounds/song.ogg"] {
             assert!(out.join("content").join(file).is_file(), "{file}");
         }
         std::fs::remove_dir_all(&base).unwrap();

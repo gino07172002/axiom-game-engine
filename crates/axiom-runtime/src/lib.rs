@@ -9,6 +9,7 @@ mod asset_reload;
 mod audio;
 pub mod audio_file;
 pub mod audio_mix;
+pub mod audio_stream;
 mod blended;
 pub mod bound_ui;
 pub mod branding;

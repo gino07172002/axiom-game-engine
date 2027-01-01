@@ -121,6 +121,8 @@ axiom-runtime = { git = "https://github.com/gino07172002/axiom-game-engine.git",
 - 修正:資料庫裡存的世界這一版讀不懂(元件換了格式、少了外掛)時,發行版玩家程式與 `play`/`editor --pack` 不再打不開,直接改用內容包的世界(修訂版的 `reason` 是 `replace`)並在 stderr 說明原因。舊的修訂版、提案、玩家設定與存檔都不動;讀不懂的修訂版不能用 `undo` 回去。沒有 `--pack` 時照舊拒絕。**新增** `Store::open_replacing`。
 - `render.set_environment` 的 `duration` 現在也對 `gradient` 與 `procedural` 天空之間、兩個 `procedural` 之間、不同模式的環境光、曝光與泛光有效(以前立刻跳過去)。限制見 `docs/lighting.zh-TW.md`。修正:漸變途中再下一個 `render.set_environment`,沒寫到的欄位不再停在半路的值。**破壞性**(只影響用欄位建立或自己組渲染的程式):`RenderFrame` 多了 `environment_fade`,`PackedLighting` 多了 `sky_from`,WGSL 的 `Globals` 最後多了 `sky_from`。
 - **新增** 元件 `render.planar_reflection`:平面鏡、亮面地板與水面的真實倒影(`size`、`tint`、`intensity`、`fresnel`、`ripple`、`resolution`、`max_distance`)。每幀最多畫一面,預設半解析度;用法、成本與限制見 `docs/lighting.zh-TW.md`。**破壞性**(只影響用欄位建立這些結構的程式):`RenderFrame` 多了 `mirrors`,`CompiledEntity` 多了 `planar_reflection`。
+- **新增**(內容):檔案音效片段的 `file.quality`:`compact`(預設,跟以前一樣)、`full`(檔案自己的取樣率與立體聲)、`stream`(同上,邊播邊解碼,最長 30 分鐘,背景音樂用)。混音輸出從 22,050 Hz 改成 48,000 Hz。說明見 `docs/audio.zh-TW.md`。
+- **破壞性**(Rust):`audio_mix::ClipTable` 的內容是 `ClipData`(原本是 `Arc<[i16]>`);`VoiceParams` 多了 `flat`;`audio_file::decode` 多一個 `full` 參數;`ops::add_audio_file_clip` 多一個 `quality` 參數;`spatial_audio::FileInfo` 多了 `quality`。
 
 ## 未發行(引擎／玩法解耦 M6)
 

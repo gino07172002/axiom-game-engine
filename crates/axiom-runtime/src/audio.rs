@@ -2,10 +2,11 @@
 //! cues and the `audio.spatial` voices (`audio_mix::Mixer`) into a WinMM wave-out stream. Device
 //! I/O only runs in the native host; headless runs never open a device.
 use crate::audio_mix::{ClipTable, Mixer, SharedVoices, VoiceParams, MAX_VOICES};
+use crate::audio_stream::{Streamer, Streams};
 use crate::world::{ActionMap, RuntimeRegistry, RuntimeState, RuntimeSystem};
 use anyhow::{ensure, Result};
 use axiom_core::{
-    audio::{AudioLibrary, Tone, SAMPLE_RATE},
+    audio::{AudioLibrary, Tone, OUTPUT_RATE, SAMPLE_RATE},
     SystemDescriptor,
 };
 use serde::{Deserialize, Serialize};
@@ -171,9 +172,9 @@ enum Message {
     Shot(VoiceParams),
 }
 
-/// Device buffers in flight and their size: 4 x 512 frames = 93 ms at 22,050 Hz.
+/// Device buffers in flight and their size: 4 x 1024 frames = 85 ms at 48 kHz.
 const BUFFERS: usize = 4;
-const BUFFER_FRAMES: usize = 512;
+const BUFFER_FRAMES: usize = 1024;
 
 const DEVICE_STARTING: u32 = 0;
 const DEVICE_OPEN: u32 = 1;
@@ -184,6 +185,7 @@ const DEVICE_DISABLED: u32 = 3;
 #[derive(Default)]
 struct Shared {
     voices: SharedVoices,
+    streams: Arc<Streams>,
     stop: AtomicBool,
     device: AtomicU32,
     /// Device error code when unavailable.
@@ -208,6 +210,8 @@ pub(crate) struct Output {
     sender: Option<mpsc::SyncSender<Message>>,
     garbage: Option<mpsc::Receiver<Message>>,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// Decodes streamed clips; started with the first clip table that has one.
+    streamer: Option<std::thread::JoinHandle<()>>,
     shared: Arc<Shared>,
     session: String,
     /// Cue stream (`Events::stream`) and the last cue sequence taken from it.
@@ -247,6 +251,7 @@ impl Output {
             sender: Some(sender),
             garbage: Some(garbage),
             worker,
+            streamer: None,
             shared,
             session: String::new(),
             stream: 0,
@@ -331,6 +336,7 @@ impl Output {
             if !self.table.as_ref().is_some_and(|t| Arc::ptr_eq(t, &table))
                 && self.send(Message::Clips(table.clone()))
             {
+                self.stream_from(&table);
                 self.table = Some(table);
             }
         }
@@ -339,6 +345,25 @@ impl Output {
             _ => &self.silent,
         };
         self.shared.voices.publish(voices);
+    }
+    /// Hands `table` to the stream worker, which is started when it is first needed.
+    fn stream_from(&mut self, table: &Arc<ClipTable>) {
+        if self.streamer.is_none() && !table.has_streams() {
+            return;
+        }
+        *self
+            .shared
+            .streams
+            .table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(table.clone());
+        if self.streamer.is_none() {
+            let shared = self.shared.clone();
+            self.streamer = std::thread::Builder::new()
+                .name("axiom-audio-stream".into())
+                .spawn(move || stream_loop(&shared))
+                .ok();
+        }
     }
     /// Player volumes 0..1 (`audio.master`, `audio.music`, `audio.sfx`); the audio thread
     /// ramps to them.
@@ -372,7 +397,7 @@ impl Output {
             _ => format!("unavailable (error {})", s.error.load(Ordering::Relaxed)),
         };
         json!({"backend":if cfg!(windows){"winmm_waveout"}else{"unavailable"},
-            "device":device,"master":self.master(),"music":self.buses().0,"sfx":self.buses().1,"rate":SAMPLE_RATE,"buffer_frames":BUFFER_FRAMES,"buffers":BUFFERS,
+            "device":device,"master":self.master(),"music":self.buses().0,"sfx":self.buses().1,"rate":OUTPUT_RATE,"streams":s.streams.observation(),"buffer_frames":BUFFER_FRAMES,"buffers":BUFFERS,
             "rendered":s.buffers.load(Ordering::Relaxed),"underruns":s.underruns.load(Ordering::Relaxed),
             "mix_us_max":s.mix_us_max.load(Ordering::Relaxed),"voices_mixed":s.voices_mixed.load(Ordering::Relaxed),
             "clipped_samples":s.clipped.load(Ordering::Relaxed),"played":s.cues.load(Ordering::Relaxed),"shots_played":s.shots.load(Ordering::Relaxed),
@@ -383,15 +408,39 @@ impl Drop for Output {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         self.sender.take();
-        if let Some(worker) = self.worker.take() {
-            // The loop wakes at least every 50 ms; a stuck driver must not hang shutdown.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // Both loops wake at least every 50 ms; a stuck driver must not hang shutdown.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        for worker in [self.worker.take(), self.streamer.take()]
+            .into_iter()
+            .flatten()
+        {
             while !worker.is_finished() && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             if worker.is_finished() {
                 let _ = worker.join();
             }
+        }
+    }
+}
+
+/// The stream worker: decodes ahead of the playing streams until `stop`, asleep while their
+/// rings are full enough.
+fn stream_loop(shared: &Shared) {
+    let mut streamer = Streamer::new(shared.streams.clone());
+    let mut voices = [VoiceParams::default(); MAX_VOICES];
+    while !shared.stop.load(Ordering::Relaxed) {
+        shared.voices.read(&mut voices);
+        let table = shared
+            .streams
+            .table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let more = table.is_some_and(|t| streamer.pump(&t, &voices, std::time::Instant::now()));
+        if !more {
+            let rest = if streamer.idle() { 50 } else { 10 };
+            std::thread::sleep(std::time::Duration::from_millis(rest));
         }
     }
 }
@@ -536,8 +585,8 @@ fn device_loop(shared: &Shared, inbox: &mpsc::Receiver<Message>, bin: &mpsc::Syn
         let format = WAVEFORMATEX {
             wFormatTag: 1,
             nChannels: 2,
-            nSamplesPerSec: SAMPLE_RATE,
-            nAvgBytesPerSec: SAMPLE_RATE * 4,
+            nSamplesPerSec: OUTPUT_RATE,
+            nAvgBytesPerSec: OUTPUT_RATE * 4,
             nBlockAlign: 4,
             wBitsPerSample: 16,
             cbSize: 0,
@@ -557,7 +606,7 @@ fn device_loop(shared: &Shared, inbox: &mpsc::Receiver<Message>, bin: &mpsc::Syn
             return;
         }
         shared.device.store(DEVICE_OPEN, Ordering::Relaxed);
-        let mut mixer = Mixer::default();
+        let mut mixer = Mixer::new(shared.streams.clone());
         let mut buffers: Vec<Box<[i16; BUFFER_FRAMES * 2]>> = (0..BUFFERS)
             .map(|_| Box::new([0; BUFFER_FRAMES * 2]))
             .collect();
@@ -643,6 +692,44 @@ mod tests {
         assert_eq!(o["rendered"], 0);
         assert_eq!(o["dropped"], 1, "the cue had nowhere to go");
         drop(out);
+    }
+
+    #[test]
+    fn the_stream_worker_plays_published_voices_and_ends_with_the_output() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../content/audio-lab/sounds/song.ogg"
+        ))
+        .unwrap();
+        let source = crate::audio_file::StreamSource::new(bytes, 1.0).unwrap();
+        let data = crate::audio_mix::ClipData::Stream(Arc::new(source));
+        let mut out = Output::with_device(false);
+        out.stream_from(&Arc::new(ClipTable::new(vec![])));
+        assert!(out.streamer.is_none(), "no stream, no worker");
+        out.stream_from(&Arc::new(ClipTable::new(vec![(1, data)])));
+        let mut block = [VoiceParams::default(); MAX_VOICES];
+        block[0] = VoiceParams {
+            clip: 1,
+            token: 5,
+            pitch: 1.0,
+            ..VoiceParams::default()
+        };
+        out.shared.voices.publish(&block);
+        let ready = || {
+            out.shared
+                .streams
+                .hold(5)
+                .is_some_and(|r| r.available > 10_000)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "nothing was decoded");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(out.observation()["streams"]["playing"], 1);
+        let shared = Arc::downgrade(&out.shared);
+        drop(out);
+        assert!(shared.upgrade().is_none(), "the worker has ended");
     }
 
     #[test]

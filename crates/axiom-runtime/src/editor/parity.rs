@@ -501,6 +501,23 @@ fn audio_sources_listeners_and_clips_match_acl() {
         },
         r#"audio clip music file="sounds/theme song.ogg""#,
     );
+    assert_parity(
+        sourced.clone(),
+        |e| {
+            e.select(Some("car".into()));
+            let mut dialog =
+                super::options::OptionsDialog::for_command(e, "audio.new_clip").unwrap();
+            dialog.set("Clip ID", "music");
+            dialog.set("File (.wav / .ogg, instead of the preset)", "bgm.ogg");
+            dialog.set("File quality (stream = music)", "stream");
+            assert_eq!(
+                dialog.acl(e),
+                "audio clip music file=bgm.ogg quality=stream"
+            );
+            vec![dialog.run(e).unwrap().into_iter().collect()]
+        },
+        "audio clip music file=bgm.ogg quality=stream",
+    );
     let engined = headless(&sourced, "audio clip engine engine");
     assert_parity(
         engined.clone(),

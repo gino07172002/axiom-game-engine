@@ -343,3 +343,108 @@ fn file_clips_take_no_synthesis_fields_and_schema_reports_files() {
         "{schema}"
     );
 }
+
+#[test]
+fn full_and_streamed_clips_report_what_they_hold() {
+    let _serial = serial();
+    let root = pack(
+        "quality",
+        json!({"small":{"file":{"path":"sounds/a.wav"}},
+               "full":{"file":{"path":"sounds/a.wav","quality":"full"}},
+               "stream":{"file":{"path":"sounds/a.wav","quality":"stream"}}}),
+    );
+    let wav = encode_wav(&sine(110.0, 48_000, 3.0, 2), 2, 48_000, 16, false);
+    std::fs::write(root.join("sounds/a.wav"), &wav).unwrap();
+    let mut world = load(&root).unwrap();
+    for e in &mut world.entities {
+        if e.id == "src/stream" {
+            e.components.get_mut("audio.source").unwrap()["spatial"] = json!(false);
+        }
+    }
+    let mut r = WorldRuntime::new(world, 1, installed_registry()).unwrap();
+    for _ in 0..30 {
+        r.step(&ActionMap::default());
+    }
+    let audio = r.observation().metrics["audio"].clone();
+    assert_eq!(
+        (&audio["voiced"], &audio["streams"]),
+        (&json!(3), &json!(1))
+    );
+    // Mono at 22,050 Hz; stereo at 48 kHz; the encoded file.
+    let held = 3 * 22_050 * 2 + 3 * 48_000 * 4 + wav.len();
+    let bytes = audio["clips"]["bytes"].as_u64().unwrap() as usize;
+    assert!(bytes.abs_diff(held) <= 4, "{bytes} {held}");
+    for f in audio["clips"]["files"].as_array().unwrap() {
+        let want = if f["clip"] == "small" {
+            "compact"
+        } else {
+            f["clip"].as_str().unwrap()
+        };
+        assert_eq!(
+            (&f["quality"], &f["seconds"]),
+            (&json!(want), &json!(3.0)),
+            "{f}"
+        );
+    }
+    // The same content in another quality is another sound.
+    let sys = r
+        .system::<axiom_runtime::spatial_audio::AudioSpatialSystem>()
+        .unwrap();
+    assert_eq!(sys.clip_table().len(), 3);
+    // Only the 2D source keeps the sides of its clip.
+    for v in sys.voices().iter().filter(|v| v.active()) {
+        let stream = matches!(
+            sys.clip_table().get(v.clip),
+            Some(axiom_runtime::audio_mix::ClipData::Stream(_))
+        );
+        assert_eq!(v.flat, stream);
+    }
+    // A file that cannot be streamed fails the import and names its clip.
+    std::fs::write(
+        root.join("sounds/a.wav"),
+        encode_wav(&sine(110.0, 48_000, 1.0, 1), 1, 48_000, 16, false),
+    )
+    .unwrap();
+    let error = message(&load(&root).unwrap_err());
+    assert!(
+        error.contains("clips/stream/file") && error.contains("1.0 s long"),
+        "{error}"
+    );
+}
+
+/// The play position of a long track stays with the clock: in 32 bits the steps of 1/120 s
+/// would be off by seconds.
+#[test]
+fn a_long_stream_keeps_time_and_restores_its_position() {
+    let _serial = serial();
+    let root = pack(
+        "long",
+        json!({"bgm":{"file":{"path":"sounds/bgm.wav","quality":"stream"}}}),
+    );
+    std::fs::write(
+        root.join("sounds/bgm.wav"),
+        encode_wav(&vec![0.1; 8_000 * 900], 1, 8_000, 8, false),
+    )
+    .unwrap();
+    let mut world = load(&root).unwrap();
+    world.capabilities.insert("save".into(), 1);
+    let mut r = WorldRuntime::new(world.clone(), 1, installed_registry()).unwrap();
+    let inspect = |r: &mut WorldRuntime| {
+        r.command(&axiom_core::gameplay::RuntimeCommand::Call {
+            capability: "audio".into(),
+            action: "inspect".into(),
+            args: json!({"id":"src/bgm"}),
+        })
+        .unwrap()["result"]
+            .clone()
+    };
+    for _ in 0..800 * 120 {
+        r.step(&ActionMap::default());
+    }
+    let time = inspect(&mut r)["time"].as_f64().unwrap();
+    assert!((time - 800.0).abs() < 0.02, "{time}");
+    let saved = r.checkpoint().unwrap();
+    let mut again = WorldRuntime::new(world, 1, installed_registry()).unwrap();
+    again.restore_checkpoint(&saved).unwrap();
+    assert_eq!(inspect(&mut again)["time"], time);
+}

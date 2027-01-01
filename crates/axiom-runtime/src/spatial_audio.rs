@@ -10,12 +10,13 @@
 //! fixed `[VoiceParams; MAX_VOICES]` block the host publishes to the audio thread; a steady step
 //! does not allocate. Everything is also in `observe` (`audio`), so headless runs can check what
 //! a listener would hear.
-use crate::audio_mix::{ClipTable, VoiceParams, MAX_VOICES};
+use crate::audio_file::StreamSource;
+use crate::audio_mix::{ClipData, ClipTable, VoiceParams, MAX_VOICES};
 use crate::world::*;
 use anyhow::{bail, ensure, Context, Result};
 use axiom_core::audio::{
     attenuation, pan, pan_gains, AudioClip, AudioLibrary, AudioListener, AudioSource, ClipFile,
-    ListenerForward, MAX_FILE_BYTES, MAX_LIBRARY_SAMPLES, SAMPLE_RATE,
+    FileQuality, ListenerForward, MAX_FILE_BYTES, MAX_LIBRARY_SAMPLES, MAX_STREAMS,
 };
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
@@ -31,7 +32,7 @@ use std::{
     },
 };
 
-/// Rendered clip PCM kept across runtime rebuilds (all runtimes of the process together).
+/// Rendered clip PCM and encoded streams kept across runtime rebuilds (all runtimes of the process together).
 pub const CLIP_CACHE_BYTES: usize = 32 << 20;
 /// Gain below which a playing source is inaudible (-80 dB) and takes no voice.
 const MIN_AUDIBLE: f32 = 1e-4;
@@ -50,17 +51,18 @@ pub struct FileInfo {
     pub format: &'static str,
     pub channels: u16,
     pub rate: u32,
+    pub quality: FileQuality,
     /// Source duration.
     pub seconds: f64,
     /// Encoded size.
     pub bytes: u64,
-    /// Wall time of the one decode (on the thread that built the runtime or loaded the pack).
+    /// Wall time of the one decode, or of opening a stream (on the thread that built the runtime or loaded the pack).
     pub decode_ms: f64,
 }
 
 struct CacheEntry {
     text: String,
-    pcm: Arc<[i16]>,
+    data: ClipData,
     file: Option<FileInfo>,
 }
 
@@ -99,14 +101,19 @@ fn file_bytes(file: &ClipFile) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The cache text of a file clip: content hash (SHA-256) and gain, so the same file under two
+/// The cache text of a file clip: content hash (SHA-256), gain and quality, so the same file under two
 /// paths is decoded once and a changed file is decoded again.
 fn file_text(file: &ClipFile, bytes: &[u8]) -> String {
     let hex: String = Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    format!("file:{hex}:gain:{:08x}", file.gain.to_bits())
+    let quality = match file.quality {
+        FileQuality::Compact => "",
+        FileQuality::Full => ":full",
+        FileQuality::Stream => ":stream",
+    };
+    format!("file:{hex}:gain:{:08x}{quality}", file.gain.to_bits())
 }
 
 /// Fast 64-bit content fingerprint (foldhash, fixed seed) that confirms a file still holds
@@ -119,9 +126,9 @@ fn fingerprint(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
-/// What a file looked like when its cache text was computed: path, size, modification time
-/// and gain bits.
-type FileStamp = (String, u64, std::time::SystemTime, u32);
+/// What a file looked like when its cache text was computed: path, size, modification time,
+/// gain bits and quality.
+type FileStamp = (String, u64, std::time::SystemTime, u32, u8);
 /// Cache texts of files by stamp, with the content fingerprint they were computed from
 /// (bounded). A build reads every file (the content is always checked, so a replaced file
 /// with the same size and modification time is decoded again) but skips the SHA-256 when
@@ -136,14 +143,15 @@ fn file_stamp(file: &ClipFile) -> Option<FileStamp> {
         meta.len(),
         meta.modified().ok()?,
         file.gain.to_bits(),
+        file.quality as u8,
     ))
 }
 
-/// PCM of `clip` by content hash: synthesised or decoded on a miss (outside the lock), shared
+/// The sound of `clip` by content hash: synthesised, decoded or (a stream) opened on a miss (outside the lock), shared
 /// afterwards. Entries no runtime references are evicted when the cache would exceed its
 /// budget; a clip that still does not fit is an error, not a silent drop. File clips also
 /// return what the file held.
-pub(crate) fn cached_clip(clip: &AudioClip) -> Result<(u64, Arc<[i16]>, Option<FileInfo>)> {
+pub(crate) fn cached_clip(clip: &AudioClip) -> Result<(u64, ClipData, Option<FileInfo>)> {
     clip.validate()?;
     fn poisoned<T>(_: T) -> anyhow::Error {
         anyhow::anyhow!("audio clip cache lock poisoned")
@@ -190,7 +198,7 @@ pub(crate) fn cached_clip(clip: &AudioClip) -> Result<(u64, Arc<[i16]>, Option<F
             }
             info
         });
-        (key, e.pcm.clone(), file)
+        (key, e.data.clone(), file)
     };
     if let Some(e) = CLIP_CACHE.lock().map_err(poisoned)?.get(&key) {
         ensure!(
@@ -199,55 +207,71 @@ pub(crate) fn cached_clip(clip: &AudioClip) -> Result<(u64, Arc<[i16]>, Option<F
         );
         return Ok(found(e));
     }
-    let (pcm, file): (Arc<[i16]>, _) = match (&clip.file, bytes) {
+    let (data, file) = match (&clip.file, bytes) {
         (Some(f), Some(bytes)) => {
             let started = std::time::Instant::now();
-            let decoded = crate::audio_file::decode(&bytes, f.gain)
-                .with_context(|| format!("audio file {}", f.path))?;
+            let size = bytes.len() as u64;
+            let named = || format!("audio file {}", f.path);
+            let (data, (format, channels, rate, seconds)) = if f.quality == FileQuality::Stream {
+                let s = StreamSource::new(bytes, f.gain).with_context(named)?;
+                let held = (s.format, s.channels, s.rate, s.seconds());
+                (ClipData::Stream(Arc::new(s)), held)
+            } else {
+                let full = f.quality == FileQuality::Full;
+                let d = crate::audio_file::decode(&bytes, f.gain, full).with_context(named)?;
+                let held = (d.format, d.channels, d.rate, d.seconds);
+                let data = ClipData::Pcm {
+                    samples: d.pcm.into(),
+                    channels: d.pcm_channels,
+                    rate: d.pcm_rate,
+                };
+                (data, held)
+            };
             let info = FileInfo {
                 path: f.path.clone(),
-                format: decoded.format,
-                channels: decoded.channels,
-                rate: decoded.rate,
-                seconds: decoded.seconds,
-                bytes: bytes.len() as u64,
+                format,
+                channels,
+                rate,
+                quality: f.quality,
+                seconds,
+                bytes: size,
                 decode_ms: started.elapsed().as_secs_f64() * 1000.0,
             };
-            (decoded.pcm.into(), Some(info))
+            (data, Some(info))
         }
-        _ => (clip.synthesize().into(), None),
+        _ => (ClipData::mono(clip.synthesize()), None),
     };
     let mut cache = CLIP_CACHE.lock().map_err(poisoned)?;
     if let Some(e) = cache.get(&key) {
         return Ok(found(e));
     }
-    let bytes = |c: &BTreeMap<u64, CacheEntry>| c.values().map(|e| e.pcm.len() * 2).sum::<usize>();
-    if bytes(&cache) + pcm.len() * 2 > CLIP_CACHE_BYTES {
-        cache.retain(|_, e| Arc::strong_count(&e.pcm) > 1);
+    let bytes = |c: &BTreeMap<u64, CacheEntry>| c.values().map(|e| e.data.bytes()).sum::<usize>();
+    if bytes(&cache) + data.bytes() > CLIP_CACHE_BYTES {
+        cache.retain(|_, e| e.data.shared());
     }
     let used = bytes(&cache);
     ensure!(
-        used + pcm.len() * 2 <= CLIP_CACHE_BYTES,
-        "audio clip cache budget exceeded ({} + {} > {CLIP_CACHE_BYTES} bytes of PCM in use)",
+        used + data.bytes() <= CLIP_CACHE_BYTES,
+        "audio clip cache budget exceeded ({} + {} > {CLIP_CACHE_BYTES} bytes of clips in use)",
         used,
-        pcm.len() * 2
+        data.bytes()
     );
     cache.insert(
         key,
         CacheEntry {
             text,
-            pcm: pcm.clone(),
+            data: data.clone(),
             file: file.clone(),
         },
     );
-    Ok((key, pcm, file))
+    Ok((key, data, file))
 }
 
-/// PCM bytes currently held by the clip cache.
+/// Bytes currently held by the clip cache.
 pub fn clip_cache_bytes() -> usize {
     CLIP_CACHE
         .lock()
-        .map(|c| c.values().map(|e| e.pcm.len() * 2).sum())
+        .map(|c| c.values().map(|e| e.data.bytes()).sum())
         .unwrap_or(0)
 }
 
@@ -325,7 +349,8 @@ fn next_token() -> u32 {
 struct Clip {
     name: String,
     hash: u64,
-    seconds: f32,
+    seconds: f64,
+    stream: bool,
     file: Option<FileInfo>,
 }
 
@@ -334,11 +359,12 @@ struct Source {
     clip: usize,
     def: AudioSource,
     playing: bool,
-    /// Seconds into the clip (the simulation's play position).
-    time: f32,
+    /// Seconds into the clip (the simulation's play position). 64-bit: in `f32` the steps of
+    /// 1/120 s would drift by seconds over a long stream.
+    time: f64,
     token: u32,
     /// Play position when `token` was assigned (where its voice starts).
-    from: f32,
+    from: f64,
     /// Started since the last step: that step plays from `time` without advancing it, so the
     /// first published offset is the clip start.
     fresh: bool,
@@ -386,8 +412,8 @@ pub struct AudioSpatialSystem {
     restored_shots_through: u64,
 }
 
-fn round(v: f32) -> f64 {
-    (f64::from(v) * 10000.0).round() / 10000.0
+fn round(v: impl Into<f64>) -> f64 {
+    (v.into() * 10000.0).round() / 10000.0
 }
 
 impl AudioSpatialSystem {
@@ -427,7 +453,7 @@ impl AudioSpatialSystem {
             stream: crate::audio::next_stream(),
             restored_shots_through: 0,
         };
-        let mut pcm = vec![];
+        let mut sounds: Vec<(u64, ClipData)> = vec![];
         for (slot, e) in compiled.entities.iter().enumerate() {
             if e.camera.is_some() {
                 system.cameras.push(slot);
@@ -452,15 +478,16 @@ impl AudioSpatialSystem {
                         .clips
                         .get(&def.clip)
                         .with_context(|| format!("audio.library has no clip {}", def.clip))?;
-                    let (hash, samples, file) =
+                    let (hash, data, file) =
                         cached_clip(synth).with_context(|| format!("clip {}", def.clip))?;
                     system.clips.push(Clip {
                         name: def.clip.clone(),
                         hash,
-                        seconds: samples.len() as f32 / SAMPLE_RATE as f32,
+                        seconds: data.seconds(),
+                        stream: matches!(data, ClipData::Stream(_)),
                         file,
                     });
-                    pcm.push((hash, samples));
+                    sounds.push((hash, data));
                     system.clips.len() - 1
                 }
             };
@@ -488,13 +515,13 @@ impl AudioSpatialSystem {
             system.sources.len() <= axiom_core::audio::MAX_AUDIO_SOURCES,
             "audio source budget exceeded"
         );
-        // Procedural clips are budgeted when authored; decoded files only now.
-        let samples: usize = pcm.iter().map(|(_, p)| p.len()).sum();
+        // Procedural clips are budgeted when authored; files only now.
+        let samples: usize = sounds.iter().map(|(_, d)| d.bytes() / 2).sum();
         ensure!(
             samples <= MAX_LIBRARY_SAMPLES,
-            "audio clip memory budget exceeded ({samples} > {MAX_LIBRARY_SAMPLES} samples of 16-bit PCM at {SAMPLE_RATE} Hz in the clips sources use)"
+            "audio clip memory budget exceeded ({samples} > {MAX_LIBRARY_SAMPLES} 16-bit samples in the clips sources use)"
         );
-        system.table = Arc::new(ClipTable::new(pcm));
+        system.table = Arc::new(ClipTable::new(sounds));
         system.order.reserve(system.sources.len());
         Ok(system)
     }
@@ -524,7 +551,7 @@ impl AudioSpatialSystem {
         self.stream
     }
 
-    /// PCM of every clip the sources use (shared with the clip cache).
+    /// The sound of every clip the sources use (shared with the clip cache).
     pub fn clip_table(&self) -> &Arc<ClipTable> {
         &self.table
     }
@@ -592,6 +619,8 @@ impl AudioSpatialSystem {
             "virtual": self.audible.saturating_sub(voiced),
             "culled": self.culled,
             "max_voices": MAX_VOICES,
+            "streams": self.sources.iter().filter(|s| s.voice.is_some() && self.clips[s.clip].stream).count(),
+            "max_streams": MAX_STREAMS,
             "steals": self.steals,
             "finished": self.finished,
             "starts": self.starts,
@@ -608,7 +637,7 @@ impl AudioSpatialSystem {
                 "files": self.clips.iter().filter_map(|c| {
                     let f = c.file.as_ref()?;
                     Some(json!({"clip": c.name, "path": f.path, "format": f.format, "channels": f.channels,
-                        "rate": f.rate, "seconds": round(f.seconds as f32), "bytes": f.bytes,
+                        "rate": f.rate, "quality": f.quality, "seconds": round(f.seconds), "bytes": f.bytes,
                         "decode_ms": (f.decode_ms * 1000.0).round() / 1000.0}))
                 }).collect::<Vec<_>>()},
             "halted": self.halted,
@@ -636,8 +665,8 @@ impl AudioSpatialSystem {
 struct SavedSource {
     id: String,
     playing: bool,
-    time: f32,
-    from: f32,
+    time: f64,
+    from: f64,
     fresh: bool,
     voice: Option<u8>,
     selected: bool,
@@ -744,9 +773,11 @@ impl RuntimeSystem for AudioSpatialSystem {
         );
         for (i, (s, playback)) in self.sources.iter_mut().zip(saved.sources).enumerate() {
             let clip = &self.clips[s.clip];
+            // Checkpoints from before the 64-bit position hold a length rounded to f32.
+            let inside = |t: f64| (0.0..=clip.seconds + 1e-4).contains(&t);
             ensure!(
-                (0.0..=clip.seconds).contains(&playback.time)
-                    && (0.0..=clip.seconds).contains(&playback.from)
+                inside(playback.time)
+                    && inside(playback.from)
                     && [
                         playback.gain,
                         playback.pan,
@@ -760,8 +791,8 @@ impl RuntimeSystem for AudioSpatialSystem {
                 playback.id
             );
             s.playing = playback.playing;
-            s.time = playback.time;
-            s.from = playback.from;
+            s.time = playback.time.min(clip.seconds);
+            s.from = playback.from.min(clip.seconds);
             s.fresh = playback.fresh;
             s.voice = playback.voice;
             s.selected = playback.selected;
@@ -783,12 +814,13 @@ impl RuntimeSystem for AudioSpatialSystem {
                 self.params[voice] = VoiceParams {
                     clip: clip.hash,
                     token: s.token,
-                    offset: s.time,
+                    offset: s.time as f32,
                     pitch: s.def.pitch,
                     left: s.left,
                     right: s.right,
                     looping: s.def.looping,
                     music: s.def.bus == axiom_core::audio::AudioBus::Music,
+                    flat: !s.def.spatial,
                 };
             }
         }
@@ -876,14 +908,14 @@ impl RuntimeSystem for AudioSpatialSystem {
                 // Started since the last step: publish the clip start first.
             } else if s.playing && here {
                 let length = self.clips[s.clip].seconds;
-                s.time += FIXED_DT * s.def.pitch;
+                s.time += f64::from(FIXED_DT * s.def.pitch);
                 if s.time >= length {
                     if s.def.looping {
                         s.time %= length;
                     } else {
                         // A short one-shot that held a voice: hand its whole start to the
                         // output (this frame's voice block may never have held it).
-                        if s.voice.is_some() && length <= SHOT_SECONDS * s.def.pitch {
+                        if s.voice.is_some() && length <= f64::from(SHOT_SECONDS * s.def.pitch) {
                             if self.shots.len() == SHOTS {
                                 self.shots.pop_front();
                                 self.shots_dropped += 1;
@@ -894,12 +926,13 @@ impl RuntimeSystem for AudioSpatialSystem {
                                 VoiceParams {
                                     clip: self.clips[s.clip].hash,
                                     token: s.token,
-                                    offset: s.from,
+                                    offset: s.from as f32,
                                     pitch: s.def.pitch,
                                     left: s.left,
                                     right: s.right,
                                     looping: false,
                                     music: s.def.bus == axiom_core::audio::AudioBus::Music,
+                                    flat: !s.def.spatial,
                                 },
                             ));
                         }
@@ -980,12 +1013,13 @@ impl RuntimeSystem for AudioSpatialSystem {
             self.params[v] = VoiceParams {
                 clip: self.clips[s.clip].hash,
                 token: s.token,
-                offset: s.time,
+                offset: s.time as f32,
                 pitch: s.def.pitch,
                 left: s.left,
                 right: s.right,
                 looping: s.def.looping,
                 music: s.def.bus == axiom_core::audio::AudioBus::Music,
+                flat: !s.def.spatial,
             };
         }
     }
@@ -1158,6 +1192,7 @@ mod tests {
         let file = ClipFile {
             path: path.to_string_lossy().into_owned(),
             gain: 1.0,
+            quality: FileQuality::Compact,
         };
         let median = |f: &dyn Fn()| {
             let mut t: Vec<f64> = (0..9)
