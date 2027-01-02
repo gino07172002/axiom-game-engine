@@ -1,5 +1,17 @@
 # WORKLOG
 
+## 2027-01-02 — Claude (Opus 5.6) — A test guards the coverage of cut-outs (E-50; branch `lightmap-bake`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. A test, no change of behaviour.
+
+**Done:** `a_cut_out_covers_as_much_from_afar` draws a cut-out of which a fifth is there, at 1.5 to 47.3 texels per pixel, and asks for 18 to 22 % each time. Three mutants of `mesh_base` (averaged alpha, a coarser level, always there) are caught.
+
+**Checked:** clippy, the 22 tests of `mesh_render`; not the full gate. **Not covered:** custom surface shaders (`mesh_surface.wgsl` has its own alpha) and BC7-compressed textures.
+
+**Decided:** a nested `for` over a field of the outer item (`for x in @row.list`) is a limit of Axiom UI that nobody asked for; not built.
+
+**Next:** nothing open in the gap lists but what was measured and put off (E-04, E-15). Waiting: Codex reviews of the batches since 2026-12-27, and typing with an input method in the editor.
+
 ## 2027-01-02 — Claude (Opus 5.6) — Static models keep one copy of their vertices (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `f6fc70b`.

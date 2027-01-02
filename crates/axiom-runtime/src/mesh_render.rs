@@ -4096,6 +4096,62 @@ pub(crate) mod tests {
         assert!(edge.into_iter().max().map(|m| m * 3 / 2) < brightest(0.0));
     }
 
+    /// A cut-out of which a fifth is there shows a fifth at any distance: it neither goes away nor
+    /// closes when many texels fall on a pixel.
+    #[test]
+    fn a_cut_out_covers_as_much_from_afar() {
+        let Some(device) = crate::mesh_textures::tests::device() else {
+            return;
+        };
+        // Squares of 8 texels, one in five of them.
+        let side = 320;
+        let texel = |i: u32| {
+            let there = (i % side / 8 + i / side / 8 * 2).is_multiple_of(5);
+            [255, 255, 255, if there { 255 } else { 0 }]
+        };
+        let image =
+            axiom_animation::Texture::new(side, side, (0..side * side).flat_map(texel).collect());
+        let ball = ball();
+        // The part of the view that a sheet over all of it covers.
+        let covered = |alpha, texels_per_pixel: f32| {
+            let mut frame = ball.render_frame().meshes.remove(0);
+            let mut asset = axiom_animation::Asset::clone(&frame.asset);
+            asset.key = "sheet".into();
+            asset.vertices = vec![];
+            asset.indices = vec![0, 1, 2, 0, 2, 3];
+            asset.textures = vec![image.clone()];
+            let material = &mut asset.materials[0];
+            (material.first_index, material.index_count) = (0, 6);
+            material.color = [1.0; 4];
+            material.texture = Some(0);
+            material.alpha = alpha;
+            material.pbr.unlit = true;
+            let half = (1.5f32 * 0.5).tan();
+            let repeats = texels_per_pixel * SIDE as f32 / side as f32;
+            let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+            let corners = corners.map(glam::Vec2::from);
+            let sheet = corners.map(|at| axiom_animation::SkinnedVertex {
+                position: ((at * 2.0 - 1.0) * half).extend(-1.0),
+                normal: glam::Vec3::Z,
+                uv: at * repeats,
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                uv1: glam::Vec2::ZERO,
+            });
+            frame.vertices = Arc::new(sheet.to_vec());
+            frame.asset = Arc::new(asset);
+            frame.model = glam::Mat4::IDENTITY;
+            frame.static_geometry = true;
+            let (pixels, _) = picture(&device, &[vec![frame]], How::Camera(0));
+            let there = pixels.iter().step_by(4).filter(|red| **red > 127).count();
+            there as f32 / (SIDE * SIDE) as f32
+        };
+        assert_eq!(covered(AlphaMode::Opaque, 6.0), 1.0);
+        for texels in [1.5, 6.0, 23.7, 47.3] {
+            let part = covered(AlphaMode::Mask(0.5), texels);
+            assert!((0.18..0.22).contains(&part), "{texels}: {part}");
+        }
+    }
+
     /// Only what differs in nothing but its place is drawn together.
     #[test]
     fn meshes_that_look_different_are_drawn_alone() {
