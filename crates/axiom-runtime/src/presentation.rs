@@ -406,6 +406,7 @@ pub enum DrawnBy {
 
 pub struct MeshFrame {
     pub id: String,
+    /// That of a `render.static_mesh` has no vertices of its own; see `vertices`.
     pub asset: std::sync::Arc<axiom_animation::Asset>,
     /// Shared so static meshes reuse one buffer across frames; the renderer skips the
     /// upload when the same buffer is presented again.

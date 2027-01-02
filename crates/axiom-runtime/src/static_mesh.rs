@@ -185,6 +185,7 @@ impl StaticMesh {
 }
 
 struct BakedStaticMesh {
+    /// Without its vertices: `vertices` has what is left of them.
     asset: Arc<Asset>,
     vertices: Arc<Vec<SkinnedVertex>>,
     local_min: Vec3,
@@ -231,7 +232,7 @@ pub(crate) fn solid(source: &MeshSource, hull: bool) -> Result<Arc<Solid>> {
 
 static STATIC_MESH_CACHE: Mutex<BTreeMap<u64, Arc<BakedStaticMesh>>> = Mutex::new(BTreeMap::new());
 
-fn bake_static_asset(asset: Asset) -> Result<BakedStaticMesh> {
+fn bake_static_asset(mut asset: Asset) -> Result<BakedStaticMesh> {
     let globals = &asset.skeleton.rest_global;
     let mut matrices = Vec::with_capacity(globals.len());
     let mut normals = Vec::with_capacity(globals.len());
@@ -281,6 +282,8 @@ fn bake_static_asset(asset: Asset) -> Result<BakedStaticMesh> {
         local_min = Vec3::ZERO;
         local_max = Vec3::ZERO;
     }
+    // Bones and weights are two thirds of them, and nothing moves these any more.
+    asset.vertices = vec![];
     Ok(BakedStaticMesh {
         asset: Arc::new(asset),
         vertices: Arc::new(vertices),
@@ -771,13 +774,13 @@ pub fn register(r: &mut RuntimeRegistry) {
             |(id, src)| {
                 let baked = load_cached(src)
                     .with_context(|| format!("load static mesh '{id}' ({})", src.path.display()))?;
-                loaded_verts.fetch_add(baked.asset.vertices.len(), Ordering::Relaxed);
+                loaded_verts.fetch_add(baked.vertices.len(), Ordering::Relaxed);
                 Ok(baked)
             },
         );
         for ((id, _), baked) in meshes.into_iter().zip(all) {
             let baked = baked?;
-            total_verts += baked.asset.vertices.len();
+            total_verts += baked.vertices.len();
             ensure!(
                 total_verts <= MAX_SCENE_STATIC_VERTICES,
                 "static mesh vertex budget exceeded ({total_verts} > {MAX_SCENE_STATIC_VERTICES})"
@@ -1142,7 +1145,9 @@ mod tests {
         // Who wants all there is gets the model itself.
         let all = rt.every_mesh();
         assert_eq!((all.len(), all[0].drawn_by), (1, DrawnBy::All));
-        assert!(all[0].asset.vertices.len() > 1000);
+        assert!(all[0].vertices.len() > 1000);
+        // What the model was made of is not kept beside it.
+        assert!(all[0].asset.vertices.is_empty() && !all[0].asset.indices.is_empty());
     }
 
     /// A probe shows the same wherever the cameras are, so nothing makes it capture again.

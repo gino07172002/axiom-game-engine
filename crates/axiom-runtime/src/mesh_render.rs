@@ -1533,7 +1533,8 @@ impl MeshRenderer {
                 continue;
             }
             ensure!(
-                frame.vertices.len() == frame.asset.vertices.len(),
+                frame.vertices.len() == frame.asset.vertices.len()
+                    || (frame.static_geometry && frame.asset.vertices.is_empty()),
                 "mesh snapshot vertex mismatch"
             );
             let decal = frame.style.as_ref().and_then(|s| s.decal.as_ref());
@@ -3118,6 +3119,39 @@ pub(crate) mod tests {
         assert_eq!(geometry(&meshes), before);
         let usage = meshes.textures.usage();
         assert_eq!((usage.textures, usage.compressed), (1, 1));
+        device.poll(wgpu::Maintain::Wait);
+    }
+
+    /// A static model comes without the vertices it was made of; another has as many as its own.
+    #[test]
+    fn a_frame_has_the_vertices_of_its_model() {
+        let Some((device, queue)) = crate::mesh_textures::tests::device() else {
+            return;
+        };
+        let mut meshes = renderer(&device, &queue);
+        let mut prepare = |fixed: bool, own: usize| {
+            let mut frame = ball().render_frame().meshes.remove(0);
+            let mut asset = (*frame.asset).clone();
+            asset.vertices.truncate(own);
+            asset.key = format!("{fixed} {own}");
+            frame.asset = Arc::new(asset);
+            frame.static_geometry = fixed;
+            meshes
+                .prepare(
+                    &device,
+                    &queue,
+                    &[frame],
+                    &Default::default(),
+                    true,
+                    &BTreeMap::new(),
+                    &mut |_: &str| unreachable!("no lightmap"),
+                    &|_| false,
+                )
+                .is_ok()
+        };
+        let all = usize::MAX;
+        assert!(prepare(true, 0) && prepare(true, all) && prepare(false, all));
+        assert!(!prepare(true, 3) && !prepare(false, 3) && !prepare(false, 0));
         device.poll(wgpu::Maintain::Wait);
     }
 
