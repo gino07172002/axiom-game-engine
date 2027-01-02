@@ -100,7 +100,7 @@ fn asset_hash(asset: &Asset, bytes: &[u8], options: &ImportOptions) -> Result<u6
     for t in &asset.textures {
         hash.write_u32(t.width);
         hash.write_u32(t.height);
-        hash.write_u64(t.content);
+        hash.write_u64(t.pixels.content());
     }
     Ok(hash.finish())
 }
@@ -323,7 +323,7 @@ pub fn push_texture(
         Ok(())
     })?;
     // The decoder may disagree with the header; the budget holds for what was decoded.
-    let total = decoded.saturating_add(t.rgba.len());
+    let total = decoded.saturating_add(t.pixels.bytes());
     ensure!(
         total <= MAX_DECODED_TEXTURES,
         "decoded textures exceed 256 MiB"
@@ -341,13 +341,12 @@ fn limits() -> image::Limits {
 }
 /// Length and two hashes of an encoded picture.
 type PictureKey = (usize, u64, u64);
-/// What it was decoded to, while some asset holds the pixels.
+/// What it was decoded to, while some asset has it.
 #[derive(Default)]
 struct Decoded {
     width: u32,
     height: u32,
-    content: u64,
-    rgba: Weak<Vec<u8>>,
+    pixels: Weak<Pixels>,
 }
 static DECODED: Mutex<BTreeMap<PictureKey, Arc<Mutex<Decoded>>>> = Mutex::new(BTreeMap::new());
 #[cfg(test)]
@@ -373,39 +372,42 @@ fn decode(bytes: &[u8], check: impl FnOnce(u32, u32) -> Result<()>) -> Result<Te
     let known = {
         let mut all = DECODED.lock().unwrap_or_else(PoisonError::into_inner);
         if !all.contains_key(&key) {
-            // Those nobody waits for and whose pixels are gone.
+            // Those nobody waits for and no asset has.
             all.retain(|_, known| {
                 Arc::get_mut(known).is_none_or(|known| {
                     let known = known.get_mut().unwrap_or_else(PoisonError::into_inner);
-                    known.rgba.strong_count() > 0
+                    known.pixels.strong_count() > 0
                 })
             });
         }
         all.entry(key).or_default().clone()
     };
     let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(rgba) = known.rgba.upgrade() {
+    if let Some(pixels) = known.pixels.upgrade() {
         return Ok(Texture {
             width: known.width,
             height: known.height,
-            rgba,
-            content: known.content,
+            pixels,
         });
     }
     #[cfg(test)]
     DECODES.with(|n| n.set(n.get() + 1));
-    let texture = decode_new(bytes, check)?;
+    let (width, height, rgba) = decode_new(bytes, check)?;
+    let texture = Texture::new(width, height, rgba);
+    texture.pixels.came_from(bytes);
     *known = Decoded {
         width: texture.width,
         height: texture.height,
-        content: texture.content,
-        rgba: Arc::downgrade(&texture.rgba),
+        pixels: Arc::downgrade(&texture.pixels),
     };
     Ok(texture)
 }
 /// Decodes `bytes` with one decoder (a JPEG decoder copies the whole input when it is
 /// created), calling `check` with the header's dimensions before any pixel is decoded.
-fn decode_new(bytes: &[u8], check: impl FnOnce(u32, u32) -> Result<()>) -> Result<Texture> {
+fn decode_new(
+    bytes: &[u8],
+    check: impl FnOnce(u32, u32) -> Result<()>,
+) -> Result<(u32, u32, Vec<u8>)> {
     use image::ImageDecoder;
     let format = image::guess_format(bytes).unwrap_or(image::ImageFormat::Tga);
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
@@ -419,7 +421,13 @@ fn decode_new(bytes: &[u8], check: impl FnOnce(u32, u32) -> Result<()>) -> Resul
     decoder.set_limits(limits)?;
     let image = image::DynamicImage::from_decoder(decoder)?.to_rgba8();
     let (width, height) = image.dimensions();
-    Ok(Texture::new(width, height, image.into_raw()))
+    Ok((width, height, image.into_raw()))
+}
+/// The pixels of a picture that was decoded before.
+pub(crate) fn decode_again(bytes: &[u8]) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    DECODES.with(|n| n.set(n.get() + 1));
+    Ok(decode_new(bytes, |_, _| Ok(()))?.2)
 }
 pub fn texture(bytes: &[u8]) -> Result<Texture> {
     decode(bytes, |_, _| Ok(()))
@@ -448,12 +456,11 @@ mod loading_tests {
         let mut again = None;
         assert_eq!(decodes(|| again = Some(texture(&a).unwrap())), 0);
         let again = again.unwrap();
-        assert!(Arc::ptr_eq(&first.rgba, &again.rgba));
+        assert!(Arc::ptr_eq(&first.pixels, &again.pixels));
         assert_eq!((again.width, again.height), (8, 4));
-        assert_eq!(first.content, again.content);
         let other = texture(&b).unwrap();
-        assert_ne!(other.rgba, first.rgba);
-        assert_ne!(other.content, first.content);
+        assert_ne!(other.pixels.read(), first.pixels.read());
+        assert_ne!(other.pixels.content(), first.pixels.content());
         // The budget of the asset holds for a picture that is known, too.
         let mut nearly = MAX_DECODED_TEXTURES - 8 * 4 * 4 + 1;
         assert!(push_texture(&mut vec![], &mut nearly, &a).is_err());
@@ -464,6 +471,55 @@ mod loading_tests {
         // One that cannot be decoded is an error every time.
         for _ in 0..2 {
             assert!(texture(&a[..a.len() / 2]).is_err());
+        }
+    }
+
+    #[test]
+    fn released_pixels_are_decoded_again_from_the_file() {
+        let encode = |side: u32, level| {
+            let texel = |x: u32, y: u32| image::Rgba([(x * 2) as u8, (y * 2) as u8, 17, 255]);
+            let mut bytes = vec![];
+            let encoder = image::codecs::png::PngEncoder::new_with_quality(
+                &mut bytes,
+                level,
+                image::codecs::png::FilterType::Sub,
+            );
+            let picture = image::RgbaImage::from_fn(side, side, texel);
+            picture.write_with_encoder(encoder).unwrap();
+            bytes
+        };
+        use image::codecs::png::CompressionType::{Best, Fast, Uncompressed};
+        let file = encode(64, Best);
+        let first = texture(&file).unwrap();
+        let before = first.pixels.read();
+        assert!(first.pixels.kept());
+        assert!(first.pixels.release() && !first.pixels.kept());
+        // While somebody has them, and then once for all that have them at a time.
+        assert_eq!(decodes(|| drop(first.pixels.read())), 0);
+        let copy = (*before).clone();
+        drop(before);
+        let again = decodes(|| {
+            let (a, b) = (first.pixels.read(), first.pixels.read());
+            assert!(Arc::ptr_eq(&a, &b) && *a == copy);
+        });
+        assert_eq!(again, 1);
+        assert_eq!(decodes(|| drop(first.pixels.read())), 1, "not kept");
+        // The same file in another asset is the same texture, and decodes nothing.
+        let mut same = None;
+        assert_eq!(decodes(|| same = Some(texture(&file).unwrap())), 0);
+        assert!(Arc::ptr_eq(&same.unwrap().pixels, &first.pixels));
+        // So are the same pixels from another file.
+        let other = encode(64, Fast);
+        assert_ne!(other, file);
+        assert!(Arc::ptr_eq(&texture(&other).unwrap().pixels, &first.pixels));
+        drop(first);
+        // Nothing to win: few pixels, or a file that is as large. And no file at all.
+        let small = texture(&encode(63, Best)).unwrap();
+        let large = texture(&encode(64, Uncompressed)).unwrap();
+        let made = Texture::new(64, 64, vec![9; 64 * 64 * 4]);
+        for texture in [small, large, made] {
+            assert!(!texture.pixels.release() && texture.pixels.kept());
+            assert_eq!(texture.pixels.read().len(), texture.pixels.bytes());
         }
     }
 

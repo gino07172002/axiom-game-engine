@@ -131,7 +131,7 @@ fn procedural_geometry_has_real_triangles_valid_normals_and_bitmap_textures() {
         let asset = g.build().unwrap();
         asset.validate().unwrap();
         assert!(asset.indices.len() > 100);
-        assert_eq!(asset.textures[0].rgba.len(), 64 * 64 * 4);
+        assert_eq!(asset.textures[0].pixels.bytes(), 64 * 64 * 4);
         assert_eq!(asset.materials[0].texture, Some(0));
         for t in asset.indices.as_chunks::<3>().0 {
             let (a, b, c) = (

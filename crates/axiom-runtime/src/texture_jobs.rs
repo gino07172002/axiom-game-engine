@@ -2,6 +2,7 @@
 //! database, by the hash of what they were made of. Nothing here is part of a world.
 use crate::jobs::{Job, Outcome, Progress};
 use anyhow::{ensure, Context, Result};
+use axiom_animation::Pixels;
 use axiom_texture::{Kind, Outcome as Encoded};
 use sha2::{Digest, Sha256};
 use std::{
@@ -28,7 +29,7 @@ struct Request {
     key: Key,
     /// Weak: what no mesh shows any more is not compressed. Also keeps the address, which is in
     /// the key, from being used again.
-    pixels: Weak<Vec<u8>>,
+    pixels: Weak<Pixels>,
     size: (u32, u32),
 }
 
@@ -67,7 +68,7 @@ pub(crate) struct TextureJobs {
     /// Player `quality.compress_textures`.
     pub(crate) enabled: bool,
     pub(crate) cache: Option<PathBuf>,
-    workers: usize,
+    pub(crate) workers: usize,
     queue: VecDeque<Request>,
     running: Vec<(Request, Job<Done>)>,
     pub(crate) stats: Stats,
@@ -92,7 +93,7 @@ impl TextureJobs {
     }
 
     /// Asks for `pixels` compressed.
-    pub(crate) fn request(&mut self, key: Key, pixels: &Arc<Vec<u8>>, size: (u32, u32)) {
+    pub(crate) fn request(&mut self, key: Key, pixels: &Arc<Pixels>, size: (u32, u32)) {
         if !self.supported || !self.enabled {
             return;
         }
@@ -112,6 +113,12 @@ impl TextureJobs {
             pixels: Arc::downgrade(pixels),
             size,
         });
+    }
+
+    /// Whether the pixels at `address` are still to be read.
+    pub(crate) fn wants(&self, address: usize) -> bool {
+        let running = self.running.iter().map(|(request, _)| request);
+        self.queue.iter().chain(running).any(|r| r.key.0 == address)
     }
 
     /// Textures that wait or are being compressed.
@@ -167,7 +174,13 @@ impl TextureJobs {
             let label = format!("{width}x{height} {kind:?}");
             let job = Job::spawn("texture", label, TIMEOUT, move |progress| {
                 let started = Instant::now();
-                let mut done = work(cache.as_deref(), &pixels, (width, height), kind, progress);
+                let mut done = work(
+                    cache.as_deref(),
+                    &pixels.read(),
+                    (width, height),
+                    kind,
+                    progress,
+                );
                 if let Some(dir) = cache.filter(|_| last) {
                     trim(&dir, CACHE_BYTES);
                 }
@@ -337,12 +350,16 @@ mod tests {
         dir
     }
 
-    fn waves(side: u32, shift: u32) -> Arc<Vec<u8>> {
+    fn waves(side: u32, shift: u32) -> Arc<Pixels> {
         let texel = |i: u32| {
             let (x, y) = (i % side + shift, i / side);
             [(x * 2) as u8, (y * 2) as u8, 60, 255]
         };
-        Arc::new((0..side * side).flat_map(texel).collect())
+        pixels(side, side, (0..side * side).flat_map(texel).collect())
+    }
+
+    fn pixels(width: u32, height: u32, rgba: Vec<u8>) -> Arc<Pixels> {
+        axiom_animation::Texture::new(width, height, rgba).pixels
     }
 
     fn finish(jobs: &mut TextureJobs) -> Vec<Ready> {
@@ -428,13 +445,17 @@ mod tests {
                 (seed >> 24) as u8
             })
             .collect();
-        let noise = Arc::new(noise);
+        let noise = pixels(64, 64, noise);
         for _ in 0..2 {
             let mut jobs = jobs(Some(dir.clone()));
             jobs.request((1, Kind::Color), &noise, (64, 64));
             assert!(finish(&mut jobs).is_empty());
             // A row of blocks too many, a texture that is too small.
-            jobs.request((2, Kind::Color), &Arc::new(vec![0; 66 * 64 * 4]), (66, 64));
+            jobs.request(
+                (2, Kind::Color),
+                &pixels(66, 64, vec![0; 66 * 64 * 4]),
+                (66, 64),
+            );
             jobs.request((3, Kind::Color), &waves(32, 0), (32, 32));
             assert_eq!((jobs.waiting(), jobs.stats.kept), (0, 3));
         }

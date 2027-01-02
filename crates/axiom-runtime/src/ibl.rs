@@ -1545,12 +1545,7 @@ pub(crate) fn hash_mesh(
     for at in &m.asset.textures {
         at.width.hash(h);
         at.height.hash(h);
-        at.rgba.len().hash(h);
-        // Odd stride is coprime with 4 (RGBA), so sampling covers all 4 color channels.
-        let step = (at.rgba.len() / 64).max(1) | 1;
-        for &b in at.rgba.iter().step_by(step) {
-            b.hash(h);
-        }
+        at.pixels.content().hash(h);
     }
     for f in m.model.to_cols_array() {
         f.to_bits().hash(h);

@@ -4,7 +4,7 @@
 //! A new texture is shown as it is. Meanwhile it is compressed ([`crate::texture_jobs`]), and
 //! then the meshes that show it change over to the compressed one, some in every frame.
 use crate::texture_jobs::{Ready, TextureJobs};
-use axiom_animation::Texture;
+use axiom_animation::{Pixels, Texture};
 /// What a material reads from an image.
 pub(crate) use axiom_texture::Kind as Use;
 use std::collections::HashMap;
@@ -36,7 +36,7 @@ pub(crate) struct Shared {
     /// The compressed one that takes its place.
     next: OnceLock<Arc<Shared>>,
     /// Keeps the address of the pixels, which is the key, from being used again.
-    _pixels: Weak<Vec<u8>>,
+    pixels: Weak<Pixels>,
 }
 
 impl Shared {
@@ -66,7 +66,15 @@ pub(crate) struct MeshTextures {
     pub(crate) jobs: TextureJobs,
     /// Those with a compressed one in their place that some mesh still shows.
     outdated: Vec<Weak<Shared>>,
+    /// The compressed ones whose pixels are no longer in memory, and when some mesh last had
+    /// them. They stay when no mesh does, as making them again means decoding the picture.
+    resting: Vec<(Arc<Shared>, u64)>,
+    resting_bytes: u64,
+    turn: u64,
 }
+
+/// Bytes of resting textures that no mesh has.
+const RESTING_BYTES: u64 = 128 << 20;
 
 /// Bytes of textures that one frame uploads before it waits for the GPU to have taken them. What
 /// they pass through grows to what is under way at a time, and the driver keeps much of it: with
@@ -81,6 +89,8 @@ pub(crate) struct Usage {
     /// If every mesh had its own.
     pub(crate) separate_bytes: u64,
     pub(crate) compressed: usize,
+    /// Those whose pixels are no longer in main memory.
+    pub(crate) from_file: usize,
 }
 
 impl MeshTextures {
@@ -172,6 +182,9 @@ impl MeshTextures {
                 (device.features()).contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
             ),
             outdated: vec![],
+            resting: vec![],
+            resting_bytes: RESTING_BYTES,
+            turn: 0,
         }
     }
 
@@ -183,14 +196,15 @@ impl MeshTextures {
         image: &Texture,
         usage: Use,
     ) -> Arc<Shared> {
-        let key = (Arc::as_ptr(&image.rgba) as usize, usage);
+        let key = (Arc::as_ptr(&image.pixels) as usize, usage);
         if let Some(texture) = self.shared.get(&key).and_then(Weak::upgrade) {
             return texture;
         }
         let (width, height) = (image.width, image.height);
         let levels = width.max(height).max(1).ilog2() + 1;
         let format = plain_format(usage);
-        if self.sent > 0 && self.sent + image.rgba.len() > self.portion {
+        let rgba = image.pixels.read();
+        if self.sent > 0 && self.sent + rgba.len() > self.portion {
             queue.submit([]);
             device.poll(wgpu::Maintain::Wait);
             self.sent = 0;
@@ -198,8 +212,8 @@ impl MeshTextures {
         if self.sent == 0 {
             crate::gpu_idle::take_dead_texture(device);
         }
-        self.sent += image.rgba.len();
-        let (texture, view) = upload(device, queue, width, height, &image.rgba, format, levels);
+        self.sent += rgba.len();
+        let (texture, view) = upload(device, queue, width, height, &rgba, format, levels);
         self.make_levels(device, &texture, usage);
         let bytes = (0..levels)
             .map(|l| u64::from((width >> l).max(1)) * u64::from((height >> l).max(1)) * 4)
@@ -211,10 +225,10 @@ impl MeshTextures {
             bytes,
             compressed: false,
             next: OnceLock::new(),
-            _pixels: Arc::downgrade(&image.rgba),
+            pixels: Arc::downgrade(&image.pixels),
         });
         self.shared.insert(key, Arc::downgrade(&texture));
-        self.jobs.request(key, &image.rgba, (width, height));
+        self.jobs.request(key, &image.pixels, (width, height));
         texture
     }
 
@@ -277,11 +291,32 @@ impl MeshTextures {
             bytes: ready.bytes.len() as u64,
             compressed: true,
             next: OnceLock::new(),
-            _pixels: old._pixels.clone(),
+            pixels: old.pixels.clone(),
         });
         self.shared.insert(ready.key, Arc::downgrade(&new));
         if old.next.set(new).is_ok() {
             self.outdated.push(Arc::downgrade(&old));
+        }
+        self.resting.retain(|(t, _)| !Arc::ptr_eq(t, &old));
+        self.release(ready.key.0);
+    }
+
+    /// Lets go of the pixels at `address`, now that the GPU has what was made of them.
+    fn release(&mut self, address: usize) {
+        if self.jobs.wants(address) {
+            return;
+        }
+        let uses = [Use::Color, Use::Cutout, Use::Linear, Use::Normal];
+        let made = uses.map(|usage| self.shared.get(&(address, usage))?.upgrade());
+        let made: Vec<_> = made.into_iter().flatten().collect();
+        let pixels = made.first().and_then(|t| t.pixels.upgrade());
+        if !pixels.is_some_and(|p| p.release()) {
+            return;
+        }
+        for texture in made {
+            if !self.resting.iter().any(|(t, _)| Arc::ptr_eq(t, &texture)) {
+                self.resting.push((texture, self.turn));
+            }
         }
     }
 
@@ -345,23 +380,46 @@ impl MeshTextures {
         self.sent = 0;
     }
 
-    /// Forgets the textures no mesh holds any more.
+    /// Forgets the textures no mesh holds any more, but for some of the resting ones.
     pub(crate) fn prune(&mut self) {
+        self.turn += 1;
+        for (texture, last) in &mut self.resting {
+            if Arc::strong_count(texture) > 1 {
+                *last = self.turn;
+            }
+        }
+        self.resting
+            .sort_by_key(|(_, last)| std::cmp::Reverse(*last));
+        let (turn, mut bytes) = (self.turn, 0);
+        self.resting.retain(|(texture, last)| {
+            // Those of an asset that is gone cannot come back.
+            if texture.pixels.strong_count() == 0 {
+                return false;
+            }
+            if *last < turn {
+                bytes += texture.bytes;
+            }
+            bytes <= self.resting_bytes
+        });
         self.shared.retain(|_, t| t.strong_count() > 0);
     }
 
     pub(crate) fn usage(&self) -> Usage {
         let mut usage = Usage::default();
+        let resting: std::collections::HashSet<_> =
+            self.resting.iter().map(|(t, _)| Arc::as_ptr(t)).collect();
         for t in self.shared.values().chain(&self.outdated) {
             let Some(t) = t.upgrade() else {
                 continue;
             };
             // One of the strong references is the one just made.
-            let holders = Arc::strong_count(&t) as u64 - 1;
+            let held = 1 + u64::from(resting.contains(&Arc::as_ptr(&t)));
+            let holders = Arc::strong_count(&t) as u64 - held;
             usage.textures += usize::from(!t.outdated());
             usage.bytes += t.bytes;
             usage.separate_bytes += t.bytes * holders;
             usage.compressed += usize::from(t.compressed);
+            usage.from_file += usize::from(held > 1);
         }
         usage
     }
@@ -547,7 +605,7 @@ pub(crate) mod tests {
         };
         let image = |v: u8| Texture::new(8, 2, vec![v; 64]);
         let (a, b, other) = (image(7), image(7), image(8));
-        assert!(Arc::ptr_eq(&a.rgba, &b.rgba) && !Arc::ptr_eq(&a.rgba, &other.rgba));
+        assert!(Arc::ptr_eq(&a.pixels, &b.pixels) && !Arc::ptr_eq(&a.pixels, &other.pixels));
         let mut textures = MeshTextures::new(&device, &queue);
         let mut get = |image, usage| textures.get(&device, &queue, image, usage);
         let first = get(&a, Use::Color);
@@ -561,7 +619,7 @@ pub(crate) mod tests {
             textures,
             bytes,
             separate_bytes,
-            compressed: 0,
+            ..Default::default()
         };
         assert_eq!(textures.usage(), usage(3, 3 * bytes, 4 * bytes));
         drop((first, same, third));
@@ -820,6 +878,150 @@ pub(crate) mod tests {
         Texture::new(side, side, (0..side * side).flat_map(texel).collect())
     }
 
+    /// As from a picture file.
+    pub(crate) fn picture(shift: u32) -> Texture {
+        let texel = |i: u32| [(i % 64 * 2) as u8, (i / 64 * 2 + shift) as u8, 90, 255];
+        let rgba: Vec<u8> = (0..64 * 64).flat_map(texel).collect();
+        let mut file = vec![];
+        let mut encoder = png::Encoder::new(&mut file, 64, 64);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&rgba).unwrap();
+        writer.finish().unwrap();
+        axiom_animation::import::texture(&file).unwrap()
+    }
+
+    fn finish(textures: &mut MeshTextures, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let started = std::time::Instant::now();
+        while textures.jobs.waiting() > 0 {
+            textures.poll(device, queue);
+            assert!(started.elapsed().as_secs() < 60);
+        }
+        textures.submit(queue);
+    }
+
+    #[test]
+    fn pixels_leave_main_memory_once_the_gpu_has_them_compressed() {
+        let Some((device, queue)) = compressing_device() else {
+            return;
+        };
+        let image = picture(1);
+        let mut textures = MeshTextures::new(&device, &queue);
+        let uses = [Use::Color, Use::Normal];
+        let plain = uses.map(|usage| textures.get(&device, &queue, &image, usage));
+        // One after the other: the second still needs them.
+        textures.jobs.workers = 1;
+        while textures.usage().compressed == 0 {
+            textures.poll(&device, &queue);
+        }
+        assert!(image.pixels.kept() && textures.usage().from_file == 0);
+        finish(&mut textures, &device, &queue);
+        assert!(!image.pixels.kept());
+        drop(plain);
+        textures.poll(&device, &queue);
+        assert!(!textures.replacing());
+        let bytes = axiom_texture::compressed_bytes(64, 64);
+        let usage = |separate_bytes| Usage {
+            textures: 2,
+            bytes: 2 * bytes,
+            separate_bytes,
+            compressed: 2,
+            from_file: 2,
+        };
+        // No mesh has one; they wait for the next that does.
+        textures.prune();
+        assert_eq!(textures.usage(), usage(0));
+        let color = textures.get(&device, &queue, &image, Use::Color);
+        assert!(color.compressed && textures.jobs.waiting() == 0);
+        assert_eq!(textures.usage(), usage(bytes));
+        // Only the one that nobody has takes of the room.
+        textures.resting_bytes = bytes;
+        textures.prune();
+        assert_eq!(textures.usage(), usage(bytes));
+        // With less room the one that nobody has goes.
+        textures.resting_bytes = bytes - 1;
+        textures.prune();
+        assert_eq!(textures.usage().textures, 1);
+        drop(color);
+        textures.prune();
+        assert_eq!(textures.usage(), Usage::default());
+        // Made again from the file, and compressed again.
+        textures.resting_bytes = bytes;
+        let color = textures.get(&device, &queue, &image, Use::Color);
+        assert!(!color.compressed && !image.pixels.kept());
+        textures.submit(&queue);
+        let texels = level(&device, &queue, &color.texture, 0);
+        assert_eq!(texels[64 * 3 + 5], [10, 7, 90, 255]);
+        finish(&mut textures, &device, &queue);
+        drop(color);
+        textures.prune();
+        assert_eq!(textures.usage().from_file, 1);
+        // The asset is gone.
+        drop(image);
+        textures.prune();
+        assert_eq!(textures.usage(), Usage::default());
+        device.poll(wgpu::Maintain::Wait);
+    }
+
+    /// Both uses of an image are ready in the same frame.
+    #[test]
+    fn a_plain_texture_does_not_rest_beside_its_compressed_one() {
+        let Some((device, queue)) = compressing_device() else {
+            return;
+        };
+        let image = picture(5);
+        let mut textures = MeshTextures::new(&device, &queue);
+        textures.jobs.enabled = false;
+        let uses = [Use::Color, Use::Normal];
+        let plain = uses.map(|usage| textures.get(&device, &queue, &image, usage));
+        textures.submit(&queue);
+        for usage in uses {
+            let ready = Ready {
+                key: (Arc::as_ptr(&image.pixels) as usize, usage),
+                size: (64, 64),
+                bytes: vec![0; axiom_texture::compressed_bytes(64, 64) as usize],
+            };
+            textures.replace(&device, &queue, ready);
+        }
+        assert!(textures.replacing());
+        drop(plain);
+        textures.poll(&device, &queue);
+        assert!(!textures.replacing());
+        let usage = textures.usage();
+        assert_eq!((usage.textures, usage.from_file), (2, 2));
+        device.poll(wgpu::Maintain::Wait);
+    }
+
+    #[test]
+    fn the_resting_textures_used_last_stay() {
+        let Some((device, queue)) = compressing_device() else {
+            return;
+        };
+        let images = [2, 3, 4].map(picture);
+        let mut textures = MeshTextures::new(&device, &queue);
+        textures.resting_bytes = 2 * axiom_texture::compressed_bytes(64, 64);
+        let mut get = |i: usize| {
+            let texture = textures.get(&device, &queue, &images[i], Use::Color);
+            finish(&mut textures, &device, &queue);
+            drop(texture);
+            let texture = textures.get(&device, &queue, &images[i], Use::Color);
+            assert!(texture.compressed);
+            textures.prune();
+            drop(texture);
+            textures.prune();
+            let there = |image: &Texture| {
+                let key = (Arc::as_ptr(&image.pixels) as usize, Use::Color);
+                textures.shared.contains_key(&key)
+            };
+            [0, 1, 2].map(|i| there(&images[i]))
+        };
+        assert_eq!(get(0), [true, false, false]);
+        assert_eq!(get(1), [true, true, false]);
+        assert_eq!(get(0), [true, true, false]);
+        assert_eq!(get(2), [true, false, true]);
+        device.poll(wgpu::Maintain::Wait);
+    }
+
     #[test]
     fn a_compressed_texture_takes_the_place_of_the_plain_one() {
         let Some((device, queue)) = compressing_device() else {
@@ -855,6 +1057,7 @@ pub(crate) mod tests {
             bytes: small,
             separate_bytes: small,
             compressed: 1,
+            from_file: 0,
         };
         assert_eq!(textures.usage(), only);
         textures.submit(&queue);

@@ -424,13 +424,13 @@ fn equal_images_share_their_pixels_while_one_is_alive() {
     use std::sync::Arc;
     let image = |width, height, v| Texture::new(width, height, vec![v; 32]);
     let first = image(4, 2, 201);
-    assert!(Arc::ptr_eq(&first.rgba, &image(4, 2, 201).rgba));
-    assert!(!Arc::ptr_eq(&first.rgba, &image(4, 2, 202).rgba));
+    assert!(Arc::ptr_eq(&first.pixels, &image(4, 2, 201).pixels));
+    assert!(!Arc::ptr_eq(&first.pixels, &image(4, 2, 202).pixels));
     assert!(
-        !Arc::ptr_eq(&first.rgba, &image(2, 4, 201).rgba),
+        !Arc::ptr_eq(&first.pixels, &image(2, 4, 201).pixels),
         "the same bytes in another shape are another image"
     );
-    let gone = Arc::downgrade(&first.rgba);
+    let gone = Arc::downgrade(&first.pixels);
     drop(first);
     assert!(gone.upgrade().is_none(), "nothing keeps unused pixels");
 }

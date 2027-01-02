@@ -322,43 +322,116 @@ pub struct Texture {
     pub width: u32,
     pub height: u32,
     /// Equal images made by [`Texture::new`] have the same `Arc`, whichever asset holds them.
-    pub rgba: std::sync::Arc<Vec<u8>>,
-    /// Hash of the pixels [`Texture::new`] was given.
-    content: u64,
+    pub pixels: std::sync::Arc<Pixels>,
 }
 impl Texture {
     /// Takes the pixels of a live texture with the same content when there is one.
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
         use std::hash::{DefaultHasher, Hasher};
         use std::sync::{Arc, Mutex, PoisonError, Weak};
-        type Pixels = std::collections::HashMap<(u32, u32, u64), Weak<Vec<u8>>>;
-        static LIVE: Mutex<Option<Pixels>> = Mutex::new(None);
+        type Live = std::collections::HashMap<(u32, u32, u64), Weak<Pixels>>;
+        static LIVE: Mutex<Option<Live>> = Mutex::new(None);
         let mut hasher = DefaultHasher::new();
         hasher.write(&rgba);
         let content = hasher.finish();
         let key = (width, height, content);
-        let live = |pixels: &Option<Pixels>| pixels.as_ref()?.get(&key)?.upgrade();
+        let live = |pixels: &Option<Live>| pixels.as_ref()?.get(&key)?.upgrade();
         let known = live(&LIVE.lock().unwrap_or_else(PoisonError::into_inner));
         // Compared outside the lock.
-        let known = known.filter(|known| **known == rgba);
-        let rgba = known.unwrap_or_else(|| {
+        let known = known.filter(|known| *known.read() == rgba);
+        let pixels = known.unwrap_or_else(|| {
             let mut all = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
             // Another thread may have loaded the same image meanwhile.
-            if let Some(known) = live(&all).filter(|known| **known == rgba) {
+            if let Some(known) = live(&all).filter(|known| *known.read() == rgba) {
                 return known;
             }
-            let rgba = Arc::new(rgba);
+            let pixels = Arc::new(Pixels::new(rgba, content));
             let all = all.get_or_insert_default();
             all.retain(|_, pixels| pixels.strong_count() > 0);
-            all.insert(key, Arc::downgrade(&rgba));
-            rgba
+            all.insert(key, Arc::downgrade(&pixels));
+            pixels
         });
         Self {
             width,
             height,
-            rgba,
-            content,
+            pixels,
         }
+    }
+}
+/// The pixels of a [`Texture`], RGBA, four bytes each. Those of a picture file need not stay in
+/// memory: after [`Self::release`] they are decoded again when somebody reads them.
+pub struct Pixels {
+    len: usize,
+    content: u64,
+    kept: std::sync::Mutex<Option<std::sync::Arc<Vec<u8>>>>,
+    /// Those last read, for as long as somebody has them. Locked while they are decoded.
+    last: std::sync::Mutex<std::sync::Weak<Vec<u8>>>,
+    /// The picture file they came from, when it is much smaller.
+    file: std::sync::OnceLock<Box<[u8]>>,
+}
+impl Pixels {
+    /// Images with fewer bytes always keep their pixels.
+    const SMALL: usize = 64 * 64 * 4;
+
+    fn new(rgba: Vec<u8>, content: u64) -> Self {
+        let (len, rgba) = (rgba.len(), std::sync::Arc::new(rgba));
+        Self {
+            len,
+            content,
+            last: std::sync::Mutex::new(std::sync::Arc::downgrade(&rgba)),
+            kept: std::sync::Mutex::new(Some(rgba)),
+            file: Default::default(),
+        }
+    }
+    /// Keeps `bytes`, a picture file with these pixels, to read them from later.
+    pub(crate) fn came_from(&self, bytes: &[u8]) {
+        if self.len >= Self::SMALL && bytes.len() <= self.len / 2 {
+            self.file.get_or_init(|| bytes.into());
+        }
+    }
+    /// The pixels. Decoding them again can take many milliseconds, see [`Self::kept`].
+    pub fn read(&self) -> std::sync::Arc<Vec<u8>> {
+        use std::sync::{Arc, PoisonError};
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pixels) = &*kept {
+            return pixels.clone();
+        }
+        drop(kept);
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        last.upgrade().unwrap_or_else(|| {
+            let file = self.file.get().expect("released only with a file");
+            let pixels = import::decode_again(file).expect("it was decoded before");
+            let pixels = Arc::new(pixels);
+            *last = Arc::downgrade(&pixels);
+            pixels
+        })
+    }
+    /// Lets go of the pixels when they can be decoded again. Whether they are gone.
+    pub fn release(&self) -> bool {
+        let released = self.file.get().is_some();
+        if released {
+            *(self.kept.lock()).unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        released
+    }
+    /// Whether [`Self::read`] has nothing to decode.
+    pub fn kept(&self) -> bool {
+        (self.kept.lock())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+    /// How many bytes [`Self::read`] gives.
+    pub fn bytes(&self) -> usize {
+        self.len
+    }
+    /// A hash of the pixels.
+    pub fn content(&self) -> u64 {
+        self.content
+    }
+}
+impl std::fmt::Debug for Pixels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes, content {:016x}", self.len, self.content)
     }
 }
 fn default_uv_scale() -> [f32; 2] {

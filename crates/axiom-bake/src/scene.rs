@@ -14,11 +14,30 @@ use axiom_runtime::{
     WorldRuntime,
 };
 use glam::{Mat4, Vec2, Vec3};
+use std::sync::Arc;
+
+/// A texture with its pixels at hand.
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<Vec<u8>>,
+}
+
+impl From<&Texture> for Picture {
+    fn from(texture: &Texture) -> Self {
+        Self {
+            width: texture.width,
+            height: texture.height,
+            // Once in memory, however many paints have it.
+            rgba: texture.pixels.read(),
+        }
+    }
+}
 
 pub struct Paint {
     /// Share of the light that comes back, times what the picture shows.
     pub color: Vec3,
-    pub picture: Option<Texture>,
+    pub picture: Option<Picture>,
     /// There is nothing where the picture times the first number is below the second.
     pub cutout: Option<[f32; 2]>,
     /// Its back is seen too.
@@ -44,7 +63,7 @@ impl Scene {
     }
 
     /// Of the picture where the ray hits, repeated beyond its edges.
-    fn texel(&self, picture: &Texture, hit: &Hit) -> [u8; 4] {
+    fn texel(&self, picture: &Picture, hit: &Hit) -> [u8; 4] {
         let [a, b, c] = self.uv[hit.triangle as usize];
         let uv = a * (1.0 - hit.u - hit.v) + b * hit.u + c * hit.v;
         let at = |v: f32, size: u32| ((v.rem_euclid(1.0) * size as f32) as u32).min(size - 1);
@@ -227,7 +246,7 @@ impl Builder {
             let texture = material.texture.and_then(|t| mesh.asset.textures.get(t));
             let paint = self.paint(Paint {
                 color: albedo(Vec3::new(r, g, b), metallic),
-                picture: texture.cloned(),
+                picture: texture.map(Picture::from),
                 cutout: match material.alpha {
                     // As the shader: what cannot be seen at all is a hole too.
                     AlphaMode::Mask(least) => Some([alpha, least.max(0.003)]),
@@ -575,7 +594,7 @@ mod tests {
         let mut builder = Builder::default();
         let paint = builder.paint(Paint {
             color: Vec3::new(1.0, 0.5, 0.0),
-            picture: Some(Texture::new(2, 2, picture.concat())),
+            picture: Some((&Texture::new(2, 2, picture.concat())).into()),
             cutout: Some([1.0, 0.5]),
             double_sided: false,
         });

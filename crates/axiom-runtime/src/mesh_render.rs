@@ -1955,7 +1955,11 @@ impl MeshRenderer {
     fn forget_unseen(&mut self, keep: BTreeSet<String>) {
         // Those that stay are as before until the frame changes, or a texture of theirs does. A
         // world that is gone is freed some time after that.
-        let look = self.textures.replacing() || self.lightmaps.epoch.is_multiple_of(LOOK);
+        let now = self.lightmaps.epoch.is_multiple_of(LOOK);
+        if now {
+            self.textures.prune();
+        }
+        let look = self.textures.replacing() || now;
         if keep == self.seen && !(look && self.meshes.len() > keep.len()) {
             return;
         }
@@ -3114,6 +3118,56 @@ pub(crate) mod tests {
         assert_eq!(geometry(&meshes), before);
         let usage = meshes.textures.usage();
         assert_eq!((usage.textures, usage.compressed), (1, 1));
+        device.poll(wgpu::Maintain::Wait);
+    }
+
+    /// The compressed texture of a model that left stays while the world has the model, and goes
+    /// some time after that without a change of the frame.
+    #[test]
+    fn a_resting_texture_goes_with_its_asset() {
+        use crate::mesh_textures::tests::{compressing_device, picture};
+        let Some((device, queue)) = compressing_device() else {
+            return;
+        };
+        let mut meshes = renderer(&device, &queue);
+        let mut frame = ball().render_frame().meshes.remove(0);
+        let mut asset = (*frame.asset).clone();
+        asset.textures = vec![picture(6)];
+        asset.materials[0].texture = Some(0);
+        frame.asset = Arc::new(asset);
+        assert!(!frame.static_geometry);
+        let prepare = |meshes: &mut MeshRenderer, frames: &[MeshFrame]| {
+            meshes
+                .prepare(
+                    &device,
+                    &queue,
+                    frames,
+                    &Default::default(),
+                    true,
+                    &BTreeMap::new(),
+                    &mut |_: &str| unreachable!("no lightmap"),
+                    &|_| false,
+                )
+                .unwrap();
+            let usage = meshes.textures.usage();
+            (usage.textures, usage.from_file)
+        };
+        let started = std::time::Instant::now();
+        let frames = [frame];
+        while prepare(&mut meshes, &frames) != (1, 1) || meshes.textures_pending() {
+            assert!(started.elapsed().as_secs() < 60);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        for _ in 0..=LOOK {
+            assert_eq!(prepare(&mut meshes, &[]), (1, 1));
+        }
+        assert!(meshes.meshes.is_empty());
+        drop(frames);
+        let mut later = 0;
+        while prepare(&mut meshes, &[]) != (0, 0) {
+            later += 1;
+            assert!(later <= LOOK);
+        }
         device.poll(wgpu::Maintain::Wait);
     }
 

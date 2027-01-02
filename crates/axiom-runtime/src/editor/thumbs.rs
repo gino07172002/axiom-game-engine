@@ -687,7 +687,7 @@ fn one(
             }
             let texture = axiom_animation::import::texture(bytes.as_deref().unwrap_or_default())
                 .map_err(text)?;
-            fit(texture.width, texture.height, &texture.rgba)
+            fit(texture.width, texture.height, &texture.pixels.read())
         }
         (Source::File { path, options }, _) => {
             let options: axiom_animation::import::ImportOptions =
@@ -842,7 +842,7 @@ impl Mesh {
         for m in &asset.materials {
             let mut color = m.color;
             if let Some(t) = m.texture.and_then(|i| asset.textures.get(i)) {
-                let average = average(&t.rgba);
+                let average = average(&t.pixels.read());
                 for c in 0..3 {
                     color[c] *= average[c];
                 }
