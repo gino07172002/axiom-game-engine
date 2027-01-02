@@ -2,6 +2,10 @@
 //! drawn on it or cleared never arrives, for as long as it lives. Seen with an NVIDIA MX150
 //! (driver 566.14, Vulkan) after some 10 to 15 seconds: a window that was minimized, or a long
 //! load. The next texture is a good one, so a small one goes first.
+//!
+//! With several devices at a time it does not take seconds: of six that each waited for the GPU
+//! (`Maintain::Wait`, or for the submission before the last) and then made a texture and wrote to
+//! it, 66 of some 1,800 such textures stayed empty, and none of some 600 with the small one first.
 use std::time::{Duration, Instant};
 
 /// Shorter than any idle time that gave a dead texture.

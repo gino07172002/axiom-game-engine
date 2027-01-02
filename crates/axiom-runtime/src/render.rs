@@ -2974,6 +2974,7 @@ impl Renderer {
             "bytes": usage.bytes,
             "separate_bytes": usage.separate_bytes,
             "compressed": usage.compressed,
+            "spare_models": self.meshes.spare(),
             "waiting": jobs.waiting(),
             "encoded": stats.encoded,
             "from_cache": stats.from_cache,

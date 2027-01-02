@@ -29,7 +29,9 @@ fn compressed_format(usage: Use) -> wgpu::TextureFormat {
 /// A texture on the GPU. It lives as long as some mesh holds it.
 pub(crate) struct Shared {
     pub(crate) view: wgpu::TextureView,
-    bytes: u64,
+    #[cfg(test)]
+    texture: wgpu::Texture,
+    pub(crate) bytes: u64,
     compressed: bool,
     /// The compressed one that takes its place.
     next: OnceLock<Arc<Shared>>,
@@ -58,10 +60,18 @@ pub(crate) struct MeshTextures {
     halve_normal: wgpu::RenderPipeline,
     /// The levels of the textures made since the last [`Self::submit`].
     encoder: Option<wgpu::CommandEncoder>,
+    /// Bytes handed to the GPU since it last took all there was, and how many at most.
+    sent: usize,
+    portion: usize,
     pub(crate) jobs: TextureJobs,
     /// Those with a compressed one in their place that some mesh still shows.
     outdated: Vec<Weak<Shared>>,
 }
+
+/// Bytes of textures that one frame uploads before it waits for the GPU to have taken them. What
+/// they pass through grows to what is under way at a time, and the driver keeps much of it: with
+/// all of a large world in one go that was hundreds of megabytes.
+const PORTION: usize = 32 << 20;
 
 /// `observe` -> `metrics.mesh_textures`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -156,6 +166,8 @@ impl MeshTextures {
             halve_normal: halve("average_normal", plain_format(Use::Normal)),
             halve_layout,
             encoder: None,
+            sent: 0,
+            portion: PORTION,
             jobs: TextureJobs::new(
                 (device.features()).contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
             ),
@@ -178,6 +190,15 @@ impl MeshTextures {
         let (width, height) = (image.width, image.height);
         let levels = width.max(height).max(1).ilog2() + 1;
         let format = plain_format(usage);
+        if self.sent > 0 && self.sent + image.rgba.len() > self.portion {
+            queue.submit([]);
+            device.poll(wgpu::Maintain::Wait);
+            self.sent = 0;
+        }
+        if self.sent == 0 {
+            crate::gpu_idle::take_dead_texture(device);
+        }
+        self.sent += image.rgba.len();
         let (texture, view) = upload(device, queue, width, height, &image.rgba, format, levels);
         self.make_levels(device, &texture, usage);
         let bytes = (0..levels)
@@ -185,6 +206,8 @@ impl MeshTextures {
             .sum();
         let texture = Arc::new(Shared {
             view,
+            #[cfg(test)]
+            texture,
             bytes,
             compressed: false,
             next: OnceLock::new(),
@@ -197,7 +220,11 @@ impl MeshTextures {
 
     /// Takes over the textures that were compressed meanwhile.
     pub(crate) fn poll(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        for ready in self.jobs.poll() {
+        let ready = self.jobs.poll();
+        if !ready.is_empty() {
+            crate::gpu_idle::take_dead_texture(device);
+        }
+        for ready in ready {
             self.replace(device, queue, ready);
         }
         self.outdated.retain(|t| t.strong_count() > 0);
@@ -206,6 +233,12 @@ impl MeshTextures {
     /// Whether some mesh still shows a texture that has a compressed one in its place.
     pub(crate) fn replacing(&self) -> bool {
         !self.outdated.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn outdate(&mut self, old: &Arc<Shared>, new: Arc<Shared>) {
+        assert!(old.next.set(new).is_ok());
+        self.outdated.push(Arc::downgrade(old));
     }
 
     fn replace(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ready: Ready) {
@@ -239,6 +272,8 @@ impl MeshTextures {
         );
         let new = Arc::new(Shared {
             view: texture.create_view(&Default::default()),
+            #[cfg(test)]
+            texture,
             bytes: ready.bytes.len() as u64,
             compressed: true,
             next: OnceLock::new(),
@@ -307,6 +342,7 @@ impl MeshTextures {
         if let Some(encoder) = self.encoder.take() {
             queue.submit([encoder.finish()]);
         }
+        self.sent = 0;
     }
 
     /// Forgets the textures no mesh holds any more.
@@ -534,6 +570,45 @@ pub(crate) mod tests {
         assert_eq!(textures.usage(), usage(1, bytes, bytes));
         assert_eq!(textures.shared.len(), 1);
         device.poll(wgpu::Maintain::Wait);
+    }
+
+    #[test]
+    fn many_textures_of_a_frame_are_uploaded_in_portions() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut textures = MeshTextures::new(&device, &queue);
+        textures.portion = 200;
+        let image = |v: u8, width: u32| Texture::new(width, 4, vec![v; width as usize * 16]);
+        let images = [
+            image(21, 4),
+            image(22, 4),
+            image(23, 4),
+            image(24, 4),
+            // Larger than a portion.
+            image(25, 16),
+            image(26, 4),
+        ];
+        let mut made = vec![];
+        for (image, sent) in images.iter().zip([64, 128, 192, 64, 256, 64]) {
+            made.push(textures.get(&device, &queue, image, Use::Color));
+            assert_eq!(textures.sent, sent);
+        }
+        // One that is there already is not sent again.
+        textures.get(&device, &queue, &images[0], Use::Color);
+        assert_eq!(textures.sent, 64);
+        textures.submit(&queue);
+        assert_eq!(textures.sent, 0);
+        // Also those of the earlier portions have their smaller levels.
+        for (texture, v) in made.iter().zip(21..) {
+            for l in 0..2 {
+                let texels = level(&device, &queue, &texture.texture, l);
+                assert!(
+                    texels.iter().all(|t| near(*t, [v; 4])),
+                    "{v} level {l}: {texels:?}"
+                );
+            }
+        }
     }
 
     /// Four numbers from 0 to 1 per texel of a level, as a shader reads them.

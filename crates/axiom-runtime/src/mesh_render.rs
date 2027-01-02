@@ -278,7 +278,16 @@ struct Mesh {
     bounds: (glam::Vec3, glam::Vec3),
     /// The decal image bound into materials (rebuilt when the entity's decal changes).
     decal: Option<std::sync::Arc<crate::mesh_style::DecalImage>>,
+    /// The turn of [`MeshRenderer::forget_unseen`] in which no frame had it any more.
+    left: u64,
 }
+/// Bytes that models no frame shows may have on the GPU beside those of the frame. They are there
+/// for the camera to turn back to: uploading some again takes longer than a frame has.
+const SPARE_BYTES: u64 = 256 << 20;
+/// Every how many frames it is looked whether the world still has them.
+const LOOK: u64 = 256;
+/// What the keys in `meshes` of immutable models start with.
+const SHARED: &str = "shared:";
 pub struct MeshRenderer {
     camera: wgpu::BindGroup,
     camera_layout: wgpu::BindGroupLayout,
@@ -302,6 +311,10 @@ pub struct MeshRenderer {
     /// Clamped sampler of decal images (no repeat bleeding at the image border).
     decal_sampler: wgpu::Sampler,
     meshes: BTreeMap<String, Mesh>,
+    /// Those of `meshes` that the last frame had.
+    seen: BTreeSet<String>,
+    turn: u64,
+    spare_bytes: u64,
     textures: MeshTextures,
     active: Vec<ActiveMesh>,
     /// The meshes that cast shadows, those with one geometry together: first the `casting` that
@@ -1319,6 +1332,9 @@ impl MeshRenderer {
             wireframe_hdr: None,
             decal_sampler,
             meshes: BTreeMap::new(),
+            seen: BTreeSet::new(),
+            turn: 0,
+            spare_bytes: SPARE_BYTES,
             textures: MeshTextures::new(device, queue),
             active: vec![],
             places: place_buffer(device, FIRST_TRANSFORMS),
@@ -1525,7 +1541,7 @@ impl MeshRenderer {
             // Repeated immutable static meshes without a per-entity decal share ONE GPU buffer
             // and texture/bind-group set keyed by asset key instead of duplicating per entity.
             let key = if frame.static_geometry && image.is_none() {
-                format!("shared:{}", frame.asset.key)
+                format!("{SHARED}{}", frame.asset.key)
             } else {
                 format!("{}:{}", frame.id, frame.asset.key)
             };
@@ -1677,6 +1693,7 @@ impl MeshRenderer {
                     textures,
                     bounds: Default::default(),
                     decal: image,
+                    left: 0,
                 }
             });
             if !mesh
@@ -1928,14 +1945,63 @@ impl MeshRenderer {
         }
         drop(replaced);
         self.textures.submit(queue);
-        let before = self.meshes.len();
-        self.meshes.retain(|k, _| keep.contains(k));
-        if self.meshes.len() < before {
-            self.textures.prune();
-        }
+        self.forget_unseen(keep);
         self.lightmaps.prune();
         self.active = active;
         Ok(())
+    }
+    /// Keeps the meshes of a frame, and of the others those that can come back soon: the shared
+    /// ones that were there last, as many as `spare_bytes` hold.
+    fn forget_unseen(&mut self, keep: BTreeSet<String>) {
+        // Those that stay are as before until the frame changes, or a texture of theirs does. A
+        // world that is gone is freed some time after that.
+        let look = self.textures.replacing() || self.lightmaps.epoch.is_multiple_of(LOOK);
+        if keep == self.seen && !(look && self.meshes.len() > keep.len()) {
+            return;
+        }
+        self.turn += 1;
+        for key in self.seen.difference(&keep) {
+            if let Some(mesh) = self.meshes.get_mut(key) {
+                mesh.left = self.turn;
+            }
+        }
+        self.seen = keep;
+        let before = self.meshes.len();
+        // With an old texture it would hold that beside the compressed one.
+        let lasts = |key: &String, mesh: &Mesh| {
+            key.starts_with(SHARED)
+                && (mesh.uploaded.as_ref()).is_some_and(|v| Arc::strong_count(v) > 1)
+                && !mesh.textures.iter().any(|t| t.outdated())
+        };
+        self.meshes
+            .retain(|key, mesh| self.seen.contains(key) || lasts(key, mesh));
+        let (shown, mut spare): (Vec<_>, Vec<_>) =
+            (self.meshes.iter()).partition(|(key, _)| self.seen.contains(*key));
+        spare.sort_by_key(|(_, mesh)| std::cmp::Reverse(mesh.left));
+        // A texture counts once, and not when the frame has it too.
+        let textures = shown.iter().flat_map(|(_, mesh)| &mesh.textures);
+        let mut counted: BTreeSet<_> = textures.map(Arc::as_ptr).collect();
+        let mut bytes = 0;
+        let over = spare.iter().filter(|(_, mesh)| {
+            bytes += mesh.vertices.size() + mesh.indices.size();
+            for texture in &mesh.textures {
+                if counted.insert(Arc::as_ptr(texture)) {
+                    bytes += texture.bytes;
+                }
+            }
+            bytes > self.spare_bytes
+        });
+        let over: Vec<String> = over.map(|(key, _)| (*key).clone()).collect();
+        for key in &over {
+            self.meshes.remove(key);
+        }
+        if self.meshes.len() < before {
+            self.textures.prune();
+        }
+    }
+    /// Models on the GPU that the last frame did not show.
+    pub(crate) fn spare(&self) -> usize {
+        self.meshes.len().saturating_sub(self.seen.len())
     }
     pub(crate) fn textures(&self) -> &MeshTextures {
         &self.textures
@@ -3170,6 +3236,114 @@ pub(crate) mod tests {
             AlphaMode::Opaque,
             false
         ));
+    }
+
+    /// What the camera turned away from is still there when it turns back, as long as the world
+    /// has it and it is not too much.
+    #[test]
+    fn models_out_of_view_stay_for_a_while() {
+        let Some((device, queue)) = crate::mesh_textures::tests::device() else {
+            return;
+        };
+        let mut meshes = renderer(&device, &queue);
+        let ball = ball();
+        let image = |v: u8| axiom_animation::Texture::new(8, 8, vec![v; 256]);
+        // Each with a texture of its own, the last two with the same.
+        let mut assets: Vec<_> = [31, 32, 33, 33]
+            .into_iter()
+            .zip(0..)
+            .map(|(v, i)| {
+                let frame = ball.render_frame().meshes.remove(0);
+                let mut asset = (*frame.asset).clone();
+                asset.key = format!("model {i}");
+                asset.textures = vec![image(v)];
+                asset.materials[0].texture = Some(0);
+                (Arc::new(asset), Arc::new((*frame.vertices).clone()))
+            })
+            .collect();
+        let show = |meshes: &mut MeshRenderer, assets: &[(Arc<_>, Arc<_>)], which: &[usize]| {
+            let frame = |i: &usize| {
+                let mut frame = ball.render_frame().meshes.remove(0);
+                frame.static_geometry = true;
+                (frame.asset, frame.vertices) = assets[*i].clone();
+                frame
+            };
+            let frames: Vec<_> = which.iter().map(frame).collect();
+            meshes
+                .prepare(
+                    &device,
+                    &queue,
+                    &frames,
+                    &Default::default(),
+                    true,
+                    &BTreeMap::new(),
+                    &mut |_: &str| unreachable!("no lightmap"),
+                    &|_| false,
+                )
+                .unwrap();
+            let held = meshes.meshes.keys();
+            let held: Vec<_> = held.map(|k| k[k.len() - 1..].to_owned()).collect();
+            (held.concat(), meshes.spare())
+        };
+        let held = |keys: &str, spare| (keys.to_owned(), spare);
+        assert_eq!(show(&mut meshes, &assets, &[0, 1]), held("01", 0));
+        let first = meshes.meshes["shared:model 0"].vertices.clone();
+        assert_eq!(show(&mut meshes, &assets, &[1, 2]), held("012", 1));
+        assert_eq!(show(&mut meshes, &assets, &[0]), held("012", 2));
+        assert!(meshes.meshes["shared:model 0"].vertices == first);
+        // Less room: the one that left first goes.
+        let one = &meshes.meshes["shared:model 1"];
+        let geometry = one.vertices.size() + one.indices.size();
+        let texture = one.textures[0].bytes;
+        assert_eq!(show(&mut meshes, &assets, &[1]), held("012", 2));
+        assert_eq!(show(&mut meshes, &assets, &[1, 3]), held("0123", 2));
+        // The texture of 2 is in the frame already.
+        meshes.spare_bytes = 3 * geometry + 2 * texture;
+        assert_eq!(show(&mut meshes, &assets, &[3]), held("0123", 3));
+        meshes.spare_bytes = 2 * geometry + 2 * texture;
+        assert_eq!(show(&mut meshes, &assets, &[1, 3]), held("0123", 2));
+        assert_eq!(show(&mut meshes, &assets, &[3]), held("013", 2));
+        meshes.spare_bytes = geometry + texture;
+        assert_eq!(show(&mut meshes, &assets, &[1, 3]), held("013", 1));
+        assert_eq!(show(&mut meshes, &assets, &[3]), held("13", 1));
+        assert_eq!(meshes.textures().usage().textures, 2);
+        // The world is gone: found out after a while without a change of the frame.
+        assets.remove(1);
+        let mut frames = 0;
+        while show(&mut meshes, &assets, &[2]).1 > 0 {
+            frames += 1;
+            assert!(frames <= LOOK);
+        }
+        // Nor does one stay whose texture has a compressed one in its place.
+        assert_eq!(show(&mut meshes, &assets, &[0]), held("03", 1));
+        let texture = |name| meshes.meshes[name].textures[0].clone();
+        let (old, new) = (texture("shared:model 3"), texture("shared:model 0"));
+        meshes.textures.outdate(&old, new);
+        assert_eq!(show(&mut meshes, &assets, &[0]), held("0", 0));
+        drop(old);
+        // One of an entity itself does not stay.
+        let mut own = ball.render_frame().meshes;
+        assert!(!own[0].static_geometry);
+        own[0].id = "own".into();
+        let mut prepare = |frames: &[MeshFrame]| {
+            meshes
+                .prepare(
+                    &device,
+                    &queue,
+                    frames,
+                    &Default::default(),
+                    true,
+                    &BTreeMap::new(),
+                    &mut |_: &str| unreachable!("no lightmap"),
+                    &|_| false,
+                )
+                .unwrap();
+            meshes.spare()
+        };
+        assert_eq!(prepare(&own), 1);
+        assert_eq!(prepare(&[]), 1);
+        assert!(meshes.meshes.contains_key("shared:model 0"));
+        device.poll(wgpu::Maintain::Wait);
     }
 
     /// Meshes with the same geometry and the same casting parts are one draw of the shadow pass;

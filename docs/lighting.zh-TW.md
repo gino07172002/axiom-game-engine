@@ -190,7 +190,7 @@
 - **影子**跟著畫面上的那個模型;不畫的那一段也沒有影子。**反射探針、光照貼圖烘焙與碰撞形狀**一律用完整的 `mesh`:攝影機走遠走近不會讓探針重拍。探針拍得到的物件因此兩個模型都會留在顯存裡。
 - `hidden`、`render.material_slots`、`render.toon`、`render.outline`、`render.decal` 照樣套用到每一段,以材質名稱對應,所以簡化模型請沿用同樣的材質名稱。`hidden` 的名稱只要求 `mesh` 有;`render.toon`、`render.outline`、`render.decal` 列出的材質與骨骼則每一段都要有。
 - **光照貼圖**:簡化模型的 `TEXCOORD_1` 和原本一樣時不用多寫。自己有一塊時寫 `lightmap_scale_offsets`,依 `render.lightmap` 的層序每層一個 `[su, sv, ou, ov]`;用的是同樣的那幾張圖與權重。烘焙工具只烘 `mesh`。
-- 所有模型在載入時就讀進記憶體,這個功能省的是繪製,不是載入時間或記憶體。整個畫面都沒用到的模型會離開顯存,再出現時重新上傳,和轉頭後再轉回來一樣。有沒有效看 `observe` 的 `draw`:`calls` 與 `triangles`。
+- 所有模型在載入時就讀進記憶體,這個功能省的是繪製,不是載入時間或記憶體。畫面沒用到的模型會在顯存裡留一陣子(見 `docs/materials.zh-TW.md`)。有沒有效看 `observe` 的 `draw`:`calls` 與 `triangles`。
 
 ### 平面反射(`render.planar_reflection`)
 
