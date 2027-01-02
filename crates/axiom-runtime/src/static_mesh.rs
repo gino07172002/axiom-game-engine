@@ -6,7 +6,7 @@
 //! culling per frame, and submits directly to `MeshRenderer` with zero CPU skinning and zero
 //! `animation.player` quota consumption.
 use crate::collision::{Solid, MAX_SOLID_TRIANGLES};
-use crate::presentation::{MeshFrame, RenderFrame, RenderView};
+use crate::presentation::{DrawnBy, MeshFrame, RenderFrame, RenderView};
 use crate::world::{ActionMap, RuntimeRegistry, RuntimeState, RuntimeSystem};
 use anyhow::{ensure, Context, Result};
 use axiom_animation::{
@@ -21,7 +21,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU8, AtomicUsize, Ordering},
     Arc, Mutex, OnceLock,
 };
 
@@ -85,6 +85,29 @@ impl From<CastShadow> for Value {
     }
 }
 
+/// What `render.static_mesh` shows from `distance` on in place of its `mesh`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshLod {
+    /// In metres from the nearest camera to the box around the model, as through a lens of
+    /// [`LOD_FOV`]: one that zooms in counts as nearer.
+    pub distance: f32,
+    /// Key in the `render.mesh_library` resource. None: nothing is shown from there on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<String>,
+    /// Its own places in the atlases of the `render.lightmap` of the entity, one for each
+    /// layer. None: it has the same TEXCOORD_1 as `mesh` of the component.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lightmap_scale_offsets: Vec<[f32; 4]>,
+}
+
+pub const MAX_LODS: usize = 4;
+/// The vertical field of view that `MeshLod::distance` is for.
+pub const LOD_FOV: f32 = 60.0;
+/// A camera comes this much nearer than `MeshLod::distance` before the finer model is back: one
+/// that stands there and shakes does not make it flicker.
+const LOD_BACK: f32 = 0.9;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StaticMesh {
@@ -98,6 +121,9 @@ pub struct StaticMesh {
     /// Optional semantic tags (e.g. `wall_exterior`, `room:hall`, `furniture`).
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Simpler models for further away, the nearest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lods: Vec<MeshLod>,
 }
 
 impl MeshLibrary {
@@ -128,6 +154,32 @@ impl StaticMesh {
             self.tags.len() <= 32 && self.tags.iter().all(|t| !t.is_empty() && t.len() <= 64),
             "render.static_mesh tags supports at most 32 non-empty tags"
         );
+        ensure!(
+            self.lods.len() <= MAX_LODS,
+            "render.static_mesh has at most {MAX_LODS} lods"
+        );
+        let mut before = 0.0;
+        for (i, lod) in self.lods.iter().enumerate() {
+            ensure!(
+                lod.distance.is_finite() && lod.distance > before && lod.distance <= 100_000.0,
+                "render.static_mesh lods/{i}: distance must be above {before} (that of the lod before) and at most 100000"
+            );
+            before = lod.distance;
+            match &lod.mesh {
+                Some(mesh) => axiom_core::valid_id(mesh)?,
+                None => ensure!(
+                    i + 1 == self.lods.len(),
+                    "render.static_mesh lods/{i}: only the last one can be without a mesh"
+                ),
+            }
+            let fits = |v: &[f32; 4]| {
+                v.iter().all(|v| v.is_finite() && v.abs() <= 1024.0) && v[0] != 0.0 && v[1] != 0.0
+            };
+            ensure!(
+                lod.lightmap_scale_offsets.iter().all(fits),
+                "render.static_mesh lods/{i}: lightmap_scale_offsets are numbers within -1024..1024 whose scale is not 0"
+            );
+        }
         Ok(())
     }
 }
@@ -259,7 +311,8 @@ fn load_cached(source: &MeshSource) -> Result<Arc<BakedStaticMesh>> {
     Ok(baked)
 }
 
-fn hidden_mask(asset: &Asset, hidden: &[String]) -> Result<PartMask> {
+/// `all`: each of the names has to be one of the model.
+fn hidden_mask(asset: &Asset, hidden: &[String], all: bool) -> Result<PartMask> {
     let mut mask: PartMask = [0; 4];
     if hidden.is_empty() {
         return Ok(mask);
@@ -277,19 +330,64 @@ fn hidden_mask(asset: &Asset, hidden: &[String]) -> Result<PartMask> {
                 matched = true;
             }
         }
-        ensure!(matched, "render.static_mesh hidden: unknown part '{name}'");
+        ensure!(
+            matched || !all,
+            "render.static_mesh hidden: unknown part '{name}'"
+        );
     }
     Ok(mask)
 }
 
-struct StaticEntry {
-    slot: usize,
+/// A model as one entity shows it.
+struct Look {
     mesh_id: String,
     baked: Arc<BakedStaticMesh>,
-    cast_shadow: CastShadow,
     hidden: PartMask,
     style: Option<Arc<crate::mesh_style::MeshStyle>>,
     lightmap: Option<Arc<crate::lightmap::MeshLightmap>>,
+}
+
+struct StaticEntry {
+    slot: usize,
+    full: Look,
+    cast_shadow: CastShadow,
+    /// From which distance on, and what then.
+    lods: Vec<(f32, Option<Look>)>,
+    /// How many of `lods` were passed when a camera last looked. Only for the picture.
+    passed: AtomicU8,
+    /// The box around all of its models.
+    bounds: (Vec3, Vec3),
+}
+
+impl StaticEntry {
+    /// What is shown to cameras that are `distance` away; None: nothing.
+    fn look(&self, distance: f32) -> Option<&Look> {
+        let before = usize::from(self.passed.load(Ordering::Relaxed));
+        let is_past = |(i, (from, _)): (usize, &(f32, Option<Look>))| {
+            distance >= if i < before { from * LOD_BACK } else { *from }
+        };
+        let passed = self.lods.iter().enumerate().rposition(is_past);
+        let passed = passed.map_or(0, |i| i + 1);
+        self.passed.store(passed as u8, Ordering::Relaxed);
+        match passed {
+            0 => Some(&self.full),
+            i => self.lods[i - 1].1.as_ref(),
+        }
+    }
+}
+
+/// How far a box is from the nearest of `views`, as [`MeshLod::distance`] counts.
+fn lod_distance(views: &[RenderView], min: Vec3, max: Vec3) -> f32 {
+    let usual = (LOD_FOV.to_radians() * 0.5).tan();
+    let from = |view: &RenderView| match view.camera.projection {
+        axiom_core::Projection::Perspective { fov_degrees } => {
+            let away = view.eye.distance(view.eye.clamp(min, max));
+            away * (fov_degrees.to_radians() * 0.5).tan() / usual
+        }
+        // Things are as large as at the distance where a lens shows as much.
+        axiom_core::Projection::Orthographic { height } => height * 0.5 / usual,
+    };
+    views.iter().map(from).fold(f32::INFINITY, f32::min)
 }
 
 pub struct StaticMeshSystem {
@@ -301,19 +399,20 @@ impl StaticMeshSystem {
     pub fn assets(&self) -> impl Iterator<Item = (&str, &str, &Arc<Asset>)> {
         self.entries
             .iter()
-            .map(|e| (e.mesh_id.as_str(), e.mesh_id.as_str(), &e.baked.asset))
+            .map(|e| &e.full)
+            .map(|l| (l.mesh_id.as_str(), l.mesh_id.as_str(), &l.baked.asset))
     }
 
+    /// Of each entity its model and the simpler ones.
     pub fn entity_assets<'a>(
         &'a self,
         state: &'a RuntimeState,
     ) -> impl Iterator<Item = (&'a str, &'a str, &'a Arc<Asset>)> {
-        self.entries.iter().map(move |e| {
-            (
-                state.compiled.entities[e.slot].id.as_str(),
-                e.mesh_id.as_str(),
-                &e.baked.asset,
-            )
+        self.entries.iter().flat_map(move |e| {
+            let id = state.compiled.entities[e.slot].id.as_str();
+            let lods = e.lods.iter().filter_map(|(_, look)| look.as_ref());
+            let looks = std::iter::once(&e.full).chain(lods);
+            looks.map(move |l| (id, l.mesh_id.as_str(), &l.baked.asset))
         })
     }
 }
@@ -430,24 +529,27 @@ impl RuntimeSystem for StaticMeshSystem {
             let e = &state.compiled.entities[entry.slot];
             let model = matrices[entry.slot];
             let mut pass_bounds = None;
+            let (mut look, mut in_probe) = (Some(&entry.full), true);
             let casts = entry.cast_shadow != CastShadow::No;
             let shown = entry.cast_shadow != CastShadow::Only;
             if !view_frustums.is_empty() {
-                let (wmin, wmax) =
-                    transform_aabb(model, entry.baked.local_min, entry.baked.local_max);
+                let (wmin, wmax) = transform_aabb(model, entry.bounds.0, entry.bounds.1);
                 let in_view = shown
                     && view_frustums
                         .iter()
                         .any(|planes| aabb_in_frustum(planes, wmin, wmax));
                 let in_shadow = casts && casting.maps(sun_map, (wmin, wmax));
-                let in_probe =
-                    (reaches.iter()).any(|reach| reach.needs((wmin, wmax), casts, &casting));
+                in_probe = (reaches.iter()).any(|reach| reach.needs((wmin, wmax), casts, &casting));
                 if !in_view && !in_shadow && !in_probe {
                     continue;
                 }
+                if !entry.lods.is_empty() {
+                    look = entry.look(lod_distance(&frame.views, wmin, wmax));
+                }
                 // A hook that moves vertices or an outline draws beside the bounds.
                 let outlined = || {
-                    let mut parts = entry.style.iter().flat_map(|s| &s.primitives);
+                    let looks = look.into_iter().chain([&entry.full]);
+                    let mut parts = looks.flat_map(|l| &l.style).flat_map(|s| &s.primitives);
                     parts.any(|p| p.outline != 0.0)
                 };
                 if !(in_view && self.rooms.is_none())
@@ -456,23 +558,36 @@ impl RuntimeSystem for StaticMeshSystem {
                     pass_bounds = Some((wmin, wmax));
                 }
             }
-            frame.meshes.push(MeshFrame {
-                id: e.id.clone(),
-                asset: entry.baked.asset.clone(),
-                vertices: entry.baked.vertices.clone(),
-                model,
-                material: e.material.as_ref().map(|m| m.id.clone()),
-                material_slots: e.material_slots.clone(),
-                surface: e.surface,
-                hidden: entry.hidden,
-                style: entry.style.clone(),
-                style_space: [model; 2],
-                cast_shadow: casts,
-                shown,
-                static_geometry: true,
-                lightmap: entry.lightmap.clone(),
-                pass_bounds,
-            });
+            let mut push = |look: &Look, drawn_by| {
+                frame.meshes.push(MeshFrame {
+                    id: e.id.clone(),
+                    asset: look.baked.asset.clone(),
+                    vertices: look.baked.vertices.clone(),
+                    model,
+                    material: e.material.as_ref().map(|m| m.id.clone()),
+                    material_slots: e.material_slots.clone(),
+                    surface: e.surface,
+                    hidden: look.hidden,
+                    style: look.style.clone(),
+                    style_space: [model; 2],
+                    cast_shadow: casts,
+                    shown,
+                    drawn_by,
+                    static_geometry: true,
+                    lightmap: look.lightmap.clone(),
+                    pass_bounds,
+                })
+            };
+            if look.is_some_and(|look| std::ptr::eq(look, &entry.full)) {
+                push(&entry.full, DrawnBy::All);
+                continue;
+            }
+            if let Some(look) = look {
+                push(look, DrawnBy::Cameras);
+            }
+            if in_probe {
+                push(&entry.full, DrawnBy::Probes);
+            }
         }
     }
 }
@@ -540,6 +655,19 @@ fn validate_world(w: &World) -> Result<()> {
                 format!("unknown mesh '{}' in {LIBRARY}", cfg.mesh),
             ));
         }
+        for (i, lod) in cfg.lods.iter().enumerate() {
+            let Some(mesh) = &lod.mesh else { continue };
+            if !(lib.as_ref()).is_some_and(|l| l.meshes.contains_key(mesh)) {
+                return Err(axiom_core::Diagnostic::error(
+                    "missing_static_mesh",
+                    format!(
+                        "/entities/@{}/components/{COMPONENT}/lods/{i}/mesh",
+                        axiom_core::local::escape(&e.id)
+                    ),
+                    format!("unknown mesh '{mesh}' in {LIBRARY}"),
+                ));
+            }
+        }
     }
     if count > 0 {
         ensure!(
@@ -601,7 +729,8 @@ pub fn register(r: &mut RuntimeRegistry) {
             "mesh": "mesh ID in render.mesh_library",
             "cast_shadow": "optional: true (default), false, or \"only\": it casts its shadow and is not seen itself (a simple stand-in for something that cannot cast one, such as foliage cut out by its texture)",
             "hidden": "optional array of material/mesh/node group names to hide",
-            "tags": "optional array of semantic tags (up to 32)"
+            "tags": "optional array of semantic tags (up to 32)",
+            "lods": "optional, up to 4, nearest first: [{distance, mesh?, lightmap_scale_offsets?}]: from distance metres on (camera to the box of the model, at 60 degrees vertical field of view; zooming in counts as nearer) mesh is shown in its place, or nothing (the last one only). Reflection probes and colliders keep the full model"
         }),
         |v| serde_json::from_value::<StaticMesh>(v.clone())?.validate(),
     );
@@ -623,7 +752,7 @@ pub fn register(r: &mut RuntimeRegistry) {
             "component": COMPONENT,
             "system": SYSTEM,
             "limits": {"library_meshes": MAX_LIBRARY_MESHES, "entities": MAX_STATIC_ENTITIES, "scene_vertices": MAX_SCENE_STATIC_VERTICES},
-            "features": ["multi-submesh PBR", "zero CPU skinning", "static AABB frustum culling", "unrestricted node/material hot reload", "render.surface / render.material / render.toon / render.outline / render.decal compatible"]
+            "features": ["multi-submesh PBR", "zero CPU skinning", "static AABB frustum culling", "simpler models by distance (lods)", "unrestricted node/material hot reload", "render.surface / render.material / render.toon / render.outline / render.decal compatible"]
         }),
     );
     r.factories.insert(SYSTEM.into(), |state| {
@@ -662,20 +791,42 @@ pub fn register(r: &mut RuntimeRegistry) {
                 continue;
             };
             let cfg: StaticMesh = serde_json::from_value(raw.clone())?;
-            let baked = loaded
-                .get(&cfg.mesh)
-                .with_context(|| format!("missing static mesh '{}'", cfg.mesh))?
-                .clone();
-            let hidden = hidden_mask(&baked.asset, &cfg.hidden)?;
-            let style = crate::mesh_style::prepare(state, slot, &baked.asset)?;
+            let lightmap = atlases.for_slot(state, slot)?;
+            let look = |mesh: &str, lod: Option<&MeshLod>| -> Result<Look> {
+                let baked = loaded.get(mesh);
+                let baked = baked.with_context(|| format!("missing static mesh '{mesh}'"))?;
+                let places = lod.map_or(&[][..], |lod| &lod.lightmap_scale_offsets);
+                Ok(Look {
+                    mesh_id: mesh.into(),
+                    hidden: hidden_mask(&baked.asset, &cfg.hidden, lod.is_none())?,
+                    style: crate::mesh_style::prepare(state, slot, &baked.asset)?,
+                    lightmap: match &lightmap {
+                        Some(lightmap) if !places.is_empty() => Some(lightmap.moved(places)?),
+                        as_it_is => as_it_is.clone(),
+                    },
+                    baked: baked.clone(),
+                })
+            };
+            let full = look(&cfg.mesh, None)?;
+            let mut lods = vec![];
+            for (i, lod) in cfg.lods.iter().enumerate() {
+                let mesh = lod.mesh.as_deref().map(|mesh| look(mesh, Some(lod)));
+                let mesh = mesh.transpose().with_context(|| {
+                    format!("/entities/@{}/components/{COMPONENT}/lods/{i}", e.id)
+                })?;
+                lods.push((lod.distance, mesh));
+            }
+            let looks = lods.iter().filter_map(|(_, look)| look.as_ref());
+            let bounds = (looks.chain([&full]))
+                .map(|look| (look.baked.local_min, look.baked.local_max))
+                .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
             entries.push(StaticEntry {
                 slot,
-                mesh_id: cfg.mesh,
-                baked,
+                full,
                 cast_shadow: cfg.cast_shadow,
-                hidden,
-                style,
-                lightmap: atlases.for_slot(state, slot)?,
+                lods,
+                passed: AtomicU8::new(0),
+                bounds: bounds.unwrap_or_default(),
             });
         }
         let rooms = crate::rooms::Rooms::of(state)?.map(Arc::new);
@@ -873,6 +1024,246 @@ mod tests {
             });
             assert!(res.is_err(), "expected camera.override to reject {bad}");
         }
+    }
+
+    /// A world with a model that has simpler ones for further away.
+    fn lod_world(component: Value, more: Value) -> World {
+        let content = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content");
+        let mut world = World::empty("test");
+        world.capabilities.insert("render".into(), 1);
+        world.systems.push(SYSTEM.into());
+        world.resources.insert(
+            LIBRARY.into(),
+            json!({"meshes": {
+                "full": {"path": content.join("animation/rigify.glb")},
+                "low": {"path": content.join("lightmap-lab/panel.glb")}
+            }}),
+        );
+        let mut entity = |id: &str, components: Value| {
+            let mut e = Entity::new(id);
+            e.components = serde_json::from_value(components).unwrap();
+            e.components
+                .entry("core.transform".into())
+                .or_insert(json!(Transform::default()));
+            world.entities.push(e);
+        };
+        entity("prop", json!({ COMPONENT: component }));
+        for (id, components) in more.as_object().unwrap() {
+            entity(id, components.clone());
+        }
+        world
+    }
+    fn lods() -> Value {
+        json!({"mesh": "full", "lods": [{"distance": 30.0, "mesh": "low"}, {"distance": 80.0}]})
+    }
+    /// What is drawn by whom: the files of the models.
+    fn drawn(rt: &WorldRuntime, views: &[RenderView]) -> Vec<(&'static str, DrawnBy)> {
+        let frame = rt.render_frame_seen_by(views);
+        let name = |m: &MeshFrame| {
+            let system = rt.system::<StaticMeshSystem>().unwrap();
+            let full = &system.entries[0].full.baked.asset;
+            if Arc::ptr_eq(full, &m.asset) {
+                "full"
+            } else {
+                "low"
+            }
+        };
+        let meshes = frame.meshes.iter();
+        meshes.map(|m| (name(m), m.drawn_by)).collect()
+    }
+    /// A camera in front of the box around the models of the prop, looking at it.
+    fn view(rt: &WorldRuntime, away: f32, fov_degrees: f32) -> RenderView {
+        let (min, max) = rt.system::<StaticMeshSystem>().unwrap().entries[0].bounds;
+        let target = (min + max) * 0.5;
+        CameraOverride {
+            eye: target.with_z(max.z + away),
+            target,
+            fov_degrees,
+            near: 0.1,
+            far: 500.0,
+        }
+        .view()
+    }
+
+    #[test]
+    fn a_model_gives_way_to_simpler_ones_further_away() {
+        let world = lod_world(lods(), json!({}));
+        let rt = WorldRuntime::new(&world, 1, crate::installed_registry()).unwrap();
+        let (full, low) = (("full", DrawnBy::All), ("low", DrawnBy::Cameras));
+        let at = |away: f32| drawn(&rt, &[view(&rt, away, LOD_FOV)]);
+        // It comes back a tenth nearer than it went.
+        for (away, expected) in [
+            (10.0, vec![full]),
+            (29.5, vec![full]),
+            (30.5, vec![low]),
+            (27.5, vec![low]),
+            (26.5, vec![full]),
+            (28.5, vec![full]),
+            (79.0, vec![low]),
+            (81.0, vec![]),
+            (73.0, vec![]),
+            (71.0, vec![low]),
+            (90.0, vec![]),
+            (5.0, vec![full]),
+            (100.0, vec![]),
+        ] {
+            assert_eq!(at(away), expected, "{away} m");
+        }
+        // The nearest camera decides, and one that zooms in is nearer.
+        let (near, far) = (view(&rt, 5.0, LOD_FOV), view(&rt, 100.0, LOD_FOV));
+        assert_eq!(drawn(&rt, &[far.clone(), near.clone()]), [full]);
+        assert_eq!(drawn(&rt, std::slice::from_ref(&far)), []);
+        assert_eq!(drawn(&rt, &[view(&rt, 100.0, 10.0)]), [full]);
+        assert_eq!(drawn(&rt, &[view(&rt, 25.0, 100.0)]), [low]);
+        // Without perspective the height of the picture counts: 60 m is 52 m away.
+        let mut flat = near;
+        for (height, expected) in [(60.0, vec![low]), (10.0, vec![full]), (100.0, vec![])] {
+            flat.camera.projection = axiom_core::Projection::Orthographic { height };
+            assert_eq!(
+                drawn(&rt, std::slice::from_ref(&flat)),
+                expected,
+                "{height}"
+            );
+        }
+        // It is the way to the nearest side of the box, whatever its size.
+        let away = |x: f32| {
+            let mut view = view(&rt, 0.0, LOD_FOV);
+            view.eye = Vec3::new(x, 0.0, 0.0);
+            lod_distance(&[view], Vec3::splat(-10.0), Vec3::splat(10.0))
+        };
+        assert!((away(15.0) - 5.0).abs() < 1e-4 && away(3.0) == 0.0);
+        // A reload tells the change of any of them.
+        let system = rt.system::<StaticMeshSystem>().unwrap();
+        let models = system.entity_assets(rt.state()).map(|(e, m, _)| (e, m));
+        assert_eq!(
+            models.collect::<Vec<_>>(),
+            [("prop", "full"), ("prop", "low")]
+        );
+        // Who wants all there is gets the model itself.
+        let all = rt.every_mesh();
+        assert_eq!((all.len(), all[0].drawn_by), (1, DrawnBy::All));
+        assert!(all[0].asset.vertices.len() > 1000);
+    }
+
+    /// A probe shows the same wherever the cameras are, so nothing makes it capture again.
+    #[test]
+    fn a_probe_keeps_the_full_model() {
+        let probe = json!({"probe": {"render.reflection_probe": {
+            "box_extents": [5.0, 5.0, 5.0], "source": {"mode": "scene", "near": 0.1, "far": 10.0}
+        }}});
+        let world = lod_world(lods(), probe);
+        let rt = WorldRuntime::new(&world, 1, crate::installed_registry()).unwrap();
+        let (low, full) = (("low", DrawnBy::Cameras), ("full", DrawnBy::Probes));
+        let mut signatures = vec![];
+        for (away, expected) in [
+            (10.0, vec![("full", DrawnBy::All)]),
+            (40.0, vec![low, full]),
+            (100.0, vec![full]),
+        ] {
+            let view = view(&rt, away, LOD_FOV);
+            assert_eq!(
+                drawn(&rt, std::slice::from_ref(&view)),
+                expected,
+                "{away} m"
+            );
+            let frame = rt.render_frame_seen_by(&[view]);
+            let signature = crate::probe_reach::signatures(&frame, &frame.probes, &|_| None);
+            signatures.push(signature[0]);
+        }
+        assert_ne!(signatures[0], 0);
+        assert_eq!(signatures[1..], [signatures[0]; 2]);
+    }
+
+    #[test]
+    fn lods_that_cannot_be_are_refused() {
+        let new = |component: Value, more: Value| {
+            let world = lod_world(component, more);
+            let made = WorldRuntime::new(&world, 1, crate::installed_registry());
+            made.err().map(|e| format!("{e:#}"))
+        };
+        let lods = |lods: Value| new(json!({"mesh": "full", "lods": lods}), json!({}));
+        for (bad, says) in [
+            (json!([{"distance": 0.0, "mesh": "low"}]), "above 0"),
+            (
+                json!([{"distance": 5.0, "mesh": "low"}, {"distance": 5.0}]),
+                "above 5",
+            ),
+            (
+                json!([{"distance": 5.0}, {"distance": 9.0, "mesh": "low"}]),
+                "only the last",
+            ),
+            (
+                json!([{"distance": 5.0, "mesh": "gone"}]),
+                "unknown mesh 'gone'",
+            ),
+            (json!([{"distance": 2e5}]), "at most 100000"),
+            (
+                json!([{"distance": 1.0, "mesh": "low"}, {"distance": 2.0, "mesh": "low"},
+                    {"distance": 3.0, "mesh": "low"}, {"distance": 4.0, "mesh": "low"},
+                    {"distance": 5.0}]),
+                "at most 4 lods",
+            ),
+            (
+                json!([{"distance": 5.0, "mesh": "low",
+                    "lightmap_scale_offsets": [[0.0, 1.0, 0.0, 0.0]]}]),
+                "scale is not 0",
+            ),
+        ] {
+            let error = lods(bad.clone()).unwrap_or_else(|| panic!("{bad} was taken"));
+            assert!(error.contains(says), "{bad}: {error}");
+        }
+        // A name to hide has to be one of the model, not of each simpler one.
+        let content = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content");
+        let asset = import::load(&content.join("animation/rigify.glb"), &Default::default());
+        let part = asset.unwrap().materials[0].id.clone();
+        let hiding = |part: &str| {
+            let low = json!([{"distance": 5.0, "mesh": "low"}]);
+            new(
+                json!({"mesh": "full", "hidden": [part], "lods": low}),
+                json!({}),
+            )
+        };
+        assert_eq!(hiding(&part), None);
+        assert!(hiding("nobody").unwrap().contains("unknown part 'nobody'"));
+    }
+
+    #[test]
+    fn a_simpler_model_can_have_its_own_place_in_the_lightmaps() {
+        let world = |places: Value| {
+            let lods = json!([{"distance": 30.0, "mesh": "low", "lightmap_scale_offsets": places}]);
+            let mut world = lod_world(json!({"mesh": "full", "lods": lods}), json!({}));
+            world.entities[0].components.insert(
+                "render.lightmap".into(),
+                json!({"map": "a", "scale_offset": [0.5, 0.5, 0.0, 0.0], "layers": [{"map": "b"}]}),
+            );
+            world.resources.insert(
+                "render.lightmaps".into(),
+                json!({"maps": {"a": {"path": "D:/nowhere/a.hdr"}, "b": {"path": "D:/nowhere/b.hdr"}}}),
+            );
+            world
+        };
+        let places = |world: World, away: f32| {
+            let rt = WorldRuntime::new(&world, 1, crate::installed_registry()).unwrap();
+            let frame = rt.render_frame_seen_by(&[view(&rt, away, LOD_FOV)]);
+            let layers = &frame.meshes[0].lightmap.as_ref().unwrap().layers;
+            let layers = layers.iter().map(|l| (l.path.clone(), l.scale_offset));
+            layers.collect::<Vec<_>>()
+        };
+        let own = [[0.25, 0.25, 0.5, 0.0], [0.25, 0.25, 0.5, 0.5]];
+        let (a, b) = ("D:/nowhere/a.hdr".to_owned(), "D:/nowhere/b.hdr".to_owned());
+        let whole = vec![
+            (a.clone(), [0.5, 0.5, 0.0, 0.0]),
+            (b.clone(), [1.0, 1.0, 0.0, 0.0]),
+        ];
+        assert_eq!(places(world(json!(own)), 10.0), whole);
+        assert_eq!(places(world(json!(own)), 40.0), [(a, own[0]), (b, own[1])]);
+        assert_eq!(places(world(json!([])), 40.0), whole);
+        let one = WorldRuntime::new(world(json!([own[0]])), 1, crate::installed_registry());
+        let error = format!("{:#}", one.err().unwrap());
+        assert!(
+            error.contains("has 1 places") && error.contains("lods/0"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -244,6 +244,7 @@ impl RuntimeSystem for GeometrySystem {
                 }),
                 cast_shadow: true,
                 shown: true,
+                drawn_by: Default::default(),
                 static_geometry: false,
                 pass_bounds: None,
                 lightmap: lightmap.clone(),

@@ -391,6 +391,19 @@ pub(crate) fn light_axes(model: &Mat4) -> (Vec3, Vec3) {
     let right = right.normalize_or(direction.any_orthonormal_vector());
     (direction, right)
 }
+/// Which pictures have a mesh. A model that is far from the cameras can have a simpler one in its
+/// place ([`crate::static_mesh::MeshLod`]): then the frame has both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DrawnBy {
+    /// The cameras, the mirrors and the shadow maps of the frame, but no probe capture: what a
+    /// probe shows must not depend on where the cameras are.
+    Cameras,
+    #[default]
+    All,
+    /// Probe captures only.
+    Probes,
+}
+
 pub struct MeshFrame {
     pub id: String,
     pub asset: std::sync::Arc<axiom_animation::Asset>,
@@ -413,6 +426,7 @@ pub struct MeshFrame {
     pub cast_shadow: bool,
     /// False: it is only here for its shadow (`render.static_mesh.cast_shadow: "only"`).
     pub shown: bool,
+    pub drawn_by: DrawnBy,
     /// True for immutable static meshes whose GPU vertex/index/texture buffers may be shared
     /// across instances referencing the same asset key.
     pub static_geometry: bool,

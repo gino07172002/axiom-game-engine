@@ -93,6 +93,20 @@ impl LightmapLayer {
 }
 
 impl MeshLightmap {
+    /// The same atlases at other places, one for each layer.
+    pub(crate) fn moved(&self, places: &[[f32; 4]]) -> Result<Arc<Self>> {
+        let layers = self.layers.len();
+        anyhow::ensure!(
+            places.len() == layers,
+            "lightmap_scale_offsets has {} places; the render.lightmap of the entity has {layers} layers",
+            places.len()
+        );
+        let mut moved = self.clone();
+        for (layer, place) in moved.layers.iter_mut().zip(places) {
+            layer.scale_offset = *place;
+        }
+        Ok(Arc::new(moved))
+    }
     pub(crate) fn ambient(&self, weights: &[LightmapWeight]) -> f32 {
         let weight = self.ambient.and_then(|i| weights.get(i));
         weight.map_or(0.0, |w| w.value)

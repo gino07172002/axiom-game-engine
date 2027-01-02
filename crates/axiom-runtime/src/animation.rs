@@ -1655,6 +1655,7 @@ impl RuntimeSystem for AnimationSystem {
                     }),
                     cast_shadow: true,
                     shown: true,
+                    drawn_by: Default::default(),
                     static_geometry: false,
                     pass_bounds: None,
                     lightmap: None,

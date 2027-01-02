@@ -8,7 +8,7 @@
 //!
 //! Like the culling, this goes by the bounds of a mesh as authored: a `vertex_offset` hook that
 //! moves something from outside into the volume is not seen.
-use crate::presentation::{MeshFrame, RenderFrame, RenderView, SceneLight, SceneProbe};
+use crate::presentation::{DrawnBy, MeshFrame, RenderFrame, RenderView, SceneLight, SceneProbe};
 use axiom_core::{
     LightKind, ProbeRefresh, ReflectionProbeSource, MAX_POINT_SHADOWS, MAX_SPOT_SHADOWS,
 };
@@ -414,8 +414,13 @@ pub(crate) fn signatures(
         .map(|i| world_bounds(Mat4::from_cols_array_2d(&i.model), (-half, half)))
         .chain(frame.meshes.iter().map(mesh_bounds))
         .collect();
+    let (cubes, meshes) = bounds.split_at(frame.instances.len());
+    let captured = || {
+        let meshes = frame.meshes.iter().zip(meshes);
+        meshes.filter(|(mesh, _)| mesh.drawn_by != DrawnBy::Cameras)
+    };
     for probe in signed.iter_mut().flatten() {
-        for item in &bounds {
+        for item in cubes.iter().chain(captured().map(|(_, item)| item)) {
             probe.sees(*item);
         }
     }
@@ -454,7 +459,6 @@ pub(crate) fn signatures(
     let local_shadows = crate::shadow_local::plan(&frame.scene_lights);
     let casting = Casting::with_plan(frame, &local_shadows);
     let casting_meshes = casting.for_meshes(frame);
-    let (cubes, meshes) = bounds.split_at(frame.instances.len());
     let mut add = |item: Bounds, casting: Option<&Casting>, hash: &dyn Fn() -> u64| {
         let mut value = None;
         for probe in signed.iter_mut().flatten() {
@@ -479,7 +483,7 @@ pub(crate) fn signatures(
             })
         });
     }
-    for (mesh, item) in frame.meshes.iter().zip(meshes) {
+    for (mesh, item) in captured() {
         let casting = mesh.cast_shadow.then_some(&casting_meshes);
         add(*item, casting, &|| {
             hash_of(|h| {
@@ -1123,6 +1127,7 @@ mod tests {
             style_space: [Mat4::IDENTITY; 2],
             cast_shadow: true,
             shown: true,
+            drawn_by: Default::default(),
             static_geometry: true,
             lightmap: None,
             pass_bounds: None,

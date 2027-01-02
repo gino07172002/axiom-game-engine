@@ -2,7 +2,7 @@
 use crate::blended::Surface;
 use crate::lightmap::{DrawLayers, FrameLightmaps, LightmapLayer, LightmapWeight};
 use crate::mesh_textures::{upload, MeshTextures, Shared, Use};
-use crate::presentation::MeshFrame;
+use crate::presentation::{DrawnBy, MeshFrame};
 use anyhow::{ensure, Result};
 use axiom_animation::AlphaMode;
 use axiom_core::lightmap::MAX_LIGHTMAP_LAYERS;
@@ -308,6 +308,8 @@ pub struct MeshRenderer {
     /// the shadow maps of the frame need. `transforms`: of each, by instance.
     casters: Vec<Caster>,
     casting: usize,
+    /// The first of them are for no probe.
+    for_cameras: usize,
     transforms: wgpu::Buffer,
     /// The meshes in view in the order they are drawn, `shown` of them per camera.
     near_first: Vec<Near>,
@@ -893,7 +895,7 @@ pub(crate) enum Casts {
 /// Sorts by what draws together ([`MeshRenderer::sort_casters`]).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Caster {
-    only_probes: bool,
+    for_whom: DrawnBy,
     /// The first and the last map of the sun it is in.
     levels: (u8, u8),
     geometry: usize,
@@ -940,6 +942,7 @@ struct ActiveMesh {
     cast_shadow: bool,
     /// False: no picture has it, only shadow maps ([`MeshFrame::shown`]).
     shown: bool,
+    drawn_by: DrawnBy,
     /// World model transform of this mesh (used to transform per-primitive centers for capture sort).
     model: glam::Mat4,
     normal: glam::Mat3,
@@ -955,6 +958,14 @@ struct ActiveMesh {
 }
 
 impl ActiveMesh {
+    /// A camera can show it.
+    fn for_cameras(&self) -> bool {
+        self.shown && self.drawn_by != DrawnBy::Probes
+    }
+    /// A probe capture shows it.
+    fn captured(&self) -> bool {
+        self.shown && self.drawn_by != DrawnBy::Cameras
+    }
     fn place(&self) -> Place {
         Place {
             model: self.model.to_cols_array_2d(),
@@ -1314,6 +1325,7 @@ impl MeshRenderer {
             looks: Default::default(),
             casters: vec![],
             casting: 0,
+            for_cameras: 0,
             transforms,
             near_first: vec![],
             shown: 0,
@@ -1882,13 +1894,14 @@ impl MeshRenderer {
                 outline: frame.style.clone().filter(|_| outline),
                 cast_shadow: frame.cast_shadow,
                 shown: frame.shown,
+                drawn_by: frame.drawn_by,
                 model: frame.model,
                 normal,
                 bounds: mesh.bounds,
                 lightmap: lightmap_bind,
                 pass_bounds: frame.pass_bounds,
-                in_view: frame.shown,
-                in_shadow_map: true,
+                in_view: frame.shown && frame.drawn_by != DrawnBy::Probes,
+                in_shadow_map: frame.drawn_by != DrawnBy::Probes,
             };
             let of = |first: usize| first * DRAW_STRIDE;
             let own = &uniforms[of(first)..];
@@ -1943,8 +1956,8 @@ impl MeshRenderer {
         let passes = passes();
         for active in &mut self.active {
             if let Some(bounds) = active.pass_bounds {
-                active.in_view = active.shown && passes.show(bounds);
-                active.in_shadow_map = passes.shadow(bounds);
+                active.in_view = active.for_cameras() && passes.show(bounds);
+                active.in_shadow_map = active.drawn_by != DrawnBy::Probes && passes.shadow(bounds);
             }
         }
     }
@@ -1967,15 +1980,25 @@ impl MeshRenderer {
             sun.holding(item).unwrap_or(NO_LEVEL)
         };
         self.casters.clear();
-        let casters = self.active.iter().zip(0..).filter(|(a, _)| a.cast_shadow);
+        let casts =
+            |a: &ActiveMesh| a.cast_shadow && (a.in_shadow_map || a.drawn_by != DrawnBy::Cameras);
+        let casters = self.active.iter().zip(0..).filter(|(a, _)| casts(a));
         self.casters.extend(casters.map(|(a, active)| Caster {
-            only_probes: !a.in_shadow_map,
+            for_whom: if a.in_shadow_map {
+                a.drawn_by
+            } else {
+                DrawnBy::Probes
+            },
             levels: levels(a),
             geometry: a.geometry,
             active,
         }));
         self.casters.sort_unstable();
-        self.casting = self.casters.partition_point(|c| !c.only_probes);
+        // In the order of `DrawnBy`.
+        self.for_cameras = self.casters.partition_point(|c| c.for_whom < DrawnBy::All);
+        self.casting = self
+            .casters
+            .partition_point(|c| c.for_whom < DrawnBy::Probes);
         let needed = self.casters.len() * std::mem::size_of::<glam::Mat4>();
         let Some(size) = std::num::NonZeroU64::new(needed as u64) else {
             return;
@@ -2240,24 +2263,24 @@ impl MeshRenderer {
     ) -> (u32, u64) {
         let (mut calls, mut triangles) = (0, 0);
         let shown = match casts {
-            Casts::Probe => self.casters.len(),
-            Casts::Sun(_) | Casts::Lamps => self.casting,
+            Casts::Probe => self.for_cameras..self.casters.len(),
+            Casts::Sun(_) | Casts::Lamps => 0..self.casting,
         };
         let in_pass = |(first, last): (u8, u8)| match casts {
             Casts::Sun(level) => (first..=last).contains(&level),
             Casts::Lamps | Casts::Probe => true,
         };
-        if shown == 0 {
+        if shown.is_empty() {
             return (calls, triangles);
         }
         pass.set_pipeline(&self.shadow_pipeline);
         pass.set_bind_group(0, &self.shadow_camera, &[camera_offset]);
         pass.set_vertex_buffer(1, self.transforms.slice(..));
         let active = |c: &Caster| &self.active[c.active as usize];
-        let mut instances = 0..0;
+        let mut instances = 0..shown.start as u32;
         let together =
             |a: &Caster, b: &Caster| a.levels == b.levels && active(a).casts_like(active(b));
-        for alike in self.casters[..shown].chunk_by(together) {
+        for alike in self.casters[shown].chunk_by(together) {
             instances = instances.end..instances.end + alike.len() as u32;
             if !in_pass(alike[0].levels) {
                 continue;
@@ -2292,7 +2315,11 @@ impl MeshRenderer {
         out: &mut Vec<(f32, Surface)>,
     ) {
         for (mesh, active) in (0..).zip(&self.active) {
-            if !(active.shown && (probe || active.in_view)) {
+            if !(if probe {
+                active.captured()
+            } else {
+                active.in_view
+            }) {
                 continue;
             }
             for (part, m) in (0..).zip(&self.meshes[&active.key].materials) {
@@ -2383,7 +2410,7 @@ impl MeshRenderer {
             &[camera_slot * crate::render::GLOBALS_STRIDE],
         );
         pass.set_vertex_buffer(1, self.places.slice(..));
-        for (active, place) in self.active.iter().zip(0..).filter(|(a, _)| a.shown) {
+        for (active, place) in self.active.iter().zip(0..).filter(|(a, _)| a.captured()) {
             let mesh = &self.meshes[&active.key];
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -3152,7 +3179,11 @@ pub(crate) mod tests {
         let Some((device, queue)) = crate::mesh_textures::tests::device() else {
             return;
         };
-        let mut meshes = renderer(&device, &queue);
+        // The shadow passes look along -Z at the five side by side.
+        let mut camera: crate::render::Globals = bytemuck::Zeroable::zeroed();
+        let across = glam::Mat4::orthographic_rh(-0.5, 4.5, -0.5, 0.5, -5.0, 5.0);
+        camera.light_vp = across.to_cols_array_2d();
+        let mut meshes = renderer_seen_from(&device, &queue, &[camera]);
         let shaders = crate::shader_gpu::ShaderGpu::new(
             &device,
             &queue,
@@ -3212,22 +3243,21 @@ pub(crate) mod tests {
             .iter_mut()
             .for_each(|a| a.in_shadow_map = true);
         meshes.active[2].in_shadow_map = false;
-        let depth = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d {
-                    width: 4,
-                    height: 4,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let map = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: SIDE,
+                height: SIDE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let depth = map.create_view(&Default::default());
         let one = lighting.sun_levels;
         let draw = |meshes: &mut MeshRenderer, sun, casts| {
             meshes.sort_casters(&device, &queue, sun);
@@ -3250,6 +3280,13 @@ pub(crate) mod tests {
             drop(pass);
             queue.submit([encoder.finish()]);
             drawn
+        };
+        // Which of the five the map has.
+        let there = || -> Vec<u32> {
+            let pixels = read_back(&device, &queue, &map);
+            let depths: &[f32] = bytemuck::cast_slice(&pixels);
+            let middle = |i: u32| (SIDE / 2 * SIDE + (2 * i + 1) * SIDE / 10) as usize;
+            (0..5).filter(|i| depths[middle(*i)] < 1.0).collect()
         };
         let ball = frames[0].asset.indices.len() as u64 / 3;
         let sun = Casts::Sun(0);
@@ -3287,9 +3324,92 @@ pub(crate) mod tests {
         meshes.active[0].model = glam::Mat4::from_translation(glam::Vec3::X * 200.0);
         assert_eq!(draw(&mut meshes, &far, sun).1, 0);
         assert_eq!(draw(&mut meshes, &far, Casts::Lamps).1, 3 * ball);
+        // A simpler model for the cameras, the full one for the probes.
+        for (i, drawn_by) in [(0, DrawnBy::Cameras), (4, DrawnBy::Probes)] {
+            frames[i].drawn_by = drawn_by;
+        }
+        // None reaches over the middle of the next.
+        for frame in &mut frames {
+            frame.model *= glam::Mat4::from_scale(glam::Vec3::splat(0.4));
+        }
+        meshes
+            .prepare(
+                &device,
+                &queue,
+                &frames,
+                &Default::default(),
+                true,
+                &none,
+                &mut no_atlas,
+                &|_| false,
+            )
+            .unwrap();
+        let of = |meshes: &MeshRenderer, which: fn(&ActiveMesh) -> bool| -> Vec<bool> {
+            meshes.active.iter().map(which).collect()
+        };
+        let (seen, shaded) = (
+            vec![true, true, true, false, false],
+            [true, true, true, true, false],
+        );
+        assert_eq!(of(&meshes, |a| a.in_view), seen);
+        assert_eq!(of(&meshes, |a| a.in_shadow_map), shaded);
+        assert_eq!(
+            of(&meshes, ActiveMesh::captured),
+            [false, true, true, false, true]
+        );
+        for active in &mut meshes.active {
+            active.pass_bounds = Some((glam::Vec3::splat(-1.0), glam::Vec3::splat(1.0)));
+        }
+        meshes.cull(|| {
+            crate::probe_reach::MainPasses::of(&frame, &[view.view()], [64, 64], &lighting)
+        });
+        assert_eq!(of(&meshes, |a| a.in_view), seen);
+        assert!(!meshes.active[4].in_shadow_map);
+        meshes
+            .active
+            .iter_mut()
+            .for_each(|a| a.in_shadow_map = a.drawn_by != DrawnBy::Probes);
+        assert_eq!(draw(&mut meshes, &one, Casts::Lamps), (1, 3 * ball));
+        assert_eq!(there(), [0, 2, 3]);
+        assert_eq!(draw(&mut meshes, &one, Casts::Probe), (1, 3 * ball));
+        assert_eq!(there(), [2, 3, 4]);
+        let order: Vec<_> = meshes.casters.iter().map(|c| c.active).collect();
+        assert_eq!(order, [0, 2, 3, 4]);
+        // One that no map of the frame needs is not one for the probes.
+        meshes.active[0].in_shadow_map = false;
+        assert_eq!(draw(&mut meshes, &one, Casts::Lamps), (1, 2 * ball));
+        assert_eq!(draw(&mut meshes, &one, Casts::Probe), (1, 3 * ball));
         device.poll(wgpu::Maintain::Wait);
     }
 
+    fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
+        let row = SIDE * texture.format().block_copy_size(None).unwrap();
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(SIDE * row),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &read,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            texture.size(),
+        );
+        queue.submit([encoder.finish()]);
+        read.slice(..)
+            .map_async(wgpu::MapMode::Read, |mapped| mapped.unwrap());
+        device.poll(wgpu::Maintain::Wait);
+        let pixels = read.slice(..).get_mapped_range().to_vec();
+        pixels
+    }
     const SIDE: u32 = 64;
     /// How [`picture`] draws.
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3445,31 +3565,7 @@ pub(crate) mod tests {
                 queue.submit([encoder.finish()]);
             }
         }
-        let row = SIDE * format.block_copy_size(None).unwrap();
-        let read = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: u64::from(SIDE * row),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &read,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row),
-                    rows_per_image: None,
-                },
-            },
-            target.size(),
-        );
-        queue.submit([encoder.finish()]);
-        read.slice(..)
-            .map_async(wgpu::MapMode::Read, |mapped| mapped.unwrap());
-        device.poll(wgpu::Maintain::Wait);
-        let pixels = read.slice(..).get_mapped_range().to_vec();
+        let pixels = read_back(device, queue, &target);
         (pixels, drawn)
     }
 
