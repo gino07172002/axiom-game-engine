@@ -1,5 +1,19 @@
 # WORKLOG
 
+## 2027-01-02 — Claude (Opus 5.6) — `render.static_mesh.lods`: simpler models by distance (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `00b9f94`.
+
+**Done:** up to four `{distance, mesh?, lightmap_scale_offsets?}`, nearest first; the last one may have no mesh (nothing is drawn from there on). Distance: nearest camera to the box of all the models, as through 60 degrees; back at 0.9 of it. `MeshFrame::drawn_by` says which pictures have a mesh: with a simpler model shown the frame has it for the cameras and the full one for the probes that need it, so no probe captures again. Documented in `docs/lighting.zh-TW.md`.
+
+**Checked:** full gate (debug) 2160 passed / 0 failed / 14 ignored, fmt, clippy, doc, external plugin fixture, B1-B3; 21 of 21 mutants caught; m2 (with the earlier milestones), combat, effects and editor smoke scripts pass; 37 of 38 effects pictures are the same as before (`live-repaired.png` differs between runs). Release pictures: the switched world equals one with the simpler models placed by hand, pixel for pixel; a mirror ball next to a switched model still shows the full one.
+
+**Self-review found:** the first reload after only a simpler model's file changed said "unchanged" and did not take it. Fixed, tested.
+
+**Limits:** the switch is not faded; all models are loaded at the start; a model that no picture needs leaves the GPU and is uploaded again when it comes back. How much drawing it saves in a large scene is not measured.
+
+**Next:** E-15 (streaming): measure loading time and memory of a large world first, and keep models on the GPU for a while.
+
 ## 2027-01-02 — Claude (Opus 5.6) — Editor: tooltips of panels over the whole window; Axiom UI da98797 (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only (the Axiom UI commit too). Commit: `c630e2c`.
