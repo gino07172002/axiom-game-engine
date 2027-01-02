@@ -1,5 +1,23 @@
 # WORKLOG
 
+## 2027-01-02 — Claude (Opus 5.6) — Memory of a large world, and turning back (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `58bc20e`.
+
+**Done:** mesh textures of one frame go to the GPU in portions of 32 MB, waiting for each, so their copies do not pile up in main memory. Shared models out of view stay on the GPU, newest first, up to 256 MB (`observe`: `mesh_textures.spare_models`).
+
+**Measured** (release, MX150, a large campus world, old and new alternating twice): peak working set 1,945/1,953 -> 1,442/1,383 MB; at the end 1,633/1,635 -> 1,411/1,366 MB; preparing models in the frame that turns back 9.6-11.2 -> 4.0-4.9 ms. **Slower:** preparing the first frame 663/702 -> 866/814 ms. GPU textures 151-153 -> 154 MB; 12 pictures identical. Details: `docs/perf-baseline.zh-TW.md`.
+
+**Checked:** full gate (debug) 2162 passed / 0 failed / 14 ignored, fmt, clippy, doc, external plugin fixture, B1-B3; m2, combat, effects and editor smoke scripts pass. 10 of 10 mutants caught, before the driver workaround below was added; the workaround itself was not mutated, 12 stress runs pass with it.
+
+**Trap:** with two or more devices in the process (MX150, Vulkan) the first texture created after waiting for a submission can stay blank (66 of about 1,800). `gpu_idle::take_dead_texture` creates a 1x1 texture first: 0 of about 600. Use it after every new wait. Likely the same as G-131.
+
+**Limits:** the first frame after loading still stalls for about 0.85 s. Spare models are all dropped when the draw buffer grows.
+
+**E-15 (streaming): measured, put off.** The campus needs only about 154 MB of GPU textures, and nearly every model is needed from every view.
+
+**Next:** the engine itself still keeps about 790 MB for that world: 460 MB decoded texture pixels, about 190 MB for light maps (estimated), 152 MB vertices. Start with the pixels.
+
 ## 2027-01-02 — Claude (Opus 5.6) — `render.static_mesh.lods`: simpler models by distance (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `00b9f94`.
