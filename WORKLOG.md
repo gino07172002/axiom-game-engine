@@ -1,5 +1,19 @@
 # WORKLOG
 
+## 2027-01-02 — Claude (Opus 5.6) — Static models keep one copy of their vertices (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `f6fc70b`.
+
+**Done:** `bake_static_asset` drops `asset.vertices` once the baked vertices exist. A frame of a `render.static_mesh` therefore has an asset without vertices; read `MeshFrame.vertices`. The renderer still refuses a frame whose vertex count differs from its model for everything else.
+
+**Measured** (release, MX150, the campus, old and new alternating twice): peak working set 1,360/1,356 -> 1,239/1,241 MB. Private bytes at the end 967/966 -> 820/946 MB: the two new runs differ by 126 MB, so how much is saved at the end is not settled. Details: `docs/perf-baseline.zh-TW.md`.
+
+**Checked:** full gate (debug) 2168 passed / 0 failed / 14 ignored, fmt, clippy, doc, external plugin fixture, B1-B3; 4 of 4 mutants caught; m2, combat, effects and editor smoke scripts pass.
+
+**Correction to the two entries below:** light maps take 64 MB of main memory (two atlases of 32 MB, traced), not about 190 MB, and nothing is held twice. Packing them would save 32 MB and touch the image cache; decided not to do it.
+
+**Next:** small leftovers (nested `for` over a field of the outer item, automatic test for cut-out coverage), then clean up build files. E-15 (streaming) and E-04 (occlusion) were measured and put off.
+
 ## 2027-01-02 — Claude (Opus 5.6) — Texture pixels leave main memory once compressed (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `a692034`.
