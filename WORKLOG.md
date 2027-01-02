@@ -1,5 +1,19 @@
 # WORKLOG
 
+## 2027-01-02 — Claude (Opus 5.6) — Texture pixels leave main memory once compressed (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `a692034`.
+
+**Done:** `Texture.rgba` is now `Texture.pixels` (`axiom_animation::Pixels`). It keeps the picture file when that is at most half as large, `release()` lets go of the decoded pixels, `read()` decodes them again (shared while somebody has them). `MeshTextures` releases them when all uses of an image are compressed. Such textures rest on the GPU when no mesh has them, up to 128 MB. `observe`: `mesh_textures.from_file`. The probe signature takes the content hash of a texture and not 64 samples of it.
+
+**Measured** (release, MX150, the campus, old and new alternating twice): private bytes at the end 1,355/1,596 -> 1,078/952 MB; peak working set 1,469/1,428 -> 1,367/1,359 MB. 545 pictures: 483 MB decoded, 47 MB as PNG. Pictures differ as much between two runs of one version (a few dozen bytes by 1). Details: `docs/perf-baseline.zh-TW.md`.
+
+**Checked:** full gate (debug) 2167 passed / 0 failed / 14 ignored, fmt, clippy, doc, external plugin fixture, B1-B3; 9 of 9 mutants caught (one only after a test was added); m2, combat, effects and editor smoke scripts pass; 37 of 38 effects pictures are the same (`live-repaired.png` differs between runs).
+
+**Limits:** everything is still decoded while loading, so the peak hardly changes. A texture over the 128 MB that comes back is decoded on the main thread in that frame (not measured). Textures that are not compressed keep their pixels.
+
+**Next:** light maps in main memory (about 190 MB, estimated). Do not drop the decode after the upload: switching light states would wait for the file again. Keep it in the packed form that is uploaded (half the size).
+
 ## 2027-01-02 — Claude (Opus 5.6) — Memory of a large world, and turning back (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only. Commit: `58bc20e`.
