@@ -1,5 +1,19 @@
 # WORKLOG
 
+## 2027-01-02 — Claude (Opus 5.6) — Editor: tooltips of panels over the whole window; Axiom UI da98797 (branch `lightmap-bake`, pushed to `main`)
+
+**NOT REVIEWED BY CODEX**, self-reviewed only (the Axiom UI commit too). Commit: `c630e2c`.
+
+**Done:** Axiom UI pinned to `da98797` (splitters, drops and menus in floating docks; faster lists of lines). A panel no longer draws its tooltip: `Panels::tip` gives it in window points and the bars, which cover the window, draw it (`Bars::show_tip`), not while a menu is open or they have one of their own. GAPS.md: G-84, G-100, G-140, G-141 updated.
+
+**Checked:** full gate (debug) 2156 passed / 0 failed / 14 ignored, fmt, clippy, doc, external plugin fixture, B1-B3; 7 of 7 mutants caught; m2 (with the earlier milestones), combat, effects and editor smoke scripts pass, the first three with waits of 500 to 900 s. In the real editor window two tooltips were looked at; one reaches over the next panel. The pointer was simulated with window messages, in a throwaway build that ignores "pointer left the window" and prints the tooltip.
+
+**Measured:** `measure_lines_that_move`, release, three runs, medians: 1000 lines 0.75-0.94 ms, 5000 lines 3.12-3.23 ms. The goal of 3 ms for 5000 is NOT met (3.67-4.69 ms before, measured on another day).
+
+**Traps:** the shell counts a frame when it ends, so after `ctx.run` a panel shown in it has `pass + 1 == now`. Mouse messages posted from PowerShell are scaled by the display's DPI.
+
+**Next:** G-131 (the engine's own readbacks); G-141 if 5000 moving lines ever matter.
+
 ## 2027-01-02 — Claude (Opus 5.6) — Editor: exact colours, bars beside overridden JSON lines; Axiom UI 97f2002 (branch `lightmap-bake`, pushed to `main`)
 
 **NOT REVIEWED BY CODEX**, self-reviewed only (the Axiom UI commit too). Commit: `ea44583`.
